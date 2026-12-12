@@ -1,5 +1,7 @@
 # Regents Cloak — Architecture & Tech Stack Reference
 
+**Windows and Linux 0.11.0-beta.1 · pending.** Taskmarket opens a separate editable Local Chat draft. The conversation keeps its origin when a user reviews a cloud model and returns to Local.
+
 **Mac 0.10.10 (919).** Local Model Studio retains a pin’s settings on GGUF reimport only when the existing installation, location and files still match. A late evaluation cannot recreate a deleted pin.
 
 **Mac 0.10.9 Beta (878).** Work adds public lookups and local review drafts. See [the integration guide](../INTEGRATIONS.md) for the data each provider receives. Beta and Stable use separate Sparkle feeds.

@@ -6,7 +6,7 @@ All notable changes to Cloak are documented in this file.
 
 - **LM Studio add-on.** The optional [add-on](lmstudio-plugin/README.md) routes text chats through Cloak Incognito on the same computer. Replies arrive in one piece. Only local stand-ins have been exercised.
 
-## v0.10.10-beta.1 (Windows and Linux, pending publication) — 2026-12-12
+## v0.11.0-beta.1 (Windows and Linux, pending publication) — 2026-12-12
 
 This candidate is under review. The [Windows and Linux downloads](README.md#windows-11--linux) are still 0.10.7-beta.1.
 

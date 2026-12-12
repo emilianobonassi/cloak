@@ -1,5 +1,7 @@
 # Release plan & historical release log
 
+**Windows and Linux 0.11.0-beta.1 · pending.** This candidate includes the unpublished 0.10.10 desktop work. Check the installed version, update path and signatures on each target. The public desktop packages remain at 0.10.7-beta.1.
+
 **[Mac 0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) · Stable and Beta.** The Stable offer uses the exact build first released on Beta on 12 December 2026. Both the app and disk image passed Developer ID and notarization checks. Signed updates from 878, 774 and 743 reconstructed the same files as the full download. [Update from build 774](#updating-cloak-on-macos) without changing channels. The Homebrew tap stays at 774. Windows and Linux stay on 0.10.7-beta.1.
 
 **[Mac 0.10.9 Beta (878)](https://github.com/regents-ai/cloak/releases/tag/0.10.9-878) · 12 December 2026.** This signed and notarized build introduced the separate Beta feed. At launch, users on 0.10.8 or earlier had to install it manually to join Beta.

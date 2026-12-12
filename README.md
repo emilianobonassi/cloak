@@ -212,7 +212,7 @@ Build 919 first shipped on Beta. [Check your channel after updating from 774 or 
 
 The **Check which model answered** warning above still applies to build 919, including loopback comparisons.
 
-### Windows and Linux 0.10.10-beta.1 candidate
+### Windows and Linux 0.11.0-beta.1 candidate
 
 This version is under review. For current downloads, follow the [0.10.7-beta.1 instructions](#windows-and-linux-0107-beta1).
 

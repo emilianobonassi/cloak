@@ -1,5 +1,7 @@
 # Regents Cloak: agent instructions
 
+Windows and Linux 0.11.0-beta.1 are in preparation. Verify each native installer independently before updating download links.
+
 Mac 0.10.10 (919) uses the same signed and notarized build for Stable and Beta. Verify GitHub Latest, the Stable offer from 774 and the separate Beta feed before announcing availability.
 
 `regents-ai/cloak` is a **public MIT-licensed** repository. Never commit secrets, personal filesystem paths (`/Users/...`), `.env*` contents, or unaudited claims.

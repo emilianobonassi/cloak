@@ -1,5 +1,7 @@
 # Cloak Wallet Security, Recovery & 30-Day zkAPI Limit
 
+**Windows and Linux 0.11.0-beta.1 · pending.** Inspect the Taskmarket ID and network before preparing work. Opening a draft leaves claims and payments untouched.
+
 **Mac 0.10.10 (919).** Taskmarket checks the returned task ID before preparing a workspace through the CLI. Creating a workspace saves local files. It does not claim the task or authorize a payment.
 
 **Mac 0.10.9 Beta (878).** IMD and POIDH lookups are public reads. Drafting a review in Chat does not authorize any transaction. Arkhai SCM compares quotes locally and cannot reserve capacity.

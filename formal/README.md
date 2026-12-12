@@ -1,5 +1,7 @@
 # Regents Cloak Formal State-Machine & Policy Checks (`Everystate` + `OpenShell Z3`)
 
+**Windows and Linux 0.11.0-beta.1 · pending.** Verify draft recovery and the destination shown in Chat on each platform. The formal models do not exercise the desktop interface.
+
 **Mac 0.10.10 (919).** The model suite is unchanged. Check Taskmarket lookup recovery and model reimport separately in the app. A passing suite does not establish that a packaged app has been notarized or offered through the correct update feed.
 
 Bounded TLA+ specifications (safety invariants and temporal liveness properties) and

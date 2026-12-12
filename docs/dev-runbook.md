@@ -1,5 +1,7 @@
 # Regents Cloak — Engineering Build, Evaluation & Runbook
 
+For Windows and Linux 0.11.0-beta.1, open two Taskmarket drafts with the same title. Edit both and switch between them. Verify the text and attachments stay with the correct conversation.
+
 On Mac 0.10.10 (919), check that an incomplete Taskmarket ID fails before creating files. Retry with the full ID in a disposable workspace. See [update channels](release.md#updating-cloak-on-macos). Keep the Windows and Linux package versions independent.
 
 This runbook covers the repository layout, build/test commands, quality/memory/formal gates, and Stage 1–4 evaluation scripts for `regents-ai/cloak` (Mac Stable and Beta `0.10.10-919`, Homebrew `0.10.8-774`, `0.10.7-beta.1` on Windows and Linux Tauri v2).
