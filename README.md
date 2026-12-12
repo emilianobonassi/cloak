@@ -220,7 +220,9 @@ This version is under review. For current downloads, follow the [0.10.7-beta.1 i
 
 Start work from the open brief. **Work in Isolated Chat** opens a draft. Selecting an agent prepares a command to copy. Check the tool path, especially if you have the same tool in Windows and WSL. If you started from a card on 0.10.7, [back up your work first](#windows-and-linux-0107-beta1).
 
-**Local Chat.** Check the model and the full server address under **Chat destination** before sending a photo. A server on this computer can forward requests. Changing the model or server address leaves earlier images out of the next request. Earlier text, including text extracted from files, can still be included. Start a new chat to leave the conversation behind. To retry a failed photo request, switch back to the original model and server.
+**Local Chat.** Check the model and the full server address under **Chat destination** before sending a photo. A server on this computer can forward requests. Changing the model or server address leaves earlier images out of the next request. Earlier text, including text extracted from files, can still be included. Start a new chat to leave the conversation behind.
+
+**Retry a message.** If a local server fails to answer a message without attachments, you can switch to an installed built-in model in **Local → Models**. Return to Chat, check the model named above **Ask Again**, then choose **Ask Again**. Your unsent draft stays in place. For a message with a file or photo, return to the original model and server before retrying.
 
 ### Windows and Linux 0.10.7-beta.1
 

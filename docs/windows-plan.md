@@ -399,7 +399,7 @@ For host-side debugging, the standalone `verify_hyperv_boot` Cargo example in `w
 
 ### Windows beta updates
 
-In **General → Windows updates**, select **Check for updates**, then **Install and restart**. The Windows app checks its own beta feed on request, and also at launch and once a day after while **Check automatically** is on (off by default, command 92); a check never installs anything. Tauri verifies the downloaded installer and the version bound to its signature before handing it to Windows.
+In **Settings → Preferences → Windows updates**, select **Check for updates**. Checks require **Cloud allowed** and use a direct HTTPS connection. Turning on **Check automatically** adds a check at launch and once a day. You still choose **Install and restart**. Tauri verifies the installer and the version bound to its signature before handing it to Windows.
 
 For a release, Authenticode-sign and timestamp the final setup file first. On the release Mac, run `uv run windows/scripts/sign-update.py --tag <windows-release-tag> --output <staged-feed.json> <final-setup.exe>` on those exact bytes. The optional MSI can be passed alongside the setup. This writes detached signatures and the feed, including installer hashes. The Windows update signing identity is stored in the release Mac's login Keychain, service `sh.regents.cloak.windows.updates`, account `release`. Back up that identity through the release owner's secure backup process. Its public key is in the Tauri configuration.
 
