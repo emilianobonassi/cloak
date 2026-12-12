@@ -887,7 +887,7 @@ struct TaskmarketView: View {
                                     Button("Build LoRA Dataset & RAM Plan") { Task { await store.prepareLoraFlywheel(category: cand.category, baseModel: cand.topBaseModel) } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
                                 }
                                 if cand.promotedAdapter != nil {
-                                    Button("Rollback to Base") { Task { await store.rollbackSpecialistAdapter(category: cand.category) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                                    Button("Roll Back Specialist") { Task { await store.rollbackSpecialistAdapter(category: cand.category) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                                 }
                             }
                         }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))

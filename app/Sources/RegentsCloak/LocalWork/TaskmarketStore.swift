@@ -811,15 +811,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func rollbackSpecialistAdapter(category: String) async {
-        let dir = dataDir
-        await runFFI { () -> TMSnapshot in
+        await updateAndRefresh { dir in
             struct P: Encodable { let dataDir, category: String }
             struct R: Decodable { let rolledBack: Bool }
-            let _: R = try CloakFFI.invoke("taskmarket.rollback_specialist_adapter", params: P(dataDir: dir, category: category))
-            return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-        } onSuccess: {
-            applySnapshot($0)
-            notice = "Rolled back \(category) to pinned base model."
+            let result: R = try CloakFFI.invoke("taskmarket.rollback_specialist_adapter", params: P(dataDir: dir, category: category))
+            return result.rolledBack ? "Rolled back the specialist for \(category)." : "No specialist was rolled back for \(category)."
         }
     }
     func recordDeadEnd() async {
@@ -838,15 +834,26 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func dismissScoutAlert(_ alertID: String) async {
-        let dir = dataDir
-        await runFFI { () -> TMSnapshot in
+        await updateAndRefresh { dir in
             struct P: Encodable { let dataDir, alertId: String }
             struct R: Decodable { let dismissed: Bool }
-            let _: R = try CloakFFI.invoke("taskmarket.dismiss_scout_alert", params: P(dataDir: dir, alertId: alertID))
-            return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-        } onSuccess: {
-            applySnapshot($0)
-            notice = "Dismissed scout alert."
+            let result: R = try CloakFFI.invoke("taskmarket.dismiss_scout_alert", params: P(dataDir: dir, alertId: alertID))
+            return result.dismissed ? "Dismissed scout alert." : "No scout alert was dismissed."
+        }
+    }
+    private func updateAndRefresh(_ update: @escaping @Sendable (String) throws -> String) async {
+        let dir = dataDir
+        notice = nil
+        await runFFI {
+            let message = try update(dir)
+            let snapshot = Result { try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot }
+            return (message, snapshot)
+        } onSuccess: { message, snapshot in
+            notice = message
+            switch snapshot {
+            case .success(let state): applySnapshot(state)
+            case .failure(let error): errorText = "Couldn’t refresh Taskmarket. \(error.localizedDescription)"
+            }
         }
     }
     func copyEconomyAutoModelID() {
