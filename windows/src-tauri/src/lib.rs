@@ -1757,9 +1757,15 @@ rt_cmds! { async
     };
 }
 
+camel_struct!(@de struct ChatSubmission {
+    #[serde(flatten)]
+    turn: ChatTurnRequest,
+    local_server_url: Option<String>,
+});
+
 #[tauri::command]
-async fn send_chat_turn(request: ChatTurnRequest, on_reply: Channel<String>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<ChatTurnResponse, AppError> {
-    let (turn, (stop, stopped)) = (request.turn_id, watch::channel(false));
+async fn send_chat_turn(request: ChatSubmission, on_reply: Channel<String>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<ChatTurnResponse, AppError> {
+    let (turn, (stop, stopped)) = (request.turn.turn_id, watch::channel(false));
     lock_state(&runtime.chat_turns)?.insert(turn, stop);
     let response = answer_chat_turn(request, &on_reply, stopped, &app, &runtime).await;
     lock_state(&runtime.chat_turns)?.remove(&turn);
@@ -1776,7 +1782,7 @@ async fn unless_stopped<T>(stopped: &watch::Receiver<bool>, work: impl Future<Ou
 }
 
 tauri_rt_cmd!(review_chat_turn(request: ChatTurnRequest) -> ChatTurnReviewDto, |rt| {
-    if request.route == DoorRoute::Local { return Err(AppError::InvalidInput("Local AI requests stay on this PC.".into())); }
+    if request.route == DoorRoute::Local { return Err(AppError::InvalidInput("Request review is only available for cloud chats.".into())); }
     let cfg = rt.door_state.config();
     let turn = prepare_turn(&request, &cfg, rt).await?;
     if blocks_before_send(&request, cfg.firewall_snapshot.block_secrets, turn.scrub.secret_count) {
@@ -1805,7 +1811,7 @@ async fn prepare_turn<'r>(request: &'r ChatTurnRequest, cfg: &CloakConfig, runti
     let written: &'r str = if !trimmed.is_empty() { trimmed } else if has_local_img { "Describe what you see in the attached image." } else { return Err(AppError::InvalidInput("Prompt cannot be empty.".into())); };
     if let Some(refusal) = cfg.security_profile().route_refusal(request.route) { return Err(AppError::SecurityProfileBlocked(refusal)); }
     let prompt = sent_text(request.route, written, &request.wording, cfg.firewall_snapshot.rewrite_mode, cfg.security_profile())?;
-    if !attachments_stay_local(request) { return Err(AppError::InvalidInput("Attached files stay on this PC. Use them in a Local AI chat.".into())); }
+    if !attachments_stay_local(request) { return Err(AppError::InvalidInput("Attachments require a Local AI chat.".into())); }
     if request.route == DoorRoute::Local { validate_local_image_limits(&request.attachments)?; }
     if request.route.uses_spend_ledger() && runtime.door_state.spend_snapshot().corruption.is_some() {
         return Err(AppError::SecurityProfileBlocked("Paid cloud requests stay blocked until you reset the ledger in Apps & Firewall.".into()));
@@ -2302,8 +2308,9 @@ fn authorize_chat_spend(rt: &CloakRuntime, cfg: &CloakConfig, req: &ChatTurnRequ
 }
 
 async fn answer_chat_turn(
-    mut request: ChatTurnRequest, on_reply: &Channel<String>, stopped: watch::Receiver<bool>, app: &AppHandle, runtime: &Arc<CloakRuntime>,
+    submission: ChatSubmission, on_reply: &Channel<String>, stopped: watch::Receiver<bool>, app: &AppHandle, runtime: &Arc<CloakRuntime>,
 ) -> Result<ChatTurnResponse, AppError> {
+    let ChatSubmission { turn: mut request, local_server_url } = submission;
     let cfg = runtime.door_state.config();
     let mut turn = prepare_turn(&request, &cfg, runtime).await?;
     let mut citations = (!turn.rag_hits.is_empty()).then(|| turn.rag_hits.iter().map(RagCitationDto::from).collect::<Vec<_>>());
@@ -2352,6 +2359,12 @@ async fn answer_chat_turn(
     if request.route == DoorRoute::Local {
         let scrub = turn.scrub;
         let needs_vision = sent_images(&request.attachments).next().is_some() || turn.history.iter().any(|m| sent_images(&m.attachments).next().is_some());
+        if needs_vision && local_server_url != cfg.local_server_url {
+            return Ok(ChatTurnResponse {
+                id: turn_id, route: DoorRoute::Local, model: request.model, timestamp: now, failure: Some(ChatTurnFailure::NotSent),
+                reply: "The selected server changed. Select the original server and ask again.".into(), ..Default::default()
+            });
+        }
         if needs_vision && cfg.local_server_url.is_none() {
             let st = runtime.managed_llama.status();
             if st.running && !st.has_vision_mmproj && let Some(mid) = st.model_id.as_deref()
@@ -2363,8 +2376,15 @@ async fn answer_chat_turn(
         let LocalReply { reply, model: used_model, mut guarantees, failure, stopped: local_stopped } =
             unless_stopped(&stopped, dispatch_local_loopback(runtime, &cfg, &request.model, &messages, scrub.secret_count, |p| { let _ = on_reply.send(p.into()); })).await.unwrap_or_else(|| LocalReply::stopped(&request.model));
         append_context_chips(&mut guarantees, 0, citations.as_deref());
-        let summary = match (local_stopped, failure) { (true, _) => "Stopped before Local AI finished", (false, None) => "Answered locally on this PC · $0.00", (false, Some(_)) => "Local AI did not answer" };
-        runtime.record_ui_activity(make_chat_activity(&turn_id, &now, DoorRoute::Local, &used_model, "allowed", 0, 0, Vec::new(), 0, summary.into(), guarantees.join(" · "), None, "Answered on this PC. Nothing left this PC.".into()));
+        let summary = match (local_stopped, failure) { (true, _) => "Stopped before Local AI finished", (false, None) => "Local AI answered · $0.00", (false, Some(_)) => "Local AI did not answer" };
+        let (destination, preview) = match (failure, cfg.local_server_url.is_some()) {
+            (Some(ChatTurnFailure::NotSent), _) => ("None", "Nothing was sent."),
+            (_, true) => ("Local server", "Processing location unverified. The server may have forwarded the request."),
+            (_, false) => ("This PC", STAYED_LOCAL),
+        };
+        let mut activity = make_chat_activity(&turn_id, &now, DoorRoute::Local, &used_model, "allowed", 0, 0, Vec::new(), 0, summary.into(), guarantees.join(" · "), None, preview.into());
+        activity.destination_host = destination.into();
+        runtime.record_ui_activity(activity);
         emit_snapshot(app, runtime);
         return Ok(ChatTurnResponse { id: turn_id, route: DoorRoute::Local, model: used_model, reply, failure, stopped: local_stopped, secrets_detected: scrub.secret_count as u32, secret_kinds: scrub.secret_kinds, guarantees, timestamp: now, citations, ..Default::default() });
     }
@@ -2456,7 +2476,7 @@ fn transport_chip(via_tor: bool) -> &'static str { if via_tor { "Over Tor" } els
 
 struct LocalReply { reply: String, model: String, guarantees: Vec<String>, failure: Option<ChatTurnFailure>, stopped: bool }
 impl LocalReply {
-    fn stopped(model: &str) -> Self { Self { reply: String::new(), model: model.into(), guarantees: vec![STAYED_LOCAL.into(), "$0.00".into()], failure: Some(ChatTurnFailure::MayHaveSent), stopped: true } }
+    fn stopped(model: &str) -> Self { Self { reply: String::new(), model: model.into(), guarantees: vec!["Stopped".into(), "$0.00".into()], failure: Some(ChatTurnFailure::MayHaveSent), stopped: true } }
 }
 
 fn extract_assistant_text(bytes: &[u8]) -> Option<String> { serde_json::from_slice::<Value>(bytes).ok()?.get("choices")?.as_array()?.first()?.get("message")?.get("content")?.as_str().map(str::to_string) }
@@ -2490,7 +2510,7 @@ fn validate_local_image_limits(attachments: &[ChatAttachment]) -> Result<(), App
 }
 fn with_attachments(content: &str, attachments: &[ChatAttachment]) -> String {
     let files: Vec<String> = attachments.iter().filter(|f| !f.text.is_empty()).map(|f| format!("### {}{}\n{}", f.name, if f.truncated { " (truncated)" } else { "" }, f.text)).collect();
-    if files.is_empty() { content.into() } else { format!("[Local Context — stays strictly on this PC; use when relevant to answer the user's request]\n## Attached Local Files\n{}\n[/Local Context]\n\nUser message:\n{content}", files.join("\n\n")) }
+    if files.is_empty() { content.into() } else { format!("[Local Context — use when relevant to answer the user's request]\n## Attached Local Files\n{}\n[/Local Context]\n\nUser message:\n{content}", files.join("\n\n")) }
 }
 fn local_message_content(content: &str, attachments: &[ChatAttachment]) -> Value {
     let (text, images): (_, Vec<_>) = (with_attachments(content, attachments), sent_images(attachments).collect());
@@ -2545,13 +2565,14 @@ async fn dispatch_local_loopback(runtime: &CloakRuntime, cfg: &CloakConfig, requ
             HeavyLeaseGuard::acquire(Arc::clone(&runtime.memory_governor), cloak_core::HeavyModelKind::LocalChat, mid, est)
         });
         let body = serde_json::to_vec(&local_request_body(&model, messages, cfg.response_effort, built_in)).unwrap_or_default();
-        let guarantees = vec![STAYED_LOCAL.into(), kind.clone(), "$0.00".into()];
+        let location = if built_in { STAYED_LOCAL } else { "Location unverified" };
+        let guarantees = vec![location.into(), kind.clone(), "$0.00".into()];
         return match client.stream_chat_completions(&body, on_text).await {
             Ok(text) => {
                 let ans = Some(text).filter(|t| !t.trim().is_empty());
-                LocalReply { failure: ans.is_none().then_some(ChatTurnFailure::MayHaveSent), reply: ans.unwrap_or_else(|| "The model on this PC sent an empty reply. Try again.".into()), model, guarantees, stopped: false }
+                LocalReply { failure: ans.is_none().then_some(ChatTurnFailure::MayHaveSent), reply: ans.unwrap_or_else(|| "The model returned an empty reply. Try again.".into()), model, guarantees, stopped: false }
             }
-            Err(err) => { session_log::note("model", format!("{kind} could not answer: {err:?}")); LocalReply { reply: "The model on this PC couldn't answer. Try again, or check it in Local Models.".into(), model, guarantees, failure: Some(ChatTurnFailure::MayHaveSent), stopped: false } }
+            Err(err) => { session_log::note("model", format!("{kind} could not answer: {err:?}")); LocalReply { reply: "The model couldn't answer. Try again, or check it in Local Models.".into(), model, guarantees, failure: Some(ChatTurnFailure::MayHaveSent), stopped: false } }
         };
     }
     let secret_note = match local_secret_count { 0 => String::new(), 1 => " The secret Cloak found stayed on this PC.".into(), n => format!(" The {n} secrets Cloak found stayed on this PC.") };

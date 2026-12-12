@@ -73,7 +73,7 @@ interface ChatDraft { text: string; files: ChatAttachment[]; notice: string | nu
 const EMPTY_DRAFT: ChatDraft = { text: "", files: [], notice: null };
 
 const WINDOW_STEP = 40, ROUTE_OFF = "Off under Allowed connections in Settings.", STARTS_FRESH = "The agent won't remember the earlier tasks here.";
-const CLOUD_DROP_NOTICE = "Attachments stay on this PC. Drop files in a Local AI chat, or paste a reviewed text excerpt here.";
+const CLOUD_DROP_NOTICE = "Drop files in a Local AI chat, or paste a reviewed text excerpt here.";
 const EFFORT_ICONS: Record<ResponseEffort, typeof Zap> = { low: Zap, medium: Gauge, high: Brain };
 const VISION_HINTS = ["vision", "-vl", "vl:", "llava", "gemma-3", "gemma3", "qwen3.5", "qwen3.8", "qwen4", "inkling"];
 const PRESETS: ReadonlyArray<{ preset: SmartPrivatePreset; label: string; Icon: typeof Zap }> = [{ preset: "coding", label: "Coding", Icon: CodeXml }, { preset: "reasoning", label: "Reasoning", Icon: Brain }, { preset: "fast", label: "Quick", Icon: Zap }];
@@ -122,9 +122,16 @@ const isTokenRoute = (r: DoorRoute) => r === "venice" || r === "surplus" || r ==
 const hasAgent = (r: DoorRoute): r is "zkapi" | "tempo" | "venice" => r === "zkapi" || r === "tempo" || r === "venice";
 const filesForModel = (files: ChatAttachment[], withImages: boolean): ChatAttachment[] => files.flatMap((f) => (withImages || f.kind !== "image" ? [f] : f.text ? [{ ...f, imageDataBase64: null, imageMimeType: null }] : []));
 const heldFiles = (msg: ChatMessage, withImages: boolean): ChatAttachment[] => filesForModel((msg.attachments ?? []).flatMap((f) => { const k = heldAttachment(f.id); return k ? [k] : []; }), withImages);
-const earlierMessages = (messages: ChatMessage[], withImages: boolean): ChatHistoryMessage[] => messages.flatMap((msg, i): ChatHistoryMessage[] => { const reply = messages[i + 1]; return msg.role === "user" && reply?.role === "assistant" && !reply.blocked && !reply.failure ? [{ role: "user", content: msg.text, reworded: msg.reworded ?? null, attachments: heldFiles(msg, withImages) }, { role: "assistant", content: reply.text, reworded: null, attachments: [] }] : []; });
+// Keep retry destinations on questions and actual photo recipients on successful replies, in memory only.
+const localRecipients = new WeakMap<ChatMessage, string | null>();
+const earlierMessages = (messages: ChatMessage[], model?: string, server?: string | null): ChatHistoryMessage[] => messages.flatMap((msg, i): ChatHistoryMessage[] => {
+  const reply = messages[i + 1];
+  if (msg.role !== "user" || reply?.role !== "assistant" || reply.blocked || reply.failure) return [];
+  const photos = msg.model === model && reply.model === model && localRecipients.get(reply) === server;
+  return [{ role: "user", content: msg.text, reworded: msg.reworded ?? null, attachments: heldFiles(msg, photos) }, { role: "assistant", content: reply.text, reworded: null, attachments: [] }];
+});
 const retryLabel = (route: DoorRoute, f: ChatTurnFailure) => (route === "local" ? "Ask Again" : f === "mayHaveSent" ? "Send Again" : "Retry");
-const sentLine = (route: DoorRoute, f: ChatTurnFailure) => (route === "local" ? "Nothing left this PC." : f === "notSent" ? "Nothing was sent." : `Your message may have reached ${DOOR_ROUTE_META[route].label}. Sending again may be charged twice.`);
+const sentLine = (route: DoorRoute, f: ChatTurnFailure) => (f === "notSent" ? "Nothing was sent." : route === "local" ? "The model may have received your message." : `Your message may have reached ${DOOR_ROUTE_META[route].label}. Sending again may be charged twice.`);
 const starterPromptsFor = (p: CloakPlatform) => [
   { label: "Ask local notes", prompt: `Summarize how ${secretBackingName(p)} and .cloakvault backups protect keys in my local notes.` },
   { label: "Test Privacy Shield secret block", prompt: "Check why this deploy failed with key sk-proj-test99887766554433221100 and email dev@acme-labs.example" },
@@ -148,7 +155,7 @@ const EffortMenu = ({ effort, onChange }: { effort: ResponseEffort; onChange: (e
   return <span className="relative inline-flex items-center"><Icon aria-hidden="true" className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-sec" /><select aria-label="Response effort" title={`Response effort: ${RESPONSE_EFFORT_META[effort].detail}`} value={effort} onChange={(e) => onChange(e.target.value as ResponseEffort)} className="appearance-none rounded-full border border-hairline bg-subtle py-1 pl-7 pr-2.5 text-[11.5px] font-medium text-sec cursor-pointer transition-colors hover:bg-hover">{(Object.keys(RESPONSE_EFFORT_META) as ResponseEffort[]).map((v) => <option key={v} value={v}>{RESPONSE_EFFORT_META[v].title}</option>)}</select></span>;
 };
 
-const FailedReply = memo(function FailedReply({ msg, failure, newest, busy, onRetry, onDismiss, onShowSent }: { msg: ChatMessage; failure: ChatFailure; newest: boolean; busy: boolean; onRetry: (f: ChatFailure) => void; onDismiss: () => void; onShowSent: () => void }) {
+const FailedReply = memo(function FailedReply({ msg, failure, newest, retryHint, busy, onRetry, onDismiss, onShowSent }: { msg: ChatMessage; failure: ChatFailure; newest: boolean; retryHint?: string; busy: boolean; onRetry: (f: ChatFailure) => void; onDismiss: () => void; onShowSent: () => void }) {
   const charged = msg.route !== "local" && failure.kind === "mayHaveSent", headerLabel = `${DOOR_ROUTE_META[msg.route].label} · ${msg.model}`;
   return (
     <article aria-label={failure.stopped ? "Stopped request" : "Failed request"} className="me-2 sm:me-6 rounded-[9px] bg-warn-bg p-3.5 space-y-2" style={{ border: msg.nearSignature ? signatureBorder(msg.nearSignature) : "1px solid var(--status-amber-border)" }}>
@@ -157,10 +164,11 @@ const FailedReply = memo(function FailedReply({ msg, failure, newest, busy, onRe
         <div className="flex items-center gap-1.5">{msg.sentRequest && <SentButton onClick={onShowSent} />}<StatusPill tone={msg.neuralPiiBlocked ? "red" : "amber"} icon={<TriangleAlert aria-hidden="true" className="h-3 w-3" />}>{msg.neuralPiiBlocked ? "Firewall · Unavailable" : failure.stopped ? "Stopped" : "Not answered"}</StatusPill></div>
       </div>
       {msg.text && <AnswerText text={msg.text} />}{msg.nearSignature && <SignatureLine signature={msg.nearSignature} />}
-      <p className="text-[12px] text-sec">{sentLine(msg.route, failure.kind)}</p>
+      <p className="text-[12px] text-sec"><bdi>{sentLine(msg.route, failure.kind)}</bdi></p>
+      {newest && retryHint && <p className="text-[12px] [overflow-wrap:anywhere]" dir="auto">{retryHint}</p>}
       <div className="flex flex-wrap gap-2">
         {newest && msg.neuralPiiBlocked && <button type="button" className="cloak-btn-primary" disabled={busy} title="Send this single turn with regex and Private words masking only." onClick={() => onRetry({ ...failure, resend: { ...failure.resend, allowDegradedNeural: true } })}>Send Regex-Only</button>}
-        {newest && <button type="button" className={msg.neuralPiiBlocked ? "cloak-btn-secondary" : "cloak-btn-primary"} disabled={busy} title={charged ? "The last request may already have reached the provider. Sending again can incur another charge." : undefined} onClick={() => onRetry(failure)}>{retryLabel(msg.route, failure.kind)}</button>}
+        {newest && <button type="button" className={msg.neuralPiiBlocked ? "cloak-btn-secondary" : "cloak-btn-primary"} disabled={busy || !!retryHint} title={charged ? "The last request may already have reached the provider. Sending again can incur another charge." : undefined} onClick={() => onRetry(failure)}>{retryLabel(msg.route, failure.kind)}</button>}
         <button type="button" className="cloak-btn-secondary" onClick={onDismiss}>Dismiss</button>
       </div>
     </article>
@@ -171,6 +179,9 @@ const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueC
   msg: ChatMessage; index: number; canContinueCloud: boolean; reading: boolean; onTryCloud: (i: number) => void; onShowSent: (turnId: string | null) => void; onToggleRead: (id: string, text: string) => void; onAnnounce: (m: string) => void;
 }) {
   const [openCits, setOpenCits] = useState<Record<number, boolean>>({});
+  const labels = msg.route === "local" && msg.guarantees?.includes("Local server")
+    ? msg.guarantees.map((label) => label === "Stayed on this PC" ? "Location unverified" : label)
+    : msg.guarantees;
   const headerLabel = msg.role === "user" ? "You" : `${DOOR_ROUTE_META[msg.route].label} · ${msg.model}`;
   return (
     <article aria-label={msg.role === "user" ? "Your message" : "Assistant reply"} className={`rounded-[9px] p-3.5 space-y-2 border [content-visibility:auto] [contain-intrinsic-size:auto_120px] ${msg.role === "user" ? "ms-4 sm:ms-10" : "me-2 sm:me-6"} ${msg.blocked ? "bg-err-bg border-err-border" : msg.role === "user" ? "bg-subtle border-strong" : "bg-card border-hairline"}`} style={!msg.blocked && msg.role === "assistant" && msg.nearSignature ? { border: signatureBorder(msg.nearSignature) } : undefined}>
@@ -178,11 +189,11 @@ const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueC
         <span className="min-w-0 truncate font-semibold" title={headerLabel}>{headerLabel}</span>
         {msg.role === "assistant" && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {msg.route === "local" && !msg.blocked && canContinueCloud && <button type="button" title="Open a linked cloud chat and review the exact outgoing request before sending. Local files and notes stay on this PC." onClick={() => onTryCloud(index)} className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-sec cursor-pointer transition-colors hover:bg-active"><Cloud aria-hidden="true" className="h-3 w-3" />Try a cloud model…</button>}
+            {msg.route === "local" && !msg.blocked && canContinueCloud && <button type="button" title="Open a linked cloud chat and review the exact outgoing request before sending. Local files and notes aren't attached to the cloud chat." onClick={() => onTryCloud(index)} className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-sec cursor-pointer transition-colors hover:bg-active"><Cloud aria-hidden="true" className="h-3 w-3" />Try a cloud model…</button>}
             {msg.sentRequest && <SentButton onClick={() => onShowSent(msg.sentRequest?.turnId ?? null)} />}
             {msg.restoredCount !== undefined && msg.restoredCount > 0 && <span className="inline-flex items-center gap-1 font-medium text-muted" title={`Cloak restored ${plural(msg.restoredCount, "recognized placeholder", "recognized placeholders")} on this PC in this reply.`}><Undo2 aria-hidden="true" className="h-3 w-3" />Names restored</span>}
             {!msg.blocked && <ReadAloudButton reading={reading} onClick={() => onToggleRead(msg.id, msg.text)} />}
-            {msg.blocked ? <StatusPill tone="red" icon={<ShieldAlert aria-hidden="true" className="h-3 w-3" />}>Blocked before send</StatusPill> : msg.degradedPrivacyReason ? <StatusPill tone="amber" icon={<TriangleAlert aria-hidden="true" className="h-3 w-3" />}>Regex-only</StatusPill> : <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>{msg.route === "local" ? "On-device" : "Scrubbed"}</StatusPill>}
+            {msg.blocked ? <StatusPill tone="red" icon={<ShieldAlert aria-hidden="true" className="h-3 w-3" />}>Blocked before send</StatusPill> : msg.degradedPrivacyReason ? <StatusPill tone="amber" icon={<TriangleAlert aria-hidden="true" className="h-3 w-3" />}>Regex-only</StatusPill> : msg.route !== "local" && <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>Scrubbed</StatusPill>}
             {msg.costMicroUsd !== undefined && msg.costMicroUsd > 0 && <span className="tabular-nums text-muted">{formatMicroUsd(msg.costMicroUsd)}</span>}
             {msg.tokens && <TokenMark tokens={msg.tokens} />}
           </div>
@@ -199,7 +210,7 @@ const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueC
           {msg.citations.map((cit, ci) => openCits[ci] ? <SubtlePanel key={`s-${ci}`} className="py-2 text-[12px] space-y-1"><p className="font-mono-cloak text-[11px] font-semibold text-muted [overflow-wrap:anywhere]">{cit.relativePath} · {cit.citation}</p><p className="text-sec [overflow-wrap:anywhere]">{cit.snippet}</p></SubtlePanel> : null)}
         </div>
       )}
-      {msg.guarantees && msg.guarantees.length > 0 && <CollapsiblePills items={msg.guarantees} limit={4} className="flex flex-wrap gap-1.5 pt-1" pillClassName="max-w-[220px] truncate rounded-full bg-hover px-2 py-0.5 text-[11px] text-sec" />}
+      {labels && labels.length > 0 && <CollapsiblePills items={labels} limit={4} className="flex flex-wrap gap-1.5 pt-1" pillClassName="max-w-[220px] truncate rounded-full bg-hover px-2 py-0.5 text-[11px] text-sec" />}
     </article>
   );
 });
@@ -299,7 +310,7 @@ export function ChatView({
   const chatModes = useMemo(() => {
     const ok = (r: DoorRoute) => routeAllowedInProfile(r, state.securityProfile), zkapiSupported = state.platform !== "linux" && phase3Status?.zkapiSupported !== false;
     return [
-      { route: "local" as DoorRoute, label: "Local AI", enabled: true, tooltip: "Answered on this PC, for free." },
+      { route: "local" as DoorRoute, label: "Local AI", enabled: true, tooltip: "Use the built-in model or your selected server." },
       { route: "near" as DoorRoute, label: "NEAR TEE", enabled: ok("near"), tooltip: ok("near") ? "NEAR's sealed hardware, encrypted end to end." : ROUTE_OFF },
       ...(credentialsStatus?.configuredProviders?.includes("phala") ? [{ route: "phala" as DoorRoute, label: "Phala", enabled: ok("phala"), tooltip: ok("phala") ? "Phala's checked hardware. Phala promises not to keep your messages." : ROUTE_OFF }] : []),
       { route: "venice" as DoorRoute, label: "Direct Venice", enabled: ok("venice"), tooltip: ok("venice") ? "Venice, which keeps nothing you send." : ROUTE_OFF },
@@ -342,7 +353,7 @@ export function ChatView({
     const kept = offered.filter((m) => m.recommended || m.hardwareRecommended || m.installed || m.hasPartials || m.downloadedBytes > 0 || downloading.has(m.id) || (managed?.running && managed.modelId === m.id) || (catalogMemGb != null && catalogMemGb >= 32 && m.id === "qwen4-35b-a3b-ud-q3"));
     const rows: ModelChoice[] = [
       ...(kept.length ? kept : offered).map((m) => { const detail = [m.installed ? "Ready" : downloading.has(m.id) ? "Downloading…" : "Download needed", ...(m.hasVisionMmproj ? ["Vision"] : []), ...(m.capabilities.includes("Coding tools") ? ["Tools"] : [])].join(" · "); return { key: `builtin::${m.id}`, label: `${m.name} · ${detail}`, detail, model: m.name, builtInId: m.id, effort: m.capabilities.includes("Thinking depth") }; }),
-      ...localServers.flatMap((srv) => srv.models.map((m) => ({ key: `local::${srv.baseUrl}::${m}`, label: localModelName(m), detail: srv.baseUrl, model: m, serverBaseUrl: srv.baseUrl, effort: srv.effortModels.includes(m) }))),
+      ...localServers.flatMap((srv) => srv.models.map((m) => ({ key: `local::${srv.baseUrl}::${m}`, label: `${m} · ${srv.baseUrl}`, detail: srv.baseUrl, model: m, serverBaseUrl: srv.baseUrl, effort: srv.effortModels.includes(m) }))),
     ];
     return { rows, red: [], status: rows.length ? null : "Cloak couldn't find any models on this PC.", note: null };
   }, [route, looking, managed, builtIns, catalogMemGb, downloading, localServers, lists, nearFailed, state.veniceAllTiers, surplusFilter]);
@@ -355,7 +366,10 @@ export function ChatView({
 
   const startingModel = (r: DoorRoute) => (r === "local" ? state.defaultModel : CLOUD_ROUTES[r].defaultModel(lists, state.chatModels[r], state.veniceAllTiers));
   const activeModel = chatModel ?? startingModel(route), continueOptions: ContinueOption[] = chatModes.flatMap((m) => (m.route !== "local" && m.enabled ? [{ route: m.route, model: startingModel(m.route) }] : []));
-  const shownChoices = [...picker.rows, ...picker.red], activeChoice: ModelChoice | null = !activeModel ? null : (shownChoices.find((c) => c.model === activeModel) ?? { key: `active::${activeModel}`, label: route === "local" ? localModelName(activeModel) : activeModel, detail: "", model: activeModel });
+  const server = route === "local" ? state.localServerUrl : null;
+  const shownChoices = [...picker.rows, ...picker.red];
+  const activeChoice: ModelChoice | null = !activeModel ? null : (shownChoices.find((c) => c.model === activeModel && (c.serverBaseUrl ?? null) === server)
+    ?? { key: `active::${activeModel}`, label: server ? `${activeModel} · ${server}` : route === "local" ? localModelName(activeModel) : activeModel, detail: server ?? "", model: activeModel });
   const unlistedChoice = activeChoice && !shownChoices.includes(activeChoice) ? activeChoice : null, modelStop = route === "local" && state.localServerUrl === null ? (managed?.stop ?? null) : null;
 
   const openNewChat = (nextRoute: DoorRoute) => { if (!history.busy) { history.newChat(); setPickedRoute(nextRoute); } };
@@ -460,16 +474,16 @@ export function ChatView({
     const shield = { label: "Privacy Shield", value: fw.blockSecrets ? (fw.maskEntities ? "Blocks secrets, replaces details" : "Blocks secrets") : "Secret blocking off", ok: fw.blockSecrets };
     const rewording = agentChat ? [] : [{ label: "Rewording", value: neverReword ? "Off, sent as written" : reviewsRewrites ? `Rewritten on this ${deviceNoun(state.platform)}, you check it` : `Rewritten on this ${deviceNoun(state.platform)}`, ok: !neverReword }];
     const cap = { label: "Daily cap", value: state.spendPolicy.enabled ? `${formatMicroUsd(state.spendSnapshot.spentTodayMicroUsd)} / ${formatMicroUsd(state.spendPolicy.dailyLimitMicroUsd)}` : "Spend cap off", ok: state.spendPolicy.enabled };
-    if (route === "local") { const srv = localServers.find((s) => s.active); return [...proj, { label: "Network", value: "Nothing leaves this PC", ok: true }, { label: "Engine", value: `${srv ? srv.kind : "Built-in model"} on this PC`, ok: true }, { label: "Library", value: ragFolders.length && useRag ? `On (${plural(ragFolders.length, "folder", "folders")})` : ragFolders.length ? "Off for this message" : "No folders added", ok: true }, { label: "Cost", value: "$0.00", ok: true }]; }
+    if (route === "local") return [...proj, { label: "Network", value: server ? "The server may forward requests." : "Nothing leaves this PC", ok: !server }, { label: server ? "Server" : "Engine", value: server ?? "Built-in model on this PC", ok: !server }, { label: "Library", value: ragFolders.length && useRag ? `On (${plural(ragFolders.length, "folder", "folders")})` : ragFolders.length ? "Off for this message" : "No folders added", ok: true }, { label: server ? "Cloak fee" : "Cost", value: "$0.00", ok: true }];
     if (route === "zkapi") return [...proj, { label: "Tier", value: "Private Cloud · Unlinkable ZK / Tor", ok: true }, { label: "Isolation", value: sealedVmIsolationDetail(state.platform), ok: true }, { label: "Anonymity", value: "One-time key, Tor and Cover Traffic always on", ok: true }, ...rewording, shield, { label: "Payments", value: sealedVmPaymentDiskLabel(state.platform), ok: true }];
     if (route === "near") return [...proj, { label: "Tier", value: "Private Cloud · Hardware TEE (E2EE)", ok: true }, { label: "Hardware", value: fw.nearRequireSignature ? "Verified, signed replies required" : "Verified", ok: true }, { label: "Transport", value: fw.nearTor ? "Over Tor" : "Direct connection", ok: true }, shield, cap];
     if (route === "phala") return [...proj, { label: "Tier", value: "Private Cloud · Verified TEE", ok: true }, { label: "Hardware", value: "Gateway checked, signed receipts", ok: true }, { label: "Transport", value: fw.tokenTor ? "Over Tor" : "Direct connection", ok: fw.tokenTor }, ...rewording, shield, cap];
     if (isTokenRoute(route)) return [...proj, { label: "Tier", value: "Private Cloud · Zero-retention", ok: true }, { label: "Provider", value: route === "tempo" ? "Boundless, paid per prompt in USDC.e" : route === "surplus" ? `Surplus Intelligence · ${state.surplusRequireZdr !== false ? "ZDR enforced" : "standard"}` : "Venice, zero retention", ok: true }, { label: "Transport", value: fw.tokenTor ? "Over Tor" : "Direct connection", ok: fw.tokenTor }, ...rewording, shield, cap];
     return [...proj, { label: "Tier", value: "Standard Cloud (API key — remote provider sees scrubbed text)", ok: false }, { label: "Provider", value: SUGGESTED_PROVIDER[route], ok: true }, { label: "Transport", value: route === "prime_inference" && state.primeTor ? "Over Tor" : "Direct HTTPS", ok: route === "prime_inference" && Boolean(state.primeTor) }, shield, cap];
-  }, [route, state, localServers, ragFolders.length, useRag, activeProject, agentChat, neverReword, reviewsRewrites]);
+  }, [route, state, server, ragFolders.length, useRag, activeProject, agentChat, neverReword, reviewsRewrites]);
 
-  const turnRequest = (chatId: string, resend: ChatResend, before: ChatMessage[], turnId: string, continued: boolean, reviewed?: string): ChatTurnRequest => ({
-    ...resend, attachments: resend.route === "local" ? filesForModel(resend.attachments, activeSupportsVision) : resend.attachments, turnId, chatId, history: earlierMessages(before, activeSupportsVision), useRag: ragFolders.length > 0 ? useRag : false, continued, reviewed,
+  const turnRequest = (chatId: string, resend: ChatResend, before: ChatMessage[], turnId: string, continued: boolean, reviewed?: string): ChatTurnRequest & { localServerUrl?: string } => ({
+    ...resend, localServerUrl: server ?? undefined, turnId, chatId, history: earlierMessages(before, activeSupportsVision ? resend.model : undefined, server), useRag: ragFolders.length > 0 ? useRag : false, continued, reviewed,
   });
   const startChosenModel = async (model: string): Promise<ModelStop | null> => {
     const [status, catalog] = await Promise.all([cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]), builtIn = catalog.models.find((m) => m.name === model) ?? catalog.models.find((m) => m.recommended);
@@ -494,6 +508,7 @@ export function ChatView({
   const ask = async (chatId: string, resend: ChatResend, question: ChatMessage, before: ChatMessage[], fresh: boolean, continued: boolean, reviewed?: string) => {
     const turnId = crypto.randomUUID(), turn = history.beginTurn(chatId, turnId, resend.route, resend.model);
     const failAns = (text: string, stopped: boolean) => turn.answer({ id: crypto.randomUUID(), role: "assistant", text, route: resend.route, model: resend.model, failure: { kind: "notSent", stopped, question, resend } });
+    if (fresh && resend.route === "local") localRecipients.set(question, server);
     setError(null); if (fresh) turn.show(question);
     try {
       const modelStopped = resend.route === "local" && state.localServerUrl === null ? await startChosenModel(resend.model) : null;
@@ -511,6 +526,7 @@ export function ChatView({
         surplusReceipt: resp.surplusReceipt ?? undefined, usageReceipt: resp.usageReceipt ?? undefined, phalaReceipt: resp.phalaReceipt ?? undefined, phalaProof: resp.phalaProof ?? undefined, attestationSummary: resp.attestationSummary, citations: resp.citations,
         guarantees: resp.guarantees, failure: resp.failure ? { kind: resp.failure, stopped: resp.stopped, question, resend } : undefined,
       };
+      if (resp.route === "local" && !resp.blocked && !resp.failure && !resp.stopped && resend.attachments.some((f) => f.imageDataBase64)) localRecipients.set(reply, server);
       turn.answer(reply);
       if (!resp.blocked && !resp.failure) onReplyArrived(chatId, reply);
       if (!resp.blocked) { await turn.save(question); if (!resp.failure) await turn.save(reply); }
@@ -573,11 +589,11 @@ export function ChatView({
   };
   const draftTurn = (box: NonNullable<ReturnType<typeof boxDraft>>, model: string): DraftTurn => {
     const pays = route === "venice" ? venicePays : undefined;
-    return { question: { id: crypto.randomUUID(), role: "user", text: box.text, route, model, pays, attachments: box.files.length ? box.files.map(holdAttachment) : undefined }, resend: { route, model, prompt: box.prompt, wording: { kind: "asWritten" }, allowScrubAndSend: box.allowScrubAndSend, attachments: box.files, pays } };
+    return { question: { id: crypto.randomUUID(), role: "user", text: box.text, route, model, pays, attachments: box.files.length ? box.files.map(holdAttachment) : undefined }, resend: { route, model, prompt: box.prompt, wording: { kind: "asWritten" }, allowScrubAndSend: box.allowScrubAndSend, attachments: textOnly ? filesForModel(box.files, false) : box.files, pays } };
   };
   const asNewChat = <T extends DraftTurn>(t: T): T => { const pays = t.resend.route === "venice" ? state.venicePays : undefined; return { ...t, question: { ...t.question, pays }, resend: { ...t.resend, pays } }; };
   const askDraft = (chatId: string, fresh: boolean, draft: DraftTurn, reviewed?: string) => { const t = fresh ? asNewChat(draft) : draft, now = history.current(chatId); if (now) void ask(chatId, t.resend, t.question, now.messages, true, now.continuedFrom !== null, fresh ? undefined : reviewed); };
-  const send = (to: DoorRoute, go: (chatId: string, fresh: boolean) => void) => { const from = messages.at(-1)?.route, turns = earlierMessages(messages, false).length / 2; if (from !== undefined && from !== to && turns > 0) setSwitching({ to, from, turns, go }); else go(chat.id, false); };
+  const send = (to: DoorRoute, go: (chatId: string, fresh: boolean) => void) => { const from = messages.at(-1)?.route, turns = earlierMessages(messages).length / 2; if (from !== undefined && from !== to && turns > 0) setSwitching({ to, from, turns, go }); else go(chat.id, false); };
   const closeSwitch = useCallback(() => setSwitching(null), []), switchTo = switching ? DOOR_ROUTE_META[switching.to].shortLabel : "", switchFrom = switching ? DOOR_ROUTE_META[switching.from].shortLabel : "";
 
   const rewordIn = async (chatId: string, to: DoorRoute, original: string, again: boolean): Promise<RewordOutcomeDto> => {
@@ -628,6 +644,12 @@ export function ChatView({
   useEffect(() => { onChatOpened(); }, [chat.id]);
   const giveBack = useEffectEvent(() => { const stop = history.current(chat.id)?.stop, back = stop?.back; if (stop && back) { history.reword(chat.id, { stop: { ...stop, back: null } }); putInBox(chat.id, back); } });
   useEffect(() => { giveBack(); }, [chat.id, chat.stop]);
+  const retryHint = ({ question, resend }: ChatFailure) => {
+    if (resend.route !== "local") return;
+    const original = localRecipients.get(question);
+    if (original !== server || resend.model !== activeModel) return `To ask again, select ${resend.model} on ${original ?? "the built-in engine"}.`;
+    if (textOnly && resend.attachments.some((f) => f.imageDataBase64)) return "Restore photo support for this model to ask again.";
+  };
   const retry = async (failedId: string, failure: ChatFailure) => { history.dismiss(chat.id, failedId); await ask(chat.id, failure.resend, failure.question, messages.filter((m) => m.id !== failedId), false, chat.continuedFrom !== null); };
   const handleToggleRead = useCallback((id: string, text: string) => { toggleReading(id, text).catch((err) => setError({ chat: chat.id, text: errText(err) })); }, [chat.id]);
 
@@ -687,19 +709,19 @@ export function ChatView({
               {route === "surplus" && <input type="search" aria-label="Filter Surplus models" value={surplusFilter} onChange={(e) => setSurplusFilter(e.target.value)} placeholder="Search models…" className="cloak-input w-full max-w-[150px] min-w-0 py-1 text-[11.5px]" />}
             </div>
             {state.securityProfile === "privateCloud" && <button type="button" aria-haspopup="dialog" onClick={() => { setSuggesting(true); setSuggestions(null); cloakIpc.smartPrivateSuggestions().then(setSuggestions, (e: unknown) => { setSuggesting(false); fail(e); }); }} className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium leading-snug text-sec cursor-pointer hover:underline"><Sparkles aria-hidden="true" className="h-3 w-3" />Suggestions</button>}
-            {(() => { const hint = starting !== null ? `Starting ${starting}…` : chatModel !== undefined ? `Choosing a different model starts a new chat with ${DOOR_ROUTE_META[route].label}.` : (activeChoice?.detail ?? ""); return <p id="chat-model-hint" title={hint || undefined} className="min-w-0 truncate text-right text-[11.5px] leading-snug text-muted">{hint}</p>; })()}
+            {(() => { const hint = starting !== null ? `Starting ${starting}…` : chatModel !== undefined ? `Choosing a different model starts a new chat with ${DOOR_ROUTE_META[route].label}.` : server ? "This server may forward requests." : (activeChoice?.detail ?? ""); return <p id="chat-model-hint" title={hint || undefined} dir="auto" className="min-w-0 text-right text-[11.5px] leading-snug text-muted">{hint}</p>; })()}
           </div>
         </header>
 
-        <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-y-auto overscroll-contain @3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1">
-          <div className="flex min-h-0 min-w-0 flex-col gap-3">
-            <div className="cloak-card flex-1 overflow-y-auto overscroll-contain p-4" aria-label="Conversation transcript">
+        <div className="grid min-h-0 flex-1 grid-rows-[1fr_auto] gap-4 overflow-y-auto overscroll-contain @3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1">
+          <div className="flex min-w-0 flex-col gap-3 @3xl:min-h-0">
+            <div className="cloak-card flex-1 overflow-y-auto overscroll-contain p-4 @max-3xl:min-h-32 @max-3xl:[contain:size]" aria-label="Conversation transcript">
               <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3">
               {chat.continuedFrom && <AlertBanner tone="info" icon={<GitBranch aria-hidden="true" className="h-3.5 w-3.5" />} title={<span className="[overflow-wrap:anywhere]">Continued from local chat “{chat.continuedFrom.title}”</span>} actions={history.chats.some((c) => c.id === chat.continuedFrom?.id) ? <button type="button" className="cloak-btn-secondary shrink-0 text-[11.5px]" onClick={() => chat.continuedFrom && history.select(chat.continuedFrom.id)}>Open Local Chat</button> : undefined}><p className="text-sec">Local files, local notes and earlier local turns were not copied.</p></AlertBanner>}
               {!chatStarted ? (
                 <div className="flex flex-col items-center justify-start pt-5 pb-6 text-center space-y-4">
                   <CloakTileLogo size={40} />
-                  <div className="space-y-1 max-w-md"><h1 className="text-[17px] font-semibold tracking-tight">Private Chat · {DOOR_ROUTE_META[route].label}</h1><p className="text-[12.5px] text-sec">{route === "local" ? `Local on this ${deviceNoun(state.platform)}.` : `Privacy Shield checks every message on this ${deviceNoun(state.platform)} before it is sent.`}</p></div>
+                  <div className="space-y-1 max-w-md"><h1 className="text-[17px] font-semibold tracking-tight">{server ? "Chat" : "Private Chat"} · {DOOR_ROUTE_META[route].label}</h1><p dir="auto" className="text-[12.5px] text-sec">{route === "local" ? server ? "Cloak cannot verify where this server processes messages." : `Local on this ${deviceNoun(state.platform)}.` : `Privacy Shield checks every message on this ${deviceNoun(state.platform)} before it is sent.`}</p></div>
                   {onboardingModel ? (() => {
                     const live = dlProgress[onboardingModel.id], busyDl = downloading.has(onboardingModel.id);
                     const done = live?.downloadedBytes ?? onboardingModel.downloadedBytes, total = live?.totalBytes || onboardingModel.totalBytes;
@@ -745,7 +767,7 @@ export function ChatView({
                 <>
                   {hiddenCount > 0 && <div className="flex justify-center"><button type="button" onClick={() => setVisibleLimit((n) => n + WINDOW_STEP)} className="cloak-btn-secondary text-[11.5px]">Show earlier messages ({formatInt(hiddenCount)} hidden)</button></div>}
                   {agentChat ? windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; if (msg.role !== "user") return null; const next = messages[i + 1], reply = next?.role === "assistant" ? next : null, newest = i === lastTask; return <TaskCard key={msg.id} task={msg} reply={reply} running={newest && reply === null && chat.pending?.steps ? chat.pending : null} newest={newest} block={runBlock} busy={busy} onStop={stopTurn} answerTools={reply && <ReadAloudButton reading={readingId === reply.id} onClick={() => handleToggleRead(reply.id, reply.text)} />} onRunAgain={() => { if (hasAgent(msg.route)) void runAgain(msg.route, msg.model, msg.text); }} />; })
-                    : windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; return msg.failure ? <FailedReply key={msg.id} msg={msg} failure={msg.failure} newest={i === messages.length - 1} busy={busy} onRetry={(f) => void retry(msg.id, f)} onDismiss={() => history.dismiss(chat.id, msg.id)} onShowSent={() => setSentFor(msg.sentRequest?.turnId ?? null)} /> : <ChatMessageCard key={msg.id} msg={msg} index={i} canContinueCloud={continueOptions.length > 0} reading={readingId === msg.id} onTryCloud={tryCloud} onShowSent={setSentFor} onToggleRead={handleToggleRead} onAnnounce={onAnnounce} />; })}
+                    : windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; return msg.failure ? <FailedReply key={msg.id} msg={msg} failure={msg.failure} retryHint={retryHint(msg.failure)} newest={i === messages.length - 1} busy={busy} onRetry={(f) => void retry(msg.id, f)} onDismiss={() => history.dismiss(chat.id, msg.id)} onShowSent={() => setSentFor(msg.sentRequest?.turnId ?? null)} /> : <ChatMessageCard key={msg.id} msg={msg} index={i} canContinueCloud={continueOptions.length > 0} reading={readingId === msg.id} onTryCloud={tryCloud} onShowSent={setSentFor} onToggleRead={handleToggleRead} onAnnounce={onAnnounce} />; })}
                   {chat.pending && !chat.pending.steps && deferredPendingText !== "" && <article aria-label="Assistant reply" aria-busy="true" className="me-2 sm:me-6 rounded-[9px] border border-hairline bg-card p-3.5 space-y-2"><div className="min-w-0 truncate text-[11.5px] font-semibold" title={`${DOOR_ROUTE_META[chat.pending.route].label} · ${chat.pending.model}`}>{DOOR_ROUTE_META[chat.pending.route].label} · {chat.pending.model}</div><AnswerText text={deferredPendingText} /></article>}
                   {chat.pending && !chat.pending.steps && <PendingTurnRow key={chat.pending.turnId} pending={chat.pending} cloakStarted={cloakStart?.started ?? null} onShowSent={() => setSentFor(chat.pending?.turnId ?? null)} />}
                   {chat.rewording && !chat.rewording.again && <article aria-label="Your message" aria-busy="true" className="ms-4 sm:ms-10 rounded-[9px] border border-strong bg-subtle p-3.5 space-y-2"><div className="text-[11.5px] font-semibold">You</div><Pane title="Original"><MessageText text={chat.rewording.original} /></Pane><RewritingRow started={chat.rewording.started} onCancel={() => cancelRewrite(chat.rewording?.id)} /></article>}
@@ -786,12 +808,12 @@ export function ChatView({
               {dropping && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[10px]" style={{ background: "color-mix(in srgb, var(--bg-card) 85%, transparent)" }}><span className="inline-flex items-center gap-1.5 rounded-full border border-strong bg-card px-3 py-1 text-[12px] font-medium"><Paperclip aria-hidden="true" className="h-3.5 w-3.5" />Drop files to attach</span></div>}
               <AttachmentChips files={draftFiles.map((f) => ({ ...f, file: f }))} onRemove={(name) => setDraftFor(chat.id, (d) => ({ ...d, files: d.files.filter((x) => x.name !== name) }))} />
               {stoppedBuiltIn && starting === null && <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px] text-sec"><span><strong>{stoppedBuiltIn.name}</strong> is installed on this PC and stopped. Cloak starts it automatically when you send, or start it now.</span><button type="button" onClick={() => void handleModelChange(`builtin::${stoppedBuiltIn.id}`)} className="cloak-btn-secondary shrink-0 text-[11.5px]">Start model</button></SubtlePanel>}
-              {visionBlocked && <AlertBanner tone="warn" role="status" actions={<>{installedVisionBuiltIn && <button type="button" onClick={() => void handleModelChange(`builtin::${installedVisionBuiltIn.id}`)} className="cloak-btn-primary text-[11.5px]">Switch to {installedVisionBuiltIn.name.split(" (")[0]}</button>}<button type="button" onClick={onOpenLocalModels} className="cloak-btn-secondary text-[11.5px]">Models…</button></>}><span><strong>{localModelName(activeModel)}</strong> can’t see photos, and Cloak found no text in one you attached. Switch to a Vision model to send it.</span></AlertBanner>}
-              {photoTextOnly && <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px] text-muted"><span><strong className="text-ink">{localModelName(activeModel)}</strong> gets the text Cloak read in your photos, not the pictures.</span><button type="button" onClick={() => installedVisionBuiltIn ? void handleModelChange(`builtin::${installedVisionBuiltIn.id}`) : onOpenLocalModels()} className="cloak-btn-secondary shrink-0 text-[11.5px]">{installedVisionBuiltIn ? `Use ${installedVisionBuiltIn.name.split(" (")[0]}` : "Models…"}</button></SubtlePanel>}
+              {visionBlocked && <AlertBanner tone="warn" role="status" actions={<>{installedVisionBuiltIn && <button type="button" onClick={() => void handleModelChange(`builtin::${installedVisionBuiltIn.id}`)} className="cloak-btn-primary text-[11.5px]">Switch to {installedVisionBuiltIn.name.split(" (")[0]}</button>}<button type="button" onClick={onOpenLocalModels} className="cloak-btn-secondary text-[11.5px]">Models…</button></>}><span><strong>{server ? activeModel : localModelName(activeModel)}</strong> can’t see photos, and Cloak found no text in one you attached. Switch to a Vision model to send it.</span></AlertBanner>}
+              {photoTextOnly && <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px] text-muted"><span><strong className="text-ink">{server ? activeModel : localModelName(activeModel)}</strong> gets the text Cloak read in your photos, not the pictures.</span><button type="button" onClick={() => installedVisionBuiltIn ? void handleModelChange(`builtin::${installedVisionBuiltIn.id}`) : onOpenLocalModels()} className="cloak-btn-secondary shrink-0 text-[11.5px]">{installedVisionBuiltIn ? `Use ${installedVisionBuiltIn.name.split(" (")[0]}` : "Models…"}</button></SubtlePanel>}
               {(dictating || transcribing) && <div role="status" className="cloak-tone-ok flex items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-[12px] text-ok"><span className="font-medium">{dictating ? "Listening offline on this PC…" : "Transcribing locally…"}</span>{dictating && <button type="button" onClick={() => void toggleDictation()} className="cloak-btn-secondary text-[11.5px]">Finish</button>}</div>}
               {draftNotice !== null && <AlertBanner tone="warn" role="status" actions={<DismissX onClick={() => setDraftFor(chat.id, (d) => ({ ...d, notice: null }))} />}><span>{draftNotice}</span></AlertBanner>}
               <label htmlFor="chat-composer" className="sr-only">{agentChat ? "Task" : "Message prompt"}</label>
-              <textarea dir="auto" id="chat-composer" ref={composerRef} rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void (agentChat ? submitTask() : sendTurn(false)); } }} placeholder={agentChat ? "Give the agent a task… (Ctrl+Enter to run)" : route === "local" ? "Ask anything locally on this PC… (Ctrl+Enter to send)" : `Message ${DOOR_ROUTE_META[route].label} behind Cloak Privacy Shield… (Ctrl+Enter to send)`} className="cloak-input w-full resize-none" />
+              <textarea dir="auto" id="chat-composer" ref={composerRef} rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void (agentChat ? submitTask() : sendTurn(false)); } }} placeholder={agentChat ? "Give the agent a task… (Ctrl+Enter to run)" : server ? "Message the selected server… (Ctrl+Enter to send)" : route === "local" ? "Ask anything locally on this PC… (Ctrl+Enter to send)" : `Message ${DOOR_ROUTE_META[route].label} behind Cloak Privacy Shield… (Ctrl+Enter to send)`} className="cloak-input w-full resize-none" />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   {!chatStarted && state.platform !== "linux" && hasAgent(route) && <button type="button" role="switch" aria-checked={history.agentOn} title="Runs multi-step tasks inside the Sealed VM on this PC, paid the same way as this chat." onClick={() => history.setAgentOn(!history.agentOn)} className={`inline-flex items-center gap-1.5 rounded-full border bg-subtle px-2.5 py-1 text-[11.5px] font-medium text-ink cursor-pointer transition-colors hover:bg-hover ${history.agentOn ? "border-ok-border" : "border-hairline"}`}><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${history.agentOn ? "bg-ok" : "border border-muted"}`} /><Hammer aria-hidden="true" className="h-3.5 w-3.5" />Agent</button>}
@@ -799,7 +821,7 @@ export function ChatView({
                   {route === "local" && activeChoice?.effort && <EffortMenu effort={state.responseEffort} onChange={(e) => void onUpdateSettings({ responseEffort: e })} />}
                   {route === "local" && <button type="button" onClick={async () => { try { await attachFiles(await pickAttachmentFiles()); } catch (e) { fail(e); } }} title="Attach text, PDF, DOCX, ODT, RTF, photo, audio or video files (or drop them here)." className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11.5px] font-medium text-sec cursor-pointer hover:bg-hover"><Paperclip aria-hidden="true" className="h-3.5 w-3.5" />{attachingRecordings > 0 ? "Transcribing…" : attaching > 0 ? "Reading…" : "Attach"}</button>}
                   <button type="button" disabled={sending || transcribing} aria-pressed={dictating} aria-label={dictating ? "Stop dictating" : "Dictate offline"} title="Dictate offline on this PC (Ctrl+Shift+D)" onClick={() => void toggleDictation()} className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-hover disabled:opacity-45 ${dictating ? "bg-err-bg border-err-border text-err" : "bg-subtle border-hairline text-sec"}`}>{dictating ? <Square aria-hidden="true" className="h-3.5 w-3.5" /> : <Mic aria-hidden="true" className="h-3.5 w-3.5" />}{dictating ? "Stop" : transcribing ? "…" : "Dictate"}</button>
-                  {!agentChat && ragFolders.length > 0 && chat.continuedFrom === null && <button type="button" aria-pressed={useRag} onClick={() => setUseRag((v) => !v)} title="Add matching passages from your Library folders. They stay on this PC." className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors ${useRag ? "bg-ok-bg border-ok-border text-ok" : "bg-subtle border-hairline text-sec"}`}><BookOpen aria-hidden="true" className="h-3.5 w-3.5" /><span>Local notes ({formatInt(ragFolders.length)})</span></button>}
+                  {!agentChat && ragFolders.length > 0 && chat.continuedFrom === null && <button type="button" aria-pressed={useRag} onClick={() => setUseRag((v) => !v)} title="Add matching passages from your Library folders. They are included in the request." className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors ${useRag ? "bg-ok-bg border-ok-border text-ok" : "bg-subtle border-hairline text-sec"}`}><BookOpen aria-hidden="true" className="h-3.5 w-3.5" /><span>Local notes ({formatInt(ragFolders.length)})</span></button>}
                   {!agentChat && torRule !== null && <PrivacyToggle label="Tor" on={torOn} busy={torOn && phase3Status?.torState === "bootstrapping"} tip={torTip} icon={<Waypoints aria-hidden="true" className="h-3.5 w-3.5" />} onToggle={() => void onUpdateRule({ [torRule]: !torOn })} />}
                   {route === "zkapi" && <PrivacyToggle label="Cover Traffic" on tip="Cover Traffic is always on for zkAPI. The Sealed VM visits random public pages over Tor, so your timing is hard to read." icon={<AudioWaveform aria-hidden="true" className="h-3.5 w-3.5" />} />}
                 </div>
@@ -816,10 +838,10 @@ export function ChatView({
             </form>
           </div>
 
-          <aside aria-label="Active privacy guarantees" className="cloak-card flex min-w-0 flex-col justify-between p-4 space-y-4 self-start">
+          <aside aria-label={server ? "Chat destination" : "Active privacy guarantees"} className="cloak-card flex min-w-0 flex-col justify-between p-4 space-y-4 self-start">
             <div className="min-w-0 space-y-3">
-              <div className="flex items-center justify-between gap-2"><h2 className="text-[13px] font-semibold tracking-tight">Active Guarantees</h2><Lock aria-hidden="true" className="h-3.5 w-3.5 text-ok" /></div>
-              <ul className="space-y-2.5">{guarantees.map((item) => <li key={item.label} className="cloak-subtle min-w-0 p-2.5 space-y-0.5"><div className="flex items-center gap-1.5 text-[11px] font-medium text-muted"><CheckCircle2 aria-hidden="true" className={`h-3 w-3 shrink-0 ${item.ok ? "text-ok" : "text-warn"}`} /><span>{item.label}</span></div><p className="text-[12px] font-medium pl-4.5 [overflow-wrap:anywhere]">{item.value}</p></li>)}</ul>
+              <div className="flex items-center justify-between gap-2"><h2 className="text-[13px] font-semibold tracking-tight">{server ? "Chat destination" : "Active Guarantees"}</h2>{server ? <TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 text-warn" /> : <Lock aria-hidden="true" className="h-3.5 w-3.5 text-ok" />}</div>
+              <ul className="space-y-2.5">{guarantees.map((item) => <li key={item.label} className="cloak-subtle min-w-0 p-2.5 space-y-0.5"><div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">{server && !item.ok ? <TriangleAlert aria-hidden="true" className="h-3 w-3 shrink-0 text-warn" /> : <CheckCircle2 aria-hidden="true" className={`h-3 w-3 shrink-0 ${item.ok ? "text-ok" : "text-warn"}`} />}<span>{item.label}</span></div><p className="text-[12px] font-medium pl-4.5 [overflow-wrap:anywhere]"><bdi>{item.value}</bdi></p></li>)}</ul>
             </div>
             {isLocalProfile ? <SubtlePanel className="p-2.5 space-y-2 text-[11.5px]"><p className="text-sec">Cloud routes are locked off by <strong>Local PC only</strong>.</p><button type="button" onClick={onOpenGeneral} className="cloak-btn-secondary w-full">Change in Settings</button></SubtlePanel>
               : !cloakRunning && <SubtlePanel className="p-2.5 space-y-2 text-[11.5px]"><p className="min-h-16 leading-snug text-sec">{cloudStop ? waitingWords(cloudStop.part, cloudStop.stop) : "Cloak isn't running. It starts when you send over Tor."}</p>{cloudStop?.stop.startAgain ? <button type="button" disabled={startingAgain} onClick={() => { setStartingAgain(true); void onStartAgain(cloudStop.part).finally(() => setStartingAgain(false)); }} className="cloak-btn-secondary inline-flex w-full items-center justify-center gap-1.5"><Play aria-hidden="true" className="h-3 w-3" />{startingAgain ? "Starting…" : "Start Again"}</button> : <button type="button" onClick={() => onOpenPrivateCloud()} className="cloak-btn-secondary w-full">Open Cloud AI</button>}</SubtlePanel>}
