@@ -1,6 +1,6 @@
 # Regents Cloak Shielded Wallet — Privacy & Security Model
 
-This document states exactly what Cloak's Shielded Wallet (`CLOAK_SHIELDED_WALLET_DEV`) protects, what it relies on, what it **does not** protect against, and what has vs. has not been verified live.
+This guide explains how Cloak protects wallet data, which components ship with the Mac app and which checks are still pending.
 
 ---
 
@@ -8,7 +8,8 @@ This document states exactly what Cloak's Shielded Wallet (`CLOAK_SHIELDED_WALLE
 
 - **Protocol:** RAILGUN v2 shielded pools (Groth16 proofs over BN254) on Ethereum (`1`: `0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9`), Arbitrum (`42161`: `0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9`), Polygon (`137`: `0x19b620929f97b7b990801496c3b361ca5def8c71`), Sepolia (`11155111`: `0xeCFCf3b4eC647c4Ca6D49108b311b7a7C9543fea`), and local Anvil test chains (`31337`), plus cross-chain swap/bridge destinations on Base (`8453`), Tempo (`4217`), and Arc (`5042`).
 - **Rust client engine:** Built on [`ethereum/kohaku-rs`](https://github.com/ethereum/kohaku-rs) pinned to commit `a1936eb6dfe7ec505f9c939a2a789da79883ac12` (`kohaku-railgun`, `kohaku-railgun-poi`, `kohaku-railgun-sync`).
-- **Audit honesty:** While the RAILGUN v2 smart contracts have public audits, **`kohaku-rs` and Cloak's `cloak-wallet` engine have not completed an independent third-party security audit.** The Shielded Wallet remains gated behind `CLOAK_SHIELDED_WALLET_DEV` (`Cloak Dev.app`) and is completely stripped from production `Cloak.app` builds (`-DDARKBLOOM`).
+- **Mac distribution.** Cloak 0.10.10 (919) includes the EVM wallet helper and Tor. The development testchain helper is excluded. Privacy Pools v2 and Zcash use separate runtime downloads. Zcash is limited to testnet.
+- **Audit status.** Public audits of the RAILGUN contracts do not cover Cloak’s wallet integration. Independent review of the client, funded Sepolia and Base exercises and physical Ledger and Trezor checks are still pending.
 
 ---
 
