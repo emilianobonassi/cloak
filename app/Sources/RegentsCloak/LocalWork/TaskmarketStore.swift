@@ -419,6 +419,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let dir = dataDir, capBps = snap?.config.workerMarginCapBps ?? 5000
         Task.detached(priority: .utility) { try? CloakFFI.registerTaskMarginBudget(dataDir: dir, taskID: taskID, rewardMicroUSD: reward, marginCapBps: capBps, harnessID: harnessID) }
     }
+    private enum PreparedWork: Sendable {
+        case chat(Conversation)
+        case harness(DetectedCodingTool, HarnessLaunchPlanDTO)
+    }
+
     func startWork(taskID: String, rawJSON: String?, tool: DetectedCodingTool?) async {
         notice = nil
         let json: String
@@ -430,55 +435,74 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             json = brief
         }
         let dir = dataDir, port = settings.doorPort, chainID = snap?.config.chainId
-        await runFFI { () -> (TMIsolatedWorkspace, HarnessLaunchPlanDTO?) in
+        let request = UUID()
+        if tool == nil { detailRequest = request }
+        defer { if detailRequest == request { detailRequest = nil } }
+        let highlighted = highlightedTasks.first { $0.id == taskID && $0.rawJSON == json }?.summary.briefSafety
+        await runFFI { () -> (TMIsolatedWorkspace, PreparedWork) in
             let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
             let task = root?["task"] as? [String: Any] ?? root
             let id = (task?["id"] ?? task?["taskId"] ?? task?["task_id"]) as? String
             let description = (task?["description"] ?? task?["prompt"] ?? task?["brief"]) as? String
             let network = task?["chainId"] ?? task?["chain_id"]
             let taskChain = network as? UInt64 ?? (network as? String).flatMap(UInt64.init)
-            guard taskID != "unknown", id == taskID, TaskmarketHelpers.nonEmpty(description ?? "") != nil,
+            guard let task, taskID != "unknown", id == taskID, let description, TaskmarketHelpers.nonEmpty(description) != nil,
                   let chainID, taskChain == chainID else {
                 throw CloakFFIError(code: "wrong_brief", message: "Couldn’t confirm this task on the active network. Refresh the list or check the link.")
             }
             struct Request: Encodable { let dataDir: String; let rawTask: CloakFFIRawValue }
             let request = Request(dataDir: dir, rawTask: CloakFFIRawValue(json))
             let ws: TMIsolatedWorkspace = try CloakFFI.invoke("taskmarket.create_isolated_workspace", params: request)
-            guard let tool else { return (ws, nil) }
+            guard let tool else {
+                struct Review: Decodable { let briefSafety: TMBriefSafety }
+                let safety = try highlighted ?? JSONDecoder().decode(Review.self, from: Data(json.utf8)).briefSafety
+                let draft = try TaskmarketHelpers.chatDraft(task, id: taskID, chainID: chainID, description: description, safety: safety)
+                return (ws, .chat(draft))
+            }
             do {
                 let plan = try CloakFFI.buildHarnessLaunchPlan(toolID: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskID: ws.taskId, doorPort: port)
-                return (ws, plan)
+                return (ws, .harness(tool, plan))
             } catch {
                 throw CloakFFIError(code: "launch_plan_failed", message: "Couldn’t prepare the launch for \(tool.name). Open TASK_BRIEF.md in the prepared workspace.\n\(ws.workspacePath)")
             }
-        } onSuccess: { ws, plan in
+        } onSuccess: { ws, prepared in
+            if tool == nil && (detailRequest != request || activeChainID != chainID) { return }
             registerMarginBudgetIfKnown(taskID: ws.taskId, harnessID: tool?.id ?? "cloak-chat")
-            activeSheet = nil
-            guard let tool, let plan else {
-                notice = "Prepared isolated workspace at \(ws.workspacePath)."
-                AppDelegate.current?.openLocalChatWithDraft(ws.promptSeed)
-                return
-            }
-            var message = "Workspace ready at \(ws.workspacePath)\n"
-            if plan.mode == "guiFolder" {
-                let wsURL = URL(fileURLWithPath: ws.workspacePath, isDirectory: true)
-                let appURL = URL(fileURLWithPath: tool.path)
-                if FileManager.default.fileExists(atPath: tool.path) {
-                    NSWorkspace.shared.open([wsURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
-                    message += "Asked macOS to open the workspace in \(tool.name). "
-                } else {
-                    NSWorkspace.shared.activateFileViewerSelecting([wsURL])
-                    message += "Couldn’t find \(tool.name). Asked Finder to show the workspace. "
+            switch prepared {
+            case .chat(let conversation):
+                guard let app = AppDelegate.current, app.conversations.isOpen else {
+                    errorText = "Workspace ready at \(ws.workspacePath). Open Chat, then try again."
+                    return
                 }
-                message += Clipboard.copy(plan.clipboardPrompt ?? ws.promptSeed)
-                    ? "Prompt copied." : "Couldn’t copy the prompt. Open TASK_BRIEF.md in the workspace."
-            } else {
-                message += Clipboard.copy(plan.shellCommand)
-                    ? "Copied the \(tool.name) launch command. Cloak didn’t run it."
-                    : "Couldn’t copy the \(tool.name) launch command. Open TASK_BRIEF.md in the workspace."
+                activeSheet = nil
+                notice = "Workspace ready at \(ws.workspacePath). Review the Taskmarket draft in Local Chat."
+                app.openTaskmarketDraft(conversation)
+            case .harness(let tool, let plan):
+                activeSheet = nil
+                launch(tool, plan: plan, workspace: ws)
             }
-            notice = message
         }
+    }
+    private func launch(_ tool: DetectedCodingTool, plan: HarnessLaunchPlanDTO, workspace ws: TMIsolatedWorkspace) {
+        var message = "Workspace ready at \(ws.workspacePath)\n"
+        if plan.mode == "guiFolder" {
+            let wsURL = URL(fileURLWithPath: ws.workspacePath, isDirectory: true)
+            let appURL = URL(fileURLWithPath: tool.path)
+            if FileManager.default.fileExists(atPath: tool.path) {
+                NSWorkspace.shared.open([wsURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                message += "Asked macOS to open the workspace in \(tool.name). "
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([wsURL])
+                message += "Couldn’t find \(tool.name). Asked Finder to show the workspace. "
+            }
+            message += Clipboard.copy(plan.clipboardPrompt ?? ws.promptSeed)
+                ? "Prompt copied." : "Couldn’t copy the prompt. Open TASK_BRIEF.md in the workspace."
+        } else {
+            message += Clipboard.copy(plan.shellCommand)
+                ? "Copied the \(tool.name) launch command. Cloak didn’t run it."
+                : "Couldn’t copy the \(tool.name) launch command. Open TASK_BRIEF.md in the workspace."
+        }
+        notice = message
     }
     func compileCleanRoomBrief() async {
         let brief = postDescription.trimmingCharacters(in: .whitespacesAndNewlines)
