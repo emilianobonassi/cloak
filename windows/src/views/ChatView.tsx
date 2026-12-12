@@ -261,7 +261,9 @@ export function ChatView({
   const loads = useRef(new Map<CloudRoute, Promise<ModelLists[CloudRoute]>>()), [managed, setManaged] = useState<ManagedLlamaStatusDto | null>(null), [builtIns, setBuiltIns] = useState<GgufModelStatusDto[]>([]), [catalogMemGb, setCatalogMemGb] = useState<number | null>(null), [downloading, setDownloading] = useState<ReadonlySet<string>>(() => new Set()), [dlProgress, setDlProgress] = useState<Record<string, ModelDownloadProgressEvent>>({});
   const [looking, setLooking] = useState(false), lookGen = useRef(0), [deleting, setDeleting] = useState<string | null>(null), [focusAfterDelete, setFocusAfterDelete] = useState<{ chat: string | null } | null>(null);
   const [sentFor, setSentFor] = useState<string | null>(null), [review, setReview] = useState<{ chatId: string; of: "box" | "unsent"; ready: ReadyReview; stale: boolean } | null>(null), [reviewBusy, setReviewBusy] = useState(false);
-  const [continuing, setContinuing] = useState<ContinueSource | null>(null), reviewChat = useRef<string | null>(null), reviewSeqRef = useRef(0), activeChatIdRef = useRef(chat.id), [modelFocus, setModelFocus] = useState(0), [preview, setPreview] = useState<ScrubPreviewResult | null>(null), [error, setError] = useState<{ chat: string; text: string } | null>(null);
+  const activeProject = state.projectProfiles.find((p) => p.id === state.activeProjectId);
+  const maskInput = useMemo(() => ({ text: prompt.trim(), mask: state.firewallSnapshot.maskEntities }), [chat.id, prompt, state.firewallSnapshot.maskEntities, state.privateWords, state.activeProjectId, activeProject?.privateTerms]);
+  const [continuing, setContinuing] = useState<ContinueSource | null>(null), reviewChat = useRef<string | null>(null), reviewSeqRef = useRef(0), activeChatIdRef = useRef(chat.id), [modelFocus, setModelFocus] = useState(0), [masked, setPreview] = useState<{ input: typeof maskInput; result: ScrubPreviewResult } | null>(null), [error, setError] = useState<{ chat: string; text: string } | null>(null);
   activeChatIdRef.current = chat.id;
   const endRef = useRef<HTMLDivElement | null>(null), modelSelectRef = useRef<HTMLSelectElement | null>(null), composerRef = useRef<HTMLTextAreaElement | null>(null), composerFormRef = useRef<HTMLFormElement | null>(null), wasAnswering = useRef(false), onScreen = useRef(false), readingId = useReading();
   const setPrompt = (text: string, target = route, id?: string) => (id ? history.current(id) : chat)?.draft.update((d) => ({ ...d, text, route: target }));
@@ -370,13 +372,10 @@ export function ChatView({
   const onRanChanged = useEffectEvent(() => { if (isLocalProfile) return; const id = chat.id; cloakIpc.ranAgentChats().then((ids) => setRanChats(new Set(ids)), (e: unknown) => fail(e, id)); });
   useEffect(() => { onRanChanged(); }, [isLocalProfile, chat.id, answering, vmRunning]);
 
-  const openedRequest = useRef<ChatOpenRequest | null>(null), lastComposeHandled = useRef<{ text: string; source?: "taskmarket"; at: number } | null>(null);
+  const openedRequest = useRef<ChatOpenRequest | null>(null);
   const onOpenRequest = useEffectEvent((req: ChatOpenRequest) => {
     if (openedRequest.current === req) return; openedRequest.current = req;
     if (req.kind === "compose") {
-      const now = performance.now(), prev = lastComposeHandled.current;
-      if (prev && prev.source === req.source && prev.text === req.text && now - prev.at < 600) { onOpenRequestHandled(); return; }
-      lastComposeHandled.current = { text: req.text, source: req.source, at: now };
       history.setAgentOn(false); const opened = history.newChat(req.source); if (req.route) setPickedRoute(req.route);
       if (opened) setPrompt(req.text, req.route ?? pickedRoute, opened);
       requestAnimationFrame(() => composerRef.current?.focus());
@@ -438,7 +437,7 @@ export function ChatView({
   };
 
   const useRag = !taskmarket && history.includeNotes;
-  const activeProject = taskmarket ? null : state.projectProfiles.find((p) => p.id === state.activeProjectId) ?? null, deferredPendingText = useDeferredValue(chat.pending && !chat.pending.steps ? chat.pending.text : "");
+  const deferredPendingText = useDeferredValue(chat.pending && !chat.pending.steps ? chat.pending.text : "");
   const nearTraceTurns = useMemo(() => (route === "near" ? extractNearTraceTurns(chat) : []), [route, chat]), chatTraceExported = exportedTraceIds.has(chat.id.toLowerCase());
   const handleToggleChatTrace = async () => {
     setTraceBusy(true);
@@ -452,15 +451,16 @@ export function ChatView({
 
   useEffect(() => { setError((p) => (p && p.chat === chat.id ? null : p)); }, [route, chat.id]);
   useEffect(() => {
-    const trimmed = prompt.trim(); if (!trimmed) { setPreview(null); return; }
+    if (!maskInput.text) { setPreview(null); return; }
     let active = true;
-    const t = window.setTimeout(() => { void cloakIpc.scrubPreview(trimmed, state.firewallSnapshot.maskEntities).then((r) => { if (active) setPreview(r); }).catch(() => { if (active) setPreview(null); }); }, 120);
+    const t = window.setTimeout(() => { void cloakIpc.scrubPreview(maskInput.text, maskInput.mask).then((result) => { if (active) setPreview({ input: maskInput, result }); }).catch(() => { if (active) setPreview(null); }); }, 120);
     return () => { active = false; window.clearTimeout(t); };
-  }, [prompt, state.firewallSnapshot.maskEntities, state.privateWords]);
+  }, [maskInput]);
+  const preview = masked?.input === maskInput ? masked.result : null;
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [chat.id, messages.length, sending, chat.pending?.text, chat.pending?.steps?.length, chat.rewording !== null, chat.unsent !== null]);
 
   const guarantees = useMemo(() => {
-    const fw = state.firewallSnapshot, proj = activeProject ? [{ label: "Project", ok: true, value: [activeProject.name, activeProject.approvedFolders.length ? plural(activeProject.approvedFolders.length, "folder", "folders") : null, activeProject.privateTerms ? "extra private words" : null].filter(Boolean).join(" · ") }] : [];
+    const fw = state.firewallSnapshot, proj = !taskmarket && activeProject ? [{ label: "Project", ok: true, value: [activeProject.name, activeProject.approvedFolders.length ? plural(activeProject.approvedFolders.length, "folder", "folders") : null, activeProject.privateTerms ? "extra private words" : null].filter(Boolean).join(" · ") }] : [];
     const shield = { label: "Privacy Shield", value: fw.blockSecrets ? (fw.maskEntities ? "Blocks secrets, replaces details" : "Blocks secrets") : "Secret blocking off", ok: fw.blockSecrets };
     const rewording = agentChat ? [] : [{ label: "Rewording", value: neverReword ? "Off, sent as written" : reviewsRewrites ? `Rewritten on this ${deviceNoun(state.platform)}, you check it` : `Rewritten on this ${deviceNoun(state.platform)}`, ok: !neverReword }];
     const cap = { label: "Daily cap", value: state.spendPolicy.enabled ? `${formatMicroUsd(state.spendSnapshot.spentTodayMicroUsd)} / ${formatMicroUsd(state.spendPolicy.dailyLimitMicroUsd)}` : "Spend cap off", ok: state.spendPolicy.enabled };
@@ -470,7 +470,7 @@ export function ChatView({
     if (route === "phala") return [...proj, { label: "Tier", value: "Private Cloud · Verified TEE", ok: true }, { label: "Hardware", value: "Gateway checked, signed receipts", ok: true }, { label: "Transport", value: fw.tokenTor ? "Over Tor" : "Direct connection", ok: fw.tokenTor }, ...rewording, shield, cap];
     if (isTokenRoute(route)) return [...proj, { label: "Tier", value: "Private Cloud · Zero-retention", ok: true }, { label: "Provider", value: route === "tempo" ? "Boundless, paid per prompt in USDC.e" : route === "surplus" ? `Surplus Intelligence · ${state.surplusRequireZdr !== false ? "ZDR enforced" : "standard"}` : "Venice, zero retention", ok: true }, { label: "Transport", value: fw.tokenTor ? "Over Tor" : "Direct connection", ok: fw.tokenTor }, ...rewording, shield, cap];
     return [...proj, { label: "Tier", value: "Standard Cloud (API key — remote provider sees scrubbed text)", ok: false }, { label: "Provider", value: SUGGESTED_PROVIDER[route], ok: true }, { label: "Transport", value: route === "prime_inference" && state.primeTor ? "Over Tor" : "Direct HTTPS", ok: route === "prime_inference" && Boolean(state.primeTor) }, shield, cap];
-  }, [route, state, server, ragFolders.length, useRag, activeProject, agentChat, neverReword, reviewsRewrites]);
+  }, [route, state, server, ragFolders.length, useRag, activeProject, taskmarket, agentChat, neverReword, reviewsRewrites]);
 
   const turnRequest = (chatId: string, resend: ChatResend, before: ChatMessage[], turnId: string, continued: boolean, reviewed?: string): ChatTurnRequest & { localServerUrl?: string; localRetry?: boolean; omitLocalContext?: boolean } => ({
     ...resend, localServerUrl: server ?? undefined, omitLocalContext: taskmarket, turnId, chatId, history: earlierMessages(before, activeSupportsVision ? resend.model : undefined, server), useRag: ragFolders.length > 0 ? useRag : false, continued, reviewed,
@@ -557,7 +557,7 @@ export function ChatView({
     } catch (err) { return { stop: route === "zkapi" ? "Cloak couldn't read zkAPI's models. Try again." : errText(err) }; }
     finally { setReadingModels(false); }
   };
-  const emptyComposer = (chatId = activeChatIdRef.current) => { history.current(chatId)?.draft.update(() => EMPTY_DRAFT); setPreview(null); };
+  const emptyComposer = (chatId = activeChatIdRef.current) => history.current(chatId)?.draft.update(() => EMPTY_DRAFT);
   const putInBox = (chatId: string, back: BoxBack) => history.current(chatId)?.draft.update((d) => ({
     ...d, route: d.route ?? route,
     text: back.text ? (d.text.trim() === "" ? back.text : `${d.text}\n\n${back.text}`) : d.text,
@@ -799,7 +799,7 @@ export function ChatView({
               </div>
             </div>
 
-            {preview && (preview.secretCount > 0 || preview.entityCount > 0) && <AlertBanner tone={preview.secretCount > 0 ? "err" : "warn"} role="status" icon={preview.secretCount > 0 ? <ShieldAlert aria-hidden="true" className="h-4 w-4" /> : <Sparkles aria-hidden="true" className="h-4 w-4" />} title={preview.secretCount > 0 ? `Live Privacy Shield: ${plural(preview.secretCount, "secret", "secrets")} detected (${preview.secretKinds.join(", ")})` : `Live Privacy Shield: ${plural(preview.entityCount, "personal detail", "personal details")} will be masked`} actions={<button type="button" onClick={() => { setPrompt(preview.scrubbed); onAnnounce("Scrubbed prompt in place"); }} className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]"><Eraser aria-hidden="true" className="h-3 w-3" />Apply scrub</button>}><p className="font-mono-cloak rounded-[6px] border border-hairline bg-card px-2.5 py-1.5 text-[11.5px] break-words">{preview.scrubbed}</p></AlertBanner>}
+            {preview && (preview.secretCount > 0 || preview.entityCount > 0) && <AlertBanner tone={preview.secretCount > 0 ? "err" : "warn"} role="status" icon={preview.secretCount > 0 ? <ShieldAlert aria-hidden="true" className="h-4 w-4" /> : <Sparkles aria-hidden="true" className="h-4 w-4" />} title={preview.secretCount > 0 ? `Live Privacy Shield: ${plural(preview.secretCount, "secret", "secrets")} detected (${preview.secretKinds.join(", ")})` : `Live Privacy Shield: ${plural(preview.entityCount, "personal detail", "personal details")} will be masked`} actions={<button type="button" onClick={() => { setPrompt(preview.scrubbed); onAnnounce("Scrubbed prompt in place"); }} className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]"><Eraser aria-hidden="true" className="h-3 w-3" />Apply scrub</button>}><p dir="auto" tabIndex={0} aria-label="Masked text" className="max-h-20 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] font-mono-cloak rounded-[6px] border border-hairline bg-card px-2.5 py-1.5 text-[11.5px]">{preview.scrubbed}</p></AlertBanner>}
             {modelStop && <SubtlePanel className="flex items-center gap-2 py-2 text-[12.5px]"><TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" /><p className="min-w-0 flex-1 truncate" title={modelStopWords(modelStop)}>{modelStopWords(modelStop)}</p><button type="button" onClick={() => { if (modelStop.fix === "download" || downloading.has(modelStop.modelId)) onOpenLocalModels(); else void cloakIpc.downloadGgufModel(modelStop.modelId).catch((e) => fail(e)); }} className="cloak-btn-primary shrink-0">{modelFixTitle(modelStop.fix, downloading.has(modelStop.modelId))}</button></SubtlePanel>}
             {chat.stop && !chat.stop.again && <RewordNotice stop={chat.stop} onDismiss={() => history.reword(chat.id, { stop: null })} />}
             {cloakStart && <SubtlePanel className="flex items-center gap-2 py-2 text-[12.5px]"><LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin text-sec" /><span role="status" className="font-medium">Starting Cloak…</span><Elapsed since={cloakStart.started} /><button type="button" onClick={() => cloakStart.stop.abort()} className="cloak-btn-secondary ml-auto shrink-0">Stop</button></SubtlePanel>}
@@ -815,7 +815,7 @@ export function ChatView({
               {photoTextOnly && <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px] text-muted"><span><strong className="text-ink">{server ? activeModel : localModelName(activeModel)}</strong> gets the text Cloak read in your photos, not the pictures.</span><button type="button" onClick={() => installedVisionBuiltIn ? void handleModelChange(`builtin::${installedVisionBuiltIn.id}`) : onOpenLocalModels()} className="cloak-btn-secondary shrink-0 text-[11.5px]">{installedVisionBuiltIn ? `Use ${installedVisionBuiltIn.name.split(" (")[0]}` : "Models…"}</button></SubtlePanel>}
               {(dictating || transcribing) && <div role="status" className="cloak-tone-ok flex items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-[12px] text-ok"><span className="font-medium">{dictating ? "Listening offline on this PC…" : "Transcribing locally…"}</span>{dictating && <button type="button" onClick={() => void toggleDictation()} className="cloak-btn-secondary text-[11.5px]">Finish</button>}</div>}
               {draftNotice !== null && <AlertBanner tone="warn" role="status" actions={<DismissX onClick={() => chat.draft.update((d) => ({ ...d, notice: null }))} />}><span>{draftNotice}</span></AlertBanner>}
-              {taskmarket && <p role="status" className="text-[12px] text-sec [overflow-wrap:anywhere]">Taskmarket · Project context, memory and Local notes are off. {server && <><bdi>{server}</bdi> may forward requests.</>}</p>}
+              {taskmarket && <p dir="auto" role="status" className="text-[12px] text-sec [overflow-wrap:anywhere]">Taskmarket · Project context, memory and Local notes are off. {server && <><bdi>{server}</bdi> may forward requests.</>}</p>}
               <label htmlFor="chat-composer" className="sr-only">{agentChat ? "Task" : "Message prompt"}</label>
               <textarea dir="auto" id="chat-composer" ref={composerRef} rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void (agentChat ? submitTask() : sendTurn(false)); } }} placeholder={agentChat ? "Give the agent a task… (Ctrl+Enter to run)" : server ? "Message the selected server… (Ctrl+Enter to send)" : route === "local" ? "Ask anything locally on this PC… (Ctrl+Enter to send)" : `Message ${DOOR_ROUTE_META[route].label} behind Cloak Privacy Shield… (Ctrl+Enter to send)`} className="cloak-input w-full resize-none" />
               <div className="flex flex-wrap items-center justify-between gap-2">

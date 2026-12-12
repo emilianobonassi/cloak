@@ -53,7 +53,7 @@ const forgetAttachments = (chats: Chat[]) => chats.forEach((c) => c.messages.for
 export const chatTitle = (chat: Chat): string => {
   const first = chat.messages[0]?.text ?? chat.unsent?.question.text ?? chat.rewording?.original;
   const joined = first ? first.split(/\s+/).filter(Boolean).slice(0, 16).join(" ") : "";
-  return joined || (chat.draft.read() === EMPTY_DRAFT ? "New chat" : `Draft · ${formatTime(chat.created)}`);
+  return joined || (chat.draft.read() === EMPTY_DRAFT ? "New chat" : `${chat.source === "taskmarket" ? "Taskmarket draft" : "Draft"} · ${formatTime(chat.created)}`);
 };
 export const isEmptyChat = (c: Chat) => !c.unreadable && c.messages.length === 0 && c.continuedFrom === null && c.rewording === null && c.unsent === null && c.draft.read() === EMPTY_DRAFT;
 export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
