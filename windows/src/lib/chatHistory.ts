@@ -68,7 +68,7 @@ export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
 const liveChat = (base: SavedChats["chats"][number], stored: boolean): Chat => ({ ...base, source: base.messages[0]?.source, draft: draftStore(), stored, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null });
 const blankChat = (continuedFrom: ChatLink | null): Chat => liveChat({ id: crypto.randomUUID(), created: Date.now(), messages: [], continuedFrom, unreadable: false }, false);
 const openDraft = (chats: Chats, source?: Chat["source"], from: ChatLink | null = null): Chats => {
-  const empty = !from && chats.list.find((c) => c.source === source && isEmptyChat(c));
+  const empty = !from && chats.list.find((c) => c.draftNumber !== undefined && c.source === source && isEmptyChat(c));
   if (empty) return { ...chats, openId: empty.id };
   const chat = { ...blankChat(from), source, draftNumber: chats.nextDraft };
   return { ...chats, list: [chat, ...chats.list], openId: chat.id, nextDraft: chats.nextDraft + 1 };
