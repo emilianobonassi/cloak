@@ -755,7 +755,7 @@ export function ChatView({
                         )}
                       </div>
                     );
-                  })() : (
+                  })() : !taskmarket && !prompt && !draftFiles.length && (
                     <div className="flex flex-wrap justify-center gap-2 max-w-lg">{starterPromptsFor(state.platform).map((item) => <button key={item.label} type="button" onClick={() => setPrompt(item.prompt)} className="cloak-btn-secondary text-[12px]">{item.label}</button>)}</div>
                   )}
                   {!trioGuideDismissed && !phonePairedName && onOpenPhonePairing && (
