@@ -369,75 +369,115 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             if highlightRequest == request && !Task.isCancelled { highlightedError = error.localizedDescription }
         }
     }
-    func inspectTask(_ taskID: String) async { await inspect(op: "taskmarket.get_task", key: "taskId", value: taskID) }
+    func inspectTask(_ taskID: String) async { await inspect(taskID, isLink: false) }
     /// Reads a task from its Taskmarket page link, through the API serving that page (it may be on another network).
-    func inspectTaskLink(_ link: String) async { await inspect(op: "taskmarket.get_task_link", key: "link", value: link) }
-    private func inspect(op: String, key: String, value: String) async {
+    func inspectTaskLink(_ link: String) async { await inspect(link, isLink: true) }
+    private func inspect(_ value: String, isLink: Bool) async {
+        let expectedID = isLink ? URLComponents(string: value)?.path.split(separator: "/").last.map(String.init) : value
+        let dir = dataDir, ram = hostRamGiB, installed = installedModelIDs
+        let brief = await readBrief(value, isLink: isLink) { data -> TMInspectState in
+            let detail = try JSONDecoder().decode(TMRichTaskDetail.self, from: data)
+            if detail.id == "unknown" || detail.id != expectedID || detail.description.isEmpty {
+                throw CloakFFIError(code: "missing_brief", message: "Couldn’t confirm the task brief. Check the full link or refresh the list.")
+            }
+            let pretty = (try? JSONSerialization.jsonObject(with: data)).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys]) }.flatMap { String(data: $0, encoding: .utf8) } ?? String(decoding: data, as: UTF8.self)
+            let rec = Self.recommendation(for: pretty, in: dir, ram: ram, installed: installed)
+            struct MatchP: Encodable { let dataDir, category: String; let tags: [String]; let limit: Int }
+            let matched: TMMatchPlaybookRes? = try? CloakFFI.invoke("taskmarket.match_playbook", params: MatchP(dataDir: dir, category: detail.summary.category ?? "general", tags: detail.summary.tags, limit: 3))
+            return TMInspectState(detail: detail, rawJSON: pretty, recommendation: rec, playbookMatches: matched?.matches ?? [])
+        }
+        guard let brief else { return }
+        if isLink, brief.detail.summary.chainId == activeChainID, browseSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == value {
+            browseSearchQuery = submittedQuery
+        }
+        activeSheet = .inspector(brief)
+    }
+    private func readBrief<T: Sendable>(_ value: String, isLink: Bool = false, decode: @escaping @Sendable (Data) throws -> T) async -> T? {
         let request = UUID()
         detailRequest = request; detailError = nil
         defer { if detailRequest == request { detailRequest = nil } }
-        let dir = dataDir, ram = hostRamGiB, installed = installedModelIDs; let req = "{\"dataDir\":\(TaskmarketHelpers.jsonString(dir)),\"\(key)\":\(TaskmarketHelpers.jsonString(value))}"
+        let op = isLink ? "taskmarket.get_task_link" : "taskmarket.get_task"
+        let key = isLink ? "link" : "taskId"
+        let req = "{\"dataDir\":\(TaskmarketHelpers.jsonString(dataDir)),\"\(key)\":\(TaskmarketHelpers.jsonString(value))}"
         do {
-            let result = try await ffi.run { () -> TMInspectState in
-                let data = try CloakFFI.invokeRawJSONData(op, rawParamsJSON: req); let detail = try JSONDecoder().decode(TMRichTaskDetail.self, from: data)
-                let pretty = (try? JSONSerialization.jsonObject(with: data)).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys]) }.flatMap { String(data: $0, encoding: .utf8) } ?? String(decoding: data, as: UTF8.self)
-                let rec = Self.recommendation(for: pretty, in: dir, ram: ram, installed: installed)
-                struct MatchP: Encodable { let dataDir, category: String; let tags: [String]; let limit: Int }
-                let matched: TMMatchPlaybookRes? = try? CloakFFI.invoke("taskmarket.match_playbook", params: MatchP(dataDir: dir, category: detail.summary.category ?? "general", tags: detail.summary.tags, limit: 3)); return TMInspectState(detail: detail, rawJSON: pretty, recommendation: rec, playbookMatches: matched?.matches ?? [])
-            }
-            if detailRequest == request && !Task.isCancelled && activeSheet == nil {
-                if key == "link", browseSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == value { browseSearchQuery = submittedQuery }
-                activeSheet = .inspector(result)
-            }
+            let result = try await ffi.run { try decode(CloakFFI.invokeRawJSONData(op, rawParamsJSON: req)) }
+            if detailRequest == request && !Task.isCancelled && activeSheet == nil { return result }
         } catch {
             if detailRequest == request && !Task.isCancelled { detailError = error.localizedDescription }
         }
+        return nil
     }
     var preferredHarnessTool: DetectedCodingTool? {
         guard let want = snap?.config.defaultAgentHarness?.trimmingCharacters(in: .whitespacesAndNewlines), !want.isEmpty else { return nil }
         return allDetectedTools.first(where: { $0.id == want })
     }
     func workInPreferredHarness(taskID: String, rawJSON: String?) async {
-        if let tool = preferredHarnessTool { await launchTaskInAgent(tool, taskID: taskID, rawJSON: rawJSON) }
-        else { await workInIsolatedChat(taskID: taskID, rawJSON: rawJSON) }
+        await startWork(taskID: taskID, rawJSON: rawJSON, tool: preferredHarnessTool)
     }
     private func registerMarginBudgetIfKnown(taskID: String, harnessID: String?) {
         guard let reward = browseResult?.tasks.first(where: { $0.id == taskID })?.summary.netRewardMicroUsd, reward > 0 else { return }
         let dir = dataDir, capBps = snap?.config.workerMarginCapBps ?? 5000
         Task.detached(priority: .utility) { try? CloakFFI.registerTaskMarginBudget(dataDir: dir, taskID: taskID, rewardMicroUSD: reward, marginCapBps: capBps, harnessID: harnessID) }
     }
-    nonisolated private static func isolatedWorkspace(in dir: String, taskID: String, rawJSON: String?) throws -> TMIsolatedWorkspace {
-        struct Request: Encodable { let dataDir: String; let taskId: String?; let rawTask: CloakFFIRawValue? }
-        let request = Request(dataDir: dir, taskId: rawJSON == nil ? taskID : nil, rawTask: rawJSON.map(CloakFFIRawValue.init))
-        return try CloakFFI.invoke("taskmarket.create_isolated_workspace", params: request)
-    }
-    func workInIsolatedChat(taskID: String, rawJSON: String?) async {
-        let dir = dataDir
-        await runFFI {
-            try Self.isolatedWorkspace(in: dir, taskID: taskID, rawJSON: rawJSON)
-        } onSuccess: { ws in
-            registerMarginBudgetIfKnown(taskID: ws.taskId, harnessID: "cloak-chat")
-            activeSheet = nil; notice = "Prepared isolated workspace at \(ws.workspacePath)."; AppDelegate.current?.openLocalChatWithDraft(ws.promptSeed)
+    func startWork(taskID: String, rawJSON: String?, tool: DetectedCodingTool?) async {
+        notice = nil
+        let json: String
+        if let rawJSON {
+            cancelBrief()
+            json = rawJSON
+        } else {
+            guard let brief = await readBrief(taskID, decode: { String(decoding: $0, as: UTF8.self) }) else { return }
+            json = brief
         }
-    }
-    func launchTaskInAgent(_ tool: DetectedCodingTool, taskID: String, rawJSON: String?) async {
-        let dir = dataDir, port = UInt16(settings.doorPort)
-        await runFFI { () -> (TMIsolatedWorkspace, HarnessLaunchPlanDTO) in
-            let ws = try Self.isolatedWorkspace(in: dir, taskID: taskID, rawJSON: rawJSON)
-            let plan = try CloakFFI.buildHarnessLaunchPlan(toolID: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskID: ws.taskId, doorPort: port)
-            return (ws, plan)
+        let dir = dataDir, port = settings.doorPort, chainID = snap?.config.chainId
+        await runFFI { () -> (TMIsolatedWorkspace, HarnessLaunchPlanDTO?) in
+            let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+            let task = root?["task"] as? [String: Any] ?? root
+            let id = (task?["id"] ?? task?["taskId"] ?? task?["task_id"]) as? String
+            let description = (task?["description"] ?? task?["prompt"] ?? task?["brief"]) as? String
+            let network = task?["chainId"] ?? task?["chain_id"]
+            let taskChain = network as? UInt64 ?? (network as? String).flatMap(UInt64.init)
+            guard taskID != "unknown", id == taskID, TaskmarketHelpers.nonEmpty(description ?? "") != nil,
+                  let chainID, taskChain == chainID else {
+                throw CloakFFIError(code: "wrong_brief", message: "Couldn’t confirm this task on the active network. Refresh the list or check the link.")
+            }
+            struct Request: Encodable { let dataDir: String; let rawTask: CloakFFIRawValue }
+            let request = Request(dataDir: dir, rawTask: CloakFFIRawValue(json))
+            let ws: TMIsolatedWorkspace = try CloakFFI.invoke("taskmarket.create_isolated_workspace", params: request)
+            guard let tool else { return (ws, nil) }
+            do {
+                let plan = try CloakFFI.buildHarnessLaunchPlan(toolID: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskID: ws.taskId, doorPort: port)
+                return (ws, plan)
+            } catch {
+                throw CloakFFIError(code: "launch_plan_failed", message: "Couldn’t prepare the launch for \(tool.name). Open TASK_BRIEF.md in the prepared workspace.\n\(ws.workspacePath)")
+            }
         } onSuccess: { ws, plan in
-            registerMarginBudgetIfKnown(taskID: ws.taskId, harnessID: tool.id)
+            registerMarginBudgetIfKnown(taskID: ws.taskId, harnessID: tool?.id ?? "cloak-chat")
             activeSheet = nil
+            guard let tool, let plan else {
+                notice = "Prepared isolated workspace at \(ws.workspacePath)."
+                AppDelegate.current?.openLocalChatWithDraft(ws.promptSeed)
+                return
+            }
+            var message = "Workspace ready at \(ws.workspacePath)\n"
             if plan.mode == "guiFolder" {
                 let wsURL = URL(fileURLWithPath: ws.workspacePath, isDirectory: true)
                 let appURL = URL(fileURLWithPath: tool.path)
-                if FileManager.default.fileExists(atPath: tool.path) { NSWorkspace.shared.open([wsURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) }
-                else { NSWorkspace.shared.activateFileViewerSelecting([wsURL]) }
-                copyToPasteboard(plan.clipboardPrompt ?? ws.promptSeed, label: "Opened isolated workspace in \(tool.name) & copied prompt seed (wallet-free).")
+                if FileManager.default.fileExists(atPath: tool.path) {
+                    NSWorkspace.shared.open([wsURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                    message += "Asked macOS to open the workspace in \(tool.name). "
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([wsURL])
+                    message += "Couldn’t find \(tool.name). Asked Finder to show the workspace. "
+                }
+                message += Clipboard.copy(plan.clipboardPrompt ?? ws.promptSeed)
+                    ? "Prompt copied." : "Couldn’t copy the prompt. Open TASK_BRIEF.md in the workspace."
             } else {
-                copyToPasteboard(plan.shellCommand, label: "Workspace ready at \(ws.workspacePath) — copied \(tool.name) launch command (with CLOAK_TASK_ID).")
+                message += Clipboard.copy(plan.shellCommand)
+                    ? "Copied the \(tool.name) launch command. Cloak didn’t run it."
+                    : "Couldn’t copy the \(tool.name) launch command. Open TASK_BRIEF.md in the workspace."
             }
+            notice = message
         }
     }
     func compileCleanRoomBrief() async {
@@ -811,15 +851,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func rollbackSpecialistAdapter(category: String) async {
-        let dir = dataDir
-        await runFFI { () -> TMSnapshot in
+        await updateAndRefresh { dir in
             struct P: Encodable { let dataDir, category: String }
             struct R: Decodable { let rolledBack: Bool }
-            let _: R = try CloakFFI.invoke("taskmarket.rollback_specialist_adapter", params: P(dataDir: dir, category: category))
-            return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-        } onSuccess: {
-            applySnapshot($0)
-            notice = "Rolled back \(category) to pinned base model."
+            let result: R = try CloakFFI.invoke("taskmarket.rollback_specialist_adapter", params: P(dataDir: dir, category: category))
+            return result.rolledBack ? "Rolled back the specialist for \(category)." : "No specialist was rolled back for \(category)."
         }
     }
     func recordDeadEnd() async {
@@ -838,24 +874,33 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func dismissScoutAlert(_ alertID: String) async {
-        let dir = dataDir
-        await runFFI { () -> TMSnapshot in
+        await updateAndRefresh { dir in
             struct P: Encodable { let dataDir, alertId: String }
             struct R: Decodable { let dismissed: Bool }
-            let _: R = try CloakFFI.invoke("taskmarket.dismiss_scout_alert", params: P(dataDir: dir, alertId: alertID))
-            return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-        } onSuccess: {
-            applySnapshot($0)
-            notice = "Dismissed scout alert."
+            let result: R = try CloakFFI.invoke("taskmarket.dismiss_scout_alert", params: P(dataDir: dir, alertId: alertID))
+            return result.dismissed ? "Dismissed scout alert." : "No scout alert was dismissed."
+        }
+    }
+    private func updateAndRefresh(_ update: @escaping @Sendable (String) throws -> String) async {
+        let dir = dataDir
+        notice = nil
+        await runFFI {
+            let message = try update(dir)
+            let snapshot = Result { try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot }
+            return (message, snapshot)
+        } onSuccess: { message, snapshot in
+            notice = message
+            switch snapshot {
+            case .success(let state): applySnapshot(state)
+            case .failure(let error): errorText = "Couldn’t refresh Taskmarket. \(error.localizedDescription)"
+            }
         }
     }
     func copyEconomyAutoModelID() {
         copyToPasteboard("cloak-auto-economy", label: "Copied `cloak-auto-economy` — set as model in any local harness for $0 Local-First auto-escalation.")
     }
     func copyToPasteboard(_ text: String, label: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        notice = label
+        notice = Clipboard.copy(text) ? label : "Copy failed. Try again."
     }
     // MARK: - FFI Runner (structured cooperative concurrency via dedicated executor actor)
     private func runFFI<T: Sendable>(_ work: @escaping @Sendable () throws -> T, onSuccess: @MainActor (T) async -> Void) async {

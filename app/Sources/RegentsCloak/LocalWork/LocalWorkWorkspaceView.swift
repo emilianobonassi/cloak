@@ -135,7 +135,9 @@ struct TaskmarketView: View {
                 }
                 if !store.interruptedOps.isEmpty { recoveryBannerSection }
                 if !store.pendingApprovals.isEmpty { pendingApprovalsStrip }
-                if let notice = store.notice { Section { Label(notice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green) } }
+                if let notice = store.notice {
+                    Section { Label(notice, systemImage: "info.circle").font(.caption).fixedSize(horizontal: false, vertical: true) }
+                }
                 if let errorText = store.errorText {
                     Section {
                         HStack(spacing: 8) {
@@ -372,7 +374,7 @@ struct TaskmarketView: View {
             }
             else if tasks.isEmpty && store.snap?.networkGate.allowed == true { Text(browseEmptyText).font(.caption).foregroundStyle(.secondary) }
             else {
-                ForEach(tasks.prefix(browseLimit)) { richTaskCard($0) }
+                ForEach(tasks.prefix(browseLimit)) { richTaskCard($0.summary) }
                 if tasks.count > browseLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, tasks.count - browseLimit))) more (\(TaskmarketHelpers.formatCount(tasks.count - browseLimit)) remaining)") { browseLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
             }
         }
@@ -727,7 +729,7 @@ struct TaskmarketView: View {
                 } else if store.highlightedTasks.isEmpty {
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading…").font(.caption).foregroundStyle(.secondary) }
                 }
-                ForEach(store.highlightedTasks) { richTaskCard($0) }
+                ForEach(store.highlightedTasks) { richTaskCard($0.summary, rawJSON: $0.rawJSON) }
             }
         }
     }
@@ -740,8 +742,7 @@ struct TaskmarketView: View {
         let network = TaskmarketNetwork(rawValue: store.activeChainID)?.name ?? "this network"
         return "No open \(f.mode == "claim" ? "claim " : "")tasks on \(network)\(f.query.isEmpty ? "" : " match “\(f.query)”")."
     }
-    private func richTaskCard(_ task: TMTaskListing) -> some View {
-        let t = task.summary, rawJSON = task.rawJSON
+    private func richTaskCard(_ t: TMRichTaskSummary, rawJSON: String? = nil) -> some View {
         let rec = t.chainId == store.activeChainID ? store.browseResult?.recommendations[t.id] : nil
         return VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
@@ -885,7 +886,7 @@ struct TaskmarketView: View {
                                     Button("Build LoRA Dataset & RAM Plan") { Task { await store.prepareLoraFlywheel(category: cand.category, baseModel: cand.topBaseModel) } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
                                 }
                                 if cand.promotedAdapter != nil {
-                                    Button("Rollback to Base") { Task { await store.rollbackSpecialistAdapter(category: cand.category) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                                    Button("Roll Back Specialist") { Task { await store.rollbackSpecialistAdapter(category: cand.category) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                                 }
                             }
                         }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
@@ -1067,8 +1068,7 @@ struct TaskmarketView: View {
                     Button("Review Submissions") { submissionsLimit = 50; store.openReviewSubmissions(taskID: s.id, rewardMicro: s.rewardMicroUsd) }
                         .buttonStyle(.cloakPush).disabled(store.isBusy).fixedSize()
                 }
-                Button("Copy Task JSON") { store.copyToPasteboard(state.rawJSON, label: "Copied full task JSON.") }
-                    .buttonStyle(.cloakPush).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.copyJson")
+                TaskJSONCopyButton(json: state.rawJSON).id(state.id)
                 if let url = TaskmarketHelpers.safeHttpsURL(s.settlement.webUrl), let host = url.host {
                     Button("Open on \(host)") { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).fixedSize()
                 }
@@ -1077,6 +1077,23 @@ struct TaskmarketView: View {
         .modalEditingGuard(store.isBusy)
         .onAppear { inspectorChecksLimit = 50 }
     }
+    private struct TaskJSONCopyButton: View {
+        let json: String
+        @State private var feedback: String?
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 3) {
+                Button("Copy Task JSON") {
+                    let message = Clipboard.copy(json) ? "Task JSON copied." : "Copy failed. Try again."
+                    feedback = message
+                    AccessibilityNotification.Announcement(message).post()
+                }
+                .buttonStyle(.cloakPush).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.copyJson")
+                if let feedback { Text(feedback).font(.caption).fixedSize(horizontal: false, vertical: true) }
+            }
+        }
+    }
+
     private var reviewSubmissionsSheet: some View {
         @Bindable var store = store
         let hasFeedback = !store.reviewFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1509,11 +1526,11 @@ struct TaskmarketView: View {
     // MARK: - Badge Helpers
     private func workInAgentMenu(taskID: String, rawJSON: String?) -> some View {
         Menu("Work in Agent…") {
-            Button("Cloak Isolated Chat (Built-in)") { Task { await store.workInIsolatedChat(taskID: taskID, rawJSON: rawJSON) } }
+            Button("Cloak Isolated Chat (Built-in)") { Task { await store.startWork(taskID: taskID, rawJSON: rawJSON, tool: nil) } }
             if !store.allDetectedTools.isEmpty {
                 Divider()
                 ForEach(store.allDetectedTools) { tool in
-                    Button(tool.name) { Task { await store.launchTaskInAgent(tool, taskID: taskID, rawJSON: rawJSON) } }
+                    Button(tool.name) { Task { await store.startWork(taskID: taskID, rawJSON: rawJSON, tool: tool) } }
                 }
             }
             Divider()
