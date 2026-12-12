@@ -83,7 +83,7 @@ const receiptTurnIds = (c: Chat): string[] => [...c.messages.flatMap((m) => (m.s
 
 export function useChatHistory() {
   const [chats, setChats] = useState(() => openEmpty({ list: [], openId: "", saving: false, busy: true }));
-  const [error, setError] = useState(""), [agentOn, setAgentOn] = useState(false);
+  const [error, setError] = useState(""), [agentOn, setAgentOn] = useState(false), [includeNotes, setIncludeNotes] = useState(true);
   const latest = useRef(chats), writes = useRef<Promise<unknown>>(Promise.resolve());
   const commit = (change: (c: Chats) => Chats) => { latest.current = change(latest.current); setChats(latest.current); };
   const updateChat = (id: string, change: (c: Chat) => Chat) => commit((s) => ({ ...s, list: s.list.map((c) => (c.id === id ? change(c) : c)) }));
@@ -165,7 +165,7 @@ export function useChatHistory() {
 
   return {
     chats: chats.list, openChat: chats.list.find((c) => c.id === chats.openId) as Chat,
-    saving: chats.saving, busy: chats.busy, error, agentOn, setAgentOn, beginTurn, current: find, remove, change,
+    saving: chats.saving, busy: chats.busy, error, agentOn, setAgentOn, includeNotes, setIncludeNotes, beginTurn, current: find, remove, change,
     newChat: (source?: Chat["source"]): string | null => (latest.current.busy ? null : (commit((s) => openEmpty(s, source)), latest.current.openId)),
     continueChat: (from: ChatLink): string | null => { if (latest.current.busy) return null; const c = blankChat(from); commit((s) => ({ ...s, list: [c, ...s.list], openId: c.id })); return c.id; },
     select: (id: string) => commit((s) => ({ ...s, openId: id })),

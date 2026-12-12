@@ -222,7 +222,7 @@ Start work from the open brief. **Work in Isolated Chat** opens the instructions
 
 **Local Chat.** Check the model and the full server address under **Chat destination** before sending a photo. A server on this computer can forward requests. Changing the model or server address leaves earlier images out of the next request. Earlier text, including text extracted from files, can still be included. Start a new chat to leave the conversation behind.
 
-**Retry a message.** If a local server fails to answer a message without attachments, you can switch to an installed built-in model in **Local → Models**. Return to Chat, check the model named above **Ask Again**, then choose **Ask Again**. Your unsent draft stays with its conversation while Cloak is open. Quitting the app discards unsent drafts. For a message with a file or photo, return to the original model and server before retrying.
+**Retry a message.** If a local server fails to answer a message without attachments, you can switch to an installed built-in model in **Local → Models**. Return to Chat, check the model named above **Ask Again**, then choose **Ask Again**. Your unsent draft stays with its conversation while Cloak is open. The **Local notes** switch keeps its setting across ordinary chats while the app is open. Quitting discards unsent drafts and resets the switch. For a message with a file or photo, return to the original model and server before retrying.
 
 ### Windows and Linux 0.10.7-beta.1
 
