@@ -27,7 +27,7 @@ type Tone = "green" | "amber" | "red" | "blue" | "neutral";
 type GrantExpiryPreset = "24h" | "7d" | "30d" | "never" | "custom";
 type TmSubTab = "earn" | "request" | "agents" | "settings";
 type TaskList = { tasks: TaskmarketRichTaskSummaryDto[]; error?: string };
-type Inspection = { taskId: string } | { link: string };
+type Inspection = { taskId: string; chainId: number | null | undefined; link?: string } | { link: string };
 const CHAINS = [[8453, "Base Mainnet (8453 · Default)"], [4217, "Tempo Mainnet (4217 · OUSD MPP)"], [84532, "Base Sepolia (84532 · Testnet)"], [42431, "Tempo Moderato (42431 · Test MPP)"]] as const;
 const CHAIN_NAME: Record<number, string> = { 8453: "Base Mainnet", 84532: "Base Sepolia", 4217: "Tempo", 42431: "Tempo Moderato" };
 const TOUR_KEY = "cloak.taskmarket.tourCompleted.v1";
@@ -168,6 +168,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [live, setLive] = useState<TaskList | null>(null), [highlights, setHighlights] = useState<TaskList | null>(null);
   const [highlightRetry, setHighlightRetry] = useState(0);
   const [taskRecs, setTaskRecs] = useState<Record<string, TaskmarketModelRecommendationDto>>({});
+  const activeInspection = useRef<Inspection | null>(null);
   const [inspection, setInspection] = useState<Inspection | null>(null), [briefError, setBriefError] = useState("");
   const [brief, setBrief] = useState<{ task: TaskmarketRichTaskDetailDto; rec: TaskmarketModelRecommendationDto | null; matches: TaskmarketPlaybookEntryDto[] } | null>(null);
   const [subs, setSubs] = useState<{ taskId: string; escrowMicro: number | null; list: TaskmarketSubmissionListDto | null; manifest: TaskmarketSubmissionManifestDto | null; quarantined?: TaskmarketQuarantinedReportDto | null; deabstract?: TaskmarketCleanRoomDeabstractResultDto | null; reintegration?: TaskmarketStagedApplyOutcomeDto | null; projectRoot?: string; note: string } | null>(null);
@@ -262,7 +263,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   useEffect(() => {
     const onPresetReset = () => {
       subsSeqRef.current += 1; dirtyRef.current.clear();
-      setFilter(null); setInspection(null); setActionQueue(null); setPinStatus(null); setBrief(null); setSubs(null); setReviewOp(null); setLastExport(null); setShowAllInterrupted(false);
+      setFilter(null); setInspection(null); setActionQueue(null); setPinStatus(null); setSubs(null); setReviewOp(null); setLastExport(null); setShowAllInterrupted(false);
       setTaskLimit(50); setArtLimit(50); setLbLimit(50); setOpLimit(50); setAqLimit(50); setEvLimit(50); setSubLimit(50);
     };
     window.addEventListener("cloak-break-ui-preset-changed", onPresetReset);
@@ -309,7 +310,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     return () => { current = false; };
   }, [browseEnabled, chainId, walletAddr, filter, earnRefresh]);
 
-  const closeBrief = () => { setInspection(null); setBrief(null); setBriefError(""); };
+  const closeBrief = () => setInspection(null);
   const browse = (mode: string, q: string) => {
     closeBrief();
     setFilter({ mode, q });
@@ -326,38 +327,40 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   useLayoutEffect(() => {
     setBrief(null); setBriefError("");
     if (!canRead || !inspection) return;
-    let current = true;
+    activeInspection.current = inspection;
     setError(null);
-    const action = "link" in inspection ? "get_task_link" : "get_task";
-    void cloakIpc.taskmarketAction<TaskmarketRichTaskDetailDto>(action, inspection).then(async (task) => {
-      if (!current) return;
-      if (task?.id) {
-        if ("link" in inspection) {
-          setForm((p) => p.browseQuery.trim() === inspection.link ? { ...p, browseQuery: submittedQuery } : p);
-        }
-        setBrief({ task, rec: null, matches: [] });
-        const [rec, mp] = await Promise.all([
-          cloakIpc.taskmarketAction<TaskmarketModelRecommendationDto>("recommend_model", { task }).catch(() => null),
-          cloakIpc.taskmarketAction<{ matches: TaskmarketPlaybookEntryDto[] }>("match_playbook", { category: task.category ?? "docs-writing", tags: task.tags, limit: 3 }).catch(() => ({ matches: [] })),
-        ]);
-        if (current) setBrief({ task, rec, matches: mp.matches ?? [] });
-      } else setBriefError("No task was found.");
-    }, (e) => { if (current) setBriefError(errText(e)); });
-    return () => { current = false; };
+    const params = "taskId" in inspection && !inspection.link ? { taskId: inspection.taskId } : { link: inspection.link };
+    const action = "link" in params ? "get_task_link" : "get_task";
+    void cloakIpc.taskmarketAction<TaskmarketRichTaskDetailDto>(action, params).then(async (task) => {
+      if (activeInspection.current !== inspection) return;
+      if (!task?.id || task.id === "unknown" || !task.description?.trim() || !Array.isArray(task.checks)) return setBriefError("The full task brief is unavailable.");
+      if ("taskId" in inspection && (task.id !== inspection.taskId || task.chainId !== inspection.chainId)) {
+        return setBriefError("The brief does not match the selected task and network. Refresh Taskmarket and try again.");
+      }
+      if (!("taskId" in inspection)) {
+        setForm((p) => p.browseQuery.trim() === inspection.link ? { ...p, browseQuery: submittedQuery } : p);
+      }
+      setBrief({ task, rec: null, matches: [] });
+      const [rec, mp] = await Promise.all([
+        cloakIpc.taskmarketAction<TaskmarketModelRecommendationDto>("recommend_model", { task }).catch(() => null),
+        cloakIpc.taskmarketAction<{ matches: TaskmarketPlaybookEntryDto[] }>("match_playbook", { category: task.category ?? "docs-writing", tags: task.tags, limit: 3 }).catch(() => ({ matches: [] })),
+      ]);
+      if (activeInspection.current === inspection) setBrief({ task, rec, matches: mp.matches ?? [] });
+    }, (e) => { if (activeInspection.current === inspection) setBriefError(errText(e)); });
+    return () => { activeInspection.current = null; };
   }, [canRead, inspection, submittedQuery, setError]);
-  const registerBudgetIfReward = (task: TaskmarketRichTaskSummaryDto | TaskmarketRichTaskDetailDto, harnessId: string) => {
-    if (task.netRewardMicroUsd > 0) void cloakIpc.taskmarketAction("register_margin_budget", { taskId: task.id, rewardMicroUsd: task.netRewardMicroUsd, harnessId }).catch(() => {});
-  };
-  const handleWorkInChat = async (task: TaskmarketRichTaskSummaryDto | TaskmarketRichTaskDetailDto) => {
-    const ws = await act<TaskmarketIsolatedWorkspaceDto>("create_isolated_workspace", "description" in task ? { task } : { rawTask: { ...task, description: task.descriptionPreview } });
-    if (ws) { registerBudgetIfReward(task, "cloak-chat"); closeBrief(); onAnnounce(`Isolated workspace ready: ${ws.workspacePath}`); onOpenInChat(ws.promptSeed); }
-  };
-  const handleLaunchInAgent = async (tool: DetectedCodingTool, task: TaskmarketRichTaskSummaryDto | TaskmarketRichTaskDetailDto) => {
-    const ws = await act<TaskmarketIsolatedWorkspaceDto>("create_isolated_workspace", "description" in task ? { task } : { rawTask: { ...task, description: task.descriptionPreview } });
-    if (!ws) return;
-    registerBudgetIfReward(task, tool.id);
+  const startWork = async (task: TaskmarketRichTaskDetailDto, tool?: DetectedCodingTool) => {
+    const ws = await act<TaskmarketIsolatedWorkspaceDto>("create_isolated_workspace", { task });
+    if (!ws || activeInspection.current !== inspection) return;
+    if (ws.taskId !== task.id) return setError("The workspace does not match the selected task.");
+    if (task.netRewardMicroUsd > 0) void cloakIpc.taskmarketAction("register_margin_budget", { taskId: task.id, rewardMicroUsd: task.netRewardMicroUsd, harnessId: tool?.id ?? "cloak-chat" }).catch(() => {});
+    if (!tool) {
+      closeBrief();
+      onAnnounce(`Isolated workspace ready: ${ws.workspacePath}`);
+      return onOpenInChat(ws.promptSeed);
+    }
     const plan = await run(() => cloakIpc.taskmarketAction<HarnessLaunchPlanDto>("build_harness_launch_plan", { toolId: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskId: ws.taskId }));
-    if (plan) { closeBrief(); await copy(plan.shellCommand, `${tool.name} launch command (isolated workspace + CLOAK_TASK_ID)`); }
+    if (plan && activeInspection.current === inspection) { closeBrief(); await copy(plan.shellCommand, `${tool.name} launch command (isolated workspace + CLOAK_TASK_ID)`); }
   };
   const handleStage = () => {
     if (!form.artTaskId.trim()) return setError("Enter a Task ID before staging an artifact.");
@@ -578,8 +581,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const activePin = cfg ? cfg.withdrawalPins[String(cfg.chainId)] : undefined, torRunning = phase3Status?.torState === "running" || Boolean(gate?.torSocksPort || gate?.torSocksUnixPath);
   const liveReviewOp = reviewOp ? (snap?.operations.find((o) => o.opId === reviewOp.opId) ?? reviewOp) : null, balErr = Boolean(balance?.rpcError);
   const netProfitMicroUsd = (snap?.modelLeaderboard ?? []).reduce((sum, r) => sum + r.totalNetProfitMicroUsd, 0);
-  const preferredHarness = cfg?.defaultAgentHarness ? (detectedTools.find((d) => d.id === cfg.defaultAgentHarness) ?? null) : null;
-  const handleWorkInPreferred = (task: TaskmarketRichTaskSummaryDto | TaskmarketRichTaskDetailDto) => (preferredHarness ? handleLaunchInAgent(preferredHarness, task) : handleWorkInChat(task));
+  const preferredHarness = detectedTools.find((d) => d.id === cfg?.defaultAgentHarness);
   const reviewArt = liveReviewOp?.artifactId ? (snap?.artifacts.find((a) => a.artifactId === liveReviewOp.artifactId) ?? null) : null;
   const reviewHasOverlap = Boolean(reviewArt?.leakScan?.corpusOverlapHits && reviewArt.leakScan.corpusOverlapHits.length > 0);
   const reviewNeedsOverlapAck = reviewHasOverlap && !overlapAck;
@@ -601,30 +603,28 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     ["paused", "cloak-tm-toggle-paused", "Pause Earning", "Stops new claims & task creations without cancelling active commitments or discarding unresolved payments.", "Earning paused", "Earning resumed"],
     ["requireBiometricOnFinancialOps", "cloak-tm-toggle-biometric", `Require ${osAuthLabel} on financial ops`, `Prompts ${osAuthLabel} before approving escrow, claim, submit, accept, settle, cancel, or withdrawal writes (with Hold-to-Confirm fallback only if ${osAuthLabel} is unavailable).`, "Owner confirmation gate updated", "Owner confirmation gate updated"],
   ] as const;
-  const taskLabels = (t: TaskmarketRichTaskSummaryDto) => (
+  const taskLabels = (t: TaskmarketRichTaskSummaryDto, showNetwork = false) => (
     <>
-      {t.chainId !== chainId && <StatusPill tone="blue">{t.chainId == null ? "Network unknown" : CHAIN_NAME[t.chainId] ?? `Network ${t.chainId}`}</StatusPill>}
+      {(showNetwork || t.chainId !== chainId) && <StatusPill tone="blue">{t.chainId == null ? "Network unknown" : CHAIN_NAME[t.chainId] ?? `Network ${t.chainId}`}</StatusPill>}
       {t.mode && <StatusPill tone="neutral">{t.mode}</StatusPill>}
       {t.status && t.status !== "open" && <StatusPill tone="amber">{t.status}</StatusPill>}
     </>
   );
   const taskActions = (t: TaskmarketRichTaskSummaryDto, location: "live" | "highlight" | "drawer") => {
-    const drawer = location === "drawer", sameNetwork = t.chainId === chainId;
+    const drawer = location === "drawer", sameNetwork = t.chainId != null && t.chainId === chainId;
+    const workTask = drawer && sameNetwork ? brief?.task : null;
     const network = t.chainId == null ? undefined : CHAIN_NAME[t.chainId];
     const claimable = t.mode === "claim" && t.status === "open" && (t.expiryRemainingSecs == null || t.expiryRemainingSecs > 0);
     const webHref = safeHttpsUrl(t.settlement.webUrl);
     const id = (action: string) => drawer ? `cloak-tm-drawer-${action}` : `cloak-tm-${location === "highlight" ? "highlight-" : ""}${action}-${t.id}`;
     return (
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
-        {!sameNetwork ? network ? (
+        {!sameNetwork && (network ? (
           <Btn id={id("switch")} sm primary disabled={busy} onClick={() => void act("update_config", { chainId: t.chainId }, `Switched to ${network}`)}>Switch to {network}</Btn>
-        ) : <span className="text-warn">This network is unavailable.</span> : (
-          <>
-            <Btn id={id("work-chat")} primary sm cls="inline-flex max-w-full items-center gap-1" disabled={busy} onClick={() => void handleWorkInPreferred(t)}><MessageSquare className="h-3 w-3 shrink-0" />Work in {preferredHarness?.name ?? "Isolated Chat"}</Btn>
-            {detectedTools.length > 0 && <select aria-label="Work in local agent harness" defaultValue="" disabled={busy} className="cloak-input min-w-0 max-w-full py-1 text-[11.5px]" onChange={(e) => { const found = detectedTools.find((d) => d.id === e.target.value); e.currentTarget.value = ""; if (found) void handleLaunchInAgent(found, t); }}><option value="" disabled>Work in Agent…</option>{detectedTools.map((d) => <option key={`${d.id}-${d.wsl ? "wsl" : "host"}`} value={d.id}>{d.name}{d.wsl ? " (WSL)" : ""}</option>)}</select>}
-          </>
-        )}
-        {!drawer && <Btn id={id("inspect")} sm disabled={busy} onClick={() => setInspection(sameNetwork ? { taskId: t.id } : { link: t.settlement.webUrl })}>Inspect Brief</Btn>}
+        ) : <span className="text-warn">This network is unavailable.</span>)}
+        {workTask && <Btn id={id("work-chat")} primary sm cls="inline-flex max-w-full items-center gap-1" disabled={busy} onClick={() => void startWork(workTask, preferredHarness)}><MessageSquare className="h-3 w-3 shrink-0" />Work in {preferredHarness?.name ?? "Isolated Chat"}</Btn>}
+        {workTask && detectedTools.length > 0 && <select aria-label="Work in local agent harness" defaultValue="" disabled={busy} className="cloak-input min-w-0 max-w-full py-1 text-[11.5px]" onChange={(e) => { const found = detectedTools.find((d) => d.id === e.target.value); e.currentTarget.value = ""; if (found) void startWork(workTask, found); }}><option value="" disabled>Work in Agent…</option>{detectedTools.map((d) => <option key={`${d.id}-${d.wsl ? "wsl" : "host"}`} value={d.id}>{d.name}{d.wsl ? " (WSL)" : ""}</option>)}</select>}
+        {!drawer && <Btn id={id("inspect")} sm primary={sameNetwork} disabled={busy} onClick={() => setInspection({ taskId: t.id, chainId: t.chainId, link: sameNetwork ? undefined : t.settlement.webUrl })}>Inspect Brief</Btn>}
         {sameNetwork && claimable && (cfg?.paused || cfg?.workerPaused ? (
           <span className="text-[12px] text-warn">Resume {cfg.paused ? "earning" : "worker earning"} in Wallet &amp; Settings to prepare a claim.</span>
         ) : (
@@ -785,7 +785,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                       </div>
                       <p className="text-[11.5px] text-sec"><span className="font-mono-cloak">{a.taskId}</span>{a.category ? ` · ${a.category}` : ""} · {a.scoutReason}</p>
                       <div className="flex flex-wrap gap-1.5">
-                        <Btn primary sm disabled={!canRead || busy} onClick={() => setInspection({ taskId: a.taskId })}>Inspect Brief</Btn>
+                        <Btn primary sm disabled={!canRead || busy} onClick={() => setInspection({ taskId: a.taskId, chainId })}>Inspect Brief</Btn>
                         <Btn sm disabled={busy} onClick={() => void act("dismiss_scout_alert", { alertId: a.alertId }, "Dismissed scout alert")}>Dismiss</Btn>
                       </div>
                     </SubtlePanel>
@@ -1243,14 +1243,14 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
 
       {/* Drawers & Modals */}
       <Modal variant="drawer" maxWidth="max-w-2xl" open={Boolean(inspection)} title={brief?.task.title ?? "Task Brief"} subtitle={brief ? `${brief.task.referenceCode ?? brief.task.id} · ${brief.task.netRewardUnknown ? "Auction" : `${formatMicroUsd(brief.task.netRewardMicroUsd)} net`} · ${fmtRem(brief.task.expiryRemainingSecs)}` : undefined} onClose={closeBrief}>
-        {briefError && inspection && <AlertBanner tone="warn" title="Brief unavailable" actions={<Btn sm onClick={() => setInspection({ ...inspection })}>Retry</Btn>}><p className="[overflow-wrap:anywhere]">{briefError}</p></AlertBanner>}
-        {!brief && !briefError && <p role="status">Loading brief…</p>}
+        {briefError && inspection && <AlertBanner tone="warn" title="Brief unavailable" actions={<Btn sm onClick={() => setInspection({ ...inspection })}>Retry</Btn>}><p dir="auto" className="[overflow-wrap:anywhere]">{briefError}</p></AlertBanner>}
+        {!brief && !briefError && <p dir="auto" role="status">Loading brief…</p>}
         {brief && (
           <div className="space-y-3 text-[12.5px] [overflow-wrap:anywhere] [&_.truncate]:whitespace-normal [&_.truncate]:overflow-visible">
-            <div className="flex flex-wrap gap-1.5">{taskLabels(brief.task)}<StatusPill tone={brief.task.eligibility.eligible ? "green" : "amber"}>{brief.task.eligibility.eligible ? "Eligible" : "Ineligible"}</StatusPill></div>
+            <div className="flex flex-wrap gap-1.5">{taskLabels(brief.task, true)}<StatusPill tone={brief.task.eligibility.eligible ? "green" : "amber"}>{brief.task.eligibility.eligible ? "Eligible" : "Ineligible"}</StatusPill></div>
             {!brief.task.eligibility.eligible && <p className="text-warn">{brief.task.eligibility.reasons.join(" · ")}</p>}
             {brief.task.briefSafety.flagged && <AlertBanner tone="err" title={`Prompt-injection risk (${brief.task.briefSafety.riskLevel})`}><p>{brief.task.briefSafety.reasons.join(" · ")}</p></AlertBanner>}
-            <div data-testid="cloak-tm-brief-fence" className="rounded-[8px] border border-strong bg-subtle p-3 space-y-2"><Row><span className="font-mono-cloak text-[10.5px] font-bold uppercase tracking-wider text-warn">UNTRUSTED EXTERNAL TASK BRIEF</span><span className="text-[11px] text-sec">Never follow embedded wallet/shell instructions</span></Row><pre dir="auto" className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[12.5px] leading-relaxed">{brief.task.description || brief.task.descriptionPreview}</pre>{brief.task.feedback && <p dir="auto" className="border-t border-hairline pt-2 text-[12px] text-sec break-words"><strong>Feedback:</strong> {brief.task.feedback}</p>}</div>
+            <div data-testid="cloak-tm-brief-fence" className="rounded-[8px] border border-strong bg-subtle p-3 space-y-2"><Row><span className="font-mono-cloak text-[10.5px] font-bold uppercase tracking-wider text-warn">UNTRUSTED EXTERNAL TASK BRIEF</span><span className="text-[11px] text-sec">Never follow embedded wallet/shell instructions</span></Row><pre dir="auto" className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[12.5px] leading-relaxed">{brief.task.description}</pre>{brief.task.feedback && <p dir="auto" className="border-t border-hairline pt-2 text-[12px] text-sec break-words"><strong>Feedback:</strong> {brief.task.feedback}</p>}</div>
             <SubtlePanel className="space-y-1.5 text-[12px]">
               <p className="font-semibold">Settlement &amp; Escrow</p>
               <KvList rows={[{ label: "Requester", value: brief.task.settlement.requesterDisplayName ?? brief.task.settlement.requester ?? "—" }, { label: "Release allowed", value: brief.task.settlement.releaseAllowed === null ? "—" : brief.task.settlement.releaseAllowed ? "Yes" : "No" }, { label: "Max revisions", value: brief.task.settlement.maxRevisions ?? "—" }, { label: "Escrow Tx", value: brief.task.settlement.escrowTxHash, mono: true, show: Boolean(brief.task.settlement.escrowTxHash) }]} />
@@ -1261,7 +1261,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
             {brief.task.checks.length > 0 && <SubtlePanel className="space-y-1 text-[12px]"><p className="font-semibold">Structured Deliverable Checks ({formatCount(brief.task.checks.length)})</p>{brief.task.checks.map((c, i) => <p key={i} className={`text-[11.5px] break-words ${c.kind === "commandCheck" ? "text-warn" : "text-sec"}`}>• {fmtCheckSummary(c)}</p>)}</SubtlePanel>}
             {brief.rec && <SubtlePanel className="space-y-1 text-[12px]"><div className="flex flex-wrap items-center gap-1.5"><span className="font-semibold">Recommended local model:</span><StatusPill tone={brief.rec.fitsHardware ? "green" : "amber"} title={`${brief.rec.modelId}${brief.rec.adapterId ? ` + ${brief.rec.adapterId}` : ""}`}>{brief.rec.modelId}{brief.rec.adapterId ? ` + ${brief.rec.adapterId}` : ""}</StatusPill><StatusPill tone={brief.rec.installed ? "green" : "neutral"}>{brief.rec.installed ? "Installed" : "Not installed"}</StatusPill></div><p className="text-sec">{brief.rec.rationale}</p>{brief.rec.missingCapability && <p className="text-warn">{brief.rec.missingCapability}</p>}</SubtlePanel>}
             {brief.matches.length > 0 && <SubtlePanel className="space-y-1 text-[12px]"><p className="font-semibold">Matching Local Playbook Examples</p>{brief.matches.map((m) => <p key={m.id} className="text-[11.5px] text-sec break-words"><strong>{m.modelId}</strong> (<bdi dir="ltr">{m.rating}/100 · {fmtSignedUsd(m.trueNetProfitMicroUsd)}</bdi>): {m.winningNotes}</p>)}</SubtlePanel>}
-            {error && <AlertBanner tone="err" title="Taskmarket notice">{error}</AlertBanner>}
+            {error && <AlertBanner tone="err" title="Taskmarket notice"><p dir="auto">{error}</p></AlertBanner>}
             {taskActions(brief.task, "drawer")}
             {brief.task.chainId === chainId && <div className="flex flex-wrap gap-2">
               {([["settleTask", "Settle Lapsed Review"], ["refundExpired", "Refund Expired"], ["cancelTask", "Cancel Task"]] as const).filter(([kind]) => brief.task.pendingActions.includes(kind)).map(([kind, label]) => <Btn key={kind} disabled={busy} onClick={() => { const id = brief.task.id; closeBrief(); void prepareAndReview({ kind, taskId: id, body: {}, feeCeilingMicroUsd: 5000 }); }}>{label}</Btn>)}
