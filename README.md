@@ -218,11 +218,11 @@ This version is under review. For current downloads, follow the [0.10.7-beta.1 i
 
 **Taskmarket.** In **Work → Taskmarket → Earn**, choose **Inspect Brief** on a highlighted task or a search result. You can also paste `taskmarket.dev/tasks/<id>` into search with the full task ID. Check the network, instructions and acceptance checks. If you switch networks, reopen the task. If the brief fails to load, choose **Retry**. If the task or network differs from the card, refresh the list and inspect it again.
 
-Start work from the open brief. **Work in Isolated Chat** opens a draft. Selecting an agent prepares a command to copy. Check the tool path, especially if you have the same tool in Windows and WSL. If you started from a card on 0.10.7, [back up your work first](#windows-and-linux-0107-beta1).
+Start work from the open brief. **Work in Isolated Chat** opens the instructions and checks in a separate, editable draft. This conversation leaves out your project context, Local notes, profile, memory and device details. Check the model and server before choosing **Send**. A local server can forward requests. Selecting an agent prepares a command to copy. Check the tool path, especially if you have the same tool in Windows and WSL. If you started from a card on 0.10.7, [back up your work first](#windows-and-linux-0107-beta1).
 
 **Local Chat.** Check the model and the full server address under **Chat destination** before sending a photo. A server on this computer can forward requests. Changing the model or server address leaves earlier images out of the next request. Earlier text, including text extracted from files, can still be included. Start a new chat to leave the conversation behind.
 
-**Retry a message.** If a local server fails to answer a message without attachments, you can switch to an installed built-in model in **Local → Models**. Return to Chat, check the model named above **Ask Again**, then choose **Ask Again**. Your unsent draft stays in place. For a message with a file or photo, return to the original model and server before retrying.
+**Retry a message.** If a local server fails to answer a message without attachments, you can switch to an installed built-in model in **Local → Models**. Return to Chat, check the model named above **Ask Again**, then choose **Ask Again**. Your unsent draft stays with its conversation while Cloak is open. Quitting the app discards unsent drafts. For a message with a file or photo, return to the original model and server before retrying.
 
 ### Windows and Linux 0.10.7-beta.1
 

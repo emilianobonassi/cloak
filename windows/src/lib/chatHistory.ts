@@ -13,7 +13,7 @@ export interface ChatMessage {
   citations?: RagCitationDto[]; guarantees?: string[]; attachments?: Array<{ id: string; name: string; truncated: boolean; kind?: ChatAttachment["kind"]; detail?: string | null }>;
   tokens?: TokenCounts; surplusReceipt?: SurplusTurnReceipt | null; usageReceipt?: CloudUsageReceipt | null; restoredCount?: number;
   phalaReceipt?: PhalaReceipt | null; phalaProof?: PhalaProof | null;
-  failure?: ChatFailure; agent?: true; steps?: AgentStep[]; end?: Exclude<AgentTaskEnd, { kind: "answered" }>;
+  source?: "taskmarket"; failure?: ChatFailure; agent?: true; steps?: AgentStep[]; end?: Exclude<AgentTaskEnd, { kind: "answered" }>;
 }
 export interface ChatLink { id: string; title: string; }
 export interface SavedChats { saving: boolean; chats: Array<{ id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean }>; }
@@ -36,7 +36,7 @@ function draftStore() {
     },
   };
 }
-export interface Chat { draft: ReturnType<typeof draftStore>; id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
+export interface Chat { source?: "taskmarket"; draft: ReturnType<typeof draftStore>; id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
 interface Chats { list: Chat[]; openId: string; saving: boolean; busy: boolean; }
 
 const MAX_HELD_ATTACHMENTS = 24;
@@ -65,12 +65,12 @@ export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
   }
   return turns;
 }
-const liveChat = (base: SavedChats["chats"][number], stored: boolean): Chat => ({ ...base, draft: draftStore(), stored, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null });
+const liveChat = (base: SavedChats["chats"][number], stored: boolean): Chat => ({ ...base, source: base.messages[0]?.source, draft: draftStore(), stored, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null });
 const blankChat = (continuedFrom: ChatLink | null): Chat => liveChat({ id: crypto.randomUUID(), created: Date.now(), messages: [], continuedFrom, unreadable: false }, false);
-const openEmpty = (chats: Chats): Chats => {
-  const empty = chats.list.find(isEmptyChat);
+const openEmpty = (chats: Chats, source?: Chat["source"]): Chats => {
+  const empty = chats.list.find((c) => c.source === source && isEmptyChat(c));
   if (empty) return { ...chats, openId: empty.id };
-  const chat = blankChat(null);
+  const chat = { ...blankChat(null), source };
   return { ...chats, list: [chat, ...chats.list], openId: chat.id };
 };
 const keepOnly = (chats: Chats, stay: (c: Chat) => boolean): Chats => { const list = chats.list.filter(stay); return list.some((c) => c.id === chats.openId) ? { ...chats, list } : openEmpty({ ...chats, list }); };
@@ -113,7 +113,7 @@ export function useChatHistory() {
   }
 
   function beginTurn(chatId: string, turnId: string, route: DoorRoute, model: string, task = false) {
-    const saving = latest.current.saving;
+    const { saving } = latest.current, source = find(chatId)?.source;
     updateChat(chatId, (c) => ({ ...c, pending: { turnId, route, model, started: Date.now(), text: "", ...(task ? { steps: [] } : {}) }, memoryOnly: c.memoryOnly || !saving }));
     const patch = (fn: (p: PendingTurn) => PendingTurn) => updateChat(chatId, (c) => (c.pending?.turnId === turnId ? { ...c, pending: fn(c.pending) } : c));
     return {
@@ -122,7 +122,7 @@ export function useChatHistory() {
       step: (step: AgentStep) => patch((p) => (p.steps ? { ...p, steps: [...p.steps, step] } : p)),
       reworded: (text: string) => patch((p) => ({ ...p, reworded: text })),
       answer: (m: ChatMessage) => updateChat(chatId, (c) => ({ ...c, messages: [...c.messages, m], pending: c.pending?.turnId === turnId ? { ...c.pending, text: "" } : c.pending })),
-      async save(m: ChatMessage) { if (saving) try { if (await keep(chatId)) await write(() => cloakIpc.saveChatMessage(chatId, m)); } catch { if (find(chatId)) setError("Cloak couldn’t save this message. It will stay in memory."); } },
+      async save(m: ChatMessage) { if (saving) try { if (await keep(chatId)) await write(() => cloakIpc.saveChatMessage(chatId, source ? { ...m, source } : m)); } catch { if (find(chatId)) setError("Cloak couldn’t save this message. It will stay in memory."); } },
       end: () => updateChat(chatId, (c) => (c.pending?.turnId === turnId ? { ...c, pending: null } : c)),
     };
   }
@@ -166,7 +166,7 @@ export function useChatHistory() {
   return {
     chats: chats.list, openChat: chats.list.find((c) => c.id === chats.openId) as Chat,
     saving: chats.saving, busy: chats.busy, error, agentOn, setAgentOn, beginTurn, current: find, remove, change,
-    newChat: (): string | null => (latest.current.busy ? null : (commit(openEmpty), latest.current.openId)),
+    newChat: (source?: Chat["source"]): string | null => (latest.current.busy ? null : (commit((s) => openEmpty(s, source)), latest.current.openId)),
     continueChat: (from: ChatLink): string | null => { if (latest.current.busy) return null; const c = blankChat(from); commit((s) => ({ ...s, list: [c, ...s.list], openId: c.id })); return c.id; },
     select: (id: string) => commit((s) => ({ ...s, openId: id })),
     dismiss: (chatId: string, msgId: string) => updateChat(chatId, (c) => ({ ...c, messages: c.messages.filter((m) => m.id !== msgId) })),

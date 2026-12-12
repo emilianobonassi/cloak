@@ -1763,6 +1763,8 @@ camel_struct!(@de struct ChatSubmission {
     local_server_url: Option<String>,
     #[serde(default)]
     local_retry: bool,
+    #[serde(default)]
+    omit_local_context: bool,
 });
 
 #[tauri::command]
@@ -2312,7 +2314,8 @@ fn authorize_chat_spend(rt: &CloakRuntime, cfg: &CloakConfig, req: &ChatTurnRequ
 async fn answer_chat_turn(
     submission: ChatSubmission, on_reply: &Channel<String>, stopped: watch::Receiver<bool>, app: &AppHandle, runtime: &Arc<CloakRuntime>,
 ) -> Result<ChatTurnResponse, AppError> {
-    let ChatSubmission { turn: mut request, local_server_url, local_retry } = submission;
+    let ChatSubmission { turn: mut request, local_server_url, local_retry, omit_local_context } = submission;
+    if omit_local_context { request.use_rag = false; }
     let cfg = runtime.door_state.config();
     let mut turn = prepare_turn(&request, &cfg, runtime).await?;
     let mut citations = (!turn.rag_hits.is_empty()).then(|| turn.rag_hits.iter().map(RagCitationDto::from).collect::<Vec<_>>());
@@ -2361,7 +2364,7 @@ async fn answer_chat_turn(
     if request.route == DoorRoute::Local {
         let scrub = turn.scrub;
         let needs_vision = sent_images(&request.attachments).next().is_some() || turn.history.iter().any(|m| sent_images(&m.attachments).next().is_some());
-        if (needs_vision || local_retry) && local_server_url != cfg.local_server_url {
+        if (needs_vision || local_retry || omit_local_context) && local_server_url != cfg.local_server_url {
             return Ok(ChatTurnResponse {
                 id: turn_id, route: DoorRoute::Local, model: request.model, timestamp: now, failure: Some(ChatTurnFailure::NotSent),
                 reply: "The Local AI destination changed. Check the selected model and ask again.".into(), ..Default::default()
@@ -2373,7 +2376,7 @@ async fn answer_chat_turn(
                 && let Ok(spec) = find_curated_model(mid, None) && inspect_model_on_disk(&default_models_dir(&runtime.data_dir), spec).mmproj_path.is_some()
             { let _ = start_managed_llama_internal(runtime, mid, true).await; }
         }
-        let local_ctx = local_memory::build_local_context_prefix(&runtime.data_dir, &cfg);
+        let local_ctx = if omit_local_context { None } else { local_memory::build_local_context_prefix(&runtime.data_dir, &cfg) };
         let messages = local_chat_messages(local_ctx.as_deref(), turn.rag_context.as_deref(), turn.history, turn.prompt, &request.attachments);
         let LocalReply { reply, model: used_model, mut guarantees, failure, stopped: local_stopped } =
             unless_stopped(&stopped, dispatch_local_loopback(runtime, &cfg, &request.model, &messages, scrub.secret_count, |p| { let _ = on_reply.send(p.into()); })).await.unwrap_or_else(|| LocalReply::stopped(&request.model));
