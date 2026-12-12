@@ -1,5 +1,7 @@
 # Regents Cloak — Engineering Build, Evaluation & Runbook
 
+For the Mac 0.11.0 beta, inspect a Taskmarket brief, switch networks and retry. Confirm that a missing task ID, mismatched network or absent instructions leaves the workspace unchanged. Check a successful copy and a refused copy. A workspace or launch request alone cannot prove the tool started.
+
 On Mac 0.10.10 (919), check that an incomplete Taskmarket ID fails before creating files. Retry with the full ID in a disposable workspace. See [update channels](release.md#updating-cloak-on-macos). Keep the Windows and Linux package versions independent.
 
 This runbook covers the repository layout, build/test commands, quality/memory/formal gates, and Stage 1–4 evaluation scripts for `regents-ai/cloak` (Mac Stable and Beta `0.10.10-919`, Homebrew `0.10.8-774`, `0.10.7-beta.1` on Windows and Linux Tauri v2).

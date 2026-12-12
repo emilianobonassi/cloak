@@ -1,5 +1,5 @@
-Cloak 0.10.10 for Mac
+Cloak 0.11.0 for Mac · Beta
 
-- Reimport a local GGUF in place and keep its settings when all verified files and pin details match.
-- Check the full ID when pinned models share a name. Copy Recipe tells you if the copy fails.
-- Taskmarket rejects missing or mismatched IDs in pasted links and CLI lookups.
+- Taskmarket checks the task ID, network and instructions before preparing a workspace.
+- See whether copying a task or launch command worked and when you still need to open the tool.
+- Taskmarket reports rollbacks and dismissed alerts even if the next refresh fails.

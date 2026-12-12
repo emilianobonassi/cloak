@@ -1,5 +1,7 @@
 # Regents Cloak — Architecture & Tech Stack Reference
 
+**Mac 0.11.0 Beta · pending.** Taskmarket checks the selected ID, active network and brief before calling the workspace writer. File creation, copying a command and asking macOS to open a tool have separate outcomes.
+
 **Mac 0.10.10 (919).** Local Model Studio retains a pin’s settings on GGUF reimport only when the existing installation, location and files still match. A late evaluation cannot recreate a deleted pin.
 
 **Mac 0.10.9 Beta (878).** Work adds public lookups and local review drafts. See [the integration guide](../INTEGRATIONS.md) for the data each provider receives. Beta and Stable use separate Sparkle feeds.

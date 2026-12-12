@@ -1,5 +1,7 @@
 # Cloak Wallet Security, Recovery & 30-Day zkAPI Limit
 
+**Mac 0.11.0 Beta · pending.** Checking a Taskmarket brief verifies its ID and network. Treat the instructions as untrusted. Preparing a workspace does not approve a claim, payment or wallet signature.
+
 **Mac 0.10.10 (919).** Taskmarket checks the returned task ID before preparing a workspace through the CLI. Creating a workspace saves local files. It does not claim the task or authorize a payment.
 
 **Mac 0.10.9 Beta (878).** IMD and POIDH lookups are public reads. Drafting a review in Chat does not authorize any transaction. Arkhai SCM compares quotes locally and cannot reserve capacity.

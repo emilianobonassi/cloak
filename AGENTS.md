@@ -1,5 +1,7 @@
 # Regents Cloak: agent instructions
 
+Mac 0.11.0 is a pending Beta. Keep Stable on 919 and check the signed Beta update separately before reporting availability.
+
 Mac 0.10.10 (919) uses the same signed and notarized build for Stable and Beta. Verify GitHub Latest, the Stable offer from 774 and the separate Beta feed before announcing availability.
 
 `regents-ai/cloak` is a **public MIT-licensed** repository. Never commit secrets, personal filesystem paths (`/Users/...`), `.env*` contents, or unaudited claims.

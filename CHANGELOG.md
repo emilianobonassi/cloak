@@ -31,6 +31,16 @@ All notable changes to Cloak are documented in this file.
 - **Secrets & SSH Broker (Windows and Linux).** An old tunnel can no longer overwrite the next attempt’s status. Cloak distinguishes SSH startup from a verified connection. Windows and Linux save edits in order, preserve entries on failed host scans and confirm copying only after the clipboard accepts the prompt.
 - **Cloak Incognito (Windows and Linux).** The app, command help, status output and connected-app errors use the gateway’s new name. The Hermes provider accepts `cloak`, `regents-cloak` and `cloak-incognito`.
 
+## v0.11.0 (Mac Beta, pending publication) — 2026-12-12
+
+This is a release candidate. The current [Mac download](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) is 0.10.10 (919).
+
+### Work
+
+- **Taskmarket.** Before creating a workspace, Cloak checks that the brief matches the task and active network and includes instructions. If the check fails, refresh the list or try the full link again.
+- **Taskmarket tools.** Copy Task JSON reports whether the clipboard changed. If the launch command was copied, run it in your chosen tool. A request to open an app does not confirm that work started.
+- **Taskmarket recovery.** Rollbacks and dismissed alerts keep their own result if refreshing the task list fails.
+
 ## v0.10.10 (Mac Stable and Beta) — 2026-12-12
 
 [Mac 0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) first shipped on Beta. The Stable update uses the same signed and notarized build. On 0.10.8 (774), choose **Check for Updates…** in the Cloak menu in **All modes**. Already on 919? Keep **Beta** selected for [future previews](docs/release.md#updating-cloak-on-macos) or choose **Stable** for public releases. The Homebrew tap stays at 774. Windows and Linux downloads are unchanged.
