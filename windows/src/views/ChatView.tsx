@@ -152,7 +152,7 @@ const EffortMenu = ({ effort, onChange }: { effort: ResponseEffort; onChange: (e
   return <span className="relative inline-flex items-center"><Icon aria-hidden="true" className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-sec" /><select aria-label="Response effort" title={`Response effort: ${RESPONSE_EFFORT_META[effort].detail}`} value={effort} onChange={(e) => onChange(e.target.value as ResponseEffort)} className="appearance-none rounded-full border border-hairline bg-subtle py-1 pl-7 pr-2.5 text-[11.5px] font-medium text-sec cursor-pointer transition-colors hover:bg-hover">{(Object.keys(RESPONSE_EFFORT_META) as ResponseEffort[]).map((v) => <option key={v} value={v}>{RESPONSE_EFFORT_META[v].title}</option>)}</select></span>;
 };
 
-const FailedReply = memo(function FailedReply({ msg, failure, newest, retryHint, busy, onRetry, onDismiss, onShowSent }: { msg: ChatMessage; failure: ChatFailure; newest: boolean; retryHint?: string; busy: boolean; onRetry: (f: ChatFailure) => void; onDismiss: () => void; onShowSent: () => void }) {
+const FailedReply = memo(function FailedReply({ msg, failure, newest, retryHint, retryModel, busy, onRetry, onDismiss, onShowSent }: { msg: ChatMessage; failure: ChatFailure; newest: boolean; retryHint?: string; retryModel?: string; busy: boolean; onRetry: (f: ChatFailure) => void; onDismiss: () => void; onShowSent: () => void }) {
   const charged = msg.route !== "local" && failure.kind === "mayHaveSent", headerLabel = `${DOOR_ROUTE_META[msg.route].label} · ${msg.model}`;
   return (
     <article aria-label={failure.stopped ? "Stopped request" : "Failed request"} className="me-2 sm:me-6 rounded-[9px] bg-warn-bg p-3.5 space-y-2" style={{ border: msg.nearSignature ? signatureBorder(msg.nearSignature) : "1px solid var(--status-amber-border)" }}>
@@ -162,7 +162,7 @@ const FailedReply = memo(function FailedReply({ msg, failure, newest, retryHint,
       </div>
       {msg.text && <AnswerText text={msg.text} />}{msg.nearSignature && <SignatureLine signature={msg.nearSignature} />}
       <p className="text-[12px] text-sec"><bdi>{sentLine(msg.route, failure.kind)}</bdi></p>
-      {newest && retryHint && <p className="text-[12px] [overflow-wrap:anywhere]" dir="auto">{retryHint}</p>}
+      {newest && (retryHint || retryModel) && <p className="text-[12px] [overflow-wrap:anywhere]" dir="auto">{retryHint ?? `Ask Again will use the built-in model ${retryModel}.`}</p>}
       <div className="flex flex-wrap gap-2">
         {newest && msg.neuralPiiBlocked && <button type="button" className="cloak-btn-primary" disabled={busy} title="Send this single turn with regex and Private words masking only." onClick={() => onRetry({ ...failure, resend: { ...failure.resend, allowDegradedNeural: true } })}>Send Regex-Only</button>}
         {newest && <button type="button" className={msg.neuralPiiBlocked ? "cloak-btn-secondary" : "cloak-btn-primary"} disabled={busy || !!retryHint} title={charged ? "The last request may already have reached the provider. Sending again can incur another charge." : undefined} onClick={() => onRetry(failure)}>{retryLabel(msg.route, failure.kind)}</button>}
@@ -501,13 +501,17 @@ export function ChatView({
   const ask = async (chatId: string, resend: ChatResend, question: ChatMessage, before: ChatMessage[], fresh: boolean, continued: boolean, reviewed?: string) => {
     const turnId = crypto.randomUUID(), turn = history.beginTurn(chatId, turnId, resend.route, resend.model);
     const failAns = (text: string, stopped: boolean) => turn.answer({ id: crypto.randomUUID(), role: "assistant", text, route: resend.route, model: resend.model, failure: { kind: "notSent", stopped, question, resend } });
-    if (fresh && resend.route === "local") localRecipients.set(question, server);
+    if (resend.route === "local") localRecipients.set(question, server);
     setError(null); if (fresh) turn.show(question);
     try {
       const modelStopped = resend.route === "local" && state.localServerUrl === null ? await startChosenModel(resend.model) : null;
       if (modelStopped) return failAns(modelStopWords(modelStopped), false);
       const cloakStopped = await cloakFirst(chatId, resend.route);
       if (cloakStopped) return failAns(cloakStopped.stop ?? "", cloakStopped.stop === null);
+      if (!fresh && resend.route === "local") {
+        const current = await cloakIpc.getAppState().catch(() => null);
+        if (current?.localServerUrl !== server) return failAns("Cloak couldn't confirm the selected server. Check the destination and ask again.", false);
+      }
       let buffered = "", flushTimer: number | null = null;
       const flush = () => { if (flushTimer !== null) { window.clearTimeout(flushTimer); flushTimer = null; } if (buffered) { const c = buffered; buffered = ""; turn.write(c); } };
       let resp: ChatTurnResponse;
@@ -637,13 +641,26 @@ export function ChatView({
   useEffect(() => { onChatOpened(); }, [chat.id]);
   const giveBack = useEffectEvent(() => { const stop = history.current(chat.id)?.stop, back = stop?.back; if (stop && back) { history.reword(chat.id, { stop: { ...stop, back: null } }); putInBox(chat.id, back); } });
   useEffect(() => { giveBack(); }, [chat.id, chat.stop]);
-  const retryHint = ({ question, resend }: ChatFailure) => {
-    if (resend.route !== "local") return;
+  const retryTarget = (failure?: ChatFailure) => {
+    if (failure?.resend.route !== "local") return {};
+    const { question, resend } = failure;
     const original = localRecipients.get(question);
-    if (original !== server || resend.model !== activeModel) return `To ask again, select ${resend.model} on ${original ?? "the built-in engine"}.`;
-    if (textOnly && resend.attachments.some((f) => f.imageDataBase64)) return "Restore photo support for this model to ask again.";
+    if (original && server === null && !question.attachments?.length) {
+      const installed = builtIns.filter((m) => m.installed);
+      const retryModel = installed.find((m) => m.name === activeModel || m.id === activeModel)?.name
+        ?? (managed?.running ? managed.modelName : null) ?? (installed.find((m) => m.recommended) ?? installed[0])?.name;
+      if (retryModel) return { retryModel };
+    }
+    if (original !== server || resend.model !== activeModel) return { retryHint: `To ask again, select ${resend.model} on ${original ?? "the built-in engine"}.` };
+    if (textOnly && resend.attachments.some((f) => f.imageDataBase64)) return { retryHint: "Restore photo support for this model to ask again." };
+    return {};
   };
-  const retry = async (failedId: string, failure: ChatFailure) => { history.dismiss(chat.id, failedId); await ask(chat.id, failure.resend, failure.question, messages.filter((m) => m.id !== failedId), false, chat.continuedFrom !== null); };
+  const { retryHint, retryModel } = retryTarget(messages.at(-1)?.failure);
+  const retry = async (failedId: string, failure: ChatFailure) => {
+    const resend = retryModel ? { ...failure.resend, model: retryModel } : failure.resend;
+    history.dismiss(chat.id, failedId);
+    await ask(chat.id, resend, failure.question, messages.filter((m) => m.id !== failedId), false, chat.continuedFrom !== null);
+  };
   const handleToggleRead = useCallback((id: string, text: string) => { toggleReading(id, text).catch((err) => setError({ chat: chat.id, text: errText(err) })); }, [chat.id]);
 
   const hasCloudSecrets = route !== "local" && state.firewallSnapshot.blockSecrets && (preview?.secretCount ?? 0) > 0;
@@ -760,7 +777,7 @@ export function ChatView({
                 <>
                   {hiddenCount > 0 && <div className="flex justify-center"><button type="button" onClick={() => setVisibleLimit((n) => n + WINDOW_STEP)} className="cloak-btn-secondary text-[11.5px]">Show earlier messages ({formatInt(hiddenCount)} hidden)</button></div>}
                   {agentChat ? windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; if (msg.role !== "user") return null; const next = messages[i + 1], reply = next?.role === "assistant" ? next : null, newest = i === lastTask; return <TaskCard key={msg.id} task={msg} reply={reply} running={newest && reply === null && chat.pending?.steps ? chat.pending : null} newest={newest} block={runBlock} busy={busy} onStop={stopTurn} answerTools={reply && <ReadAloudButton reading={readingId === reply.id} onClick={() => handleToggleRead(reply.id, reply.text)} />} onRunAgain={() => { if (hasAgent(msg.route)) void runAgain(msg.route, msg.model, msg.text); }} />; })
-                    : windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; return msg.failure ? <FailedReply key={msg.id} msg={msg} failure={msg.failure} retryHint={retryHint(msg.failure)} newest={i === messages.length - 1} busy={busy} onRetry={(f) => void retry(msg.id, f)} onDismiss={() => history.dismiss(chat.id, msg.id)} onShowSent={() => setSentFor(msg.sentRequest?.turnId ?? null)} /> : <ChatMessageCard key={msg.id} msg={msg} index={i} canContinueCloud={continueOptions.length > 0} reading={readingId === msg.id} onTryCloud={tryCloud} onShowSent={setSentFor} onToggleRead={handleToggleRead} onAnnounce={onAnnounce} />; })}
+                    : windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; return msg.failure ? <FailedReply key={msg.id} msg={msg} failure={msg.failure} retryHint={retryHint} retryModel={retryModel} newest={i === messages.length - 1} busy={busy} onRetry={(f) => void retry(msg.id, f)} onDismiss={() => history.dismiss(chat.id, msg.id)} onShowSent={() => setSentFor(msg.sentRequest?.turnId ?? null)} /> : <ChatMessageCard key={msg.id} msg={msg} index={i} canContinueCloud={continueOptions.length > 0} reading={readingId === msg.id} onTryCloud={tryCloud} onShowSent={setSentFor} onToggleRead={handleToggleRead} onAnnounce={onAnnounce} />; })}
                   {chat.pending && !chat.pending.steps && deferredPendingText !== "" && <article aria-label="Assistant reply" aria-busy="true" className="me-2 sm:me-6 rounded-[9px] border border-hairline bg-card p-3.5 space-y-2"><div className="min-w-0 truncate text-[11.5px] font-semibold" title={`${DOOR_ROUTE_META[chat.pending.route].label} · ${chat.pending.model}`}>{DOOR_ROUTE_META[chat.pending.route].label} · {chat.pending.model}</div><AnswerText text={deferredPendingText} /></article>}
                   {chat.pending && !chat.pending.steps && <PendingTurnRow key={chat.pending.turnId} pending={chat.pending} cloakStarted={cloakStart?.started ?? null} onShowSent={() => setSentFor(chat.pending?.turnId ?? null)} />}
                   {chat.rewording && !chat.rewording.again && <article aria-label="Your message" aria-busy="true" className="ms-4 sm:ms-10 rounded-[9px] border border-strong bg-subtle p-3.5 space-y-2"><div className="text-[11.5px] font-semibold">You</div><Pane title="Original"><MessageText text={chat.rewording.original} /></Pane><RewritingRow started={chat.rewording.started} onCancel={() => cancelRewrite(chat.rewording?.id)} /></article>}
