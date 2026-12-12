@@ -422,22 +422,37 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     func launchTaskInAgent(_ tool: DetectedCodingTool, taskID: String, rawJSON: String?) async {
         let dir = dataDir, port = UInt16(settings.doorPort)
+        notice = nil
         await runFFI { () -> (TMIsolatedWorkspace, HarnessLaunchPlanDTO) in
             let ws = try Self.isolatedWorkspace(in: dir, taskID: taskID, rawJSON: rawJSON)
-            let plan = try CloakFFI.buildHarnessLaunchPlan(toolID: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskID: ws.taskId, doorPort: port)
-            return (ws, plan)
+            do {
+                let plan = try CloakFFI.buildHarnessLaunchPlan(toolID: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskID: ws.taskId, doorPort: port)
+                return (ws, plan)
+            } catch {
+                throw CloakFFIError(code: "launch_plan_failed", message: "Couldn’t prepare the launch for \(tool.name). Open TASK_BRIEF.md in the prepared workspace.\n\(ws.workspacePath)")
+            }
         } onSuccess: { ws, plan in
             registerMarginBudgetIfKnown(taskID: ws.taskId, harnessID: tool.id)
             activeSheet = nil
+            var message = "Workspace ready at \(ws.workspacePath)\n"
             if plan.mode == "guiFolder" {
                 let wsURL = URL(fileURLWithPath: ws.workspacePath, isDirectory: true)
                 let appURL = URL(fileURLWithPath: tool.path)
-                if FileManager.default.fileExists(atPath: tool.path) { NSWorkspace.shared.open([wsURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) }
-                else { NSWorkspace.shared.activateFileViewerSelecting([wsURL]) }
-                copyToPasteboard(plan.clipboardPrompt ?? ws.promptSeed, label: "Opened isolated workspace in \(tool.name) & copied prompt seed (wallet-free).")
+                if FileManager.default.fileExists(atPath: tool.path) {
+                    NSWorkspace.shared.open([wsURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                    message += "Asked macOS to open the workspace in \(tool.name). "
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([wsURL])
+                    message += "Couldn’t find \(tool.name). Asked Finder to show the workspace. "
+                }
+                message += Self.writeToPasteboard(plan.clipboardPrompt ?? ws.promptSeed)
+                    ? "Prompt copied." : "Couldn’t copy the prompt. Open TASK_BRIEF.md in the workspace."
             } else {
-                copyToPasteboard(plan.shellCommand, label: "Workspace ready at \(ws.workspacePath) — copied \(tool.name) launch command (with CLOAK_TASK_ID).")
+                message += Self.writeToPasteboard(plan.shellCommand)
+                    ? "Copied the \(tool.name) launch command. Cloak didn’t run it."
+                    : "Couldn’t copy the \(tool.name) launch command. Open TASK_BRIEF.md in the workspace."
             }
+            notice = message
         }
     }
     func compileCleanRoomBrief() async {
