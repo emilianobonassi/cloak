@@ -43,34 +43,46 @@ const LONG_DESCRIPTION = [
 ].join("\n");
 
 function platformPaths(platform: PreviewOs) {
-  if (platform === "linux") {
-    return {
-      cliPath: "/home/aleksandra-wisniewska/.local/share/regents-cloak/bin/taskmarket-cli-v2.14.0-linux-x86_64",
-      cliWalletDir: "/home/aleksandra-wisniewska/.local/share/regents-cloak/taskmarket/workspaces/unsafe-nested-wallet-dir",
-      quarantinedFile: "/home/aleksandra-wisniewska/.local/share/regents-cloak/spend-ledger.corrupt.2026-12-09T11-40-00Z.json",
-      exportPath: "/home/aleksandra-wisniewska/.local/share/regents-cloak/taskmarket/exports/taskmarket-lora-sft-dpo-2026-12-09.jsonl",
-      secretBacking: "Owner-only key file (0600)",
-      secretBackingDemo: "Linux Secret Service",
-      torSocksUnixPath: "/run/user/1000/regents-cloak/tor-socks5.sock",
-      isolationNote: "Browsing, posting, review, and pure CSV/JSON/text file checks are available. Untrusted command checks are disabled unless packaged sandbox verification passes — never host shell.",
-    };
-  }
+  const linux = platform === "linux";
+  const root = linux
+    ? "/home/aleksandra-wisniewska/.local/share/regents-cloak"
+    : "C:\\Users\\Aleksandra.Wisniewska\\AppData\\Local\\Regents\\Cloak";
+  const path = (relative: string) => linux ? `${root}/${relative}` : `${root}\\${relative.replaceAll("/", "\\")}`;
   return {
-    cliPath: "C:\\Users\\Aleksandra.Wisniewska\\AppData\\Local\\Regents\\Cloak\\bin\\taskmarket-cli-v2.14.0-win64.exe",
-    cliWalletDir: "C:\\Users\\Aleksandra.Wisniewska\\AppData\\Local\\Regents\\Cloak\\taskmarket\\workspaces\\unsafe-nested-wallet-dir",
-    quarantinedFile: "C:\\Users\\Aleksandra.Wisniewska\\AppData\\Local\\Regents\\Cloak\\spend-ledger.corrupt.2026-12-09T11-40-00Z.json",
-    exportPath: "C:\\Users\\Aleksandra.Wisniewska\\AppData\\Local\\Regents\\Cloak\\taskmarket\\exports\\taskmarket-lora-sft-dpo-2026-12-09.jsonl",
-    secretBacking: "Windows DPAPI",
-    secretBackingDemo: "Windows DPAPI",
-    torSocksUnixPath: null,
+    cliPath: path(linux ? "bin/taskmarket-cli-v2.14.0-linux-x86_64" : "bin/taskmarket-cli-v2.14.0-win64.exe"),
+    cliWalletDir: path("taskmarket/workspaces/unsafe-nested-wallet-dir"),
+    quarantinedFile: path("spend-ledger.corrupt.2026-12-09T11-40-00Z.json"),
+    exportPath: path("taskmarket/exports/taskmarket-lora-sft-dpo-2026-12-09.jsonl"),
+    secretBacking: linux ? "Owner-only key file (0600)" : "Windows DPAPI",
+    secretBackingDemo: linux ? "Linux Secret Service" : "Windows DPAPI",
+    torSocksUnixPath: linux ? "/run/user/1000/regents-cloak/tor-socks5.sock" : null,
     isolationNote: "Browsing, posting, review, and pure CSV/JSON/text file checks are available. Untrusted command checks are disabled unless packaged sandbox verification passes — never host shell.",
   };
 }
 
+const wallet = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
+const directPin = "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1";
+
+function directConnection(chainId: 8453 | 84532, secretBacking: string, grant: T.TaskmarketSnapshotDto["config"]["grant"]) {
+  const baseUrl = chainId === 8453 ? "https://api.taskmarket.dev/api" : "https://testnet-api-market.daydreams.systems/api";
+  return {
+    config: {
+      enabled: true, paused: false, adapter: "directApi", baseUrl, chainId,
+      securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null,
+      requireBiometricOnFinancialOps: true, computePolicy: "localOnly",
+      wallet: { walletAddress: wallet, singleAuthoritativeComputer: true, dedicatedTaskmarketWallet: true },
+      grant,
+      withdrawalPins: { [chainId]: { chainId, pinnedAddress: directPin } },
+      bundledCliPath: null, bundledCliWalletDir: null,
+    },
+    networkGate: { allowed: true, securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null, computePolicy: "localOnly", reason: null },
+    capabilities: { ...BASE_CAPS },
+    walletStatus: { configured: true, walletAddress: wallet, keyStoredInVault: true, secretBacking },
+  } as const;
+}
+
 function makeDemoBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const paths = platformPaths(platform);
-  const wallet = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
-  const pin = "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1";
   const tasks: T.TaskmarketRichTaskSummaryDto[] = [
     {
       id: "tm-demo-101", referenceCode: "TM-101", title: "Normalize quarterly CSV invoices to ISO-4217 schema",
@@ -131,18 +143,11 @@ function makeDemoBundle(platform: PreviewOs): TaskmarketFixtureBundle {
     },
   };
   const snapshot: T.TaskmarketSnapshotDto = {
-    config: {
-      enabled: true, paused: false, adapter: "directApi", baseUrl: "https://api.taskmarket.dev/api", chainId: 8453,
-      securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null,
-      requireBiometricOnFinancialOps: true, computePolicy: "localOnly",
-      wallet: { walletAddress: wallet, singleAuthoritativeComputer: true, dedicatedTaskmarketWallet: true },
-      grant: { allowedCategories: ["data-cleaning", "json-extraction", "csv-normalization", "text-summary"], rollingFeeAllowanceMicroUsd: 500_000, feeSpentMicroUsd: 25_000, expiresAt: "2027-01-01T00:00:00Z", maxActiveCommitments: 2 },
-      withdrawalPins: { "8453": { chainId: 8453, pinnedAddress: pin } },
-      bundledCliPath: null, bundledCliWalletDir: null,
-    },
-    networkGate: { allowed: true, securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null, computePolicy: "localOnly", reason: null },
-    capabilities: BASE_CAPS,
-    walletStatus: { configured: true, walletAddress: wallet, keyStoredInVault: true, secretBacking: paths.secretBackingDemo },
+    ...directConnection(8453, paths.secretBackingDemo, {
+      allowedCategories: ["data-cleaning", "json-extraction", "csv-normalization", "text-summary"],
+      rollingFeeAllowanceMicroUsd: 500_000, feeSpentMicroUsd: 25_000,
+      expiresAt: "2027-01-01T00:00:00Z", maxActiveCommitments: 2,
+    }),
     operations: [
       {
         opId: "op-demo-1", kind: "claimTask", phase: "prepared", chainId: 8453, taskId: "tm-demo-101",
@@ -207,7 +212,6 @@ function makeDemoBundle(platform: PreviewOs): TaskmarketFixtureBundle {
 
 function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const paths = platformPaths(platform);
-  const wallet = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
   const pin = "0xDeAdBeEf0123456789aBcDeF0123456789AbCdEf";
   const tasks: T.TaskmarketRichTaskSummaryDto[] = [
     {
@@ -527,7 +531,7 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       torSocksUnixPath: paths.torSocksUnixPath,
       computePolicy: "localOnly", reason: null,
     },
-    capabilities: BASE_CAPS,
+    capabilities: { ...BASE_CAPS },
     walletStatus: { configured: true, walletAddress: wallet, keyStoredInVault: true, secretBacking: paths.secretBacking, secretBackingOsManaged: platform === "windows" },
     operations: worstOps,
     artifacts: worstArtifacts,
@@ -604,7 +608,7 @@ function makeEmptyBundle(platform: PreviewOs): TaskmarketFixtureBundle {
         withdrawalPins: {}, bundledCliPath: null, bundledCliWalletDir: null,
       },
       networkGate: { allowed: false, securityProfile: "localOnly", requireTor: false, torSocksPort: null, torSocksUnixPath: null, computePolicy: "localOnly", reason: "Taskmarket requires Cloud allowed (privateCloud) security profile." },
-      capabilities: BASE_CAPS,
+      capabilities: { ...BASE_CAPS },
       walletStatus: { configured: false, walletAddress: null, keyStoredInVault: false, secretBacking: paths.secretBackingDemo },
       operations: [], artifacts: [], events: [], queuedNotificationIds: [],
       spendSnapshot: structuredClone(EMPTY_SPEND), lastSpendPersistenceError: null,
@@ -624,8 +628,6 @@ function makeEmptyBundle(platform: PreviewOs): TaskmarketFixtureBundle {
 
 function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const paths = platformPaths(platform);
-  const wallet = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
-  const pin = "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1";
   const task: T.TaskmarketRichTaskSummaryDto = {
     id: "tm-one-1", referenceCode: "TM-1", title: "Verify 1 CSV file",
     descriptionPreview: "Check 1 row in 1 file.",
@@ -634,7 +636,7 @@ function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
     hasSponsoredRewards: false, mode: "claim", status: "open", phase: "open",
     submissionCount: 1, pitchCount: 1, auctionBidCount: 1, expiryRemainingSecs: 3600,
     eligibility: { eligible: true, reasons: [] }, briefSafety: { flagged: false, riskLevel: "low", reasons: [] },
-    settlement: { requester: pin, requesterDisplayName: "Jo", reviewWindowSecs: 3600, maxRevisions: 1, releaseAllowed: true, escrowTxHash: null, webUrl: "https://taskmarket.dev/tasks/TM-1" },
+    settlement: { requester: directPin, requesterDisplayName: "Jo", reviewWindowSecs: 3600, maxRevisions: 1, releaseAllowed: true, escrowTxHash: null, webUrl: "https://taskmarket.dev/tasks/TM-1" },
   };
   const detail: T.TaskmarketRichTaskDetailDto = {
     ...task, description: "Check 1 row in 1 file.", feedback: null,
@@ -643,18 +645,10 @@ function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   };
   return {
     snapshot: {
-      config: {
-        enabled: true, paused: false, adapter: "directApi", baseUrl: "https://testnet-api-market.daydreams.systems/api", chainId: 84532,
-        securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null,
-        requireBiometricOnFinancialOps: true, computePolicy: "localOnly",
-        wallet: { walletAddress: wallet, singleAuthoritativeComputer: true, dedicatedTaskmarketWallet: true },
-        grant: { rollingFeeAllowanceMicroUsd: 1_000_000, feeSpentMicroUsd: 10_000, expiresAt: "2027-01-01T00:00:00Z", maxActiveCommitments: 1 },
-        withdrawalPins: { "84532": { chainId: 84532, pinnedAddress: pin } },
-        bundledCliPath: null, bundledCliWalletDir: null,
-      },
-      networkGate: { allowed: true, securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null, computePolicy: "localOnly", reason: null },
-      capabilities: BASE_CAPS,
-      walletStatus: { configured: true, walletAddress: wallet, keyStoredInVault: true, secretBacking: paths.secretBackingDemo },
+      ...directConnection(84532, paths.secretBackingDemo, {
+        rollingFeeAllowanceMicroUsd: 1_000_000, feeSpentMicroUsd: 10_000,
+        expiresAt: "2027-01-01T00:00:00Z", maxActiveCommitments: 1,
+      }),
       operations: [
         {
           opId: "op-one-1", kind: "claimTask", phase: "reconciling", chainId: 84532, taskId: task.id,
@@ -687,7 +681,7 @@ function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
     taskDetails: { [task.id]: detail },
     recommendations: { [task.id]: { category: "data-cleaning", modelId: "qwen3-8b-q4", adapterId: null, rationale: "Fits 1 task.", fitsHardware: true, installed: true, missingCapability: null } },
     playbookMatches: [{ id: "pb-one-1", taskId: task.id, category: "data-cleaning", tags: ["csv"], modelId: "qwen3-8b-q4", adapterId: null, accepted: true, rating: 90, netRewardMicroUsd: 950_000, bonusMicroUsd: 0, cloudSpendMicroUsd: 0, feesMicroUsd: 10_000, trueNetProfitMicroUsd: 940_000, computeSecs: 360, winningNotes: "Clean 1-row CSV.", recordedAt: "2026-12-09T11:00:00Z" }],
-    submissionsByTask: { [task.id]: { taskId: task.id, count: 1, submissions: [{ submissionId: "sub-one-1", workerAddress: pin, status: "submitted", artifactCount: 1, artifacts: [] }] } },
+    submissionsByTask: { [task.id]: { taskId: task.id, count: 1, submissions: [{ submissionId: "sub-one-1", workerAddress: directPin, status: "submitted", artifactCount: 1, artifacts: [] }] } },
     manifestsBySubmission: { "sub-one-1": { taskId: task.id, submissionId: "sub-one-1", artifacts: [{ key: "one.csv", fileName: "one.csv", mimeType: "text/csv", sizeBytes: 128, role: "final", sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", hasSha256: true }], allArtifactsHaveSha256: true, commitmentVerified: true, hashFunction: "keccak256" } },
     legalStatus: { accepted: false, hasLocalReceipt: false, walletAddress: wallet, currentBundleVersion: "v1", currentBundleDigest: "sha256:1111111111111111", localBundleDigest: null, policies: [{ key: "Terms", version: "v1", url: "https://taskmarket.dev/legal/terms" }] },
     actionQueue: { address: wallet, items: [{ taskId: task.id, command: "settle", priority: "normal", reason: "1 item pending" }] },
@@ -699,8 +693,6 @@ function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
 
 function make1000Bundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const paths = platformPaths(platform);
-  const wallet = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
-  const pin = "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1";
   const tasks: T.TaskmarketRichTaskSummaryDto[] = Array.from({ length: 1000 }, (_, i) => ({
     id: `tm-scale-${i + 1}`, referenceCode: `TM-${String(i + 1).padStart(4, "0")}`,
     title: `Structured extraction batch #${i + 1} — verify CSV/JSON parity`,
@@ -712,7 +704,7 @@ function make1000Bundle(platform: PreviewOs): TaskmarketFixtureBundle {
     submissionCount: i % 15, pitchCount: i % 4, auctionBidCount: i % 3, expiryRemainingSecs: 3600 * ((i % 72) + 1),
     eligibility: { eligible: i % 6 !== 0, reasons: i % 6 === 0 ? ["Slot limit reached"] : [] },
     briefSafety: { flagged: i % 25 === 0, riskLevel: i % 25 === 0 ? "high" : "low", reasons: i % 25 === 0 ? ["Suspicious prompt directive"] : [] },
-    settlement: { requester: pin, requesterDisplayName: `Requester #${i + 1}`, reviewWindowSecs: 43_200, maxRevisions: 2, releaseAllowed: true, escrowTxHash: null, webUrl: `https://taskmarket.dev/tasks/TM-${i + 1}` },
+    settlement: { requester: directPin, requesterDisplayName: `Requester #${i + 1}`, reviewWindowSecs: 43_200, maxRevisions: 2, releaseAllowed: true, escrowTxHash: null, webUrl: `https://taskmarket.dev/tasks/TM-${i + 1}` },
   }));
   const phases: T.TaskmarketOpPhase[] = ["prepared", "approved", "completed", "failed", "cancelled", "reconciling"];
   const operations: T.TaskmarketOperationDto[] = Array.from({ length: 1000 }, (_, i) => {
@@ -759,18 +751,10 @@ function make1000Bundle(platform: PreviewOs): TaskmarketFixtureBundle {
   };
   return {
     snapshot: {
-      config: {
-        enabled: true, paused: false, adapter: "directApi", baseUrl: "https://api.taskmarket.dev/api", chainId: 8453,
-        securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null,
-        requireBiometricOnFinancialOps: true, computePolicy: "localOnly",
-        wallet: { walletAddress: wallet, singleAuthoritativeComputer: true, dedicatedTaskmarketWallet: true },
-        grant: { rollingFeeAllowanceMicroUsd: 5_000_000, feeSpentMicroUsd: 1_250_000, expiresAt: "2027-01-01T00:00:00Z", maxActiveCommitments: 5 },
-        withdrawalPins: { "8453": { chainId: 8453, pinnedAddress: pin } },
-        bundledCliPath: null, bundledCliWalletDir: null,
-      },
-      networkGate: { allowed: true, securityProfile: "privateCloud", requireTor: false, torSocksPort: null, torSocksUnixPath: null, computePolicy: "localOnly", reason: null },
-      capabilities: BASE_CAPS,
-      walletStatus: { configured: true, walletAddress: wallet, keyStoredInVault: true, secretBacking: paths.secretBackingDemo },
+      ...directConnection(8453, paths.secretBackingDemo, {
+        rollingFeeAllowanceMicroUsd: 5_000_000, feeSpentMicroUsd: 1_250_000,
+        expiresAt: "2027-01-01T00:00:00Z", maxActiveCommitments: 5,
+      }),
       operations, artifacts, events,
       queuedNotificationIds: Array.from({ length: 1000 }, (_, i) => `notif-scale-${i + 1}`),
       spendSnapshot: structuredClone(EMPTY_SPEND), lastSpendPersistenceError: null,

@@ -343,7 +343,7 @@ function resetMutableState() {
   previewGrants = null;
 }
 
-const defined = (o: Record<string, unknown>, skip?: Set<string>) => Object.fromEntries(Object.entries(o).filter(([k, v]) => v !== undefined && !skip?.has(k)));
+export const defined = (o: Record<string, unknown>, skip?: Set<string>) => Object.fromEntries(Object.entries(o).filter(([k, v]) => v !== undefined && !skip?.has(k)));
 
 function handleShieldedCall(op: string, cfg: PreviewConfig): unknown {
   const status = buildShieldedStatus(cfg);
