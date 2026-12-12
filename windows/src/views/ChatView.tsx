@@ -628,8 +628,8 @@ export function ChatView({
     finally { if (reviewSeqRef.current === seq) setReviewBusy(false); }
   };
 
-  const tryCloud = useCallback((at: number) => { const q = messages.slice(0, at).reverse().find((m) => m.role === "user"); if (q) setContinuing({ chatId: chat.id, title: chatTitle(chat), question: q.text, answer: messages[at].text, earlierTurns: messages.filter((m) => m.role === "user").length > 1, attachments: (q.attachments?.length ?? 0) > 0 }); }, [chat, messages]);
-  const continueInCloud = (option: ContinueOption, text: string) => { const from = continuing; setContinuing(null); if (!from) return; const opened = history.continueChat({ id: from.chatId, title: from.title }); if (opened !== null) { history.setAgentOn(false); reviewChat.current = opened; setPickedRoute(option.route); setPrompt(text, option.route, opened); } };
+  const tryCloud = useCallback((at: number) => { const q = messages.slice(0, at).reverse().find((m) => m.role === "user"); if (q) setContinuing({ chatId: chat.id, origin: chat.source, title: chatTitle(chat), question: q.text, answer: messages[at].text, earlierTurns: messages.filter((m) => m.role === "user").length > 1, attachments: (q.attachments?.length ?? 0) > 0 }); }, [chat, messages]);
+  const continueInCloud = (option: ContinueOption, text: string) => { const from = continuing; setContinuing(null); if (!from) return; const opened = history.continueChat({ id: from.chatId, title: from.title }, from.origin); if (opened !== null) { history.setAgentOn(false); reviewChat.current = opened; setPickedRoute(option.route); setPrompt(text, option.route, opened); } };
   const onChatOpened = useEffectEvent(() => { if (reviewChat.current !== chat.id) return; reviewChat.current = null; if (!rewordsHere) void runReview("box"); });
   useEffect(() => { onChatOpened(); }, [chat.id]);
   const giveBack = useEffectEvent(() => { const stop = history.current(chat.id)?.stop, back = stop?.back; if (stop && back) { history.reword(chat.id, { stop: { ...stop, back: null } }); putInBox(chat.id, back); } });

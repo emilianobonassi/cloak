@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, Circle, Eye, KeyRound, LoaderCircle, Refre
 import { DOOR_ROUTE_META, type CloudCostEstimate, type NearSignature, type PhalaProof, type PhalaReceipt, type ReviewMessage, type SentRequest, type SurplusTurnReceipt } from "../types/cloak";
 import { cloakIpc, isTauriRuntime, plural } from "../lib/ipc";
 import { formatDateTime, formatDecimalString, formatInt } from "../lib/format";
-import type { PendingTurn } from "../lib/chatHistory";
+import type { Chat, PendingTurn } from "../lib/chatHistory";
 import type { CloudRoute } from "../lib/models";
 import { Modal } from "./Controls";
 import { AlertBanner, CopyButton, KvList } from "./primitives";
@@ -155,7 +155,7 @@ export function SentDialog({ request, signature, surplusReceipt, phalaReceipt, p
 }
 
 export interface ContinueOption { route: CloudRoute; model: string; }
-export interface ContinueSource { chatId: string; title: string; question: string; answer: string; earlierTurns: boolean; attachments: boolean; }
+export interface ContinueSource { chatId: string; origin: Chat["source"]; title: string; question: string; answer: string; earlierTurns: boolean; attachments: boolean; }
 export const ContinueDialog = ({ source, options, nearKey, onAddNearKey, onContinue, onClose }: { source: ContinueSource | null; options: ContinueOption[]; nearKey: boolean; onAddNearKey: () => void; onContinue: (option: ContinueOption, text: string) => void; onClose: () => void }) => (
   <Modal open={source !== null} title="Cloud model" onClose={onClose} maxWidth="max-w-xl">{source && <ContinueForm source={source} options={options} nearKey={nearKey} onAddNearKey={onAddNearKey} onContinue={onContinue} onClose={onClose} />}</Modal>
 );
@@ -180,7 +180,7 @@ function ContinueForm({ source, options, nearKey, onAddNearKey, onContinue, onCl
       <Section title="Message">
         <label htmlFor="continue-question" className="sr-only">Message</label><textarea id="continue-question" rows={4} value={question} onChange={(e) => setQuestion(e.target.value)} className="cloak-input w-full resize-none" />
         {source.answer.trim() && <label className="inline-flex items-center gap-2 text-[12px] cursor-pointer"><input type="checkbox" checked={withAnswer} onChange={(e) => setWithAnswer(e.target.checked)} /><span>Include answer</span></label>}
-        <div className="space-y-1 text-[12px] text-sec"><p>Your original local chat stays strictly on this PC.</p><p>Not copied: {notCopied.join(", ")}.</p></div>
+        <div className="space-y-1 text-[12px] text-sec"><p>Review opens a draft with the message above{excerpt && " and the answer"}. Check the text before sending.</p><p>Cloak leaves out {new Intl.ListFormat("en").format(notCopied)}.</p></div>
       </Section>
       <div className="flex items-center gap-2 pt-3 border-t border-hairline"><button type="button" className="cloak-btn-secondary" onClick={onClose}>Cancel</button><button type="button" className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5" disabled={!chosen || !question.trim()} onClick={() => chosen && onContinue(chosen, composed)}><Eye aria-hidden="true" className="h-3.5 w-3.5" />Review…</button></div>
     </div>

@@ -167,7 +167,7 @@ export function useChatHistory() {
     chats: chats.list, openChat: chats.list.find((c) => c.id === chats.openId) as Chat,
     saving: chats.saving, busy: chats.busy, error, agentOn, setAgentOn, includeNotes, setIncludeNotes, beginTurn, current: find, remove, change,
     newChat: (source?: Chat["source"]): string | null => (latest.current.busy ? null : (commit((s) => openEmpty(s, source)), latest.current.openId)),
-    continueChat: (from: ChatLink): string | null => { if (latest.current.busy) return null; const c = blankChat(from); commit((s) => ({ ...s, list: [c, ...s.list], openId: c.id })); return c.id; },
+    continueChat: (from: ChatLink, source: Chat["source"]): string | null => { if (latest.current.busy) return null; const c = { ...blankChat(from), source }; commit((s) => ({ ...s, list: [c, ...s.list], openId: c.id })); return c.id; },
     select: (id: string) => commit((s) => ({ ...s, openId: id })),
     dismiss: (chatId: string, msgId: string) => updateChat(chatId, (c) => ({ ...c, messages: c.messages.filter((m) => m.id !== msgId) })),
     reword: (chatId: string, patch: Partial<Pick<Chat, "rewording" | "unsent" | "stop">>) => updateChat(chatId, (c) => ({ ...c, ...patch })),
