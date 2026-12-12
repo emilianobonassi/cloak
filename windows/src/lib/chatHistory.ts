@@ -36,8 +36,8 @@ function draftStore() {
     },
   };
 }
-export interface Chat { source?: "taskmarket"; draft: ReturnType<typeof draftStore>; id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
-interface Chats { list: Chat[]; openId: string; saving: boolean; busy: boolean; }
+export interface Chat { source?: "taskmarket"; draftNumber?: number; draft: ReturnType<typeof draftStore>; id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
+interface Chats { list: Chat[]; nextDraft: number; openId: string; saving: boolean; busy: boolean; }
 
 const MAX_HELD_ATTACHMENTS = 24;
 const attachmentTexts = new Map<string, ChatAttachment>();
@@ -53,7 +53,7 @@ const forgetAttachments = (chats: Chat[]) => chats.forEach((c) => c.messages.for
 export const chatTitle = (chat: Chat): string => {
   const first = chat.messages[0]?.text ?? chat.unsent?.question.text ?? chat.rewording?.original;
   const joined = first ? first.split(/\s+/).filter(Boolean).slice(0, 16).join(" ") : "";
-  return joined || (chat.draft.read() === EMPTY_DRAFT ? "New chat" : `${chat.source === "taskmarket" ? "Taskmarket draft" : "Draft"} · ${formatTime(chat.created)}`);
+  return joined || (chat.draft.read() === EMPTY_DRAFT ? "New chat" : `${chat.source === "taskmarket" ? "Taskmarket draft" : "Draft"} ${chat.draftNumber} · ${formatTime(chat.created)}`);
 };
 export const isEmptyChat = (c: Chat) => !c.unreadable && c.messages.length === 0 && c.continuedFrom === null && c.rewording === null && c.unsent === null && c.draft.read() === EMPTY_DRAFT;
 export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
@@ -67,22 +67,22 @@ export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
 }
 const liveChat = (base: SavedChats["chats"][number], stored: boolean): Chat => ({ ...base, source: base.messages[0]?.source, draft: draftStore(), stored, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null });
 const blankChat = (continuedFrom: ChatLink | null): Chat => liveChat({ id: crypto.randomUUID(), created: Date.now(), messages: [], continuedFrom, unreadable: false }, false);
-const openEmpty = (chats: Chats, source?: Chat["source"]): Chats => {
-  const empty = chats.list.find((c) => c.source === source && isEmptyChat(c));
+const openDraft = (chats: Chats, source?: Chat["source"], from: ChatLink | null = null): Chats => {
+  const empty = !from && chats.list.find((c) => c.source === source && isEmptyChat(c));
   if (empty) return { ...chats, openId: empty.id };
-  const chat = { ...blankChat(null), source };
-  return { ...chats, list: [chat, ...chats.list], openId: chat.id };
+  const chat = { ...blankChat(from), source, draftNumber: chats.nextDraft };
+  return { ...chats, list: [chat, ...chats.list], openId: chat.id, nextDraft: chats.nextDraft + 1 };
 };
-const keepOnly = (chats: Chats, stay: (c: Chat) => boolean): Chats => { const list = chats.list.filter(stay); return list.some((c) => c.id === chats.openId) ? { ...chats, list } : openEmpty({ ...chats, list }); };
+const keepOnly = (chats: Chats, stay: (c: Chat) => boolean): Chats => { const list = chats.list.filter(stay); return list.some((c) => c.id === chats.openId) ? { ...chats, list } : openDraft({ ...chats, list }); };
 function without(chats: Chats, id: string): Chats {
   if (chats.openId !== id) return keepOnly(chats, (c) => c.id !== id);
   const listed = chats.list.filter((c) => !isEmptyChat(c)), at = listed.findIndex((c) => c.id === id), next = listed[at + 1] ?? listed[at - 1], list = chats.list.filter((c) => c.id !== id);
-  return next ? { ...chats, list, openId: next.id } : openEmpty({ ...chats, list });
+  return next ? { ...chats, list, openId: next.id } : openDraft({ ...chats, list });
 }
 const receiptTurnIds = (c: Chat): string[] => [...c.messages.flatMap((m) => (m.sentRequest?.turnId ? [m.sentRequest.turnId] : [])), ...(c.pending?.turnId ? [c.pending.turnId] : [])];
 
 export function useChatHistory() {
-  const [chats, setChats] = useState(() => openEmpty({ list: [], openId: "", saving: false, busy: true }));
+  const [chats, setChats] = useState(() => openDraft({ list: [], nextDraft: 1, openId: "", saving: false, busy: true }));
   const [error, setError] = useState(""), [agentOn, setAgentOn] = useState(false), [includeNotes, setIncludeNotes] = useState(true);
   const latest = useRef(chats), writes = useRef<Promise<unknown>>(Promise.resolve());
   const commit = (change: (c: Chats) => Chats) => { latest.current = change(latest.current); setChats(latest.current); };
@@ -166,8 +166,7 @@ export function useChatHistory() {
   return {
     chats: chats.list, openChat: chats.list.find((c) => c.id === chats.openId) as Chat,
     saving: chats.saving, busy: chats.busy, error, agentOn, setAgentOn, includeNotes, setIncludeNotes, beginTurn, current: find, remove, change,
-    newChat: (source?: Chat["source"]): string | null => (latest.current.busy ? null : (commit((s) => openEmpty(s, source)), latest.current.openId)),
-    continueChat: (from: ChatLink, source: Chat["source"]): string | null => { if (latest.current.busy) return null; const c = { ...blankChat(from), source }; commit((s) => ({ ...s, list: [c, ...s.list], openId: c.id })); return c.id; },
+    newChat: (source?: Chat["source"], from?: ChatLink): string | null => (latest.current.busy ? null : (commit((s) => openDraft(s, source, from)), latest.current.openId)),
     select: (id: string) => commit((s) => ({ ...s, openId: id })),
     dismiss: (chatId: string, msgId: string) => updateChat(chatId, (c) => ({ ...c, messages: c.messages.filter((m) => m.id !== msgId) })),
     reword: (chatId: string, patch: Partial<Pick<Chat, "rewording" | "unsent" | "stop">>) => updateChat(chatId, (c) => ({ ...c, ...patch })),
