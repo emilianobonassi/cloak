@@ -33,6 +33,8 @@ This candidate is under review. The [Windows and Linux downloads](README.md#wind
 - **OpenFace.** A delayed download error identifies the earlier attempt and leaves refreshed results visible. Search errors and download errors appear separately.
 - **Taskmarket review (Windows and Linux).** Changing tasks, submissions or project folders clears the previous preview. Delayed replies cannot restore it. Review the new preview before applying it.
 - **Taskmarket search (Windows and Linux).** Refresh updates results for your last search without losing edits. Changing the search or network clears the old task brief.
+- **Taskmarket handoff (Windows and Linux).** **Inspect Brief** opens the full task from either list. Chat and local agents now get the instructions and checks from that brief. If the task or network differs from the card, refresh and try again.
+- **Local Chat photos (Windows and Linux).** Changing the model or server address leaves earlier images out of the next request. Chat shows the selected server and warns that it may forward requests. Earlier text can still follow the conversation.
 - **Feedback (Windows and Linux).** Editing a report during Send keeps your newer draft. Cloak keeps the full draft when only the first 8,000 characters fit. The attachment limit includes the screen image.
 - **Updates (Windows and Linux).** Windows reflects the saved automatic check preference and explains installation failures. Linux updates remain manual. Settings and both tray menus point to instructions for your package.
 - **Connected Apps (Windows and Linux).** Windows separates WSL2 tools and explains manual setup. The filter resets when the last WSL2 entry disappears. Connection checks clear when Cloak Incognito stops or pauses. The remote bridge explains why it needs at least one capability.
@@ -41,8 +43,7 @@ This candidate is under review. The [Windows and Linux downloads](README.md#wind
 
 ### Known issues in this candidate
 
-- **Local Chat.** A server on this PC can forward requests. Cloak can misidentify photo support from the model name and send earlier photos to a different server on your next message. Start a new chat before switching servers to leave earlier photos behind.
-- **Taskmarket.** Starting from a list card can omit instructions and checks. Open **Inspect Brief**, confirm the task and network, then start work from the open brief. [Recovery steps](README.md#windows-and-linux-0107-beta1) also apply to this candidate.
+- **Local Chat.** Cloak can misidentify photo support from the model name. Confirm support in the server before attaching photos. Start a new chat to leave earlier text and photos behind.
 - **Windows tools.** If the same tool is installed in Windows and WSL, Taskmarket can select the wrong installation. Check the path in the copied command before running it.
 - **Offline translation.** A long translation can end early without a warning. Check the ending and translate shorter passages if needed.
 

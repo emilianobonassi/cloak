@@ -212,6 +212,16 @@ Build 919 first shipped on Beta. [Check your channel after updating from 774 or 
 
 The **Check which model answered** warning above still applies to build 919, including loopback comparisons.
 
+### Windows and Linux 0.10.10-beta.1 candidate
+
+This version is under review. For current downloads, follow the [0.10.7-beta.1 instructions](#windows-and-linux-0107-beta1).
+
+**Taskmarket.** In **Work → Taskmarket → Earn**, choose **Inspect Brief** on a highlighted task or a search result. You can also paste `taskmarket.dev/tasks/<id>` into search with the full task ID. Check the network, instructions and acceptance checks. If you switch networks, reopen the task. If the brief fails to load, choose **Retry**. If the task or network differs from the card, refresh the list and inspect it again.
+
+Start work from the open brief. **Work in Isolated Chat** opens a draft. Selecting an agent prepares a command to copy. Check the tool path, especially if you have the same tool in Windows and WSL. If you started from a card on 0.10.7, [back up your work first](#windows-and-linux-0107-beta1).
+
+**Local Chat.** Check the model and the full server address under **Chat destination** before sending a photo. A server on this computer can forward requests. Changing the model or server address leaves earlier images out of the next request. Earlier text, including text extracted from files, can still be included. Start a new chat to leave the conversation behind. To retry a failed photo request, switch back to the original model and server.
+
 ### Windows and Linux 0.10.7-beta.1
 
 Open **Work → Taskmarket → Earn**. If **Set Up Taskmarket** appears, **Skip** closes the tour. Live browsing requires **Cloud allowed** and Tor if configured. Under **Browse Live Tasks**, enter keywords, choose **Browse Tasks**, then **Inspect Brief** on a result. Mac beta 878 also supports **Highlighted Tasks** and opening a task link in search.
