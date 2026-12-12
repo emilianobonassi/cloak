@@ -94,6 +94,7 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
     public var isSurplus: Bool { surplus != nil }
     public var isNear: Bool { near == true }
     public var isLlama: Bool { llama == true }
+    public var isLocalTask: Bool { taskmarketTitle != nil && isLlama }
 
     public var lastTokenProvider: String? {
         guard isToken, !isAgent, turns.contains(where: { $0.answer != nil }) else { return nil }

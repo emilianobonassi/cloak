@@ -345,7 +345,7 @@ struct CloudContinuationSheet: View {
         } footer: {
             Button("Cancel", role: .cancel, action: onCancel).keyboardShortcut(.cancelAction).fixedSize()
             Spacer(minLength: 0)
-            Button("Review…") {
+            Button(chat.attachingLocalFiles ? "Finishing attachment…" : "Review…") {
                 let (mode, provider): (Chat.Kind, PayProvider?) = switch destination {
                 case .near: (.near, nil)
                 case .venice: (.token, .venice)
@@ -355,7 +355,7 @@ struct CloudContinuationSheet: View {
                 }
                 chat.confirmCloudContinuation(pending, targetMode: mode, payProvider: provider, question: questionText, includeLocalAnswer: includeLocalAnswer)
             }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).fixedSize()
-                .disabled(!destinations.contains(destination) || questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(chat.attachingLocalFiles || !destinations.contains(destination) || questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 }
