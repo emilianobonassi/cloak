@@ -24,8 +24,8 @@ extension Chat {
     }
 
     func kind(of conversation: Conversation) -> Kind {
-        if conversation.taskmarketTitle != nil { return .llama }
-        guard !conversation.turns.isEmpty else { return firstMode(of: conversation.id) ?? kind }
+        if conversation.isLocalTask { return .llama }
+        guard !conversation.turns.isEmpty else { return firstMode(of: conversation.id) ?? suspendedDrafts[conversation.id]?.mode ?? kind }
         if conversation.isNear { return .near }
         if conversation.isLlama { return .llama }
         return conversation.isToken ? .token : .v
@@ -263,14 +263,19 @@ extension Chat {
         }
     }
 
+    func separatesModes(for conversation: Conversation) -> Bool {
+        !conversation.turns.isEmpty || conversation.isLocalTask ||
+            (conversation.taskmarketTitle != nil && conversation.id == selection && !localAttachments.isEmpty)
+    }
+
     func selectMode(_ mode: Kind, inPopout: Bool = false) {
         guard isOpen, isModeAllowed(mode) else { return }
         Speed.untilDrawn("mode switch")
         let app = AppDelegate.current, popped = app?.mainSelection.poppedOutConversationID
         let followPopout = inPopout || (popped != nil && app?.popoutChat.isVisible == true && app?.mainWindow.isVisibleAndKey != true && (selection == popped || app?.popoutChat.isVisibleAndKey == true))
         if followPopout, let popped, selection != popped { selection = popped }
-        if selected?.taskmarketTitle != nil {
-            if mode != .llama { newConversation() }
+        if let selected, selected.taskmarketTitle != nil, separatesModes(for: selected) {
+            if mode != kind(of: selected) { newConversation() }
         } else if selected?.turns.isEmpty != true {
             let typed = draft; draft = ""
             newConversation()

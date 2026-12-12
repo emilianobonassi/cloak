@@ -269,7 +269,9 @@ public enum CloudRequestInspector {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines), ex = localAnswerExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let draft = ex.isEmpty ? q : "\(q)\n\nFor comparison, here is an earlier draft answer I want you to improve or check:\n\(ex)"
         let omitted = [!(sourceTurn.attachments ?? []).isEmpty ? "local attachments" : nil, sourceConversation.turns.count > 1 ? "earlier local turns" : nil, "USER.md, MEMORY.md, and approved folders"].compactMap { $0 }
-        return (Conversation(continuedFromLocalID: sourceConversation.id, continuedFromTitle: sourceConversation.title), draft,
+        var linked = Conversation(continuedFromLocalID: sourceConversation.id, continuedFromTitle: sourceConversation.title)
+        linked.taskmarketTitle = sourceConversation.taskmarketTitle.map { "Linked · \($0)" }
+        return (linked, draft,
                 CloudIncludedContext(priorTurnCount: 0, projectName: nil, privateTermsCount: 0, localContextExcludedNote: "Continued from local chat “\(sourceConversation.title)”. Not copied: \(omitted.joined(separator: ", "))."))
     }
 

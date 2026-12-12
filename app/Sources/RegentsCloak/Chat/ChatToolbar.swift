@@ -53,7 +53,7 @@ struct TitlebarModePill: View {
     private var target: Conversation? { conversation ?? chat.selected }
     private var primaryPlaceLabel: String { kind == .token ? (chat.activeProviderName(for: kind, conversation: target) ?? "Boundless") : kind.name }
     private var modelLabel: String { (kind == .llama ? chat.settings.externalLocalSelection?.displayName : nil) ?? chat.activeModelName(for: kind, conversation: target) }
-    private var hasTurnsLocked: Bool { target?.turns.isEmpty == false || target?.taskmarketTitle != nil }
+    private var hasTurnsLocked: Bool { target.map { chat.separatesModes(for: $0) } ?? false }
     private var activeCloudProvider: CloudPickerProvider? {
         switch kind {
         case .llama: nil; case .near: .near; case .v: .zkapi
