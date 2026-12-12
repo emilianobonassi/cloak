@@ -28,6 +28,8 @@ This candidate is under review. The [Windows and Linux downloads](README.md#wind
 
 ### Desktop fixes
 
+- **Linked Chat.** The model picker warns when a server can forward a request. A linked chat shows that folder search is off. Dismissing Review returns the keyboard to the draft.
+- **Draft recovery.** Two drafts created in the same second have distinct labels. Starting a new chat after restoring empty history no longer shows “Draft undefined”.
 - **Keyboard navigation.** Press Tab to reach **Skip to main content** in right-to-left windows without scrolling sideways.
 - **Reading order.** Mixed-language answers and offline translations keep punctuation with each paragraph. Code and equations read left to right in right-to-left answers.
 - **OpenFace.** A delayed download error identifies the earlier attempt and leaves refreshed results visible. Search errors and download errors appear separately.

@@ -214,6 +214,8 @@ The **Check which model answered** warning above still applies to build 919, inc
 
 ### Windows and Linux 0.11.0-beta.1 candidate
 
+**Check before sending.** A configured server can forward requests even if its address is on this computer. Choose a built-in model to keep inference on this computer. When you continue a conversation, folder search stays off. Closing Review returns to the draft.
+
 This version is under review. For current downloads, follow the [0.10.7-beta.1 instructions](#windows-and-linux-0107-beta1).
 
 **Taskmarket.** In **Work → Taskmarket → Earn**, choose **Inspect Brief** on a highlighted task or a search result. You can also paste `taskmarket.dev/tasks/<id>` into search with the full task ID. Check the network, instructions and acceptance checks. If you switch networks, reopen the task. If the brief fails to load, choose **Retry**. If the task or network differs from the card, refresh the list and inspect it again.
