@@ -18,7 +18,7 @@ import {
 import { cloakIpc, isRecording, isTauriRuntime, pickAttachmentFiles, plural } from "../lib/ipc";
 import { errText, formatBytesProgress, formatGbValue, formatInt } from "../lib/format";
 import { useTauriEvent } from "../lib/hooks";
-import { deviceNoun, sampleLocalPath, sealedVmIsolationDetail, sealedVmName, sealedVmPaymentDiskLabel, secretBackingName, type CloakPlatform } from "../lib/platform";
+import { deviceNoun, sampleLocalPath, sealedVmIsolationDetail, sealedVmPaymentDiskLabel, secretBackingName, type CloakPlatform } from "../lib/platform";
 import { readAloud, stopReading, toggleReading, useReading } from "../lib/readAloud";
 import { useDictation } from "../lib/voiceCapture";
 import { getQuickstartBadgeState } from "../lib/codingAgentQuickstart";
@@ -60,11 +60,8 @@ type BoxBack = NonNullable<RewordStop["back"]>;
 type ReadyReview = Extract<ChatTurnReview, { state: "ready" }>;
 const COMPAT_ROUTES = ["prime_inference", "openrouter", "engy", "deepinfra", "akashml", "chutes", "orbio_incognito", "orbio_gateway", "opengradient_private", "opengradient_verified"] as const;
 type CompatRoute = (typeof COMPAT_ROUTES)[number];
-interface ModelLists {
+interface ModelLists extends Record<CompatRoute, ModelRow[] | null> {
   near: NearModel[] | null; phala: ModelRow[] | null; venice: VeniceModel[] | null; surplus: SurplusModel[] | null; tempo: BoundlessModel[] | null; zkapi: ZkapiModel[] | null;
-  prime_inference: ModelRow[] | null; openrouter: ModelRow[] | null; engy: ModelRow[] | null; deepinfra: ModelRow[] | null; akashml: ModelRow[] | null; chutes: ModelRow[] | null;
-  orbio_incognito: ModelRow[] | null; orbio_gateway: ModelRow[] | null;
-  opengradient_private: ModelRow[] | null; opengradient_verified: ModelRow[] | null;
 }
 interface ModelChoice { key: string; label: string; detail: string; model: string; serverBaseUrl?: string; builtInId?: string; effort?: boolean; }
 interface ModelPicker { rows: ModelChoice[]; red: ModelChoice[]; status: string | null; note: string | null; }
@@ -72,7 +69,7 @@ interface DraftTurn { question: ChatMessage; resend: ChatResend; }
 interface ChatDraft { text: string; files: ChatAttachment[]; notice: string | null; }
 const EMPTY_DRAFT: ChatDraft = { text: "", files: [], notice: null };
 
-const WINDOW_STEP = 40, ROUTE_OFF = "Off under Allowed connections in Settings.", STARTS_FRESH = "The agent won't remember the earlier tasks here.";
+const WINDOW_STEP = 40, STARTS_FRESH = "The agent won't remember the earlier tasks here.";
 const CLOUD_DROP_NOTICE = "Drop files in a Local AI chat, or paste a reviewed text excerpt here.";
 const EFFORT_ICONS: Record<ResponseEffort, typeof Zap> = { low: Zap, medium: Gauge, high: Brain };
 const VISION_HINTS = ["vision", "-vl", "vl:", "llava", "gemma-3", "gemma3", "qwen3.5", "qwen3.8", "qwen4", "inkling"];
@@ -307,20 +304,6 @@ export function ChatView({
   const onReplyArrived = useEffectEvent((chatId: string, reply: ChatMessage) => { if (onScreen.current && chatId === chat.id && state.localVoiceAutoSpeak && reply.text.trim()) readAloud(reply.id, reply.text).catch((e) => fail(e, chatId)); });
   useEffect(() => { if (!routeAllowedInProfile(pickedRoute, state.securityProfile)) setPickedRoute("local"); }, [pickedRoute, state.securityProfile]);
 
-  const chatModes = useMemo(() => {
-    const ok = (r: DoorRoute) => routeAllowedInProfile(r, state.securityProfile), zkapiSupported = state.platform !== "linux" && phase3Status?.zkapiSupported !== false;
-    return [
-      { route: "local" as DoorRoute, label: "Local AI", enabled: true, tooltip: "Use the built-in model or your selected server." },
-      { route: "near" as DoorRoute, label: "NEAR TEE", enabled: ok("near"), tooltip: ok("near") ? "NEAR's sealed hardware, encrypted end to end." : ROUTE_OFF },
-      ...(credentialsStatus?.configuredProviders?.includes("phala") ? [{ route: "phala" as DoorRoute, label: "Phala", enabled: ok("phala"), tooltip: ok("phala") ? "Phala's checked hardware. Phala promises not to keep your messages." : ROUTE_OFF }] : []),
-      { route: "venice" as DoorRoute, label: "Direct Venice", enabled: ok("venice"), tooltip: ok("venice") ? "Venice, which keeps nothing you send." : ROUTE_OFF },
-      { route: "surplus" as DoorRoute, label: "Surplus", enabled: ok("surplus"), tooltip: ok("surplus") ? "Discounted zero-retention routing across 500+ models via isolated Base USDC or Surplus API key." : ROUTE_OFF },
-      ...(tempoAvailable ? [{ route: "tempo" as DoorRoute, label: "Boundless", enabled: ok("tempo"), tooltip: ok("tempo") ? "Boundless, paid per prompt in USDC.e." : ROUTE_OFF }] : []),
-      ...COMPAT_ROUTES.filter((r) => credentialsStatus?.configuredProviders?.includes(r)).map((r) => ({ route: r as DoorRoute, label: DOOR_ROUTE_META[r].shortLabel, enabled: ok(r), tooltip: ok(r) ? SUGGESTED_PROVIDER[r] : ROUTE_OFF })),
-      { route: "zkapi" as DoorRoute, label: "zkAPI", enabled: ok("zkapi") && zkapiSupported, badge: !zkapiSupported ? "Unavailable" : zkapiReady ? "Live" : "VM stopped", tooltip: !zkapiSupported ? "Sealed VM / zkAPI is not available on this platform yet." : !ok("zkapi") ? ROUTE_OFF : cloakRunning ? `Anonymous, over Tor through the ${sealedVmName(state.platform)}.` : `Anonymous, over Tor through the ${sealedVmName(state.platform)}. Cloak starts when you send.` },
-    ];
-  }, [state.securityProfile, state.platform, phase3Status?.zkapiSupported, tempoAvailable, zkapiReady, cloakRunning, credentialsStatus?.configuredProviders]);
-
   const loadModels = (listRoute: CloudRoute): Promise<ModelLists[CloudRoute]> => {
     const running = loads.current.get(listRoute); if (running) return running;
     const load = cloakIpc.listProviderModels(listRoute).then(CLOUD_ROUTES[listRoute].parse).then((list) => { setLists((p) => ({ ...p, [listRoute]: list })); if (listRoute === "near") setNearFailed(false); return list; }, (err: unknown) => { if (listRoute === "near") setNearFailed(true); throw err; }).finally(() => { loads.current.delete(listRoute); });
@@ -365,7 +348,17 @@ export function ChatView({
   const altRecs = useMemo(() => (!onboardingModel || downloading.has(onboardingModel.id) || onboardingModel.hasPartials || onboardingModel.downloadedBytes > 0) ? [] : fittingBuiltIns.filter((m) => m.id !== onboardingModel.id && !m.installed && (m.recommended || m.hardwareRecommended || (catalogMemGb != null && catalogMemGb >= 32 && m.id === "qwen4-35b-a3b-ud-q3"))), [onboardingModel, downloading, fittingBuiltIns, catalogMemGb]);
 
   const startingModel = (r: DoorRoute) => (r === "local" ? state.defaultModel : CLOUD_ROUTES[r].defaultModel(lists, state.chatModels[r], state.veniceAllTiers));
-  const activeModel = chatModel ?? startingModel(route), continueOptions: ContinueOption[] = chatModes.flatMap((m) => (m.route !== "local" && m.enabled ? [{ route: m.route, model: startingModel(m.route) }] : []));
+  const activeModel = chatModel ?? startingModel(route);
+  const configured = credentialsStatus?.configuredProviders;
+  const continueRoutes: CloudRoute[] = ["near"];
+  if (configured?.includes("phala")) continueRoutes.push("phala");
+  continueRoutes.push("venice", "surplus");
+  if (tempoAvailable) continueRoutes.push("tempo");
+  continueRoutes.push(...COMPAT_ROUTES.filter((r) => configured?.includes(r)));
+  if (state.platform !== "linux" && phase3Status?.zkapiSupported !== false) continueRoutes.push("zkapi");
+  const continueOptions: ContinueOption[] = continueRoutes
+    .filter((r) => routeAllowedInProfile(r, state.securityProfile))
+    .map((r) => ({ route: r, model: startingModel(r) }));
   const server = route === "local" ? state.localServerUrl : null;
   const shownChoices = [...picker.rows, ...picker.red];
   const activeChoice: ModelChoice | null = !activeModel ? null : (shownChoices.find((c) => c.model === activeModel && (c.serverBaseUrl ?? null) === server)
