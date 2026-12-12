@@ -382,9 +382,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             }
             let pretty = (try? JSONSerialization.jsonObject(with: data)).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys]) }.flatMap { String(data: $0, encoding: .utf8) } ?? String(decoding: data, as: UTF8.self)
             let rec = Self.recommendation(for: pretty, in: dir, ram: ram, installed: installed)
-            struct MatchP: Encodable { let dataDir, category: String; let tags: [String]; let limit: Int }
-            let matched: TMMatchPlaybookRes? = try? CloakFFI.invoke("taskmarket.match_playbook", params: MatchP(dataDir: dir, category: detail.summary.category ?? "general", tags: detail.summary.tags, limit: 3))
-            return TMInspectState(detail: detail, rawJSON: pretty, recommendation: rec, playbookMatches: matched?.matches ?? [])
+            return TMInspectState(detail: detail, rawJSON: pretty, recommendation: rec)
         }
         guard let brief else { return }
         if isLink, brief.detail.summary.chainId == activeChainID, browseSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == value {
