@@ -199,21 +199,18 @@ export function CloudProviderPicker({
             </div>
           )}
 
-          <div className="space-y-1">
-            <p className="px-2 text-[10.5px] font-semibold uppercase tracking-wide text-muted">This PC</p>
-            <button
-              type="button"
-              onClick={() => { onSelectRoute("local"); setOpen(false); }}
-              className={`flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left cursor-pointer transition-colors ${route === "local" ? "bg-active" : "hover:bg-hover"}`}
-            >
-              <Laptop aria-hidden="true" className="h-4 w-4 shrink-0 text-ok" />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12.5px] font-medium text-ink">Local AI</span>
-                <span className="block truncate text-[10.5px] text-muted">Answered on this PC · $0 offline</span>
-              </span>
-              {route === "local" && <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cta" />}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => { onSelectRoute("local"); setOpen(false); }}
+            className={`flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left cursor-pointer transition-colors ${route === "local" ? "bg-active" : "hover:bg-hover"}`}
+          >
+            <Laptop aria-hidden="true" className="h-4 w-4 shrink-0 text-ink" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[12.5px] font-medium text-ink">Local AI</span>
+              <span dir="auto" className="block text-[10.5px] text-muted">{state.localServerUrl ? "This server may forward requests." : "Built-in model on this PC · $0 offline"}</span>
+            </span>
+            {route === "local" && <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-cta" />}
+          </button>
 
           <div className="border-t border-hairline pt-2 space-y-1">
             <p className="px-2 text-[10.5px] font-semibold uppercase tracking-wide text-muted">Private Cloud &amp; zkAPI</p>

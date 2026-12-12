@@ -92,7 +92,7 @@ function RequestSections({ request, sent, earlier = [], costEstimate }: { reques
   return (
     <>
       <Section title="Destination">{kv([["Route", `${DOOR_ROUTE_META[request.route].label} · ${request.model}`], ["Transport", request.viaTor ? "Tor" : "Direct HTTPS"], ["Rewriting", request.rewrittenLocally ? "Rewritten locally" : "Original wording"], ["Sent", formatDateTime(request.sentAt, { dateStyle: "medium", timeStyle: "short" }), sent]])}</Section>
-      <Section title="Outgoing message"><p dir="auto" className="max-h-48 overflow-y-auto overscroll-contain whitespace-pre-wrap [overflow-wrap:anywhere] text-[12.5px] leading-relaxed select-text">{request.message}</p></Section>
+      <Section title="Outgoing message"><p dir="auto" className="max-h-48 overflow-y-auto overscroll-contain whitespace-pre-wrap [unicode-bidi:plaintext] [overflow-wrap:anywhere] text-[12.5px] leading-relaxed select-text">{request.message}</p></Section>
       <Section title="Replacements">
         <p className="text-[12.5px] font-medium">{request.maskedCount === 0 ? "No personal details replaced" : plural(request.maskedCount, "detail replaced", "details replaced")}</p>
         {request.secretsScrubbed > 0 && <p className="text-[12.5px] font-medium">{plural(request.secretsScrubbed, "secret removed", "secrets removed")}</p>}
@@ -171,18 +171,18 @@ function ContinueForm({ source, options, nearKey, onAddNearKey, onContinue, onCl
           {options.map((o) => { const sel = o === chosen; return (
             <button key={o.route} type="button" role="radio" aria-checked={sel} onClick={() => setPicked(o.route)} className={`flex w-full items-start gap-2 rounded-[8px] px-2.5 py-2 text-left cursor-pointer transition-colors duration-150 hover:bg-hover ${sel ? "bg-[color-mix(in_srgb,var(--status-blue)_10%,transparent)]" : "bg-card"}`}>
               {sel ? <CheckCircle2 aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" /> : <Circle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />}
-              <span className="min-w-0 space-y-0.5"><span className={`block text-[12.5px] break-words ${sel ? "font-semibold" : "font-medium"}`}>{DOOR_ROUTE_META[o.route].label}{o.model && ` · ${o.model}`}</span><span className="block text-[11.5px] text-sec">{CONTINUE_DETAILS[o.route]}</span></span>
+              <span dir="auto" className="min-w-0 space-y-0.5"><span className={`block text-[12.5px] break-words ${sel ? "font-semibold" : "font-medium"}`}>{DOOR_ROUTE_META[o.route].label}{o.model && ` · ${o.model}`}</span><span className="block text-[11.5px] text-sec">{CONTINUE_DETAILS[o.route]}</span></span>
             </button>
           ); })}
           {!nearKey && options.some((o) => o.route === "near") && <div className={`flex flex-wrap items-center gap-2 pt-1 text-[12px] text-sec ${chosen?.route === "near" ? "" : "invisible"}`}><KeyRound aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" /><span className="min-w-0 flex-1">Add your NEAR API key in Private Cloud before sending.</span><button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={onAddNearKey}>Add NEAR Key…</button></div>}
         </div>
       </Section>
       <Section title="Message">
-        <label htmlFor="continue-question" className="sr-only">Message</label><textarea id="continue-question" rows={4} value={question} onChange={(e) => setQuestion(e.target.value)} className="cloak-input w-full resize-none" />
+        <label htmlFor="continue-question" className="sr-only">Message</label><textarea id="continue-question" dir="auto" rows={4} value={question} onChange={(e) => setQuestion(e.target.value)} className="cloak-input w-full resize-none" />
         {source.answer.trim() && <label className="inline-flex items-center gap-2 text-[12px] cursor-pointer"><input type="checkbox" checked={withAnswer} onChange={(e) => setWithAnswer(e.target.checked)} /><span>Include answer</span></label>}
-        <div className="space-y-1 text-[12px] text-sec"><p>Review opens a draft with the message above{excerpt && " and the answer"}. Check the text before sending.</p><p>Cloak leaves out {new Intl.ListFormat("en").format(notCopied)}.</p></div>
+        <div dir="auto" className="space-y-1 text-[12px] text-sec"><p>Review opens a draft with the message above{excerpt && " and the answer"}. Check the text before sending.</p><p>Cloak leaves out {new Intl.ListFormat("en").format(notCopied)}.</p></div>
       </Section>
-      <div className="flex items-center gap-2 pt-3 border-t border-hairline"><button type="button" className="cloak-btn-secondary" onClick={onClose}>Cancel</button><button type="button" className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5" disabled={!chosen || !question.trim()} onClick={() => chosen && onContinue(chosen, composed)}><Eye aria-hidden="true" className="h-3.5 w-3.5" />Review…</button></div>
+      <div className="flex items-center gap-2 pt-3 border-t border-hairline"><button type="button" className="cloak-btn-secondary" onClick={onClose}>Cancel</button><button type="button" className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5" dir="auto" disabled={!chosen || !question.trim()} onClick={() => chosen && onContinue(chosen, composed)}><Eye aria-hidden="true" className="h-3.5 w-3.5" />Review…</button></div>
     </div>
   );
 }
