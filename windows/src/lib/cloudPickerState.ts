@@ -1,12 +1,11 @@
 import {
-  DOOR_ROUTE_META, type AppStateSnapshot, type ChainBalanceSummaryDto, type DoorRoute,
+  DOOR_ROUTE_META, type AppStateSnapshot, type ChainBalanceSummaryDto,
   type OrbioSuiteStatusDto, type Phase3RuntimeStatusDto, type ProviderCredentialsStatusDto, type VeniceCreditBalanceDto,
 } from "../types/cloak.ts";
+import type { CloudRoute } from "./models";
 import type { CloudProviderTab } from "./navigation.ts";
 
 const USD_FMT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-
-export type CloudRouteId = Exclude<DoorRoute, "local">;
 
 export interface OgStatusLite {
   authKind: "none" | "developerApiKey" | "chatSession" | "refreshUncertain";
@@ -27,7 +26,7 @@ export interface CloudProviderItemState {
 }
 
 export interface CloudProviderMeta {
-  route: CloudRouteId;
+  route: CloudRoute;
   title: string;
   subtitle: (state: AppStateSnapshot) => string;
   tab: Exclude<CloudProviderTab, "wallets">;
@@ -53,11 +52,11 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "akashml", title: "AkashML", subtitle: () => "Direct host · API key", tab: "akashml", group: "other" },
 ];
 
-export const cloudTabForRoute = (route: CloudRouteId): Exclude<CloudProviderTab, "wallets"> =>
+export const cloudTabForRoute = (route: CloudRoute): Exclude<CloudProviderTab, "wallets"> =>
   CLOUD_PROVIDERS.find((p) => p.route === route)?.tab ?? "near";
 
 export function evaluateCloudProviderState(
-  route: CloudRouteId,
+  route: CloudRoute,
   ctx: {
     state: Pick<AppStateSnapshot, "platform" | "venicePays">;
     credentialsStatus: ProviderCredentialsStatusDto | null;

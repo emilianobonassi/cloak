@@ -6,10 +6,7 @@ import {
 } from "../types/cloak";
 import { cloakIpc } from "../lib/ipc";
 import type { CloudProviderTab } from "../lib/navigation";
-import {
-  CLOUD_PROVIDERS, evaluateCloudProviderState, type CloudProviderItemState, type CloudProviderMeta,
-  type CloudRouteId, type OgOpgLite, type OgStatusLite,
-} from "../lib/cloudPickerState";
+import { CLOUD_PROVIDERS, evaluateCloudProviderState, type OgOpgLite, type OgStatusLite } from "../lib/cloudPickerState";
 import { CloudProviderLogo } from "./ProviderLogos";
 
 const SHOW_CREDITS_KEY = "sh.regents.cloak.pickerShowCredits";
@@ -73,47 +70,35 @@ export function CloudProviderPicker({
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const listeners = new AbortController();
+    document.addEventListener("mousedown", (e) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    }, { signal: listeners.signal });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") setOpen(false);
+    }, { signal: listeners.signal });
+    return () => listeners.abort();
   }, [open]);
 
   const toggleShowCredits = () => {
-    setShowCredits((prev) => {
-      const next = !prev;
-      try { window.localStorage.setItem(SHOW_CREDITS_KEY, String(next)); } catch { /* ignore */ }
-      return next;
-    });
+    const next = !showCredits;
+    try { window.localStorage.setItem(SHOW_CREDITS_KEY, String(next)); } catch { /* ignore */ }
+    setShowCredits(next);
   };
 
-  const visibleProviders = useMemo(
-    () => CLOUD_PROVIDERS.filter((p) => (p.route !== "tempo" || tempoAvailable) && routeAllowedInProfile(p.route, state.securityProfile)),
-    [tempoAvailable, state.securityProfile],
-  );
-  const privateGroup = useMemo(() => visibleProviders.filter((p) => p.group === "private"), [visibleProviders]);
-  const otherGroup = useMemo(() => visibleProviders.filter((p) => p.group === "other"), [visibleProviders]);
+  const providers = useMemo(() => CLOUD_PROVIDERS
+    .filter((p) => (p.route !== "tempo" || tempoAvailable) && routeAllowedInProfile(p.route, state.securityProfile))
+    .map((provider) => ({
+      provider,
+      item: evaluateCloudProviderState(provider.route, { state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg }),
+    })), [tempoAvailable, state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg]);
+  const privateGroup = providers.filter(({ provider }) => provider.group === "private");
+  const otherGroup = providers.filter(({ provider }) => provider.group === "other");
+  const activeMeta = CLOUD_PROVIDERS.find((p) => p.route === route);
+  const activeState = providers.find(({ provider }) => provider.route === route)?.item;
 
-  const stateByRoute = useMemo(() => {
-    const map = new Map<CloudRouteId, CloudProviderItemState>();
-    for (const p of visibleProviders) {
-      map.set(p.route, evaluateCloudProviderState(p.route, { state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg }));
-    }
-    return map;
-  }, [visibleProviders, state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg]);
-
-  const activeMeta = route === "local" ? null : CLOUD_PROVIDERS.find((p) => p.route === route) ?? null;
-  const activeState = activeMeta ? stateByRoute.get(activeMeta.route) ?? null : null;
-
-  const renderProviderRow = (p: CloudProviderMeta) => {
+  const renderProviderRow = ({ provider: p, item }: typeof providers[number]) => {
     const selected = route === p.route;
-    const item = stateByRoute.get(p.route) ?? { isReady: false, actionLabel: "Configure", creditsText: "—", detail: "" };
     const zkapiDisabled = p.route === "zkapi" && (state.platform === "linux" || phase3Status?.zkapiSupported === false);
     const opensChat = chatStarted && !selected && !switchesHere(p.route);
     return (
