@@ -482,7 +482,7 @@ export function ChatView({
     return [...proj, { label: "Tier", value: "Standard Cloud (API key — remote provider sees scrubbed text)", ok: false }, { label: "Provider", value: SUGGESTED_PROVIDER[route], ok: true }, { label: "Transport", value: route === "prime_inference" && state.primeTor ? "Over Tor" : "Direct HTTPS", ok: route === "prime_inference" && Boolean(state.primeTor) }, shield, cap];
   }, [route, state, server, ragFolders.length, useRag, activeProject, agentChat, neverReword, reviewsRewrites]);
 
-  const turnRequest = (chatId: string, resend: ChatResend, before: ChatMessage[], turnId: string, continued: boolean, reviewed?: string): ChatTurnRequest & { localServerUrl?: string } => ({
+  const turnRequest = (chatId: string, resend: ChatResend, before: ChatMessage[], turnId: string, continued: boolean, reviewed?: string): ChatTurnRequest & { localServerUrl?: string; localRetry?: boolean } => ({
     ...resend, localServerUrl: server ?? undefined, turnId, chatId, history: earlierMessages(before, activeSupportsVision ? resend.model : undefined, server), useRag: ragFolders.length > 0 ? useRag : false, continued, reviewed,
   });
   const startChosenModel = async (model: string): Promise<ModelStop | null> => {
@@ -515,14 +515,12 @@ export function ChatView({
       if (modelStopped) return failAns(modelStopWords(modelStopped), false);
       const cloakStopped = await cloakFirst(chatId, resend.route);
       if (cloakStopped) return failAns(cloakStopped.stop ?? "", cloakStopped.stop === null);
-      if (!fresh && resend.route === "local") {
-        const current = await cloakIpc.getAppState().catch(() => null);
-        if (current?.localServerUrl !== server) return failAns("Cloak couldn't confirm the selected server. Check the destination and ask again.", false);
-      }
+      const request = turnRequest(chatId, resend, before, turnId, continued, reviewed);
+      if (!fresh && resend.route === "local") request.localRetry = true;
       let buffered = "", flushTimer: number | null = null;
       const flush = () => { if (flushTimer !== null) { window.clearTimeout(flushTimer); flushTimer = null; } if (buffered) { const c = buffered; buffered = ""; turn.write(c); } };
       let resp: ChatTurnResponse;
-      try { resp = await cloakIpc.sendChatTurn(turnRequest(chatId, resend, before, turnId, continued, reviewed), (piece) => { buffered += piece; if (flushTimer === null) flushTimer = window.setTimeout(flush, 65); }); } finally { flush(); }
+      try { resp = await cloakIpc.sendChatTurn(request, (piece) => { buffered += piece; if (flushTimer === null) flushTimer = window.setTimeout(flush, 65); }); } finally { flush(); }
       const reply: ChatMessage = {
         id: resp.id, role: "assistant", text: resp.reply, route: resp.route, model: resp.model, pays: resend.pays, blocked: resp.blocked, neuralPiiBlocked: resp.neuralPiiBlocked,
         degradedPrivacyReason: resp.degradedPrivacyReason ?? undefined, secretKinds: resp.secretKinds, entitiesMasked: resp.entitiesMasked, costMicroUsd: resp.costMicroUsd,
