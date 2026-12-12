@@ -37,6 +37,7 @@ This is a release candidate. The current [Mac download](https://github.com/regen
 
 ### Work
 
+- **Taskmarket in Local Chat.** Review the full brief and checks in a separate draft. Your earlier text and attachments stay in their own conversation while Cloak is open. Task chats leave out automatic project notes, memory, skills and folder search. Check the selected server before sending.
 - **Taskmarket.** Before creating a workspace, Cloak checks that the brief matches the task and active network and includes instructions. If the check fails, refresh the list or try the full link again.
 - **Taskmarket tools.** Copy Task JSON reports whether the clipboard changed. If the launch command was copied, run it in your chosen tool. A request to open an app does not confirm that work started.
 - **Taskmarket recovery.** Rollbacks and dismissed alerts keep their own result if refreshing the task list fails.

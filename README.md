@@ -25,7 +25,7 @@
 
 ### macOS (Apple Silicon, macOS 26+; macOS 27+ for optional Darkbloom Earn)
 
-**Mac 0.11.0 Beta is in preparation.** In Work → Taskmarket, check the ID, network and instructions in the brief. If the task changes, refresh and inspect it again. Check the copy result before pasting a launch command. Opening the workspace does not run the command.
+**Mac 0.11.0 Beta is in preparation.** In Work → Taskmarket, choose Cloak Isolated Chat to open the brief and checks in an editable Local Chat draft. Your earlier draft and attachments stay in their own conversation while Cloak is open. Check the ID, network and destination before sending. If the task changes, refresh and inspect it again. Check the copy result before pasting a launch command. Opening the workspace does not run the command.
 
 **Update Cloak on Mac.** If **Connections** is set to **All modes**, choose **Check for Updates…** in the Cloak menu. Build 774 checks Stable with either channel selected. When offered **0.10.10**, choose **Install Update**, then **Install and Relaunch**. If you already have build 919, you can skip installation.
 
