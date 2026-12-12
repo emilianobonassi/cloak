@@ -853,9 +853,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         copyToPasteboard("cloak-auto-economy", label: "Copied `cloak-auto-economy` — set as model in any local harness for $0 Local-First auto-escalation.")
     }
     func copyToPasteboard(_ text: String, label: String) {
+        notice = Self.writeToPasteboard(text) ? label : "Copy failed. Try again."
+    }
+    static func writeToPasteboard(_ text: String) -> Bool {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        notice = label
+        return NSPasteboard.general.setString(text, forType: .string)
     }
     // MARK: - FFI Runner (structured cooperative concurrency via dedicated executor actor)
     private func runFFI<T: Sendable>(_ work: @escaping @Sendable () throws -> T, onSuccess: @MainActor (T) async -> Void) async {

@@ -135,7 +135,9 @@ struct TaskmarketView: View {
                 }
                 if !store.interruptedOps.isEmpty { recoveryBannerSection }
                 if !store.pendingApprovals.isEmpty { pendingApprovalsStrip }
-                if let notice = store.notice { Section { Label(notice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green) } }
+                if let notice = store.notice {
+                    Section { Label(notice, systemImage: "info.circle").font(.caption).fixedSize(horizontal: false, vertical: true) }
+                }
                 if let errorText = store.errorText {
                     Section {
                         HStack(spacing: 8) {
@@ -1067,8 +1069,7 @@ struct TaskmarketView: View {
                     Button("Review Submissions") { submissionsLimit = 50; store.openReviewSubmissions(taskID: s.id, rewardMicro: s.rewardMicroUsd) }
                         .buttonStyle(.cloakPush).disabled(store.isBusy).fixedSize()
                 }
-                Button("Copy Task JSON") { store.copyToPasteboard(state.rawJSON, label: "Copied full task JSON.") }
-                    .buttonStyle(.cloakPush).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.copyJson")
+                TaskJSONCopyButton(json: state.rawJSON).id(state.id)
                 if let url = TaskmarketHelpers.safeHttpsURL(s.settlement.webUrl), let host = url.host {
                     Button("Open on \(host)") { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).fixedSize()
                 }
@@ -1077,6 +1078,23 @@ struct TaskmarketView: View {
         .modalEditingGuard(store.isBusy)
         .onAppear { inspectorChecksLimit = 50 }
     }
+    private struct TaskJSONCopyButton: View {
+        let json: String
+        @State private var feedback: String?
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 3) {
+                Button("Copy Task JSON") {
+                    let message = TaskmarketStore.writeToPasteboard(json) ? "Task JSON copied." : "Copy failed. Try again."
+                    feedback = message
+                    AccessibilityNotification.Announcement(message).post()
+                }
+                .buttonStyle(.cloakPush).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.copyJson")
+                if let feedback { Text(feedback).font(.caption).fixedSize(horizontal: false, vertical: true) }
+            }
+        }
+    }
+
     private var reviewSubmissionsSheet: some View {
         @Bindable var store = store
         let hasFeedback = !store.reviewFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
