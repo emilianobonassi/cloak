@@ -1085,7 +1085,7 @@ struct TaskmarketView: View {
         var body: some View {
             VStack(alignment: .leading, spacing: 3) {
                 Button("Copy Task JSON") {
-                    let message = TaskmarketStore.writeToPasteboard(json) ? "Task JSON copied." : "Copy failed. Try again."
+                    let message = Clipboard.copy(json) ? "Task JSON copied." : "Copy failed. Try again."
                     feedback = message
                     AccessibilityNotification.Announcement(message).post()
                 }

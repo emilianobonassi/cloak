@@ -445,10 +445,10 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
                     NSWorkspace.shared.activateFileViewerSelecting([wsURL])
                     message += "Couldn’t find \(tool.name). Asked Finder to show the workspace. "
                 }
-                message += Self.writeToPasteboard(plan.clipboardPrompt ?? ws.promptSeed)
+                message += Clipboard.copy(plan.clipboardPrompt ?? ws.promptSeed)
                     ? "Prompt copied." : "Couldn’t copy the prompt. Open TASK_BRIEF.md in the workspace."
             } else {
-                message += Self.writeToPasteboard(plan.shellCommand)
+                message += Clipboard.copy(plan.shellCommand)
                     ? "Copied the \(tool.name) launch command. Cloak didn’t run it."
                     : "Couldn’t copy the \(tool.name) launch command. Open TASK_BRIEF.md in the workspace."
             }
@@ -875,11 +875,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         copyToPasteboard("cloak-auto-economy", label: "Copied `cloak-auto-economy` — set as model in any local harness for $0 Local-First auto-escalation.")
     }
     func copyToPasteboard(_ text: String, label: String) {
-        notice = Self.writeToPasteboard(text) ? label : "Copy failed. Try again."
-    }
-    static func writeToPasteboard(_ text: String) -> Bool {
-        NSPasteboard.general.clearContents()
-        return NSPasteboard.general.setString(text, forType: .string)
+        notice = Clipboard.copy(text) ? label : "Copy failed. Try again."
     }
     // MARK: - FFI Runner (structured cooperative concurrency via dedicated executor actor)
     private func runFFI<T: Sendable>(_ work: @escaping @Sendable () throws -> T, onSuccess: @MainActor (T) async -> Void) async {
