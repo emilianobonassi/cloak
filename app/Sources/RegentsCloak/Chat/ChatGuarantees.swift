@@ -65,7 +65,7 @@ struct ActiveGuaranteesView: View {
         if mode == .llama {
             let p = ChatGuaranteePosture.local(externalServerName: s.externalLocalSelection?.serverName, externalHost: s.externalLocalSelection?.baseURL.host())
             items.append(Item(id: p.isExternal ? "external-local-server" : "local-offline", symbol: p.isExternal ? "server.rack" : "laptopcomputer", title: p.rowTitle, state: p.rowState, tone: p.isExternal ? .attention : .ready, detail: p.rowDetail))
-            let sources = s.activeLocalContextSummary
+            let sources = conv?.taskmarketTitle == nil ? s.activeLocalContextSummary : []
             if !sources.isEmpty {
                 items.append(Item(id: "local-context", symbol: "person.crop.rectangle.stack", title: "Context", state: "On", detail: "Local reads \(sources.joined(separator: ", ")) on this Mac."))
             }

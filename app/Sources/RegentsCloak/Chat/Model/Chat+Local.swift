@@ -69,8 +69,9 @@ extension Chat {
         }
         let promptText = conversation.turns[index].original
         let threadUserPrompts = conversation.turns[...index].map(\.original)
-        let contextOptions = settings.localContextOptions
-        let projectNotesBlock = settings.activeProjectProfile?.localContextBlock
+        let isolated = conversation.taskmarketTitle != nil
+        let contextOptions = isolated ? LocalContextOptions() : settings.localContextOptions
+        let projectNotesBlock = isolated ? nil : settings.activeProjectProfile?.localContextBlock
         let modelName = activeModelName(for: .llama, conversation: conversation)
         let ctxWindow = localContextWindowTokens()
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
@@ -84,7 +85,7 @@ extension Chat {
         let warm = external != nil || builtInModel.map { supervisor.isLocalModelWarm($0, lora: lora) } == true
         let task = Task { [weak self] in
             guard let self else { return }
-            let grounding = await Task.detached(priority: .userInitiated) {
+            let grounding = isolated ? nil : await Task.detached(priority: .userInitiated) {
                 try? CloakFFI.resolveLocalGrounding(
                     homeDir: homePath, dataDir: dataDirPath, projectFolders: approvedFolders,
                     threadUserMessages: threadUserPrompts, contextWindowTokens: ctxWindow, includeAgentsMd: true

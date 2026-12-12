@@ -6,6 +6,7 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
     public var turns: [Turn]
     public var handoffThreadID: UUID?
     public var handoffTitle: String?
+    public var taskmarketTitle: String?
     public var token: Bool?
     public var venice: VeniceChat?
     public var surplus: SurplusChat?
@@ -39,6 +40,7 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
         turns = try c.decode([Turn].self, forKey: .turns)
         handoffThreadID = try c.decodeIfPresent(UUID.self, forKey: .handoffThreadID)
         handoffTitle = try c.decodeIfPresent(String.self, forKey: .handoffTitle)
+        taskmarketTitle = try c.decodeIfPresent(String.self, forKey: .taskmarketTitle)
         let decodedToken = try c.decodeIfPresent(Bool.self, forKey: .token)
         let decodedNear = try c.decodeIfPresent(Bool.self, forKey: .near)
         let decodedLlama = try c.decodeIfPresent(Bool.self, forKey: .llama)
@@ -79,6 +81,7 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
     }
 
     public var title: String {
+        if let taskmarketTitle { return taskmarketTitle }
         if let handoffTitle { return handoffTitle }
         guard let first = turns.first else { return "New chat" }
         let words = first.handoffAssistantOnly == true ? first.answer ?? "" : first.original

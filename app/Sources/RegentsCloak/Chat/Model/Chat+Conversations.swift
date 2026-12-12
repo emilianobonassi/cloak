@@ -104,11 +104,15 @@ extension Chat {
         selection = id
     }
 
+    func isReusable(_ conversation: Conversation) -> Bool {
+        conversation.turns.isEmpty && conversation.taskmarketTitle == nil && suspendedDrafts[conversation.id] == nil &&
+            conversation.id != rewording?.conversation && conversation.id != autoStarting?.conversation &&
+            conversation.id != waitingQuestion?.conversation
+    }
+
     func newConversation(choosingModel: Bool = false) {
         guard isOpen else { if choosingModel { chooseModelWhenOpened = true }; return }
-        if let empty = conversations.first(where: {
-            $0.turns.isEmpty && $0.id != rewording?.conversation && $0.id != autoStarting?.conversation && $0.id != waitingQuestion?.conversation
-        }) {
+        if let empty = conversations.first(where: { isReusable($0) }) {
             selection = empty.id
         } else {
             let conversation = Conversation()
@@ -128,7 +132,7 @@ extension Chat {
     func requestDeleteSelected(conversationID: UUID? = nil, inPopout: Bool = false) {
         guard let id = conversationID ?? selection else { return }
         if unreadable.contains(id) { pendingDelete = PendingDelete(id: id, unreadable: true, inPopout: inPopout); return }
-        guard let target = conversations.first(where: { $0.id == id }), !target.turns.isEmpty else { return }
+        guard let target = conversations.first(where: { $0.id == id }), !target.turns.isEmpty || target.taskmarketTitle != nil else { return }
         pendingDelete = PendingDelete(id: id, unreadable: false, inPopout: inPopout)
     }
     func confirmPendingDelete() { guard let t = pendingDelete else { return }; pendingDelete = nil; if t.unreadable { deleteUnreadable(t.id) } else { delete(t.id) } }
@@ -161,6 +165,7 @@ extension Chat {
         if quickBarOffer?.conversation == id { quickBarOffer = nil }
         if conversation.isNear { nearMode.traces.remove(id) }
         conversations.remove(at: removedIndex)
+        suspendedDrafts[id] = nil
         if waitingQuestion?.conversation == id { dropWaitingQuestion() }
         if returnedQuestion?.conversation == id { returnedQuestion = nil }
         for turn in conversation.turns {
@@ -234,6 +239,7 @@ extension Chat {
         var branched = Conversation(turns: copiedTurns)
         branched.llama = true
         branched.handoffTitle = "Branch · \(source.title)"
+        if source.taskmarketTitle != nil { branched.taskmarketTitle = branched.handoffTitle }
         conversations.insert(branched, at: 0)
         if !ephemeralSession && settings.savedChats && !unsaved.contains(source.id) {
             try? store.save(branched)
