@@ -374,7 +374,7 @@ struct TaskmarketView: View {
             }
             else if tasks.isEmpty && store.snap?.networkGate.allowed == true { Text(browseEmptyText).font(.caption).foregroundStyle(.secondary) }
             else {
-                ForEach(tasks.prefix(browseLimit)) { richTaskCard($0) }
+                ForEach(tasks.prefix(browseLimit)) { richTaskCard($0.summary) }
                 if tasks.count > browseLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, tasks.count - browseLimit))) more (\(TaskmarketHelpers.formatCount(tasks.count - browseLimit)) remaining)") { browseLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
             }
         }
@@ -729,7 +729,7 @@ struct TaskmarketView: View {
                 } else if store.highlightedTasks.isEmpty {
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading…").font(.caption).foregroundStyle(.secondary) }
                 }
-                ForEach(store.highlightedTasks) { richTaskCard($0) }
+                ForEach(store.highlightedTasks) { richTaskCard($0.summary, rawJSON: $0.rawJSON) }
             }
         }
     }
@@ -742,8 +742,7 @@ struct TaskmarketView: View {
         let network = TaskmarketNetwork(rawValue: store.activeChainID)?.name ?? "this network"
         return "No open \(f.mode == "claim" ? "claim " : "")tasks on \(network)\(f.query.isEmpty ? "" : " match “\(f.query)”")."
     }
-    private func richTaskCard(_ task: TMTaskListing) -> some View {
-        let t = task.summary, rawJSON = task.rawJSON
+    private func richTaskCard(_ t: TMRichTaskSummary, rawJSON: String? = nil) -> some View {
         let rec = t.chainId == store.activeChainID ? store.browseResult?.recommendations[t.id] : nil
         return VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
@@ -1527,11 +1526,11 @@ struct TaskmarketView: View {
     // MARK: - Badge Helpers
     private func workInAgentMenu(taskID: String, rawJSON: String?) -> some View {
         Menu("Work in Agent…") {
-            Button("Cloak Isolated Chat (Built-in)") { Task { await store.workInIsolatedChat(taskID: taskID, rawJSON: rawJSON) } }
+            Button("Cloak Isolated Chat (Built-in)") { Task { await store.startWork(taskID: taskID, rawJSON: rawJSON, tool: nil) } }
             if !store.allDetectedTools.isEmpty {
                 Divider()
                 ForEach(store.allDetectedTools) { tool in
-                    Button(tool.name) { Task { await store.launchTaskInAgent(tool, taskID: taskID, rawJSON: rawJSON) } }
+                    Button(tool.name) { Task { await store.startWork(taskID: taskID, rawJSON: rawJSON, tool: tool) } }
                 }
             }
             Divider()
