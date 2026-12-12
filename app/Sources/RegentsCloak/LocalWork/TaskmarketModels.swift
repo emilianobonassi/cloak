@@ -263,10 +263,9 @@ struct TMIsolatedWorkspace: Codable, Sendable { let taskId, workspacePath, brief
 struct TMModelRec: Codable, Sendable { let category, modelId, rationale: String; let adapterId, missingCapability: String?; let estimatedComputeCostUsd: Double; let estimatedLatencySecs: UInt64; let fitsHardware, installed: Bool }
 struct TMPlaybookEntry: Codable, Identifiable, Sendable { let id, taskId, category, modelId, winningNotes, recordedAt: String; let tags: [String]; let adapterId, harnessId: String?; let accepted: Bool; let rating: Int; let netRewardMicroUsd, bonusMicroUsd, cloudSpendMicroUsd, feesMicroUsd, computeSecs: UInt64; let trueNetProfitMicroUsd: Int64 }
 struct TMModelTrack: Codable, Identifiable, Sendable { let modelId, category: String; let adapterId, harnessId: String?; let attempts, accepted: UInt64; let acceptRatePct, avgRating, netUsdPerHour: Double; let totalNetProfitMicroUsd: Int64; var id: String { "\(harnessId ?? "")|\(modelId)|\(adapterId ?? "")|\(category)" } }
-struct TMMatchPlaybookRes: Codable, Sendable { let matches: [TMPlaybookEntry]; let leaderboard: [TMModelTrack] }
 struct TMExportLoraRes: Codable, Sendable { let outputPath: String; let exportedCount: Int }
 struct TMRecordOutcomeRes: Codable, Sendable { let entry: TMPlaybookEntry; let leaderboard: [TMModelTrack]; let playbookCount: Int }
-struct TMInspectState: Identifiable, Sendable { let detail: TMRichTaskDetail; let rawJSON: String; let recommendation: TMModelRec?; let playbookMatches: [TMPlaybookEntry]; var id: String { detail.id } }
+struct TMInspectState: Identifiable, Sendable { let detail: TMRichTaskDetail; let rawJSON: String; let recommendation: TMModelRec?; var id: String { detail.id } }
 // MARK: - Pure Helpers
 enum TaskmarketHelpers {
     static func chatDraft(_ task: [String: Any], id: String, chainID: UInt64, description: String, safety: TMBriefSafety) throws -> Conversation {
