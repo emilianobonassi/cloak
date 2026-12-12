@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import {
   AudioWaveform, BookOpen, Brain, CheckCircle2, ChevronDown, CircleStop, Cloud, CodeXml, Cpu, Download,
@@ -28,7 +28,7 @@ import {
   parseVeniceModels, parseZkapiModels, surplusRows, veniceDefault, veniceRows, zkapiDefault, zkapiRows,
   type BoundlessModel, type CloudRoute, type ModelRow, type NearModel, type SurplusModel, type VeniceModel, type ZkapiModel,
 } from "../lib/models";
-import { chatTitle, extractNearTraceTurns, heldAttachment, holdAttachment, isEmptyChat, type ChatFailure, type ChatHistory, type ChatMessage, type ChatResend, type RewordStop, type UnsentTurn } from "../lib/chatHistory";
+import { EMPTY_DRAFT, chatTitle, extractNearTraceTurns, heldAttachment, holdAttachment, isEmptyChat, type ChatFailure, type ChatHistory, type ChatMessage, type ChatResend, type RewordStop, type UnsentTurn } from "../lib/chatHistory";
 import { AttachmentChip, photoForLocalModel } from "../components/ChatAttachments";
 import { AnswerText } from "../components/AnswerText";
 import { CloakTileLogo } from "../components/BrandMark";
@@ -66,9 +66,6 @@ interface ModelLists extends Record<CompatRoute, ModelRow[] | null> {
 interface ModelChoice { key: string; label: string; detail: string; model: string; serverBaseUrl?: string; builtInId?: string; effort?: boolean; }
 interface ModelPicker { rows: ModelChoice[]; red: ModelChoice[]; status: string | null; note: string | null; }
 interface DraftTurn { question: ChatMessage; resend: ChatResend; }
-interface ChatDraft { text: string; files: ChatAttachment[]; notice: string | null; }
-const EMPTY_DRAFT: ChatDraft = { text: "", files: [], notice: null };
-
 const WINDOW_STEP = 40, STARTS_FRESH = "The agent won't remember the earlier tasks here.";
 const CLOUD_DROP_NOTICE = "Drop files in a Local AI chat, or paste a reviewed text excerpt here.";
 const EFFORT_ICONS: Record<ResponseEffort, typeof Zap> = { low: Zap, medium: Gauge, high: Brain };
@@ -246,7 +243,8 @@ export function ChatView({
   const busy = sending || history.busy || cloakStart !== null;
   const stoppable = chat.pending !== null && (chat.pending.steps !== undefined || chat.pending.route !== "tempo") && starting === null && cloakStart === null;
   const [providerSwitch, setProviderSwitch] = useState<{ chat: string; route: DoorRoute } | null>(null), chatStarted = messages.length > 0 || chat.unsent !== null || chat.rewording !== null;
-  const route = (providerSwitch?.chat === chat.id ? providerSwitch.route : undefined) ?? messages.at(-1)?.route ?? chat.unsent?.resend.route ?? chat.rewording?.route ?? pickedRoute;
+  const { route: draftRoute, text: prompt, files: draftFiles, notice: draftNotice } = useSyncExternalStore(chat.draft.subscribe, chat.draft.read);
+  const route = (providerSwitch?.chat === chat.id ? providerSwitch.route : undefined) ?? messages.at(-1)?.route ?? chat.unsent?.resend.route ?? chat.rewording?.route ?? (draftRoute && routeAllowedInProfile(draftRoute, state.securityProfile) && (draftRoute !== "tempo" || tempoAvailable) ? draftRoute : pickedRoute);
   const chatModel = route === "local" ? undefined : (messages.filter((m) => m.route === route).at(-1)?.model ?? (chat.unsent?.resend.route === route ? chat.unsent.resend.model : undefined));
   const venicePays = messages.find((m) => m.route === "venice" && m.pays !== undefined)?.pays ?? state.venicePays, agentChat = chatStarted ? messages[0]?.agent === true : state.platform !== "linux" && history.agentOn && hasAgent(route);
   const lastTask = messages.map((m) => m.role).lastIndexOf("user"), vmRunning = phase3Status?.vmState === "running";
@@ -265,22 +263,11 @@ export function ChatView({
   const [continuing, setContinuing] = useState<ContinueSource | null>(null), reviewChat = useRef<string | null>(null), reviewSeqRef = useRef(0), activeChatIdRef = useRef(chat.id), [modelFocus, setModelFocus] = useState(0), [preview, setPreview] = useState<ScrubPreviewResult | null>(null), [error, setError] = useState<{ chat: string; text: string } | null>(null);
   activeChatIdRef.current = chat.id;
   const endRef = useRef<HTMLDivElement | null>(null), modelSelectRef = useRef<HTMLSelectElement | null>(null), composerRef = useRef<HTMLTextAreaElement | null>(null), composerFormRef = useRef<HTMLFormElement | null>(null), wasAnswering = useRef(false), onScreen = useRef(false), readingId = useReading();
-  const [draftsByChat, setDraftsByChat] = useState<Record<string, ChatDraft>>({}), draftsByChatRef = useRef(draftsByChat);
-  draftsByChatRef.current = draftsByChat;
-  const curDraft = draftsByChat[chat.id] ?? EMPTY_DRAFT, prompt = curDraft.text, draftFiles = curDraft.files, draftNotice = curDraft.notice;
-  const setDraftFor = useCallback((chatId: string, updater: (d: ChatDraft) => ChatDraft) => { setDraftsByChat((prev) => ({ ...prev, [chatId]: updater(prev[chatId] ?? EMPTY_DRAFT) })); }, []);
-  const setPromptFor = useCallback((chatId: string, next: string | ((cur: string) => string)) => { setDraftFor(chatId, (d) => ({ ...d, text: typeof next === "function" ? next(d.text) : next })); }, [setDraftFor]);
-  const setPrompt = useCallback((next: string | ((cur: string) => string)) => setPromptFor(activeChatIdRef.current, next), [setPromptFor]);
-  const draftKey = `${chat.id}:${route}`, draftKeyRef = useRef(draftKey);
-  draftKeyRef.current = draftKey;
-  const prevRouteRef = useRef<{ chatId: string; route: DoorRoute }>({ chatId: chat.id, route });
-  useEffect(() => {
-    const prev = prevRouteRef.current; prevRouteRef.current = { chatId: chat.id, route };
-    if (prev.chatId === chat.id && prev.route !== route && route !== "local") setDraftFor(chat.id, (d) => (d.files.length || d.notice ? { ...d, files: [], notice: null } : d));
-  }, [chat.id, route, setDraftFor]);
+  const setPrompt = (text: string, target = route, id?: string) => (id ? history.current(id) : chat)?.draft.update((d) => ({ ...d, text, route: target }));
+  const attachmentSession = useRef(0);
   useEffect(() => { setReview((r) => (r && r.chatId !== chat.id ? null : r)); }, [chat.id]);
   const [attaching, setAttaching] = useState(0), [attachingRecordings, setAttachingRecordings] = useState(0), [dropping, setDropping] = useState(false);
-  useEffect(() => { setAttaching(0); setAttachingRecordings(0); }, [draftKey]);
+  useLayoutEffect(() => { setAttaching(0); setAttachingRecordings(0); return () => { attachmentSession.current++; }; }, [chat.id, route]);
   const [modal, setModal] = useState<null | "projects" | "quickstart">(null), [exportedTraceIds, setExportedTraceIds] = useState<Set<string>>(() => new Set()), [traceBusy, setTraceBusy] = useState(false), [phonePairedName, setPhonePairedName] = useState<string | null>(null);
   const [trioGuideDismissed, setTrioGuideDismissed] = useState(() => { try { return window.localStorage.getItem("sh.regents.cloak.trioGuideDismissed") === "true"; } catch { return false; } });
 
@@ -292,7 +279,7 @@ export function ChatView({
     : rewordingModel.blocked !== null ? `${rewordingModel.blocked} Free up space to download the Prompt Rewriter.` : "Download the Prompt Rewriter to send. Rewording is on, so nothing goes as written.";
 
   const { dictating, transcribing, toggle: toggleDictation, cancel: cancelDictation } = useDictation({
-    onStart: () => setError(null), draft: () => (draftsByChatRef.current[activeChatIdRef.current]?.text ?? ""), onDraft: (text, done) => { setPrompt(text); if (done) composerRef.current?.focus(); },
+    onStart: () => setError(null), draft: () => chat.draft.read().text, onDraft: (text, done) => { setPrompt(text); if (done) composerRef.current?.focus(); },
     onNoSpeech: () => onAnnounce("No speech heard. Try again."), onError: (text) => setError({ chat: activeChatIdRef.current, text }),
   });
 
@@ -367,7 +354,13 @@ export function ChatView({
 
   const openNewChat = (nextRoute: DoorRoute) => { if (!history.busy) { history.newChat(); setPickedRoute(nextRoute); } };
   const switchesHere = (target: DoorRoute) => !agentChat && target !== route && isTokenRoute(route) && isTokenRoute(target);
-  const chooseRoute = (target: DoorRoute) => { if (target === route) return; history.setAgentOn(false); if (!chatStarted) setPickedRoute(target); else if (switchesHere(target)) setProviderSwitch({ chat: chat.id, route: target }); else openNewChat(target); };
+  const chooseRoute = (target: DoorRoute) => {
+    if (target === route) return;
+    history.setAgentOn(false);
+    if (chatStarted && !switchesHere(target)) return openNewChat(target);
+    chat.draft.update((d) => ({ text: d.text, route: target, files: [], notice: null }));
+    if (chatStarted) setProviderSwitch({ chat: chat.id, route: target }); else setPickedRoute(target);
+  };
   const startNewChat = () => { if (!history.busy) { history.newChat(); setModelFocus((n) => n + 1); } };
   useEffect(() => { if (modelFocus > 0) modelSelectRef.current?.focus(); }, [modelFocus]);
   const answering = chat.pending !== null;
@@ -384,27 +377,30 @@ export function ChatView({
       if (prev && prev.text === req.text && now - prev.at < 600) { onOpenRequestHandled(); return; }
       lastComposeHandled.current = { text: req.text, at: now };
       history.setAgentOn(false); const opened = history.newChat(); if (req.route) setPickedRoute(req.route);
-      if (opened) setPromptFor(opened, (d) => (d.trim() === "" ? req.text : `${d}\n\n${req.text}`));
+      if (opened) setPrompt(req.text, req.route ?? pickedRoute, opened);
       requestAnimationFrame(() => composerRef.current?.focus());
     } else if (req.route === null) startNewChat(); else openNewChat(req.route);
     onOpenRequestHandled();
   });
-  useEffect(() => { if (openRequest) onOpenRequest(openRequest); }, [openRequest]);
+  useEffect(() => { if (openRequest && !history.busy) onOpenRequest(openRequest); }, [openRequest, history.busy]);
 
-  const onAttached = useEffectEvent((chatId: string, key: string, files: ChatAttachment[], errors: string[]) => { if (key === draftKey) setDraftFor(chatId, (d) => ({ ...d, files: [...d.files.filter((f) => !files.some((nf) => nf.name === f.name)), ...files], notice: errors.length ? errors.join(" ") : null })); });
-  const attachFiles = async (paths: string[]) => {
-    if (!paths.length) return;
-    const targetChatId = chat.id, key = draftKey, recs = paths.filter(isRecording).length; setAttaching((n) => n + 1); setAttachingRecordings((n) => n + recs);
+  const attachFiles = async (paths?: string[]) => {
+    const session = attachmentSession.current;
+    paths ??= await pickAttachmentFiles();
+    if (!paths.length || session !== attachmentSession.current) return;
+    const recs = paths.filter(isRecording).length; setAttaching((n) => n + 1); setAttachingRecordings((n) => n + recs);
     const read = await Promise.allSettled(paths.map(async (p) => photoForLocalModel(await cloakIpc.readChatAttachment(p))));
-    if (draftKeyRef.current === key) { setAttaching((n) => Math.max(0, n - 1)); setAttachingRecordings((n) => Math.max(0, n - recs)); }
-    onAttached(targetChatId, key, read.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])), read.flatMap((r) => (r.status === "rejected" ? [errText(r.reason)] : [])));
+    if (session !== attachmentSession.current) return;
+    setAttaching((n) => n - 1); setAttachingRecordings((n) => n - recs);
+    const files = read.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])), errors = read.flatMap((r) => (r.status === "rejected" ? [errText(r.reason)] : []));
+    chat.draft.update((d) => ({ ...d, route: "local", files: [...d.files.filter((f) => !files.some((nf) => nf.name === f.name)), ...files], notice: errors.length ? errors.join(" ") : null }));
   };
   const onDragDrop = useEffectEvent((ev: DragDropEvent) => {
     if (ev.type === "leave") { setDropping(false); return; }
     const ratio = window.devicePixelRatio, under = document.elementFromPoint(ev.position.x / ratio, ev.position.y / ratio), onComp = under !== null && composerFormRef.current?.contains(under) === true;
     if (ev.type !== "drop") { setDropping(onComp && route === "local"); return; }
     setDropping(false); if (!onComp) return;
-    if (route === "local") void attachFiles(ev.paths); else setDraftFor(chat.id, (d) => ({ ...d, notice: CLOUD_DROP_NOTICE }));
+    if (route === "local") void attachFiles(ev.paths); else chat.draft.update((d) => ({ ...d, route, notice: CLOUD_DROP_NOTICE }));
   });
   useEffect(() => { if (!isTauriRuntime()) return; let live = true, stop = () => {}; void getCurrentWebview().onDragDropEvent((e) => onDragDrop(e.payload)).then((u) => { if (live) stop = u; else u(); }); return () => { live = false; stop(); }; }, []);
   const onShortcut = useEffectEvent((e: KeyboardEvent) => {
@@ -435,7 +431,6 @@ export function ChatView({
     if (listedChats[at]?.pending?.steps) cloakIpc.stopAgentTask(id).catch((e) => fail(e));
     cancelRewrite(listedChats[at]?.rewording?.id); cloakStarts[id]?.stop.abort();
     if (await history.remove(id)) {
-      setDraftsByChat((p) => { if (!(id in p)) return p; const n = { ...p }; delete n[id]; return n; });
       if (listedChats[at]?.messages[0]?.route === "near") { try { syncTraces(await cloakIpc.removeNearTrace(id)); } catch (e) { fail(e); } }
       onAnnounce("Chat deleted");
     }
@@ -560,18 +555,16 @@ export function ChatView({
     } catch (err) { return { stop: route === "zkapi" ? "Cloak couldn't read zkAPI's models. Try again." : errText(err) }; }
     finally { setReadingModels(false); }
   };
-  const emptyComposer = (chatId = activeChatIdRef.current) => { setDraftFor(chatId, () => EMPTY_DRAFT); setPreview(null); };
-  const putInBox = useCallback((chatId: string, back: BoxBack) => {
-    setDraftFor(chatId, (d) => ({
-      ...d,
-      text: back.text ? (d.text.trim() === "" ? back.text : `${d.text}\n\n${back.text}`) : d.text,
-      files: [...d.files.filter((f) => !back.files.some((bf) => bf.name === f.name)), ...back.files],
-    }));
-  }, [setDraftFor]);
+  const emptyComposer = (chatId = activeChatIdRef.current) => { history.current(chatId)?.draft.update(() => EMPTY_DRAFT); setPreview(null); };
+  const putInBox = (chatId: string, back: BoxBack) => history.current(chatId)?.draft.update((d) => ({
+    ...d, route: d.route ?? route,
+    text: back.text ? (d.text.trim() === "" ? back.text : `${d.text}\n\n${back.text}`) : d.text,
+    files: [...d.files.filter((f) => !back.files.some((bf) => bf.name === f.name)), ...back.files],
+  }));
   const startFromBox = async (chatId: string, task: boolean, back: BoxBack): Promise<string | null> => {
     const model = (await cloakFirst(chatId, route, task)) ?? (await boxModel());
     if (typeof model === "string") return model;
-    if (history.current(chatId)) putInBox(chatId, back);
+    putInBox(chatId, back);
     if (model.stop !== null) setError({ chat: chatId, text: model.stop }); return null;
   };
   const submitTask = async () => { cancelDictation(); const text = prompt.trim(); if (!text || busy || runBlock !== null || !hasAgent(route)) return; const chatId = chat.id, back = { text, files: draftFiles }; emptyComposer(chatId); const model = await startFromBox(chatId, true, back); if (model !== null) await runTask(chatId, route, model, text); };
@@ -634,7 +627,7 @@ export function ChatView({
   };
 
   const tryCloud = useCallback((at: number) => { const q = messages.slice(0, at).reverse().find((m) => m.role === "user"); if (q) setContinuing({ chatId: chat.id, title: chatTitle(chat), question: q.text, answer: messages[at].text, earlierTurns: messages.filter((m) => m.role === "user").length > 1, attachments: (q.attachments?.length ?? 0) > 0 }); }, [chat, messages]);
-  const continueInCloud = (option: ContinueOption, text: string) => { const from = continuing; setContinuing(null); if (!from) return; const opened = history.continueChat({ id: from.chatId, title: from.title }); if (opened !== null) { history.setAgentOn(false); reviewChat.current = opened; setPickedRoute(option.route); setPromptFor(opened, text); } };
+  const continueInCloud = (option: ContinueOption, text: string) => { const from = continuing; setContinuing(null); if (!from) return; const opened = history.continueChat({ id: from.chatId, title: from.title }); if (opened !== null) { history.setAgentOn(false); reviewChat.current = opened; setPickedRoute(option.route); setPrompt(text, option.route, opened); } };
   const onChatOpened = useEffectEvent(() => { if (reviewChat.current !== chat.id) return; reviewChat.current = null; if (!rewordsHere) void runReview("box"); });
   useEffect(() => { onChatOpened(); }, [chat.id]);
   const giveBack = useEffectEvent(() => { const stop = history.current(chat.id)?.stop, back = stop?.back; if (stop && back) { history.reword(chat.id, { stop: { ...stop, back: null } }); putInBox(chat.id, back); } });
@@ -814,12 +807,12 @@ export function ChatView({
 
             <form ref={composerFormRef} onSubmit={(e) => { e.preventDefault(); void (agentChat ? submitTask() : sendTurn(false)); }} className={`cloak-card relative p-3 space-y-2.5 ${dropping ? "!border-info shadow-[0_0_0_1px_var(--status-blue)]" : ""}`}>
               {dropping && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[10px]" style={{ background: "color-mix(in srgb, var(--bg-card) 85%, transparent)" }}><span className="inline-flex items-center gap-1.5 rounded-full border border-strong bg-card px-3 py-1 text-[12px] font-medium"><Paperclip aria-hidden="true" className="h-3.5 w-3.5" />Drop files to attach</span></div>}
-              <AttachmentChips files={draftFiles.map((f) => ({ ...f, file: f }))} onRemove={(name) => setDraftFor(chat.id, (d) => ({ ...d, files: d.files.filter((x) => x.name !== name) }))} />
+              <AttachmentChips files={draftFiles.map((f) => ({ ...f, file: f }))} onRemove={(name) => chat.draft.update((d) => ({ ...d, files: d.files.filter((x) => x.name !== name) }))} />
               {stoppedBuiltIn && starting === null && <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px] text-sec"><span><strong>{stoppedBuiltIn.name}</strong> is installed on this PC and stopped. Cloak starts it automatically when you send, or start it now.</span><button type="button" onClick={() => void handleModelChange(`builtin::${stoppedBuiltIn.id}`)} className="cloak-btn-secondary shrink-0 text-[11.5px]">Start model</button></SubtlePanel>}
               {visionBlocked && <AlertBanner tone="warn" role="status" actions={<>{installedVisionBuiltIn && <button type="button" onClick={() => void handleModelChange(`builtin::${installedVisionBuiltIn.id}`)} className="cloak-btn-primary text-[11.5px]">Switch to {installedVisionBuiltIn.name.split(" (")[0]}</button>}<button type="button" onClick={onOpenLocalModels} className="cloak-btn-secondary text-[11.5px]">Models…</button></>}><span><strong>{server ? activeModel : localModelName(activeModel)}</strong> can’t see photos, and Cloak found no text in one you attached. Switch to a Vision model to send it.</span></AlertBanner>}
               {photoTextOnly && <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px] text-muted"><span><strong className="text-ink">{server ? activeModel : localModelName(activeModel)}</strong> gets the text Cloak read in your photos, not the pictures.</span><button type="button" onClick={() => installedVisionBuiltIn ? void handleModelChange(`builtin::${installedVisionBuiltIn.id}`) : onOpenLocalModels()} className="cloak-btn-secondary shrink-0 text-[11.5px]">{installedVisionBuiltIn ? `Use ${installedVisionBuiltIn.name.split(" (")[0]}` : "Models…"}</button></SubtlePanel>}
               {(dictating || transcribing) && <div role="status" className="cloak-tone-ok flex items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-[12px] text-ok"><span className="font-medium">{dictating ? "Listening offline on this PC…" : "Transcribing locally…"}</span>{dictating && <button type="button" onClick={() => void toggleDictation()} className="cloak-btn-secondary text-[11.5px]">Finish</button>}</div>}
-              {draftNotice !== null && <AlertBanner tone="warn" role="status" actions={<DismissX onClick={() => setDraftFor(chat.id, (d) => ({ ...d, notice: null }))} />}><span>{draftNotice}</span></AlertBanner>}
+              {draftNotice !== null && <AlertBanner tone="warn" role="status" actions={<DismissX onClick={() => chat.draft.update((d) => ({ ...d, notice: null }))} />}><span>{draftNotice}</span></AlertBanner>}
               <label htmlFor="chat-composer" className="sr-only">{agentChat ? "Task" : "Message prompt"}</label>
               <textarea dir="auto" id="chat-composer" ref={composerRef} rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void (agentChat ? submitTask() : sendTurn(false)); } }} placeholder={agentChat ? "Give the agent a task… (Ctrl+Enter to run)" : server ? "Message the selected server… (Ctrl+Enter to send)" : route === "local" ? "Ask anything locally on this PC… (Ctrl+Enter to send)" : `Message ${DOOR_ROUTE_META[route].label} behind Cloak Privacy Shield… (Ctrl+Enter to send)`} className="cloak-input w-full resize-none" />
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -827,7 +820,7 @@ export function ChatView({
                   {!chatStarted && state.platform !== "linux" && hasAgent(route) && <button type="button" role="switch" aria-checked={history.agentOn} title="Runs multi-step tasks inside the Sealed VM on this PC, paid the same way as this chat." onClick={() => history.setAgentOn(!history.agentOn)} className={`inline-flex items-center gap-1.5 rounded-full border bg-subtle px-2.5 py-1 text-[11.5px] font-medium text-ink cursor-pointer transition-colors hover:bg-hover ${history.agentOn ? "border-ok-border" : "border-hairline"}`}><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${history.agentOn ? "bg-ok" : "border border-muted"}`} /><Hammer aria-hidden="true" className="h-3.5 w-3.5" />Agent</button>}
                   {agentChat && chatStarted && vmRunning && chat.pending === null && !ranChats.has(chat.id) && <span title={STARTS_FRESH} className="inline-flex items-center gap-1 text-[11.5px] text-muted"><Info aria-hidden="true" className="h-3.5 w-3.5" />Starts fresh<span className="sr-only">. {STARTS_FRESH}</span></span>}
                   {route === "local" && activeChoice?.effort && <EffortMenu effort={state.responseEffort} onChange={(e) => void onUpdateSettings({ responseEffort: e })} />}
-                  {route === "local" && <button type="button" onClick={async () => { try { await attachFiles(await pickAttachmentFiles()); } catch (e) { fail(e); } }} title="Attach text, PDF, DOCX, ODT, RTF, photo, audio or video files (or drop them here)." className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11.5px] font-medium text-sec cursor-pointer hover:bg-hover"><Paperclip aria-hidden="true" className="h-3.5 w-3.5" />{attachingRecordings > 0 ? "Transcribing…" : attaching > 0 ? "Reading…" : "Attach"}</button>}
+                  {route === "local" && <button type="button" onClick={async () => { try { await attachFiles(); } catch (e) { fail(e); } }} title="Attach text, PDF, DOCX, ODT, RTF, photo, audio or video files (or drop them here)." className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11.5px] font-medium text-sec cursor-pointer hover:bg-hover"><Paperclip aria-hidden="true" className="h-3.5 w-3.5" />{attachingRecordings > 0 ? "Transcribing…" : attaching > 0 ? "Reading…" : "Attach"}</button>}
                   <button type="button" disabled={sending || transcribing} aria-pressed={dictating} aria-label={dictating ? "Stop dictating" : "Dictate offline"} title="Dictate offline on this PC (Ctrl+Shift+D)" onClick={() => void toggleDictation()} className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-hover disabled:opacity-45 ${dictating ? "bg-err-bg border-err-border text-err" : "bg-subtle border-hairline text-sec"}`}>{dictating ? <Square aria-hidden="true" className="h-3.5 w-3.5" /> : <Mic aria-hidden="true" className="h-3.5 w-3.5" />}{dictating ? "Stop" : transcribing ? "…" : "Dictate"}</button>
                   {!agentChat && ragFolders.length > 0 && chat.continuedFrom === null && <button type="button" aria-pressed={useRag} onClick={() => setUseRag((v) => !v)} title="Add matching passages from your Library folders. They are included in the request." className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors ${useRag ? "bg-ok-bg border-ok-border text-ok" : "bg-subtle border-hairline text-sec"}`}><BookOpen aria-hidden="true" className="h-3.5 w-3.5" /><span>Local notes ({formatInt(ragFolders.length)})</span></button>}
                   {!agentChat && torRule !== null && <PrivacyToggle label="Tor" on={torOn} busy={torOn && phase3Status?.torState === "bootstrapping"} tip={torTip} icon={<Waypoints aria-hidden="true" className="h-3.5 w-3.5" />} onToggle={() => void onUpdateRule({ [torRule]: !torOn })} />}

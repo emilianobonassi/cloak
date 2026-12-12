@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { AgentStep, AgentTaskEnd, ChatAttachment, ChatTurnFailure, ChatTurnRequest, CloudUsageReceipt, DoorRoute, NearSignature, NearTraceTurnInput, PhalaProof, PhalaReceipt, RagCitationDto, SentRequest, SurplusTurnReceipt, TokenCounts, VenicePays } from "../types/cloak";
+import { formatTime } from "./format";
 import { useTauriEvent } from "./hooks";
 import { cloakIpc } from "./ipc";
 
@@ -19,7 +20,23 @@ export interface SavedChats { saving: boolean; chats: Array<{ id: string; create
 export interface UnsentTurn { question: ChatMessage; resend: ChatResend; reworded: string; }
 export interface RewordStop { title: string; detail: string; back: { text: string; files: ChatAttachment[] } | null; again: boolean; }
 export interface PendingTurn { turnId: string; route: DoorRoute; model: string; started: number; sentRequest?: SentRequest; text: string; steps?: AgentStep[]; reworded?: string; }
-export interface Chat { id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
+interface ChatDraft { route?: DoorRoute; text: string; files: ChatAttachment[]; notice: string | null; }
+export const EMPTY_DRAFT: ChatDraft = { text: "", files: [], notice: null };
+
+function draftStore() {
+  let draft = EMPTY_DRAFT;
+  const listeners = new Set<() => void>();
+  return {
+    read: () => draft,
+    subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    update(change: (d: ChatDraft) => ChatDraft) {
+      const next = change(draft);
+      draft = next.text || next.files.length || next.notice ? next : EMPTY_DRAFT;
+      listeners.forEach((fn) => fn());
+    },
+  };
+}
+export interface Chat { draft: ReturnType<typeof draftStore>; id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
 interface Chats { list: Chat[]; openId: string; saving: boolean; busy: boolean; }
 
 const MAX_HELD_ATTACHMENTS = 24;
@@ -36,9 +53,9 @@ const forgetAttachments = (chats: Chat[]) => chats.forEach((c) => c.messages.for
 export const chatTitle = (chat: Chat): string => {
   const first = chat.messages[0]?.text ?? chat.unsent?.question.text ?? chat.rewording?.original;
   const joined = first ? first.split(/\s+/).filter(Boolean).slice(0, 16).join(" ") : "";
-  return joined || "New chat";
+  return joined || (chat.draft.read() === EMPTY_DRAFT ? "New chat" : `Draft · ${formatTime(chat.created)}`);
 };
-export const isEmptyChat = (c: Chat) => !c.unreadable && c.messages.length === 0 && c.continuedFrom === null && c.rewording === null && c.unsent === null;
+export const isEmptyChat = (c: Chat) => !c.unreadable && c.messages.length === 0 && c.continuedFrom === null && c.rewording === null && c.unsent === null && c.draft.read() === EMPTY_DRAFT;
 export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
   if (!chat.stored) return [];
   const turns: NearTraceTurnInput[] = [];
@@ -48,7 +65,7 @@ export function extractNearTraceTurns(chat: Chat): NearTraceTurnInput[] {
   }
   return turns;
 }
-const liveChat = (base: SavedChats["chats"][number], stored: boolean): Chat => ({ ...base, stored, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null });
+const liveChat = (base: SavedChats["chats"][number], stored: boolean): Chat => ({ ...base, draft: draftStore(), stored, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null });
 const blankChat = (continuedFrom: ChatLink | null): Chat => liveChat({ id: crypto.randomUUID(), created: Date.now(), messages: [], continuedFrom, unreadable: false }, false);
 const openEmpty = (chats: Chats): Chats => {
   const empty = chats.list.find(isEmptyChat);
@@ -75,7 +92,7 @@ export function useChatHistory() {
 
   useEffect(() => {
     let alive = true;
-    cloakIpc.readChats().then((saved) => { if (alive) commit((s) => openEmpty({ ...s, saving: saved.saving, list: saved.chats.map((c) => liveChat(c, true)) })); })
+    cloakIpc.readChats().then((saved) => { if (alive) commit((s) => ({ ...s, saving: saved.saving, list: [...s.list, ...saved.chats.map((c) => liveChat(c, true))] })); })
       .catch(() => { if (alive) setError("Cloak couldn’t open saved chat history. New messages will stay in memory."); })
       .finally(() => { if (alive) commit((s) => ({ ...s, busy: false })); });
     return () => { alive = false; };
