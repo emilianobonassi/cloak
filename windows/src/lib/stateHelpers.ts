@@ -1,16 +1,6 @@
 /** Pure, runtime-free state machine primitives shared by hooks, HUDs, and wallet views. */
 
-export interface KeyedBusyTracker {
-  enter(key: string): ReadonlySet<string>;
-  leave(key: string): ReadonlySet<string>;
-  isBusy(key: string): boolean;
-  hasPrefix(prefix: string): boolean;
-  latestKey(): string | null;
-  size(): number;
-  snapshot(): ReadonlySet<string>;
-}
-
-export function createKeyedBusyTracker(): KeyedBusyTracker {
+export function createKeyedBusyTracker() {
   const counts = new Map<string, number>();
   const snapshot = (): ReadonlySet<string> => new Set(counts.keys());
   return {
@@ -39,14 +29,7 @@ export function createKeyedBusyTracker(): KeyedBusyTracker {
   };
 }
 
-export interface InFlightCounter {
-  enter(): boolean;
-  leave(): boolean;
-  busy(): boolean;
-  count(): number;
-}
-
-export function createInFlightCounter(): InFlightCounter {
+export function createInFlightCounter() {
   let n = 0;
   return {
     enter: () => (++n > 0),
@@ -56,16 +39,8 @@ export function createInFlightCounter(): InFlightCounter {
   };
 }
 
-export interface HudPromptTracker {
-  activeId(): string | null;
-  hasResolved(id: string): boolean;
-  accept(id: string): boolean;
-  beginResolve(id: string): boolean;
-  finishResolve(id: string, ok: boolean): { shouldClearActive: boolean };
-}
-
 /** Deduplicates retried/duplicate HUD deliveries and prevents Prompt 1 completion from clearing Prompt 2. */
-export function createHudPromptTracker(initialId: string | null = null, maxResolved = 64): HudPromptTracker {
+export function createHudPromptTracker(initialId: string | null = null, maxResolved = 64) {
   let active: string | null = initialId;
   const resolvingSet = new Set<string>();
   const resolvedOrder: string[] = [];
