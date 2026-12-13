@@ -1024,16 +1024,41 @@ impl std::ops::Deref for ControlPlaneClient {
     }
 }
 
-/// Builds a no-redirect HTTP client for catalog/snapshot control-plane requests, reusing Cloak's
-/// `TorSocksResolver` (`socks5h://` + macOS/Linux Unix domain socket bridge) when `via_tor == true`.
+fn pooled_direct_control_plane_client() -> Result<reqwest::Client, OpenFaceError> {
+    static DIRECT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    let res = DIRECT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(45))
+            .user_agent("RegentsCloak-Swarm/0.10")
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref().cloned().map_err(|e| OpenFaceError::Network(e.clone()))
+}
+
+/// Builds a no-redirect HTTP client for catalog/snapshot control-plane requests:
+/// - Pools a shared direct HTTPS client when `via_tor == false` (connection reuse per
+///   `docs/INTEGRATION_ARCHITECTURE.md`).
+/// - Always builds a fresh isolated SOCKS5 client via `TorSocksResolver` when `via_tor == true`
+///   so Tor circuit isolation is preserved and any Unix-socket bridge stays alive across `.await`.
 pub(crate) fn build_control_plane_client(
     tor_socks_proxy: Option<&str>,
     via_tor: bool,
     timeout: Duration,
 ) -> Result<ControlPlaneClient, OpenFaceError> {
+    if !via_tor {
+        let client = pooled_direct_control_plane_client()?;
+        return Ok(ControlPlaneClient {
+            client,
+            _tor_resolver: None,
+        });
+    }
     let resolver = cloak_core::TorSocksResolver::new(tor_socks_proxy.map(str::to_owned));
     let client = resolver.build_http_client(
-        via_tor,
+        true,
         timeout,
         Some("RegentsCloak-Swarm/0.10"),
         "Cloak Tor is not running. Start Tor before querying .onion or Tor-routed catalog mirrors.",
@@ -1042,7 +1067,7 @@ pub(crate) fn build_control_plane_client(
     )?;
     Ok(ControlPlaneClient {
         client,
-        _tor_resolver: via_tor.then_some(resolver),
+        _tor_resolver: Some(resolver),
     })
 }
 

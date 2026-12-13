@@ -136,6 +136,7 @@ struct RexEmptyStateCard: View {
 struct SettingsSearchEntry: Identifiable, Hashable {
     enum Destination: Hashable {
         case general(SettingsView.GeneralSubTab)
+        case localSwarm
         case cloud(SettingsView.CloudProviderTab)
         case work(LocalWorkTab)
         case privateFunds
@@ -143,6 +144,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         var sectionTitle: String {
             switch self {
             case .general(let tab): tab.title
+            case .localSwarm: "Local · Swarm"
             case .cloud: "Cloud AI"
             case .work: "Work"
             case .privateFunds: "Private Funds"
@@ -151,6 +153,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         var symbol: String {
             switch self {
             case .general(let tab): tab.symbol
+            case .localSwarm: "network"
             case .cloud(let provider): provider.symbol
             case .work(let tab): tab.button.symbol
             case .privateFunds: "lock.shield.fill"
@@ -159,6 +162,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         var iconColors: (Color, Color) {
             switch self {
             case .general(let tab): tab.iconColors
+            case .localSwarm: (.teal, .blue)
             case .cloud: (.blue, .indigo)
             case .work: (.orange, .pink)
             case .privateFunds: (.purple, .indigo)
@@ -259,7 +263,16 @@ enum SettingsSearchIndex {
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
             .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
         ]
-        return cloud + cloudExtras + work + privateFunds
+        let local: [SettingsSearchEntry] = [
+            .init(
+                id: "local.swarm",
+                title: "Model Swarm (OpenFace + Pirate Face)",
+                subtitle: "Browse decentralized Hugging Face, Tor .onion snapshots, Spotlight campaigns, selective quants, and confined P2P seeding",
+                destination: .localSwarm,
+                keywords: ["swarm", "openface", "pirateface", "torrent", "p2p", "seed", "seeding", "huggingface", "onion", "quant", "spotlight"]
+            ),
+        ]
+        return local + cloud + cloudExtras + work + privateFunds
     }()
 
     static let all: [SettingsSearchEntry] = settingsEntries + integrationEntries

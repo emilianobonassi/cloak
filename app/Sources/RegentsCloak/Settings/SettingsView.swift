@@ -294,6 +294,8 @@ struct SettingsView: View {
         switch hit.destination {
         case .general(let tab):
             selection.generalTab = tab
+        case .localSwarm:
+            AppDelegate.current?.showLocalWorkspace(page: .swarm)
         case .cloud(let provider):
             AppDelegate.current?.showPrivateCloudSettings(provider)
         case .work(let tab):
