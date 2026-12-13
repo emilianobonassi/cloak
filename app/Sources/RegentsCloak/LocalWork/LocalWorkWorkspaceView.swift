@@ -13,9 +13,37 @@ struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor; @Bindable var selection: MainWindowSelection
     @State private var imd = IMDStore()
     @State private var antseedNavigation = AntseedView.Navigation()
+    @State private var taskmarket: TaskmarketStore
     let antseed: @MainActor () -> AntseedMode
     #if DARKBLOOM
     let darkbloom: @MainActor () -> DarkbloomMode
+    init(
+        settings: AppSettings,
+        supervisor: Supervisor,
+        selection: MainWindowSelection,
+        antseed: @escaping @MainActor () -> AntseedMode,
+        darkbloom: @escaping @MainActor () -> DarkbloomMode
+    ) {
+        self.settings = settings
+        self.supervisor = supervisor
+        self.selection = selection
+        self.antseed = antseed
+        self.darkbloom = darkbloom
+        _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
+    }
+    #else
+    init(
+        settings: AppSettings,
+        supervisor: Supervisor,
+        selection: MainWindowSelection,
+        antseed: @escaping @MainActor () -> AntseedMode
+    ) {
+        self.settings = settings
+        self.supervisor = supervisor
+        self.selection = selection
+        self.antseed = antseed
+        _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
+    }
     #endif
     var body: some View {
         VStack(spacing: 0) {
@@ -40,7 +68,7 @@ struct LocalWorkWorkspaceView: View {
                     #else
                     ContentUnavailableView("Darkbloom Unavailable", systemImage: "bolt.slash", description: Text("This build does not include the Darkbloom Earn runtime."))
                     #endif
-                case .taskmarket: TaskmarketView(settings: settings, supervisor: supervisor)
+                case .taskmarket: TaskmarketView(settings: settings, supervisor: supervisor, store: taskmarket)
                 case .poidh:
                     let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
                         allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
@@ -120,31 +148,59 @@ private struct LocalWorkTabBar: View {
 struct TaskmarketView: View {
     @Bindable var settings: AppSettings
     let supervisor: Supervisor
-    @State private var store: TaskmarketStore
+    @Bindable var store: TaskmarketStore
     @State private var showAllInterrupted = false; @State private var showAdvanced = false; @State private var overlapConfirmedOpID: String?
-    @State private var browseLimit = 50; @State private var artifactLimit = 50; @State private var leaderboardLimit = 50; @State private var opsLimit = 50; @State private var actionQueueLimit = 50; @State private var eventsLimit = 50; @State private var submissionsLimit = 50
-    @State private var inspectorChecksLimit = 50; @State private var manifestArtifactsLimit = 50; @State private var holdoutResultsLimit = 50; @State private var diffChangesLimit = 50; @State private var advisoryConcernsLimit = 50
-    init(settings: AppSettings, supervisor: Supervisor) { self.settings = settings; self.supervisor = supervisor; self._store = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor)) }
+    @State private var pageLimits: [String: Int] = [:]
+    private func limitBinding(_ key: String, default def: Int = 50) -> Binding<Int> {
+        Binding(get: { pageLimits[key] ?? def }, set: { pageLimits[key] = $0 })
+    }
+    private func limitValue(_ key: String, default def: Int = 50) -> Int {
+        pageLimits[key] ?? def
+    }
+    private func responsiveRow<Lead: View, Trail: View>(
+        @ViewBuilder leading: () -> Lead,
+        @ViewBuilder trailing: () -> Trail
+    ) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 8) { leading(); Spacer(minLength: 8); trailing() }
+            VStack(alignment: .leading, spacing: 6) { leading(); trailing() }
+        }
+    }
+    private func verbatimLabel(_ text: String, systemImage: String) -> some View {
+        Label { Text(verbatim: text) } icon: { Image(systemName: systemImage) }
+    }
+    private func bannerRow<Action: View>(
+        _ text: String, symbol: String, tint: Color, @ViewBuilder action: () -> Action
+    ) -> some View {
+        responsiveRow {
+            verbatimLabel(text, systemImage: symbol)
+                .font(.caption).foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
+        } trailing: {
+            action()
+        }
+    }
     var body: some View {
-        @Bindable var store = store
         VStack(spacing: 0) {
             readinessHeaderBar
             Divider()
             Form {
                 if store.hasCorruptSpendLedger { corruptSpendSection }
                 if let legalUpd = store.legalUpdateNotice {
-                    Section { HStack(spacing: 8) { Label(legalUpd, systemImage: "bell.badge.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true); Spacer(); Button("Review Terms…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small) } }
+                    Section { bannerRow(legalUpd, symbol: "bell.badge.fill", tint: .orange) { Button("Review Terms…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() } }
+                }
+                if let missingHarness = store.missingDefaultHarnessID {
+                    Section { bannerRow("Saved default harness “\(missingHarness)” wasn’t detected on this Mac; work will fall back to Cloak Isolated Chat.", symbol: "exclamationmark.triangle.fill", tint: .orange) { Button("Reset to Cloak Chat") { Task { await store.patchConfig(defaultAgentHarness: .some(nil)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() } }
                 }
                 if !store.interruptedOps.isEmpty { recoveryBannerSection }
                 if !store.pendingApprovals.isEmpty { pendingApprovalsStrip }
                 if let notice = store.notice {
-                    Section { Label(notice, systemImage: "info.circle").font(.caption).fixedSize(horizontal: false, vertical: true) }
+                    Section { verbatimLabel(notice, systemImage: "info.circle").font(.caption).fixedSize(horizontal: false, vertical: true) }
                 }
                 if let errorText = store.errorText {
                     Section {
-                        HStack(spacing: 8) {
-                            Label(errorText, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                            if store.isLegalAcceptanceError { Spacer(); Button("Review Legal Terms…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small) }
+                        bannerRow(errorText, symbol: "exclamationmark.triangle.fill", tint: .red) {
+                            if store.isLegalAcceptanceError { Button("Review Legal Terms…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
                         }
                     }
                 }
@@ -157,6 +213,11 @@ struct TaskmarketView: View {
             }
             .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
         }
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        .onChange(of: BreakUIStore.shared.mode, initial: true) { _, _ in
+            store.applyBreakUIOverlay(BreakUIStore.shared.taskmarketOverlay)
+        }
+        #endif
         .task(id: [settings.securityProfile.rawValue, supervisor.torSocket ?? ""]) {
             store.invalidateEarnReads()
             await store.syncProfileAndLoad()
@@ -164,7 +225,7 @@ struct TaskmarketView: View {
         .onDisappear { store.invalidateEarnReads() }
         .onChange(of: store.selectedSubTab) { _, _ in store.cancelBrief() }
         .onChange(of: store.activeSheet?.id) { _, _ in store.cancelBrief() }
-        .onReceive(NotificationCenter.default.publisher(for: .cloakTaskmarketProposalQueued)) { _ in Task { await store.syncProfileAndLoad() } }
+        .onReceive(NotificationCenter.default.publisher(for: .cloakTaskmarketProposalQueued)) { _ in Task { await store.syncProfileAndLoad(background: true) } }
         .sheet(item: $store.activeSheet) { sheet in
             switch sheet {
             case .approval(let op): approvalSheet(op); case .inspector(let state): taskInspectorSheet(state); case .reviewSubmissions: reviewSubmissionsSheet
@@ -174,51 +235,48 @@ struct TaskmarketView: View {
     }
     // MARK: - Always-Visible Compact Readiness Header & Sub-Tab Picker
     private var readinessHeaderBar: some View {
-        @Bindable var store = store
         let gateOpen = store.snap?.networkGate.allowed == true, enabled = store.snap?.config.enabled == true, paused = store.snap?.config.paused == true
         let activeNet = TaskmarketNetwork(rawValue: store.activeChainID) ?? .base
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
-                TMFlowLayout(spacing: 8) {
-                    Text("Taskmarket").font(.headline)
-                    StatusPill(activeNet.badgeLabel, activeNet.isTestnet ? .attention : .working)
-                    StatusPill(gateOpen ? (paused ? "Paused" : (enabled ? "Ready" : "Disabled")) : "Gate Closed", gateOpen && enabled && !paused ? .ready : .attention)
-                    if store.legalAccepted { StatusPill("Legal Accepted", .ready) }
-                    else if store.legalNeedsAction { StatusPill("Legal Needed", .attention) }
-                    else if store.legalIsDraftNotRequired { StatusPill("Legal: Draft", .off) }
-                    if let bal = store.walletBalance { StatusPill("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .ready : .attention, symbol: "dollarsign.circle") }
-                    if (store.snap?.playbookCount ?? 0) > 0 {
-                        let net = (store.snap?.modelLeaderboard ?? []).reduce(Int64(0)) { $0 + $1.totalNetProfitMicroUsd }
-                        StatusPill("Net \(net >= 0 ? "+" : "−")\(TaskmarketHelpers.formatMicro(UInt64(abs(net))))", net >= 0 ? .ready : .attention, symbol: "chart.line.uptrend.xyaxis")
-                    }
-                }
-                Spacer(minLength: 8)
-                HStack(spacing: 8) {
-                    if store.isBusy { ProgressView().controlSize(.small) }
-                    if let bal = store.walletBalance, bal.stableMicroUsd >= 500_000, store.vaultWalletSealed {
-                        Button { store.activeSheet = .sendToPrivate } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }
-                            .buttonStyle(.cloakPush).controlSize(.small)
-                            .tip("Move Taskmarket USDC into Private Funds (2-step public transfer + pool shield over Tor).")
-                    }
-                    if !store.vaultWalletSealed { Button("Set Up Wallet…") { store.openTour() }.buttonStyle(.cloakProminent).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.createWallet") }
-                    else if !enabled { Button("Enable Taskmarket") { Task { await store.patchConfig(enabled: true) } }.buttonStyle(.cloakProminent).controlSize(.small) }
-                    else if store.legalNeedsAction && gateOpen { Button("Accept Legal…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.legalButton") }
-                    else { Button(paused ? "Resume Earning" : "Pause Earning") { Task { await store.patchConfig(paused: !paused) } }.buttonStyle(.cloakPush).controlSize(.small) }
-                    Button { Task { await store.syncProfileAndLoad(refresh: true) } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.cloakPush).controlSize(.small).accessibilityLabel("Refresh Taskmarket").tip("Refresh Taskmarket").accessibilityIdentifier("cloak.taskmarket.refresh")
-                }
+        let pills = TMFlowLayout(spacing: 8) {
+            Text("Taskmarket").font(.headline)
+            StatusPill(activeNet.badgeLabel, activeNet.isTestnet ? .attention : .working)
+            StatusPill(gateOpen ? (paused ? "Paused" : (enabled ? "Ready" : "Disabled")) : "Gate Closed", gateOpen && enabled && !paused ? .ready : .attention)
+            if store.legalAccepted { StatusPill("Legal Accepted", .ready) }
+            else if store.legalNeedsAction { StatusPill("Legal Needed", .attention) }
+            else if store.legalIsDraftNotRequired { StatusPill("Legal: Draft", .off) }
+            if let bal = store.walletBalance { StatusPill("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .ready : .attention, symbol: "dollarsign.circle") }
+            if (store.snap?.playbookCount ?? 0) > 0 {
+                let net = (store.snap?.modelLeaderboard ?? []).reduce(Int64(0)) { $0 &+ $1.totalNetProfitMicroUsd }
+                StatusPill("Net \(TaskmarketHelpers.formatSignedMicroPlus(net))", net >= 0 ? .ready : .attention, symbol: "chart.line.uptrend.xyaxis")
             }
-            Picker("Section", selection: $store.selectedSubTab) { ForEach(TaskmarketSubTab.allCases) { Text(tabLabel($0)).tag($0) } }
-                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 520).accessibilityIdentifier("cloak.taskmarket.subTabs")
+        }
+        let controls = TMFlowLayout(spacing: 8) {
+            if store.isBusy { ProgressView().controlSize(.small) }
+            if let bal = store.walletBalance, bal.stableMicroUsd >= 500_000, store.vaultWalletSealed {
+                Button { store.activeSheet = .sendToPrivate } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }
+                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                    .tip("Move Taskmarket USDC into Private Funds (2-step public transfer + pool shield over Tor).")
+            }
+            if !store.vaultWalletSealed { Button("Set Up Wallet…") { store.openTour() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.createWallet") }
+            else if !enabled { Button("Enable Taskmarket") { Task { await store.patchConfig(enabled: true) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
+            else if store.legalNeedsAction && gateOpen { Button("Accept Legal…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.legalButton") }
+            else { Button(paused ? "Resume Earning" : "Pause Earning") { Task { await store.patchConfig(paused: !paused) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
+            Button { Task { await store.syncProfileAndLoad(refresh: true) } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityLabel("Refresh Taskmarket").tip("Refresh Taskmarket").accessibilityIdentifier("cloak.taskmarket.refresh")
+        }
+        let tabPicker = Picker("Section", selection: $store.selectedSubTab) { ForEach(TaskmarketSubTab.allCases) { Text(tabLabel($0)).tag($0) } }
+        return VStack(alignment: .leading, spacing: 10) {
+            responsiveRow { pills } trailing: { controls }
+            ViewThatFits(in: .horizontal) {
+                tabPicker.pickerStyle(.segmented).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.subTabs")
+                tabPicker.pickerStyle(.menu).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.subTabs")
+            }
             if settings.securityProfile != .privateCloud {
-                HStack(spacing: 8) {
-                    Label("Blocked under \(settings.securityProfile.title) even over Tor: Taskmarket requires All modes (PrivateCloud).", systemImage: "hand.raised.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button("Open Connections…") { AppDelegate.current?.showSettings(on: .general) }.buttonStyle(.cloakPush).controlSize(.mini)
+                bannerRow("Blocked under \(settings.securityProfile.title) even over Tor: Taskmarket requires All modes (PrivateCloud).", symbol: "hand.raised.fill", tint: .orange) {
+                    Button("Open Connections…") { AppDelegate.current?.showSettings(on: .general) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                 }
             } else if let reason = store.snap?.networkGate.reason {
-                HStack(spacing: 8) {
-                    Label(reason, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    if store.snap?.config.requireTor == true && supervisor.torSocket == nil { Spacer(minLength: 8); TorControlButton(supervisor: supervisor, settings: settings) }
+                bannerRow(reason, symbol: "exclamationmark.triangle.fill", tint: .orange) {
+                    if store.snap?.config.requireTor == true && supervisor.torSocket == nil { TorControlButton(supervisor: supervisor, settings: settings) }
                 }
             }
         }
@@ -233,7 +291,7 @@ struct TaskmarketView: View {
     private var corruptSpendSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Spend ledger halted fail-closed: \(store.snap?.lastSpendPersistenceError ?? store.snap?.spendSnapshot?.corruption?.reason ?? "Corrupt ledger quarantined")", systemImage: "xmark.octagon.fill").font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                verbatimLabel("Spend ledger halted fail-closed: \(store.snap?.lastSpendPersistenceError ?? store.snap?.spendSnapshot?.corruption?.reason ?? "Corrupt ledger quarantined")", systemImage: "xmark.octagon.fill").font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 Button("Acknowledge & Reset Ledger") { Task { await store.resetCorruptSpendLedger() } }.buttonStyle(.cloakProminent).tint(.red).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.resetSpendLedger")
             }
         }
@@ -271,14 +329,14 @@ struct TaskmarketView: View {
         }
     }
     private var pendingApprovalsStrip: some View {
-        let pending = store.pendingApprovals
+        let pending = store.pendingApprovals, lim = limitValue("pending", default: 3)
         return Section {
             VStack(alignment: .leading, spacing: 6) {
-                Label("\(TaskmarketHelpers.formatCount(pending.count)) pending \(pending.count == 1 ? "approval" : "approvals") awaiting Touch ID / owner confirmation", systemImage: "hand.raised.circle.fill").font(.callout.weight(.semibold)).foregroundStyle(.blue)
-                ForEach(pending.prefix(3)) { op in
+                Label("\(TaskmarketHelpers.plural(pending.count, "pending approval")) awaiting Touch ID / owner confirmation", systemImage: "hand.raised.circle.fill").font(.callout.weight(.semibold)).foregroundStyle(.blue).fixedSize(horizontal: false, vertical: true)
+                ForEach(pending.prefix(lim)) { op in
                     VStack(alignment: .leading, spacing: 6) {
                         TMFlowLayout(spacing: 6) {
-                            Text(op.approvalSummary).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                            Text(op.approvalSummary).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(op.approvalSummary)
                             if let by = op.proposedBy { StatusPill("Agent: \(by)", .working, symbol: "cpu") }
                         }
                         Text(op.exactEffect).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -289,6 +347,7 @@ struct TaskmarketView: View {
                     }
                     .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                 }
+                PagedListFooter(total: pending.count, visible: limitBinding("pending", default: 3), step: 10, noun: "approvals", style: .push)
             }
             .padding(6).background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 10)).accessibilityElement(children: .contain).accessibilityIdentifier("cloak.taskmarket.pendingApprovalsBanner")
         }
@@ -296,39 +355,39 @@ struct TaskmarketView: View {
     // MARK: - Sub-Tab 1: Earn (Browse -> Isolate -> Stage -> Submit)
     @ViewBuilder
     private var earnTabSections: some View {
-        @Bindable var store = store
         let activeAlerts = (store.snap?.scoutAlerts ?? []).filter { !$0.dismissed }
         if !activeAlerts.isEmpty {
             Section("Cloud Scout Matches — Locally Verified") {
-                ForEach(activeAlerts.prefix(6)) { alert in
+                ForEach(activeAlerts.prefix(limitValue("alerts", default: 6))) { alert in
                     VStack(alignment: .leading, spacing: 5) {
                         TMFlowLayout(spacing: 6) {
-                            Text(alert.title).font(.callout.weight(.semibold))
+                            Text(alert.title).font(.callout.weight(.semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(alert.title)
                             StatusPill("Verified \(TaskmarketHelpers.formatMicro(alert.netRewardMicroUsd))", .ready, symbol: "checkmark.seal")
                             StatusPill(alert.eligible ? "Eligible" : "Ineligible", alert.eligible ? .ready : .blocked)
                             StatusPill("Safety: \(alert.safetyRiskLevel.uppercased())", alert.safetyRiskLevel == "low" ? .ready : (alert.safetyRiskLevel == "high" ? .blocked : .attention))
                             StatusPill("Scout: \(alert.scoutLabel)", .working, symbol: "antenna.radiowaves.left.and.right")
                         }
-                        Text("\(alert.taskId)\(alert.category.map { " · \($0)" } ?? "") · \(alert.scoutReason)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: "\(alert.taskId)\(alert.category.map { " · \($0)" } ?? "") · \(alert.scoutReason)").font(.caption).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true).help(alert.taskId)
                         TMFlowLayout(spacing: 6) {
-                            Button("Inspect Brief") { Task { await store.inspectTask(alert.taskId) } }.buttonStyle(.cloakProminent).controlSize(.small)
-                            Button("Work in \(store.preferredHarnessTool?.name ?? "Isolated Chat")") { Task { await store.workInPreferredHarness(taskID: alert.taskId, rawJSON: nil) } }.buttonStyle(.cloakPush).controlSize(.small)
-                            Button("Dismiss") { Task { await store.dismissScoutAlert(alert.alertId) } }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Inspect Brief") { Task { await store.inspectTask(alert.taskId) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                            Button("Work in \(store.preferredHarnessTool?.name ?? "Isolated Chat")") { Task { await store.workInPreferredHarness(taskID: alert.taskId, rawJSON: nil) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                            Button("Dismiss") { Task { await store.dismissScoutAlert(alert.alertId) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                         }
                     }.padding(.vertical, 3)
                 }
+                PagedListFooter(total: activeAlerts.count, visible: limitBinding("alerts", default: 6), step: 15, noun: "alerts", style: .push)
             }
         }
         if !store.activeCommitments.isEmpty {
             Section("My Active Commitments") {
-                ForEach(store.activeCommitments.prefix(5)) { op in
+                ForEach(store.activeCommitments.prefix(limitValue("commitments", default: 5))) { op in
                     if let tid = op.taskId {
                         let budget = store.snap?.taskBudgets?[tid]
-                        let latestArt = store.snap?.artifacts.last(where: { $0.taskId == tid })
-                        HStack(spacing: 8) {
+                        let latestArt = store.snap?.artifacts.first(where: { $0.taskId == tid })
+                        responsiveRow {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(op.approvalSummary).font(.callout.weight(.medium)).lineLimit(1)
-                                Text("Task \(tid) · \(op.phase)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                Text(op.approvalSummary).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(op.approvalSummary)
+                                Text(verbatim: "Task \(tid) · \(op.phase)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(tid)
                                 TMFlowLayout(spacing: 6) {
                                     if let h = budget?.harnessId ?? op.proposedBy { StatusPill(h, .working, symbol: "cpu") }
                                     if let b = budget, (b.maxCloudSpendMicroUsd > 0 || b.spentCloudMicroUsd > 0) {
@@ -336,129 +395,129 @@ struct TaskmarketView: View {
                                         StatusPill("Cloud \(TaskmarketHelpers.formatMicro(b.spentCloudMicroUsd)) / \(b.maxCloudSpendMicroUsd > 0 ? TaskmarketHelpers.formatMicro(b.maxCloudSpendMicroUsd) : "uncapped")", hot ? .attention : .ready)
                                     }
                                     if let art = latestArt {
-                                        if art.checkReport.results.isEmpty {
-                                            StatusPill("No public checks", .off)
-                                        } else {
+                                        if art.checkReport.results.isEmpty { StatusPill("No public checks", .off) }
+                                        else {
                                             let okN = art.checkReport.results.filter { $0.status == "passed" }.count
-                                            StatusPill("Checks \(okN)/\(art.checkReport.results.count)", art.checkReport.passed ? .ready : .blocked)
+                                            StatusPill("Checks \(TaskmarketHelpers.formatCount(okN))/\(TaskmarketHelpers.formatCount(art.checkReport.results.count))", art.checkReport.passed ? .ready : .blocked)
                                         }
                                         if art.metadataScrubbed?.scrubbed == true { StatusPill("Metadata Scrubbed", .ready) }
                                     }
                                 }
                             }
-                            Spacer()
-                            Button("Stage Deliverable…") { Task { await store.stageForCommittedTask(tid) } }.buttonStyle(.cloakProminent).controlSize(.small)
+                        } trailing: {
+                            Button("Stage Deliverable…") { Task { await store.stageForCommittedTask(tid) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         }
                     }
                 }
+                PagedListFooter(total: store.activeCommitments.count, visible: limitBinding("commitments", default: 5), step: 15, noun: "commitments", style: .push)
             }
         }
         highlightedSection
         Section("Live Tasks") {
-            let mode = Picker("Mode", selection: $store.browseModeFilter) { Text("All").tag(""); Text("Claim").tag("claim") }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
-            let field = TextField("Search tasks", text: $store.browseSearchQuery, prompt: Text("Search or paste a task link"))
-                .labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 140, idealWidth: 180, maxWidth: .infinity).onSubmit { search() }
+            let mode = Picker("Mode", selection: $store.browseModeFilter) { Text("All").tag(""); Text("Claim").tag("claim") }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            let field = TextField("Search tasks", text: $store.browseSearchQuery, prompt: Text("Search or paste a task link")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 120, idealWidth: 180, maxWidth: .infinity).onSubmit { search() }
             let submit = Button("Search", action: search).buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.browseButton")
-            let queue = Button("Action Queue") { actionQueueLimit = 50; Task { await store.loadActionQueue() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!store.vaultWalletSealed)
+            let queue = Button("Action Queue") { pageLimits["actionQueue"] = 50; Task { await store.loadActionQueue() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!store.vaultWalletSealed)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { mode; field; submit; queue }
-                VStack { HStack { mode; Spacer(); queue }; HStack { field; submit } }
+                VStack(alignment: .leading, spacing: 8) { HStack { mode; Spacer(); queue }; HStack { field; submit } }
             }
             .disabled(store.snap?.networkGate.allowed != true)
-            .onChange(of: store.browseModeFilter) { _, _ in
-                browseLimit = 50
-                Task { await store.browsePublicTasks() }
-            }
+            .onChange(of: store.browseModeFilter) { _, _ in pageLimits["browse"] = 50; Task { await store.browsePublicTasks() } }
             if !store.actionQueue.isEmpty { actionQueueBox }
             if store.loadingDetail { ProgressView("Opening brief…").controlSize(.small) }
             if let error = store.detailError { InlineNoticeBanner(error, tone: .blocked) }
             let tasks = store.browseResult?.tasks ?? []
             if store.loadingBrowse { ProgressView("Loading tasks…").controlSize(.small) }
-            else if let error = store.browseError {
-                InlineNoticeBanner(text: error, tone: .blocked) { Button("Retry") { Task { await store.browsePublicTasks() } } }
-            }
+            else if let error = store.browseError { InlineNoticeBanner(text: error, tone: .blocked) { Button("Retry") { Task { await store.browsePublicTasks() } } } }
             else if tasks.isEmpty && store.snap?.networkGate.allowed == true { Text(browseEmptyText).font(.caption).foregroundStyle(.secondary) }
             else {
-                ForEach(tasks.prefix(browseLimit)) { richTaskCard($0.summary) }
-                PagedListFooter(total: tasks.count, visible: $browseLimit, style: .push)
+                ForEach(tasks.prefix(limitValue("browse"))) { richTaskCard($0.summary) }
+                PagedListFooter(total: tasks.count, visible: limitBinding("browse"), style: .push)
             }
         }
         Section("Stage Deliverable & Pre-Send Leak Check") {
-            HStack(alignment: .bottom, spacing: 12) {
-                labeledInput("Task ID", text: $store.stageTaskID, placeholder: "0x… or TSK-…", width: 170)
+            TMFlowLayout(spacing: 12) {
+                labeledInput("Task ID", text: $store.stageTaskID, placeholder: "0x… or TSK-…", width: 165)
                 labeledPicker("Role", selection: $store.stageRole) { ForEach(TaskmarketArtifactRole.allCases) { Text($0.rawValue).tag($0) } }
                 labeledPicker("Local check", selection: $store.stageCheckKind) { Text("Non-empty UTF-8").tag("nonEmptyText"); Text("Valid JSON").tag("jsonValid"); Text("Normalized CSV").tag("csvNormalized"); Text("Size <= 5 MB").tag("fileSizeBounds") }
-                Spacer(minLength: 8)
                 Button("Pick File & Check…") { Task { await store.pickAndStageArtifact() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.stageTaskID.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             Toggle("Strip file metadata (EXIF, PDF author, DOCX docProps) from staged copy before hashing", isOn: $store.stageScrubMetadata).toggleStyle(.checkbox).font(.caption)
-            let allArts = store.snap?.artifacts ?? []
-            if allArts.isEmpty { Text("No deliverables staged yet. Pick a local output file to freeze its SHA-256 + keccak256 digest and run PrivacyShield leak checks before proposing submission.").font(.caption).foregroundStyle(.secondary) }
+            let allArts = store.snap?.artifacts ?? [], artLim = limitValue("artifacts")
+            if allArts.isEmpty { Text("No deliverables staged yet. Pick a local output file to freeze its SHA-256 + keccak256 digest and run PrivacyShield leak checks before proposing submission.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             else {
-                if allArts.count > artifactLimit { Text("Showing \(TaskmarketHelpers.formatCount(min(artifactLimit, allArts.count))) of \(TaskmarketHelpers.formatCount(allArts.count)) staged artifacts").font(.caption2).foregroundStyle(.secondary) }
-                ForEach(allArts.prefix(artifactLimit)) { art in
+                if allArts.count > artLim { Text("Showing \(TaskmarketHelpers.formatCount(min(artLim, allArts.count))) of \(TaskmarketHelpers.plural(allArts.count, "staged artifact"))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                ForEach(allArts.prefix(artLim)) { art in
                     VStack(alignment: .leading, spacing: 4) {
                         TMFlowLayout(spacing: 6) {
-                            Text(art.fileName).font(.callout.weight(.medium)); StatusPill(art.role, .off)
+                            Text(art.fileName).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(art.fileName); StatusPill(art.role, .off)
                             StatusPill(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : (art.checkReport.hasUnsupported ? "Unsupported" : "Checks Failed")), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
                             leakBadge(art.leakScan)
-                            if let ms = art.metadataScrubbed, ms.scrubbed { StatusPill("Metadata Scrubbed (\(ms.removedFields.count))", .ready) }
+                            if let ms = art.metadataScrubbed, ms.scrubbed { StatusPill("Metadata Scrubbed (\(TaskmarketHelpers.formatCount(ms.removedFields.count)))", .ready) }
                             else if let w = art.metadataScrubbed?.warning, !w.isEmpty { StatusPill("Metadata Warning", .attention) }
                             StatusPill(art.verificationLevel, .working)
-                            Button("Prepare Submit") { Task { await store.prepareOp(kind: "submitWork", taskID: art.taskId, worker: store.walletAddr, artifactID: art.artifactId, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(!art.checkReport.passed || art.leakScan.secretCount > 0)
+                            Button("Prepare Submit") { Task { await store.prepareOp(kind: "submitWork", taskID: art.taskId, worker: store.walletAddr, artifactID: art.artifactId, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!art.checkReport.passed || art.leakScan.secretCount > 0)
                         }
-                        Text("Task \(art.taskId) · \(TaskmarketHelpers.formatCount(art.sizeBytes)) B · sha256 \(art.frozenSha256.prefix(16))…").font(.caption.monospaced()).foregroundStyle(.secondary)
-                        if !art.leakScan.findings.isEmpty { Text("Leak Scan (\(TaskmarketHelpers.formatCount(art.leakScan.secretCount)) secrets, \(TaskmarketHelpers.formatCount(art.leakScan.piiCount)) PII): \(art.leakScan.findings.joined(separator: "; "))").font(.caption2).foregroundStyle(art.leakScan.secretCount > 0 ? .red : .orange) }
-                        if let hits = art.leakScan.corpusOverlapHits, !hits.isEmpty { Text("Private-doc overlap: \(hits.map { "\($0.sourceLabel) (\($0.matchedWords) words)" }.joined(separator: ", "))").font(.caption2).foregroundStyle(.orange) }
-                        if let disc = art.leakScan.advisoryDisclaimer, !disc.isEmpty { Text(disc).font(.caption2).foregroundStyle(.secondary) }
+                        Text(verbatim: "Task \(art.taskId) · \(TaskmarketHelpers.formatCount(art.sizeBytes)) B · sha256 \(art.frozenSha256.prefix(16))…").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help("\(art.taskId) · \(art.frozenSha256)")
+                        if !art.leakScan.findings.isEmpty { Text(verbatim: "Leak Scan (\(TaskmarketHelpers.plural(art.leakScan.secretCount, "secret")), \(TaskmarketHelpers.formatCount(art.leakScan.piiCount)) PII): \(art.leakScan.findings.joined(separator: "; "))").font(.caption2).foregroundStyle(art.leakScan.secretCount > 0 ? .red : .orange).fixedSize(horizontal: false, vertical: true) }
+                        if let hits = art.leakScan.corpusOverlapHits, !hits.isEmpty { Text(verbatim: "Private-doc overlap: \(hits.map { "\($0.sourceLabel) (\(TaskmarketHelpers.plural($0.matchedWords, "word")))" }.joined(separator: ", "))").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                        if let disc = art.leakScan.advisoryDisclaimer, !disc.isEmpty { Text(disc).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }.padding(.vertical, 2)
                 }
-                PagedListFooter(total: allArts.count, visible: $artifactLimit, style: .push)
+                PagedListFooter(total: allArts.count, visible: limitBinding("artifacts"), style: .push)
             }
         }
     }
     // MARK: - Sub-Tab 2: Request (Post Task & Review Submissions)
     @ViewBuilder
     private var requestTabSections: some View {
-        @Bindable var store = store
         let rewardMicro = TaskmarketHelpers.parseMicro(store.postRewardUSD), durSecs = TaskmarketHelpers.parseDurationSeconds(store.postDurationHours), net = TaskmarketNetwork(rawValue: store.activeChainID) ?? .base
+        let descCount = store.postDescription.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let tagCount = store.postTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.count
         Section("Post a Task (Requester)") {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Description & acceptance criteria").font(.caption).foregroundStyle(.secondary)
-                TextEditor(text: $store.postDescription).font(.callout).frame(minHeight: 84).padding(4).background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+                HStack {
+                    Text("Description & acceptance criteria").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(TaskmarketHelpers.formatCount(descCount)) / 32,000").font(.caption2.monospacedDigit()).foregroundStyle(descCount > 32_000 ? .red : (descCount > 28_000 ? .orange : .secondary))
+                }
+                TextEditor(text: $store.postDescription).font(.callout).frame(minHeight: 84).padding(4).background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(descCount > 32_000 ? Color.red.opacity(0.6) : Color.primary.opacity(0.14), lineWidth: 0.75))
             }
-            HStack(alignment: .bottom, spacing: 12) {
+            TMFlowLayout(spacing: 12) {
                 labeledInput("Reward (\(net.stableSymbol))", text: $store.postRewardUSD, placeholder: "1.00", width: 104); labeledInput("Fee Ceiling", text: $store.postFeeUSD, placeholder: "0.05", width: 88); labeledInput("Duration (hrs)", text: $store.postDurationHours, placeholder: "24", width: 92)
                 labeledPicker("Mode", selection: $store.postMode) { Text("claim").tag("claim"); Text("bounty").tag("bounty") }
                 labeledPicker("Terms", selection: $store.postTermsPreset) { ForEach(TaskmarketTermsPreset.allCases) { Text($0.rawValue).tag($0) } }
-                Spacer(minLength: 0)
             }
             VStack(alignment: .leading, spacing: 6) {
-                Text("Tags (comma-separated)").font(.caption2).foregroundStyle(.secondary)
-                TextField("", text: $store.postTags, prompt: Text("data-cleaning, json-extraction")).labelsHidden().textFieldStyle(.roundedBorder)
+                HStack {
+                    Text("Tags (comma-separated)").font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(tagCount)/12 tags").font(.caption2.monospacedDigit()).foregroundStyle(tagCount > 12 ? .red : .secondary)
+                }
+                TextField("Task tags", text: $store.postTags, prompt: Text("data-cleaning, json-extraction")).labelsHidden().textFieldStyle(.roundedBorder)
                 DisclosureGroup("Clean-Room Abstraction Compiler (Local Vault Alias Map)") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Replace private symbols/terms (`Original => Alias` or one term per line to auto-alias). The inverse map is sealed in your local vault and never uploaded.").font(.caption2).foregroundStyle(.secondary)
+                        Text("Replace private symbols/terms (`Original => Alias` or one term per line to auto-alias). The inverse map is sealed in your local vault and never uploaded.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         TextEditor(text: $store.cleanRoomAliasText).font(.caption.monospaced()).frame(minHeight: 54).padding(4).background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
                         TMFlowLayout(spacing: 8) {
                             Toggle("Strip code comments", isOn: $store.cleanRoomStripComments).toggleStyle(.checkbox).controlSize(.small)
-                            Button("Compile & Alias Brief") { Task { await store.compileCleanRoomBrief() } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.postDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
-                            if store.cleanRoomOriginalBackup != nil { Button("Restore Original") { store.restoreOriginalBriefFromCleanRoom() }.buttonStyle(.cloakPush).controlSize(.small) }
+                            Button("Compile & Alias Brief") { Task { await store.compileCleanRoomBrief() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(descCount == 0 || store.isBusy)
+                            if store.cleanRoomOriginalBackup != nil { Button("Restore Original") { store.restoreOriginalBriefFromCleanRoom() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
                         }
                         if let cr = store.cleanRoomResult {
                             TMFlowLayout(spacing: 6) {
                                 StatusPill("Sealed: \(cr.cleanRoomId)", .ready, symbol: "lock.shield")
-                                StatusPill("\(cr.aliasCount) aliases · \(cr.replacementsApplied) replaced", .working)
-                                StatusPill(cr.residualDisclosureScan.passed ? "Residual Scan Clean" : "Residual Findings (\(cr.residualDisclosureScan.findings.count))", cr.residualDisclosureScan.passed ? .ready : .attention)
+                                StatusPill("\(TaskmarketHelpers.plural(cr.aliasCount, "alias", "aliases")) · \(TaskmarketHelpers.formatCount(cr.replacementsApplied)) replaced", .working)
+                                StatusPill(cr.residualDisclosureScan.passed ? "Residual Scan Clean" : "Residual Findings (\(TaskmarketHelpers.formatCount(cr.residualDisclosureScan.findings.count)))", cr.residualDisclosureScan.passed ? .ready : .attention)
                             }
                             Text(cr.honestBoundaryNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }.padding(.top, 4)
                 }
-                DisclosureGroup("Private Local Holdout Verifier (\(store.holdoutItems.count) hidden · Never Uploaded)") {
+                DisclosureGroup("Private Local Holdout Verifier (\(TaskmarketHelpers.formatCount(store.holdoutItems.count)) hidden · Never Uploaded)") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Deterministic zero-shell checks sealed locally in Cloak's vault. Workers never see these assertions — Cloak auto-grades quarantined submissions locally.").font(.caption2).foregroundStyle(.secondary)
+                        Text("Deterministic zero-shell checks sealed locally in Cloak's vault. Workers never see these assertions — Cloak auto-grades quarantined submissions locally.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         TMFlowLayout(spacing: 8) {
                             labeledPicker("Check Type", selection: $store.newHoldoutKind) {
                                 Text("JSON Pointer Equals").tag("jsonPointerEquals"); Text("JSON Numeric Range").tag("jsonNumericRange"); Text("CSV Cell Equals (row:col)").tag("csvCellEquals")
@@ -472,14 +531,14 @@ struct TaskmarketView: View {
                             if store.newHoldoutKind == "jsonNumericRange" { labeledInput("Max", text: $store.newHoldoutMax, placeholder: "0.05", width: 76) }
                             labeledInput("File Glob", text: $store.newHoldoutGlob, placeholder: "*.json", width: 84)
                             labeledInput("Pass %", text: $store.holdoutThresholdPct, placeholder: "100", width: 58)
-                            Button("Add Private Check") { store.addHoldoutDraftItem() }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Add Private Check") { store.addHoldoutDraftItem() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                         }
                         ForEach(store.holdoutItems) { item in
                             HStack(spacing: 6) {
                                 StatusPill(item.kind, .working)
-                                Text("\(item.label): \(item.target.isEmpty ? item.expected : "\(item.target) = \(item.expected)")").font(.caption2).lineLimit(1)
+                                Text(verbatim: "\(item.label): \(item.target.isEmpty ? item.expected : "\(item.target) = \(item.expected)")").font(.caption2).lineLimit(1).truncationMode(.tail).help(item.label)
                                 Spacer()
-                                Button("Remove") { store.removeHoldoutDraftItem(item.id) }.buttonStyle(.cloakPush).controlSize(.mini)
+                                Button("Remove") { store.removeHoldoutDraftItem(item.id) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                             }
                         }
                     }.padding(.top, 4)
@@ -493,34 +552,34 @@ struct TaskmarketView: View {
                         AppDelegate.current?.showShieldedWallet()
                     } label: { Label("Fund Privately…", systemImage: "lock.shield") }
                         .controlSize(.small)
+                        .fixedSize()
                         .disabled(net != .base)
                         .tip(fundPrivatelyTip)
-                    Button("Post a Task…") { store.postChain = net; Task { await store.submitPostTaskDraft() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.postDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rewardMicro == 0 || durSecs == nil || store.isBusy).accessibilityIdentifier("cloak.taskmarket.postTaskButton")
+                    Button("Post a Task…") { store.postChain = net; Task { await store.submitPostTaskDraft() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(descCount == 0 || descCount > 32_000 || tagCount > 12 || rewardMicro == 0 || durSecs == nil || store.isBusy).accessibilityIdentifier("cloak.taskmarket.postTaskButton")
                 }
             }
-            Text("Creates a public unstaked task on \(net.displayLabel) using your Cloak Spend Guardrails. Nothing signs until you approve.").font(.caption).foregroundStyle(.secondary)
+            Text("Creates a public unstaked task on \(net.displayLabel) using your Cloak Spend Guardrails & Two-Way Disclosure Firewall. Nothing signs until you approve.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         Section("Review Submissions & Settle / Unwind") {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Task ID").font(.caption2).foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    TextField("", text: $store.reviewTaskID, prompt: Text("Paste Task ID to review submissions or unwind…")).labelsHidden().textFieldStyle(.roundedBorder)
-                    Button("Review Submissions…") { submissionsLimit = 50; store.openReviewSubmissions(taskID: store.reviewTaskID, rewardMicro: nil) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.reviewTaskID.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("cloak.taskmarket.reviewSubmissionsButton")
+                    TextField("Review task ID", text: $store.reviewTaskID, prompt: Text("Paste Task ID to review submissions or unwind…")).labelsHidden().textFieldStyle(.roundedBorder)
+                    Button("Review Submissions…") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: store.reviewTaskID, rewardMicro: nil) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.reviewTaskID.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("cloak.taskmarket.reviewSubmissionsButton")
                 }
             }
-            Text("Acceptance explicitly confirms \"Pay this worker for this task\" while recording the reviewed submission ID and manifest hash as evidence — never falsely promising atomic submission-ID binding.").font(.caption).foregroundStyle(.secondary)
+            Text("Acceptance explicitly confirms \"Pay this worker for this task\" while recording the reviewed submission ID and manifest hash as evidence — never falsely promising atomic submission-ID binding.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TMFlowLayout(spacing: 8) {
                 let tid = TaskmarketHelpers.nonEmpty(store.reviewTaskID)
-                Button("Settle Lapsed Review") { Task { await store.prepareOp(kind: "settleTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(tid == nil)
-                Button("Refund Expired") { Task { await store.prepareOp(kind: "refundExpired", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(tid == nil)
-                Button("Cancel Open Task") { Task { await store.prepareOp(kind: "cancelTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(tid == nil)
+                Button("Settle Lapsed Review") { Task { await store.prepareOp(kind: "settleTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(tid == nil)
+                Button("Refund Expired") { Task { await store.prepareOp(kind: "refundExpired", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(tid == nil)
+                Button("Cancel Open Task") { Task { await store.prepareOp(kind: "cancelTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(tid == nil)
             }
         }
     }
     // MARK: - Sub-Tab 3: Agents & Activity (MCP + CLI + Journal + Events + Playbook)
     @ViewBuilder
     private var agentsAndActivityTabSections: some View {
-        @Bindable var store = store
         Section("Connect Local & Cloud Agent Harnesses") {
             TMFlowLayout(spacing: 6) {
                 StatusPill("19 cloak_tm_* MCP Tools", .ready, symbol: "cpu")
@@ -531,30 +590,32 @@ struct TaskmarketView: View {
             }
             HStack(spacing: 6) {
                 Text("MCP Endpoint:").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(store.agentMcpEndpoint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                CopyButton(text: store.agentMcpEndpoint)
+                Text(store.agentMcpEndpoint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(store.agentMcpEndpoint)
+                Spacer(minLength: 4)
+                CopyButton(text: store.agentMcpEndpoint).fixedSize()
             }
             TMFlowLayout(spacing: 8) {
-                Button("Copy Live MCP JSON (Real Key)") { Task { await store.copyLiveMcpConfigWithRealKey() } }.buttonStyle(.cloakProminent).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.copyMcpConfig")
-                Button("Copy `cloak-auto-economy` Model ID") { store.copyEconomyAutoModelID() }.buttonStyle(.cloakPush).controlSize(.small)
-                Button("Copy CLI Quickstart") { store.copyToPasteboard(store.agentCliQuickstart, label: "Copied `cloak taskmarket` CLI quickstart commands.") }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.copyCliQuickstart")
-                Button("Remote Cloud Agent Bridge…") { AppDelegate.current?.showSettings(on: .connectedApps) }.buttonStyle(.cloakPush).controlSize(.small)
+                Button("Copy Live MCP JSON (Real Key)") { Task { await store.copyLiveMcpConfigWithRealKey() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.copyMcpConfig")
+                Button("Copy `cloak-auto-economy` Model ID") { store.copyEconomyAutoModelID() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                Button("Copy CLI Quickstart") { store.copyToPasteboard(store.agentCliQuickstart, label: "Copied `cloak taskmarket` CLI quickstart commands.") }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.copyCliQuickstart")
+                Button("Remote Cloud Agent Bridge…") { AppDelegate.current?.showSettings(on: .connectedApps) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
             }
             if !store.mcpTools.isEmpty {
                 Divider()
                 ForEach(store.mcpTools) { tool in
                     let connected = store.wiredMcpToolIDs.contains(tool.id)
-                    HStack(spacing: 8) {
-                        Text(tool.name).font(.callout.weight(.medium))
-                        if connected { StatusPill("MCP Connected", .ready) }
-                        Spacer()
+                    responsiveRow {
+                        TMFlowLayout(spacing: 6) {
+                            Text(tool.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(tool.name)
+                            if connected { StatusPill("MCP Connected", .ready) }
+                        }
+                    } trailing: {
                         Button(store.wiringMcpToolID == tool.id ? "Connecting…" : (connected ? "Reconnect MCP" : "Connect Taskmarket MCP")) { Task { await store.connectAgentHarnessMCP(tool) } }
-                            .buttonStyle(.cloakPush).controlSize(.small).disabled(store.wiringMcpToolID != nil)
+                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.wiringMcpToolID != nil)
                     }
                 }
             }
-            Text("Works with any local harness (Claude Code, Codex, OpenCode, Cursor, Goose, Zed, Cline, Continue, Pi, Prime Agent, Hermes, or `cloak mcp-bridge` for stdio tools) and any Cloud Agent via Remote MCP Bridge. Set model `cloak-auto-economy` (or header `X-Cloak-Route: economy`) to run routine coding/formatting turns on $0 Local AI and escalate only complex/vision/retry turns to Private Cloud within your Taskmarket Margin Guard cap. Agents also share a cross-harness anti-basin dead-end bus (`cloak_tm_search_playbooks`, `cloak_tm_record_dead_end`) and read-only Cloud Scouts can alert via `cloak_tm_notify_match` (re-verified locally).").font(.caption).foregroundStyle(.secondary)
+            Text("Works with any local harness (Claude Code, Codex, OpenCode, Cursor, Goose, Zed, Cline, Continue, Pi, Prime Agent, Hermes, or `cloak mcp-bridge` for stdio tools) and any Cloud Agent via Remote MCP Bridge. Set model `cloak-auto-economy` (or header `X-Cloak-Route: economy`) to run routine coding/formatting turns on $0 Local AI and escalate only complex/vision/retry turns to Private Cloud within your Taskmarket Margin Guard cap. Agents also share a cross-harness anti-basin dead-end bus (`cloak_tm_search_playbooks`, `cloak_tm_record_dead_end`) and read-only Cloud Scouts can alert via `cloak_tm_notify_match` (re-verified locally).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         journalSection
         eventsSection
@@ -563,37 +624,36 @@ struct TaskmarketView: View {
     // MARK: - Sub-Tab 4: Wallet & Settings (+ Collapsible Advanced)
     @ViewBuilder
     private var walletAndSettingsTabSections: some View {
-        @Bindable var store = store
         let osManaged = store.snap?.walletStatus?.isOsManagedBacking ?? false, cid = store.activeChainID
         Section("Base Wallet") {
             if store.vaultWalletSealed, let addr = store.walletAddr {
                 LabeledContent("Signer Status") { StatusPill(osManaged ? "Vault-Sealed (\(store.snap?.walletStatus?.secretBacking ?? "Keychain"))" : "Local Key File (0600) — No OS Keyring", osManaged ? .ready : .attention, symbol: osManaged ? "lock.shield.fill" : "exclamationmark.shield") }
-                LabeledContent("Base Address") { HStack(spacing: 6) { Text(addr).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled); CopyButton(text: addr) } }
+                LabeledContent("Base Address") { HStack(spacing: 6) { Text(addr).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(addr); CopyButton(text: addr).fixedSize() } }
                 LabeledContent("Balance") {
-                    HStack(spacing: 8) {
+                    TMFlowLayout(spacing: 8) {
                         if let bal = store.walletBalance { StatusPill("\(TaskmarketHelpers.formatWei(bal.nativeWei)) \(bal.nativeSymbol)", .ready, symbol: "fuelpump"); StatusPill("\(TaskmarketHelpers.formatMicro(bal.stableMicroUsd)) \(bal.stableSymbol)", bal.stableMicroUsd > 0 ? .ready : .attention, symbol: "dollarsign.circle") }
                         else { Text("Not fetched").font(.caption).foregroundStyle(.secondary) }
-                        Button("Refresh") { Task { await store.refreshWalletBalance() } }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.refreshBalance")
+                        Button("Refresh") { Task { await store.refreshWalletBalance() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.refreshBalance")
                     }
                 }
                 if let err = store.walletBalance?.rpcError { Text(err).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 TMFlowLayout(spacing: 8) {
-                    Button { store.openSendToPrivate() } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.sendToPrivate")
-                    Button("Fund Wallet") { AppDelegate.current?.showShieldedWallet() }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.fundWallet")
-                    Button("Withdraw…") { store.activeSheet = .withdraw }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.activePin == nil).accessibilityIdentifier("cloak.taskmarket.withdrawButton")
+                    Button { store.openSendToPrivate() } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.sendToPrivate")
+                    Button("Fund Wallet") { AppDelegate.current?.showShieldedWallet() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.fundWallet")
+                    Button("Withdraw…") { store.activeSheet = .withdraw }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.activePin == nil).accessibilityIdentifier("cloak.taskmarket.withdrawButton")
                 }
                 DisclosureGroup("Switch or Import Existing Base Wallet…", isExpanded: $store.showSwitchWallet) { VStack(alignment: .leading, spacing: 8) { existingBaseWalletImportControls }.padding(.top, 6) }.font(.caption)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Set up a Base wallet to claim, post, and settle Taskmarket tasks. Create a fresh dedicated wallet sealed in macOS Keychain, or connect an existing Base wallet.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     TMFlowLayout(spacing: 8) {
-                        Button("Create New Base Wallet") { Task { await store.createDedicatedWallet() } }.buttonStyle(.cloakProminent).controlSize(.small)
-                        Button(store.showImportWallet ? "Hide Private Key Input" : "Import Existing Base Wallet…") { store.showImportWallet.toggle() }.buttonStyle(.cloakPush).controlSize(.small)
+                        Button("Create New Base Wallet") { Task { await store.createDedicatedWallet() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        Button(store.showImportWallet ? "Hide Private Key Input" : "Import Existing Base Wallet…") { store.showImportWallet.toggle() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     }
                     if !store.existingCloakBaseWallets.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Or reuse an existing Cloak Base wallet on this Mac (links Taskmarket payouts & Cloud top-ups on-chain):").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                            TMFlowLayout(spacing: 8) { ForEach(store.existingCloakBaseWallets) { w in Button("Use \(w.label) (\(ShieldedWalletAddress.short(w.address)))") { Task { await store.reuseExistingCloakBaseWallet(w) } }.buttonStyle(.cloakPush).controlSize(.small).tip("Seals your existing \(w.label) (\(w.address)) into Taskmarket's vault so you don't have to fund a second Base address.") } }
+                            Text("Or reuse an existing Cloak Base wallet on this Mac (links Taskmarket payouts & Cloud top-ups on-chain):").font(.caption2.weight(.medium)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            TMFlowLayout(spacing: 8) { ForEach(store.existingCloakBaseWallets) { w in Button("Use \(w.label) (\(ShieldedWalletAddress.short(w.address)))") { Task { await store.reuseExistingCloakBaseWallet(w) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().tip("Seals your existing \(w.label) (\(w.address)) into Taskmarket's vault so you don't have to fund a second Base address.") } }
                         }
                     }
                     if store.showImportWallet { importPrivateKeyRow }
@@ -609,6 +669,7 @@ struct TaskmarketView: View {
                 Picker("Default Agent Harness", selection: Binding(get: { store.snap?.config.defaultAgentHarness ?? "" }, set: { v in Task { await store.patchConfig(defaultAgentHarness: .some(v.isEmpty ? nil : v)) } })) {
                     Text("Cloak Isolated Chat (Built-in)").tag("")
                     ForEach(store.allDetectedTools) { tool in Text(tool.name).tag(tool.id) }
+                    if let missing = store.missingDefaultHarnessID { Text(verbatim: "\(missing) (Not Detected)").tag(missing) }
                 }.pickerStyle(.menu).labelsHidden().fixedSize()
             }
             LabeledContent("Worker Cloud Margin Cap") {
@@ -619,49 +680,55 @@ struct TaskmarketView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Local Disclosure Review Rule ($0 · advisory only)").font(.caption2).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    TextField("", text: $store.disclosureRuleText, prompt: Text("e.g. Flag anything revealing internal pricing weights or unpublished proofs")).labelsHidden().textFieldStyle(.roundedBorder)
+                    TextField("Local disclosure review rule", text: $store.disclosureRuleText, prompt: Text("e.g. Flag anything revealing internal pricing weights or unpublished proofs")).labelsHidden().textFieldStyle(.roundedBorder)
                     Button("Save Rule") { Task { await store.patchConfig(disclosureReviewRule: .some(TaskmarketHelpers.nonEmpty(store.disclosureRuleText))) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
             }
             SubtitledSwitchRow(title: "Base Sepolia Testnet", subtitle: "Default is Base Mainnet (8453 · api.taskmarket.dev). Enable to switch to Base Sepolia (84532) for testing.", isOn: Binding(get: { store.isBaseSepoliaTesting }, set: { v in Task { await store.setBaseSepoliaTesting(v) } })).accessibilityIdentifier("cloak.taskmarket.toggleTestnet")
             LabeledContent("Legal Terms") {
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8) {
                     if store.legalAccepted { StatusPill("Accepted", .ready) }
                     else if store.legalIsDraftNotRequired { StatusPill("Draft · Not required yet", .off) }
                     else if store.legalNeedsAction { StatusPill("Acceptance required", .attention) }
                     else { Text("Combined in-app document").font(.caption).foregroundStyle(.secondary) }
-                    if store.legalNeedsAction { Button("Review & Sign ToS…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.snap?.networkGate.allowed != true).accessibilityIdentifier("cloak.taskmarket.legalButton") }
-                    else { Button("Read Combined ToS…") { store.openLegalConsent() }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.snap?.networkGate.allowed != true).accessibilityIdentifier("cloak.taskmarket.legalButton") }
+                    if store.legalNeedsAction { Button("Review & Sign ToS…") { store.openLegalConsent() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.snap?.networkGate.allowed != true).accessibilityIdentifier("cloak.taskmarket.legalButton") }
+                    else { Button("Read Combined ToS…") { store.openLegalConsent() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.snap?.networkGate.allowed != true).accessibilityIdentifier("cloak.taskmarket.legalButton") }
                 }
             }
-            LabeledContent("Guided Setup") { Button("Open Setup Tour…") { store.openTour() }.buttonStyle(.cloakPush).controlSize(.small) }
+            LabeledContent("Guided Setup") { Button("Open Setup Tour…") { store.openTour() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
         }
         Section("Withdrawal Destination Pin (Chain \(cid))") {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("", text: $store.pinAddressText, prompt: Text("0x… withdrawal destination address")).labelsHidden().textFieldStyle(.roundedBorder)
+                TextField("Withdrawal destination address", text: $store.pinAddressText, prompt: Text("0x… withdrawal destination address")).labelsHidden().textFieldStyle(.roundedBorder)
+                TMFlowLayout(spacing: 8) {
                     Button("Pin") { Task { await store.pinWithdrawal(chainID: cid) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     Button("Register…") { let dest = store.pinAddressText.trimmingCharacters(in: .whitespacesAndNewlines); Task { await store.prepareOp(kind: "setWithdrawalAddress", taskID: nil, worker: nil, artifactID: nil, bodyJSON: "{\"withdrawalAddress\":\(TaskmarketHelpers.jsonString(dest))}", escrowMicro: 0, feeMicro: 0) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.pinAddressText.trimmingCharacters(in: .whitespaces).isEmpty || !store.vaultWalletSealed)
                     Button("Verify vs Server") { Task { await store.verifyWithdrawalAgainstServer(chainID: cid) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
-                if let pin = store.activePin { Text("Pinned locally: \(pin.pinnedAddress)").font(.caption.monospaced()).foregroundStyle(.secondary) }
-                if let note = store.pinVerifyNote { Text(note).font(.caption).foregroundStyle(.secondary) }
+                if let pin = store.activePin { Text(verbatim: "Pinned locally: \(pin.pinnedAddress)").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(pin.pinnedAddress) }
+                if let note = store.pinVerifyNote { Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
         }
         Section("Earning Guardrails & Device Grant") {
-            Text("This computer may view work and prepare results up to your rolling 24h fee cap. Cloak always asks before publishing results, funding tasks, or deciding payment.").font(.caption).foregroundStyle(.secondary)
+            Text("This computer may view work and prepare results up to your rolling 24h fee cap. Cloak always asks before publishing results, funding tasks, or deciding payment.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             SubtitledSwitchRow(title: "Require Touch ID / Device Auth on Financial Actions", subtitle: "Prompts macOS biometric or password confirmation before approving paid writes.", isOn: Binding(get: { store.snap?.config.requireBiometricOnFinancialOps ?? true }, set: { v in Task { await store.patchConfig(requireBiometricOnFinancialOps: v) } })).accessibilityIdentifier("cloak.taskmarket.toggleBiometric")
             VStack(alignment: .leading, spacing: 8) {
-                Text("Rolling 24h Fee Allowance · Spent: \(TaskmarketHelpers.formatMicro(store.snap?.config.grant.feeSpentMicroUsd ?? 0)) · Expiry: \(TaskmarketHelpers.formatIsoShort(store.snap?.config.grant.expiresAt))").font(.caption).foregroundStyle(.secondary)
-                HStack(alignment: .bottom, spacing: 12) {
+                Text("Rolling 24h Fee Allowance · Spent: \(TaskmarketHelpers.formatMicro(store.snap?.config.grant.feeSpentMicroUsd ?? 0)) · Expiry: \(TaskmarketHelpers.formatIsoShort(store.snap?.config.grant.expiresAt))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                TMFlowLayout(spacing: 12) {
                     labeledInput("24h Cap USD", text: $store.feeCapUSD, placeholder: "0.50", width: 88)
-                    VStack(alignment: .leading, spacing: 4) { Text("Grant Expiry").font(.caption2).foregroundStyle(.secondary); Picker("Expiry", selection: $store.grantExpiryPreset) { ForEach(TaskmarketGrantExpiryPreset.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).labelsHidden().frame(width: 256) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Grant Expiry").font(.caption2).foregroundStyle(.secondary)
+                        let expPicker = Picker("Expiry", selection: $store.grantExpiryPreset) { ForEach(TaskmarketGrantExpiryPreset.allCases) { Text($0.rawValue).tag($0) } }
+                        ViewThatFits(in: .horizontal) {
+                            expPicker.pickerStyle(.segmented).labelsHidden().fixedSize()
+                            expPicker.pickerStyle(.menu).labelsHidden().fixedSize()
+                        }
+                    }
                     if store.grantExpiryPreset == .custom { labeledInput("Hours", text: $store.grantExpiryHours, placeholder: "24", width: 68) }
-                    Spacer(minLength: 0)
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Allowed categories (comma-separated)").font(.caption2).foregroundStyle(.secondary)
-                    HStack(spacing: 10) { TextField("", text: $store.grantCategoriesText, prompt: Text("data-cleaning, json-extraction, csv-normalization")).labelsHidden().textFieldStyle(.roundedBorder); Button("Save Grant") { Task { await store.saveGrant() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
+                    HStack(spacing: 10) { TextField("Allowed categories", text: $store.grantCategoriesText, prompt: Text("data-cleaning, json-extraction, csv-normalization")).labelsHidden().textFieldStyle(.roundedBorder); Button("Save Grant") { Task { await store.saveGrant() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
                 }
             }
             Stepper("Max Active Commitments: \(store.snap?.config.grant.maxActiveCommitments ?? 1)", value: Binding(get: { store.snap?.config.grant.maxActiveCommitments ?? 1 }, set: { v in Task { await store.updateGrant(maxCommitments: v) } }), in: 1...5)
@@ -670,12 +737,24 @@ struct TaskmarketView: View {
             DisclosureGroup("Advanced Protocol, Network, Tor & Manual Lifecycle Ops", isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 10) {
                     LabeledContent("Network Profile") { Picker("Network", selection: Binding(get: { store.activeChainID }, set: { v in if let net = TaskmarketNetwork(rawValue: v) { Task { await store.switchNetwork(to: net) } } })) { ForEach(TaskmarketNetwork.allCases) { Text($0.displayLabel).tag($0.rawValue) } }.pickerStyle(.menu).labelsHidden().fixedSize() }
-                    if let baseURL = store.snap?.config.baseUrl { LabeledContent("API Endpoint") { Text(baseURL).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) } }
-                    LabeledContent("Adapter") { Picker("Adapter", selection: Binding(get: { store.snap?.config.adapter ?? "directApi" }, set: { v in Task { await store.patchConfig(adapter: v) } })) { Text("Direct API").tag("directApi"); Text("Bundled CLI").tag("bundledCli") }.pickerStyle(.segmented).labelsHidden().frame(width: 220).accessibilityIdentifier("cloak.taskmarket.adapterPicker") }
-                    if store.snap?.config.adapter == "bundledCli" { HStack(spacing: 8) { TextField("", text: $store.cliPathText, prompt: Text("Bundled CLI path")).labelsHidden().textFieldStyle(.roundedBorder); TextField("", text: $store.cliWalletDirText, prompt: Text("CLI wallet dir (outside workspaces/)")).labelsHidden().textFieldStyle(.roundedBorder); Button("Save CLI") { Task { await store.patchConfig(bundledCliPath: TaskmarketHelpers.nonEmpty(store.cliPathText), bundledCliWalletDir: TaskmarketHelpers.nonEmpty(store.cliWalletDirText)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() } }
+                    if let baseURL = store.snap?.config.baseUrl { LabeledContent("API Endpoint") { Text(baseURL).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(baseURL) } }
+                    LabeledContent("Adapter") {
+                        let adpPicker = Picker("Adapter", selection: Binding(get: { store.snap?.config.adapter ?? "directApi" }, set: { v in Task { await store.patchConfig(adapter: v) } })) { Text("Direct API").tag("directApi"); Text("Bundled CLI").tag("bundledCli") }
+                        ViewThatFits(in: .horizontal) {
+                            adpPicker.pickerStyle(.segmented).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.adapterPicker")
+                            adpPicker.pickerStyle(.menu).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.adapterPicker")
+                        }
+                    }
+                    if store.snap?.config.adapter == "bundledCli" {
+                        TMFlowLayout(spacing: 8) {
+                            TextField("Bundled CLI path", text: $store.cliPathText, prompt: Text("Bundled CLI path")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 140, maxWidth: 260)
+                            TextField("Bundled CLI wallet directory", text: $store.cliWalletDirText, prompt: Text("CLI wallet dir (outside workspaces/)")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 140, maxWidth: 260)
+                            Button("Save CLI") { Task { await store.patchConfig(bundledCliPath: TaskmarketHelpers.nonEmpty(store.cliPathText), bundledCliWalletDir: TaskmarketHelpers.nonEmpty(store.cliWalletDirText)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                        }
+                    }
                     Toggle("Require Isolated Tor Circuit (no direct fallback)", isOn: Binding(get: { store.snap?.config.requireTor ?? false }, set: { v in Task { await store.patchConfig(requireTor: v, torSocksPort: v ? UInt16(store.torPortText.trimmingCharacters(in: .whitespaces)) : nil, torSocksUnixPath: supervisor.torSocket) } })).toggleStyle(.switch).accessibilityIdentifier("cloak.taskmarket.toggleTor")
-                    HStack(spacing: 8) {
-                        TextField("", text: $store.torPortText, prompt: Text("Tor SOCKS5 port (auto)")).labelsHidden().textFieldStyle(.roundedBorder).frame(width: 165).accessibilityIdentifier("cloak.taskmarket.torPortInput")
+                    TMFlowLayout(spacing: 8) {
+                        TextField("Tor SOCKS5 port", text: $store.torPortText, prompt: Text("Tor SOCKS5 port (auto)")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 120, idealWidth: 165, maxWidth: 190).accessibilityIdentifier("cloak.taskmarket.torPortInput")
                         Button("Apply Port") { Task { await store.patchConfig(torSocksPort: UInt16(store.torPortText.trimmingCharacters(in: .whitespaces)), torSocksUnixPath: supervisor.torSocket) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.torPortApply")
                         StatusPill(supervisor.torSocket != nil ? "Cloak Tor Socket Up" : "Cloak Tor Off", supervisor.torSocket != nil ? .ready : .off)
                         TorControlButton(supervisor: supervisor, settings: settings)
@@ -694,42 +773,54 @@ struct TaskmarketView: View {
         }
     }
     @ViewBuilder private var importPrivateKeyRow: some View {
-        @Bindable var store = store
         HStack(spacing: 8) {
-            SecureField("", text: $store.importKeyHex, prompt: Text("0x… 64-hex Base private key (sealed immediately, never logged)")).labelsHidden().textFieldStyle(.roundedBorder)
+            SecureField("Base private key", text: $store.importKeyHex, prompt: Text("0x… 64-hex Base private key (sealed immediately, never logged)")).labelsHidden().textFieldStyle(.roundedBorder)
             Button("Import & Seal") { Task { await store.importDedicatedWallet() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.importKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
     @ViewBuilder private var existingBaseWalletImportControls: some View {
         Text("Importing replaces the sealed Taskmarket signer on this Mac (make sure you backed up any balance in the previous address first).").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        if !store.existingCloakBaseWallets.isEmpty { TMFlowLayout(spacing: 8) { ForEach(store.existingCloakBaseWallets) { w in Button("Use \(w.label) (\(ShieldedWalletAddress.short(w.address)))") { Task { await store.reuseExistingCloakBaseWallet(w) } }.buttonStyle(.cloakPush).controlSize(.small) } } }
+        if !store.existingCloakBaseWallets.isEmpty { TMFlowLayout(spacing: 8) { ForEach(store.existingCloakBaseWallets) { w in Button("Use \(w.label) (\(ShieldedWalletAddress.short(w.address)))") { Task { await store.reuseExistingCloakBaseWallet(w) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() } } }
         importPrivateKeyRow
     }
     // MARK: - Reusable Cards & Sections
     private var actionQueueBox: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let lim = limitValue("actionQueue")
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Pending Action Queue (\(TaskmarketHelpers.formatCount(store.actionQueue.count)))").font(.caption.weight(.semibold))
-            ForEach(store.actionQueue.prefix(actionQueueLimit)) { item in
-                HStack(spacing: 6) {
-                    Text("\(item.taskId ?? "—") · \(item.command ?? item.action ?? "action")").font(.caption.monospaced()).lineLimit(2)
-                    Spacer()
+            ForEach(store.actionQueue.prefix(lim)) { item in
+                let label = item.command ?? item.action ?? "action"
+                responsiveRow {
+                    Text(verbatim: "\(item.taskId ?? "—") · \(label)").font(.caption.monospaced()).lineLimit(2).truncationMode(.middle).help("\(item.taskId ?? "") · \(label)")
+                } trailing: {
                     if let tid = item.taskId {
-                        let isRefund = (item.command ?? "").contains("refund")
-                        Button(isRefund ? "Prepare Refund" : "Prepare Settle") { Task { await store.prepareOp(kind: isRefund ? "refundExpired" : "settleTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: 5_000) } }.buttonStyle(.cloakPush).controlSize(.mini)
+                        actionQueueButton(for: item, taskID: tid)
                     }
                 }
             }
-            PagedListFooter(total: store.actionQueue.count, visible: $actionQueueLimit, style: .push, controlSize: .mini)
-        }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            PagedListFooter(total: store.actionQueue.count, visible: limitBinding("actionQueue"), style: .push, controlSize: .mini)
+        }.padding(8).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+    @ViewBuilder private func actionQueueButton(for item: TMActionQueueItem, taskID tid: String) -> some View {
+        let fee = TaskmarketHelpers.parseMicro(store.actionFeeUSD)
+        switch item.resolvedOpKind {
+        case "refundExpired": Button("Prepare Refund") { Task { await store.prepareOp(kind: "refundExpired", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: fee) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "settleTask": Button("Prepare Settle") { Task { await store.prepareOp(kind: "settleTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: fee) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "requesterTimeout": Button("Requester Timeout") { Task { await store.prepareOp(kind: "requesterTimeout", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: fee) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "forfeitClaim": Button("Forfeit Claim") { Task { await store.prepareOp(kind: "forfeitClaim", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: fee) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "cancelTask": Button("Cancel Task") { Task { await store.prepareOp(kind: "cancelTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: fee) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "releaseTask": Button("Release Claim") { Task { await store.prepareOp(kind: "releaseTask", taskID: tid, worker: nil, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: fee) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "reviewSubmissions": Button("Review…") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: tid, rewardMicro: nil) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        case "stageDeliverable": Button("Stage…") { Task { await store.stageForCommittedTask(tid) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        default: Button("Inspect") { Task { await store.inspectTask(tid) } }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+        }
     }
     @ViewBuilder private var highlightedSection: some View {
         if store.snap?.networkGate.allowed == true && (store.loadingHighlighted || store.highlightedError != nil || !store.highlightedTasks.isEmpty) {
             Section("Highlighted Tasks") {
                 if let err = store.highlightedError {
-                    HStack(spacing: 8) {
-                        Label(err, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        Button("Retry") { Task { await store.loadHighlightedTasks() } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.loadingHighlighted)
+                    bannerRow(err, symbol: "exclamationmark.triangle.fill", tint: .orange) {
+                        Button("Retry") { Task { await store.loadHighlightedTasks() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.loadingHighlighted)
                     }
                 } else if store.highlightedTasks.isEmpty {
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading…").font(.caption).foregroundStyle(.secondary) }
@@ -738,10 +829,7 @@ struct TaskmarketView: View {
             }
         }
     }
-    private func search() {
-        browseLimit = 50
-        Task { await store.searchTasks() }
-    }
+    private func search() { pageLimits["browse"] = 50; Task { await store.searchTasks() } }
     private var browseEmptyText: String {
         guard let f = store.browseResult else { return "Search to see open tasks." }
         let network = TaskmarketNetwork(rawValue: store.activeChainID)?.name ?? "this network"
@@ -751,7 +839,7 @@ struct TaskmarketView: View {
         let rec = t.chainId == store.activeChainID ? store.browseResult?.recommendations[t.id] : nil
         return VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
-                Text(t.displayTitle).font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                Text(t.displayTitle).font(.callout.weight(.semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true).help(t.displayTitle)
                 if let mode = t.mode { StatusPill(mode.capitalized, .off) }
                 if let network = t.network, network.rawValue != store.activeChainID { StatusPill(network.name, network.isTestnet ? .attention : .working) }
                 if let status = t.status, status != "open" { StatusPill(status.capitalized, .off) }
@@ -762,149 +850,154 @@ struct TaskmarketView: View {
                 if t.briefSafety.flagged { StatusPill("Prompt Risk: \(t.briefSafety.riskLevel)", .blocked, symbol: "exclamationmark.shield.fill") }
             }
             TMFlowLayout(spacing: 6) {
-                Text("\(t.referenceCode ?? t.id) · \(t.category ?? "general") · \(TaskmarketHelpers.formatCompactCount(t.submissionCount)) \(t.submissionCount == 1 ? "sub" : "subs")\(t.expiryRemainingSecs.map { " · \(TaskmarketHelpers.formatExpiry($0))" } ?? "")").font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: "\(t.referenceCode ?? t.id) · \(t.category ?? "general") · \(TaskmarketHelpers.formatCompactCount(t.submissionCount)) \(t.submissionCount == 1 ? "sub" : "subs")\(t.expiryRemainingSecs.map { " · \(TaskmarketHelpers.formatExpiry($0))" } ?? "")").font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(t.id)
                 let terms = TaskmarketHelpers.settlementSummaryText(t.settlement)
-                if !terms.isEmpty { Text(terms).font(.caption).foregroundStyle(.secondary) }
+                if !terms.isEmpty { Text(verbatim: terms).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
-            if !t.eligibility.eligible && !t.eligibility.reasons.isEmpty { Text("Blocked: \(t.eligibility.reasons.joined(separator: "; "))").font(.caption2).foregroundStyle(.orange) }
+            if !t.eligibility.eligible && !t.eligibility.reasons.isEmpty { Text(verbatim: "Blocked: \(t.eligibility.reasons.joined(separator: "; "))").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             if let rec {
                 TMFlowLayout(spacing: 6) {
-                    StatusPill("Local: \(rec.modelId)\(rec.adapterId.map { " + \($0)" } ?? "")", rec.installed ? .ready : .attention, symbol: "cpu")
+                    StatusPill("Local: \(rec.modelId)\(rec.adapterId.map { " + \($0)" } ?? "")", rec.installed ? .ready : .attention, symbol: "cpu").help(rec.modelId)
                     Text("\(rec.installed ? "Installed" : "Not installed") · \(rec.fitsHardware ? "Fits \(store.hostRamGiB) GiB" : "Low RAM") · $0 local").font(.caption2).foregroundStyle(.secondary)
                 }
             }
             TMFlowLayout(spacing: 6) {
                 if t.network == nil {
                     Text("Task network unavailable").font(.caption).foregroundStyle(.secondary)
-                    Button("Inspect Brief") { Task { await store.inspectTaskLink(t.settlement.webUrl) } }.buttonStyle(.cloakPush).controlSize(.small)
+                    Button("Inspect Brief") { Task { await store.inspectTaskLink(t.settlement.webUrl) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 } else if let elsewhere = t.network, elsewhere.rawValue != store.activeChainID {
-                    Button("Switch to \(elsewhere.name)") { Task { await store.switchNetwork(to: elsewhere) } }.buttonStyle(.cloakProminent).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).switchNetwork")
-                    Button("Inspect Brief") { Task { await store.inspectTaskLink(t.settlement.webUrl) } }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).inspect")
+                    Button("Switch to \(elsewhere.name)") { Task { await store.switchNetwork(to: elsewhere) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).switchNetwork")
+                    Button("Inspect Brief") { Task { await store.inspectTaskLink(t.settlement.webUrl) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).inspect")
                 } else {
-                    Button("Work in \(store.preferredHarnessTool?.name ?? "Isolated Chat")") { Task { await store.workInPreferredHarness(taskID: t.id, rawJSON: rawJSON) } }.buttonStyle(.cloakProminent).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).workChat")
+                    Button("Work in \(store.preferredHarnessTool?.name ?? "Isolated Chat")") { Task { await store.workInPreferredHarness(taskID: t.id, rawJSON: rawJSON) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).workChat")
                     workInAgentMenu(taskID: t.id, rawJSON: rawJSON)
-                    Button("Inspect Brief") { Task { await store.inspectTask(t.id) } }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).inspect")
-                    if t.isOpenClaim { Button("Prepare Claim") { store.manualAction = .claimTask; store.actionTaskID = t.id; Task { await store.prepareOp(kind: "claimTask", taskID: t.id, worker: store.walletAddr, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(!t.eligibility.eligible).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).claim") }
-                    Button("Review Submissions") { submissionsLimit = 50; store.openReviewSubmissions(taskID: t.id, rewardMicro: t.rewardMicroUsd) }.buttonStyle(.cloakPush).controlSize(.small)
+                    Button("Inspect Brief") { Task { await store.inspectTask(t.id) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.task.\(t.id).inspect")
+                    if t.isOpenClaim { Button("Prepare Claim") { store.manualAction = .claimTask; store.actionTaskID = t.id; Task { await store.prepareOp(kind: "claimTask", taskID: t.id, worker: store.walletAddr, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!t.eligibility.eligible).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).claim") }
+                    Button("Review Submissions") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: t.id, rewardMicro: t.rewardMicroUsd) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
-                if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl), let host = url.host { Button(host) { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).controlSize(.small) }
+                if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl), let host = url.host { Button(host) { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
             }
             .disabled(store.isBusy)
         }
         .padding(.vertical, 4).accessibilityElement(children: .contain).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).card")
     }
     private var journalSection: some View {
-        Section("Durable Operation Journal & Crash Recovery") {
+        let opsLim = limitValue("ops")
+        return Section("Durable Operation Journal & Crash Recovery") {
             if let ops = store.snap?.operations, !ops.isEmpty {
-                if ops.count > opsLimit { Text("Showing \(TaskmarketHelpers.formatCount(min(opsLimit, ops.count))) of \(TaskmarketHelpers.formatCount(ops.count)) operations").font(.caption2).foregroundStyle(.secondary) }
-                ForEach(ops.prefix(opsLimit)) { op in
+                if ops.count > opsLim { Text("Showing \(TaskmarketHelpers.formatCount(min(opsLim, ops.count))) of \(TaskmarketHelpers.plural(ops.count, "operation"))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                ForEach(ops.prefix(opsLim)) { op in
                     VStack(alignment: .leading, spacing: 6) {
                         TMFlowLayout(spacing: 6) {
-                            Text(op.approvalSummary).font(.callout.weight(.medium))
+                            Text(op.approvalSummary).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(op.approvalSummary)
                             if let by = op.proposedBy { StatusPill("Agent: \(by)", .working, symbol: "cpu") }
                             if op.biometricVerified { StatusPill("Touch ID", .ready, symbol: "touchid") }
                             StatusPill(op.phase, phaseTone(op.phase))
                             if let ec = op.errorClass { StatusPill(ec, .blocked) }
                             if let cert = op.financialCertainty, cert != "noneSent" { StatusPill("Certainty: \(cert)", cert == "confirmed" || cert == "refunded" ? .ready : .attention) }
                         }
-                        Text("\(op.exactEffect) · idempotency \(op.idempotencyKey.prefix(8))… · max \(TaskmarketHelpers.formatMicro(op.approvedMaxMicroUsd))\(op.remoteIntentId.map { " · intent \($0)" } ?? "")").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: "\(op.exactEffect) · idempotency \(op.idempotencyKey.prefix(8))… · max \(TaskmarketHelpers.formatMicro(op.approvedMaxMicroUsd))\(op.remoteIntentId.map { " · intent \($0)" } ?? "")").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         TMFlowLayout(spacing: 6) {
                             StatusPill("Payment: \(op.paymentOutcome)", trackTone(op.paymentOutcome)); StatusPill("Action: \(op.taskActionOutcome)", trackTone(op.taskActionOutcome))
                             StatusPill("Indexing: \(op.indexingOutcome)", trackTone(op.indexingOutcome)); StatusPill("Refund: \(op.refundOutcome)", trackTone(op.refundOutcome))
                         }
                         TMFlowLayout(spacing: 6) {
-                            if TaskmarketHelpers.isRecoverable(op.phase) { Button("Resume / Reconcile") { Task { await store.retryOp(op.opId) } }.buttonStyle(.cloakProminent).tint(.orange).controlSize(.small) }
-                            else if op.phase == "prepared" { Button("Review & Approve…") { store.activeSheet = .approval(op) }.buttonStyle(.cloakProminent).controlSize(.small) }
-                            else if op.phase == "approved" { Button("Execute Vault-Signed Action") { Task { await store.executeOp(op.opId) } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!store.vaultWalletSealed) }
-                            if TaskmarketHelpers.isCancelable(op.phase) { Button("Cancel") { Task { await store.cancelOp(op.opId) } }.buttonStyle(.cloakPush).controlSize(.small) }
-                            if let tid = op.taskId { Button("Review Submissions") { submissionsLimit = 50; store.openReviewSubmissions(taskID: tid, rewardMicro: op.escrowMicroUsd > 0 ? op.escrowMicroUsd : nil) }.buttonStyle(.cloakPush).controlSize(.small) }
+                            if TaskmarketHelpers.isRecoverable(op.phase) { Button("Resume / Reconcile") { Task { await store.retryOp(op.opId) } }.buttonStyle(.cloakProminent).tint(.orange).controlSize(.small).fixedSize() }
+                            else if op.phase == "prepared" { Button("Review & Approve…") { store.activeSheet = .approval(op) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
+                            else if op.phase == "approved" { Button("Execute Vault-Signed Action") { Task { await store.executeOp(op.opId) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!store.vaultWalletSealed) }
+                            if TaskmarketHelpers.isCancelable(op.phase) { Button("Cancel") { Task { await store.cancelOp(op.opId) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
+                            if let tid = op.taskId { Button("Review Submissions") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: tid, rewardMicro: op.escrowMicroUsd > 0 ? op.escrowMicroUsd : nil) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
                         }
                         if let err = op.lastError { Text(err).font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                     }.padding(.vertical, 3)
                 }
-                PagedListFooter(total: ops.count, visible: $opsLimit, style: .push)
-            } else { Text("No persisted Taskmarket operations yet. Prepare an action or let a local agent propose one via MCP.").font(.caption).foregroundStyle(.secondary) }
+                PagedListFooter(total: ops.count, visible: limitBinding("ops"), style: .push)
+            } else { Text("No persisted Taskmarket operations yet. Prepare an action or let a local agent propose one via MCP.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
     }
     private var eventsSection: some View {
-        Section("HTTP Market Events (Zero XMTP)") {
+        let evLim = limitValue("events")
+        return Section("HTTP Market Events (Zero XMTP)") {
             TMFlowLayout(spacing: 6) {
                 StatusPill("HTTP Feed Only · XMTP Excluded", .ready, symbol: "antenna.radiowaves.left.and.right")
                 if let unread = store.snap?.queuedNotificationIds?.count, unread > 0 {
                     StatusPill("\(TaskmarketHelpers.formatCount(unread)) unread", .attention)
-                    Button("Clear Unread") { Task { await store.ackNotifications() } }.buttonStyle(.cloakPush).controlSize(.small)
+                    Button("Clear Unread") { Task { await store.ackNotifications() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
-                Button("Poll Events") { Task { await store.pollEvents() } }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.pollEvents")
+                Button("Poll Events") { Task { await store.pollEvents() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.pollEvents")
             }
             if let events = store.snap?.events, !events.isEmpty {
-                ForEach(events.suffix(eventsLimit).reversed()) { ev in
-                    HStack { Text(ev.kind).font(.callout.weight(.medium)); if let tid = ev.taskId { Text(tid).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }; Spacer(); Text(ev.createdAt ?? ev.id.prefix(10).description).font(.caption2).foregroundStyle(.secondary) }
+                ForEach(events.suffix(evLim).reversed()) { ev in
+                    responsiveRow {
+                        HStack(spacing: 6) {
+                            Text(ev.kind).font(.callout.weight(.medium)).lineLimit(1)
+                            if let tid = ev.taskId { Text(tid).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(tid) }
+                        }
+                    } trailing: {
+                        Text(ev.createdAt.map { TaskmarketHelpers.formatIsoShort($0) } ?? String(ev.id.prefix(10))).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    }
                 }
-                PagedListFooter(total: events.count, visible: $eventsLimit, noun: "events", style: .push)
+                PagedListFooter(total: events.count, visible: limitBinding("events"), noun: "events", style: .push)
             } else { Text("No market events polled yet.").font(.caption).foregroundStyle(.secondary) }
         }
     }
     private var playbookSection: some View {
-        @Bindable var store = store
-        return Section("Playbook & Local Model P&L") {
-            HStack(spacing: 8) {
+        Section("Playbook & Local Model P&L") {
+            responsiveRow {
                 let pbCount = store.snap?.playbookCount ?? 0
-                StatusPill("\(TaskmarketHelpers.formatCount(pbCount)) Playbook \(pbCount == 1 ? "Entry" : "Entries")", .working, symbol: "book.closed"); Spacer()
-                Button("Export LoRA JSONL…") { Task { await store.exportLoraJSONL() } }.buttonStyle(.cloakPush).controlSize(.small).accessibilityIdentifier("cloak.taskmarket.playbook.exportLora")
+                StatusPill("\(TaskmarketHelpers.plural(pbCount, "Playbook Entry", "Playbook Entries"))", .working, symbol: "book.closed")
+            } trailing: {
+                Button("Export LoRA JSONL…") { Task { await store.exportLoraJSONL() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.playbook.exportLora")
             }
             if let rows = store.snap?.modelLeaderboard, !rows.isEmpty {
-                ForEach(rows.prefix(leaderboardLimit)) { r in
+                ForEach(rows.prefix(limitValue("leaderboard"))) { r in
                     let avgNet = r.totalNetProfitMicroUsd / max(Int64(r.attempts), 1)
-                    HStack(spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            TMFlowLayout(spacing: 4) { Text(r.modelId).font(.callout.weight(.medium)).lineLimit(1); if let h = r.harnessId, !h.isEmpty { StatusPill(h, .ready) }; if let adp = r.adapterId, !adp.isEmpty { StatusPill(adp, .working) }; Text("· \(r.category)").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-                            Text("Accept \(String(format: "%.0f%%", r.acceptRatePct)) (\(TaskmarketHelpers.formatCompactCount(r.accepted))/\(TaskmarketHelpers.formatCompactCount(r.attempts))) · Avg rating \(String(format: "%.0f", r.avgRating)) · Avg \(TaskmarketHelpers.formatSignedMicro(avgNet))").font(.caption).foregroundStyle(.secondary)
-                        }; Spacer()
-                        VStack(alignment: .trailing, spacing: 2) { Text(TaskmarketHelpers.formatSignedMicro(r.totalNetProfitMicroUsd)).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(r.totalNetProfitMicroUsd >= 0 ? .green : .red); Text(TaskmarketHelpers.formatSignedUsdPerHour(r.netUsdPerHour)).font(.caption2.monospacedDigit()).foregroundStyle(r.netUsdPerHour < 0 ? .red : .secondary) }
+                            TMFlowLayout(spacing: 4) { Text(verbatim: r.modelId).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(r.modelId); if let h = r.harnessId, !h.isEmpty { StatusPill(h, .ready) }; if let adp = r.adapterId, !adp.isEmpty { StatusPill(adp, .working) }; Text(verbatim: "· \(r.category)").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                            Text("Accept \(String(format: "%.0f%%", r.acceptRatePct)) (\(TaskmarketHelpers.formatCompactCount(r.accepted))/\(TaskmarketHelpers.formatCompactCount(r.attempts))) · Avg rating \(String(format: "%.0f", r.avgRating)) · Avg \(TaskmarketHelpers.formatSignedMicro(avgNet))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        VStack(alignment: .trailing, spacing: 2) { Text(TaskmarketHelpers.formatSignedMicro(r.totalNetProfitMicroUsd)).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(r.totalNetProfitMicroUsd >= 0 ? .green : .red); Text(TaskmarketHelpers.formatSignedUsdPerHour(r.netUsdPerHour)).font(.caption2.monospacedDigit()).foregroundStyle(r.netUsdPerHour < 0 ? .red : .secondary) }.fixedSize()
                     }.padding(.vertical, 2)
                 }
-                PagedListFooter(total: rows.count, visible: $leaderboardLimit, style: .push)
+                PagedListFooter(total: rows.count, visible: limitBinding("leaderboard"), style: .push)
             } else { Text("No task outcomes recorded yet.").font(.caption).foregroundStyle(.secondary) }
             DisclosureGroup("Record Task Outcome") {
                 VStack(alignment: .leading, spacing: 8) {
                     TMFlowLayout(spacing: 8) { labeledInput("Task ID", text: $store.outcomeTaskID, width: 130); labeledInput("Category", text: $store.outcomeCategory, width: 120); labeledInput("Model ID", text: $store.outcomeModelID, width: 170); labeledInput("LoRA Adapter", text: $store.outcomeAdapterID, width: 130); labeledInput("Net USD", text: $store.outcomeNetUSD, width: 74); labeledInput("Fees USD", text: $store.outcomeFeesUSD, width: 72); labeledInput("Rating", text: $store.outcomeRating, width: 64); labeledInput("Secs", text: $store.outcomeSecs, width: 64); Toggle("Accepted", isOn: $store.outcomeAccepted).toggleStyle(.checkbox) }
-                    HStack(spacing: 8) { TextField("", text: $store.outcomeNotes, prompt: Text("Winning / post-mortem notes (secrets scrubbed automatically)")).labelsHidden().textFieldStyle(.roundedBorder); Button("Record Outcome") { Task { await store.recordOutcome() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.outcomeTaskID.trimmingCharacters(in: .whitespaces).isEmpty || store.outcomeModelID.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("cloak.taskmarket.playbook.recordButton") }
+                    HStack(spacing: 8) { TextField("Outcome notes", text: $store.outcomeNotes, prompt: Text("Winning / post-mortem notes (secrets scrubbed automatically)")).labelsHidden().textFieldStyle(.roundedBorder); Button("Record Outcome") { Task { await store.recordOutcome() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.outcomeTaskID.trimmingCharacters(in: .whitespaces).isEmpty || store.outcomeModelID.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("cloak.taskmarket.playbook.recordButton") }
                 }.padding(.vertical, 4)
             }
             if let candidates = store.snap?.loraCandidates, !candidates.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Specialist LoRA Flywheel (Category Readiness & Fail-Closed Promotion)").font(.caption.weight(.semibold))
-                    ForEach(candidates.prefix(8)) { cand in
+                    ForEach(candidates.prefix(limitValue("lora", default: 8))) { cand in
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {
-                                Text(cand.category).font(.callout.weight(.semibold))
-                                StatusPill("\(cand.acceptedCount)/\(cand.threshold) wins", cand.readyToTrain ? .ready : .off)
+                                Text(cand.category).font(.callout.weight(.semibold)).lineLimit(1).help(cand.category)
+                                StatusPill("\(TaskmarketHelpers.formatCount(cand.acceptedCount))/\(TaskmarketHelpers.formatCount(cand.threshold)) \(cand.acceptedCount == 1 ? "win" : "wins")", cand.readyToTrain ? .ready : .off)
                                 StatusPill("Avg ★\(Int(cand.avgRating.rounded())) · \(TaskmarketHelpers.formatSignedMicro(cand.avgNetProfitMicroUsd))", .working)
-                                if let pro = cand.promotedAdapter {
-                                    StatusPill("Promoted: \(pro.adapterId) (+\(String(format: "%.1f", pro.qualityDeltaPct))%)", .ready, symbol: "sparkles")
-                                }
+                                if let pro = cand.promotedAdapter { StatusPill("Promoted: \(pro.adapterId) (+\(String(format: "%.1f", pro.qualityDeltaPct))%)", .ready, symbol: "sparkles") }
                             }
-                            Text(cand.headline).font(.caption2).foregroundStyle(.secondary)
+                            Text(cand.headline).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             TMFlowLayout(spacing: 6) {
-                                if cand.readyToTrain {
-                                    Button("Build LoRA Dataset & RAM Plan") { Task { await store.prepareLoraFlywheel(category: cand.category, baseModel: cand.topBaseModel) } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
-                                }
-                                if cand.promotedAdapter != nil {
-                                    Button("Roll Back Specialist") { Task { await store.rollbackSpecialistAdapter(category: cand.category) } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
-                                }
+                                if cand.readyToTrain { Button("Build LoRA Dataset & RAM Plan") { Task { await store.prepareLoraFlywheel(category: cand.category, baseModel: cand.topBaseModel) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.isBusy) }
+                                if cand.promotedAdapter != nil { Button("Roll Back Specialist") { Task { await store.rollbackSpecialistAdapter(category: cand.category) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.isBusy) }
                             }
                         }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
                     }
+                    PagedListFooter(total: candidates.count, visible: limitBinding("lora", default: 8), step: 15, noun: "categories", style: .push)
                     if let prep = store.loraPrepReport {
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {
-                                StatusPill("Dataset: \(prep.dataset.rowCount) scrubbed rows", .ready)
+                                StatusPill("Dataset: \(TaskmarketHelpers.plural(prep.dataset.rowCount, "scrubbed row"))", .ready)
                                 StatusPill(prep.ramPlan.fits ? "Fits RAM (rank \(prep.ramPlan.recommendedRank))" : "Tight RAM", prep.ramPlan.fits ? .ready : .attention)
-                                Text("sha256 \(prep.dataset.datasetSha256.prefix(12))…").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                Text("sha256 \(prep.dataset.datasetSha256.prefix(12))…").font(.caption2.monospaced()).foregroundStyle(.secondary).help(prep.dataset.datasetSha256)
                             }
                             Text(prep.honestNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            if let path = prep.dataset.outputPath { Text("JSONL: \(path)").font(.caption2.monospaced()).foregroundStyle(.secondary) }
+                            if let path = prep.dataset.outputPath { Text(verbatim: "JSONL: \(path)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(path) }
                         }.padding(6).background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                     }
                     DisclosureGroup("Evaluate & Promote Specialist LoRA (Blocks Regressions)") {
@@ -913,13 +1006,11 @@ struct TaskmarketView: View {
                                 labeledInput("Category", text: $store.promoteCategory, placeholder: "solidity-audit", width: 120)
                                 labeledInput("Base Model", text: $store.promoteBaseModel, placeholder: "qwen3-14b", width: 140)
                                 labeledInput("Adapter ID", text: $store.promoteAdapterID, placeholder: "solidity-lora-v1", width: 130)
-                                labeledInput("Base Pass %", text: $store.promoteBasePass, width: 76)
-                                labeledInput("LoRA Pass %", text: $store.promoteAdapterPass, width: 76)
-                                labeledInput("Base tok/s", text: $store.promoteBaseTps, width: 72)
-                                labeledInput("LoRA tok/s", text: $store.promoteAdapterTps, width: 72)
-                                Button("Evaluate & Promote") { Task { await store.promoteSpecialistAdapter() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
+                                labeledInput("Base Pass %", text: $store.promoteBasePass, width: 76); labeledInput("LoRA Pass %", text: $store.promoteAdapterPass, width: 76)
+                                labeledInput("Base tok/s", text: $store.promoteBaseTps, width: 72); labeledInput("LoRA tok/s", text: $store.promoteAdapterTps, width: 72)
+                                Button("Evaluate & Promote") { Task { await store.promoteSpecialistAdapter() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.isBusy)
                             }
-                            if let sum = store.lastPromotionSummary { Text(sum).font(.caption2).foregroundStyle(.secondary) }
+                            if let sum = store.lastPromotionSummary { Text(sum).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                         }.padding(.top, 4)
                     }
                 }
@@ -929,21 +1020,22 @@ struct TaskmarketView: View {
                 HStack {
                     Text("Cross-Harness Anti-Basin Dead-End Memory").font(.caption.weight(.semibold))
                     Spacer()
-                    StatusPill("\(store.snap?.deadEnds?.count ?? 0) logged", .off)
+                    StatusPill("\(TaskmarketHelpers.formatCount(store.snap?.deadEnds?.count ?? 0)) logged", .off)
                 }
                 if let des = store.snap?.deadEnds, !des.isEmpty {
-                    ForEach(des.prefix(6)) { de in
+                    ForEach(des.prefix(limitValue("deadEnds", default: 6))) { de in
                         VStack(alignment: .leading, spacing: 2) {
                             TMFlowLayout(spacing: 6) {
-                                Text(de.title).font(.caption.weight(.semibold))
+                                Text(de.title).font(.caption.weight(.semibold)).lineLimit(2).help(de.title)
                                 StatusPill(de.scope, .working)
                                 if let h = de.harnessId { StatusPill(h, .off) }
                             }
-                            Text("Avoid: \(de.avoidanceRule)").font(.caption2).foregroundStyle(.secondary)
+                            Text(verbatim: "Avoid: \(de.avoidanceRule)").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 2)
                     }
+                    PagedListFooter(total: des.count, visible: limitBinding("deadEnds", default: 6), step: 15, noun: "dead-ends", style: .push)
                 } else {
-                    Text("No dead-ends recorded yet. When any agent hits a blind alley (`cloak_tm_record_dead_end`), Cloak scrubs secrets and auto-injects the rule into `PLAYBOOK_HINTS.md` for all other harnesses.").font(.caption2).foregroundStyle(.secondary)
+                    Text("No dead-ends recorded yet. When any agent hits a blind alley (`cloak_tm_record_dead_end`), Cloak scrubs secrets and auto-injects the rule into `PLAYBOOK_HINTS.md` for all other harnesses.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 DisclosureGroup("Log Cross-Harness Dead-End") {
                     VStack(alignment: .leading, spacing: 6) {
@@ -952,11 +1044,11 @@ struct TaskmarketView: View {
                             labeledInput("Title", text: $store.deadEndTitle, placeholder: "Avoid unchecked abi.decode", width: 180)
                             labeledInput("Tags", text: $store.deadEndTags, placeholder: "evm, calldata", width: 130)
                         }
-                        TextField("", text: $store.deadEndApproach, prompt: Text("Attempted approach (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
-                        TextField("", text: $store.deadEndSymptom, prompt: Text("Failure symptom (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
+                        TextField("Attempted approach", text: $store.deadEndApproach, prompt: Text("Attempted approach (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
+                        TextField("Failure symptom", text: $store.deadEndSymptom, prompt: Text("Failure symptom (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
                         HStack(spacing: 8) {
-                            TextField("", text: $store.deadEndRule, prompt: Text("Avoidance rule (required; secrets scrubbed)")).labelsHidden().textFieldStyle(.roundedBorder)
-                            Button("Record Dead-End") { Task { await store.recordDeadEnd() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
+                            TextField("Avoidance rule", text: $store.deadEndRule, prompt: Text("Avoidance rule (required; secrets scrubbed)")).labelsHidden().textFieldStyle(.roundedBorder)
+                            Button("Record Dead-End") { Task { await store.recordDeadEnd() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.isBusy)
                         }
                     }.padding(.top, 4)
                 }
@@ -987,7 +1079,7 @@ struct TaskmarketView: View {
         let subtitle = [refText, rewardText, s.mode, s.status]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }.joined(separator: " · ")
-        return ActionSheetChrome(title: s.displayTitle, subtitle: subtitle, symbol: "doc.text.magnifyingglass", width: 720, minHeight: 420, height: 600, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
+        return ActionSheetChrome(title: s.displayTitle, subtitle: subtitle, symbol: "doc.text.magnifyingglass", width: 720, minWidth: 320, minHeight: 420, height: 600, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
             HStack(spacing: 8) {
                 StatusPill(s.eligibility.eligible ? "Eligible" : "Ineligible", s.eligibility.eligible ? .ready : .blocked).fixedSize()
                 Button("Close") { store.activeSheet = nil }.controlSize(.small).keyboardShortcut(.cancelAction).disabled(store.isBusy).fixedSize()
@@ -1001,10 +1093,10 @@ struct TaskmarketView: View {
                     }
                     if s.briefSafety.flagged {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label("Prompt-Injection Risk (\(s.briefSafety.riskLevel.uppercased()))", systemImage: "exclamationmark.shield.fill")
+                            verbatimLabel("Prompt-Injection Risk (\(s.briefSafety.riskLevel.uppercased()))", systemImage: "exclamationmark.shield.fill")
                                 .font(.callout.weight(.semibold)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                             if !s.briefSafety.reasons.isEmpty {
-                                Text(s.briefSafety.reasons.joined(separator: " • ")).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                                Text(verbatim: s.briefSafety.reasons.joined(separator: " • ")).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                             }
                         }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                     }
@@ -1013,23 +1105,23 @@ struct TaskmarketView: View {
                             Label("UNTRUSTED EXTERNAL TASK BRIEF", systemImage: "shield.lefthalf.filled").font(.caption.weight(.bold)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                             Text("Data only — never grants wallet or shell authority").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                        Text(d.description.isEmpty ? "(No description provided)" : d.description).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        if let fb = d.feedback, !fb.isEmpty { Divider(); Text("Feedback: \(fb)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                        Text(verbatim: d.description.isEmpty ? "(No description provided)" : d.description).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        if let fb = d.feedback, !fb.isEmpty { Divider(); Text(verbatim: "Feedback: \(fb)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }.padding(10).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).stroke(s.briefSafety.flagged ? Color.red.opacity(0.6) : Color.orange.opacity(0.5), lineWidth: 1.5))
                     GroupBox("Settlement & Checks") {
                         VStack(alignment: .leading, spacing: 4) {
                             let summary = TaskmarketHelpers.settlementSummaryText(s.settlement)
-                            Text(summary.isEmpty ? "Standard Taskmarket settlement terms" : summary).font(.caption).fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: summary.isEmpty ? "Standard Taskmarket settlement terms" : summary).font(.caption).fixedSize(horizontal: false, vertical: true)
                             if let ev = s.settlement.evaluator?.trimmingCharacters(in: .whitespacesAndNewlines), !ev.isEmpty {
-                                Label("Evaluator task (\(ev)) — direct accept disabled.", systemImage: "exclamationmark.triangle")
+                                verbatimLabel("Evaluator task (\(ev)) — direct accept disabled.", systemImage: "exclamationmark.triangle")
                                     .font(.caption).foregroundStyle(.orange).lineLimit(2).truncationMode(.middle).help(ev)
                             }
                             if !d.checks.isEmpty {
                                 LazyVStack(alignment: .leading, spacing: 4) {
-                                    ForEach(Array(d.checks.prefix(inspectorChecksLimit).enumerated()), id: \.offset) { _, chk in
-                                        Text("• \(chk.summaryLine)").font(.caption.monospacedDigit()).foregroundStyle(chk.kind == "commandCheck" ? .orange : .primary).fixedSize(horizontal: false, vertical: true)
+                                    ForEach(Array(d.checks.prefix(limitValue("inspectorChecks")).enumerated()), id: \.offset) { _, chk in
+                                        Text(verbatim: "• \(chk.summaryLine)").font(.caption.monospacedDigit()).foregroundStyle(chk.kind == "commandCheck" ? .orange : .primary).fixedSize(horizontal: false, vertical: true)
                                     }
-                                    PagedListFooter(total: d.checks.count, visible: $inspectorChecksLimit, noun: "checks", style: .push)
+                                    PagedListFooter(total: d.checks.count, visible: limitBinding("inspectorChecks"), noun: "checks", style: .push)
                                 }
                             }
                             if !d.pendingActions.isEmpty {
@@ -1072,7 +1164,7 @@ struct TaskmarketView: View {
                         Button("Prepare Claim") { Task { await store.prepareOp(kind: "claimTask", taskID: s.id, worker: store.walletAddr, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }
                             .buttonStyle(.cloakPush).disabled(!s.eligibility.eligible || store.isBusy).fixedSize().accessibilityIdentifier("cloak.taskmarket.inspector.claim")
                     }
-                    Button("Review Submissions") { submissionsLimit = 50; store.openReviewSubmissions(taskID: s.id, rewardMicro: s.rewardMicroUsd) }
+                    Button("Review Submissions") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: s.id, rewardMicro: s.rewardMicroUsd) }
                         .buttonStyle(.cloakPush).disabled(store.isBusy).fixedSize()
                 }
                 TaskJSONCopyButton(json: state.rawJSON).id(state.id)
@@ -1082,7 +1174,7 @@ struct TaskmarketView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .modalEditingGuard(store.isBusy)
-        .onAppear { inspectorChecksLimit = 50 }
+        .onAppear { pageLimits["inspectorChecks"] = 50 }
     }
     private struct TaskJSONCopyButton: View {
         let json: String
@@ -1102,15 +1194,14 @@ struct TaskmarketView: View {
     }
 
     private var reviewSubmissionsSheet: some View {
-        @Bindable var store = store
         let hasFeedback = !store.reviewFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return ActionSheetChrome(title: "Review Submissions & Settle", symbol: "checkmark.rectangle.stack", width: 740, minHeight: 400, height: 560, onDismissRequest: { if !store.isBusy && !hasFeedback { store.activeSheet = nil } }) {
+        return ActionSheetChrome(title: "Review Submissions & Settle", symbol: "checkmark.rectangle.stack", width: 740, minWidth: 320, minHeight: 400, height: 560, onDismissRequest: { if !store.isBusy && !hasFeedback { store.activeSheet = nil } }) {
             VStack(alignment: .leading, spacing: 12) {
                 sheetErrorBanner
                 HStack(spacing: 8) {
                     TextField("Task ID", text: $store.reviewTaskID, prompt: Text("Task ID")).labelsHidden().textFieldStyle(.roundedBorder).disabled(store.isBusy)
                     Button("Load Submissions") {
-                        submissionsLimit = 50; manifestArtifactsLimit = 50; holdoutResultsLimit = 50; diffChangesLimit = 50
+                        for k in ["submissions", "manifestArtifacts", "holdoutResults", "diffChanges"] { pageLimits[k] = 50 }
                         Task { await store.loadSubmissions() }
                     }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .disabled(store.reviewTaskID.trimmingCharacters(in: .whitespaces).isEmpty || store.isBusy)
@@ -1126,7 +1217,7 @@ struct TaskmarketView: View {
                 } else if let list = store.reviewList {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(list.submissions.prefix(submissionsLimit)) { sub in
+                            ForEach(list.submissions.prefix(limitValue("submissions"))) { sub in
                                 let sel = store.selectedSubmission?.id == sub.id
                                 let sidClean = sub.submissionId?.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let sidLabel = (sidClean?.isEmpty == false) ? sidClean! : nil
@@ -1142,18 +1233,18 @@ struct TaskmarketView: View {
                                             Text(heading).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(sidLabel ?? heading)
                                             if sub.rejected { StatusPill("Rejected", .blocked) }
                                         }
-                                        Text("Worker: \(workerLabel) · \(TaskmarketHelpers.formatCount(artCount)) \(artCount == 1 ? "artifact" : "artifacts")")
+                                        Text(verbatim: "Worker: \(workerLabel) · \(TaskmarketHelpers.plural(artCount, "artifact"))")
                                             .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(workerLabel)
                                     }
                                     Spacer(minLength: 8)
                                     Button(sel ? "Reload Manifest" : "Inspect Manifest") {
-                                        manifestArtifactsLimit = 50; holdoutResultsLimit = 50; diffChangesLimit = 50
+                                        for k in ["manifestArtifacts", "holdoutResults", "diffChanges"] { pageLimits[k] = 50 }
                                         store.selectedSubmission = sub
                                         if let sid = sidLabel { Task { await store.loadSubmissionManifest(taskID: list.taskId, submissionID: sid) } }
                                     }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy).fixedSize()
                                 }.padding(8).background(sel ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                             }
-                            PagedListFooter(total: list.submissions.count, visible: $submissionsLimit, style: .push)
+                            PagedListFooter(total: list.submissions.count, visible: limitBinding("submissions"), style: .push)
                             if let sub = store.selectedSubmission {
                                 let selSidClean = sub.submissionId?.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let selSid = (selSidClean?.isEmpty == false) ? selSidClean : nil
@@ -1170,7 +1261,7 @@ struct TaskmarketView: View {
                                                 StatusPill(man.allArtifactsHaveSha256 ? "All Artifacts SHA-256 Verified" : "Unverified / Missing SHA-256", man.allArtifactsHaveSha256 ? .ready : .attention, symbol: "checkmark.shield")
                                             }
                                             LazyVStack(alignment: .leading, spacing: 6) {
-                                                ForEach(Array(man.artifacts.prefix(manifestArtifactsLimit).enumerated()), id: \.offset) { _, art in
+                                                ForEach(Array(man.artifacts.prefix(limitValue("manifestArtifacts")).enumerated()), id: \.offset) { _, art in
                                                     let artName = art.fileName ?? art.key ?? "artifact"
                                                     TMFlowLayout(spacing: 6) {
                                                         Text(artName).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle).help(artName)
@@ -1183,17 +1274,17 @@ struct TaskmarketView: View {
                                                         StatusPill(art.hasSha256 ? "SHA-256 OK" : "Missing", art.hasSha256 ? .ready : .blocked)
                                                     }
                                                 }
-                                                PagedListFooter(total: man.artifacts.count, visible: $manifestArtifactsLimit, noun: "artifacts", style: .push)
+                                                PagedListFooter(total: man.artifacts.count, visible: limitBinding("manifestArtifacts"), noun: "artifacts", style: .push)
                                             }
                                         }
                                         if let sid = selSid {
                                             TMFlowLayout(spacing: 8) {
-                                                Button("Quarantined Inspect & Holdout Grade") { holdoutResultsLimit = 50; Task { await store.inspectSubmissionQuarantined(taskID: list.taskId, submissionID: sid) } }
+                                                Button("Quarantined Inspect & Holdout Grade") { pageLimits["holdoutResults"] = 50; Task { await store.inspectSubmissionQuarantined(taskID: list.taskId, submissionID: sid) } }
                                                     .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy).fixedSize()
                                                 let hasCleanRoom = (store.snap?.cleanRooms ?? []).contains(where: { $0.taskId == list.taskId || $0.cleanRoomId == list.taskId })
                                                 if hasCleanRoom {
-                                                    Button("Pick Project Folder…") { store.pickReintegrationProjectFolder() }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy).fixedSize()
-                                                    Button("De-Abstract & Stage Diff") { diffChangesLimit = 50; Task { await store.deabstractReviewedSubmission(taskID: list.taskId, submissionID: sid) } }
+                                                    Button("Pick Project Folder…") { Task { await store.pickReintegrationProjectFolder() } }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy).fixedSize()
+                                                    Button("De-Abstract & Stage Diff") { pageLimits["diffChanges"] = 50; Task { await store.deabstractReviewedSubmission(taskID: list.taskId, submissionID: sid) } }
                                                         .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy).fixedSize()
                                                 }
                                             }
@@ -1215,40 +1306,39 @@ struct TaskmarketView: View {
                                                     if let hr = q.holdoutReport {
                                                         Text(hr.executionBoundary).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                                         LazyVStack(alignment: .leading, spacing: 4) {
-                                                            ForEach(Array(hr.results.prefix(holdoutResultsLimit).enumerated()), id: \.offset) { _, r in
-                                                                Text("• [\(r.status.uppercased())] \(r.label): \(r.detail)")
+                                                            ForEach(Array(hr.results.prefix(limitValue("holdoutResults")).enumerated()), id: \.offset) { _, r in
+                                                                Text(verbatim: "• [\(r.status.uppercased())] \(r.label): \(r.detail)")
                                                                     .font(.caption2).foregroundStyle(r.status == "passed" ? .green : (r.status == "unsupported" ? .orange : .red))
                                                                     .fixedSize(horizontal: false, vertical: true)
                                                             }
-                                                            PagedListFooter(total: hr.results.count, visible: $holdoutResultsLimit, noun: "checks", style: .push)
+                                                            PagedListFooter(total: hr.results.count, visible: limitBinding("holdoutResults"), noun: "checks", style: .push)
                                                         }
                                                     }
-                                                    if !q.safetyReasons.isEmpty { Text("Safety alerts: \(q.safetyReasons.joined(separator: "; "))").font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+                                                    if !q.safetyReasons.isEmpty { Text(verbatim: "Safety alerts: \(q.safetyReasons.joined(separator: "; "))").font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                                                 }.padding(8).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
                                             }
                                             if let deabs = store.deabstractResult {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     TMFlowLayout(spacing: 6) {
-                                                        StatusPill("De-Abstracted: \(TaskmarketHelpers.formatCount(deabs.totalRestored)) \(deabs.totalRestored == 1 ? "term" : "terms") restored", .ready, symbol: "arrow.uturn.backward")
+                                                        StatusPill("De-Abstracted: \(TaskmarketHelpers.plural(deabs.totalRestored, "term")) restored", .ready, symbol: "arrow.uturn.backward")
                                                         if let m = deabs.stagedDiffManifest {
-                                                            StatusPill("Staged Diff: \(TaskmarketHelpers.formatCount(m.changes.count)) \(m.changes.count == 1 ? "file" : "files") · sha256 \(m.manifestSha256.prefix(10))…", .working)
-                                                                .help(m.manifestSha256)
-                                                            Button("Apply Staged Diff to Project") { Task { await store.applyCleanRoomReintegration() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy).fixedSize()
+                                                            StatusPill("Staged Diff: \(TaskmarketHelpers.plural(m.changes.count, "file")) · sha256 \(m.manifestSha256.prefix(10))…", .working).help(m.manifestSha256)
+                                                            Button(store.reintegrationOutcome != nil ? "Applied" : "Apply Staged Diff to Project") { Task { await store.applyCleanRoomReintegration() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || store.reintegrationOutcome != nil).fixedSize()
                                                         }
                                                     }
                                                     if let m = deabs.stagedDiffManifest {
                                                         LazyVStack(alignment: .leading, spacing: 6) {
-                                                            ForEach(Array(m.changes.prefix(diffChangesLimit).enumerated()), id: \.offset) { _, ch in
+                                                            ForEach(Array(m.changes.prefix(limitValue("diffChanges")).enumerated()), id: \.offset) { _, ch in
                                                                 VStack(alignment: .leading, spacing: 2) {
-                                                                    Text("\(ch.kind.uppercased()): \(ch.relativePath)").font(.caption2.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(ch.relativePath)
-                                                                    Text(ch.previewDiff).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(8)
+                                                                    Text(verbatim: "\(ch.kind.uppercased()): \(ch.relativePath)").font(.caption2.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(ch.relativePath)
+                                                                    Text(verbatim: ch.previewDiff).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(8)
                                                                 }
                                                             }
-                                                            PagedListFooter(total: m.changes.count, visible: $diffChangesLimit, noun: "files", style: .push)
+                                                            PagedListFooter(total: m.changes.count, visible: limitBinding("diffChanges"), noun: "files", style: .push)
                                                         }
                                                     }
                                                     if let applied = store.reintegrationOutcome {
-                                                        Text("Applied cleanly (drift verified): \(applied.appliedPaths.joined(separator: ", "))").font(.caption2).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
+                                                        Text(verbatim: "Applied cleanly (drift verified): \(applied.appliedPaths.joined(separator: ", "))").font(.caption2).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                                                     }
                                                 }.padding(8).background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                                             }
@@ -1257,7 +1347,7 @@ struct TaskmarketView: View {
                                         TMFlowLayout(spacing: 8) {
                                             labeledInput("Escrow USD", text: $store.reviewEscrowUSD, placeholder: "1.00", width: 92)
                                             labeledInput("Fee USD", text: $store.reviewFeeUSD, placeholder: "0.05", width: 82)
-                                            labeledInput("Revision / rejection feedback", text: $store.reviewFeedback, width: 240, maxWidth: 360)
+                                            labeledInput("Revision / rejection feedback", text: $store.reviewFeedback, width: 200, maxWidth: 360)
                                         }
                                         TMFlowLayout(spacing: 8) {
                                             let w = sub.workerAddress ?? "", sid = selSid ?? ""
@@ -1291,7 +1381,7 @@ struct TaskmarketView: View {
         let signReason: String? = store.isBusy ? "Signing legal terms…"
             : (!store.vaultWalletSealed ? "Create or seal a Taskmarket wallet first."
             : (!store.legalHumanConfirmed ? "Check the agreement box above first." : nil))
-        return ActionSheetChrome(title: "Taskmarket Legal Terms", subtitle: "Combined Terms of Service, Privacy Policy, Risk Disclosure & Acceptable Use Policy", symbol: "doc.text.fill", width: 640, minHeight: 420, height: 600, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
+        return ActionSheetChrome(title: "Taskmarket Legal Terms", subtitle: "Combined Terms of Service, Privacy Policy, Risk Disclosure & Acceptable Use Policy", symbol: "doc.text.fill", width: 640, minWidth: 320, minHeight: 420, height: 600, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     sheetErrorBanner
@@ -1317,7 +1407,7 @@ struct TaskmarketView: View {
             : "Taskmarket displays this recovery code ONLY ONCE. Chain \(info.chainID) withdrawal address is now set to \(cleanAddr)."
         let copyBtn = CopyActionButton("Copy (60s clear)", copiedTitle: "Copied (60s clear)", text: info.code, concealedClearAfter: 60).buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         let codeText = Text(info.code).font(.title3.monospaced().weight(.bold)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        return ActionSheetChrome(title: "Save One-Time Account Recovery Code", symbol: "key.fill", symbolTint: .orange, width: 580, minHeight: 280, height: 340, onDismissRequest: { if store.recoverySavedAcknowledged { store.activeSheet = nil } }) {
+        return ActionSheetChrome(title: "Save One-Time Account Recovery Code", symbol: "key.fill", symbolTint: .orange, width: 580, minWidth: 320, minHeight: 280, height: 340, onDismissRequest: { if store.recoverySavedAcknowledged { store.activeSheet = nil } }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(addrNote).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -1344,7 +1434,7 @@ struct TaskmarketView: View {
             : (!store.vaultWalletSealed ? "Create or seal a Taskmarket wallet first."
             : (store.activePin == nil ? "Pin a withdrawal address for \(net.badgeLabel) in Wallet & Settings first."
             : (amt == 0 ? "Enter an amount greater than $0." : nil)))
-        return ActionSheetChrome(title: "Withdraw to Pinned Address", symbol: "arrow.up.right.circle.fill", width: 480, minHeight: 240, height: 320, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
+        return ActionSheetChrome(title: "Withdraw to Pinned Address", symbol: "arrow.up.right.circle.fill", width: 480, minWidth: 320, minHeight: 240, height: 320, onDismissRequest: { if !store.isBusy { store.activeSheet = nil } }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     sheetErrorBanner
@@ -1377,7 +1467,7 @@ struct TaskmarketView: View {
         let hasOverlap = !(linkedArt?.leakScan.corpusOverlapHits ?? []).isEmpty, needsOverlapAck = hasOverlap && overlapConfirmedOpID != op.opId
         let budget = op.taskId.flatMap { store.snap?.taskBudgets?[$0] }
         let busyOrReviewing = store.isBusy || store.advisoryReviewLoading
-        return ActionSheetChrome(title: "Approve Taskmarket Action", symbol: "checkmark.shield.fill", width: 620, minHeight: 360, height: 500, onDismissRequest: { if !busyOrReviewing { store.activeSheet = nil } }) {
+        return ActionSheetChrome(title: "Approve Taskmarket Action", symbol: "checkmark.shield.fill", width: 620, minWidth: 320, minHeight: 360, height: 500, onDismissRequest: { if !busyOrReviewing { store.activeSheet = nil } }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     sheetErrorBanner
@@ -1444,12 +1534,12 @@ struct TaskmarketView: View {
                         if let ms = art.metadataScrubbed, !ms.scrubbed, let w = ms.warning, !w.isEmpty {
                             Label(w, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         }
-                        if blockedByLeak { Label("Blocked by Private Data Mask: \(art.leakScan.findings.joined(separator: ", "))", systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+                        if blockedByLeak { verbatimLabel("Blocked by Private Data Mask: \(art.leakScan.findings.joined(separator: ", "))", systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                         else if art.leakScan.isBinaryUnscanned { Label("Binary artifact was NOT text-scanned — inspect manually before approving.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-                        if let terms = art.leakScan.privateTermHits, !terms.isEmpty { Label("Private words matched: \(terms.joined(separator: ", "))", systemImage: "eye.trianglebadge.exclamationmark").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                        if let terms = art.leakScan.privateTermHits, !terms.isEmpty { verbatimLabel("Private words matched: \(terms.joined(separator: ", "))", systemImage: "eye.trianglebadge.exclamationmark").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                         if let hits = art.leakScan.corpusOverlapHits, !hits.isEmpty {
-                            let overlapDesc = hits.map { "\($0.sourceLabel) (\(TaskmarketHelpers.formatCount($0.matchedWords)) \($0.matchedWords == 1 ? "word" : "words"))" }.joined(separator: ", ")
-                            Label("Verbatim overlap with private docs: \(overlapDesc)", systemImage: "doc.text.magnifyingglass").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            let overlapDesc = hits.map { "\($0.sourceLabel) (\(TaskmarketHelpers.plural($0.matchedWords, "word")))" }.joined(separator: ", ")
+                            verbatimLabel("Verbatim overlap with private docs: \(overlapDesc)", systemImage: "doc.text.magnifyingglass").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                             Toggle(isOn: Binding(get: { overlapConfirmedOpID == op.opId }, set: { overlapConfirmedOpID = $0 ? op.opId : nil })) {
                                 Text("I reviewed the private-doc overlap above and confirm this deliverable is safe to publish.").font(.caption).fixedSize(horizontal: false, vertical: true)
                             }.toggleStyle(.checkbox)
@@ -1459,22 +1549,22 @@ struct TaskmarketView: View {
                     if op.kind == "createTask" || linkedArt != nil {
                         TMFlowLayout(spacing: 8) {
                             Button(store.advisoryReviewLoading ? "Running Local Review…" : "Run Local Disclosure Review ($0)") {
-                                advisoryConcernsLimit = 50
+                                pageLimits["advisoryConcerns"] = 50
                                 Task { await store.runAdvisoryDisclosureReview(for: op, linkedArtifact: linkedArt) }
                             }.buttonStyle(.cloakPush).controlSize(.small).disabled(busyOrReviewing).fixedSize()
                             Text("Loopback local model only · never cloud").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         if store.advisoryReviewOpID == op.opId, let rev = store.advisoryReview {
                             VStack(alignment: .leading, spacing: 4) {
-                                Label(rev.flagged ? "Advisory Local Reviewer Flagged Concerns (\(rev.modelId))" : "Advisory Local Reviewer Spotted No Rule Violations (\(rev.modelId))", systemImage: rev.flagged ? "exclamationmark.bubble.fill" : "checkmark.bubble.fill")
+                                verbatimLabel(rev.flagged ? "Advisory Local Reviewer Flagged Concerns (\(rev.modelId))" : "Advisory Local Reviewer Spotted No Rule Violations (\(rev.modelId))", systemImage: rev.flagged ? "exclamationmark.bubble.fill" : "checkmark.bubble.fill")
                                     .font(.caption.weight(.semibold)).foregroundStyle(rev.flagged ? .orange : .green).fixedSize(horizontal: false, vertical: true)
-                                Text(rev.summary).font(.caption).fixedSize(horizontal: false, vertical: true)
+                                Text(verbatim: rev.summary).font(.caption).fixedSize(horizontal: false, vertical: true)
                                 if !rev.concerns.isEmpty {
                                     LazyVStack(alignment: .leading, spacing: 3) {
-                                        ForEach(Array(rev.concerns.prefix(advisoryConcernsLimit).enumerated()), id: \.offset) { _, c in
-                                            Text("• \(c)").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                        ForEach(Array(rev.concerns.prefix(limitValue("advisoryConcerns")).enumerated()), id: \.offset) { _, c in
+                                            Text(verbatim: "• \(c)").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                                         }
-                                        PagedListFooter(total: rev.concerns.count, visible: $advisoryConcernsLimit, noun: "concerns", style: .push)
+                                        PagedListFooter(total: rev.concerns.count, visible: limitBinding("advisoryConcerns"), noun: "concerns", style: .push)
                                     }
                                 }
                                 Text(rev.advisoryDisclaimer).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1506,7 +1596,7 @@ struct TaskmarketView: View {
             }
         }
         .modalEditingGuard(busyOrReviewing)
-        .onAppear { advisoryConcernsLimit = 50 }
+        .onAppear { pageLimits["advisoryConcerns"] = 50 }
     }
     // MARK: - Badge Helpers
     private func workInAgentMenu(taskID: String, rawJSON: String?) -> some View {

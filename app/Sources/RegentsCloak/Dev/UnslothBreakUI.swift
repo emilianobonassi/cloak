@@ -353,6 +353,19 @@ final class BreakUIStore {
             }
         }
     }
+
+    var taskmarketOverlay: (balance: TMWalletBalance?, queue: [TMActionQueueItem], err: String?, desc: String, tags: String)? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .huge ? 1000 : (mode == .one ? 1 : (mode == .empty ? 0 : (isW ? 12 : 3)))
+        let worst = "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen — نور الهدى (<script>alert(1)</script>)"
+        let bal = mode == .empty ? nil : TMWalletBalance(
+            chainId: 8453, walletAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", nativeSymbol: "ETH",
+            nativeWei: isW ? "1234567890123456789000" : "25000000000000000",
+            stableSymbol: "USDC", stableMicroUsd: isW ? 12_345_678_900_000 : 42_500_000, rpcError: nil)
+        let aq = (0..<n).map { TMActionQueueItem(taskId: String(format: "0xfea6%08x", $0), command: $0 % 2 == 0 ? "settle" : "refund", action: nil, priority: "high", reason: nil, safeKind: nil) }
+        return (bal, aq, isW ? "403 LEGAL_ACCEPTANCE_REQUIRED: \(worst)" : nil, isW ? worst : "", isW ? "a,b,c,d,e,f,g,h,i,j,k,l,m" : "data-cleaning")
+    }
 }
 
 struct BreakUIToggleChrome: ViewModifier {
@@ -390,6 +403,7 @@ enum BreakUISnapshotRunner {
         let s = BreakUIStore.shared, pm = s.mode, pd = s.direction; defer { s.mode = pm; s.direction = pd }
         if CommandLine.arguments.contains("--only-zcash") { runZcashBreakUISnapshots(out: out, store: s); return }
         if CommandLine.arguments.contains("--only-model-share") { runModelShareBreakUISnapshots(out: out, set: AppSettings.standard); return }
+        if CommandLine.arguments.contains("--only-taskmarket") { runTaskmarketBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         let chat = app.conversations, set = AppSettings.standard
         var conv = Conversation(turns: [Turn(original: "Audit Qwen3.8 quant fit with @benachrichtigungseinstellungen-aleksandra-wisniewska-kowalczyk", reworded: nil, answer: "Verified.")]); conv.llama = true
         chat.conversations.insert(conv, at: 0); chat.selection = conv.id; chat.kind = .llama
@@ -512,6 +526,17 @@ enum BreakUISnapshotRunner {
         runCloudBreakUISnapshots(out: out, app: app, set: set, store: s)
         runZcashBreakUISnapshots(out: out, store: s)
         runModelShareBreakUISnapshots(out: out, set: set)
+        runTaskmarketBreakUISnapshots(out: out, set: set, store: s)
+    }
+
+    private static func runTaskmarketBreakUISnapshots(out: URL, set: AppSettings, store s: BreakUIStore) {
+        s.mode = .worst
+        for (i, tab) in TaskmarketSubTab.allCases.enumerated() {
+            let tm = TaskmarketStore(settings: set, supervisor: Launch.supervisor)
+            tm.selectedSubTab = tab
+            tm.applyBreakUIOverlay(s.taskmarketOverlay)
+            snap("18_tm_\(i)_320", out, w: 320, h: 1180, TaskmarketView(settings: set, supervisor: Launch.supervisor, store: tm))
+        }
     }
 
     private static func runModelShareBreakUISnapshots(out: URL, set: AppSettings) {

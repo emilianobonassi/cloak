@@ -177,7 +177,7 @@ struct TMCheckReport: Codable, Sendable { let passed, hasUnsupported: Bool; let 
 struct TMCorpusOverlapHit: Codable, Identifiable, Sendable { let sourceLabel: String; let matchedWords: Int; let snippet: String; var id: String { "\(sourceLabel)-\(matchedWords)-\(snippet.prefix(24))" } }
 struct TMLeakScan: Codable, Sendable { let passed: Bool; let secretCount, piiCount: Int; let binaryUnscanned: Bool?; let privateTermHits: [String]?; let corpusOverlapHits: [TMCorpusOverlapHit]?; let advisoryDisclaimer: String?; let findings: [String]; var isBinaryUnscanned: Bool { binaryUnscanned == true } }
 struct TMMetadataScrubReport: Codable, Sendable { let scrubbed: Bool; let format: String; let removedFields: [String]; let warning: String? }
-struct TMArtifact: Codable, Identifiable, Sendable { let artifactId, taskId, fileName, mimeType, role, frozenSha256, verificationLevel: String; let frozenKeccak256: String?; let sizeBytes: UInt64; let checkReport: TMCheckReport; let leakScan: TMLeakScan; let metadataScrubbed: TMMetadataScrubReport?; let uploadedKey: String?; var id: String { artifactId } }
+struct TMArtifact: Codable, Identifiable, Sendable { let artifactId, taskId, fileName, mimeType, role, frozenSha256, verificationLevel: String; let stagedPath, frozenKeccak256: String?; let sizeBytes: UInt64; let checkReport: TMCheckReport; let leakScan: TMLeakScan; let metadataScrubbed: TMMetadataScrubReport?; let uploadedKey: String?; var id: String { artifactId } }
 struct TMEvent: Codable, Identifiable, Sendable { let id, kind: String; let taskId, address, createdAt: String?; let chainId: UInt64? }
 struct TMVerifyRes: Codable, Sendable { let verified: Bool; let pinnedAddress, reason: String? }
 struct TMPollRes: Codable, Sendable { let added: [TMEvent]; let snapshot: TMSnapshot }
@@ -191,7 +191,22 @@ struct TMLegalStatus: Codable, Sendable {
     let accepted, hasLocalReceipt: Bool; let walletAddress, currentBundleVersion, currentBundleDigest, localBundleDigest, bundleStatus, acceptanceStatement, cachedBundleVersion: String?; let policies: [TMLegalPolicyLink]; let acceptanceAvailable, enforcementEnabled, versionChanged, enforcementActivated: Bool?
     var isAcceptanceAvailable: Bool { acceptanceAvailable ?? true }; var isEnforcementEnabled: Bool { enforcementEnabled ?? true }; var isDraftNotRequired: Bool { !accepted && !isAcceptanceAvailable && !isEnforcementEnabled }
 }
-struct TMActionQueueItem: Codable, Identifiable, Sendable { let taskId, command, action, priority, reason: String?; var id: String { "\(taskId ?? "item")-\(command ?? action ?? "")-\(reason ?? "")" } }
+struct TMActionQueueItem: Codable, Identifiable, Sendable {
+    let taskId, command, action, priority, reason, safeKind: String?
+    var id: String { "\(taskId ?? "item")-\(command ?? action ?? "")-\(reason ?? "")" }
+    var resolvedOpKind: String? {
+        let raw = (safeKind ?? command ?? action ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw.contains("refund") { return "refundExpired" }
+        if raw.contains("settle") { return "settleTask" }
+        if raw.contains("timeout") { return "requesterTimeout" }
+        if raw.contains("forfeit") { return "forfeitClaim" }
+        if raw.contains("cancel") { return "cancelTask" }
+        if raw.contains("release") { return "releaseTask" }
+        if raw.contains("accept") || raw.contains("reject") || raw.contains("revision") { return "reviewSubmissions" }
+        if raw.contains("submit") || raw.contains("upload") { return "stageDeliverable" }
+        return nil
+    }
+}
 struct TMActionQueueRes: Codable, Sendable { let address: String?; let items: [TMActionQueueItem]? }
 struct TMDirReq: Encodable, Sendable { let dataDir: String }
 struct TMBriefSafety: Codable, Sendable { let flagged: Bool; let riskLevel: String; let reasons: [String] }
@@ -210,8 +225,8 @@ struct TMTaskListing: Identifiable, Sendable {
     let rawJSON: String?
     var id: String { summary.id }
 
-    static func decode(_ data: Data) throws -> [Self] {
-        struct Page: Decodable { let tasks: [TMRichTaskSummary] }
+    static func decodePage(_ data: Data) throws -> (tasks: [Self], error: String?) {
+        struct Page: Decodable { let tasks: [TMRichTaskSummary]; let error: String? }
         let page = try JSONDecoder().decode(Page.self, from: data)
         let raw = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["raw"]
         let wrapper = raw as? [String: Any]
@@ -219,13 +234,15 @@ struct TMTaskListing: Identifiable, Sendable {
             ?? wrapper?["data"] as? [[String: Any]] ?? wrapper?["items"] as? [[String: Any]] ?? []
         var byID: [String: String] = [:]
         for row in rows {
-            if let id = (row["id"] ?? row["taskId"] ?? row["task_id"]) as? String,
+            let item = row["task"] as? [String: Any] ?? row
+            if let id = (item["id"] ?? item["taskId"] ?? item["task_id"]) as? String,
                let json = try? JSONSerialization.data(withJSONObject: row, options: [.prettyPrinted, .sortedKeys]) {
                 byID[id] = String(decoding: json, as: UTF8.self)
             }
         }
-        return page.tasks.map { Self(summary: $0, rawJSON: byID[$0.id]) }
+        return (page.tasks.map { Self(summary: $0, rawJSON: byID[$0.id]) }, page.error)
     }
+    static func decode(_ data: Data) throws -> [Self] { try decodePage(data).tasks }
 }
 
 struct TMBrowseResult: Sendable {
@@ -351,7 +368,14 @@ enum TaskmarketHelpers {
         while frac.count > 2 && frac.last == "0" { frac.removeLast() }
         return "$\(whole).\(frac)"
     }
+    static func plural(_ count: Int, _ singular: String, _ pluralForm: String? = nil) -> String {
+        "\(formatCount(count)) \(count == 1 ? singular : (pluralForm ?? singular + "s"))"
+    }
+    static func plural(_ count: UInt64, _ singular: String, _ pluralForm: String? = nil) -> String {
+        "\(formatCount(count)) \(count == 1 ? singular : (pluralForm ?? singular + "s"))"
+    }
     static func formatSignedMicro(_ v: Int64) -> String { (v < 0 ? "-" : "") + formatMicro(UInt64(v.magnitude)) }
+    static func formatSignedMicroPlus(_ v: Int64) -> String { (v < 0 ? "−" : "+") + formatMicro(UInt64(v.magnitude)) }
     static func formatSignedUsdPerHour(_ v: Double) -> String {
         guard v.isFinite else { return "$0.00/hr" }
         let sign = v < 0 ? "-" : ""
@@ -359,8 +383,14 @@ enum TaskmarketHelpers {
         return "\(sign)$\(mag)/hr"
     }
     static func formatWei(_ wei: String) -> String {
-        guard let raw = Double(wei), raw.isFinite else { return "0.0000" }
-        return (raw / 1e18).formatted(.number.precision(.fractionLength(4)).locale(Locale(identifier: "en_US")))
+        let digits = wei.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !digits.isEmpty, digits.allSatisfy(\.isASCII), digits.allSatisfy(\.isNumber) else { return "0.0000" }
+        let s = String(digits.drop { $0 == "0" })
+        guard !s.isEmpty else { return "0.0000" }
+        let padded = s.count <= 18 ? String(repeating: "0", count: 19 - s.count) + s : s
+        let split = padded.index(padded.endIndex, offsetBy: -18)
+        let whole = UInt64(padded[..<split]).map(formatCount) ?? String(padded[..<split])
+        return "\(whole).\(padded[split...].prefix(4))"
     }
     static func formatExpiry(_ secs: Int64) -> String { guard secs > 0 else { return "Expired" }; let h = secs / 3600, m = (secs % 3600) / 60; return h >= 24 ? "\(formatCount(UInt64(h / 24)))d \(h % 24)h left" : (h > 0 ? "\(h)h \(m)m left" : "\(max(1, m))m left") }
     static func formatIsoShort(_ iso: String?) -> String {
@@ -375,7 +405,10 @@ enum TaskmarketHelpers {
     }
     static func settlementSummaryText(_ s: TMSettlement) -> String {
         var parts: [String] = []
-        if let n = nonEmpty(s.requesterDisplayName ?? "") ?? nonEmpty(s.requester ?? "") { parts.append("Req: \(n)") }
+        if let n = nonEmpty(s.requesterDisplayName ?? "") ?? nonEmpty(s.requester ?? "") {
+            let clean = (n.hasPrefix("0x") && n.count == 42) ? "\(n.prefix(6))…\(n.suffix(4))" : n
+            parts.append("Req: \(clean)")
+        }
         if let rw = s.reviewWindowSecs, rw > 0 { parts.append("Review: \(formatReviewWindow(rw))") }
         if let mr = s.maxRevisions { parts.append("Rev: \(formatCount(mr))") }
         if let rel = s.releaseAllowed { parts.append(rel ? "Release OK" : "No release") }

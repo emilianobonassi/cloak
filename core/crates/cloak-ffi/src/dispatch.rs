@@ -1183,6 +1183,47 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
     if action == "evaluate_compute_arbitration" {
         return val(cloak_core::evaluate_compute_arbitration(&parse_params::<cloak_core::ComputeArbiterInput>(params)?));
     }
+    if action == "recommend_model" {
+        let p = ffi_params!(
+            params;
+            data_dir: Option<PathBuf>,
+            task: Option<cloak_core::RichTaskDetail>,
+            raw_task: Option<Value>,
+            host_ram_gib: Option<u64>,
+            installed_models: Option<Vec<String>>
+        );
+        let dir = p.data_dir.unwrap_or_else(default_data_dir);
+        let detail = match (p.task, p.raw_task) {
+            (Some(t), _) => t,
+            (None, Some(r)) => cloak_core::parse_rich_task_detail(&r, Utc::now()),
+            _ => return Err(FfiError::invalid("provide task or rawTask")),
+        };
+        let inst = p.installed_models.unwrap_or_else(|| {
+            cloak_core::models::scan_installed_models(&cloak_core::models::default_models_dir(&dir), None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.installed)
+                .map(|m| m.spec.id)
+                .collect()
+        });
+        let pin_store = cloak_core::local_models_studio::PinnedArtifactStore::open(&dir);
+        let ram = p.host_ram_gib.or_else(cloak_core::models::detect_system_memory_gib).unwrap_or(16);
+        return val(cloak_core::recommend_model_for_task_with_flywheel(
+            &detail,
+            ram,
+            &inst,
+            &pin_store,
+            &dir.join("taskmarket"),
+        ));
+    }
+    if action == "safe_staging_probe" {
+        let p = ffi_params!(params; data_dir: Option<PathBuf>, source_path: PathBuf);
+        let dir = p.data_dir.unwrap_or_else(default_data_dir);
+        let (_, bytes) = cloak_core::taskmarket::read_safe_mcp_staging_bytes(&dir, &p.source_path, 8_000, true)
+            .map_err(tm_err)?;
+        let text = if bytes.contains(&0) { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() };
+        return Ok(json!({ "text": text }));
+    }
     if is_shared_taskmarket_action(action) {
         let dir = params.get("dataDir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
         let lp = params.get("spendLedgerPath").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from);

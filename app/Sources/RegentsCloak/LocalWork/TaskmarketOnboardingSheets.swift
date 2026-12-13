@@ -30,7 +30,7 @@ struct CombinedLegalTosView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 TMFlowLayout(spacing: 6) {
-                    Text("Version \(version)").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(version)
+                    Text(verbatim: "Version \(version)").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(version)
                     if isDraft { StatusPill("Draft · Counsel Review", .off) }
                     else if st?.accepted == true { StatusPill("Accepted", .ready) }
                     else { StatusPill("Signature Required", .attention) }
@@ -42,11 +42,11 @@ struct CombinedLegalTosView: View {
                 else { Button("Refresh") { Task { await store.loadLegalStatus(); await store.loadCombinedLegalDocument() } }.controlSize(.small).disabled(store.isBusy).fixedSize() }
             }
             if doc?.versionChangedSinceCache == true || doc?.enforcementActivatedSinceCache == true || st?.versionChanged == true || st?.enforcementActivated == true {
-                Label("Taskmarket updated its legal bundle to \(version)\(doc?.enforcementEnabled == true || st?.isEnforcementEnabled == true ? " and activated signing enforcement" : ""). Review the updated terms below.", systemImage: "bell.badge.fill")
+                Label { Text(verbatim: "Taskmarket updated its legal bundle to \(version)\(doc?.enforcementEnabled == true || st?.isEnforcementEnabled == true ? " and activated signing enforcement" : ""). Review the updated terms below.") } icon: { Image(systemName: "bell.badge.fill") }
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if isDraft {
-                Label("Preview Draft — Taskmarket is finalizing counsel review on \(version). Signing is not required yet and activates automatically once published.", systemImage: "info.circle.fill")
+                Label { Text(verbatim: "Preview Draft — Taskmarket is finalizing counsel review on \(version). Signing is not required yet and activates automatically once published.") } icon: { Image(systemName: "info.circle.fill") }
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             if !sections.isEmpty {
@@ -98,7 +98,7 @@ struct CombinedLegalTosView: View {
                     }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            Text("Bundle digest: \(digest)").font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(digest)
+            Text(verbatim: "Bundle digest: \(digest)").font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(digest)
             if showAcceptControls && !isDraft {
                 Toggle(isOn: $store.legalHumanConfirmed) {
                     Text(doc?.acceptanceStatement ?? st?.acceptanceStatement ?? "I have read and agree to the combined Taskmarket Terms of Service, Acceptable Use Policy, Risk Disclosure, and Privacy Policy.")
@@ -146,7 +146,7 @@ struct TaskmarketTourSheet: View {
         let signDisabledReason: String? = store.isBusy ? "Signing legal terms…"
             : (!store.vaultWalletSealed ? "Create or select a Base wallet in Step 2 first."
             : (!store.legalHumanConfirmed ? "Check the agreement box above first." : nil))
-        ActionSheetChrome(title: "Set Up Taskmarket", subtitle: "Step \(step + 1) of \(stepTitles.count) · \(stepTitles[step])", symbol: "briefcase.fill", width: 640, minHeight: 420, height: 610, onDismissRequest: { if !tourBusyOrDirty { store.activeSheet = nil } }) {
+        ActionSheetChrome(title: "Set Up Taskmarket", subtitle: "Step \(step + 1) of \(stepTitles.count) · \(stepTitles[step])", symbol: "briefcase.fill", width: 640, minWidth: 320, minHeight: 420, height: 610, onDismissRequest: { if !tourBusyOrDirty { store.activeSheet = nil } }) {
             VStack(spacing: 0) {
                 TMFlowLayout(spacing: 6) {
                     ForEach(stepTitles.indices, id: \.self) { idx in
@@ -155,8 +155,8 @@ struct TaskmarketTourSheet: View {
                                 Text("\(idx + 1)").font(.caption2.weight(.bold).monospacedDigit()).frame(width: stepBadgeSize, height: stepBadgeSize)
                                     .background(idx <= step ? Color.accentColor : Color.primary.opacity(0.12), in: Circle())
                                     .foregroundStyle(idx <= step ? Color.white : Color.secondary)
-                                Text(stepTitles[idx]).font(.caption.weight(idx == step ? .semibold : .regular)).foregroundStyle(idx == step ? .primary : .secondary)
-                            }.padding(.horizontal, 8).padding(.vertical, 4).background(idx == step ? Color.accentColor.opacity(0.10) : Color.clear, in: Capsule()).fixedSize()
+                                Text(stepTitles[idx]).font(.caption.weight(idx == step ? .semibold : .regular)).foregroundStyle(idx == step ? .primary : .secondary).lineLimit(1)
+                            }.padding(.horizontal, 8).padding(.vertical, 4).background(idx == step ? Color.accentColor.opacity(0.10) : Color.clear, in: Capsule())
                         }.buttonStyle(.plain)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 10)
@@ -208,7 +208,7 @@ struct TaskmarketTourSheet: View {
         }
         .modalEditingGuard(tourBusyOrDirty)
         .onDisappear { store.importKeyHex = "" }
-        .task { await store.discoverExistingCloakBaseWallets(); if store.combinedLegalDoc == nil { await store.loadCombinedLegalDocument() } }
+        .task { await store.discoverExistingCloakBaseWallets(); if store.legalStatus == nil { await store.loadLegalStatusQuietly() }; if store.combinedLegalDoc == nil { await store.loadCombinedLegalDocument() } }
     }
     private var welcomeStep: some View {
         VStack(alignment: .leading, spacing: 12) {

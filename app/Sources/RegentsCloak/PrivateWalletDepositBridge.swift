@@ -239,12 +239,15 @@ struct SendToPrivateWalletSheet: View {
             }
         }
         .onChange(of: rail) { _, next in
-            PrivateDepositRailChoice.saved = next; if next == .railgun { asset = "USDC" }; errorMessage = nil
+            PrivateDepositRailChoice.saved = next; if next == .railgun { asset = "USDC" }
+            step1TxRef = nil; completedShield = nil; directShieldReceipt = nil; statusMessage = nil; errorMessage = nil
             if guardsReady && activeSource?.kind == .darkbloom {
                 let net: ShieldedWalletNetwork = next == .privacyPoolsV2 ? .base : .ethereum
                 Task { do { try await shielded.switchNetworkAndAwaitReady(net); _ = try await shielded.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
             }
         }
+        .onChange(of: selectedSourceID) { _, _ in step1TxRef = nil; completedShield = nil; directShieldReceipt = nil; statusMessage = nil; errorMessage = nil }
+        .onChange(of: asset) { _, _ in step1TxRef = nil; completedShield = nil; statusMessage = nil; errorMessage = nil }
         .modalEditingGuard(isBusyAction || !amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .onChange(of: needsGaslessFallback, initial: true) { _, need in if need { useGaslessEthPPv2 = true } }
         .task { if settings.anonFundsTermsAccepted { shielded.setPaneVisible(true) }; await fundedStore.refresh(); if selectedSourceID.isEmpty, let match = selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first { selectedSourceID = match.id }; if needsGaslessFallback { useGaslessEthPPv2 = true }; if guardsReady { _ = try? await shielded.loadEphemeralVaults() } }
@@ -363,6 +366,7 @@ struct SendToPrivateWalletSheet: View {
         return data.map { "0x" + $0.cloakHexString }
     }
     private func executeTransfer() async {
+        guard !busy else { return }
         guard guardsReady, let src = activeSource, let dest = privateDest, let torSock = supervisor.torSocket else { errorMessage = "Tor and Private Funds prerequisites must all be green before depositing."; return }
         errorMessage = nil; statusMessage = nil; busy = true; defer { busy = false }
         let useRelay = willUseRelayPermit
@@ -384,7 +388,7 @@ struct SendToPrivateWalletSheet: View {
                 let snapped = ShieldedPoolAdvisor.snapToCleanBucket(amountDecimal: r.amountOutFormatted, tokenSymbol: "ETH", snapshot: activePoolSnap)
                 let cleanEth = snapped?.suggestedAmount ?? r.amountOutFormatted
                 step1TxRef = r.requestId; completedShield = .init(rail: rail, network: .ethereum, symbol: "ETH", amount: cleanEth)
-                statusMessage = "Step 1 complete (gasless bridge of \(amountText) Base USDC → ~\(r.amountOutFormatted) ETH over Tor — NOT private yet). Settlement takes ~5–30s; once ETH arrives, finish Step 2 below to shield into clean bucket \(cleanEth) ETH."; await fundedStore.refresh()
+                statusMessage = "Step 1 complete (gasless bridge of \(amountText) Base USDC → ~\(r.amountOutFormatted) Ethereum ETH over Tor — NOT private yet). Settlement takes ~5–30s on Ethereum; once ETH arrives, finish Step 2 below to shield into clean bucket \(cleanEth) ETH."; await fundedStore.refresh()
             } catch { errorMessage = error.localizedDescription }
         }
     }

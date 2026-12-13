@@ -14,7 +14,7 @@ use crate::storage;
 use crate::taskmarket::{
     ArtifactLeakScan, BriefSafetyReport, CheckStatus, TaskCheckSpec, TaskmarketError,
     UNTRUSTED_SUBMISSION_WARNING, collect_private_corpus_from_data_dir, run_narrow_checks,
-    scan_for_disclosure, scan_submission_bytes_for_safety, sha256_hex_bytes,
+    scan_for_disclosure, scan_submission_bytes_for_safety, sha256_hex_bytes, validate_taskmarket_path_id,
 };
 use crate::taskmarket_tempo::{parse_csv_row, with_taskmarket_lock};
 use chrono::{DateTime, Utc};
@@ -429,10 +429,10 @@ pub fn deabstract_submission_in(
     let dict = load_clean_room_dictionary(tm_dir, &input.clean_room_or_task_id)?;
     let mut source_files = input.files;
     if source_files.is_empty() {
-        let tid = input.task_id.as_deref().or(dict.task_id.as_deref())
-            .ok_or_else(|| TaskmarketError::InvalidState("Provide inline files or taskId + submissionId to de-abstract.".into()))?;
-        let sid = input.submission_id.as_deref()
-            .ok_or_else(|| TaskmarketError::InvalidState("submissionId is required when reading quarantined submission files.".into()))?;
+        let tid = validate_taskmarket_path_id("taskId", input.task_id.as_deref().or(dict.task_id.as_deref())
+            .ok_or_else(|| TaskmarketError::InvalidState("Provide inline files or taskId + submissionId to de-abstract.".into()))?)?;
+        let sid = validate_taskmarket_path_id("submissionId", input.submission_id.as_deref()
+            .ok_or_else(|| TaskmarketError::InvalidState("submissionId is required when reading quarantined submission files.".into()))?)?;
         let safe_tid: String = tid.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).take(48).collect();
         let safe_sid: String = sid.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).take(48).collect();
         let q_dir = tm_dir.join("quarantine").join(&safe_tid).join(&safe_sid);
@@ -514,8 +514,10 @@ pub fn apply_clean_room_reintegration(
         .map_err(|_| TaskmarketError::InvalidState(format!("Clean-room re-integration session '{session_id}' not found.")))?;
     let session: StagedWorkspaceSession = serde_json::from_slice(&raw)
         .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("parse staging session: {e}")))?;
-    apply_staged_diff(&session, approved_manifest_sha256)
-        .map_err(|e| TaskmarketError::AuthorizationDenied(format!("Drift-guarded re-integration aborted: {e}")))
+    let outcome = apply_staged_diff(&session, approved_manifest_sha256)
+        .map_err(|e| TaskmarketError::AuthorizationDenied(format!("Drift-guarded re-integration aborted: {e}")))?;
+    let _ = std::fs::remove_file(&sess_path);
+    Ok(outcome)
 }
 
 // ---- Pillar 2B: Private Local Holdout Verifier (Never Uploaded) ----

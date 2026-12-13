@@ -330,7 +330,27 @@ enum LocalContextAPI {
         return ["name": name, "description": desc, "inputSchema": schema]
     }
 
+    private static let remoteSafeTaskmarketTools: Set<String> = [
+        "cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions",
+        "cloak_tm_inspect_submission", "cloak_tm_abstract_task", "cloak_tm_draft_task_request",
+        "cloak_tm_register_holdout_suite", "cloak_tm_deabstract_submission", "cloak_tm_stage_and_check",
+        "cloak_tm_propose_action", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue",
+        "cloak_tm_poll_events", "cloak_tm_reconcile_op", "cloak_tm_search_playbooks",
+        "cloak_tm_record_dead_end", "cloak_tm_notify_match",
+    ]
+    private actor TaskmarketMCPGate {
+        func run<T: Sendable>(_ work: @Sendable () throws -> T) -> Result<T, CloakFFIError> {
+            do { return .success(try work()) }
+            catch let e as CloakFFIError { return .failure(e) }
+            catch { return .failure(CloakFFIError(code: "taskmarket_error", message: error.localizedDescription)) }
+        }
+    }
+    private static let taskmarketGate = TaskmarketMCPGate()
+
     private static func taskmarketToolData(name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
+        if isRemote && !remoteSafeTaskmarketTools.contains(name) {
+            return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
+        }
         let scope: AgentPermissionScope = switch name {
         case "cloak_tm_stage_and_check": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
         case "cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_deabstract_submission", "cloak_tm_propose_action", "cloak_tm_record_dead_end": .writeDrafts
@@ -345,30 +365,31 @@ enum LocalContextAPI {
             if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
             if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksUnixPath"] = sock }
             if name == "cloak_tm_abstract_task" || name == "cloak_tm_draft_task_request" || name == "cloak_tm_stage_and_check" {
-                let probeText: String = {
-                    if name == "cloak_tm_abstract_task" {
-                        return (args["brief"] as? String) ?? ""
+                let probeText: String
+                if name == "cloak_tm_abstract_task" {
+                    probeText = (args["brief"] as? String) ?? ""
+                } else if name == "cloak_tm_draft_task_request" {
+                    probeText = "\((args["title"] as? String) ?? "") \((args["description"] as? String) ?? "")"
+                } else if let inline = args["inlineContent"] as? String {
+                    probeText = String(inline.prefix(8_000))
+                } else if !isRemote, let p = args["sourcePath"] as? String {
+                    let dir = snapshot.taskmarketDataDir
+                    struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
+                    struct ProbeRes: Decodable, Sendable { let text: String }
+                    let probed = await taskmarketGate.run {
+                        try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dir, sourcePath: p)) as ProbeRes
                     }
-                    if name == "cloak_tm_draft_task_request" {
-                        return "\((args["title"] as? String) ?? "") \((args["description"] as? String) ?? "")"
-                    }
-                    if let inline = args["inlineContent"] as? String { return String(inline.prefix(8_000)) }
-                    if !isRemote, let p = args["sourcePath"] as? String,
-                       let data = try? Data(contentsOf: URL(fileURLWithPath: p), options: [.mappedIfSafe]),
-                       let txt = String(data: data.prefix(8_000), encoding: .utf8) { return txt }
-                    return ""
-                }()
+                    probeText = (try? probed.get().text) ?? ""
+                } else {
+                    probeText = ""
+                }
                 let corpus = await buildPrivateCorpus(probeText: probeText, snapshot: snapshot)
                 if !corpus.isEmpty { payload["privateCorpus"] = corpus }
             }
             guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else {
                 return .failure(APIError(status: 400, code: "invalid_request", message: "Could not encode Taskmarket MCP arguments."))
             }
-            let rawResult: Result<Data, CloakFFIError> = await Task.detached(priority: .userInitiated) {
-                do { return .success(try CloakFFI.invokeRawJSONData("taskmarket.mcp_call", rawParamsJSON: reqJSON)) }
-                catch let e as CloakFFIError { return .failure(e) }
-                catch { return .failure(CloakFFIError(code: "taskmarket_error", message: error.localizedDescription)) }
-            }.value
+            let rawResult = await taskmarketGate.run { try CloakFFI.invokeRawJSONData("taskmarket.mcp_call", rawParamsJSON: reqJSON) }
             switch rawResult {
             case .success(let data):
                 let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["ok": true]

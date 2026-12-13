@@ -284,8 +284,27 @@ final class PhoneHandoff {
     }
     private func reconcileDecidedTaskmarketApprovals(_ approvals: [CloakRemoteApprovalRequest]) {
         for req in approvals where req.kind == .taskmarketAction && req.status != .pending && resolvedTaskmarketApprovals.insert(req.id).inserted {
-            let (dir, aid, dec, bio, pol) = (Launch.layout.support.path, req.id.uuidString.lowercased(), req.status.rawValue, req.biometricVerified == true, TMFFISpendPolicy(from: AppSettings.spendPolicy(in: .standard)))
-            Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir, approvalId, decision: String; let biometricVerified: Bool; let spendPolicy: TMFFISpendPolicy }; struct R: Decodable { let resolved: Bool }; _ = try? CloakFFI.invoke("taskmarket.companion_resolve_approval", params: P(dataDir: dir, approvalId: aid, decision: dec, biometricVerified: bio, spendPolicy: pol)) as R }
+            let (dir, aid, dec, bio) = (Launch.layout.support.path, req.id.uuidString.lowercased(), req.status.rawValue, req.biometricVerified == true)
+            Task { @MainActor in
+                var effectivePolicy = AppSettings.spendPolicy(in: .standard)
+                if dec == "approved", effectivePolicy.enabled, let door = AppDelegate.current?.door {
+                    await door.refreshSpendSnapshot(); let shared = door.spendSnapshot
+                    if shared.corruption != nil { return }
+                    let (tSum, tOv) = shared.spentTodayMicroUSD.addingReportingOverflow(shared.reservedMicroUSD); let otherToday = tOv ? UInt64.max : tSum
+                    effectivePolicy.dailyLimitMicroUSD = effectivePolicy.dailyLimitMicroUSD > otherToday ? effectivePolicy.dailyLimitMicroUSD - otherToday : 0
+                    if let mLim = effectivePolicy.monthlyLimitMicroUSD {
+                        let (mSum, mOv) = shared.spentThisMonthMicroUSD.addingReportingOverflow(shared.reservedThisMonthMicroUSD); let otherMonth = mOv ? UInt64.max : mSum
+                        effectivePolicy.monthlyLimitMicroUSD = mLim > otherMonth ? mLim - otherMonth : 0
+                    }
+                }
+                let pol = TMFFISpendPolicy(from: effectivePolicy)
+                let resolved = await Task.detached(priority: .userInitiated) {
+                    struct P: Encodable { let dataDir, approvalId, decision: String; let biometricVerified: Bool; let spendPolicy: TMFFISpendPolicy }
+                    struct R: Decodable { let resolved: Bool }
+                    return (try? CloakFFI.invoke("taskmarket.companion_resolve_approval", params: P(dataDir: dir, approvalId: aid, decision: dec, biometricVerified: bio, spendPolicy: pol)) as R)?.resolved ?? false
+                }.value
+                if resolved { NotificationCenter.default.post(name: .cloakTaskmarketProposalQueued, object: aid) }
+            }
         }
     }
 

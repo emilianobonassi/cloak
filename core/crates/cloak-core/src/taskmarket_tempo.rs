@@ -142,7 +142,7 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
 pub fn validate_presigned_upload_url(raw_url: &str) -> Result<(), TaskmarketError> {
     let parsed = reqwest::Url::parse(raw_url).map_err(|e| TaskmarketError::Http(format!("invalid presigned uploadUrl: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() { return Err(TaskmarketError::Http( "refusing presigned uploadUrl containing embedded credentials".into(), )); }
-    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned uploadUrl missing host".into()))?; let host_low = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase(); let is_loopback_host = matches!(host_low.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned uploadUrl missing host".into()))?; let host_low = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase(); let is_loopback_host = matches!(host_low.as_str(), "localhost" | "127.0.0.1" | "::1");
     match parsed.scheme() {
         "http" => { if is_loopback_host { Ok(()) } else { Err(TaskmarketError::Http(format!( "refusing non-HTTPS presigned uploadUrl host '{host}'" ))) } }
         "https" => {

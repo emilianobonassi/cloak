@@ -204,4 +204,32 @@ struct TaskmarketFFITests {
         let found: SearchRes = try CloakFFI.invoke("taskmarket.search_playbooks", params: SearchReq(dataDir: dir.path, scope: "solidity-audit", query: "storage slots"))
         #expect(found.knownDeadEnds.count == 1)
     }
+    @Test("Adversarial FFI boundaries: bad workspace IDs, .env/symlink staging probe, bounded prefix probe, and lock-free recommend_model")
+    func adversarialFFIBoundariesAndSafeStagingProbe() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for bad in ["{}", #"{"id":"unknown"}"#, #"{"id":"$(id)"}"#, #"{"id":"../escape"}"#] {
+            let raw = #"{"dataDir":\#(String(data: try JSONEncoder().encode(dir.path), encoding: .utf8)!),"rawTask":\#(bad)}"#
+            #expect(throws: Error.self) { _ = try CloakFFI.invokeRawJSONData("taskmarket.create_isolated_workspace", rawParamsJSON: raw) }
+        }
+        let envFile = dir.appendingPathComponent(".env"); try "API_KEY=secret\n".write(to: envFile, atomically: true, encoding: .utf8)
+        let symFile = dir.appendingPathComponent("link.txt"); try FileManager.default.createSymbolicLink(at: symFile, withDestinationURL: envFile)
+        struct StageReq: Encodable { let dataDir, taskId, sourcePath, fileName, mimeType: String }
+        struct ProbeReq: Encodable { let dataDir, sourcePath: String }
+        struct ProbeRes: Decodable { let text: String }
+        #expect(throws: Error.self) {
+            let _: Data = try CloakFFI.invokeRawJSONData("taskmarket.stage_and_check_artifact", rawParamsJSON: String(data: try JSONEncoder().encode(StageReq(dataDir: dir.path, taskId: "tm-1", sourcePath: envFile.path, fileName: "out.txt", mimeType: "text/plain")), encoding: .utf8)!)
+        }
+        #expect(throws: Error.self) { let _: ProbeRes = try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dir.path, sourcePath: envFile.path)) }
+        #expect(throws: Error.self) { let _: ProbeRes = try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dir.path, sourcePath: symFile.path)) }
+        let bigFile = dir.appendingPathComponent("deliverable.csv")
+        try String(repeating: "a,b\n", count: 3_000).write(to: bigFile, atomically: true, encoding: .utf8)
+        let probed: ProbeRes = try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dir.path, sourcePath: bigFile.path))
+        #expect(probed.text.utf8.count == 8_000)
+        struct RecOut: Decodable { let category, modelId: String }
+        let recRaw = #"{"dataDir":\#(String(data: try JSONEncoder().encode(dir.path), encoding: .utf8)!),"rawTask":{"id":"tm-rec-1","title":"Audit Solidity contract","description":"Check reentrancy"},"hostRamGib":48,"installedModels":["inkling-mini-cyber-iq4"]}"#
+        let rec = try JSONDecoder().decode(RecOut.self, from: try CloakFFI.invokeRawJSONData("taskmarket.recommend_model", rawParamsJSON: recRaw))
+        #expect(rec.category == "security" && rec.modelId == "inkling-mini-cyber-iq4")
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("taskmarket/.taskmarket.lock").path))
+    }
 }
