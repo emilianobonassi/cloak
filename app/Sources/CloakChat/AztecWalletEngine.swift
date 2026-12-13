@@ -1,6 +1,8 @@
 import CloakControl
 import CryptoKit
+import Darwin
 import Foundation
+import os
 import Security
 
 private func aztecHex(_ bytes: some Sequence<UInt8>) -> String {
@@ -41,20 +43,74 @@ public enum AztecBrokerPolicy {
         let s = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, s.count <= 2_048, let c = URLComponents(string: s), c.user == nil, c.password == nil,
               let scheme = c.scheme?.lowercased(), let rawHost = c.host?.lowercased(), !rawHost.isEmpty else { return nil }
-        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if allowLoopbackHTTP && scheme == "http" && host == "127.0.0.1" { return c.url }
-        guard scheme == "https", !isPrivateOrLocalHost(host) else { return nil }
+        let unbracketed = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !unbracketed.contains("%") else { return nil }
+        if allowLoopbackHTTP && scheme == "http" && unbracketed == "127.0.0.1" { return c.url }
+        var host = unbracketed
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, scheme == "https", !isPrivateOrLocalHost(host) else { return nil }
         return c.url
     }
 
+    public static func rejectDisallowedRequest(_ req: AztecBrokerRequest, activeOpId: String) -> AztecBrokerReply? {
+        guard AztecBrokerRequest.allowedRoles.contains(req.role) else {
+            return .failure(id: req.id, code: "disallowed_role", message: "Unknown broker role.")
+        }
+        guard AztecBrokerRequest.allowedMethods.contains(req.method.uppercased()) else {
+            return .failure(id: req.id, code: "disallowed_method", message: "Disallowed broker HTTP method.")
+        }
+        guard req.opId == activeOpId else {
+            return .failure(id: req.id, code: "mismatched_op_id", message: "Broker opId does not match active RPC.")
+        }
+        return nil
+    }
+
     private static func isPrivateOrLocalHost(_ host: String) -> Bool {
-        let parts = host.split(separator: ".")
-        let priv172 = host.hasPrefix("172.") && parts.count == 4 && (Int(parts[1]).map { (16...31).contains($0) } ?? false)
-        return ["localhost", "0.0.0.0", "::", "::1"].contains(host)
-            || [".localhost", ".local", ".internal"].contains { host.hasSuffix($0) }
-            || ["127.", "10.", "192.168.", "169.254."].contains { host.hasPrefix($0) }
-            || priv172
-            || (host.contains(":") && ["fc", "fd", "fe8", "fe9", "fea", "feb", "::ffff:"].contains { host.hasPrefix($0) })
+        if host == "localhost" || [".localhost", ".local", ".internal", ".home.arpa"].contains(where: { host.hasSuffix($0) }) {
+            return true
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            return isBlockedIPv4(hostOrder: UInt32(bigEndian: addr4.s_addr))
+        }
+        if inet_aton(host, &addr4) == 1 { return true }
+        if host.contains(":") {
+            var addr6 = in6_addr()
+            guard inet_pton(AF_INET6, host, &addr6) == 1 else { return true }
+            return isBlockedIPv6(addr6)
+        }
+        return false
+    }
+
+    private static func isBlockedIPv4(hostOrder v: UInt32) -> Bool {
+        let a = UInt8((v >> 24) & 0xFF)
+        let b = UInt8((v >> 16) & 0xFF)
+        let c = UInt8((v >> 8) & 0xFF)
+        return a == 0 || a == 10 || a == 127 || a >= 224
+            || (a == 100 && (64...127).contains(b))
+            || (a == 169 && b == 254)
+            || (a == 172 && (16...31).contains(b))
+            || (a == 192 && b == 168)
+            || (a == 192 && b == 0 && (c == 0 || c == 2))
+            || (a == 198 && (b == 18 || b == 19))
+    }
+
+    private static func isBlockedIPv6(_ addr6: in6_addr) -> Bool {
+        let b = withUnsafeBytes(of: addr6) { Array($0) }
+        guard b.count == 16 else { return true }
+        let head10Zero = b[0..<10].allSatisfy { $0 == 0 }
+        if head10Zero && b[10] == 0 && b[11] == 0 { return true }
+        let tailV4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
+        if head10Zero && b[10] == 0xFF && b[11] == 0xFF { return isBlockedIPv4(hostOrder: tailV4) }
+        if b[0..<8].allSatisfy({ $0 == 0 }) && b[8] == 0xFF && b[9] == 0xFF && b[10] == 0 && b[11] == 0 { return isBlockedIPv4(hostOrder: tailV4) }
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B {
+            return (b[4] == 0x00 && b[5] == 0x01) || isBlockedIPv4(hostOrder: tailV4)
+        }
+        if b[0] == 0x20 && b[1] == 0x02 {
+            let v4 = (UInt32(b[2]) << 24) | (UInt32(b[3]) << 16) | (UInt32(b[4]) << 8) | UInt32(b[5])
+            if isBlockedIPv4(hostOrder: v4) { return true }
+        }
+        return (b[0] & 0xFE) == 0xFC || (b[0] == 0xFE && (b[1] & 0x80) == 0x80) || b[0] == 0xFF
     }
 }
 
@@ -77,11 +133,13 @@ public enum AztecWalletError: Error, LocalizedError, Equatable, Sendable {
 
 public struct AztecBrokerRequest: Codable, Equatable, Sendable {
     public static let allowedRoles: Set<String> = ["aztec_sync", "aztec_submit", "aztec_fpc", "aztec_l1_read", "aztec_l1_submit"]
+    public static let allowedMethods: Set<String> = ["GET", "POST"]
     public let type: String
     public let id: UInt64
     public let role, opId, method, url: String
-    public let headers: [String: String]
+    public let headers: [String: String]?
     public let bodyBase64: String?
+    public var resolvedHeaders: [String: String] { headers ?? [:] }
 }
 
 public struct AztecBrokerReply: Codable, Equatable, Sendable {
@@ -173,13 +231,23 @@ public struct AztecAck: Codable, Equatable, Sendable {
 
 public struct AztecTransport: Sendable {
     public typealias BrokerHandler = @Sendable (AztecBrokerRequest) async -> AztecBrokerReply
-    public let sendRequest: @Sendable (Data, @escaping BrokerHandler) async throws -> Data
+    public let sendRequest: @Sendable (Data, String, @escaping BrokerHandler) async throws -> Data
     public let stop: @Sendable () async -> Void
     public let isRunning: @Sendable () async -> Bool
-    public init(sendRequest: @escaping @Sendable (Data, @escaping BrokerHandler) async throws -> Data, stop: @escaping @Sendable () async -> Void = {}, isRunning: @escaping @Sendable () async -> Bool = { true }) {
+    public init(sendRequest: @escaping @Sendable (Data, String, @escaping BrokerHandler) async throws -> Data, stop: @escaping @Sendable () async -> Void = {}, isRunning: @escaping @Sendable () async -> Bool = { true }) {
         self.sendRequest = sendRequest
         self.stop = stop
         self.isRunning = isRunning
+    }
+    static func prepareDataDirectories(_ dataDirectory: URL) throws(AztecWalletError) -> (data: URL, tmp: URL) {
+        let tmpDir = dataDirectory.appending(path: "tmp")
+        do {
+            try Places.makeOwnerOnly(dataDirectory)
+            try Places.makeOwnerOnly(tmpDir)
+        } catch {
+            throw .stopped
+        }
+        return (dataDirectory.resolvingSymlinksInPath().standardizedFileURL, tmpDir.resolvingSymlinksInPath().standardizedFileURL)
     }
     public static func sandboxPolicy(dataDirectory: URL) throws(AztecWalletError) -> String {
         let canonical = dataDirectory.resolvingSymlinksInPath().standardizedFileURL.path
@@ -189,53 +257,116 @@ public struct AztecTransport: Sendable {
     }
     public static func sandboxed(binaryURL: URL, expectedSHA256: String, dataDirectory: URL) throws(AztecWalletError) -> Self {
         do { try SandboxedZcashTransport.verifyBinaryPin(at: binaryURL, expectedSHA256: expectedSHA256) } catch { throw .pinVerificationFailed(error.localizedDescription) }
-        let policy = try sandboxPolicy(dataDirectory: dataDirectory)
-        let env = ["HOME": dataDirectory.path, "TMPDIR": dataDirectory.appending(path: "tmp").path, "CLOAK_AZTEC_DATA_DIR": dataDirectory.path]
+        let dirs = try prepareDataDirectories(dataDirectory)
+        let policy = try sandboxPolicy(dataDirectory: dirs.data)
+        let env = ["HOME": dirs.data.path, "TMPDIR": dirs.tmp.path, "CLOAK_AZTEC_DATA_DIR": dirs.data.path]
         let spawned: SandboxedWalletProcess.Spawned
         do { spawned = try SandboxedWalletProcess.spawn(binaryPath: binaryURL.path, policy: policy, env: env) } catch { throw .stopped }
-        let pipe = PipeActor(spawned: spawned)
-        return Self(sendRequest: { try await pipe.exchange($0, broker: $1) }, stop: { await pipe.stop() }, isRunning: { await pipe.running })
+        let pipe = try PipeActor(spawned: spawned)
+        return Self(sendRequest: { try await pipe.exchange($0, opId: $1, broker: $2) }, stop: { await pipe.stop() }, isRunning: { await pipe.running })
     }
-    private struct OwnedHandle: @unchecked Sendable { let raw: FileHandle }
+    private struct OwnedReaderHandles: @unchecked Sendable {
+        let stdout: FileHandle
+        let wakeRead: FileHandle
+    }
+    private final class PipeResources: @unchecked Sendable {
+        let process: Process
+        let stdin: FileHandle
+        let wakeWrite: FileHandle
+        let streamCont: AsyncStream<Data>.Continuation
+        private let closed = OSAllocatedUnfairLock(initialState: false)
+        init(process: Process, stdin: FileHandle, wakeWrite: FileHandle, streamCont: AsyncStream<Data>.Continuation) {
+            self.process = process
+            self.stdin = stdin
+            self.wakeWrite = wakeWrite
+            self.streamCont = streamCont
+        }
+        var isRunning: Bool { !closed.withLock { $0 } && process.isRunning }
+        func terminate() {
+            let first = closed.withLock { c -> Bool in
+                if c { return false }
+                c = true
+                return true
+            }
+            guard first else { return }
+            var byte: UInt8 = 1
+            _ = Darwin.write(wakeWrite.fileDescriptor, &byte, 1)
+            try? wakeWrite.close()
+            try? stdin.close()
+            if process.isRunning { process.terminate() }
+            streamCont.finish()
+        }
+        deinit { terminate() }
+    }
     private actor PipeActor {
-        private let process: Process
-        private let stdinHandle: FileHandle
-        private let readerTask: Task<Void, Never>
+        private let resources: PipeResources
         private var linesIter: AsyncStream<Data>.AsyncIterator
-        private var closed = false
         private var busy = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
-        init(spawned: SandboxedWalletProcess.Spawned) {
+        init(spawned: SandboxedWalletProcess.Spawned) throws(AztecWalletError) {
+            let wake = Pipe()
+            guard fcntl(wake.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+                try? spawned.stdin.close()
+                try? spawned.stdout.close()
+                if spawned.process.isRunning { spawned.process.terminate() }
+                throw .stopped
+            }
             let (stream, cont) = AsyncStream<Data>.makeStream()
-            let out = OwnedHandle(raw: spawned.stdout)
-            self.process = spawned.process
-            self.stdinHandle = spawned.stdin
+            self.resources = PipeResources(process: spawned.process, stdin: spawned.stdin, wakeWrite: wake.fileHandleForWriting, streamCont: cont)
             self.linesIter = stream.makeAsyncIterator()
-            self.readerTask = Task.detached(priority: .userInitiated) {
-                defer { try? out.raw.close() }
-                var iter = out.raw.bytes.makeAsyncIterator()
-                var buf = Data()
-                while let b = try? await iter.next() {
-                    if b == 0x0A {
-                        cont.yield(buf)
-                        Places.zeroize(&buf)
-                        buf = Data()
-                    } else {
-                        guard buf.count < 16 << 20 else { break }
-                        buf.append(b)
+            let handles = OwnedReaderHandles(stdout: spawned.stdout, wakeRead: wake.fileHandleForReading)
+            DispatchQueue(label: "sh.regents.cloak.aztec.transport.io").async {
+                var readBuf = [UInt8](repeating: 0, count: 65_536)
+                var lineBuf = Data()
+                defer {
+                    Places.zeroize(&lineBuf)
+                    Places.zeroize(&readBuf)
+                    try? handles.stdout.close()
+                    try? handles.wakeRead.close()
+                    cont.finish()
+                }
+                let outFD = handles.stdout.fileDescriptor
+                let wakeFD = handles.wakeRead.fileDescriptor
+                while true {
+                    var pfds = [
+                        pollfd(fd: outFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
+                        pollfd(fd: wakeFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
+                    ]
+                    let pr = Darwin.poll(&pfds, 2, -1)
+                    if pr < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if pfds[1].revents != 0 { break }
+                    if (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                        let n = Darwin.read(outFD, &readBuf, readBuf.count)
+                        if n > 0 {
+                            lineBuf.append(contentsOf: readBuf[0..<n])
+                            readBuf.withUnsafeMutableBytes { raw in
+                                if let base = raw.baseAddress { _ = Darwin.memset_s(base, raw.count, 0, n) }
+                            }
+                            if lineBuf.count > 16 << 20 { break }
+                            while let nl = lineBuf.firstIndex(of: 0x0A) {
+                                let count = lineBuf.distance(from: lineBuf.startIndex, to: nl)
+                                let line = Data(lineBuf[lineBuf.startIndex..<nl])
+                                lineBuf.withUnsafeMutableBytes { raw in
+                                    if let base = raw.baseAddress { _ = Darwin.memset_s(base, raw.count, 0, count + 1) }
+                                }
+                                lineBuf.removeFirst(count + 1)
+                                if lineBuf.isEmpty { lineBuf = Data() }
+                                cont.yield(line)
+                            }
+                        } else if n == 0 || errno != EINTR {
+                            break
+                        }
                     }
                 }
-                Places.zeroize(&buf)
-                cont.finish()
             }
         }
-        var running: Bool { !closed && process.isRunning }
+        deinit { resources.terminate() }
+        var running: Bool { resources.isRunning }
         func stop() {
-            guard !closed else { return }
-            closed = true
-            try? stdinHandle.close()
-            if process.isRunning { process.terminate() }
-            readerTask.cancel()
+            resources.terminate()
             waiters.forEach { $0.resume() }
             waiters.removeAll()
         }
@@ -244,28 +375,35 @@ public struct AztecTransport: Sendable {
             payload.append(0x0A)
             defer { Places.zeroize(&payload) }
             guard running else { throw AztecWalletError.stopped }
-            do { try stdinHandle.write(contentsOf: payload) } catch {
+            do { try resources.stdin.write(contentsOf: payload) } catch {
                 stop()
                 throw AztecWalletError.stopped
             }
         }
-        func exchange(_ line: Data, broker: @escaping BrokerHandler) async throws -> Data {
+        func exchange(_ line: Data, opId: String, broker: @escaping BrokerHandler) async throws -> Data {
             if busy { await withCheckedContinuation { waiters.append($0) } }
             busy = true
             defer {
                 if !waiters.isEmpty { waiters.removeFirst().resume() } else { busy = false }
             }
+            try Task.checkCancellation()
             try writeLine(line)
             var iter = linesIter
             defer { linesIter = iter }
+            let res = resources
             while true {
-                guard var buf = await iter.next() else {
+                let nextLine: Data? = await withTaskCancellationHandler {
+                    await iter.next()
+                } onCancel: {
+                    res.terminate()
+                }
+                guard var buf = nextLine else {
                     stop()
-                    throw AztecWalletError.stopped
+                    throw Task.isCancelled ? CancellationError() : AztecWalletError.stopped
                 }
                 if let req = try? JSONDecoder().decode(AztecBrokerRequest.self, from: buf), req.type == "broker_http" {
                     Places.zeroize(&buf)
-                    let reply = AztecBrokerRequest.allowedRoles.contains(req.role) ? await broker(req) : .failure(id: req.id, code: "disallowed_role", message: "Unknown broker role.")
+                    let reply = AztecBrokerPolicy.rejectDisallowedRequest(req, activeOpId: opId) ?? await broker(req)
                     var enc = try JSONEncoder().encode(reply)
                     defer { Places.zeroize(&enc) }
                     try writeLine(enc)
@@ -283,13 +421,14 @@ public actor AztecWalletEngine {
     private let transport: AztecTransport
     private let broker: AztecTransport.BrokerHandler
     private let beforeProving: (@Sendable () async -> Void)?
-    private var approvalHmacKey: Data
+    private let approvalHmacKey: OSAllocatedUnfairLock<Data>
+    private var stopped = false
     public let network: AztecNetwork
     public private(set) var walletId, routeEpoch: String
     public private(set) var sessionGeneration: UInt64
     public init(transport: AztecTransport, network: AztecNetwork, walletId: String = "default", sessionGeneration: UInt64 = 1, routeEpoch: String = UUID().uuidString, broker: @escaping AztecTransport.BrokerHandler, beforeProving: (@Sendable () async -> Void)? = nil) throws(AztecWalletError) {
         if network == .mainnet && !AztecNetwork.isMainnetEnabled { throw .mainnetDisabled }
-        self.approvalHmacKey = try aztecRandomKey32()
+        self.approvalHmacKey = OSAllocatedUnfairLock(initialState: try aztecRandomKey32())
         self.transport = transport
         self.network = network
         self.walletId = walletId
@@ -298,10 +437,22 @@ public actor AztecWalletEngine {
         self.broker = broker
         self.beforeProving = beforeProving
     }
-    public var approvalKeyHex: String { aztecHex(approvalHmacKey) }
-    public var isRunning: Bool { get async { await transport.isRunning() } }
+    deinit {
+        approvalHmacKey.withLock { key in
+            Places.zeroize(&key)
+            key = Data()
+        }
+    }
+    var approvalKeyHex: String {
+        approvalHmacKey.withLock { aztecHex($0) }
+    }
+    public var isRunning: Bool { get async { !stopped && (await transport.isRunning()) } }
     public func stop() async {
-        Places.zeroize(&approvalHmacKey)
+        stopped = true
+        approvalHmacKey.withLock { key in
+            Places.zeroize(&key)
+            key = Data()
+        }
         await transport.stop()
     }
     private struct RPCReq<P: Encodable>: Encodable {
@@ -320,11 +471,12 @@ public actor AztecWalletEngine {
         let error: RPCErr?
     }
     public func call<P: Encodable, R: Decodable>(_ op: AztecRPCOp, params: P) async throws -> R {
+        guard !stopped else { throw AztecWalletError.stopped }
         if op == .SignAndPersist, let beforeProving { await beforeProving() }
         let opId = UUID().uuidString
         var reqBytes = try JSONEncoder().encode(RPCReq(schemaVersion: Self.schemaVersion, opId: opId, walletId: walletId, network: network.rawValue, routeEpoch: routeEpoch, op: op.rawValue, sessionGeneration: sessionGeneration, params: params))
         defer { Places.zeroize(&reqBytes) }
-        var reply = try await transport.sendRequest(reqBytes, broker)
+        var reply = try await transport.sendRequest(reqBytes, opId, broker)
         defer { Places.zeroize(&reply) }
         let decoded = try JSONDecoder().decode(RPCRes<R>.self, from: reply)
         guard decoded.schemaVersion == Self.schemaVersion, decoded.opId == opId else { throw AztecWalletError.unreadable }
@@ -333,16 +485,23 @@ public actor AztecWalletEngine {
         throw AztecWalletError.unreadable
     }
     public func openOrCreate(create: Bool, dbPath: String, dbKeyHex: String) async throws -> AztecAccountSummary {
+        guard !stopped else { throw AztecWalletError.stopped }
+        let keyHex = approvalKeyHex
+        guard keyHex.count == 64 else { throw AztecWalletError.stopped }
         struct Params: Encodable { let dbPath, dbKeyHex, approvalKeyHex: String }
-        let res: AztecAccountSummary = try await call(create ? .CreateAccount : .OpenAccount, params: Params(dbPath: dbPath, dbKeyHex: dbKeyHex, approvalKeyHex: approvalKeyHex))
+        let res: AztecAccountSummary = try await call(create ? .CreateAccount : .OpenAccount, params: Params(dbPath: dbPath, dbKeyHex: dbKeyHex, approvalKeyHex: keyHex))
         walletId = res.walletId
         if let gen = res.sessionGeneration { sessionGeneration = gen }
         return res
     }
     public func authorizeAndSign(reviewId: String, proposalDigest: String, ttlSeconds: Int64 = 120) async throws -> AztecSignedResult {
+        guard !stopped else { throw AztecWalletError.stopped }
+        var keyCopy = approvalHmacKey.withLock { $0 }
+        defer { Places.zeroize(&keyCopy) }
+        guard keyCopy.count == 32 else { throw AztecWalletError.stopped }
         struct AuthP: Encodable { let reviewId, approvalToken: String }
         struct SignP: Encodable { let reviewId: String }
-        let token = AztecApprovalToken.compute(hmacKey: approvalHmacKey, reviewId: reviewId, proposalDigest: proposalDigest, expiresAt: Int64(Date().timeIntervalSince1970) + ttlSeconds)
+        let token = AztecApprovalToken.compute(hmacKey: keyCopy, reviewId: reviewId, proposalDigest: proposalDigest, expiresAt: Int64(Date().timeIntervalSince1970) + ttlSeconds)
         let auth: AztecAck = try await call(.AuthorizePayment, params: AuthP(reviewId: reviewId, approvalToken: token))
         guard auth.authorized == true else { throw AztecWalletError.worker(code: "authorization_failed", message: "Authorization rejected by Aztec helper.") }
         return try await call(.SignAndPersist, params: SignP(reviewId: reviewId))
