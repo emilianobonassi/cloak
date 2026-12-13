@@ -135,7 +135,7 @@ export default function LocalWorkspaceView({
 
       <Suspense fallback={null}>
         {page === "models" && <LocalModelsView embedded state={state} localServers={localServers} onRefreshServers={refreshServers} onStateUpdated={onStateUpdated} onOpenLocalChat={onOpenLocalChat} onAnnounce={onAnnounce} />}
-        {page === "websites" && <WebsitesView localModel={state.defaultModel} />}
+        {page === "websites" && <WebsitesView localModel={state.defaultModel} localServerUrl={state.localServerUrl} />}
         {page === "voice" && <WindowsWorkspaceTools platform={state.platform} folders={folders} onOpenInChat={onOpenInChat} />}
         {page === "inbox" && <PrivateInboxPanel folders={folders} onPromoted={() => void refreshFolders()} onAnnounce={notify} />}
         {page === "aiProfile" && <AiProfilePanel onAnnounce={notify} />}

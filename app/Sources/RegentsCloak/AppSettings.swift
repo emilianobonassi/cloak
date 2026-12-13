@@ -538,9 +538,10 @@ final class AppSettings {
         }
     }
     var doorPrivacyPolicy: PrivacyShieldPolicy { Self.doorPrivacyPolicy(in: defaults) }
+    func doorPrivacyPolicy(includeActiveProject: Bool) -> PrivacyShieldPolicy { Self.doorPrivacyPolicy(forProjectID: nil, includeActiveProject: includeActiveProject, in: defaults).policy }
     nonisolated static func doorPrivacyPolicy(in defaults: UserDefaults) -> PrivacyShieldPolicy { doorPrivacyPolicy(forProjectID: nil, in: defaults).policy }
-    nonisolated static func doorPrivacyPolicy(forProjectID projectID: UUID?, in defaults: UserDefaults) -> (policy: PrivacyShieldPolicy, projectName: String?) {
-        let selectedProject = projectID.flatMap { id in projectProfiles(in: defaults).first { $0.id == id } } ?? activeProjectProfile(in: defaults)
+    nonisolated static func doorPrivacyPolicy(forProjectID projectID: UUID?, includeActiveProject: Bool = true, in defaults: UserDefaults) -> (policy: PrivacyShieldPolicy, projectName: String?) {
+        let selectedProject = projectID.flatMap { id in projectProfiles(in: defaults).first { $0.id == id } } ?? (includeActiveProject ? activeProjectProfile(in: defaults) : nil)
         let rawTerms = ProjectProfileResolver.mergedPrivateTermsRaw(active: selectedProject, globalTermsRaw: defaults.string(forKey: Key.doorPrivateTerms.rawValue) ?? "")
         let policy = PrivacyShieldPolicy(
             blockSecrets: doorBlockSecrets(in: defaults), maskEntities: doorMaskEntities(in: defaults),

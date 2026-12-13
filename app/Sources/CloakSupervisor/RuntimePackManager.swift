@@ -225,6 +225,7 @@ public final class RuntimePackManager {
                     Task { @MainActor in guard let self, self.versions[id] == token, case .downloading(let current, _) = self.states[id], done >= current else { return }; self.states[id] = .downloading(bytesDone: done, totalBytes: total) }
                 }
                 try Task.checkCancellation()
+                guard versions[id] == token else { throw CancellationError() }
                 states[id] = .extracting
                 let staging = layout.runtimes.appending(path: ".staging-\(token)")
                 var keepBackup = false
@@ -232,6 +233,7 @@ public final class RuntimePackManager {
                 let bytes = try await Self.extract(pack: pack, pins: pins, archiveURL: partURL, staging: staging)
                 // No suspension between the last cancellable point, publication and Installed.
                 try Task.checkCancellation()
+                guard versions[id] == token else { throw CancellationError() }
                 try publish(pack, pins: pins, staging: staging, keepBackup: &keepBackup)
                 states[id] = .installed(bytesOnDisk: bytes)
                 try? FileManager.default.removeItem(at: partURL)
@@ -239,7 +241,7 @@ public final class RuntimePackManager {
             } catch {
                 try Task.checkCancellation()
                 let failure = error as? Failure ?? Failure(.partMissing, "\(id.rawValue): \(error.localizedDescription)")
-                states[id] = .failed(failure.detail)
+                if versions[id] == token { states[id] = .failed(failure.detail) }
                 logger.error("runtime pack \(id.rawValue, privacy: .public) failed: \(failure.detail, privacy: .public)")
                 throw failure
             }

@@ -381,6 +381,11 @@ private struct UpdatesSection: View {
                             Button("Install Update") { updates.installAvailableUpdate() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             SymbolButton("Check Again", symbol: "arrow.clockwise") { updates.checkInline() }.overhanging()
                         }
+                    case .error:
+                        Button("Try Again") { updates.checkInline() }
+                            .controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()).fixedSize()
+                            .disabled(disabledReason != nil)
+                            .tip(disabledReason ?? "Retry checking for signed Cloak updates.")
                     default:
                         Button("Check Now") { updates.checkInline() }
                             .controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()).fixedSize()

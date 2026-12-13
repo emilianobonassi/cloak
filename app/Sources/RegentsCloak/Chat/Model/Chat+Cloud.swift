@@ -12,7 +12,8 @@ extension Chat {
         commitMap: Bool
     ) -> Result<(wire: Conversation, map: RedactionMap, prepared: PreparedCloudRequest), SendStop.Reason> {
         let mode = kind(of: conversation)
-        var policy = settings.doorPrivacyPolicy
+        let isolated = conversation.taskmarketTitle != nil
+        var policy = settings.doorPrivacyPolicy(includeActiveProject: !isolated)
         if allowDegradedNeural { policy.neuralPIIFailurePolicy = .allowDegradedRegexOnly }
 
         var workingMap = privacyMaps[conversation.id] ?? RedactionMap()
@@ -92,7 +93,9 @@ extension Chat {
 
         let localExclusionNote = (conversation.continuedFromTitle.flatMap { $0.isEmpty ? nil : $0 }).map {
             "Linked continuation from local chat “\($0)”. Local files, AI Profile, USER.md, MEMORY.md, approved folders, and earlier local turns were not copied."
-        } ?? "Local files, AI Profile, USER.md, MEMORY.md, and approved folders are not included."
+        } ?? (isolated
+            ? "Taskmarket brief isolated: local files, project profile, AI Profile, USER.md, MEMORY.md, and approved folders are not included."
+            : "Local files, AI Profile, USER.md, MEMORY.md, and approved folders are not included.")
 
         let prepared = PreparedCloudRequest(
             conversationID: conversation.id,
@@ -107,7 +110,7 @@ extension Chat {
             replacementCount: max(maskedCount, replacements.count),
             includedContext: CloudIncludedContext(
                 priorTurnCount: priorTurnCount,
-                projectName: settings.activeProjectProfile?.name,
+                projectName: isolated ? nil : settings.activeProjectProfile?.name,
                 privateTermsCount: policy.privateTerms.count,
                 localContextExcludedNote: localExclusionNote),
             spending: spending,

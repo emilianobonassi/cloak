@@ -66,7 +66,7 @@ extension AppDelegate {
     func openLocalChatWithDraft(_ draft: String) { openNewChat(mode: .llama); conversations.compose(draft); showMain(sphere: .chat) }
     func openTaskmarketDraft(_ conversation: Conversation) {
         let chat = conversations
-        if chat.selection == nil && !Chat.isBlank(chat.draft) { chat.newConversation() }
+        if chat.selection == nil && (!Chat.isBlank(chat.draft) || !chat.localAttachments.isEmpty) { chat.newConversation() }
         chat.conversations.insert(conversation, at: 0)
         // A late preparation must not interrupt another editor or cancel a file read.
         if mainSelection.sphere == .localWork && mainSelection.localWorkTab == .taskmarket &&

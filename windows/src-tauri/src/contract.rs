@@ -143,6 +143,7 @@ pub_dtos! {
         turn_id: uuid::Uuid, chat_id: String, route: DoorRoute, model: String, prompt: String, wording: TurnWording, history: Vec<ChatHistoryMessage>,
         attachments: Vec<ChatAttachment>, #[serde(default)] allow_scrub_and_send: bool, #[serde(default)] allow_degraded_neural: bool,
         use_rag: bool, #[serde(default)] continued: bool, #[serde(default)] reviewed: Option<String>, #[serde(default)] pays: Option<VenicePays>,
+        #[serde(default)] local_server_url: Option<String>, #[serde(default)] omit_local_context: bool,
     }
     struct ReviewMessageDto { role: ChatRole, content: String }
     struct NearSignedDto { completion: String, algorithm: String, signer_key: String, request_hash: String, response_hash: String }

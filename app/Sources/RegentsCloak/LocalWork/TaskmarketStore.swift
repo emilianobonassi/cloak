@@ -32,6 +32,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     private var browseRequest: UUID?
     private var highlightRequest: UUID?
     private var detailRequest: UUID?
+    private var workRequest: UUID?
     var loadingBrowse: Bool { browseRequest != nil }
     var loadingHighlighted: Bool { highlightRequest != nil }
     var loadingDetail: Bool { detailRequest != nil }
@@ -309,7 +310,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     // The synchronous bridge may finish after the view or its network has changed.
     func invalidateEarnReads() {
-        browseRequest = nil; highlightRequest = nil; cancelBrief()
+        browseRequest = nil; highlightRequest = nil; workRequest = nil; cancelBrief()
     }
     nonisolated private static func recommendation(for json: String, in dir: String, ram: UInt64, installed: [String]) -> TMModelRec? {
         struct Request: Encodable { let dataDir: String; let rawTask: CloakFFIRawValue; let hostRamGib: UInt64; let installedModels: [String] }
@@ -373,11 +374,13 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     /// Reads a task from its Taskmarket page link, through the API serving that page (it may be on another network).
     func inspectTaskLink(_ link: String) async { await inspect(link, isLink: true) }
     private func inspect(_ value: String, isLink: Bool) async {
-        let expectedID = isLink ? URLComponents(string: value)?.path.split(separator: "/").last.map(String.init) : value
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedID = isLink ? URLComponents(string: trimmed)?.path.split(separator: "/").last.map(String.init) : trimmed
         let dir = dataDir, ram = hostRamGiB, installed = installedModelIDs
-        let brief = await readBrief(value, isLink: isLink) { data -> TMInspectState in
+        let brief = await readBrief(trimmed, isLink: isLink) { data -> TMInspectState in
             let detail = try JSONDecoder().decode(TMRichTaskDetail.self, from: data)
-            if detail.id == "unknown" || detail.id != expectedID || detail.description.isEmpty {
+            let matchesID = expectedID.map { detail.id == $0 || detail.summary.referenceCode == $0 } ?? false
+            if detail.id == "unknown" || !matchesID || detail.description.isEmpty {
                 throw CloakFFIError(code: "missing_brief", message: "Couldn’t confirm the task brief. Check the full link or refresh the list.")
             }
             let pretty = (try? JSONSerialization.jsonObject(with: data)).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys]) }.flatMap { String(data: $0, encoding: .utf8) } ?? String(decoding: data, as: UTF8.self)
@@ -385,7 +388,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             return TMInspectState(detail: detail, rawJSON: pretty, recommendation: rec)
         }
         guard let brief else { return }
-        if isLink, brief.detail.summary.chainId == activeChainID, browseSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == value {
+        if isLink, brief.detail.summary.chainId == activeChainID, browseSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
             browseSearchQuery = submittedQuery
         }
         activeSheet = .inspector(brief)
@@ -424,6 +427,14 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
 
     func startWork(taskID: String, rawJSON: String?, tool: DetectedCodingTool?) async {
         notice = nil
+        if tool == nil, AppDelegate.current?.conversations.isOpen != true {
+            errorText = "Open Chat to draft this task locally, then try again."
+            return
+        }
+        guard let chainID = snap?.config.chainId else {
+            errorText = "Couldn’t confirm the active Taskmarket network. Refresh Taskmarket and try again."
+            return
+        }
         let json: String
         if let rawJSON {
             cancelBrief()
@@ -432,31 +443,37 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             guard let brief = await readBrief(taskID, decode: { String(decoding: $0, as: UTF8.self) }) else { return }
             json = brief
         }
-        let dir = dataDir, port = settings.doorPort, chainID = snap?.config.chainId
+        let dir = dataDir, port = settings.doorPort
         let request = UUID()
-        if tool == nil { detailRequest = request }
-        defer { if detailRequest == request { detailRequest = nil } }
+        workRequest = request
+        defer { if workRequest == request { workRequest = nil } }
         let highlighted = highlightedTasks.first { $0.id == taskID && $0.rawJSON == json }?.summary.briefSafety
         await runFFI { () -> (TMIsolatedWorkspace, PreparedWork) in
-            let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+            let jsonData = Data(json.utf8)
+            let root = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
             let task = root?["task"] as? [String: Any] ?? root
             let id = (task?["id"] ?? task?["taskId"] ?? task?["task_id"]) as? String
+            let refCode = (task?["referenceCode"] ?? task?["reference_code"]) as? String
             let description = (task?["description"] ?? task?["prompt"] ?? task?["brief"]) as? String
             let network = task?["chainId"] ?? task?["chain_id"]
             let taskChain = network as? UInt64 ?? (network as? String).flatMap(UInt64.init)
-            guard let task, taskID != "unknown", id == taskID, let description, TaskmarketHelpers.nonEmpty(description) != nil,
-                  let chainID, taskChain == chainID else {
+            guard let task, taskID != "unknown", (id == taskID || refCode == taskID), let description, TaskmarketHelpers.nonEmpty(description) != nil,
+                  taskChain == nil || taskChain == chainID else {
                 throw CloakFFIError(code: "wrong_brief", message: "Couldn’t confirm this task on the active network. Refresh the list or check the link.")
+            }
+            let preparedDraft: Conversation?
+            if tool == nil {
+                struct Review: Decodable { let briefSafety: TMBriefSafety }
+                let safety = highlighted ?? (try? JSONDecoder().decode(Review.self, from: jsonData).briefSafety) ?? TMBriefSafety(flagged: false, riskLevel: "low", reasons: [])
+                preparedDraft = try TaskmarketHelpers.chatDraft(task, id: taskID, chainID: chainID, description: description, safety: safety)
+            } else {
+                preparedDraft = nil
             }
             struct Request: Encodable { let dataDir: String; let rawTask: CloakFFIRawValue }
             let request = Request(dataDir: dir, rawTask: CloakFFIRawValue(json))
             let ws: TMIsolatedWorkspace = try CloakFFI.invoke("taskmarket.create_isolated_workspace", params: request)
-            guard let tool else {
-                struct Review: Decodable { let briefSafety: TMBriefSafety }
-                let safety = try highlighted ?? JSONDecoder().decode(Review.self, from: Data(json.utf8)).briefSafety
-                let draft = try TaskmarketHelpers.chatDraft(task, id: taskID, chainID: chainID, description: description, safety: safety)
-                return (ws, .chat(draft))
-            }
+            if let draft = preparedDraft { return (ws, .chat(draft)) }
+            guard let tool else { throw CloakFFIError(code: "wrong_brief", message: "Couldn’t prepare this Taskmarket draft.") }
             do {
                 let plan = try CloakFFI.buildHarnessLaunchPlan(toolID: tool.id, toolName: tool.name, toolPath: tool.path, workspacePath: ws.workspacePath, promptSeed: ws.promptSeed, taskID: ws.taskId, doorPort: port)
                 return (ws, .harness(tool, plan))
@@ -464,7 +481,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
                 throw CloakFFIError(code: "launch_plan_failed", message: "Couldn’t prepare the launch for \(tool.name). Open TASK_BRIEF.md in the prepared workspace.\n\(ws.workspacePath)")
             }
         } onSuccess: { ws, prepared in
-            if tool == nil && (detailRequest != request || activeChainID != chainID) { return }
+            if workRequest != request || activeChainID != chainID { return }
             registerMarginBudgetIfKnown(taskID: ws.taskId, harnessID: tool?.id ?? "cloak-chat")
             switch prepared {
             case .chat(let conversation):

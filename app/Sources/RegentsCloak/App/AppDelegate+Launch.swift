@@ -290,9 +290,9 @@ extension AppDelegate {
                     struct SReq: Encodable { let dataDir, securityProfile: String; let offlineSessionEnforced: Bool }
                     struct Ignored: Decodable {}
                     do { let _: Ignored = try CloakFFI.invoke("models.sync_policy", params: MReq(securityProfile: pair.profileRaw, offlineSessionEnforced: pair.offline)) }
-                    catch { logger.error("Could not apply model download settings") }
+                    catch { logger.error("Could not apply model download settings: \(String(describing: error), privacy: .public)") }
                     do { let _: Ignored = try CloakFFI.invoke("models.share_sync_policy", params: SReq(dataDir: dir, securityProfile: pair.profileRaw, offlineSessionEnforced: pair.offline)) }
-                    catch { logger.error("Could not apply model sharing settings") }
+                    catch { logger.error("Could not apply model sharing settings: \(String(describing: error), privacy: .public)") }
                 }.value
             }
         }

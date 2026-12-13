@@ -104,8 +104,12 @@ extension Chat {
         selection = id
     }
 
+    func hasUnsentDraft(_ conversation: Conversation) -> Bool {
+        suspendedDrafts[conversation.id] != nil || (conversation.id == selection && (!Self.isBlank(draft) || !localAttachments.isEmpty))
+    }
+
     func isReusable(_ conversation: Conversation) -> Bool {
-        conversation.turns.isEmpty && conversation.taskmarketTitle == nil && suspendedDrafts[conversation.id] == nil &&
+        conversation.turns.isEmpty && conversation.taskmarketTitle == nil && !hasUnsentDraft(conversation) &&
             conversation.id != rewording?.conversation && conversation.id != autoStarting?.conversation &&
             conversation.id != waitingQuestion?.conversation
     }
@@ -132,7 +136,8 @@ extension Chat {
     func requestDeleteSelected(conversationID: UUID? = nil, inPopout: Bool = false) {
         guard let id = conversationID ?? selection else { return }
         if unreadable.contains(id) { pendingDelete = PendingDelete(id: id, unreadable: true, inPopout: inPopout); return }
-        guard let target = conversations.first(where: { $0.id == id }), !target.turns.isEmpty || target.taskmarketTitle != nil else { return }
+        guard let target = conversations.first(where: { $0.id == id }),
+              !target.turns.isEmpty || target.taskmarketTitle != nil || hasUnsentDraft(target) else { return }
         pendingDelete = PendingDelete(id: id, unreadable: false, inPopout: inPopout)
     }
     func confirmPendingDelete() { guard let t = pendingDelete else { return }; pendingDelete = nil; if t.unreadable { deleteUnreadable(t.id) } else { delete(t.id) } }
@@ -179,6 +184,7 @@ extension Chat {
         problem = nil
         AppDelegate.current?.handleConversationDeleted(id)
         if selection == id {
+            draft = ""; localAttachments = []
             if removedIndex < conversations.count, !conversations[removedIndex].turns.isEmpty {
                 selection = conversations[removedIndex].id
             } else if let above = conversations[..<min(removedIndex, conversations.count)].last(where: { !$0.turns.isEmpty }) {

@@ -4,10 +4,10 @@ import Network
 enum IMDConnection: Equatable {
     case hidden, blocked(String), needsTor, tor(String), direct
 
-    static func route(visible: Bool, offline: Bool, allowed: Bool, requireTor: Bool, socket: String?) -> Self {
+    static func route(visible: Bool, offline: Bool, allowed: Bool, requireTor: Bool, socket: String?, service: String = "IMD") -> Self {
         if !visible { return .hidden }
-        if offline { return .blocked("Offline Session is on. IMD reads are paused.") }
-        if !allowed { return .blocked("Public IMD reads require All modes in Settings → General → Connections.") }
+        if offline { return .blocked("Offline Session is on. \(service) reads are paused.") }
+        if !allowed { return .blocked("Public \(service) reads require All modes in Settings → General → Connections.") }
         if !requireTor { return .direct }
         if let socket, !socket.isEmpty { return .tor(socket) }
         return .needsTor

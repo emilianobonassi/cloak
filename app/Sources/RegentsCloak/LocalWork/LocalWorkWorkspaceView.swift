@@ -42,7 +42,9 @@ struct LocalWorkWorkspaceView: View {
                     #endif
                 case .taskmarket: TaskmarketView(settings: settings, supervisor: supervisor)
                 case .poidh:
-                    PoidhWorkspaceView(settings: settings, isVisible: isVisible, chatAvailable: chatAvailable) { id, brief in
+                    let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
+                        allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
+                    PoidhWorkspaceView(connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
                         let label = "POIDH \(id.label)"
                         if brief == nil {
                             selection.openChat(returnTo: .init(sphere: .localWork, label: label))

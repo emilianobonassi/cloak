@@ -1,5 +1,62 @@
 import Foundation
 import Observation
+import Synchronization
+
+private final class BoundedJSONDelegate: NSObject, URLSessionDataDelegate, Sendable {
+    private let limit: Int
+    private let missingOn404: Bool
+    private let state: Mutex<(data: Data, continuation: CheckedContinuation<Data, any Error>?)>
+
+    init(limit: Int, missingOn404: Bool, continuation: CheckedContinuation<Data, any Error>) {
+        self.limit = limit; self.missingOn404 = missingOn404
+        self.state = Mutex((Data(), continuation))
+    }
+
+    func finish(_ result: Result<Data, any Error>) {
+        let cont = state.withLock { s -> CheckedContinuation<Data, any Error>? in
+            defer { s.continuation = nil; s.data = Data() }
+            return s.continuation
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else { finish(.failure(PoidhError.unavailable)); completionHandler(.cancel); return }
+        if missingOn404 && http.statusCode == 404 { finish(.failure(PoidhError.missing)); completionHandler(.cancel); return }
+        guard http.statusCode == 200 else { finish(.failure(PoidhError.unavailable)); completionHandler(.cancel); return }
+        guard http.mimeType == "application/json" else { finish(.failure(PoidhError.invalid)); completionHandler(.cancel); return }
+        if response.expectedContentLength >= Int64(limit) { finish(.failure(PoidhError.oversized)); completionHandler(.cancel); return }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let exceeded = state.withLock { s -> Bool in
+            guard s.continuation != nil else { return false }
+            if s.data.count + chunk.count >= limit { return true }
+            s.data.append(chunk)
+            return false
+        }
+        if exceeded { dataTask.cancel(); finish(.failure(PoidhError.oversized)) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            finish(.failure((error as? URLError)?.code == .cancelled ? CancellationError() : error))
+        } else {
+            let done = state.withLock { s -> (Data, CheckedContinuation<Data, any Error>?) in
+                defer { s.continuation = nil; s.data = Data() }
+                return (s.data, s.continuation)
+            }
+            done.1?.resume(returning: done.0)
+        }
+    }
+}
 
 enum PoidhRead: Hashable, Sendable {
     case recent
@@ -21,26 +78,27 @@ enum PoidhRead: Hashable, Sendable {
         case detail(PoidhBounty)
     }
 
-    static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 20
-        return publicWorkSession(config)
-    }()
-
     @concurrent func fetch(using session: URLSession) async throws -> Response {
         try Task.checkCancellation()
         var request = URLRequest(url: url, timeoutInterval: 12)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (bytes, response) = try await session.bytes(for: request)
-        defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse else { throw PoidhError.unavailable }
-        if case .detail = self, http.statusCode == 404 { throw PoidhError.missing }
-        guard http.statusCode == 200 else { throw PoidhError.unavailable }
-        guard http.mimeType == "application/json" else { throw PoidhError.invalid }
-        var data = Data()
-        for try await byte in bytes {
-            if data.count >= 2_000_000 { throw PoidhError.oversized }
-            data.append(byte)
+        let isDetail: Bool = if case .detail = self { true } else { false }
+        let taskBox = Mutex<URLSessionDataTask?>(nil)
+        let data = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, any Error>) in
+                let delegate = BoundedJSONDelegate(limit: 2_000_000, missingOn404: isDetail, continuation: cont)
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                taskBox.withLock { $0 = task }
+                if Task.isCancelled {
+                    task.cancel()
+                    delegate.finish(.failure(CancellationError()))
+                    return
+                }
+                task.resume()
+            }
+        } onCancel: {
+            taskBox.withLock { $0 }?.cancel()
         }
         try Task.checkCancellation()
         let decoder = JSONDecoder()
@@ -99,9 +157,19 @@ final class PoidhStore {
     // A cached feed omits issuer corrections and can lag behind a cancellation.
     // Only an explicit detail read replaces an individual snapshot.
     private var details: [PoidhID: Result<PoidhBounty, PoidhError>] = [:]
+    private var connection: IMDConnection = .hidden
+    private var activeSession: URLSession?
     private(set) var removedPin: PoidhID?
     var pin: PoidhID? { didSet { removedPin = nil } }
     var focus: PoidhID?
+
+    func connect(_ next: IMDConnection) {
+        guard connection != next else { return }
+        connection = next
+        activeSession?.invalidateAndCancel()
+        activeSession = next.session(.ephemeral)
+        if activeSession == nil { request = nil }
+    }
 
     var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     var isLink: Bool { search.contains("://") }
@@ -120,10 +188,11 @@ final class PoidhStore {
         return [current]
     }
 
-    func load(_ read: PoidhRead, using session: URLSession = PoidhRead.session) async {
+    func load(_ read: PoidhRead, using session: URLSession? = nil) async {
         guard !Task.isCancelled, request == read else { return }
+        guard let resolved = session ?? activeSession else { request = nil; return }
         do {
-            let response = try await read.fetch(using: session)
+            let response = try await read.fetch(using: resolved)
             guard !Task.isCancelled, request == read else { return }
             failure = nil
             removedPin = nil
@@ -163,7 +232,6 @@ final class PoidhStore {
             if case .detail(let id) = read {
                 if reason == .unavailable, let index = page?.rows.firstIndex(where: { $0.id == id }) {
                     page?.rows[index].detailUnavailable = true
-                    if let snapshot = page?.rows[index] { details[id] = .success(snapshot) }
                 } else {
                     details[id] = .failure(reason)
                     page?.rows.removeAll { $0.id == id }

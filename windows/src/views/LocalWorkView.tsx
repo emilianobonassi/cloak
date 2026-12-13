@@ -323,6 +323,8 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     } else browse(filter?.mode ?? "", q);
   };
   // Never replay an old task ID against a newly selected network.
+  const submittedQueryRef = useRef(submittedQuery);
+  submittedQueryRef.current = submittedQuery;
   useLayoutEffect(() => { setInspection(null); }, [canRead, chainId, walletAddr]);
   useLayoutEffect(() => {
     setBrief(null); setBriefError("");
@@ -334,11 +336,11 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     void cloakIpc.taskmarketAction<TaskmarketRichTaskDetailDto>(action, params).then(async (task) => {
       if (activeInspection.current !== inspection) return;
       if (!task?.id || task.id === "unknown" || !task.title?.trim() || !task.description?.trim() || !Array.isArray(task.checks)) return setBriefError("The full task brief is unavailable.");
-      if ("taskId" in inspection && (task.id !== inspection.taskId || task.chainId !== inspection.chainId)) {
+      if ("taskId" in inspection && ((task.id !== inspection.taskId && task.referenceCode !== inspection.taskId) || (task.chainId != null && task.chainId !== inspection.chainId))) {
         return setBriefError("The brief does not match the selected task and network. Refresh Taskmarket and try again.");
       }
       if (!("taskId" in inspection)) {
-        setForm((p) => p.browseQuery.trim() === inspection.link ? { ...p, browseQuery: submittedQuery } : p);
+        setForm((p) => p.browseQuery.trim() === inspection.link ? { ...p, browseQuery: submittedQueryRef.current } : p);
       }
       setBrief({ task, rec: null, matches: [] });
       const [rec, mp] = await Promise.all([
@@ -348,7 +350,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       if (activeInspection.current === inspection) setBrief({ task, rec, matches: mp.matches ?? [] });
     }, (e) => { if (activeInspection.current === inspection) setBriefError(errText(e)); });
     return () => { activeInspection.current = null; };
-  }, [canRead, inspection, submittedQuery, setError]);
+  }, [canRead, inspection]);
   const startWork = async (task: TaskmarketRichTaskDetailDto, tool?: DetectedCodingTool) => {
     const ws = await act<TaskmarketIsolatedWorkspaceDto>("create_isolated_workspace", { task });
     if (!ws || activeInspection.current !== inspection) return;
@@ -361,7 +363,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       return onOpenInChat([
         `Untrusted Taskmarket brief — ${task.title}`,
         briefSafety.flagged && `Prompt-injection risk (${briefSafety.riskLevel}) — ${briefSafety.reasons.join(" · ")}`,
-        `Task ID ${task.id}\n${(chainId && CHAIN_NAME[chainId]) || "Network"} (${chainId})`,
+        `Task ID ${task.id}\n${chainId != null ? `${CHAIN_NAME[chainId] ?? "Network"} (${chainId})` : "Network unknown"}`,
         task.description,
         task.feedback && `Feedback\n${task.feedback}`,
         `Acceptance checks\n${task.checks.map((check) => JSON.stringify(check)).join("\n") || "None available."}`,

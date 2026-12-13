@@ -26,11 +26,11 @@ const stripHash = (href: string, base?: string) => { try { const u = new URL(hre
 const websiteUrl = (raw: string) => { const i = raw.trim(), u = new URL(/^[a-z][a-z\d+.-]*:/i.test(i) ? i : `https://${i}`); if (!u.hostname || !["http:", "https:"].includes(u.protocol) || u.username || u.password) throw new Error("Enter an http or https address without login details."); return u.href; };
 const cancelJob = (j: Job | null): Promise<void> => { if (!j) return Promise.resolve(); j.cancelled = true; return j.id ? rpc("control_website_import", { id: j.id, action: "cancel" }).then(() => undefined, () => undefined) : Promise.resolve(); };
 
-function PageQuestion({ model, page }: { model: string; page: Page }) {
+function PageQuestion({ model, localServerUrl, page }: { model: string; localServerUrl: string | null; page: Page }) {
   const [prompt, setPrompt] = useState(""), [answer, setAnswer] = useState(""), [failed, setFailed] = useState(false);
   const askAct = useAsyncAction(async () => {
     setAnswer(""); setFailed(false); await startAnswerModel();
-    const reply = await cloakIpc.sendChatTurn({ turnId: crypto.randomUUID(), chatId: crypto.randomUUID(), route: "local", model, useRag: false, history: [], attachments: [], prompt: `Answer the question using this saved page as reference material.\n\nQuestion: ${prompt.trim()}\n\nSaved page: ${page.title}\n${page.text}`, wording: { kind: "asWritten" } }, () => undefined);
+    const reply = await cloakIpc.sendChatTurn({ turnId: crypto.randomUUID(), chatId: crypto.randomUUID(), route: "local", model, localServerUrl, useRag: false, history: [], attachments: [], prompt: `Answer the question using this saved page as reference material.\n\nQuestion: ${prompt.trim()}\n\nSaved page: ${page.title}\n${page.text}`, wording: { kind: "asWritten" } }, () => undefined);
     if (reply.blocked) throw new Error(reply.blockReason || "The local model could not answer.");
     setAnswer(reply.reply); setFailed(reply.failure !== null);
   });
@@ -44,7 +44,7 @@ function PageQuestion({ model, page }: { model: string; page: Page }) {
   );
 }
 
-function Reader({ pages, localModel }: { pages: Page[]; localModel?: string }) {
+function Reader({ pages, localModel, localServerUrl }: { pages: Page[]; localModel?: string; localServerUrl: string | null }) {
   const [selection, select] = useState(0), safeIndex = selection >= 0 && selection < pages.length ? selection : 0, page = pages[safeIndex], heading = useRef<HTMLHeadingElement>(null);
   const linked = useMemo(() => {
     if (!page || pages.length < 2) return [];
@@ -62,12 +62,12 @@ function Reader({ pages, localModel }: { pages: Page[]; localModel?: string }) {
         {linked.length > 0 && <nav aria-label="Linked captured pages" className="mt-2 flex flex-wrap gap-1.5">{linked.map((i) => { const label = pages[i].title || pages[i].url; return <button key={i} type="button" title={label} className="cloak-btn-secondary max-w-full truncate text-[11.5px]" onClick={() => { select(i); requestAnimationFrame(() => heading.current?.focus()); }}>{label}</button>; })}</nav>}
         <div className="mt-3.5 text-[15px] leading-[1.65]"><AnswerText text={page.text} /></div>
       </article>
-      {localModel !== undefined && <PageQuestion key={safeIndex} model={localModel} page={page} />}
+      {localModel !== undefined && <PageQuestion key={safeIndex} model={localModel} localServerUrl={localServerUrl} page={page} />}
     </>
   );
 }
 
-export default function WebsitesView({ localModel }: { localModel: string }) {
+export default function WebsitesView({ localModel, localServerUrl }: { localModel: string; localServerUrl: string | null }) {
   const [entries, setEntries] = useState<Entry[]>([]), [loading, setLoading] = useState(true), [url, setUrl] = useState(""), [mode, setMode] = useState<Mode>("page"), [phase, setPhase] = useState<Phase>("idle");
   const [draft, setDraft] = useState<{ id: string; preview: Preview } | null>(null), [open, setOpen] = useState<{ entry: Entry; pages: Page[] } | null>(null), [removing, setRemoving] = useState(false), [notice, setNotice] = useState(""), [entryLimit, setEntryLimit] = useState(50);
   const job = useRef<Job | null>(null), importSeqRef = useRef(0), cancellingRef = useRef<Promise<void> | null>(null), mounted = useRef(false), title = useRef<HTMLHeadingElement>(null), field = useRef<HTMLInputElement>(null), native = isTauriRuntime(), op = useAsyncAction(async (fn: () => Promise<void>) => fn());
@@ -124,9 +124,9 @@ export default function WebsitesView({ localModel }: { localModel: string }) {
           <button className="cloak-btn-secondary" onClick={back} disabled={op.busy}>Discard preview</button>
         </div>
         {draft.preview.warnings.length > 0 && <details><summary>Import notes ({formatInt(draft.preview.warnings.length)})</summary><ul className="space-y-1 pt-1 [overflow-wrap:anywhere]">{draft.preview.warnings.map((w, i) => <li key={i} className="[overflow-wrap:anywhere]">{w}</li>)}</ul></details>}
-        <Reader pages={draft.preview.pages} />
+        <Reader pages={draft.preview.pages} localServerUrl={localServerUrl} />
       </>) : open ? (<>
-        <Reader pages={open.pages} localModel={localModel} />
+        <Reader pages={open.pages} localModel={localModel} localServerUrl={localServerUrl} />
         {removing ? <div className="flex flex-wrap items-center gap-2"><span>Remove this saved copy from this PC?</span><button className="cloak-btn-danger" disabled={op.busy} onClick={() => void op.run(async () => { await rpc("remove_website", { id: open.entry.id }); setEntries((l) => l.filter((s) => s.id !== open.entry.id)); back(); setNotice("Removed the saved copy from this PC."); })}>Remove copy</button><button className="cloak-btn-secondary" onClick={() => setRemoving(false)} disabled={op.busy}>Keep copy</button></div> : <button className="justify-self-start text-[13px] text-sec cursor-pointer hover:text-ink" onClick={() => setRemoving(true)}>Remove saved website</button>}
       </>) : (<>
         <SectionCard title="Import a website" className="p-5">

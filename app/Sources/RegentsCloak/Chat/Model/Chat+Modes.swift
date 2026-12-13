@@ -264,8 +264,7 @@ extension Chat {
     }
 
     func separatesModes(for conversation: Conversation) -> Bool {
-        !conversation.turns.isEmpty || conversation.isLocalTask ||
-            (conversation.taskmarketTitle != nil && conversation.id == selection && !localAttachments.isEmpty)
+        !conversation.turns.isEmpty || conversation.isLocalTask
     }
 
     func selectMode(_ mode: Kind, inPopout: Bool = false) {

@@ -172,7 +172,12 @@ extension Chat {
                     let txt = ((try? JSONSerialization.jsonObject(with: raw) as? [String: Any])?["choices"] as? [[String: Any]])?.first
                         .flatMap { ($0["message"] as? [String: Any])?["content"] as? String } ?? ""
                     result = txt.isEmpty ? .failure(.emptyAnswer) : .success(LocalAnswer(text: txt, thinking: active.partial))
-                } catch { result = .failure(.stopped) }
+                } catch is CancellationError {
+                    result = .failure(.stopped)
+                } catch {
+                    self.logger.error("external local server failed during cut-thinking: \(String(describing: error), privacy: .public)")
+                    result = .failure(.failed(.workerUnavailable))
+                }
             } else if let model = builtIn {
                 do throws(AnswerStop) {
                     let ans = try await self.supervisor.answer([.user(prompt)], with: model, lora: lora, reasoningEffort: .fast, onStage: { _ in }, onPartial: { [weak self] p in

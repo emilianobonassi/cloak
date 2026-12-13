@@ -82,5 +82,5 @@ const logos: Record<Provider, (props: SVGProps<SVGSVGElement>) => ReactElement> 
 };
 
 export function CloudProviderLogo({ id, className = "h-[18px] w-[18px]" }: { id: Provider; className?: string }) {
-  return logos[id]({ "aria-hidden": true, className });
+  return logos[id]?.({ "aria-hidden": true, className }) ?? null;
 }

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 @MainActor @Observable
 public final class ColonyWorker {
@@ -18,6 +19,7 @@ public final class ColonyWorker {
     }
 
     private static let savedPlan = "antseed.colony.plan", savedProcess = "antseed.colony.process"
+    private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "antseed")
     private let parts: AntseedMode.Parts
     private let defaults: UserDefaults?
     private var tool: Antseed.Tool?
@@ -65,6 +67,7 @@ public final class ColonyWorker {
             let found = try await Antseed.colonyTool(in: parts.colonyDirectories)
             if !Task.isCancelled { tool = found; installation = nil }
         } catch {
+            logger.error("colony tool check failed: \(String(describing: error), privacy: .public)")
             if !Task.isCancelled { tool = nil; installation = error }
         }
     }
@@ -111,7 +114,10 @@ public final class ColonyWorker {
                     }
                     if process == child { reap() }
                 }
-            } catch { fail("The worker could not start. Check its installation and model server.") }
+            } catch {
+                logger.error("colony worker start failed: \(String(describing: error), privacy: .public)")
+                fail("The worker could not start. Check its installation and model server.")
+            }
         }
     }
 

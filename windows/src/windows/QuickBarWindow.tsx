@@ -95,7 +95,7 @@ export function QuickBarWindow({ onCloseBrowserPreview }: { onCloseBrowserPrevie
       setTurn({ id, model }); if (sendRoute === "local") { await startAnswerModel(); if (!current()) return; }
       if (!current()) return;
       sentToBackendRef.current = true;
-      const response = await cloakIpc.sendChatTurn({ turnId: id, chatId: crypto.randomUUID(), route: sendRoute, model, prompt: question, wording: { kind: "asWritten" }, history: [], attachments: [], allowScrubAndSend: false, useRag: sendRoute === "local" && searchFolders }, (piece) => { if (current()) setAnswer((t) => t + piece); });
+      const response = await cloakIpc.sendChatTurn({ turnId: id, chatId: crypto.randomUUID(), route: sendRoute, model, localServerUrl: state.localServerUrl, prompt: question, wording: { kind: "asWritten" }, history: [], attachments: [], allowScrubAndSend: false, useRag: sendRoute === "local" && searchFolders }, (piece) => { if (current()) setAnswer((t) => t + piece); });
       if (current()) setReply(response);
     } catch (err) { if (current()) fail(err); } finally { if (current()) { inFlightRef.current = false; sentToBackendRef.current = false; currentTurn.current = null; setSubmitting(false); setTurn(null); } }
   };

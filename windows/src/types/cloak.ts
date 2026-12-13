@@ -97,7 +97,7 @@ export interface ScrubPreviewResult { scrubbed: string; secretCount: number; sec
 export interface ChatAttachment { name: string; text: string; truncated: boolean; kind?: ChatAttachmentKind; detail?: string | null; imageDataBase64?: string | null; imageMimeType?: string | null; }
 export interface ChatHistoryMessage { role: "user" | "assistant"; content: string; reworded: string | null; attachments: ChatAttachment[]; }
 export type TurnWording = { kind: "asWritten" } | { kind: "original" } | { kind: "reworded"; text: string };
-export interface ChatTurnRequest { turnId: string; chatId: string; route: DoorRoute; model: string; prompt: string; wording: TurnWording; history: ChatHistoryMessage[]; attachments: ChatAttachment[]; allowScrubAndSend?: boolean; useRag: boolean; continued?: boolean; reviewed?: string; pays?: VenicePays; allowDegradedNeural?: boolean; }
+export interface ChatTurnRequest { turnId: string; chatId: string; route: DoorRoute; model: string; prompt: string; wording: TurnWording; history: ChatHistoryMessage[]; attachments: ChatAttachment[]; allowScrubAndSend?: boolean; useRag: boolean; continued?: boolean; reviewed?: string; pays?: VenicePays; allowDegradedNeural?: boolean; localServerUrl?: string | null; omitLocalContext?: boolean; }
 export interface ReviewMessage { role: "user" | "assistant"; content: string; }
 export type ChatTurnReview = { state: "ready"; request: SentRequest; earlier: ReviewMessage[]; fingerprint: string; costEstimate?: CloudCostEstimate | null; degradedPrivacyReason?: string | null } | { state: "blocked"; reason: string; neuralPiiBlocked?: boolean };
 export interface RagCitationDto { relativePath: string; citation: string; snippet: string; }

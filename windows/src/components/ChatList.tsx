@@ -1,17 +1,17 @@
 import { useDeferredValue, useMemo, useState } from "react";
 import { FolderKanban, Lock, Search, SquarePen, Trash2, X } from "lucide-react";
 import type { ProjectProfileDto } from "../types/cloak";
-import { chatTitle, type Chat } from "../lib/chatHistory";
+import { chatTitle, type Chat, type ChatDraft } from "../lib/chatHistory";
 import { sliceGraphemes } from "../lib/format";
 
-export function ChatList({ chats, openId, newChatOpen, busy, projects, activeProjectId, exportedTraceIds, overlay = false, onCloseOverlay, onSelectProject, onManageProjects, onNewChat, onSelect, onDelete }: {
-  chats: Chat[]; openId: string; newChatOpen: boolean; busy: boolean; projects: ProjectProfileDto[]; activeProjectId: string | null; exportedTraceIds?: ReadonlySet<string>;
+export function ChatList({ chats, drafts, openId, newChatOpen, busy, projects, activeProjectId, exportedTraceIds, overlay = false, onCloseOverlay, onSelectProject, onManageProjects, onNewChat, onSelect, onDelete }: {
+  chats: Chat[]; drafts?: Readonly<Record<string, ChatDraft>>; openId: string; newChatOpen: boolean; busy: boolean; projects: ProjectProfileDto[]; activeProjectId: string | null; exportedTraceIds?: ReadonlySet<string>;
   overlay?: boolean; onCloseOverlay?: () => void;
   onSelectProject: (id: string | null) => void; onManageProjects: () => void; onNewChat: () => void; onSelect: (id: string) => void; onDelete: (id: string) => void;
 }) {
   const [query, setQuery] = useState(""), [visibleLimit, setVisibleLimit] = useState(50);
   const deferredQuery = useDeferredValue(query);
-  const visible = useMemo(() => { const q = deferredQuery.trim().toLowerCase(); return q ? chats.filter((c) => !c.unreadable && (chatTitle(c).toLowerCase().includes(q) || c.messages.some((m) => m.text.toLowerCase().includes(q)))) : chats; }, [chats, deferredQuery]);
+  const visible = useMemo(() => { const q = deferredQuery.trim().toLowerCase(); return q ? chats.filter((c) => !c.unreadable && (chatTitle(c, drafts?.[c.id]).toLowerCase().includes(q) || c.messages.some((m) => m.text.toLowerCase().includes(q)))) : chats; }, [chats, drafts, deferredQuery]);
   const shown = visible.slice(0, visibleLimit), remaining = Math.max(0, visible.length - shown.length);
   return (
     <nav aria-label="Chats" className={`cloak-card flex w-[224px] max-w-[calc(100vw-88px)] shrink-0 flex-col gap-2 p-2 ${overlay ? "h-full shadow-[var(--shadow-float)] border-strong" : ""}`}>
@@ -34,7 +34,7 @@ export function ChatList({ chats, openId, newChatOpen, busy, projects, activePro
       <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain">
         {!visible.length && <li className="px-2.5 py-1.5 text-[12px] text-muted">{query.trim() ? "No matching chats" : "No chats yet"}</li>}
         {shown.map((chat) => {
-          const open = chat.id === openId, title = chatTitle(chat), hasTrace = exportedTraceIds?.has(chat.id.toLowerCase()) ?? false;
+          const open = chat.id === openId, title = chatTitle(chat, drafts?.[chat.id]), hasTrace = exportedTraceIds?.has(chat.id.toLowerCase()) ?? false;
           return (
             <li key={chat.id} data-chat-id={chat.id} className={`flex items-center gap-1 rounded-[7px] transition-colors duration-150 hover:bg-hover ${open ? "bg-active" : ""}`}>
               {chat.unreadable ? <span className="flex min-w-0 flex-1 items-center gap-1.5 py-1.5 ps-2.5 text-[12.5px] text-muted" title="Cloak can't open this chat for your account"><Lock aria-hidden="true" className="h-3 w-3 shrink-0" /><span className="truncate">Can&apos;t open</span></span> : (

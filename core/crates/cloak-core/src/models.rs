@@ -482,6 +482,7 @@ pub async fn check_model_updates(profile: SecurityProfile, installed: &[Installe
             && let Some((Some(up_sha), _)) = cache.get(&st.spec.repo)
             && up_sha.trim().len() == 40 && up_sha.trim().bytes().all(|b| b.is_ascii_hexdigit()) {
             let (inst, up) = (st.spec.revision.to_ascii_lowercase(), up_sha.trim().to_ascii_lowercase()); let avail = up != inst;
+            updates.truncate(before);
             updates.push(ModelUpdateInfo { model_id: st.spec.id.clone(), repo: st.spec.repo.clone(), file_path: "revision".into(),
                 installed_sha256: inst, upstream_sha256: up, update_available: avail, delta_bytes: 0 }); } }
     Ok(updates) }

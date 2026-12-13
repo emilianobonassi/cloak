@@ -41,8 +41,7 @@ final class Updates: NSObject {
     private var updaterStarted = false
     private var channel = AppSettings.standard.updateChannel
     private var pendingChannelCheck: NSKeyValueObservation?
-    private enum Recovery { case idle, resume, skipped, rechecking }
-    private var recovery = Recovery.idle
+    private var interactiveInstall = false
     private var lastSilentCheck: Date?
     private var deferredCheckTask: Task<Void, Never>?
     private var profileObserver: NSObjectProtocol?
@@ -91,53 +90,58 @@ final class Updates: NSObject {
                 updater.automaticallyChecksForUpdates = UserDefaults.standard.bool(forKey: Self.savedAutoCheckKey)
             }
             startUpdaterIfNeeded()
-            deferredCheckTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(4))
-                guard !Task.isCancelled else { return }
-                self?.refreshAvailabilityIfAllowed()
+            if checksAutomatically {
+                deferredCheckTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(4))
+                    guard !Task.isCancelled else { return }
+                    self?.refreshAvailabilityIfAllowed()
+                }
             }
         } else {
             let title = AppSettings.securityProfile(in: .standard).title
             availability.availableVersion = nil; availability.status = .paused(title); lastSilentCheck = nil
+            interactiveInstall = false
             if UserDefaults.standard.object(forKey: Self.savedAutoCheckKey) == nil {
                 UserDefaults.standard.set(updater.automaticallyChecksForUpdates, forKey: Self.savedAutoCheckKey)
             }
             updater.automaticallyChecksForUpdates = false
-            if updaterStarted { userDriver.cancelOffer?() }
+            if updaterStarted { userDriver.cancelActiveOffer() }
         }
         // Restoring defaults resets the channel and posts the profile change notification.
-        refreshChannelIfChanged()
+        refreshChannelIfChanged(checkNow: checksAutomatically)
     }
 
     func selectChannel(_ selection: UpdateChannel) {
         AppSettings.standard.updateChannel = selection
-        refreshChannelIfChanged()
+        refreshChannelIfChanged(checkNow: true)
     }
 
-    private func refreshChannelIfChanged() {
+    private func refreshChannelIfChanged(checkNow: Bool) {
         let selection = AppSettings.standard.updateChannel
         if channel == selection { return }
         channel = selection
+        interactiveInstall = false
         availability.availableVersion = nil
         if profileAllowsClearnetUpdates { availability.status = .idle }
         availability.lastCheckedAt = nil
         UserDefaults.standard.removeObject(forKey: Self.lastCheckedAtKey)
+        UserDefaults.standard.removeObject(forKey: "SUSkippedVersion")
         lastSilentCheck = nil
         pendingChannelCheck = nil
         if updaterStarted && updater.sessionInProgress {
             // Scheduling and permission prompts also occupy Sparkle without finishing an update check.
-            if profileAllowsClearnetUpdates { availability.status = .switching }
+            if profileAllowsClearnetUpdates && checkNow { availability.status = .switching }
             pendingChannelCheck = updater.observe(\.sessionInProgress) { [weak self] _, _ in
                 // Let Sparkle deliver the previous session's final callbacks first.
                 Task { @MainActor [weak self] in
                     if let self, self.pendingChannelCheck != nil, !self.updater.sessionInProgress {
                         self.pendingChannelCheck = nil
-                        self.checkInline()
+                        if checkNow { self.checkInline() }
                     }
                 }
             }
-            userDriver.cancelOffer?()
-        } else { checkInline() }
+            userDriver.cancelActiveOffer()
+        } else if checkNow { checkInline() }
     }
 
     private var acceptsCheckResult: Bool {
@@ -151,7 +155,6 @@ final class Updates: NSObject {
     fileprivate func reject(_ item: SUAppcastItem, _ state: SPUUserUpdateState?) -> SPUUserUpdateChoice {
         guard let state else { return .skip } // Cancel a prepared install, including install on quit.
         if state.stage == .notDownloaded && !item.isMajorUpgrade && !item.isInformationOnlyUpdate { return .dismiss }
-        recovery = .skipped
         return .skip
     }
 
@@ -165,25 +168,23 @@ final class Updates: NSObject {
             availability.status = .paused(AppSettings.securityProfile(in: .standard).title)
             return
         }
+        guard force || checksAutomatically else { return }
         if !force, let last = lastSilentCheck, Date().timeIntervalSince(last) < Self.silentCheckInterval { return }
         startUpdaterIfNeeded()
         guard updaterStarted else { availability.status = .error("Update engine could not start."); return }
         guard pendingChannelCheck == nil, updater.canCheckForUpdates, !updater.sessionInProgress else { return }
         if force || availability.status == .idle { availability.status = .checking }
         lastSilentCheck = Date()
-        // A probe cannot cancel a staged update. A user check can, and the
-        // next one clears Sparkle's skip marker, which spans both channels.
-        if recovery == .idle { updater.checkForUpdateInformation() }
-        else {
-            recovery = recovery == .skipped ? .rechecking : .idle
-            updater.checkForUpdates()
-        }
+        updater.checkForUpdateInformation()
     }
 
     /// Launches Sparkle's interactive installer.
     func installAvailableUpdate() {
         guard updatesEnabled, profileAllowsClearnetUpdates else { checkInline(); return }
         startUpdaterIfNeeded()
+        guard updaterStarted else { availability.status = .error("Update engine could not start."); return }
+        guard pendingChannelCheck == nil, updater.canCheckForUpdates, !updater.sessionInProgress else { return }
+        interactiveInstall = true
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         updater.checkForUpdates()
@@ -220,18 +221,13 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
         channel == .beta ? Bundle.main.object(forInfoDictionaryKey: "RegentsBetaFeedURL") as? String : nil
     }
 
-    func allowedChannels(for updater: SPUUpdater) -> Set<String> { AppSettings.standard.updateChannel == .beta ? ["beta"] : [] }
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> { channel == .beta ? ["beta"] : [] }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         if !acceptsCheckResult { return }
         guard accepts(item) else {
             availability.availableVersion = nil
-            if recovery == .rechecking {
-                availability.status = .error("The previous update is still closing. Check again in a moment.")
-            } else {
-                recovery = .resume
-                availability.status = .switching
-            }
+            availability.status = .error("The previous update is still closing. Check again in a moment.")
             return
         }
         recordCheckedNow()
@@ -241,8 +237,8 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
-        userDriver.cancelOffer = nil
-        if recovery == .rechecking { recovery = .idle }
+        userDriver.clearOffer()
+        interactiveInstall = false
         guard acceptsCheckResult, error == nil else { return }
         if availability.status == .switching { checkInline() }
         else if availability.status == .checking { availability.status = .idle }
@@ -256,12 +252,14 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
-        userDriver.cancelOffer = nil
+        userDriver.clearOffer()
         pqGate.verifyDownloadedArchive(for: item)
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {
         pqGate.reset()
+        let wasInteractive = interactiveInstall
+        interactiveInstall = false
         if !acceptsCheckResult { return }
         let nsError = error as NSError
         if nsError.domain == SUSparkleErrorDomain && nsError.code == Int(SUError.noUpdateError.rawValue) {
@@ -273,7 +271,11 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
             availability.status = current ? .upToDate : .error(nsError.localizedDescription)
             return
         }
-        if availability.status == .checking || availability.status == .switching {
+        if error is CancellationError || (nsError.domain == SUSparkleErrorDomain && nsError.code == Int(SUError.installationCanceledError.rawValue)) {
+            if availability.status == .checking { availability.status = .idle }
+            return
+        }
+        if wasInteractive || availability.status == .checking || availability.status == .switching {
             availability.status = .error(nsError.localizedDescription.isEmpty ? "Could not reach the update server." : nsError.localizedDescription)
         }
         logger.error("update stopped: \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
@@ -331,36 +333,65 @@ private final class CloakUpdateUserDriver: SPUStandardUserDriver {
     private let pqGate: SparklePQSessionGate
     private weak var updates: Updates?
     @MainActor private var offeredItem: SUAppcastItem?
-    var cancelOffer: (() -> Void)?
+    @MainActor private var offerToken = UUID()
+    @MainActor private var pendingTask: Task<Void, Never>?
+    @MainActor private var activeCancel: (() -> Void)?
     init(hostBundle: Bundle, delegate: Updates, pqGate: SparklePQSessionGate) {
         updates = delegate; self.pqGate = pqGate; super.init(hostBundle: hostBundle, delegate: delegate)
     }
+    @MainActor func clearOffer() {
+        offerToken = UUID(); pendingTask?.cancel(); pendingTask = nil; activeCancel = nil
+    }
+    @MainActor func cancelActiveOffer() {
+        let cancel = activeCancel
+        clearOffer()
+        cancel?()
+    }
     // Sparkle delivers choices on the main thread. Resolve an open prompt once,
-    // even when restoring defaults closes it before the user responds.
-    @MainActor private func present(_ item: SUAppcastItem, state: SPUUserUpdateState?, reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) {
+    // even when restoring defaults or switching channels cancels during async PQ verify.
+    @MainActor private func runVerifiedOffer(
+        _ item: SUAppcastItem, state: SPUUserUpdateState?,
+        reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void,
+        verify: @escaping @MainActor () async -> (title: String, message: String)?
+    ) {
         guard updates?.accepts(item) == true else { reply(updates?.reject(item, state) ?? .skip); return }
+        clearOffer()
         offeredItem = item
+        let token = UUID(); offerToken = token
+        var replied = false
         let finish: @MainActor (SPUUserUpdateChoice?) -> Void = { [weak self] choice in
-            guard let self, cancelOffer != nil, offeredItem === item else { return }
-            cancelOffer = nil
-            if choice == nil { superDismiss() }
-            if let choice, updates?.accepts(item) == true { reply(choice) }
-            else { reply(updates?.reject(item, state) ?? .skip) }
+            guard !replied else { return }
+            replied = true
+            if let self, self.offerToken == token { self.activeCancel = nil; self.pendingTask = nil }
+            if choice == nil { self?.superDismiss() }
+            if let choice, self?.updates?.accepts(item) == true { reply(choice) }
+            else { reply(self?.updates?.reject(item, state) ?? .skip) }
         }
-        cancelOffer = { finish(nil) }
-        let choose: @Sendable (SPUUserUpdateChoice) -> Void = { choice in
-            MainActor.assumeIsolated { finish(choice) }
+        activeCancel = { finish(nil) }
+        pendingTask = Task { @MainActor [weak self] in
+            if let failure = await verify() {
+                guard let self, self.offerToken == token, !Task.isCancelled else { finish(nil); return }
+                self.superDismiss()
+                Self.showPQBlockedAlert(title: failure.title, message: failure.message)
+                finish(state?.stage == .notDownloaded ? .dismiss : .skip)
+                return
+            }
+            guard let self, self.offerToken == token, !Task.isCancelled, self.updates?.accepts(item) == true else { finish(nil); return }
+            let choose: @Sendable (SPUUserUpdateChoice) -> Void = { choice in MainActor.assumeIsolated { finish(choice) } }
+            if let state { self.superShowFound(item, state, choose) } else { self.superShowReady(choose) }
         }
-        if let state { superShowFound(item, state, choose) }
-        else { superShowReady(choose) }
     }
     private func superDismiss() { super.dismissUpdateInstallation() }
     override func showDownloadInitiated(cancellation: @escaping () -> Void) {
-        cancelOffer = { [weak self] in self?.cancelOffer = nil; cancellation() }
         nonisolated(unsafe) let driver = self
-        let allowed = MainActor.assumeIsolated { driver.offeredItem.map { driver.updates?.accepts($0) == true } == true }
-        if allowed { super.showDownloadInitiated { [weak self] in self?.cancelOffer?() } }
-        else { cancelOffer?() }
+        nonisolated(unsafe) let cancelDownload = cancellation
+        let allowed = MainActor.assumeIsolated {
+            driver.clearOffer()
+            driver.activeCancel = { cancelDownload() }
+            return driver.offeredItem.map { driver.updates?.accepts($0) == true } == true
+        }
+        if allowed { super.showDownloadInitiated { MainActor.assumeIsolated { driver.cancelActiveOffer() } } }
+        else { MainActor.assumeIsolated { driver.cancelActiveOffer() } }
     }
     private func superShowFound(_ item: SUAppcastItem, _ state: SPUUserUpdateState, _ reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) { super.showUpdateFound(with: item, state: state, reply: reply) }
     private func superShowReady(_ reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) { super.showReady(toInstallAndRelaunch: reply) }
@@ -370,26 +401,21 @@ private final class CloakUpdateUserDriver: SPUStandardUserDriver {
     }
     override func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) {
         let gate = pqGate; nonisolated(unsafe) let driver = self, item = appcastItem, st = state
-        Task { @MainActor in
-            guard driver.updates?.accepts(item) == true else { reply(driver.updates?.reject(item, st) ?? .skip); return }
-            if let err = await gate.verifyBeforeDownload(item: item) {
-                driver.superDismiss()
-                Self.showPQBlockedAlert(title: "Update Blocked (ML-DSA-65 Check Failed)", message: "\(err.localizedDescription)\n\nCloak refused to download this update because its post-quantum signature failed verification.")
-                reply(st.stage == .notDownloaded ? .dismiss : .skip); return
+        MainActor.assumeIsolated {
+            driver.runVerifiedOffer(item, state: st, reply: reply) {
+                guard let err = await gate.verifyBeforeDownload(item: item) else { return nil }
+                return ("Update Blocked (ML-DSA-65 Check Failed)", "\(err.localizedDescription)\n\nCloak refused to download this update because its post-quantum signature failed verification.")
             }
-            driver.present(item, state: st, reply: reply)
         }
     }
     override func showReady(toInstallAndRelaunch reply: @escaping @Sendable (SPUUserUpdateChoice) -> Void) {
         let gate = pqGate; nonisolated(unsafe) let driver = self
-        Task { @MainActor in
-            guard let item = driver.offeredItem, driver.updates?.accepts(item) == true else { reply(.skip); return }
-            if let err = await gate.verifyBeforeInstall() {
-                driver.superDismiss()
-                Self.showPQBlockedAlert(title: "Install Blocked (ML-DSA-65 Check Failed)", message: "\(err.localizedDescription)\n\nCloak blocked installation because the downloaded update failed post-quantum byte verification.")
-                reply(.skip); return
+        MainActor.assumeIsolated {
+            guard let item = driver.offeredItem else { reply(.skip); return }
+            driver.runVerifiedOffer(item, state: nil, reply: reply) {
+                guard let err = await gate.verifyBeforeInstall() else { return nil }
+                return ("Install Blocked (ML-DSA-65 Check Failed)", "\(err.localizedDescription)\n\nCloak blocked installation because the downloaded update failed post-quantum byte verification.")
             }
-            driver.present(item, state: nil, reply: reply)
         }
     }
     override func showUpdateNotFoundWithError(_ error: any Error, acknowledgement: @escaping () -> Void) {

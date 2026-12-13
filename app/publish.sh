@@ -88,14 +88,20 @@ set -- \
 	"$out/SHA256SUMS.txt" \
 	"$out/checksums.json"
 pq_key=$(plutil -extract pq_release_public_key raw app/release.json 2>/dev/null || true)
-for pq_sig in "$out/checksums.json.mldsa65.sig" "$out/SHA256SUMS.txt.mldsa65.sig"; do
-	if [ -f "$pq_sig" ]; then
+if [ -n "$pq_key" ]; then
+	for pq_base in "$out/checksums.json" "$out/SHA256SUMS.txt"; do
+		pq_sig="$pq_base.mldsa65.sig"
+		if [ ! -f "$pq_sig" ]; then
+			echo "Missing required ML-DSA-65 sidecar: $pq_sig (pq_release_public_key is set in app/release.json)." >&2
+			exit 1
+		fi
+		swift app/pq-release-sign.swift verify "$pq_base" "$pq_sig" "$pq_key"
 		set -- "$@" "$pq_sig"
-	elif [ -n "$pq_key" ]; then
-		echo "Missing required ML-DSA-65 sidecar: $pq_sig (pq_release_public_key is set in app/release.json)." >&2
-		exit 1
-	fi
-done
+	done
+elif [ "${CLOAK_ALLOW_UNSIGNED_PQ:-0}" != "1" ]; then
+	echo "pq_release_public_key is not set in app/release.json. Refusing to publish unsigned PQ release (set CLOAK_ALLOW_UNSIGNED_PQ=1 only for dry-runs)." >&2
+	exit 1
+fi
 for delta in "$out"/*.delta; do
 	[ -f "$delta" ] && set -- "$@" "$delta"
 done

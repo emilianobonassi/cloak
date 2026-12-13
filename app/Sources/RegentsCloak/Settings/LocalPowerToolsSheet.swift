@@ -53,6 +53,7 @@ struct LocalPowerToolsSheet: View {
     private let trainer = LoraTrainer.shared
     private var loraRunning: Bool { trainer.run?.owner == sheetID }
     @State private var newRoutineTitle = ""; @State private var newRoutineCron = "0 8 * * *"; @State private var newRoutinePrompt = ""
+    @State private var cronValid = true
     @State private var newRoutineWeb = false; @State private var lastPlan: RoutineExecutionPlanDTO?; @State private var adoptLimit = 12
     @State private var routinesLimit = 20; @State private var routineFilter = ""; @State private var draftModelID = ""
     @State private var specReport: SpeculativeQualificationReportDTO?
@@ -146,6 +147,13 @@ struct LocalPowerToolsSheet: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: RunLoop.main)) { _ in
             thermal = ProcessInfo.processInfo.thermalState
+        }
+        .task(id: newRoutineCron) {
+            let schedule = newRoutineCron
+            let ok = await Task.detached(priority: .userInitiated) {
+                (try? CloakFFI.invoke("local_ai.valid_routine_schedule", params: ["schedule": schedule])) ?? false
+            }.value
+            if !Task.isCancelled, newRoutineCron == schedule { cronValid = ok }
         }
         .onDisappear { trainer.stop(sheetID) }
     }
@@ -270,7 +278,6 @@ struct LocalPowerToolsSheet: View {
                 .lineLimit(2...5).textFieldStyle(.roundedBorder)
             let trimTitle = newRoutineTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimPrompt = newRoutinePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cronValid: Bool = (try? CloakFFI.invoke("local_ai.valid_routine_schedule", params: ["schedule": newRoutineCron])) ?? false
             let canAdd = !busy && !loadingRoutines && routineLoadError == nil
                 && !trimTitle.isEmpty && trimTitle.count <= 120 && !trimPrompt.isEmpty && trimPrompt.count <= 8000 && cronValid
             if newRoutineCron.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

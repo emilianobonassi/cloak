@@ -636,7 +636,8 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
   const [checking, setChecking] = useState<OpenFaceSelectionDto[]>([]);
   const [dismissed, setDismissed] = useState<string[]>([]);
   const [pendingSeedId, setPendingSeedId] = useState<string | null>(null);
-  const browseSeqRef = useRef(0), inspectSeqRef = useRef(0);
+  const browseSeqRef = useRef(0), inspectSeqRef = useRef(0), browseRef = useRef<OpenFaceBrowseResponseDto | null>(null);
+  browseRef.current = browse;
   const [statusError, setStatusError] = useState<string | null>(null);
   const [stopResult, setStopResult] = useState<string | null>(null);
   const statusRequest = useRef(0), lastApplied = useRef(0);
@@ -696,7 +697,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
     setChecking(prev => [...prev, selection]);
     void cloakIpc.startOpenFaceDownload({ selection, useP2p, allowDht: true, explicitP2pConsent: useP2p })
       .then(() => setMsg(`Started ${useP2p ? "P2P" : "HTTPS"} for ${selection.repoId}.`), e => {
-        const current = seq === browseSeqRef.current && browse?.items.some(row => row.selection.id === selection.id);
+        const current = seq === browseSeqRef.current && Boolean(browseRef.current?.items.some(row => row.selection.id === selection.id));
         const { repoId, revision, subset, partIndex, partTotal, mirrorUrl } = selection;
         const part = partTotal > 0 ? ` · Part ${partIndex} of ${partTotal}` : "";
         const attempt = `${useP2p ? "P2P" : "HTTPS"} download failed for ${repoId} at ${revision} ${subset}${part} from ${mirrorUrl}.`;

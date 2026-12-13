@@ -60,7 +60,10 @@ public final class ModelDownload {
     }
     public convenience init(adapter: Manifest.Model.Adapter, manifest: Manifest, layout: Layout) { self.init(model: adapter.asDownloadModel(), manifest: manifest, layout: layout) }
 
-    public var done: Int { files.reduce(0) { $0 + (inPlace.contains($1.path) ? $1.size : min(partial[$1.path] ?? 0, $1.size)) } }
+    private static func doneBytes(files: [Manifest.Model.File], inPlace: Set<String>, partial: [String: Int]) -> Int {
+        files.reduce(0) { $0 + (inPlace.contains($1.path) ? $1.size : min(partial[$1.path] ?? 0, $1.size)) }
+    }
+    public var done: Int { Self.doneBytes(files: files, inPlace: inPlace, partial: partial) }
     public var hasPartials: Bool { !partialOnDisk.isEmpty || partial.values.contains { $0 > 0 } }
     public var isUnderWay: Bool { switch state { case .downloading, .waitingForNetwork, .retrying: true; case .installed, .stopped: false } }
     public var sourceURL: URL? {
@@ -136,6 +139,13 @@ public final class ModelDownload {
         }
     }
 
+    private func hasSpace(in directory: URL) -> Bool {
+        let s = Self.scanFiles(files: files, folder: directory), f = Self.freeSpace(at: directory)
+        if free != f { free = f }
+        let rem = total - Self.doneBytes(files: files, inPlace: s.inPlace, partial: s.partial)
+        return fits && (f.map { $0 >= rem + Self.diskSpare } ?? true)
+    }
+
     public func start(onAccepted: (@MainActor () -> Void)? = nil) {
         guard case .stopped = state else { return }
         refresh()
@@ -143,6 +153,7 @@ public final class ModelDownload {
         // A new Cloak release may change the length or names of pinned files.
         // Keep a previous install separate from the transfer, including on retry.
         if !isReplacing, needsStaging {
+            guard hasSpace(in: stagingFolder) else { return }
             isReplacing = true
             read()
         }
@@ -211,7 +222,9 @@ public final class ModelDownload {
     }
     public func repair() {
         guard !isUnderWay else { return }
-        isReplacing = FileManager.default.fileExists(atPath: installedFolder.path)
+        let replace = FileManager.default.fileExists(atPath: installedFolder.path)
+        guard hasSpace(in: replace ? stagingFolder : installedFolder) else { return }
+        isReplacing = replace
         state = .stopped(nil)
         read()
         if blocked == nil { begin() }
@@ -295,8 +308,15 @@ public final class ModelDownload {
                 }
                 // Swap whole directories in one filesystem operation. A failed
                 // exchange leaves the installed folder in its original location.
-                guard renamex_np(stagingFolder.path, installedFolder.path, UInt32(RENAME_SWAP)) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                if renamex_np(stagingFolder.path, installedFolder.path, UInt32(RENAME_SWAP)) != 0 {
+                    if errno == ENOENT, !FileManager.default.fileExists(atPath: installedFolder.path) {
+                        try FileManager.default.createDirectory(at: installedFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        guard renamex_np(stagingFolder.path, installedFolder.path, UInt32(RENAME_EXCL)) == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    } else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
                 }
                 isReplacing = false
                 verification = .verified

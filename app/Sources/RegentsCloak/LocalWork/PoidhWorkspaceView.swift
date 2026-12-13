@@ -2,32 +2,37 @@ import CloakChat
 import SwiftUI
 
 struct PoidhWorkspaceView: View {
-    let settings: AppSettings
-    let isVisible, chatAvailable: Bool
+    let connection: IMDConnection
+    let chatAvailable: Bool
     let openChat: (PoidhID, String?) -> Void
     @State private var store = PoidhStore()
 
+    private var canRead: Bool {
+        switch connection { case .tor, .direct: true; case .hidden, .blocked, .needsTor: false }
+    }
+
     private var networkNotice: String? {
-        if settings.offlineSessionEnforced { return "Strict Offline Session is on. Turn it off in Local Models to read POIDH." }
-        let profile = settings.securityProfile
-        return profile.allowsCloudIntegrations ? nil : profile.refusalMessage(for: "POIDH")
+        switch connection {
+        case .blocked(let reason): reason
+        case .needsTor: "Start Tor to read public POIDH data."
+        case .hidden, .tor, .direct: nil
+        }
     }
 
     var body: some View {
-        let activeRead = isVisible && networkNotice == nil ? store.request : nil
-        PoidhBrowser(store: store, networkNotice: networkNotice, chatAvailable: chatAvailable, openChat: openChat)
+        let activeRead = canRead ? store.request : nil
+        PoidhBrowser(store: store, connection: connection, networkNotice: networkNotice, chatAvailable: chatAvailable, openChat: openChat)
+            .onChange(of: connection, initial: true) { _, next in store.connect(next) }
             .task(id: activeRead) {
                 if let activeRead { await store.load(activeRead) }
             }
-            .onChange(of: isVisible && networkNotice == nil) { _, allowed in
-                if !allowed { store.request = nil }
-            }
-            .onDisappear { store.request = nil }
+            .onDisappear { store.connect(.hidden) }
     }
 }
 
 struct PoidhBrowser: View {
     @Bindable var store: PoidhStore
+    let connection: IMDConnection
     let networkNotice: String?
     let chatAvailable: Bool
     let openChat: (PoidhID, String?) -> Void
@@ -83,7 +88,9 @@ struct PoidhBrowser: View {
                 }
             }
             if compact { provenance }
-            if let networkNotice {
+            if connection == .needsTor {
+                InlineStartTorBanner(message: "Start Tor to read public POIDH data.")
+            } else if let networkNotice {
                 Label(networkNotice, systemImage: "network.slash").foregroundStyle(.secondary)
             } else if let read = store.request {
                 Text("Reading \(read.url.absoluteString)…").textSelection(.enabled)
@@ -112,6 +119,11 @@ struct PoidhBrowser: View {
     private var provenance: some View {
         HStack {
             StatusPill("Indexed", .working, symbol: "list.bullet")
+            switch connection {
+            case .tor: StatusPill("Tor", .working)
+            case .direct: StatusPill("Direct HTTPS", .working)
+            default: StatusPill("Reads paused", .attention)
+            }
             Text("No chain confirmation").font(.caption).foregroundStyle(.secondary)
         }
     }

@@ -113,12 +113,13 @@ private struct SidebarConversationRow: View {
 
     var body: some View {
         let isEmpty = conversation.turns.isEmpty && conversation.taskmarketTitle == nil
+        let hasDraft = chat.hasUnsentDraft(conversation)
         let agent = chat.isAgent(conversation), mode = chat.kind(of: conversation)
         let unsaved = chat.unsaved.contains(conversation.id), pinWord = pinned ? "Unpin" : "Pin"
         HStack(spacing: 6) {
             if isEmpty {
                 Image(systemName: "plus").imageScale(.small).foregroundStyle(.secondary).accessibilityHidden(true)
-                Text(chat.suspendedDrafts[conversation.id] != nil ? "Unsent draft" : (agent ? "New task" : "New chat"))
+                Text(hasDraft ? "Unsent draft" : (agent ? "New task" : "New chat"))
                     .fontWeight(.medium).lineLimit(1)
                 Spacer(minLength: 0)
             } else {
@@ -165,7 +166,7 @@ private struct SidebarConversationRow: View {
                 else { Button("Export Trace") { chat.nearMode.traces.export(conversation) } }
                 Divider()
             }
-            Button("Delete…", role: .destructive) { requestDelete(conversation) }.keyboardShortcut(.delete, modifiers: [.command, .shift]).disabled(isEmpty)
+            Button("Delete…", role: .destructive) { requestDelete(conversation) }.keyboardShortcut(.delete, modifiers: [.command, .shift]).disabled(isEmpty && !hasDraft)
         }
     }
 }

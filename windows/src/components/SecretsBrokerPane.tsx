@@ -31,16 +31,17 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
   const announce = useRef(onAnnounce);
   announce.current = onAnnounce;
   const remoteAllowed = state.securityProfile !== "localOnly", dev = deviceNoun(state.platform);
-  const run = useCallback(async (action: string, params: Record<string, unknown> = {}, busyLabel?: string, background = false) => {
-    const id = ++revision.current;
+  const run = useCallback(async (action: string, params: Record<string, unknown> = {}, busyLabel?: string, background = false, clearDraft = false) => {
     pending.current++;
     if (!background) { setErrMsg(null); setStatusMsg(null); }
     if (busyLabel) setBusy(busyLabel);
     try {
       if (action === "status") await writes.current;
+      const id = ++revision.current;
       const next = await cloakIpc.secretsBrokerAction(action, params);
       if (id === revision.current) {
         setSnap(next);
+        if (clearDraft) { setDraft(null); setFailedSave(null); }
         if (action === "status" && !background) setHostDraft((cur) => cur || next.remoteHost);
         if (next.statusMessage) { setStatusMsg(next.statusMessage); announce.current(next.statusMessage); }
       }
@@ -123,7 +124,7 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
 
       {policy && (
         <SectionCard headingId="secrets-broker-policy" title="Policy (policy.json)" subtitle="Hot-reloaded and strictly validated on every request. Invalid or missing policy fails closed." className="p-5 space-y-3.5"
-          actions={<><button type="button" onClick={() => void run("open_policy")} className="cloak-btn-secondary">Edit policy.json</button><button type="button" onClick={() => void run("status")} className="cloak-btn-secondary">Reload Policy</button></>}>
+          actions={<><button type="button" onClick={() => void run("open_policy")} className="cloak-btn-secondary">Edit policy.json</button><button type="button" onClick={() => void run("status", {}, undefined, false, true)} className="cloak-btn-secondary">Reload Policy</button></>}>
           {draft && (failedSave === draft
             ? <div role="alert" className="flex flex-wrap items-center gap-2 text-[12px] text-warn">Policy changes weren’t saved.
                 <button type="button" className="cloak-btn-secondary" onClick={() => savePolicy(draft)}>Retry Save</button>

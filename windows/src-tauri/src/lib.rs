@@ -1757,19 +1757,9 @@ rt_cmds! { async
     };
 }
 
-camel_struct!(@de struct ChatSubmission {
-    #[serde(flatten)]
-    turn: ChatTurnRequest,
-    local_server_url: Option<String>,
-    #[serde(default)]
-    local_retry: bool,
-    #[serde(default)]
-    omit_local_context: bool,
-});
-
 #[tauri::command]
-async fn send_chat_turn(request: ChatSubmission, on_reply: Channel<String>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<ChatTurnResponse, AppError> {
-    let (turn, (stop, stopped)) = (request.turn.turn_id, watch::channel(false));
+async fn send_chat_turn(request: ChatTurnRequest, on_reply: Channel<String>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<ChatTurnResponse, AppError> {
+    let (turn, (stop, stopped)) = (request.turn_id, watch::channel(false));
     lock_state(&runtime.chat_turns)?.insert(turn, stop);
     let response = answer_chat_turn(request, &on_reply, stopped, &app, &runtime).await;
     lock_state(&runtime.chat_turns)?.remove(&turn);
@@ -1820,13 +1810,14 @@ async fn prepare_turn<'r>(request: &'r ChatTurnRequest, cfg: &CloakConfig, runti
     if request.route.uses_spend_ledger() && runtime.door_state.spend_snapshot().corruption.is_some() {
         return Err(AppError::SecurityProfileBlocked("Paid cloud requests stay blocked until you reset the ledger in Apps & Firewall.".into()));
     }
-    let rag_hits = if !request.continued && request.use_rag {
+    let rag_hits = if !request.continued && !request.omit_local_context && request.use_rag {
         let (rt_rag, q, approved) = (Arc::clone(runtime), prompt.to_string(), cfg.active_project().map(|p| p.approved_folders.clone()));
         tokio::task::spawn_blocking(move || rt_rag.search_rag_scoped(&q, 4, approved.as_deref())).await.ok().and_then(Result::ok).unwrap_or_default()
     } else { Vec::new() };
     let rag_context = (!rag_hits.is_empty()).then(|| LocalFolderRagIndex::format_context_block(&rag_hits, MAX_RAG_CONTEXT_CHARS));
     let history = recent_history(&request.history);
-    let scrub = scrub_with_cloak_core(&chat_scan_text(prompt, &request.attachments, rag_context.as_deref(), history), cfg.firewall_snapshot.mask_entities, &cfg.effective_private_words(None));
+    let private_words = if request.omit_local_context { cfg.private_words.clone() } else { cfg.effective_private_words(None) };
+    let scrub = scrub_with_cloak_core(&chat_scan_text(prompt, &request.attachments, rag_context.as_deref(), history), cfg.firewall_snapshot.mask_entities, &private_words);
     Ok(PreparedTurn { prompt, history, rag_hits, rag_context, scrub })
 }
 
@@ -1855,6 +1846,7 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
     }
     let raw_body = serde_json::to_vec(&asked).map_err(|_| AppError::InvalidInput("Couldn't send this message. Try again.".into()))?;
     let mut policy = cfg.privacy_shield_policy();
+    if request.omit_local_context { policy.private_terms = cloak_core::PrivacyShieldPolicy::parse_private_terms(&cfg.private_words); }
     if request.allow_scrub_and_send { policy.block_secrets = false; }
     if request.allow_degraded_neural { policy.neural_pii_failure_policy = cloak_core::NeuralPIIFailurePolicy::AllowDegradedRegexOnly; }
     if policy.neural_pii && matches!(neural_pii.status(), cloak_core::NeuralPiiStatus::Installed) { let _ = neural_pii.refresh_install_state(true); }
@@ -2312,10 +2304,9 @@ fn authorize_chat_spend(rt: &CloakRuntime, cfg: &CloakConfig, req: &ChatTurnRequ
 }
 
 async fn answer_chat_turn(
-    submission: ChatSubmission, on_reply: &Channel<String>, stopped: watch::Receiver<bool>, app: &AppHandle, runtime: &Arc<CloakRuntime>,
+    mut request: ChatTurnRequest, on_reply: &Channel<String>, stopped: watch::Receiver<bool>, app: &AppHandle, runtime: &Arc<CloakRuntime>,
 ) -> Result<ChatTurnResponse, AppError> {
-    let ChatSubmission { turn: mut request, local_server_url, local_retry, omit_local_context } = submission;
-    if omit_local_context { request.use_rag = false; }
+    if request.omit_local_context { request.use_rag = false; }
     let cfg = runtime.door_state.config();
     let mut turn = prepare_turn(&request, &cfg, runtime).await?;
     let mut citations = (!turn.rag_hits.is_empty()).then(|| turn.rag_hits.iter().map(RagCitationDto::from).collect::<Vec<_>>());
@@ -2364,7 +2355,7 @@ async fn answer_chat_turn(
     if request.route == DoorRoute::Local {
         let scrub = turn.scrub;
         let needs_vision = sent_images(&request.attachments).next().is_some() || turn.history.iter().any(|m| sent_images(&m.attachments).next().is_some());
-        if (needs_vision || local_retry || omit_local_context) && local_server_url != cfg.local_server_url {
+        if request.local_server_url != cfg.local_server_url {
             return Ok(ChatTurnResponse {
                 id: turn_id, route: DoorRoute::Local, model: request.model, timestamp: now, failure: Some(ChatTurnFailure::NotSent),
                 reply: "The Local AI destination changed. Check the selected model and ask again.".into(), ..Default::default()
@@ -2376,7 +2367,7 @@ async fn answer_chat_turn(
                 && let Ok(spec) = find_curated_model(mid, None) && inspect_model_on_disk(&default_models_dir(&runtime.data_dir), spec).mmproj_path.is_some()
             { let _ = start_managed_llama_internal(runtime, mid, true).await; }
         }
-        let local_ctx = if omit_local_context { None } else { local_memory::build_local_context_prefix(&runtime.data_dir, &cfg) };
+        let local_ctx = if request.omit_local_context { None } else { local_memory::build_local_context_prefix(&runtime.data_dir, &cfg) };
         let messages = local_chat_messages(local_ctx.as_deref(), turn.rag_context.as_deref(), turn.history, turn.prompt, &request.attachments);
         let LocalReply { reply, model: used_model, mut guarantees, failure, stopped: local_stopped } =
             unless_stopped(&stopped, dispatch_local_loopback(runtime, &cfg, &request.model, &messages, scrub.secret_count, |p| { let _ = on_reply.send(p.into()); })).await.unwrap_or_else(|| LocalReply::stopped(&request.model));
@@ -4460,6 +4451,7 @@ mod tests {
             prompt: "Which key did I mention earlier?".into(), wording: TurnWording::AsWritten,
             history: vec![mk_msg(ChatRole::User, format!("Deploy the release with {LEAKED_SECRET}"), None), mk_msg(ChatRole::Assistant, "The release is deployed.", None)],
             attachments: Vec::new(), allow_scrub_and_send, allow_degraded_neural: false, use_rag: false, continued: false, reviewed: None, pays: None,
+            local_server_url: None, omit_local_context: false,
         }
     }
     async fn send_raw_http(port: u16, raw: &str) -> (u16, String) {
@@ -4953,7 +4945,7 @@ mod tests {
         let created = rt.create_connected_app_internal("Agent".into()).unwrap();
         assert!(created.app.route_blocked && created.app.effective_route == DoorRoute::Venice);
         rt.door_state.update_config(|c| { c.set_security_profile(SecurityProfile::PrivateCloud); c.spend_policy.daily_limit_micro_usd = 10_000; });
-        let req = ChatTurnRequest { turn_id: Uuid::new_v4(), chat_id: "c1".into(), route: DoorRoute::Venice, model: "llama".into(), prompt: "hi".into(), history: vec![], attachments: vec![], pays: Some(VenicePays::Wallet), wording: TurnWording::Original, reviewed: None, allow_scrub_and_send: false, allow_degraded_neural: false, use_rag: false, continued: false };
+        let req = ChatTurnRequest { turn_id: Uuid::new_v4(), chat_id: "c1".into(), route: DoorRoute::Venice, model: "llama".into(), prompt: "hi".into(), history: vec![], attachments: vec![], pays: Some(VenicePays::Wallet), wording: TurnWording::Original, reviewed: None, allow_scrub_and_send: false, allow_degraded_neural: false, use_rag: false, continued: false, local_server_url: None, omit_local_context: false };
         assert!(authorize_chat_spend(&rt, &rt.door_state.config(), &req, VenicePays::Wallet, 64).is_err());
     }
 
