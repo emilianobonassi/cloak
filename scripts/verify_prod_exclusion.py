@@ -11,6 +11,7 @@ Note: `cloak-wallet` and `Shielded-Wallet-Notices.txt` are intentionally shipped
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import subprocess
@@ -64,8 +65,54 @@ FORBIDDEN_DYLIB_RE = re.compile(
     re.IGNORECASE,
 )
 
+FORBIDDEN_PREVIEW_BYTES_RE = re.compile(
+    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|aztec)",
+    re.IGNORECASE,
+)
+FORBIDDEN_PREVIEW_NON_AZTEC_BYTES_RE = re.compile(
+    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds)",
+    re.IGNORECASE,
+)
+DIST_SCAN_EXTS = {".js", ".mjs", ".cjs", ".html", ".css"}
 
-def audit_bundle(app_path: Path) -> list[str]:
+
+def _is_oss_notice_file(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        name == "shielded-wallet-notices.txt"
+        or name.startswith("license")
+        or name.startswith("third_party")
+        or name.startswith("notices")
+    )
+
+
+def scan_bytes_for_preview_leaks(file_path: Path, label: str, *, allow_aztec_in_notices: bool = False) -> list[str]:
+    pattern = FORBIDDEN_PREVIEW_NON_AZTEC_BYTES_RE if (allow_aztec_in_notices and _is_oss_notice_file(file_path)) else FORBIDDEN_PREVIEW_BYTES_RE
+    try:
+        raw = file_path.read_bytes()
+    except OSError as exc:
+        return [f"Could not read {label} for dev-preview exclusion scan: {exc}"]
+    hits = sorted({m.group(0).decode("utf-8", errors="replace").lower() for m in pattern.finditer(raw)})
+    if not hits:
+        return []
+    return [f"Forbidden dev-only Private Funds preview token(s) in {label}: {', '.join(hits)}"]
+
+
+def audit_dist_dir(dist_dir: Path) -> list[str]:
+    if not dist_dir.is_dir():
+        return [f"Dist directory does not exist: {dist_dir}"]
+    violations: list[str] = []
+    for root, _, files in os.walk(dist_dir):
+        for fname in files:
+            fpath = Path(root) / fname
+            if fpath.suffix.lower() not in DIST_SCAN_EXTS:
+                continue
+            rel = fpath.relative_to(dist_dir).as_posix()
+            violations.extend(scan_bytes_for_preview_leaks(fpath, f"dist/{rel}", allow_aztec_in_notices=False))
+    return violations
+
+
+def audit_bundle(app_path: Path, *, tauri_bin: Path | None = None, dist_dir: Path | None = None) -> list[str]:
     violations: list[str] = []
     if not app_path.is_dir():
         return [f"Bundle path does not exist or is not a directory: {app_path}"]
@@ -82,6 +129,7 @@ def audit_bundle(app_path: Path) -> list[str]:
             for line in otool.stdout.splitlines()[1:]:
                 if FORBIDDEN_DYLIB_RE.search(line):
                     violations.append(f"{rel_bin} links forbidden library: {line.strip()}")
+        violations.extend(scan_bytes_for_preview_leaks(bin_path, rel_bin, allow_aztec_in_notices=False))
 
     for root, dirs, files in os.walk(app_path):
         rel_root = Path(root).relative_to(app_path)
@@ -98,22 +146,39 @@ def audit_bundle(app_path: Path) -> list[str]:
                 matched_sub = next((s for s in FORBIDDEN_PATH_SUBSTRINGS if s in lower_rel), None)
                 if matched_sub is not None:
                     violations.append(f"Forbidden dev/SDK resource inside production bundle ({matched_sub}): {rel_entry}")
+        for fname in files:
+            fpath = Path(root) / fname
+            if _is_oss_notice_file(fpath):
+                rel_entry = (rel_root / fname).as_posix()
+                violations.extend(scan_bytes_for_preview_leaks(fpath, rel_entry, allow_aztec_in_notices=True))
+
+    if tauri_bin is not None:
+        if not tauri_bin.is_file():
+            violations.append(f"Missing expected Tauri executable: {tauri_bin}")
+        else:
+            violations.extend(scan_bytes_for_preview_leaks(tauri_bin, str(tauri_bin), allow_aztec_in_notices=False))
+
+    if dist_dir is not None:
+        violations.extend(audit_dist_dir(dist_dir))
 
     return violations
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: verify_prod_exclusion.py <path/to/Cloak.app>", file=sys.stderr)
-        return 2
-    app_path = Path(sys.argv[1]).resolve()
-    violations = audit_bundle(app_path)
+    parser = argparse.ArgumentParser(description="Fail-closed production exclusion audit for Regents Cloak release bundles.")
+    parser.add_argument("app_path", help="Path to production Cloak.app bundle")
+    parser.add_argument("--tauri-bin", type=Path, default=None, help="Optional release Tauri binary to scan for dev preview leaks")
+    parser.add_argument("--dist-dir", type=Path, default=None, help="Optional windows/dist directory to scan for dev preview leaks")
+    args = parser.parse_args()
+
+    app_path = Path(args.app_path).resolve()
+    violations = audit_bundle(app_path, tauri_bin=args.tauri_bin, dist_dir=args.dist_dir)
     if violations:
         print(f"PROD_EXCLUSION_FAILED ({len(violations)} violation(s)) for {app_path}:", file=sys.stderr)
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
         return 1
-    print(f"PROD_EXCLUSION_OK: {app_path} (0 dev testchain/JS-worker/ZK artifacts)")
+    print(f"PROD_EXCLUSION_OK: {app_path} (0 dev testchain/JS-worker/ZK/preview-rail artifacts)")
     return 0
 
 

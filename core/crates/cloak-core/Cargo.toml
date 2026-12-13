@@ -13,6 +13,7 @@ workspace = true
 [features]
 default = []
 linux-keyring = ["dep:oo7"]
+dev-private-funds = []
 
 [dependencies]
 base64.workspace = true

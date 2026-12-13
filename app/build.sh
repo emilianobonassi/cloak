@@ -94,17 +94,20 @@ fi
 (cd guest/near && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-near)
 (cd guest/sender && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-sender)
 wallet_flags=""
+ffi_extra_flags=""
 if [ -n "$dev" ]; then
 	# From inside wallet/, so its pinned Rust version is the one used.
 	(cd wallet && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 \
 		--bin cloak-wallet --bin cloak-wallet-testchain)
-	wallet_flags="-Xswiftc -DCLOAK_SHIELDED_WALLET_DEV"
+	wallet_flags="-Xswiftc -DCLOAK_SHIELDED_WALLET_DEV -Xswiftc -DCLOAK_DEV_PRIVATE_FUNDS"
+	ffi_extra_flags="--dev-private-funds"
 else
 	(cd wallet && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 \
 		--bin cloak-wallet)
 fi
 # Build the shared Rust core staticlib and confined model-share helper before SwiftPM links RegentsCloak / cloak.
-lockf /tmp/cloak-build.lock nice -n 10 ./scripts/build_cloak_ffi.sh release
+# shellcheck disable=SC2086
+lockf /tmp/cloak-build.lock nice -n 10 ./scripts/build_cloak_ffi.sh release $ffi_extra_flags
 (cd core && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-share-worker)
 # Unquoted: two words or none.
 # shellcheck disable=SC2086

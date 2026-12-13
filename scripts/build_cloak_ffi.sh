@@ -3,8 +3,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="${1:-debug}"
+DEV_PRIVATE_FUNDS=0
+shift || true
+for arg in "$@"; do
+  case "$arg" in
+    --dev-private-funds) DEV_PRIVATE_FUNDS=1 ;;
+    *) echo "error: unknown flag '$arg'" >&2; exit 2 ;;
+  esac
+done
 
 CARGO_ARGS=(build -p cloak-ffi --manifest-path "$ROOT/core/Cargo.toml")
+if [[ "$DEV_PRIVATE_FUNDS" == "1" ]]; then
+  CARGO_ARGS+=(--features dev-private-funds)
+fi
 if [[ "$PROFILE" == "release" ]]; then
   CARGO_ARGS+=(--release)
   LIB_PATH="$ROOT/core/target/release/libcloak_ffi.a"
@@ -33,6 +44,9 @@ trap 'rm -f "$NM_TMP"' EXIT
 # short substrings like "whir" while still inspecting 100% of exported symbol lines.
 nm -gU "$LIB_PATH" | grep -v '\.rcgu\.o:$' > "$NM_TMP"
 FORBIDDEN_RE='ShieldedWallet|RAILGUN|Railgun|ShieldedHardware|ShieldedMacUSB|PrivacyPools|PrivacyPoolV2|0xbow|LeanSphincs|LeanSPHINCS|lean_vm|FramesAccount|FramesEncoder|Eip8141|Eip8250|Eip8288|Daisugi|PqFrames|PqSigner|LeanPcs|Whir|PcsClaim|PrivacyRail'
+if [[ "$DEV_PRIVATE_FUNDS" != "1" ]]; then
+  FORBIDDEN_RE="${FORBIDDEN_RE}|cloak_tacit|tacit_starfish|Starfish|starfish_verify|Aztec|dev_private_funds"
+fi
 if grep -Eiq "$FORBIDDEN_RE" "$NM_TMP"; then
   echo "error: forbidden dev-only symbol leaked into $LIB_PATH" >&2
   grep -Ei "$FORBIDDEN_RE" "$NM_TMP" | head -n 10 >&2

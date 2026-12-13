@@ -72,9 +72,9 @@ camel_struct!(pub struct ShieldedWalletDevStatusDto {
 });
 
 fn env_truthy(val: &str) -> bool { matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") }
+/// Compile-time-only dev gate (never reads runtime `std::env::var` in release builds).
 pub fn compile_or_env_dev_flag() -> Option<&'static str> {
-    if option_env!("CLOAK_SHIELDED_WALLET_DEV").is_some_and(env_truthy) { Some("compile-flag") }
-    else if std::env::var("CLOAK_SHIELDED_WALLET_DEV").ok().as_deref().is_some_and(env_truthy) { Some("env") } else { None }
+    if option_env!("CLOAK_SHIELDED_WALLET_DEV").is_some_and(env_truthy) { Some("compile-flag") } else { None }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
