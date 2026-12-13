@@ -1039,6 +1039,7 @@ struct ModelSharingSection: View {
     @State private var pirateFaceLicenseHint: String?
     @State private var pendingPirateFaceP2P: PendingPirateFaceP2P?
     @State private var startingPirateFaceRepos = Set<String>()
+    @State private var confirmExternalURL: URL?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private let pinnedBreakUIMode: Bool
     @State private var breakUIMode: BreakUIFixtureMode
@@ -1525,7 +1526,6 @@ struct ModelSharingSection: View {
                                         .truncationMode(.middle)
                                 }
                                 .controlSize(.mini)
-                                .frame(maxWidth: 260, alignment: .leading)
                                 .disabled(pirateFaceLookupLoading || !canQueryControlPlane)
                             }
                         }
@@ -1977,7 +1977,19 @@ struct ModelSharingSection: View {
         }
         VStack(alignment: .leading, spacing: 2) {
             ForEach(["https://openface.co", "https://pirateface.co", "https://github.com/openface-ai/openface", "https://github.com/pirateface/pirateface_cli", "https://github.com/TheFreeIntelligenceCompany/modeltorrent", "https://github.com/ikatson/rqbit"], id: \.self) { raw in
-                Link(raw, destination: URL(string: raw)!).font(.caption2.monospaced()).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                if let url = URL(string: raw) {
+                    Button {
+                        confirmExternalURL = url
+                    } label: {
+                        Text(verbatim: raw)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tint)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open \(raw) in default browser")
+                }
             }
         }
     }
@@ -2112,15 +2124,28 @@ struct ModelSharingSection: View {
         } message: { install in
             Text(verbatim: "\(install.identity)\n\nCloak’s confined worker uploads these public model files from a read-only copy at up to 1 MiB/s. Public BitTorrent peers and trackers can see your IP address. Click Stop or leave All modes to stop within 2 seconds.")
         }
+        .sheet(isPresented: Binding(get: { confirmExternalURL != nil }, set: { if !$0 { confirmExternalURL = nil } })) {
+            if let url = confirmExternalURL {
+                ExternalBrowserConfirmSheet(
+                    url: url,
+                    onConfirm: { NSWorkspace.shared.open(url) },
+                    onClose: { confirmExternalURL = nil }
+                )
+            }
+        }
     }
 
     private func invokeShareFFI<P: Encodable & Sendable, R: Decodable & Sendable>(
         _ op: String, params: P, priority: TaskPriority = .userInitiated,
         onComplete: @escaping @MainActor (Result<R, Error>) -> Void
     ) {
-        Task.detached(priority: priority) {
-            let result = Result { try CloakFFI.invoke(op, params: params) as R }
-            await MainActor.run { onComplete(result) }
+        Task(priority: priority) {
+            do {
+                let value: R = try await CloakFFI.invokeDetached(op, params: params)
+                await MainActor.run { onComplete(.success(value)) }
+            } catch {
+                await MainActor.run { onComplete(.failure(error)) }
+            }
         }
     }
 

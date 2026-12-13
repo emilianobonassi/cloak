@@ -3057,10 +3057,14 @@ tauri_sync_cmd!(start_openrouter_pkce(callback_port: u16) -> Result<Value, AppEr
 });
 
 #[tauri::command]
-fn get_model_share_status(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
-    let snap = cloak_model_share::runtime::global_share_runtime()
-        .snapshot(&runtime.data_dir)
-        .map_err(AppError::Storage)?;
+async fn get_model_share_status(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+    let data_dir = runtime.data_dir.clone();
+    let snap = tokio::task::spawn_blocking(move || {
+        cloak_model_share::runtime::global_share_runtime().snapshot(&data_dir)
+    })
+    .await
+    .map_err(|e| AppError::Runtime(e.to_string()))?
+    .map_err(AppError::Storage)?;
     serde_json::to_value(snap).map_err(|e| AppError::Runtime(e.to_string()))
 }
 
@@ -3096,8 +3100,13 @@ async fn browse_openface_catalog(
         safe_only: safe_only.unwrap_or(false),
     };
     if offline_snapshot_only.unwrap_or(false) {
-        let res = cloak_model_share::snapshot::search_local_snapshot(&runtime.data_dir, &q)
-            .map_err(|e| AppError::Runtime(e.to_string()))?;
+        let data_dir = runtime.data_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            cloak_model_share::snapshot::search_local_snapshot(&data_dir, &q)
+        })
+        .await
+        .map_err(|e| AppError::Runtime(e.to_string()))?
+        .map_err(|e| AppError::Runtime(e.to_string()))?;
         return serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()));
     }
     let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));

@@ -32,6 +32,12 @@ fn integration_catalog_covers_all_four_spheres_with_unique_ids() {
         assert!(private_ids.contains(required), "missing Private descriptor: {required}");
     }
 
+    let local_catalog = reg.integration_catalog(Some(IntegrationSphere::Local));
+    let local_ids: BTreeSet<&str> = local_catalog.iter().map(|d| d.id.as_str()).collect();
+    for required in ["local_models", "local_swarm", "local_library", "local_voice"] {
+        assert!(local_ids.contains(required), "missing Local descriptor: {required}");
+    }
+
     let work_catalog = reg.integration_catalog(Some(IntegrationSphere::Work));
     let work_ids: BTreeSet<&str> = work_catalog.iter().map(|d| d.id.as_str()).collect();
     for required in ["darkbloom", "antseed", "taskmarket", "poidh", "imd", "arkhai"] {

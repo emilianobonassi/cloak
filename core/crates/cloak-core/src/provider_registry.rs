@@ -333,6 +333,7 @@ impl ProviderRegistry {
         };
 
         items.push(entry("local_models", IntegrationSphere::Local, "Inference", "Local Models", "Offline GGUF and Apple Silicon MLX inference on device.", None, false, false, ALL_PLATFORMS, &["llama", "mlx", "gguf", "offline"]));
+        items.push(entry("local_swarm", IntegrationSphere::Local, "Distribution", "Model Swarm (OpenFace + Pirate Face)", "Verified decentralized Hugging Face browsing, Tor .onion snapshots, selective quants, and confined P2P seeding.", Some("https://openface.co"), false, true, ALL_PLATFORMS, &["swarm", "openface", "pirateface", "torrent", "p2p", "seed", "huggingface", "onion", "quant"]));
         items.push(entry("local_library", IntegrationSphere::Local, "Knowledge", "Local Library & RAG", "Private local folder indexing and retrieval without cloud upload.", None, false, false, ALL_PLATFORMS, &["rag", "folders", "notes", "documents"]));
         items.push(entry("local_voice", IntegrationSphere::Local, "Audio", "Voice & Transcription", "Offline Whisper speech-to-text and Kokoro/Supertonic voice synthesis.", None, false, false, ALL_PLATFORMS, &["whisper", "kokoro", "tts", "voice"]));
         items.push(entry("secrets_broker", IntegrationSphere::Local, "Connected Tools", "1Password · Secrets & SSH Broker", "Touch ID / owner-approved 1Password secrets, hostbound SSH keys, and Git signing via nearai/op-broker.", Some("https://github.com/nearai/op-broker"), false, false, ALL_PLATFORMS, &["1password", "op-broker", "ssh", "git", "secrets", "broker"]));
