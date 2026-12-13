@@ -51,6 +51,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -261,15 +262,22 @@ func run(conn net.Conn, out *frames, task request) (exit, error) {
 	// execs it) kills the namespace's first process (--die-with-parent), and
 	// with it every process in the sandbox. Once the task has been waited
 	// for, this kills nothing.
+	var done atomic.Bool
 	go func() {
 		_, _ = conn.Read(make([]byte, 1))
-		_ = cmd.Process.Kill()
+		if !done.Load() {
+			if pid := cmd.Process.Pid; pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+			_ = cmd.Process.Kill()
+		}
 	}()
 	var lines sync.WaitGroup
 	lines.Add(2)
 	go func() { defer lines.Done(); out.lines('O', stdout, cmd.Process) }()
 	go func() { defer lines.Done(); out.lines('E', stderr, cmd.Process) }()
 	lines.Wait()
+	done.Store(true)
 	_ = cmd.Wait()
 	status := cmd.ProcessState.Sys().(syscall.WaitStatus)
 	if status.Signaled() {
@@ -372,14 +380,13 @@ func agentFile(path string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(data)
+	if _, err = file.Write(data); err == nil {
+		err = file.Chown(agentUID, agentGID)
+	}
 	if closed := file.Close(); err == nil {
 		err = closed
 	}
-	if err != nil {
-		return err
-	}
-	return os.Chown(path, agentUID, agentGID)
+	return err
 }
 
 // frames writes to the host, one frame at a time.

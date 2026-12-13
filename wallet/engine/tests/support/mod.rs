@@ -1087,3 +1087,43 @@ pub fn encode_erc20_word_call(selector: [u8; 4], arg1: Address, arg2: Option<&[u
     }
     out
 }
+
+pub fn eth_call_str(rpc: &str, to: &str, data: &str) -> String {
+    curl_rpc(rpc, "eth_call", json!([{"to": to, "data": data}, "latest"])).unwrap()["result"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+pub fn eth_bal(rpc: &str, addr: &str) -> U256 {
+    parse_u256_hex(curl_rpc(rpc, "eth_getBalance", json!([addr, "latest"])).unwrap()["result"].as_str().unwrap())
+}
+
+pub fn erc20_bal(rpc: &str, token: &str, owner: Address) -> U256 {
+    let data = format!("0x{}", hex::encode(encode_erc20_word_call([0x70, 0xa0, 0x82, 0x31], owner, None)));
+    parse_u256_hex(&eth_call_str(rpc, token, &data))
+}
+
+pub fn run_pp_node_script(node_bin: &Path, script: &str, stdin_bytes: Option<&[u8]>) -> String {
+    let nm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../privacy-pools-worker/node_modules").canonicalize().unwrap();
+    let mut cmd = Command::new(node_bin);
+    cmd.env("NODE_PATH", nm).arg("-e").arg(script).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() { cmd.stdin(Stdio::piped()); }
+    let mut child = cmd.spawn().expect("spawn node helper");
+    if let Some(bytes) = stdin_bytes {
+        child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "node helper failed:\nstderr={}\nstdout={}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+pub fn forward_http_raw(target_port: u16, method: &str, path: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let mut upstream = TcpStream::connect(("127.0.0.1", target_port)).ok()?;
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    upstream.write_all(head.as_bytes()).ok()?;
+    upstream.write_all(body).ok()?;
+    let mut reply = Vec::new();
+    upstream.read_to_end(&mut reply).ok()?;
+    Some(reply)
+}

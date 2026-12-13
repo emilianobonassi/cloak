@@ -443,6 +443,21 @@ pub fn classify_linux_meminfo(contents: &str) -> MemoryPressureLevel {
     }
 }
 
+/// Resolves the current process's cgroup v2 `memory.events` path from `/proc/self/cgroup`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_cgroup_memory_events_path(proc_self_cgroup: &str) -> std::path::PathBuf {
+    let rel = proc_self_cgroup.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("0::")?;
+        let trimmed = rest.trim().trim_start_matches('/');
+        if trimmed.split('/').any(|seg| seg == "..") { return None; }
+        Some(trimmed)
+    });
+    match rel {
+        Some(r) if !r.is_empty() => std::path::Path::new("/sys/fs/cgroup").join(r).join("memory.events"),
+        _ => std::path::PathBuf::from("/sys/fs/cgroup/memory.events"),
+    }
+}
+
 /// Samples live Linux OS memory pressure from PSI (`/proc/pressure/memory`),
 /// cgroup v2 (`memory.events`), and `/proc/meminfo`. Returns `Normal` on non-Linux hosts.
 pub fn probe_linux_memory_pressure(prev_cgroup_events: &mut Option<String>) -> MemoryPressureLevel {
@@ -457,7 +472,10 @@ pub fn probe_linux_memory_pressure(prev_cgroup_events: &mut Option<String>) -> M
         if let Ok(psi) = std::fs::read_to_string("/proc/pressure/memory") {
             level = max_memory_pressure(level, classify_linux_psi(&psi));
         }
-        if let Ok(cg) = std::fs::read_to_string("/sys/fs/cgroup/memory.events") {
+        let cg_path = std::fs::read_to_string("/proc/self/cgroup")
+            .map(|c| linux_cgroup_memory_events_path(&c))
+            .unwrap_or_else(|_| std::path::PathBuf::from("/sys/fs/cgroup/memory.events"));
+        if let Ok(cg) = std::fs::read_to_string(&cg_path).or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory.events")) {
             if let Some(prev) = prev_cgroup_events.as_deref() {
                 level = max_memory_pressure(level, classify_linux_cgroup_events(prev, &cg));
             }
@@ -660,5 +678,13 @@ mod tests {
         // New request finishes and releases -> now 0.
         gov.release_heavy_model(HeavyModelKind::LocalChat, "chat-4b", t0 + Duration::from_secs(3));
         assert_eq!(gov.snapshot().resident_heavy_slots[0].in_flight, 0);
+    }
+
+    #[test]
+    fn parses_linux_cgroup_v2_memory_events_path_and_rejects_traversal() {
+        let p = linux_cgroup_memory_events_path("1:name=systemd:/foo\n0::/user.slice/user-1000.slice/session-2.scope\n");
+        assert_eq!(p, std::path::PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice/session-2.scope/memory.events"));
+        assert_eq!(linux_cgroup_memory_events_path("0::/\n"), std::path::PathBuf::from("/sys/fs/cgroup/memory.events"));
+        assert_eq!(linux_cgroup_memory_events_path("0::/../../etc\n"), std::path::PathBuf::from("/sys/fs/cgroup/memory.events"));
     }
 }

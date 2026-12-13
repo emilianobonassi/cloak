@@ -96,6 +96,7 @@ pub fn configure_hidden_tokio(cmd: &mut tokio::process::Command) {
 }
 pub fn open_sqlite(path: &Path, init_sql: &str) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
     if !init_sql.is_empty() { db.execute_batch(init_sql)?; }
     Ok(db)
 }
@@ -108,7 +109,7 @@ pub fn write_export_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()>
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = f.set_permissions(fs::Permissions::from_mode(0o600)); }
     if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) { let _ = fs::remove_file(&tmp); return Err(e); }
-    drop(f); #[cfg(windows)] if path.exists() { let _ = fs::remove_file(path); }
+    drop(f);
     fs::rename(&tmp, path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
 }
 
@@ -150,6 +151,7 @@ pub async fn run_bounded(mut command: tokio::process::Command, limit: Duration) 
     #[cfg(target_os = "linux")] cloak_core::configure_child_death_signal(command.as_std_mut());
     let label = if cfg!(windows) { "Windows PowerShell" } else { "System command" };
     let child = command.spawn().map_err(|_| format!("{label} didn't start."))?;
+    #[cfg(windows)] let _job = child.id().and_then(|pid| cloak_core::ProcessJobObject::attach_pid(pid).ok());
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(_)) => Err(format!("{label} stopped answering.")),

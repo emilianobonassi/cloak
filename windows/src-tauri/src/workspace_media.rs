@@ -115,7 +115,9 @@ pub async fn search_windows_media(runtime: State<'_, Arc<CloakRuntime>>, folder_
         child.env("CLOAK_MEDIA_PACK", pack).env("CLOAK_MEDIA_SCRATCH", scratch.path())
             .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("media-appcontainer.ps1")])
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        let status = tokio::select! { _ = revoked.changed() => return Err("The selected collection changed.".into()), s = child.status() => s.map_err(|_| "Windows couldn't start media search. Try again.")? };
+        let mut spawned = child.spawn().map_err(|_| "Windows couldn't start media search. Try again.")?;
+        let _job = spawned.id().and_then(|pid| cloak_core::ProcessJobObject::attach_pid(pid).ok());
+        let status = tokio::select! { _ = revoked.changed() => return Err("The selected collection changed.".into()), s = spawned.wait() => s.map_err(|_| "Windows couldn't finish the media search. Try again.")? };
         if !status.success() {
             return Err(match status.code() {
                 Some(36) => "Offline media search stopped on this Windows Server. Open the collection in Cloak on Windows 11, or use Library here to search indexed text.",

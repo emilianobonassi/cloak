@@ -114,7 +114,7 @@ export function GeneralView({
   checkUpdates: boolean; onUpdatesChecked: () => void; trustProofsRequestSeq?: number; phonePairRequestSeq?: number;
 }) {
   const [tab, setTab] = useState<SettingsTab>(requestedTab?.tab ?? "preferences"), [modal, setModal] = useState<null | "credits" | "restore" | "trust">(null);
-  const [techOpen, setTechOpen] = useState(false), [memory, setMemory] = useState<MemoryDto | null>(null), [kvCache, setKvCache] = useState<EncryptedKvCacheStatusDto | null>(null), [portDraft, setPortDraft] = useState(String(state.doorPort)), [appVersion, setAppVersion] = useState("0.9.6");
+  const [techOpen, setTechOpen] = useState(false), [memory, setMemory] = useState<MemoryDto | null>(null), [kvCache, setKvCache] = useState<EncryptedKvCacheStatusDto | null>(null), [portDraft, setPortDraft] = useState(String(state.doorPort)), [appVersion, setAppVersion] = useState("0.11.0");
   useEffect(() => { void getVersion().then(setAppVersion).catch(() => {}); }, []);
   const daemonAct = useKeyedAsync(onAnnounce), kvAct = useAsyncAction(async (fn: () => Promise<void>) => fn(), onAnnounce);
   const portAct = useAsyncAction(async () => {
@@ -176,9 +176,9 @@ export function GeneralView({
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1"><p className="text-[12px] text-muted">Your local files and notes never leave this {deviceNoun(state.platform)}.</p><button type="button" onClick={onOpenAppsFirewall} className="cloak-btn-secondary">Firewall Rules…</button></div>
           </SectionCard>
 
-          <WindowsUpdates onStateUpdated={onStateUpdated} checkNow={checkUpdates} onCheckStarted={onUpdatesChecked} onOpenSecuritySettings={() => document.getElementById("rule-1-heading")?.scrollIntoView({ behavior: "smooth", block: "start" })} checksAutomatically={state.checkUpdatesAutomatically} updateAvailable={state.updateAvailable} securityProfile={state.securityProfile} platform={state.platform} />
+          <WindowsUpdates onStateUpdated={onStateUpdated} checkNow={checkUpdates} onCheckStarted={onUpdatesChecked} onOpenSecuritySettings={() => document.getElementById("rule-1-heading")?.scrollIntoView({ behavior: "smooth", block: "start" })} checksAutomatically={state.checkUpdatesAutomatically} updateAvailable={state.updateAvailable} securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} platform={state.platform} />
 
-          <RegentsAccountCard securityProfile={state.securityProfile} onAnnounce={onAnnounce} />
+          <RegentsAccountCard securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} onAnnounce={onAnnounce} />
           <WalletBackupsCard platform={state.platform} securityProfile={state.securityProfile} onOpenFunds={onOpenFunds} onOpenPrivateFunds={onOpenPrivateFunds} />
           <PhoneCompanionCard platform={state.platform} onAnnounce={onAnnounce} openPairModalSeq={phonePairRequestSeq} />
 
@@ -221,7 +221,7 @@ export function GeneralView({
           <SectionCard headingId="about-heading" title="Verification & About" className="p-5 space-y-3">
             <KvList className="divide-y divide-hairline [&>*]:py-2.5 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0" rows={[
               { label: "Release", value: `v${appVersion} · ${platformLabel(state.platform)}`, mono: true },
-              { label: <div><p className="text-[13.5px] font-medium text-ink">Trust &amp; Proofs</p><p className="text-[12px] text-sec">Proof of what Cloak runs and sends (TEE attestation, manifest pins, 31 TLA+ &amp; Z3 formal proofs).</p></div>, value: "", actions: <button type="button" className="cloak-btn-primary inline-flex shrink-0 items-center gap-1.5" onClick={() => setModal("trust")}><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />Open…</button> },
+              { label: <div><p className="text-[13.5px] font-medium text-ink">Trust &amp; Proofs</p><p className="text-[12px] text-sec">Proof of what Cloak runs and sends (TEE attestation, manifest pins, 44 TLA+ models &amp; 6 Z3 checks).</p></div>, value: "", actions: <button type="button" className="cloak-btn-primary inline-flex shrink-0 items-center gap-1.5" onClick={() => setModal("trust")}><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />Open…</button> },
               { label: <span className="text-[13.5px] font-medium text-ink">Welcome Tour</span>, value: "", actions: <button type="button" className="cloak-btn-secondary" onClick={onOpenTour}>Open Tour…</button> },
               { label: <span className="text-[13.5px] font-medium text-ink">Credits &amp; Licenses</span>, value: "", actions: <button type="button" className="cloak-btn-secondary" onClick={() => setModal("credits")}>Open Credits…</button> },
             ]} />

@@ -43,4 +43,20 @@ struct SparklePQVerifierTests {
         #expect(throws: SparklePQVerifier.VerificationError.self) { _ = try SparklePQVerifier.verifyDownloadedArchive(filename: m.checksums.dmgFilename, manifest: m, sparkleCacheRoot: cache) }
         await #expect(throws: SparklePQVerifier.VerificationError.self) { _ = try await SparklePQVerifier.verifyStagedAppBundle(manifest: m, sparkleCacheRoot: cache) }
     }
+
+    @Test("verifyDownloadedArchive verifies delta-only downloads and fails closed on tampered delta")
+    func verifiesDeltaOnlyAndRejectsTamperedDelta() async throws {
+        let dmg = Data("valid-dmg-2".utf8), delta = Data("valid-delta-2".utf8), rel = try signedRelease(dmg: dmg, delta: delta)
+        let m = try await SparklePQVerifier.verifyManifest(fileURL: rel.url, displayVersion: "0.9.7", build: "600", deltaFilename: rel.deltaName, publicKeyBase64: rel.kp.publicKeyBase64, fetch: { rel.files[$0.lastPathComponent]! })
+        let cache = FileManager.default.temporaryDirectory.appending(path: "spq-delta-\(UUID().uuidString)"); defer { try? FileManager.default.removeItem(at: cache) }
+        let dl = cache.appending(path: "PersistentDownloads/t"); try FileManager.default.createDirectory(at: dl, withIntermediateDirectories: true)
+        try delta.write(to: dl.appending(path: rel.deltaName))
+        let verified = try SparklePQVerifier.verifyDownloadedArchive(filenames: [rel.deltaName, m.checksums.dmgFilename], manifest: m, sparkleCacheRoot: cache)
+        #expect(verified.lastPathComponent == rel.deltaName)
+        try dmg.write(to: dl.appending(path: m.checksums.dmgFilename))
+        try Data("tampered-delta".utf8).write(to: dl.appending(path: rel.deltaName))
+        #expect(throws: SparklePQVerifier.VerificationError.self) {
+            _ = try SparklePQVerifier.verifyDownloadedArchive(filenames: [rel.deltaName, m.checksums.dmgFilename], manifest: m, sparkleCacheRoot: cache)
+        }
+    }
 }

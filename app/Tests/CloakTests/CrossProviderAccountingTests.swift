@@ -8,10 +8,7 @@ import Testing
 @Suite("Cross-Provider Accounting (Boundless, NEAR AI, zkAPI ETH)")
 struct CrossProviderAccountingTests {
     private static func httpPost(port: UInt16, path: String, auth: String, body: String) async throws -> (status: Int, body: String) {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
-        req.httpMethod = "POST"; req.setValue(auth, forHTTPHeaderField: "Authorization"); req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = Data(body.utf8)
-        let (data, response) = try await URLSession.shared.data(for: req)
-        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+        try await cloakTestHTTPPostAuth(port: port, path: path, auth: auth, body: body)
     }
     // MARK: - 1. Boundless (Tempo USDC.e MPP)
     @Test("Boundless Remote.sendWithReceipt measures exact Tempo channel voucher delta and parses tokens")

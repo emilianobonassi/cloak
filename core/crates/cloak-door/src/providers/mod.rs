@@ -52,7 +52,7 @@ impl CompatProviderHooks {
     fn for_route(route: DoorRoute, s: &CloudRouteSettings, for_inference: bool) -> Result<Self, DoorFailure> {
         Ok(match route {
             DoorRoute::PrimeInference => Self::Prime(PrimeHooks { team_id: s.prime_team_id.clone(), show_gateway_models: s.prime_show_gateway_models, ..Default::default() }),
-            DoorRoute::OpenRouter => Self::OpenRouter(OpenRouterHooks { allowed_hosts: s.openrouter_allowed_hosts.clone(), require_zdr: s.openrouter_require_zdr, allow_plugins: false, attribution_opt_in: s.openrouter_attribution, security_profile: cloak_core::SecurityProfile::PrivateCloud }),
+            DoorRoute::OpenRouter => Self::OpenRouter(OpenRouterHooks { allowed_hosts: s.openrouter_allowed_hosts.clone(), require_zdr: s.openrouter_require_zdr, allow_plugins: false, attribution_opt_in: s.openrouter_attribution, security_profile: s.security_profile }),
             DoorRoute::Engy => Self::Engy(EngyHooks { require_zdr: s.engy_require_zdr, allowed_regions: s.engy_allowed_regions.clone(), request_toploc: s.engy_request_toploc }),
             DoorRoute::DeepInfra => Self::DeepInfra(DeepInfraHooks),
             DoorRoute::AkashMl => Self::AkashMl(AkashMlHooks),

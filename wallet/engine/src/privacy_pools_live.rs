@@ -5,7 +5,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -645,8 +644,13 @@ impl PrivacyPoolsLiveSession {
             }
         }
 
+        let on_chain_root = asp["onChainRoot"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Failure::rejected("ASP sync returned an empty or missing on-chain root.", "pp asp missing_root"))?;
         self.state.last_synced_block = synced_block;
-        self.state.last_verified_asp_root = asp["onChainRoot"].as_str().unwrap_or_default().to_owned();
+        self.state.last_verified_asp_root = on_chain_root.to_owned();
         self.reconcile_rows_inner(None).await?;
         self.vault_store.save(&self.state)?;
         Ok(self.live_state())
@@ -812,10 +816,13 @@ impl PrivacyPoolsLiveSession {
                 let fee_u128 = q["feeAmount"].as_str()
                     .and_then(|s| s.parse::<u128>().ok())
                     .ok_or_else(|| Failure::rejected("Relayer quote returned a missing or invalid feeAmount.", "pp relayer invalid_fee"))?;
-                if note.amount_raw < parsed_input_raw.saturating_add(fee_u128) {
+                let total_needed = parsed_input_raw.checked_add(fee_u128).ok_or_else(|| {
+                    Failure::rejected("Amount plus relayer fee overflows u128.", "pp relayer fee_overflow")
+                })?;
+                if note.amount_raw < total_needed {
                     return Err(Failure::rejected("ASP-approved note balance is too small to cover amount plus relayer fee.", "pp insufficient_balance"));
                 }
-                let change_raw = note.amount_raw.saturating_sub(parsed_input_raw.saturating_add(fee_u128));
+                let change_raw = note.amount_raw - total_needed;
                 if req.kind == PrivacyPoolsOpKind::PrivateTransfer && change_raw > 0 && self.verified_circuit_on_disk(tier, "transact_1x2").is_none() {
                     return Err(Failure::rejected("Pre-warm Privacy Pools circuits first (missing transact_1x2 for private transfer with change).", "pp prepare prewarm_required"));
                 }
@@ -823,6 +830,9 @@ impl PrivacyPoolsLiveSession {
                     .filter(|&ms| ms > 0)
                     .map(|ms| ms / 1000)
                     .ok_or_else(|| Failure::rejected("Relayer quote missing valid feeCommitment expiration.", "pp relayer invalid_expiry"))?;
+                if fee_exp_secs <= now {
+                    return Err(Failure::rejected("Relayer quote is already expired.", "pp relayer expired_quote"));
+                }
                 let exp_s = fee_exp_secs.min(now + DEFAULT_QUOTE_TTL_SECS);
                 let (min_out, summary) = match (&req.kind, &route) {
                     (PrivacyPoolsOpKind::RelayedWithdraw, AssetRoute::YieldShareWrapped { share_token_address, pp_router_address, external_symbol, share_symbol, .. }) => {
@@ -1549,14 +1559,20 @@ impl PrivacyPoolsLiveSession {
 
     async fn broadcast_and_reconcile_signed(&mut self, exec_op_id: &str, row_key: &str, expected_hash: &str, raw_tx_hex: &str, report: &Report) -> Result<String, Failure> {
         let hash = self.broadcast_raw_tx(exec_op_id, raw_tx_hex).await?;
-        if hash != expected_hash {
-            if let Some(r) = self.state.recovery_rows.get_mut(row_key) { r.tx_hash = Some(hash.clone()); }
-            self.vault_store.save(&self.state)?;
+        if !hash.eq_ignore_ascii_case(expected_hash) {
+            // Fail closed: NEVER overwrite `expected_hash` with an RPC-supplied hash (a hostile RPC
+            // could forward our real deposit while returning an unrelated reverted tx hash, causing
+            // reconcile to delete `note_secrets` and permanently strand funds).
+            return Err(Failure::new(
+                Code::Network,
+                "RPC returned a transaction hash that disagrees with the locally signed transaction; preserving local recovery state and note secrets.",
+                "pp rpc tx_hash_mismatch",
+            ));
         }
         report(Progress::Step { step: Step::Confirming });
         self.reconcile_after_broadcast(exec_op_id, row_key).await;
         self.vault_store.save(&self.state)?;
-        Ok(hash)
+        Ok(expected_hash.to_owned())
     }
 
     async fn is_row_nonce_consumed(&mut self, rec_op: &str, row: &PrivacyPoolsRecoveryRow) -> bool {
@@ -1699,12 +1715,18 @@ impl PrivacyPoolsLiveSession {
         let Some(lh) = self.state.note_label_hashes.get(commitment) else {
             return false;
         };
-        let normalized_dec = lh.strip_prefix("0x").or_else(|| lh.strip_prefix("0X"))
-            .and_then(|h| U256::from_str_radix(h, 16).ok())
-            .map(|v| v.to_string());
+        let parse_u256 = |raw: &str| -> Option<U256> {
+            let t = raw.trim();
+            if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                U256::from_str_radix(h, 16).ok()
+            } else {
+                U256::from_str_radix(t, 10).ok()
+            }
+        };
+        let lh_val = parse_u256(lh);
         self.cached_asp_leaves.iter().any(|leaf| {
             leaf.eq_ignore_ascii_case(lh)
-                || normalized_dec.as_deref().is_some_and(|d| leaf == d)
+                || lh_val.is_some_and(|target| parse_u256(leaf) == Some(target))
         })
     }
 
@@ -1872,7 +1894,17 @@ impl PrivacyPoolsLiveSession {
     }
 
     async fn broker_tx_receipt(&mut self, op_id: &str, tx_hash: &str) -> Result<Option<Value>, Failure> {
-        self.broker_tx_lookup(op_id, "eth_getTransactionReceipt", tx_hash).await
+        let Some(r) = self.broker_tx_lookup(op_id, "eth_getTransactionReceipt", tx_hash).await? else {
+            return Ok(None);
+        };
+        if let Some(got) = r["transactionHash"].as_str() && !got.eq_ignore_ascii_case(tx_hash) {
+            return Err(Failure::new(
+                Code::Network,
+                "RPC returned a transaction receipt for a different transaction hash.",
+                "pp receipt tx_hash_mismatch",
+            ));
+        }
+        Ok(Some(r))
     }
 
     async fn broker_tx_by_hash(&mut self, op_id: &str, tx_hash: &str) -> Result<Option<Value>, Failure> {
@@ -1886,6 +1918,9 @@ impl PrivacyPoolsLiveSession {
     ) -> Result<String, Failure> {
         let signed = self.sign_eip1559(to.to_owned(), calldata_hex.to_owned(), value_wei.to_owned(), nonce, gas_limit, max_fee, prio_fee, allow_mainnet, signer)?;
         let tx_hash = self.broadcast_raw_tx(op_id, &signed.raw_tx_hex).await?;
+        if !tx_hash.eq_ignore_ascii_case(&signed.tx_hash) {
+            return Err(Failure::new(Code::Network, "RPC returned a transaction hash that disagrees with the locally signed prerequisite transaction.", "pp rpc tx_hash_mismatch"));
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(r) = self.broker_tx_receipt(op_id, &tx_hash).await? {
@@ -1955,7 +1990,7 @@ impl PrivacyPoolsLiveSession {
         let pin = pinned_circuit_artifacts(tier).iter().find(|p| p.circuit == circuit)?;
         let dir = self.artifact_cache.root_dir().join(tier.as_dir_name()).join(circuit);
         let (w, z, v) = (dir.join(format!("{circuit}.wasm")), dir.join(format!("{circuit}.zkey")), dir.join(format!("{circuit}.vkey.json")));
-        let ok = |p: &Path, expected: &str| fs::read(p).ok().is_some_and(|b| hex::encode(Sha256::digest(&b)).eq_ignore_ascii_case(expected));
+        let ok = |p: &Path, expected: &str| matches!(crate::artifacts::verify_file_sha256_streaming(p, None, expected), Ok(true));
         (ok(&w, pin.wasm_sha256) && ok(&z, pin.proving_key_sha256) && ok(&v, pin.verification_key_sha256)).then(|| VerifiedCircuitFiles {
             circuit: circuit.to_owned(), ceremony_tier: tier, wasm_path: w, wasm_sha256: pin.wasm_sha256.to_owned(),
             proving_key_path: z, proving_key_sha256: pin.proving_key_sha256.to_owned(), verification_key_path: v, verification_key_sha256: pin.verification_key_sha256.to_owned(),
@@ -2111,322 +2146,192 @@ fn has_https_proxy() -> bool { std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.tri
 fn unix_now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    const PP_USDC: &str = "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094";
+    const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+    fn open_test_sess(tag: &str, secret: u8) -> (PathBuf, PrivacyPoolsLiveSession) {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", random_hex_tag()));
+        let sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".into(), &dir, &[secret; 32]).unwrap().unwrap();
+        (dir, sess)
+    }
+
+    fn mk_note(c: &str, nf: &str, label: &str, sym: &str, asset: &str, amount_raw: u128, status: PrivacyPoolsNoteStatus, tx: Option<String>, ts: i64) -> PrivacyPoolsNoteRecord {
+        PrivacyPoolsNoteRecord { commitment: c.into(), nullifier: nf.into(), label: label.into(), asset_symbol: sym.into(), pool_asset_address: asset.into(), amount_raw, status, deposit_tx_hash: tx, created_at_unix: ts }
+    }
+
+    fn mk_row(op_id: &str, kind: PrivacyPoolsOpKind, proc_addr: &str, plan_sha: String, asp_root: &str, in_nfs: Vec<String>, out_cs: Vec<String>, tx_hash: Option<String>, ts: i64, pre: BTreeMap<String, PrivacyPoolsNoteStatus>, pending_out: Option<PrivacyPoolsNoteRecord>, fee_exp: Option<i64>) -> PrivacyPoolsRecoveryRow {
+        PrivacyPoolsRecoveryRow { op_id: op_id.into(), kind, chain_id: 8453, processor_address: proc_addr.into(), plan_sha256: plan_sha, asp_root: asp_root.into(), input_nullifiers: in_nfs, output_commitments: out_cs, status: "in_flight".into(), tx_hash, created_at_unix: ts, pre_flight_note_statuses: pre, pending_output_note: pending_out, tx_nonce: None, fee_commitment_expires_at_unix: fee_exp, signer_address: None }
+    }
+
+    fn insert_prepared(sess: &mut PrivacyPoolsLiveSession, op_id: &str, chain_id: u64, kind: PrivacyPoolsOpKind, amt_dec: &str, recipient: Option<&str>, proc_addr: &str, fee_dec: &str, fee_sym: &str, sha: String, rq: bool, asset_addr: &str, amount_raw: u128, fee_raw: u128, selected: Option<PrivacyPoolsNoteRecord>) {
+        let plan = PrivacyPoolsPreparedPlan { op_id: op_id.into(), chain_id, kind, asset_symbol: "USDC".into(), route_label: "USDC".into(), amount_decimal: amt_dec.into(), recipient: recipient.map(str::to_string), processor_address: proc_addr.into(), fee_decimal: fee_dec.into(), fee_symbol: fee_sym.into(), expires_at_unix: unix_now() + 300, plan_sha256: sha, privacy_impact_summary: String::new(), tor_circuit_scope: "pp-test".into(), requires_ragequit_ack: rq };
+        let route = sess.manifest.asset_routes[0].clone();
+        sess.prepared.insert(op_id.into(), PreparedLiveOp { plan, route, pool_asset_addr: asset_addr.into(), amount_raw, fee_raw, asp_root_at_prepare: "123".into(), selected_note: selected, signed_fee_commitment: None, fee_commitment_expires_at_unix: None, recipient_viewing_public_key: None, max_underlying_in: None, min_underlying_out: None });
+    }
 
     #[test]
     fn bn254_label_parses_full_254_bit_poseidon_values_and_rejects_noncanonical_fr() {
-        let max_valid = "21888242871839275222246405745257275088548364400416034343698204186575808495616"; // Fr - 1
+        let max_valid = "21888242871839275222246405745257275088548364400416034343698204186575808495616";
         let hex = parse_bn254_label_hex(max_valid).unwrap();
-        assert_eq!(hex, "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000");
-        assert_eq!(parse_bn254_label_hex(&hex).unwrap(), hex);
-        assert_eq!(parse_bn254_label_hex("0").unwrap_err().place, "pp label zero");
-        assert_eq!(parse_bn254_label_hex("not-a-number").unwrap_err().place, "pp label parse");
-        assert_eq!(
-            parse_bn254_label_hex("21888242871839275222246405745257275088548364400416034343698204186575808495617").unwrap_err().place,
-            "pp label noncanonical"
-        );
-        assert_eq!(parse_bn254_label_hex(&format!("0x{BN254_FR_MODULUS_HEX}")).unwrap_err().place, "pp label noncanonical");
-        assert_eq!(parse_bn254_label_hex("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002").unwrap_err().place, "pp label noncanonical");
+        assert_eq!((hex.as_str(), parse_bn254_label_hex(&hex).unwrap().as_str()), ("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000", hex.as_str()));
+        for (input, place) in [
+            ("0", "pp label zero"), ("not-a-number", "pp label parse"),
+            ("21888242871839275222246405745257275088548364400416034343698204186575808495617", "pp label noncanonical"),
+            (&format!("0x{BN254_FR_MODULUS_HEX}"), "pp label noncanonical"),
+            ("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002", "pp label noncanonical"),
+        ] {
+            assert_eq!(parse_bn254_label_hex(input).unwrap_err().place, place);
+        }
     }
 
     #[test]
     fn hash_plan_binds_recipient_vk_commitment_and_yield_route() {
         let base = hash_plan("op1", 8453, &PrivacyPoolsOpKind::RelayedWithdraw, "0xProc", "USDC", 100, 5, 999, "root1", Some("0xAlice"), Some("0xvk1"), Some("comm1"), false);
-        assert_ne!(base, hash_plan("op1", 8453, &PrivacyPoolsOpKind::RelayedWithdraw, "0xProc", "USDC", 100, 5, 999, "root1", Some("0xBob"), Some("0xvk1"), Some("comm1"), false));
-        assert_ne!(base, hash_plan("op1", 8453, &PrivacyPoolsOpKind::RelayedWithdraw, "0xProc", "USDC", 100, 5, 999, "root1", Some("0xAlice"), Some("0xvk2"), Some("comm1"), false));
-        assert_ne!(base, hash_plan("op1", 8453, &PrivacyPoolsOpKind::RelayedWithdraw, "0xProc", "USDC", 100, 5, 999, "root1", Some("0xAlice"), Some("0xvk1"), Some("comm2"), false));
-        assert_ne!(base, hash_plan("op1", 8453, &PrivacyPoolsOpKind::RelayedWithdraw, "0xProc", "USDC", 100, 5, 999, "root1", Some("0xAlice"), Some("0xvk1"), Some("comm1"), true));
+        for (rcpt, vk, comm, yld) in [(Some("0xBob"), Some("0xvk1"), Some("comm1"), false), (Some("0xAlice"), Some("0xvk2"), Some("comm1"), false), (Some("0xAlice"), Some("0xvk1"), Some("comm2"), false), (Some("0xAlice"), Some("0xvk1"), Some("comm1"), true)] {
+            assert_ne!(base, hash_plan("op1", 8453, &PrivacyPoolsOpKind::RelayedWithdraw, "0xProc", "USDC", 100, 5, 999, "root1", rcpt, vk, comm, yld));
+        }
     }
 
     #[tokio::test]
     async fn execute_rejects_wrong_chain_and_preserves_in_flight_change_across_restart() {
-        let dir = std::env::temp_dir().join(format!("pp-lifecycle-{}", random_hex_tag()));
-        let secret = [0x55u8; 32];
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &secret).unwrap().unwrap();
-        let signer = PrivateKeySigner::random();
-        let rpc = QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap();
-        let noop: Report = Arc::new(|_| {});
-
-        // Wrong chain in prepared plan MUST fail closed before proving/broadcast.
-        let bad_plan = PrivacyPoolsPreparedPlan {
-            op_id: "op-wrong-chain".into(), chain_id: 1, kind: PrivacyPoolsOpKind::RelayedWithdraw,
-            asset_symbol: "USDC".into(), route_label: "USDC".into(), amount_decimal: "1".into(),
-            recipient: Some("0x1111111111111111111111111111111111111111".into()),
-            processor_address: sess.manifest.privacy_pool_relay.to_owned(), fee_decimal: "0.01".into(),
-            fee_symbol: "USDC".into(), expires_at_unix: unix_now() + 300, plan_sha256: "a".repeat(64),
-            privacy_impact_summary: String::new(), tor_circuit_scope: "pp-test".into(), requires_ragequit_ack: false,
-        };
-        let route = sess.manifest.asset_routes[0].clone();
-        sess.prepared.insert("op-wrong-chain".into(), PreparedLiveOp {
-            plan: bad_plan, route, pool_asset_addr: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
-            amount_raw: 1_000_000, fee_raw: 10_000, asp_root_at_prepare: "123".into(),
-            selected_note: None, signed_fee_commitment: None, fee_commitment_expires_at_unix: None,
-            recipient_viewing_public_key: None, max_underlying_in: None, min_underlying_out: None,
-        });
-        let err = sess.execute(&PrivacyPoolsExecuteRequest {
-            op_id: "op-wrong-chain".into(), plan_sha256: "a".repeat(64), owner_authenticated: true, explicit_ragequit_ack: false,
-        }, &signer, &rpc, &noop).await.unwrap_err();
+        let (dir, mut sess) = open_test_sess("pp-lifecycle", 0x55);
+        let (signer, rpc, noop): (_, _, Report) = (PrivateKeySigner::random(), QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap(), Arc::new(|_| {}));
+        let relay = sess.manifest.privacy_pool_relay.to_owned();
+        insert_prepared(&mut sess, "op-wrong-chain", 1, PrivacyPoolsOpKind::RelayedWithdraw, "1", Some("0x1111111111111111111111111111111111111111"), &relay, "0.01", "USDC", "a".repeat(64), false, BASE_USDC, 1_000_000, 10_000, None);
+        let err = sess.execute(&PrivacyPoolsExecuteRequest { op_id: "op-wrong-chain".into(), plan_sha256: "a".repeat(64), owner_authenticated: true, explicit_ragequit_ack: false }, &signer, &rpc, &noop).await.unwrap_err();
         assert_eq!(err.place, "pp exec chain_mismatch");
 
-        // Persist deposit + spend-with-change recovery row to CSW2, restart session, verify change note survives.
-        let change_note = PrivacyPoolsNoteRecord {
-            commitment: "77777777777777777777".into(), nullifier: "88888888888888888888".into(),
-            label: "123456789".into(), asset_symbol: "USDC".into(),
-            pool_asset_address: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094".into(),
-            amount_raw: 25_000_000_000_000_000_000, status: PrivacyPoolsNoteStatus::InFlight,
-            deposit_tx_hash: Some(format!("0x{}", "ab".repeat(32))), created_at_unix: unix_now(),
-        };
+        let change_note = mk_note("77777777777777777777", "88888888888888888888", "123456789", "USDC", PP_USDC, 25_000_000_000_000_000_000, PrivacyPoolsNoteStatus::InFlight, Some(format!("0x{}", "ab".repeat(32))), unix_now());
         sess.state.notes.push(change_note.clone());
         sess.state.note_secrets.insert(change_note.commitment.clone(), format!("0x{}", "cd".repeat(32)));
-        sess.state.recovery_rows.insert("spend-row".into(), PrivacyPoolsRecoveryRow {
-            op_id: "exec-spend-1".into(), kind: PrivacyPoolsOpKind::RelayedWithdraw, chain_id: 8453,
-            processor_address: sess.manifest.privacy_pool_relay.to_owned(), plan_sha256: "b".repeat(64),
-            asp_root: "root1".into(), input_nullifiers: vec!["5555555".into()],
-            output_commitments: vec![change_note.commitment.clone()], status: "in_flight".into(),
-            tx_hash: change_note.deposit_tx_hash.clone(), created_at_unix: unix_now(),
-            pre_flight_note_statuses: BTreeMap::from([("5555555".into(), PrivacyPoolsNoteStatus::AspApprovedSpendable)]),
-            pending_output_note: Some(change_note.clone()),
-            tx_nonce: None, fee_commitment_expires_at_unix: Some(unix_now() + 180), signer_address: None,
-        });
+        sess.state.recovery_rows.insert("spend-row".into(), mk_row("exec-spend-1", PrivacyPoolsOpKind::RelayedWithdraw, &relay, "b".repeat(64), "root1", vec!["5555555".into()], vec![change_note.commitment.clone()], change_note.deposit_tx_hash.clone(), unix_now(), BTreeMap::from([("5555555".into(), PrivacyPoolsNoteStatus::AspApprovedSpendable)]), Some(change_note.clone()), Some(unix_now() + 180)));
         sess.vault_store.save(&sess.state).unwrap();
         drop(sess);
 
-        let reopened = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &secret).unwrap().unwrap();
-        assert_eq!(reopened.state.notes.len(), 1);
-        assert_eq!(reopened.state.notes[0].status, PrivacyPoolsNoteStatus::InFlight);
-        assert_eq!(reopened.live_state().notes[0].amount_decimal, "25", "ppUSDC yield shares must format with 18 decimals");
-        assert!(reopened.state.note_secrets.contains_key(&change_note.commitment));
-        assert_eq!(reopened.state.recovery_rows["spend-row"].status, "in_flight");
-        assert!(CORE_CIRCUITS.contains(&"transact_1x2"));
+        let reopened = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".into(), &dir, &[0x55u8; 32]).unwrap().unwrap();
+        assert_eq!((reopened.state.notes.len(), reopened.state.notes[0].status, reopened.live_state().notes[0].amount_decimal.as_str(), reopened.state.recovery_rows["spend-row"].status.as_str()), (1, PrivacyPoolsNoteStatus::InFlight, "25", "in_flight"));
+        assert!(reopened.state.note_secrets.contains_key(&change_note.commitment) && CORE_CIRCUITS.contains(&"transact_1x2"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn reconcile_recovers_deposit_via_hashed_asp_label_and_never_purges_ambiguous_secret() {
-        let dir = std::env::temp_dir().join(format!("pp-rec-dep-{}", random_hex_tag()));
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &[0x42u8; 32]).unwrap().unwrap();
-        let label = "21888242871839275222246405745257275088548364400416034343698204186575808495610".to_owned();
+        let (dir, mut sess) = open_test_sess("pp-rec-dep", 0x42);
+        let label = "21888242871839275222246405745257275088548364400416034343698204186575808495610";
         let label_hash = "0x11223344556677889900aabbccddeeff0011223344556677889900aabbccddeeff".to_owned();
-        let pending = PrivacyPoolsNoteRecord {
-            commitment: "999999999999999999999999999999999999999999999".to_owned(), nullifier: "12345".to_owned(), label: label.clone(),
-            asset_symbol: "USDC".to_owned(), pool_asset_address: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094".to_owned(),
-            amount_raw: 50_000_000_000_000_000_000, status: PrivacyPoolsNoteStatus::AspScreeningPending, deposit_tx_hash: None, created_at_unix: unix_now(),
-        };
+        let pending = mk_note("999999999999999999999999999999999999999999999", "12345", label, "USDC", PP_USDC, 50_000_000_000_000_000_000, PrivacyPoolsNoteStatus::AspScreeningPending, None, unix_now());
         sess.state.note_label_hashes.insert(pending.commitment.clone(), label_hash.clone());
-        sess.state.recovery_rows.insert("dep-row".to_owned(), PrivacyPoolsRecoveryRow {
-            op_id: "exec-dep-1".to_owned(), kind: PrivacyPoolsOpKind::Deposit, chain_id: 8453, processor_address: "0xca1e072236D231130059eeA6Bfceb7F4e9a1F0C3".to_owned(),
-            plan_sha256: "abc".to_owned(), asp_root: "root".to_owned(), input_nullifiers: vec![], output_commitments: vec![pending.commitment.clone()],
-            status: "in_flight".to_owned(), tx_hash: None, created_at_unix: unix_now(), pre_flight_note_statuses: BTreeMap::new(), pending_output_note: Some(pending.clone()),
-            tx_nonce: None, fee_commitment_expires_at_unix: None, signer_address: None,
-        });
-        // Raw label MUST NOT match; only Poseidon label_hash matches!
-        sess.cached_asp_leaves = vec![parse_bn254_label_hex(&label).unwrap()];
+        sess.state.recovery_rows.insert("dep-row".into(), mk_row("exec-dep-1", PrivacyPoolsOpKind::Deposit, "0xca1e072236D231130059eeA6Bfceb7F4e9a1F0C3", "abc".into(), "root", vec![], vec![pending.commitment.clone()], None, unix_now(), BTreeMap::new(), Some(pending.clone()), None));
+        sess.cached_asp_leaves = vec![parse_bn254_label_hex(label).unwrap()];
         sess.reconcile_rows_inner(None).await.unwrap();
         assert_eq!(sess.state.recovery_rows["dep-row"].status, "in_flight", "raw unhashed label must never flip ASP approval");
 
         sess.cached_asp_leaves = vec![label_hash];
         sess.reconcile_rows_inner(None).await.unwrap();
-        assert_eq!(sess.state.notes.len(), 1);
-        assert_eq!(sess.state.notes[0].commitment, pending.commitment);
-        assert_eq!(sess.state.notes[0].status, PrivacyPoolsNoteStatus::AspApprovedSpendable);
-        assert_eq!(sess.state.recovery_rows["dep-row"].status, "confirmed_on_chain");
+        assert_eq!((sess.state.notes.len(), sess.state.notes[0].commitment.as_str(), sess.state.notes[0].status, sess.state.recovery_rows["dep-row"].status.as_str()), (1, pending.commitment.as_str(), PrivacyPoolsNoteStatus::AspApprovedSpendable, "confirmed_on_chain"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn execute_keeps_prepared_plan_when_ragequit_ack_missing_and_preserves_secret_without_tx_hash() {
-        let dir = std::env::temp_dir().join(format!("pp-ack-stale-{}", random_hex_tag()));
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &[0x33u8; 32]).unwrap().unwrap();
-        let signer = PrivateKeySigner::random();
-        let rpc = QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap();
-        let noop: Report = Arc::new(|_| {});
+        let (dir, mut sess) = open_test_sess("pp-ack-stale", 0x33);
+        let (signer, rpc, noop): (_, _, Report) = (PrivateKeySigner::random(), QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap(), Arc::new(|_| {}));
+        let ep = sess.manifest.entrypoint.to_owned();
+        insert_prepared(&mut sess, "op-rq-1", 8453, PrivacyPoolsOpKind::RagequitPublicExit, "1", None, &ep, "0", "ETH", "c".repeat(64), true, BASE_USDC, 1_000_000, 0, None);
+        let err = sess.execute(&PrivacyPoolsExecuteRequest { op_id: "op-rq-1".into(), plan_sha256: "c".repeat(64), owner_authenticated: true, explicit_ragequit_ack: false }, &signer, &rpc, &noop).await.unwrap_err();
+        assert!(err.place == "pp ragequit ack_required" && sess.prepared.contains_key("op-rq-1"));
 
-        let rq_plan = PrivacyPoolsPreparedPlan {
-            op_id: "op-rq-1".into(), chain_id: 8453, kind: PrivacyPoolsOpKind::RagequitPublicExit,
-            asset_symbol: "USDC".into(), route_label: "USDC".into(), amount_decimal: "1".into(), recipient: None,
-            processor_address: sess.manifest.entrypoint.to_owned(), fee_decimal: "0".into(), fee_symbol: "ETH".into(),
-            expires_at_unix: unix_now() + 300, plan_sha256: "c".repeat(64), privacy_impact_summary: String::new(),
-            tor_circuit_scope: "pp-test".into(), requires_ragequit_ack: true,
-        };
-        sess.prepared.insert("op-rq-1".into(), PreparedLiveOp {
-            plan: rq_plan, route: sess.manifest.asset_routes[0].clone(), pool_asset_addr: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
-            amount_raw: 1_000_000, fee_raw: 0, asp_root_at_prepare: "123".into(), selected_note: None, signed_fee_commitment: None,
-            fee_commitment_expires_at_unix: None, recipient_viewing_public_key: None,
-            max_underlying_in: None, min_underlying_out: None,
-        });
-        let err = sess.execute(&PrivacyPoolsExecuteRequest {
-            op_id: "op-rq-1".into(), plan_sha256: "c".repeat(64), owner_authenticated: true, explicit_ragequit_ack: false,
-        }, &signer, &rpc, &noop).await.unwrap_err();
-        assert_eq!(err.place, "pp ragequit ack_required");
-        assert!(sess.prepared.contains_key("op-rq-1"), "failed ack check must not destructively consume prepared plan");
-
-        // Ambiguous deposit with tx_hash = None (e.g., broadcast reply dropped) MUST NOT destroy note_secrets on timer!
-        let orphan_note = PrivacyPoolsNoteRecord {
-            commitment: "44444444444444444444".into(), nullifier: "55555555555555555555".into(), label: "777777".into(),
-            asset_symbol: "USDC".into(), pool_asset_address: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094".into(),
-            amount_raw: 10_000_000_000_000_000_000, status: PrivacyPoolsNoteStatus::InFlight, deposit_tx_hash: None, created_at_unix: unix_now() - 1200,
-        };
-        sess.state.notes.push(orphan_note.clone());
-        sess.state.note_secrets.insert(orphan_note.commitment.clone(), format!("0x{}", "11".repeat(32)));
-        sess.state.recovery_rows.insert("stale-dep".into(), PrivacyPoolsRecoveryRow {
-            op_id: "exec-stale".into(), kind: PrivacyPoolsOpKind::Deposit, chain_id: 8453,
-            processor_address: sess.manifest.entrypoint.to_owned(), plan_sha256: "d".repeat(64), asp_root: "root".into(),
-            input_nullifiers: vec![], output_commitments: vec![orphan_note.commitment.clone()], status: "in_flight".into(),
-            tx_hash: None, created_at_unix: unix_now() - 1200, pre_flight_note_statuses: BTreeMap::new(), pending_output_note: Some(orphan_note),
-            tx_nonce: None, fee_commitment_expires_at_unix: None, signer_address: None,
-        });
-        // Ambiguous deposit without proof of nonce consumption MUST NEVER delete deposit secrets.
+        let orphan = mk_note("44444444444444444444", "55555555555555555555", "777777", "USDC", PP_USDC, 10_000_000_000_000_000_000, PrivacyPoolsNoteStatus::InFlight, None, unix_now() - 1200);
+        sess.state.notes.push(orphan.clone());
+        sess.state.note_secrets.insert(orphan.commitment.clone(), format!("0x{}", "11".repeat(32)));
+        sess.state.recovery_rows.insert("stale-dep".into(), mk_row("exec-stale", PrivacyPoolsOpKind::Deposit, &ep, "d".repeat(64), "root", vec![], vec![orphan.commitment.clone()], None, unix_now() - 1200, BTreeMap::new(), Some(orphan), None));
         sess.reconcile_rows_inner(None).await.unwrap();
-        assert_eq!(sess.state.recovery_rows["stale-dep"].status, "in_flight", "ambiguous deposit without nonce consumption must stay in_flight");
-        assert_eq!(sess.state.notes.len(), 1, "post-restart reconcile must preserve deposit note");
-        assert!(sess.state.note_secrets.contains_key("44444444444444444444"), "note_secrets MUST NEVER be purged on ambiguous timeout");
+        assert_eq!((sess.state.recovery_rows["stale-dep"].status.as_str(), sess.state.notes.len(), sess.state.note_secrets.contains_key("44444444444444444444")), ("in_flight", 1, true));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn note_selection_honors_explicit_commitment_and_prefers_smallest_sufficient_note() {
-        let dir = std::env::temp_dir().join(format!("pp-select-{}", random_hex_tag()));
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &[0x77u8; 32]).unwrap().unwrap();
+        let (dir, mut sess) = open_test_sess("pp-select", 0x77);
         let eth = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
         for (c, amt) in [("big", 500u128), ("small", 120u128), ("tiny", 40u128)] {
-            sess.state.notes.push(PrivacyPoolsNoteRecord {
-                commitment: c.into(), nullifier: format!("nf-{c}"), label: "99".into(), asset_symbol: "ETH".into(),
-                pool_asset_address: eth.into(), amount_raw: amt, status: PrivacyPoolsNoteStatus::AspApprovedSpendable,
-                deposit_tx_hash: None, created_at_unix: unix_now(),
-            });
+            sess.state.notes.push(mk_note(c, &format!("nf-{c}"), "99", "ETH", eth, amt, PrivacyPoolsNoteStatus::AspApprovedSpendable, None, unix_now()));
             sess.state.note_secrets.insert(c.into(), format!("0x{}", "11".repeat(32)));
         }
         sess.state.keystore_registered = true;
         sess.state.viewing_public_key = format!("0x{}", "aa".repeat(32));
-        assert_eq!(sess.select_spendable_note(eth, 100, None).unwrap().commitment, "small");
-        assert_eq!(sess.select_spendable_note(eth, 100, Some("big")).unwrap().commitment, "big");
-        assert_eq!(sess.select_spendable_note(eth, 100, Some("tiny")).unwrap_err().place, "pp note unavailable");
+        assert_eq!((sess.select_spendable_note(eth, 100, None).unwrap().commitment.as_str(), sess.select_spendable_note(eth, 100, Some("big")).unwrap().commitment.as_str(), sess.select_spendable_note(eth, 100, Some("tiny")).unwrap_err().place), ("small", "big", "pp note unavailable"));
         let view = sess.live_state();
-        assert!(view.keystore_registered);
-        assert_eq!(view.viewing_public_key.as_deref(), Some(format!("0x{}", "aa".repeat(32)).as_str()));
+        assert!(view.keystore_registered && view.viewing_public_key.as_deref() == Some(format!("0x{}", "aa".repeat(32)).as_str()));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn ambiguous_relayer_timeout_preserves_change_note_and_stale_prepared_op_cannot_double_spend() {
         use PrivacyPoolsNoteStatus::*;
-        assert!(transition_note_status(AspApprovedSpendable, InFlight).is_ok());
-        assert!(transition_note_status(InFlight, Spent).is_ok());
-        assert_eq!(transition_note_status(Spent, AspApprovedSpendable).unwrap_err().place, "pp note invalid_transition");
-        assert_eq!(transition_note_status(RagequitExited, InFlight).unwrap_err().place, "pp note invalid_transition");
-        assert_eq!(transition_note_status(AspScreeningPending, Spent).unwrap_err().place, "pp note invalid_transition");
+        assert!(transition_note_status(AspApprovedSpendable, InFlight).is_ok() && transition_note_status(InFlight, Spent).is_ok());
+        for (a, b) in [(Spent, AspApprovedSpendable), (RagequitExited, InFlight), (AspScreeningPending, Spent)] {
+            assert_eq!(transition_note_status(a, b).unwrap_err().place, "pp note invalid_transition");
+        }
 
-        let dir = std::env::temp_dir().join(format!("pp-p0-reconcile-{}", random_hex_tag()));
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &[0x77u8; 32]).unwrap().unwrap();
-        let input_note = PrivacyPoolsNoteRecord {
-            commitment: "11111".into(), nullifier: "nf-in-1".into(), label: "101".into(),
-            asset_symbol: "USDC".into(), pool_asset_address: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094".into(),
-            amount_raw: 100_000_000, status: InFlight, deposit_tx_hash: Some(format!("0x{}", "11".repeat(32))), created_at_unix: unix_now(),
-        };
-        let change_note = PrivacyPoolsNoteRecord {
-            commitment: "22222".into(), nullifier: "nf-chg-1".into(), label: "101".into(),
-            asset_symbol: "USDC".into(), pool_asset_address: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094".into(),
-            amount_raw: 40_000_000, status: InFlight, deposit_tx_hash: None, created_at_unix: unix_now(),
-        };
-        sess.state.notes.push(input_note.clone());
-        sess.state.notes.push(change_note.clone());
+        let (dir, mut sess) = open_test_sess("pp-p0-reconcile", 0x77);
+        let relay = sess.manifest.privacy_pool_relay.to_owned();
+        let input_note = mk_note("11111", "nf-in-1", "101", "USDC", PP_USDC, 100_000_000, InFlight, Some(format!("0x{}", "11".repeat(32))), unix_now());
+        let change_note = mk_note("22222", "nf-chg-1", "101", "USDC", PP_USDC, 40_000_000, InFlight, None, unix_now());
+        sess.state.notes.extend([input_note.clone(), change_note.clone()]);
         sess.state.note_secrets.insert(change_note.commitment.clone(), format!("0x{}", "cc".repeat(32)));
-        let row = PrivacyPoolsRecoveryRow {
-            op_id: "exec-ambig-1".into(), kind: PrivacyPoolsOpKind::RelayedWithdraw, chain_id: 8453,
-            processor_address: sess.manifest.privacy_pool_relay.to_owned(), plan_sha256: "e".repeat(64),
-            asp_root: "root1".into(), input_nullifiers: vec![input_note.nullifier.clone()],
-            output_commitments: vec![change_note.commitment.clone()], status: "in_flight".into(),
-            tx_hash: None, created_at_unix: unix_now(),
-            pre_flight_note_statuses: BTreeMap::from([(input_note.nullifier.clone(), AspApprovedSpendable)]),
-            pending_output_note: Some(change_note.clone()),
-            tx_nonce: None, fee_commitment_expires_at_unix: None, signer_address: None,
-        };
+        let row = mk_row("exec-ambig-1", PrivacyPoolsOpKind::RelayedWithdraw, &relay, "e".repeat(64), "root1", vec![input_note.nullifier.clone()], vec![change_note.commitment.clone()], None, unix_now(), BTreeMap::from([(input_note.nullifier.clone(), AspApprovedSpendable)]), Some(change_note.clone()), None);
         sess.state.recovery_rows.insert("ambig-row".into(), row.clone());
 
-        // Ambiguous timeout (tx_hash == None, !spent, !receipt_reverted): MUST keep locked & preserve change note/secret.
         sess.apply_spend_reconcile_outcome("ambig-row", &row, false, false).unwrap();
-        assert_eq!(sess.state.recovery_rows["ambig-row"].status, "outcome_unknown");
-        assert!(sess.state.recovery_rows["ambig-row"].pending_output_note.is_some());
-        assert_eq!(sess.state.notes[0].status, InFlight);
-        assert_eq!(sess.state.notes[1].status, InFlight);
-        assert!(sess.state.note_secrets.contains_key(&change_note.commitment));
-        assert_eq!(sess.live_state().in_flight_ops.len(), 1);
+        assert_eq!((sess.state.recovery_rows["ambig-row"].status.as_str(), sess.state.recovery_rows["ambig-row"].pending_output_note.is_some(), sess.state.notes[0].status, sess.state.notes[1].status, sess.state.note_secrets.contains_key(&change_note.commitment), sess.live_state().in_flight_ops.len()), ("outcome_unknown", true, InFlight, InFlight, true, 1));
 
-        // If the delayed relayer tx later mines (spent == true), change note becomes spendable & input becomes Spent.
         let updated_row = sess.state.recovery_rows["ambig-row"].clone();
         sess.apply_spend_reconcile_outcome("ambig-row", &updated_row, true, false).unwrap();
-        assert_eq!(sess.state.recovery_rows["ambig-row"].status, "confirmed_on_chain");
-        assert_eq!(sess.state.notes[0].status, Spent);
-        assert_eq!(sess.state.notes[1].status, AspApprovedSpendable);
-        assert!(sess.state.note_secrets.contains_key(&change_note.commitment));
+        assert_eq!((sess.state.recovery_rows["ambig-row"].status.as_str(), sess.state.notes[0].status, sess.state.notes[1].status, sess.state.note_secrets.contains_key(&change_note.commitment)), ("confirmed_on_chain", Spent, AspApprovedSpendable, true));
 
-        // Stale PreparedLiveOp referencing the now-Spent note MUST fail closed inside execute().
-        let mut stale_clone = input_note.clone();
+        let mut stale_clone = input_note;
         stale_clone.status = AspApprovedSpendable;
-        let stale_plan = PrivacyPoolsPreparedPlan {
-            op_id: "op-stale-1".into(), chain_id: 8453, kind: PrivacyPoolsOpKind::RelayedWithdraw,
-            asset_symbol: "USDC".into(), route_label: "USDC".into(), amount_decimal: "50".into(),
-            recipient: Some("0x1111111111111111111111111111111111111111".into()),
-            processor_address: sess.manifest.privacy_pool_relay.to_owned(), fee_decimal: "0.01".into(),
-            fee_symbol: "USDC".into(), expires_at_unix: unix_now() + 300, plan_sha256: "f".repeat(64),
-            privacy_impact_summary: String::new(), tor_circuit_scope: "pp-test".into(), requires_ragequit_ack: false,
-        };
-        sess.prepared.insert("op-stale-1".into(), PreparedLiveOp {
-            plan: stale_plan, route: sess.manifest.asset_routes[0].clone(),
-            pool_asset_addr: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094".into(),
-            amount_raw: 50_000_000, fee_raw: 10_000, asp_root_at_prepare: "root1".into(),
-            selected_note: Some(stale_clone), signed_fee_commitment: None,
-            fee_commitment_expires_at_unix: None, recipient_viewing_public_key: None,
-            max_underlying_in: None, min_underlying_out: None,
-        });
-        let signer = PrivateKeySigner::random();
-        let rpc = QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap();
-        let noop: Report = Arc::new(|_| {});
-        let err = sess.execute(&PrivacyPoolsExecuteRequest {
-            op_id: "op-stale-1".into(), plan_sha256: "f".repeat(64), owner_authenticated: true, explicit_ragequit_ack: false,
-        }, &signer, &rpc, &noop).await.unwrap_err();
-        assert_eq!(err.place, "pp exec note_status_stale");
+        insert_prepared(&mut sess, "op-stale-1", 8453, PrivacyPoolsOpKind::RelayedWithdraw, "50", Some("0x1111111111111111111111111111111111111111"), &relay, "0.01", "USDC", "f".repeat(64), false, PP_USDC, 50_000_000, 10_000, Some(stale_clone));
+        let (signer, rpc, noop): (_, _, Report) = (PrivateKeySigner::random(), QuorumRpc::new(&["http://127.0.0.1:1".parse().unwrap()]).unwrap(), Arc::new(|_| {}));
+        assert_eq!(sess.execute(&PrivacyPoolsExecuteRequest { op_id: "op-stale-1".into(), plan_sha256: "f".repeat(64), owner_authenticated: true, explicit_ragequit_ack: false }, &signer, &rpc, &noop).await.unwrap_err().place, "pp exec note_status_stale");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn deposit_from_funding_signer_fails_closed_on_collision_and_missing_prewarm() {
-        let dir = std::env::temp_dir().join(format!("cloak-pp-eph-{}", random_hex_tag()));
-        fs::create_dir_all(&dir).unwrap();
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".to_owned(), &dir, &[8u8; 32]).unwrap().unwrap();
-        let main_signer = PrivateKeySigner::random();
-        let eph_signer = PrivateKeySigner::random();
-        let noop: Report = Arc::new(|_| {});
-        let e1 = sess.deposit_from_funding_signer("ETH", 1_000_000_000_000_000, &main_signer, &main_signer, &noop).await.unwrap_err();
-        assert_eq!(e1.place, "pp ephemeral collision");
-        let e2 = sess.deposit_from_funding_signer("ETH", 0, &main_signer, &eph_signer, &noop).await.unwrap_err();
-        assert_eq!(e2.place, "pp ephemeral zero_amount");
-        let e3 = sess.deposit_from_funding_signer("ETH", 1_000_000_000_000_000, &main_signer, &eph_signer, &noop).await.unwrap_err();
-        assert_eq!(e3.place, "pp ephemeral prewarm_required");
+        let (dir, mut sess) = open_test_sess("cloak-pp-eph", 8);
+        let (main_signer, eph_signer, noop): (_, _, Report) = (PrivateKeySigner::random(), PrivateKeySigner::random(), Arc::new(|_| {}));
+        assert_eq!(sess.deposit_from_funding_signer("ETH", 1_000_000_000_000_000, &main_signer, &main_signer, &noop).await.unwrap_err().place, "pp ephemeral collision");
+        assert_eq!(sess.deposit_from_funding_signer("ETH", 0, &main_signer, &eph_signer, &noop).await.unwrap_err().place, "pp ephemeral zero_amount");
+        assert_eq!(sess.deposit_from_funding_signer("ETH", 1_000_000_000_000_000, &main_signer, &eph_signer, &noop).await.unwrap_err().place, "pp ephemeral prewarm_required");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn settlement_outcome_preserves_in_flight_and_reverted_never_conflated_with_confirmed() {
         use PrivacyPoolsNoteStatus::*;
-        let dir = std::env::temp_dir().join(format!("cloak-pp-settle-{}", random_hex_tag()));
-        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".into(), &dir, &[0x44u8; 32]).unwrap().unwrap();
-        let asset = "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094";
-        let in_note = PrivacyPoolsNoteRecord { commitment: "c-in".into(), nullifier: "nf-in".into(), label: "7".into(), asset_symbol: "USDC".into(), pool_asset_address: asset.into(), amount_raw: 1_239_999, status: InFlight, deposit_tx_hash: Some("0x".to_owned() + &"11".repeat(32)), created_at_unix: unix_now() };
-        let chg_note = PrivacyPoolsNoteRecord { commitment: "c-chg".into(), nullifier: "nf-chg".into(), label: "7".into(), asset_symbol: "USDC".into(), pool_asset_address: asset.into(), amount_raw: 619_999, status: InFlight, deposit_tx_hash: None, created_at_unix: unix_now() };
+        let (dir, mut sess) = open_test_sess("cloak-pp-settle", 0x44);
+        let relay = sess.manifest.privacy_pool_relay.to_owned();
+        let in_note = mk_note("c-in", "nf-in", "7", "USDC", PP_USDC, 1_239_999, InFlight, Some(format!("0x{}", "11".repeat(32))), unix_now());
+        let chg_note = mk_note("c-chg", "nf-chg", "7", "USDC", PP_USDC, 619_999, InFlight, None, unix_now());
         sess.state.notes.extend([in_note, chg_note.clone()]);
-        sess.state.note_secrets.insert("c-chg".into(), "0x".to_owned() + &"22".repeat(32));
-        sess.state.note_label_hashes.insert("c-chg".into(), "0x".to_owned() + &"33".repeat(32));
-        let row = PrivacyPoolsRecoveryRow { op_id: "op-rev".into(), kind: PrivacyPoolsOpKind::RelayedWithdraw, chain_id: 8453, processor_address: sess.manifest.privacy_pool_relay.into(), plan_sha256: "a".repeat(64), asp_root: "r1".into(), input_nullifiers: vec!["nf-in".into()], output_commitments: vec!["c-chg".into()], status: "in_flight".into(), tx_hash: Some("0x".to_owned() + &"aa".repeat(32)), created_at_unix: unix_now(), pre_flight_note_statuses: BTreeMap::from([("nf-in".into(), AspApprovedSpendable)]), pending_output_note: Some(chg_note), tx_nonce: None, fee_commitment_expires_at_unix: None, signer_address: None };
+        sess.state.note_secrets.insert("c-chg".into(), format!("0x{}", "22".repeat(32)));
+        sess.state.note_label_hashes.insert("c-chg".into(), format!("0x{}", "33".repeat(32)));
+        let row = mk_row("op-rev", PrivacyPoolsOpKind::RelayedWithdraw, &relay, "a".repeat(64), "r1", vec!["nf-in".into()], vec!["c-chg".into()], Some(format!("0x{}", "aa".repeat(32))), unix_now(), BTreeMap::from([("nf-in".into(), AspApprovedSpendable)]), Some(chg_note), None);
         sess.state.recovery_rows.insert("r1".into(), row.clone());
         sess.apply_spend_reconcile_outcome("r1", &row, false, false).unwrap();
         assert_eq!((sess.state.recovery_rows["r1"].status.as_str(), sess.live_state().in_flight_ops.len()), ("outcome_unknown", 1));
         sess.apply_spend_reconcile_outcome("r1", &row, false, true).unwrap();
         assert_eq!((sess.state.recovery_rows["r1"].status.as_str(), sess.state.notes.len(), sess.state.notes[0].status), ("reverted_on_chain", 1, AspApprovedSpendable));
         assert!(sess.live_state().in_flight_ops.is_empty() && !sess.state.note_secrets.contains_key("c-chg") && !sess.state.note_label_hashes.contains_key("c-chg"));
-        sess.state.notes.push(PrivacyPoolsNoteRecord { commitment: "c-dep".into(), nullifier: "nf-dep".into(), label: "8".into(), asset_symbol: "USDC".into(), pool_asset_address: asset.into(), amount_raw: 1_239_999, status: InFlight, deposit_tx_hash: Some("0x".to_owned() + &"bb".repeat(32)), created_at_unix: unix_now() });
-        sess.state.note_secrets.insert("c-dep".into(), "0x".to_owned() + &"44".repeat(32));
+        sess.state.notes.push(mk_note("c-dep", "nf-dep", "8", "USDC", PP_USDC, 1_239_999, InFlight, Some(format!("0x{}", "bb".repeat(32))), unix_now()));
+        sess.state.note_secrets.insert("c-dep".into(), format!("0x{}", "44".repeat(32)));
         sess.cleanup_reverted_in_flight_outputs(&["c-dep".into()]);
         assert!(!sess.state.notes.iter().any(|n| n.commitment == "c-dep") && !sess.state.note_secrets.contains_key("c-dep"));
         let _ = fs::remove_dir_all(&dir);

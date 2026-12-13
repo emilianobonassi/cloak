@@ -287,7 +287,6 @@ impl DoorState {
         self
     }
     pub fn decision_engine(&self) -> Arc<DecisionEngine> { Arc::clone(&self.decision_engine) }
-    pub fn set_decision_model_url(&self, url: Option<String>) -> bool { self.decision_engine.set_local_url(url) }
     pub fn set_context_backend(&self, b: Arc<dyn ContextBackend>) { let _ = self.context_backend.set(b); }
     pub fn set_neural_pii(&self, d: Arc<dyn NeuralSpanDetector>) { let _ = self.neural_pii.set(d); }
     pub fn set_reworder(&self, r: Reworder) { let _ = self.reworder.set(r); }
@@ -377,7 +376,8 @@ impl DoorState {
     }
     async fn load_candidate_models(&self, app: &AdmittedApp, route: DoorRoute, has_fallback: bool) -> Result<Option<(Vec<u8>, Vec<String>)>, Result<DoorFailure, String>> {
         if route.is_cloud() && self.app_local_only(app.id) { return Ok(None); }
-        let profile = self.try_lock_inner().map_err(Ok)?.config.security_profile();
+        let (profile, offline) = { let g = self.try_lock_inner().map_err(Ok)?; (g.config.security_profile(), g.config.offline_session_enforced) };
+        if route.is_cloud() && offline { return Err(Err("Cloud routes are disabled while Offline Session is enabled.".into())); }
         if let Some(refusal) = profile.route_refusal(route) { return Err(Err(refusal)); }
         let loaded = match self.models(route).await {
             Ok(_) if route.is_cloud() && self.app_local_only(app.id) => Err(cloud_switched_off()),

@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { cloakIpc, isTauriRuntime } from "../lib/ipc";
+import { formatBytes } from "../lib/format";
 import { useAsyncAction } from "../lib/hooks";
 import { updatesPausedTitle } from "../lib/navigation";
 import { deviceNoun, updatesCheckingLabel, updatesHeading, type CloakPlatform } from "../lib/platform";
@@ -13,7 +14,7 @@ const releasesUrl = "https://github.com/regents-ai/cloak/releases";
 
 type UpdateProps = {
   onStateUpdated: (next: AppStateSnapshot) => void;
-  checkNow: boolean; onCheckStarted: () => void; onOpenSecuritySettings?: () => void; checksAutomatically: boolean; updateAvailable: string | null; securityProfile?: SecurityProfile; platform?: CloakPlatform;
+  checkNow: boolean; onCheckStarted: () => void; onOpenSecuritySettings?: () => void; checksAutomatically: boolean; updateAvailable: string | null; securityProfile?: SecurityProfile; offlineSessionEnforced?: boolean; platform?: CloakPlatform;
 };
 
 export default function WindowsUpdates(props: UpdateProps) {
@@ -46,13 +47,16 @@ export default function WindowsUpdates(props: UpdateProps) {
   );
 }
 
-function AutomaticUpdates({ checkNow, onStateUpdated, onOpenSecuritySettings, checksAutomatically, updateAvailable, securityProfile = "privateCloud", platform = "windows" }: UpdateProps) {
+function AutomaticUpdates({ checkNow, onStateUpdated, onOpenSecuritySettings, checksAutomatically, updateAvailable, securityProfile = "privateCloud", offlineSessionEnforced = false, platform = "windows" }: UpdateProps) {
   const [available, setAvailable] = useState(""), [status, setStatus] = useState(""), [busy, setBusy] = useState(false);
   const preference = useAsyncAction(async (on: boolean) => onStateUpdated(await cloakIpc.updateSettings({ checkUpdatesAutomatically: on })));
   const mounted = useRef(false), running = useRef(false), candidate = useRef<Update | null>(null);
-  const clearnetAllowed = securityProfile === "privateCloud", clearnetAllowedRef = useRef(clearnetAllowed), pausedTitle = updatesPausedTitle(securityProfile);
+  const clearnetAllowed = securityProfile === "privateCloud" && !offlineSessionEnforced, clearnetAllowedRef = useRef(clearnetAllowed);
+  const pausedTitle = offlineSessionEnforced ? "Updates paused during Offline Session" : updatesPausedTitle(securityProfile);
   clearnetAllowedRef.current = clearnetAllowed;
-  const blockedMessage = `Update checks connect directly over clearnet HTTPS and are paused while ${securityProfile === "localOnly" ? "Local PC only" : "zkAPI only"} is active. Switch Allowed connections to Cloud allowed to check for updates.`;
+  const blockedMessage = offlineSessionEnforced
+    ? "Update checks connect directly over clearnet HTTPS and are paused while Offline Session is enabled. Turn off Offline Session to check for updates."
+    : `Update checks connect directly over clearnet HTTPS and are paused while ${securityProfile === "localOnly" ? "Local PC only" : "zkAPI only"} is active. Switch Allowed connections to Cloud allowed to check for updates.`;
 
   useEffect(() => {
     mounted.current = true;
@@ -75,8 +79,16 @@ function AutomaticUpdates({ checkNow, onStateUpdated, onOpenSecuritySettings, ch
     let helpersStopped = false;
     try {
       if (update) {
+        let total = 0, got = 0;
         setStatus("Downloading and verifying the update…");
-        await update.download();
+        await update.download((ev) => {
+          if (!mounted.current || !clearnetAllowedRef.current) return;
+          if (ev.event === "Started") total = ev.data.contentLength ?? 0;
+          else if (ev.event === "Progress") {
+            got += ev.data.chunkLength;
+            setStatus(total > 0 ? `Downloading update… ${Math.min(100, Math.round((got / total) * 100))}% (${formatBytes(got)} / ${formatBytes(total)})` : `Downloading update… ${formatBytes(got)}`);
+          } else if (ev.event === "Finished") setStatus("Verifying update signature…");
+        });
         if (!mounted.current || !clearnetAllowedRef.current) { await update.close().catch(() => {}); candidate.current = null; if (mounted.current) setAvailable(""); return; }
         setStatus("Stopping local helpers and installing the update…");
         helpersStopped = true;
@@ -95,7 +107,7 @@ function AutomaticUpdates({ checkNow, onStateUpdated, onOpenSecuritySettings, ch
         setStatus(next ? `Version ${next.version} is available.` : "You’re up to date.");
       }
     } catch {
-      if (!mounted.current || (!update && !clearnetAllowedRef.current)) return;
+      if (!mounted.current || (!helpersStopped && !clearnetAllowedRef.current)) return;
       if (update) { await update.close().catch(() => {}); candidate.current = null; setAvailable(""); }
       setStatus(update ? (helpersStopped ? "Cloak couldn’t verify or install the update. Local helpers (Tor, VM, local models) were stopped — restart them or reopen Cloak." : "Cloak couldn’t download the update. Running services weren’t stopped; you can check again.") : "Cloak couldn’t check for updates. Check your connection and try again.");
     } finally { running.current = false; if (mounted.current) setBusy(false); }

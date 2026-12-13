@@ -53,7 +53,14 @@ public final class NanoSessionBridge: @unchecked Sendable {
     public func beginTurn() -> UInt64 { lock.lock(); defer { lock.unlock() }; turnGeneration &+= 1; return turnGeneration }
     private func isCancelled(_ turn: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return cancelledGeneration == turn }
 
-    public func cancelCurrent() { lock.lock(); defer { lock.unlock() }; cancelledGeneration = turnGeneration; if let h = activeHelper, h.isRunning { h.terminate() }; teardownLocked() }
+    public func cancelCurrent() {
+        let (helper, teardown): (Process?, (Process?, FileHandle?, FileHandle?)) = lock.withLock {
+            cancelledGeneration = turnGeneration
+            return (activeHelper, takeTeardownLocked())
+        }
+        if let h = helper, h.isRunning { h.terminate() }
+        Self.finishTeardown(teardown)
+    }
     public func shutdown() { cancelCurrent() }
 
     public func complete(conversation: Conversation, turn: UInt64? = nil) throws -> TurnResult {
@@ -66,10 +73,14 @@ public final class NanoSessionBridge: @unchecked Sendable {
         if promptTokens.count + rendered.imageDataURIs.count * Int(Self.defaultMaxImageTokens) + Self.minAnswerReserve > maxContext {
             throw BridgeError.contextTooLong
         }
-        let (req, resetUsed, prefixReused) = try prepareAndSend(promptTokens: promptTokens, imageDataURIs: rendered.imageDataURIs, turn: gen)
+        let (req, reader, resetUsed, prefixReused) = try prepareAndSend(promptTokens: promptTokens, imageDataURIs: rendered.imageDataURIs, turn: gen)
         let resp: SessionResponse
-        do { resp = try readResponse(expectedID: req.id, turn: gen) }
-        catch { lock.lock(); let wasCancelled = cancelledGeneration == gen; teardownLocked(); lock.unlock(); throw wasCancelled ? BridgeError.cancelled : error }
+        do { resp = try readResponse(expectedID: req.id, reader: reader, turn: gen) }
+        catch {
+            let (wasCancelled, teardown): (Bool, (Process?, FileHandle?, FileHandle?)) = lock.withLock { (cancelledGeneration == gen, takeTeardownLocked()) }
+            Self.finishTeardown(teardown)
+            throw wasCancelled ? BridgeError.cancelled : error
+        }
 
         guard !isCancelled(gen) else { throw BridgeError.cancelled }
         lock.lock()
@@ -97,7 +108,7 @@ public final class NanoSessionBridge: @unchecked Sendable {
         return (promptTokens, imageDataURIs, true, 0)
     }
 
-    private func prepareAndSend(promptTokens: [UInt32], imageDataURIs: [String], turn: UInt64) throws -> (SessionRequest, Bool, Int) {
+    private func prepareAndSend(promptTokens: [UInt32], imageDataURIs: [String], turn: UInt64) throws -> (SessionRequest, FileHandle, Bool, Int) {
         lock.lock(); defer { lock.unlock() }
         guard cancelledGeneration != turn else { throw BridgeError.cancelled }
         if process?.isRunning != true { try startLocked() }
@@ -110,19 +121,25 @@ public final class NanoSessionBridge: @unchecked Sendable {
             max_image_tokens: plan.imagesToSend.isEmpty ? nil : Self.defaultMaxImageTokens,
             max_tokens: UInt32(min(Self.maxTurnTokens, available)), reset: plan.reset
         )
-        guard let writer = stdinPipe?.fileHandleForWriting else { throw BridgeError.engineFailed("nano session stdin unavailable") }
+        guard let writer = stdinPipe?.fileHandleForWriting, let reader = stdoutPipe?.fileHandleForReading else {
+            throw BridgeError.engineFailed("nano session pipe unavailable")
+        }
         var data = try JSONEncoder().encode(req); data.append(0x0A)
         try writer.write(contentsOf: data)
-        return (req, plan.reset, plan.reusedPrefix)
+        return (req, reader, plan.reset, plan.reusedPrefix)
     }
 
-    private func readResponse(expectedID: UInt32, turn: UInt64) throws -> SessionResponse {
-        guard let reader = stdoutPipe?.fileHandleForReading else { throw isCancelled(turn) ? BridgeError.cancelled : BridgeError.engineFailed("nano session stdout unavailable") }
+    private func readResponse(expectedID: UInt32, reader: FileHandle, turn: UInt64) throws -> SessionResponse {
         while true {
-            if isCancelled(turn) { throw BridgeError.cancelled }
-            if let nl = lineBuffer.firstIndex(of: 0x0A) {
+            let lineResult: (cancelled: Bool, line: Data?) = lock.withLock {
+                if cancelledGeneration == turn { return (true, nil) }
+                guard let nl = lineBuffer.firstIndex(of: 0x0A) else { return (false, nil) }
                 let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<nl)
                 lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
+                return (false, lineData)
+            }
+            if lineResult.cancelled { throw BridgeError.cancelled }
+            if let lineData = lineResult.line {
                 if lineData.isEmpty { continue }
                 if let resp = try? JSONDecoder().decode(SessionResponse.self, from: lineData) {
                     guard resp.id == expectedID else { throw BridgeError.engineFailed("nano session response id mismatch (\(resp.id) != \(expectedID))") }
@@ -139,7 +156,12 @@ public final class NanoSessionBridge: @unchecked Sendable {
                 if errText.localizedCaseInsensitiveContains("ContextExhausted") { throw BridgeError.contextTooLong }
                 throw BridgeError.engineFailed(errText.isEmpty ? "nano session exited unexpectedly" : errText)
             }
-            lineBuffer.append(chunk)
+            let cancelled = lock.withLock { () -> Bool in
+                guard cancelledGeneration != turn else { return true }
+                lineBuffer.append(chunk)
+                return false
+            }
+            if cancelled { throw BridgeError.cancelled }
         }
     }
 
@@ -149,7 +171,7 @@ public final class NanoSessionBridge: @unchecked Sendable {
     }
 
     private func startLocked() throws {
-        teardownLocked()
+        Self.finishTeardown(takeTeardownLocked())
         let proc = Process()
         proc.executableURL = nanoBinary
         var args = ["session", modelDirectory.path, "--context", String(maxContext), "--knobs", knobsFile.path,
@@ -174,15 +196,18 @@ public final class NanoSessionBridge: @unchecked Sendable {
         cachedKVLength = 0; cachedImageURIs.removeAll(keepingCapacity: true)
     }
 
-    private func teardownLocked() {
+    private func takeTeardownLocked() -> (Process?, FileHandle?, FileHandle?) {
         stderrPipe?.fileHandleForReading.readabilityHandler = nil
-        if let proc = process, proc.isRunning { proc.terminate(); proc.waitUntilExit() }
-        try? stdinPipe?.fileHandleForWriting.close()
-        try? stdoutPipe?.fileHandleForReading.close()
-        try? stderrPipe?.fileHandleForReading.close()
+        let res = (process, stdinPipe?.fileHandleForWriting, stderrPipe?.fileHandleForReading)
         process = nil; stdinPipe = nil; stdoutPipe = nil; stderrPipe = nil
         lineBuffer.removeAll(keepingCapacity: false); cachedTokens.removeAll(keepingCapacity: false)
         cachedKVLength = 0; cachedImageURIs.removeAll(keepingCapacity: false)
+        return res
+    }
+
+    private static func finishTeardown(_ t: (Process?, FileHandle?, FileHandle?)) {
+        if let proc = t.0, proc.isRunning { proc.terminate(); proc.waitUntilExit() }
+        try? t.1?.close(); try? t.2?.close()
     }
 
     public func tokenize(_ text: String, turn: UInt64? = nil) throws -> [UInt32] {
@@ -202,18 +227,26 @@ public final class NanoSessionBridge: @unchecked Sendable {
         proc.standardInput = inPipe; proc.standardOutput = outPipe; proc.standardError = errPipe
         try lock.withLock { if let turn, cancelledGeneration == turn { throw BridgeError.cancelled }; try proc.run(); activeHelper = proc }
         defer { lock.withLock { if activeHelper === proc { activeHelper = nil } } }
-        let writeGroup = DispatchGroup(); writeGroup.enter()
+        let ioGroup = DispatchGroup()
+        ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             try? inPipe.fileHandleForWriting.write(contentsOf: inputData)
             try? inPipe.fileHandleForWriting.close()
-            writeGroup.leave()
+            ioGroup.leave()
+        }
+        let errBox = NSLock(); nonisolated(unsafe) var errData = Data()
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            errBox.withLock { errData = d }
+            ioGroup.leave()
         }
         let outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-        let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-        writeGroup.wait(); proc.waitUntilExit()
+        ioGroup.wait(); proc.waitUntilExit()
+        let capturedErr = errBox.withLock { errData }
         if let turn, isCancelled(turn) { throw BridgeError.cancelled }
         guard proc.terminationStatus == 0 else {
-            let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = String(decoding: capturedErr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw BridgeError.engineFailed("nano \(arguments.first ?? "helper") failed (\(proc.terminationStatus)): \(msg)")
         }
         return outData

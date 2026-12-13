@@ -359,7 +359,7 @@ private final class InProcessNStatWatcher: @unchecked Sendable {
     private var live: [UInt: SourceRecord] = [:]
     private var completedTotals: [pid_t: (name: String, rx: UInt64, tx: UInt64)] = [:]
 
-    deinit { stop() }
+    deinit { if let mgr = manager { manager = nil; API.shared?.destroy(mgr) } }
 
     func start() -> Bool {
         guard let api = API.shared else { return false }

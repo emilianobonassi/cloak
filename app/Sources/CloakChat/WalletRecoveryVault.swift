@@ -26,16 +26,6 @@ public enum WalletRecoveryVault {
             case .taskmarket: "Taskmarket Wallet"
             }
         }
-        public var networkLabel: String {
-            switch self {
-            case .venice: "Base (chainID 8453 · USDC)"
-            case .surplus: "Base (chainID 8453 · USDC · Surplus)"
-            case .tempo: "Tempo (chainID 4217 · USDC.e)"
-            case .arc: "Arc Mainnet (chainID 5042 · USDC)"
-            case .opengradient: "Base (chainID 8453 · $OPG · Isolated)"
-            case .taskmarket: "Base / Tempo (USDC / OUSD)"
-            }
-        }
         public var chainID: UInt64 {
             switch self {
             case .venice, .surplus, .opengradient, .taskmarket: PaymentNetwork.base.chainID

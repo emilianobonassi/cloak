@@ -382,7 +382,7 @@ mod pipe {
     {
         let expected_uid = current_euid()?;
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() { make_owner_only_dir(parent)?; }
-        if path.exists() {
+        if std::fs::symlink_metadata(&path).is_ok() {
             match StdUnixStream::connect(&path) {
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("another Cloak instance is already listening on {}", path.display()))),
                 Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => {
@@ -391,8 +391,13 @@ mod pipe {
                 Err(e) => return Err(e),
             }
         }
-        let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp)?;
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).and_then(|()| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         let _guard = SocketGuard(path);
         loop {
             let (stream, _) = listener.accept().await?;

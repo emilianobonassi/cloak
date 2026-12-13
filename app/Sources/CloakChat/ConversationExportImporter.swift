@@ -27,7 +27,6 @@ public struct ImportedConversation: Identifiable, Equatable, Sendable {
     }
 
     public var userMessageCount: Int { messages.count { $0.role == .user } }
-    public var characterCount: Int { messages.reduce(0) { $0 + $1.text.count } }
     public var hasSecretWarnings: Bool { !secretKinds.isEmpty }
     public var effectiveDate: Date? { updatedAt ?? createdAt ?? messages.compactMap(\.timestamp).last }
 

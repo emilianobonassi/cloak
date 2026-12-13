@@ -182,7 +182,6 @@ impl PermissionCenter {
             None => GrantDecision::Denied { code: "grant_not_found".into(), reason: "No matching task grant found.".into() },
         }
     }
-
     pub fn list_active_grants(&mut self, now: DateTime<Utc>) -> Vec<PermissionGrant> {
         self.with_grants_lock(|s| {
             if s.grants.corrupt_error.is_some() { return Vec::new(); }
@@ -414,7 +413,6 @@ impl PermissionCenter {
             let _ = s.save_grants();
         });
     }
-
     pub fn record_audit(&mut self, app_id: Uuid, app_name: &str, scope: ContextPermissionScope, decision: &str, detail: &str) {
         let p = self.audit.path.clone();
         let entry = PermissionAuditEntry { id: Uuid::new_v4(), timestamp: Utc::now(), app_id, app_name: app_name.into(), scope, decision: decision.into(), detail: detail.into() };

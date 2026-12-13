@@ -211,6 +211,22 @@ test("evaluateCloudProviderState reports green/orange readiness, action buttons,
   const ogNoWallet = evaluateCloudProviderState("opengradient_verified", hiddenBase);
   assert.equal(ogNoWallet.isReady, false);
   assert.equal(ogNoWallet.actionLabel, "Add wallet");
+
+  // Chutes E2EE fail-closed (501) and Surplus uncertain payment guard must never report green/ready.
+  const chutesBlocked = evaluateCloudProviderState("chutes", {
+    ...base,
+    state: { ...base.state, chutesE2eeEnabled: true },
+    credentialsStatus: { hasNearKey: false, hasVeniceKey: false, nearSidecarAvailable: true, nearSidecarPath: null, senderSidecarAvailable: true, torSocksAvailable: true, activeLocalServerUrl: null, configuredProviders: ["chutes"] },
+  });
+  assert.equal(chutesBlocked.isReady, false);
+  assert.equal(chutesBlocked.creditsText, "E2EE blocked");
+  const surplusPending = evaluateCloudProviderState("surplus", {
+    ...base,
+    state: { ...base.state, surplusUncertainPayment: { amountMicroUsd: 50_000, startedAtUnix: 1, expiresAtUnix: 9999999999, rail: "surplus", model: "m", beforeUsdcMicroUsd: null } },
+    credentialsStatus: { hasNearKey: false, hasVeniceKey: false, hasSurplusKey: true, nearSidecarAvailable: true, nearSidecarPath: null, senderSidecarAvailable: true, torSocksAvailable: true, activeLocalServerUrl: null },
+  });
+  assert.equal(surplusPending.isReady, false);
+  assert.equal(surplusPending.creditsText, "Pending");
 });
 
 test("Modal outside-click and isEditing/busy dismiss guard protects in-progress edits across all modals", () => {

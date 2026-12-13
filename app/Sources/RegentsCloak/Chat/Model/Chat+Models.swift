@@ -199,10 +199,12 @@ extension Chat {
 
     func compatIsReady(_ provider: PayProvider) -> Bool {
         switch provider {
-        case .orbioIncognito, .orbioGateway: AppDelegate.current?.orbioMode.isConnected == true
+        case .orbioIncognito: AppDelegate.current?.orbioMode.isConnected == true && AppDelegate.current?.orbioMode.status?.incognitoWorkerReady == true
+        case .orbioGateway: AppDelegate.current?.orbioMode.isConnected == true
         case .openGradientPrivate: AppDelegate.current?.openGradientMode.isPrivateConfigured == true
-        case .openGradientVerified: AppDelegate.current?.openGradientMode.walletAddress != nil
+        case .openGradientVerified: AppDelegate.current?.openGradientMode.walletAddress != nil && settings.walletTermsAccepted && AppDelegate.current?.openGradientMode.status?.paymentUncertainPending != true
         case .phala: phalaMode.hasKey == true
+        case .chutes: compatKeyPresent[.chutes] == true && !settings.chutesE2EEEnabled
         default: compatKeyPresent[provider] == true
         }
     }

@@ -342,29 +342,41 @@ pub(crate) fn require_clearnet_allowed(profile: SecurityProfile, feature: &str) 
         SecurityProfile::AnonCloud => Err(AppError::SecurityProfileBlocked(format!("{feature} uses direct clearnet connections and is blocked under zkAPI only. Switch Allowed connections to Cloud allowed in General."))),
     }
 }
+pub(crate) fn require_clearnet_session(cfg: &CloakConfig, feature: &str) -> Result<(), AppError> {
+    if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked(format!("{feature} is disabled while Offline Session is enabled."))); }
+    require_clearnet_allowed(cfg.security_profile(), feature)
+}
 
 pub(crate) fn linux_llama_bwrap_wrapper_path() -> Option<PathBuf> {
     #[cfg(target_os = "linux")] { Some(storage::default_runtime_dir().join("llama-bwrap-wrapper.sh")) }
     #[cfg(not(target_os = "linux"))] { None }
 }
 
-pub(crate) fn maybe_wrap_llama_with_bwrap(worker: &Path, models_dir: &Path) -> PathBuf {
+#[cfg(any(target_os = "linux", test))]
+fn render_linux_llama_bwrap_wrapper(bwrap: &Path, bwrap_args: &[String], ld_default: &str) -> String {
+    let sh_q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let sep = bwrap_args.iter().position(|a| a == "--").unwrap_or(bwrap_args.len());
+    let pre = bwrap_args[..sep].iter().map(|a| sh_q(a)).collect::<Vec<_>>().join(" ");
+    let post = bwrap_args[sep..].iter().map(|a| sh_q(a)).collect::<Vec<_>>().join(" ");
+    let bq = sh_q(&bwrap.to_string_lossy());
+    format!("#!/bin/sh\nDEFAULT_LD={}\nLD=\"$DEFAULT_LD${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\nif [ -n \"${{GGML_BACKEND_PATH:-}}\" ]; then exec {bq} {pre} --setenv LD_LIBRARY_PATH \"$LD\" --setenv GGML_BACKEND_PATH \"$GGML_BACKEND_PATH\" {post} \"$@\"; fi\nexec {bq} {pre} --setenv LD_LIBRARY_PATH \"$LD\" {post} \"$@\"\n", sh_q(ld_default))
+}
+
+pub(crate) fn maybe_wrap_llama_with_bwrap(worker: &Path, models_dir: &Path, weights_path: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
         let caps = cloak_core::probe_linux_sandbox_capabilities();
         let worker_dir = worker.parent().unwrap_or_else(|| Path::new("/")).to_path_buf();
-        let policy = cloak_core::LinuxSandboxPolicy::local_inference_worker(&worker_dir, models_dir, None);
+        let mut policy = cloak_core::LinuxSandboxPolicy::local_inference_worker(&worker_dir, models_dir, None);
+        if let Some(wp_dir) = weights_path.parent().filter(|d| !d.starts_with(models_dir)) { policy.read_only_paths.push(wp_dir.to_path_buf()); }
         if caps.bwrap_path.is_some() && caps.unprivileged_userns_allowed != Some(false)
             && let (Some(bwrap), Ok(bwrap_args), Some(wrapper)) = (cloak_core::locate_bwrap_binary(), cloak_core::build_bwrap_args(&policy, worker, &[]), linux_llama_bwrap_wrapper_path())
             && storage::make_owner_only_dir(&storage::default_runtime_dir()).is_ok()
         {
-            let sh_q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
             let (ld_dir, vk) = (worker_dir.to_string_lossy(), worker_dir.join("vulkan"));
             let ld = if vk.is_dir() { format!("{ld_dir}:{}", vk.to_string_lossy()) } else { ld_dir.into_owned() };
-            let sep = bwrap_args.iter().position(|a| a == "--").unwrap_or(bwrap_args.len());
-            let (pre, post, bq) = (bwrap_args[..sep].iter().map(|a| sh_q(a)).collect::<Vec<_>>().join(" "), bwrap_args[sep..].iter().map(|a| sh_q(a)).collect::<Vec<_>>().join(" "), sh_q(&bwrap.to_string_lossy()));
-            let script = format!("#!/bin/sh\nDEFAULT_LD={}\nLD=\"${{LD_LIBRARY_PATH:-$DEFAULT_LD}}\"\nif [ -n \"${{GGML_BACKEND_PATH:-}}\" ]; then exec {bq} {pre} --setenv LD_LIBRARY_PATH \"$LD\" --setenv GGML_BACKEND_PATH \"$GGML_BACKEND_PATH\" {post} \"$@\"; fi\nexec {bq} {pre} --setenv LD_LIBRARY_PATH \"$LD\" {post} \"$@\"\n", sh_q(&ld));
+            let script = render_linux_llama_bwrap_wrapper(&bwrap, &bwrap_args, &ld);
             if write_owner_only_atomically(&wrapper, script.as_bytes()).is_ok() && fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).is_ok() {
                 session_log::note("sandbox", format!("wrapping llama-server with bubblewrap ({})", bwrap.display()));
                 return wrapper;
@@ -374,7 +386,7 @@ pub(crate) fn maybe_wrap_llama_with_bwrap(worker: &Path, models_dir: &Path) -> P
         worker.to_path_buf()
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = models_dir; worker.to_path_buf() }
+    { let _ = (models_dir, weights_path); worker.to_path_buf() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1089,7 +1101,7 @@ impl CloakRuntime {
         });
         let profile = cfg.security_profile();
         let mut inputs = ChainBalanceInputs { profile, venice_key_saved: has_venice, venice_uses_key: cfg.venice_pays == VenicePays::Key, near_key_saved: has_near, ..Default::default() };
-        if profile == SecurityProfile::LocalOnly || !cfg.wallet_terms_accepted() {
+        if profile == SecurityProfile::LocalOnly || cfg.offline_session_enforced || !cfg.wallet_terms_accepted() {
             return Ok(ChainBalanceSummaryDto::from_core(ChainBalanceSummary::compute(&inputs), &addrs));
         }
         use cloak_core::ChainId; let mut unavail: Vec<(ChainId, String)> = Vec::new();
@@ -1125,6 +1137,7 @@ impl CloakRuntime {
     pub async fn quote_chain_bridge_internal(&self, req: BridgeQuoteRequestDto) -> Result<BridgeQuoteDto, AppError> {
         let cfg = self.door_state.config();
         let profile = cfg.security_profile();
+        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Cross-rail bridging is disabled while Offline Session is enabled.".into())); }
         if profile != SecurityProfile::PrivateCloud { return Err(AppError::SecurityProfileBlocked(CrossRailBridgeViolation::ProfileBlocked(profile).to_string())); }
         if req.origin == req.destination { return Err(AppError::InvalidInput(CrossRailBridgeViolation::SameChain(req.origin).to_string())); }
         if cfg.spend_policy.enabled && let Some(net) = [req.origin.network_id(), req.destination.network_id()].into_iter().find(|n| !cfg.spend_policy.allowed_networks.contains(n)) {
@@ -1171,6 +1184,7 @@ impl CloakRuntime {
         if req.quote.custom_recipient.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some_and(|c| !c.eq_ignore_ascii_case(&cached.recipient)) { return Err(AppError::Bridge("The recipient changed after this quote. Get a new quote.".into())); }
         let cfg = self.door_state.config();
         let profile = cfg.security_profile();
+        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Cross-rail bridging is disabled while Offline Session is enabled.".into())); }
         CrossRailBridgePolicy::validate(profile, &cfg.spend_policy, cached.origin, cached.destination, &cached.recipient, &cached.quote).map_err(|v| AppError::SecurityProfileBlocked(v.to_string()))?;
         let origin_kind = wallet_kind_for_asset(cached.origin).ok_or_else(|| AppError::Bridge("Bridging from ETH isn't available on Windows yet. Choose another network to send from.".into()))?;
         let amount_micros = cached.amount_micros.or_else(|| cached.origin.parse_stablecoin_micros(&req.quote.amount_text)).ok_or_else(|| AppError::InvalidInput("Bridge amount must be a positive stablecoin value.".into()))?;
@@ -1218,7 +1232,9 @@ impl CloakRuntime {
     }
     pub async fn refresh_bridge_transfer_status_internal(&self, request_id: &str) -> Result<BridgeTransferRecordDto, AppError> {
         const MISSING: &str = "Couldn't find this bridge transfer.";
-        funds::ensure_token_wallet(&self.door_state.config(), self.vm_sender().is_some())?;
+        let cfg = self.door_state.config();
+        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Bridge status refresh is disabled while Offline Session is enabled.".into())); }
+        funds::ensure_token_wallet(&cfg, self.vm_sender().is_some())?;
         let trimmed = request_id.trim();
         if !is_valid_relay_request_id(trimmed) { return Err(AppError::InvalidInput(MISSING.into())); }
         {
@@ -1498,7 +1514,7 @@ async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime:
 
 tauri_rt_cmd!(get_neural_pii_status() -> NeuralPiiStatusSnapshot, |rt| Ok(rt.neural_pii.snapshot()));
 tauri_emit_cmd!(download_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
-    require_clearnet_allowed(rt.door_state.config().security_profile(), "Smart masking model download")?;
+    require_clearnet_session(&rt.door_state.config(), "Smart masking model download")?;
     update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
     rt.neural_pii.download_and_load().await.map_err(AppError::Model)
 });
@@ -1522,7 +1538,11 @@ tauri_emit_cmd!(update_spend_policy(patch: SpendPolicyPatch) -> AppStateSnapshot
 async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     if let Some(Some(pct)) = patch.surplus_min_discount_pct && !(1..=99).contains(&pct) { return Err(AppError::InvalidInput("Minimum discount must be between 1% and 99%.".into())); }
     if patch.surplus_max_turn_micro_usd == Some(0) { return Err(AppError::InvalidInput("Per-turn cap must be greater than $0.00.".into())); }
-    if patch.check_updates_automatically == Some(true) { require_clearnet_allowed(runtime.door_state.config().security_profile(), "Automatic update checks")?; }
+    if patch.check_updates_automatically == Some(true) {
+        let mut eff = runtime.door_state.config();
+        if let Some(off) = patch.offline_session_enforced { eff.offline_session_enforced = off; }
+        require_clearnet_session(&eff, "Automatic update checks")?;
+    }
     if let Some(shortcut) = patch.quick_bar_shortcut { choose_quick_bar_shortcut(&app, &runtime, shortcut)?; }
     if let Some(fm) = patch.free_memory { runtime.memory_governor.set_heavy_idle_timeout(fm.after()); }
     let (notify_expiry, check_updates) = (patch.auto_withdraw_before_expiry.is_some(), patch.check_updates_automatically == Some(true));
@@ -1552,10 +1572,14 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     if check_updates { tauri::async_runtime::spawn(look_for_update(app.clone())); }
     if patch.offline_session_enforced.is_some() {
         let cfg = runtime.door_state.config();
-        if cfg.offline_session_enforced
-            && let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>()
-        {
-            sb.on_profile_changed(false);
+        if cfg.offline_session_enforced {
+            if let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
+            if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
+            let voice = Arc::clone(&runtime.supertonic_voice);
+            tauri::async_runtime::spawn(async move { let _ = voice.pause_download_async().await; });
+            if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() {
+                sb.on_profile_changed(false);
+            }
         }
         let data_dir = runtime.data_dir.clone();
         tauri::async_runtime::spawn(async move {
@@ -1594,9 +1618,9 @@ async fn look_for_update(app: AppHandle) {
         return;
     }
     let runtime = app.state::<Arc<CloakRuntime>>();
-    let profile = runtime.door_state.config().security_profile();
-    if require_clearnet_allowed(profile, "Automatic update checks").is_err() {
-        session_log::note("update", format!("skipped automatic update check under {profile:?}"));
+    let cfg = runtime.door_state.config();
+    if require_clearnet_session(&cfg, "Automatic update checks").is_err() {
+        session_log::note("update", format!("skipped automatic update check under {:?} (offline={})", cfg.security_profile(), cfg.offline_session_enforced));
         return;
     }
     let found = match app.updater_builder().timeout(Duration::from_secs(15)).build() { Ok(u) => u.check().await, Err(e) => Err(e) };
@@ -1824,6 +1848,7 @@ async fn prepare_turn<'r>(request: &'r ChatTurnRequest, cfg: &CloakConfig, runti
     let trimmed = request.prompt.trim();
     let has_local_img = request.route == DoorRoute::Local && request.attachments.iter().any(|a| a.kind == ChatAttachmentKind::Image && a.image_data_base64.is_some());
     let written: &'r str = if !trimmed.is_empty() { trimmed } else if has_local_img { "Describe what you see in the attached image." } else { return Err(AppError::InvalidInput("Prompt cannot be empty.".into())); };
+    if request.route.is_cloud() && cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Cloud routes are disabled while Offline Session is enabled.".into())); }
     if let Some(refusal) = cfg.security_profile().route_refusal(request.route) { return Err(AppError::SecurityProfileBlocked(refusal)); }
     let prompt = sent_text(request.route, written, &request.wording, cfg.firewall_snapshot.rewrite_mode, cfg.security_profile())?;
     if !attachments_stay_local(request) { return Err(AppError::InvalidInput("Attachments require a Local AI chat.".into())); }
@@ -2238,7 +2263,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                             Some(Ok((ans, tokens))) => CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) },
                             Some(Err(err)) => {
                                 note_failure(pid, &err);
-                                let f = if matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed") { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
+                                let f = if matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured") { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
                                 CloudReply::failed(f, format!("{} stopped before it answered. {}", route.display_name(), err.message), g, format!("{} didn't answer", route.display_name()))
                             }
                         }
@@ -2763,9 +2788,7 @@ rt_cmds! { async
     };
     verify_near_tee(model: Option<String>) -> NearAttestationResultDto, |rt| {
         let cfg = rt.door_state.config();
-        if cfg.offline_session_enforced {
-            return Err(AppError::SecurityProfileBlocked("NEAR hardware checks are disabled while Offline Session is enabled.".into()));
-        }
+        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("NEAR hardware checks are disabled while Offline Session is enabled.".into())); }
         if let Some(refusal) = cfg.security_profile().route_refusal(DoorRoute::Near) { return Err(AppError::SecurityProfileBlocked(refusal)); }
         let target = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && m != "cloak-local")
             .or_else(|| cfg.chat_models.get(&DoorRoute::Near).map(|m| m.trim().to_string()).filter(|m| !m.is_empty())).unwrap_or_else(|| DEFAULT_NEAR_MODEL.into());
@@ -2783,9 +2806,7 @@ rt_cmds! { async
     };
     verify_phala() -> PhalaCheckResultDto, |rt| {
         let cfg = rt.door_state.config();
-        if cfg.offline_session_enforced {
-            return Err(AppError::SecurityProfileBlocked("Phala hardware checks are disabled while Offline Session is enabled.".into()));
-        }
+        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Phala hardware checks are disabled while Offline Session is enabled.".into())); }
         if let Some(refusal) = cfg.security_profile().route_refusal(DoorRoute::Phala) { return Err(AppError::SecurityProfileBlocked(refusal)); }
         let failed = |summary: String| PhalaCheckResultDto { ok: false, summary, proof: None };
         let Some(via) = NearRoute::pick(cfg.firewall_snapshot.token_tor, rt.tor_manager.socks_addr()) else { return Ok(failed("Tor is stopped. Start Tor to check Phala through Tor, or turn off Tor for cloud providers.".into())); };
@@ -2797,6 +2818,7 @@ rt_cmds! { async
     };
     test_venice_connection() -> VeniceConnectionCheckDto, |rt| {
         let cfg = rt.door_state.config();
+        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Venice connection checks are disabled while Offline Session is enabled.".into())); }
         if let Some(refusal) = cfg.security_profile().route_refusal(DoorRoute::Venice) { return Err(AppError::SecurityProfileBlocked(refusal)); }
         let (key, use_tor) = (lock_state(&rt.credentials)?.venice_api_key().map(str::to_string), cfg.firewall_snapshot.token_tor);
         let fail = |summary: String| VeniceConnectionCheckDto { ok: false, model_count: 0, sample_models: Vec::new(), via_tor: use_tor, latency_ms: 0, summary };
@@ -2809,6 +2831,7 @@ rt_cmds! { async
     };
     list_provider_models(route: DoorRoute) -> Value, |rt| {
         let cfg = rt.door_state.config();
+        if route.is_cloud() && cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Cloud model lists are disabled while Offline Session is enabled.".into())); }
         if let Some(refusal) = cfg.security_profile().route_refusal(route) { return Err(AppError::SecurityProfileBlocked(refusal)); }
         let fw = &cfg.firewall_snapshot;
         let need_vm = |msg: &str| if fw.token_tor && rt.vm_sender().is_none() { Err(AppError::Runtime(msg.into())) } else { Ok(()) };
@@ -3150,14 +3173,19 @@ async fn fetch_antscan_marketplace(runtime: State<'_, Arc<CloakRuntime>>) -> Res
     }
     let client = if cfg.firewall_snapshot.token_tor {
         let addr = runtime.tor_manager.socks_addr().ok_or_else(|| AppError::Runtime("Start Tor to browse Antscan over Tor, or turn off Tor for cloud connections.".into()))?;
-        reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).map_err(|e| AppError::Runtime(e.to_string()))?).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?
+        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).map_err(|e| AppError::Runtime(e.to_string()))?).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?
     } else {
-        platform_io::http_client().map_err(AppError::Runtime)?.clone()
+        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?
     };
-    let resp = client.get("https://antscan.co/api/marketplace?limit=5000").send().await.map_err(|e| AppError::Runtime(format!("Couldn't reach Antscan: {e}")))?;
+    let mut resp = client.get("https://antscan.co/api/marketplace?limit=5000").send().await.map_err(|e| AppError::Runtime(format!("Couldn't reach Antscan: {e}")))?;
     if !resp.status().is_success() { return Err(AppError::Runtime(format!("Antscan returned HTTP {}.", resp.status().as_u16()))); }
-    let bytes = resp.bytes().await.map_err(|e| AppError::Runtime(format!("Couldn't read Antscan response: {e}")))?;
-    if bytes.len() > 8 * 1024 * 1024 { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
+    const MAX_ANTSCAN_BYTES: usize = 8 * 1024 * 1024;
+    if resp.content_length().is_some_and(|n| n > MAX_ANTSCAN_BYTES as u64) { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| AppError::Runtime(format!("Couldn't read Antscan response: {e}")))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ANTSCAN_BYTES { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
+        bytes.extend_from_slice(&chunk);
+    }
     serde_json::from_slice::<Value>(&bytes).map_err(|e| AppError::Runtime(format!("Antscan returned unreadable JSON: {e}")))
 }
 
@@ -3521,7 +3549,7 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
         } else { return Err(AppError::Model(format!("Unknown local model '{trimmed_id}'."))); };
     let worker = pins::checked(pins::WORKER, locate_llama_server()).await.map_err(|(r, d)| { session_log::note("model", d); AppError::Model(r.to_string()) })?;
     let mut cfg = ManagedLlamaConfig::new(&resolved_id, &display_name, weights_path.clone());
-    cfg.binary_override = Some(maybe_wrap_llama_with_bwrap(&worker, &models_dir));
+    cfg.binary_override = Some(maybe_wrap_llama_with_bwrap(&worker, &models_dir, &weights_path));
     cfg.mmproj_path = load_vision_mmproj.then_some(mmproj_path).flatten();
     cfg.lora_path = lora_path;
     let ram_gib = detect_system_memory_gib().unwrap_or(16);
@@ -3765,7 +3793,7 @@ pub fn set_linux_autostart_in(xdg_config_home: Option<&Path>, home: &Path, exec_
 fn notify_linux_tripwire(prompt: &TripwirePromptEvent) {
     let kinds = if prompt.secret_kinds.is_empty() { "Sensitive credential".into() } else { prompt.secret_kinds.join(", ") };
     let (summary, body) = (format!("Cloak Private Data Mask — {}", prompt.app_name), format!("Paused outbound request to {} ({kinds}). Open Cloak to block, scrub, or reroute locally.", prompt.destination));
-    if let Ok(mut child) = std::process::Command::new("notify-send").args(["--app-name=Regents Cloak", "--urgency=critical", "--icon=security-high", &summary, &body])
+    if let Ok(mut child) = std::process::Command::new("notify-send").args(["--app-name=Regents Cloak", "--urgency=critical", "--icon=security-high", "--", &summary, &body])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() { std::thread::spawn(move || { let _ = child.wait(); }); }
 }
 #[cfg(unix)] const QUICKBAR_MAX_LINE_BYTES: usize = 4096;
@@ -3793,15 +3821,17 @@ fn read_quickbar_command(stream: &mut std::os::unix::net::UnixStream) -> Option<
 #[cfg(unix)]
 fn bind_owner_only_unix_socket(sock_path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
     use std::os::unix::net::{UnixListener, UnixStream};
-    if sock_path.exists() {
+    if fs::symlink_metadata(sock_path).is_ok() {
         if UnixStream::connect(sock_path).is_ok() { return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "quickbar socket already active")); }
         let _ = fs::remove_file(sock_path);
     }
     let tmp_path = sock_path.with_extension(format!("sock.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
     let listener = UnixListener::bind(&tmp_path)?;
-    storage::set_owner_only_file_permissions(&tmp_path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
-    fs::rename(&tmp_path, sock_path)?;
+    if let Err(e) = storage::set_owner_only_file_permissions(&tmp_path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())).and_then(|()| fs::rename(&tmp_path, sock_path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     Ok(listener)
 }
 #[cfg(unix)]
@@ -4102,7 +4132,8 @@ fn pinned_apps(runtime: &CloakRuntime) -> Vec<PinnedApp> {
 fn tray_contents(runtime: &CloakRuntime, snapshot: &AppStateSnapshot) -> TrayContents {
     TrayContents {
         pinned: pinned_apps(runtime), status: format!("Firewall: {} · {}", snapshot.firewall_level.title(), snapshot.security_profile.short_title()),
-        door_paused: snapshot.door_paused, quick_bar_shortcut: snapshot.quick_bar_shortcut.clone(), update_available: snapshot.update_available.is_some(),
+        door_paused: snapshot.door_paused, quick_bar_shortcut: snapshot.quick_bar_shortcut.clone(),
+        update_available: snapshot.update_available.is_some() && !snapshot.offline_session_enforced && snapshot.security_profile == SecurityProfile::PrivateCloud,
         allows_cloud: runtime.door_state.config().security_profile().allows_any_cloud(),
         tor_on: matches!(runtime.tor_manager.status().state, cloak_core::TorState::Starting | cloak_core::TorState::Bootstrapped),
     }
@@ -4192,7 +4223,7 @@ fn setup_tray(app: &tauri::App, runtime: &CloakRuntime, initial: &AppStateSnapsh
             }
             "toggle_pause" => if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() { let _ = update_cfg_and_emit(app, &rt, |c| c.door_paused = !c.door_paused); },
             "improve_skill" => { let _ = app.opener().open_url(SKILL_PILOT_URL, None::<&str>); }
-            "quit" => { shutdown_app_resources(app, false); app.exit(0); }
+            "quit" => { shutdown_app_resources(app, true); app.exit(0); }
             other => save_pinned_app_choice(app, other),
         })
         .on_tray_icon_event(|tray, event| {
@@ -4319,7 +4350,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut daily = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(25), Duration::from_secs(24 * 60 * 60));
                 daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop { daily.tick().await; let cfg = daily_rt.door_state.config(); if cfg.check_updates_automatically && cfg.security_profile() == SecurityProfile::PrivateCloud { look_for_update(daily_app.clone()).await; } }
+                loop { daily.tick().await; let cfg = daily_rt.door_state.config(); if cfg.check_updates_automatically && cfg.security_profile() == SecurityProfile::PrivateCloud && !cfg.offline_session_enforced { look_for_update(daily_app.clone()).await; } }
             });
             expiry_care::spawn_expiry_guard(Arc::clone(&runtime));
             clipboard_guard::spawn_clipboard_secret_guard(handle.clone(), Arc::clone(&runtime), Arc::clone(&clipboard_guard));
@@ -4939,6 +4970,10 @@ mod tests {
         for (nv, wl, env, exp) in [(true, true, None, true), (true, true, Some(""), true), (true, true, Some("0"), false), (false, true, None, false), (true, false, None, false)] {
             assert_eq!(should_disable_webkit_dmabuf(nv, wl, env), exp);
         }
+        let policy = cloak_core::LinuxSandboxPolicy::local_inference_worker("/usr/lib/Regents Cloak/llama-runtime", "/var/lib/cloak/models", None);
+        let args = cloak_core::build_bwrap_args(&policy, Path::new("/usr/lib/Regents Cloak/llama-runtime/llama-server"), &[]).unwrap();
+        let wrapper = render_linux_llama_bwrap_wrapper(Path::new("/usr/bin/bwrap"), &args, "/usr/lib/Regents Cloak/llama-runtime:/usr/lib/Regents Cloak/llama-runtime/vulkan");
+        assert!(wrapper.contains("LD=\"$DEFAULT_LD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"") && !wrapper.contains("${LD_LIBRARY_PATH:-$DEFAULT_LD}"));
     }
 
     #[test]
@@ -5134,5 +5169,20 @@ mod tests {
         let installed = finalize_hf_artifact_install(&rt.data_dir, artifact, &cloak_core::DownloadOutcome::CompletedVerified(receipt)).unwrap();
         assert_eq!(installed.artifacts.len(), 1);
         assert!(installed.artifacts[0].files_verified);
+    }
+
+    #[test]
+    fn offline_session_enforced_blocks_clearnet_and_provisioning_gates() {
+        let mut cfg = CloakConfig::default();
+        cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        assert!(require_clearnet_session(&cfg, "Update check").is_ok());
+        assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), false, "Offline voice download").is_ok());
+        cfg.offline_session_enforced = true;
+        assert!(matches!(require_clearnet_session(&cfg, "Update check"), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), true, "Offline voice download").is_err());
+        cfg.offline_session_enforced = false;
+        cfg.set_security_profile(SecurityProfile::AnonCloud);
+        assert!(matches!(require_clearnet_session(&cfg, "Update check"), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), false, "Offline dataset download").is_err());
     }
 }

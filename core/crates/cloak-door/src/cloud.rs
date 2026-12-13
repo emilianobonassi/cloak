@@ -401,8 +401,12 @@ impl SurplusClient {
         let prefer_upto = prefer_permit2_upto && p2.as_ref().is_some_and(|s| s.upto_ready && s.allowance_micro_usd > 0);
         let mut terms = SurplusX402Terms::parse_challenge(&resp_hdrs, &body, prefer_upto)
             .map_err(|e| DoorFailure::new(StatusCode::BAD_GATEWAY, "surplus_invalid_402", e.to_string()))?;
-        if terms.scheme == SurplusPaymentScheme::Upto && p2.as_ref().is_none_or(|s| s.allowance_micro_usd < terms.amount_micro_usd)
-            && let Ok(exact) = SurplusX402Terms::parse_challenge(&resp_hdrs, &body, false) { terms = exact; } terms.enforce_budget(max_turn_micro_usd, spend_policy)
+        if terms.scheme == SurplusPaymentScheme::Upto && p2.as_ref().is_none_or(|s| s.allowance_micro_usd < terms.amount_micro_usd) {
+            match SurplusX402Terms::parse_challenge(&resp_hdrs, &body, false) {
+                Ok(exact) if exact.scheme == SurplusPaymentScheme::Exact => terms = exact,
+                _ => return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "permit2_allowance_required", "Approve Surplus Permit2 allowance in Private Cloud → Surplus or use an exact USDC route.")),
+            }
+        } terms.enforce_budget(max_turn_micro_usd, spend_policy)
             .map_err(|e| DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_cap_exceeded", e.to_string()))?; let now = chrono::Utc::now().timestamp().max(0) as u64;
         let mut nonce = [0u8; 32]; OsRng.fill_bytes(&mut nonce); let (pay_hdr, scheme, signed_nonce) = match terms.scheme { SurplusPaymentScheme::Exact => {
                 let nonce_hex = format!("0x{}", hex::encode(nonce)); let t = SurplusEip3009Transfer {

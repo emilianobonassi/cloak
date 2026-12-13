@@ -504,8 +504,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 preferredSurplusModel: {
                     UserDefaults.standard.data(forKey: AppSettings.Key.surplusModel.rawValue).flatMap { try? JSONDecoder().decode(SurplusChoice.self, from: $0) }?.id ?? Surplus.defaultModelID
                 },
-                compatModels: { route in try await Self.compatDoorHTTP(route: route, suffix: "/models", method: "GET", body: nil) },
-                compatComplete: { route, body, _ in try await Self.compatDoorHTTP(route: route, suffix: "/chat/completions", method: "POST", body: body) },
+                compatModels: { route in try await Self.compatDoorHTTP(route: route, suffix: "/models", method: "GET", body: nil, fromDoor: true) },
+                compatComplete: { route, body, _ in try await Self.compatDoorHTTP(route: route, suffix: "/chat/completions", method: "POST", body: body, fromDoor: true) },
                 phalaModels: {
                     let (route, preferredID) = await MainActor.run { (resolvePhalaRoute(), AppSettings.standard.compatModel(for: .phala)) }
                     guard let route else { throw CloakDoor.Failure(503, "phala_unavailable", "Start Tor to use Phala, or turn off Tor for cloud providers in Settings.") }
@@ -648,13 +648,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    nonisolated static func compatDoorHTTP(route: Door.MacRoute, suffix: String, method: String, body: Data?) async throws -> Data {
+    nonisolated static func compatDoorHTTP(route: Door.MacRoute, suffix: String, method: String, body: Data?, fromDoor: Bool = false) async throws -> Data {
+        let gate = await MainActor.run { (AppSettings.standard.securityProfile, AppSettings.standard.offlineSessionEnforced, AppSettings.standard.walletTermsAccepted, AppSettings.spendPolicy(in: .standard)) }
+        guard !gate.1 else {
+            throw CloakDoor.Failure(403, "offline_session_enforced", "Cloud routes are disabled while Offline Session is enabled.")
+        }
+        guard gate.0 == .privateCloud else {
+            throw CloakDoor.Failure(403, "security_profile_blocked", gate.0.refusalMessage(for: route.providerName))
+        }
+        let ffiPolicy = TMFFISpendPolicy(from: gate.3)
         if route == .orbioIncognito {
             let (dataDir, profile, viaTor, torProxy) = await ffiTorContext(useOrbioTor: true)
             do {
                 if method == "GET" && suffix == "/models" {
                     struct Req: Encodable { let dataDir, profile: String; let viaTor: Bool; let torSocksProxy: String? }
-                    let models: [OrbioPrivateModelDTO] = try CloakFFI.invoke("orbio.list_private_models", params: Req(dataDir: dataDir, profile: profile, viaTor: viaTor, torSocksProxy: torProxy))
+                    let models: [OrbioPrivateModelDTO] = try await Task.detached(priority: .userInitiated) {
+                        try CloakFFI.invoke("orbio.list_private_models", params: Req(dataDir: dataDir, profile: profile, viaTor: viaTor, torSocksProxy: torProxy))
+                    }.value
                     let list: [String: Any] = ["object": "list", "data": models.map { m -> [String: Any] in
                         let qualified = m.id.lowercased().hasPrefix("\(m.provider)/") ? m.id : "\(m.provider)/\(m.id)"
                         var item: [String: Any] = ["id": qualified, "name": m.name, "object": "model", "owned_by": "orbio-incognito:\(m.provider)"]
@@ -670,7 +680,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 struct ValBodyReq: Encodable { let body: AnyCodableValue }
                 struct ValBodyRes: Decodable { let valid: Bool; let prompt: String; let maxTokens: UInt32? }
                 let decodedBody = try JSONDecoder().decode(AnyCodableValue.self, from: body)
-                let checked: ValBodyRes = try CloakFFI.invoke("orbio.validate_incognito_request", params: ValBodyReq(body: decodedBody))
+                let checked: ValBodyRes = try await Task.detached(priority: .userInitiated) {
+                    try CloakFFI.invoke("orbio.validate_incognito_request", params: ValBodyReq(body: decodedBody))
+                }.value
                 let rawModel = (jsonObj["model"] as? String) ?? "phala/deepseek/deepseek-v3.2"
                 let parts = rawModel.split(separator: "/", maxSplits: 1).map(String.init)
                 let (prov, modelID): (String, String) = {
@@ -681,8 +693,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return ("phala", rawModel)
                 }()
                 struct InnerReq: Encodable { let provider, model, prompt: String; let maxTokens: UInt32?; let viaTor: Bool }
-                struct RunReq: Encodable { let dataDir, profile: String; let request: InnerReq; let torSocksProxy: String?; let skipInnerSpendLedger: Bool }
-                let res: OrbioPrivateTextResultDTO = try CloakFFI.invoke("orbio.run_private_text", params: RunReq(dataDir: dataDir, profile: profile, request: InnerReq(provider: prov, model: modelID, prompt: checked.prompt, maxTokens: checked.maxTokens, viaTor: viaTor), torSocksProxy: torProxy, skipInnerSpendLedger: true))
+                struct RunReq: Encodable { let dataDir, profile: String; let request: InnerReq; let torSocksProxy: String?; let skipInnerSpendLedger: Bool; let spendPolicy: TMFFISpendPolicy }
+                let runReq = RunReq(dataDir: dataDir, profile: profile, request: InnerReq(provider: prov, model: modelID, prompt: checked.prompt, maxTokens: checked.maxTokens, viaTor: viaTor), torSocksProxy: torProxy, skipInnerSpendLedger: fromDoor, spendPolicy: ffiPolicy)
+                let res: OrbioPrivateTextResultDTO = try await Task.detached(priority: .userInitiated) {
+                    try CloakFFI.invoke("orbio.run_private_text", params: runReq)
+                }.value
                 let qualifiedResModel = res.model.lowercased().hasPrefix("\(res.provider)/") ? res.model : "\(res.provider)/\(res.model)"
                 let reply: [String: Any] = [
                     "id": "orbio-incognito-\(res.operationId)", "object": "chat.completion", "created": Int(Date().timeIntervalSince1970),
@@ -700,10 +715,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 struct Req: Encodable { let dataDir, profile, method, suffix: String; let bodyBase64: String?; let viaTor: Bool; let torSocksProxy: String? }
                 struct Res: Decodable { let bodyBase64: String }
-                let res: Res = try CloakFFI.invoke(
-                    "orbio.gateway_http",
-                    params: Req(dataDir: dataDir, profile: profile, method: method, suffix: suffix, bodyBase64: body?.base64EncodedString(), viaTor: viaTor, torSocksProxy: torProxy)
-                )
+                let req = Req(dataDir: dataDir, profile: profile, method: method, suffix: suffix, bodyBase64: body?.base64EncodedString(), viaTor: viaTor, torSocksProxy: torProxy)
+                let res: Res = try await Task.detached(priority: .userInitiated) {
+                    try CloakFFI.invoke("orbio.gateway_http", params: req)
+                }.value
                 guard let decoded = Data(base64Encoded: res.bodyBase64) else {
                     throw CloakDoor.Failure(502, "orbio_gateway_invalid_encoding", "Orbio Gateway returned invalid response encoding.")
                 }
@@ -717,7 +732,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 if suffix == "/models" {
                     struct Req: Encodable { let dataDir: String }
-                    let models: [OpenGradientModelInfoDTO] = try CloakFFI.invoke("opengradient.list_models", params: Req(dataDir: dataDir))
+                    let models: [OpenGradientModelInfoDTO] = try await Task.detached(priority: .userInitiated) {
+                        try CloakFFI.invoke("opengradient.list_models", params: Req(dataDir: dataDir))
+                    }.value
                     let list: [String: Any] = ["object": "list", "data": models.map { m -> [String: Any] in
                         ["id": m.id, "name": m.name, "object": "model", "owned_by": "opengradient:\(m.upstreamProvider)", "context_length": m.contextLength, "supports_tools": m.supportsTools]
                     }]
@@ -726,20 +743,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let body, let decoded = try? JSONSerialization.jsonObject(with: body) else {
                     throw CloakDoor.Failure(400, "invalid_request", "OpenGradient request body must be JSON.")
                 }
-                // Door.swift already holds the authoritative SpendLedger reservation; skip duplicate inner booking.
+                let policyObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ffiPolicy))
                 var payload: [String: Any] = [
                     "dataDir": dataDir,
                     "profile": profile,
                     "viaTor": viaTor,
-                    "skipInnerSpendLedger": true,
+                    "skipInnerSpendLedger": fromDoor,
+                    "spendPolicy": policyObj,
                     "body": decoded,
                 ]
                 if let torProxy { payload["torSocksProxy"] = torProxy }
                 let op: String
                 if route == .openGradientVerified {
-                    guard let addr = try await OpenGradientWalletKeychain.address(), let key = try? OpenGradientWalletKeychain.key() else {
+                    guard gate.2 else {
+                        throw CloakDoor.Failure(403, "wallet_terms_required", "Accept the wallet terms in Cloud AI → OpenGradient first.")
+                    }
+                    guard let addr = try await OpenGradientWalletKeychain.address(), var key = try? OpenGradientWalletKeychain.key() else {
                         throw CloakDoor.Failure(402, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first.")
                     }
+                    defer { Places.zeroize(&key) }
                     payload["walletAddress"] = addr
                     payload["privateKeyHex"] = key.cloakHexString
                     op = "opengradient.run_verified_chat"
@@ -747,7 +769,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     op = "opengradient.run_private_chat"
                 }
                 let rawParams = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
-                let resData = try CloakFFI.invokeRawJSONData(op, rawParamsJSON: rawParams)
+                let resData = try await Task.detached(priority: .userInitiated) {
+                    try CloakFFI.invokeRawJSONData(op, rawParamsJSON: rawParams)
+                }.value
                 if let root = try? JSONSerialization.jsonObject(with: resData) as? [String: Any], let inner = root["body"] {
                     return try JSONSerialization.data(withJSONObject: inner)
                 }
@@ -792,7 +816,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let body, let parsed = try? JSONSerialization.jsonObject(with: body) { prepParams["body"] = parsed }
         let prepRes: [String: Any]
         do {
-            let out = try CloakFFI.invokeRawJSONData("providers.compat_prepare_request", rawParamsJSON: String(decoding: try JSONSerialization.data(withJSONObject: prepParams), as: UTF8.self))
+            let prepRaw = String(decoding: try JSONSerialization.data(withJSONObject: prepParams), as: UTF8.self)
+            let out = try await Task.detached(priority: .userInitiated) {
+                try CloakFFI.invokeRawJSONData("providers.compat_prepare_request", rawParamsJSON: prepRaw)
+            }.value
             guard let obj = try JSONSerialization.jsonObject(with: out) as? [String: Any] else { throw LocalServerDiscovery.DiscoveryError.unreachable("Invalid prepared compat request.") }
             prepRes = obj
         } catch let err as CloakFFIError { throw CloakDoor.Failure(err.code == "chutes_e2ee_not_configured" ? 501 : (err.code == "disallowed_url" ? 403 : 400), err.code, err.message) }
@@ -807,7 +834,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var postParams = cfg; postParams["route"] = spec.doorRoute; postParams["status"] = code; postParams["isModels"] = (suffix == "/models"); postParams["bodyBase64"] = data.base64EncodedString()
         do {
             struct PostRes: Decodable { let bodyBase64: String }
-            let out = try CloakFFI.invokeRawJSONData("providers.compat_postprocess", rawParamsJSON: String(decoding: try JSONSerialization.data(withJSONObject: postParams), as: UTF8.self))
+            let postRaw = String(decoding: try JSONSerialization.data(withJSONObject: postParams), as: UTF8.self)
+            let out = try await Task.detached(priority: .userInitiated) {
+                try CloakFFI.invokeRawJSONData("providers.compat_postprocess", rawParamsJSON: postRaw)
+            }.value
             return Data(base64Encoded: try JSONDecoder().decode(PostRes.self, from: out).bodyBase64) ?? data
         } catch let err as CloakFFIError { throw CloakDoor.Failure(code, err.code, err.message) }
     }

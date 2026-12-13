@@ -4,12 +4,7 @@ import Foundation
 import Testing
 @Suite("0.6.0 Native Automation, Local RAG, Offline Voice Notes & Darkbloom Coexistence")
 struct V06AutomationVoiceDarkbloomTests {
-    private static func makeTempDir(prefix: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appending(path: "\(prefix)-\(UUID().uuidString)", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private static func makeTempDir(prefix: String) throws -> URL { try makeCloakTestTempDir(prefix) }
     // MARK: - #2: Private Local Folder RAG Index
     @Test("LocalFolderRAGIndex indexes code/markdown with line citations and strictly excludes secrets")
     func ragIndexesLineCitationsAndSkipsSecrets() throws {

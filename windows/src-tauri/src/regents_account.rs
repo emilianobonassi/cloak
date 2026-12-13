@@ -48,10 +48,24 @@ impl RegentsAccountRuntime {
         if let Ok(mut s) = self.pending.lock() && s.as_ref().is_some_and(|p| p.link_id == link_id) { *s = None; }
     }
     pub fn status(&self, profile: SecurityProfile) -> Result<RegentsAccountStatusDto, AppError> {
-        if !profile.allows_cloud_integrations() { self.clear_pending(); }
-        self.manager.status(profile).map_err(map_err)
+        self.status_with_offline(profile, false)
     }
-    pub async fn start_link(&self, profile: SecurityProfile, cloak_version: &str) -> Result<PendingDeviceLink, AppError> {
+    pub fn status_with_offline(&self, profile: SecurityProfile, offline: bool) -> Result<RegentsAccountStatusDto, AppError> {
+        if offline || !profile.allows_cloud_integrations() { self.clear_pending(); }
+        let mut st = self.manager.status(profile).map_err(map_err)?;
+        if offline {
+            st.allowed_in_current_profile = false;
+            st.suspended_by_profile = st.connected;
+            st.profile_notice = Some(if st.connected {
+                "Offline Session is active — Regents Account paused (zero background requests).".into()
+            } else {
+                "Offline Session is active — Regents Account connections are paused.".into()
+            });
+        }
+        Ok(st)
+    }
+    pub async fn start_link(&self, profile: SecurityProfile, offline: bool, cloak_version: &str) -> Result<PendingDeviceLink, AppError> {
+        if offline { self.clear_pending(); return Err(offline_blocked_err()); }
         let os = if cfg!(windows) { "Windows" } else if cfg!(target_os = "linux") { "Linux" } else { "macOS" };
         let label = format!("{} ({os})", platform_io::host_device_name("This PC"));
         let pending = self.manager.start_device_link(profile, &label, platform_io::platform_wire_name(), cloak_version).await.map_err(map_err)?;
@@ -61,30 +75,33 @@ impl RegentsAccountRuntime {
     pub async fn post_inbox_approval(&self, profile: SecurityProfile, req: &RegentsInboxApprovalRequest) -> Result<RegentsInboxCreateResponse, AppError> {
         self.manager.post_inbox_approval(profile, req).await.map_err(map_err)
     }
-    pub async fn poll_link(&self, profile: SecurityProfile) -> Result<RegentsAccountPollResultDto, AppError> {
+    pub async fn poll_link(&self, profile: SecurityProfile, offline: bool) -> Result<RegentsAccountPollResultDto, AppError> {
+        if offline { self.clear_pending(); return Err(offline_blocked_err()); }
         if !profile.allows_cloud_integrations() { self.clear_pending(); }
         let pending = lock_state(&self.pending)?.clone().ok_or_else(|| AppError::InvalidInput("No active Regents device link challenge. Start a new QR code.".into()))?;
         match self.manager.poll_device_link(profile, &pending).await {
             Ok(outcome) => {
                 if !matches!(outcome, DeviceLinkPollStatus::Pending { .. }) { self.clear_pending_if_matches(&pending.link_id); }
-                Ok(RegentsAccountPollResultDto { poll: outcome.into(), status: self.manager.status(profile).map_err(map_err)? })
+                Ok(RegentsAccountPollResultDto { poll: outcome.into(), status: self.status_with_offline(profile, false)? })
             }
             Err(err @ RegentsAccountError::ChallengeExpired) => { self.clear_pending_if_matches(&pending.link_id); Err(map_err(err)) }
             Err(err) => Err(map_err(err)),
         }
     }
-    pub fn active_qr_url(&self, profile: SecurityProfile) -> Result<String, AppError> {
+    pub fn active_qr_url(&self, profile: SecurityProfile, offline: bool) -> Result<String, AppError> {
+        if offline { self.clear_pending(); return Err(offline_blocked_err()); }
         assert_profile_allows_regents_account(profile).map_err(map_err)?;
         Ok(lock_state(&self.pending)?.as_ref().ok_or_else(|| AppError::InvalidInput("Start a Regents Account QR code first.".into()))?.qr_url.clone())
     }
-    pub async fn refresh(&self, profile: SecurityProfile) -> Result<RegentsAccountStatusDto, AppError> {
+    pub async fn refresh(&self, profile: SecurityProfile, offline: bool) -> Result<RegentsAccountStatusDto, AppError> {
+        if offline { self.clear_pending(); return Err(offline_blocked_err()); }
         self.manager.refresh_summary(profile).await.map_err(map_err)?;
-        self.manager.status(profile).map_err(map_err)
+        self.status_with_offline(profile, false)
     }
-    pub async fn disconnect(&self, profile: SecurityProfile) -> Result<RegentsAccountStatusDto, AppError> {
+    pub async fn disconnect(&self, profile: SecurityProfile, offline: bool) -> Result<RegentsAccountStatusDto, AppError> {
         self.clear_pending();
-        let _ = self.manager.disconnect(profile).await.map_err(map_err)?;
-        self.manager.status(profile).map_err(map_err)
+        let _ = self.manager.disconnect(if offline { SecurityProfile::LocalOnly } else { profile }).await.map_err(map_err)?;
+        self.status_with_offline(profile, offline)
     }
 }
 
@@ -97,21 +114,29 @@ fn map_err(err: RegentsAccountError) -> AppError {
         other => AppError::Runtime(other.to_string()),
     }
 }
-fn profile(rt: &CloakRuntime) -> SecurityProfile { rt.door_state.config().security_profile() }
+fn offline_blocked_err() -> AppError {
+    AppError::SecurityProfileBlocked("Offline Session is active — Regents Account connections are paused.".into())
+}
+fn profile_and_offline(rt: &CloakRuntime) -> (SecurityProfile, bool) {
+    let cfg = rt.door_state.config();
+    (cfg.security_profile(), cfg.offline_session_enforced)
+}
 
-tauri_rt_cmd!(pub get_regents_account_state() -> RegentsAccountStatusDto, |rt| rt.regents_account.status(profile(rt)));
-tauri_rt_cmd!(pub poll_regents_device_link() -> RegentsAccountPollResultDto, |rt| rt.regents_account.poll_link(profile(rt)).await);
+tauri_rt_cmd!(pub get_regents_account_state() -> RegentsAccountStatusDto, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.status_with_offline(p, off) });
+tauri_rt_cmd!(pub poll_regents_device_link() -> RegentsAccountPollResultDto, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.poll_link(p, off).await });
 tauri_rt_cmd!(pub cancel_regents_device_link() -> (), |rt| { rt.regents_account.clear_pending(); Ok(()) });
-tauri_rt_cmd!(pub refresh_regents_account() -> RegentsAccountStatusDto, |rt| rt.regents_account.refresh(profile(rt)).await);
-tauri_rt_cmd!(pub disconnect_regents_account() -> RegentsAccountStatusDto, |rt| rt.regents_account.disconnect(profile(rt)).await);
+tauri_rt_cmd!(pub refresh_regents_account() -> RegentsAccountStatusDto, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.refresh(p, off).await });
+tauri_rt_cmd!(pub disconnect_regents_account() -> RegentsAccountStatusDto, |rt| { let (p, off) = profile_and_offline(rt); rt.regents_account.disconnect(p, off).await });
 
 #[tauri::command]
 pub async fn start_regents_device_link(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<PendingDeviceLink, AppError> {
-    runtime.regents_account.start_link(profile(&runtime), &app.package_info().version.to_string()).await
+    let (p, off) = profile_and_offline(&runtime);
+    runtime.regents_account.start_link(p, off, &app.package_info().version.to_string()).await
 }
 #[tauri::command]
 pub async fn open_regents_device_link_browser(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), AppError> {
-    let url = runtime.regents_account.active_qr_url(profile(&runtime))?;
+    let (p, off) = profile_and_offline(&runtime);
+    let url = runtime.regents_account.active_qr_url(p, off)?;
     app.opener().open_url(&url, None::<&str>).map_err(|e| AppError::Runtime(format!("Couldn't open browser for Regents Account link: {e}")))
 }
 
@@ -125,10 +150,19 @@ mod tests {
         for p in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud] {
             let st = rt.status(p).unwrap();
             assert!(!st.connected && !st.allowed_in_current_profile && st.profile_notice.is_some());
-            assert!(matches!(rt.start_link(p, "0.7.1").await.unwrap_err(), AppError::SecurityProfileBlocked(_)));
-            assert!(matches!(rt.active_qr_url(p).unwrap_err(), AppError::SecurityProfileBlocked(_)));
+            assert!(matches!(rt.start_link(p, false, "0.7.1").await.unwrap_err(), AppError::SecurityProfileBlocked(_)));
+            assert!(matches!(rt.active_qr_url(p, false).unwrap_err(), AppError::SecurityProfileBlocked(_)));
         }
         let ok = rt.status(SecurityProfile::PrivateCloud).unwrap();
         assert!(!ok.connected && ok.allowed_in_current_profile && ok.profile_notice.is_none());
+
+        let st_off = rt.status_with_offline(SecurityProfile::PrivateCloud, true).unwrap();
+        assert!(!st_off.allowed_in_current_profile && st_off.profile_notice.as_deref().is_some_and(|n| n.contains("Offline Session")));
+        assert!(matches!(rt.start_link(SecurityProfile::PrivateCloud, true, "0.7.1").await.unwrap_err(), AppError::SecurityProfileBlocked(_)));
+        assert!(matches!(rt.poll_link(SecurityProfile::PrivateCloud, true).await.unwrap_err(), AppError::SecurityProfileBlocked(_)));
+        assert!(matches!(rt.refresh(SecurityProfile::PrivateCloud, true).await.unwrap_err(), AppError::SecurityProfileBlocked(_)));
+        assert!(matches!(rt.active_qr_url(SecurityProfile::PrivateCloud, true).unwrap_err(), AppError::SecurityProfileBlocked(_)));
+        let disc = rt.disconnect(SecurityProfile::PrivateCloud, true).await.unwrap();
+        assert!(!disc.connected && !disc.allowed_in_current_profile);
     }
 }

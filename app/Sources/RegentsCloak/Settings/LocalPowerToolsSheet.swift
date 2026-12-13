@@ -212,7 +212,7 @@ struct LocalPowerToolsSheet: View {
                 else if trainer.run != nil { Text("Training in another window").fixedSize(horizontal: false, vertical: true) }
                 else {
                     Button("Train on This Mac") { startLoraRun() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                        .disabled(busy || loraDataDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(busy || loraBase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || loraDataDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .tip("Requires python3 with mlx_lm installed. Always use Privacy-Shield-scrubbed JSONL from Data Recipes.")
                 }
             }
@@ -363,7 +363,9 @@ struct LocalPowerToolsSheet: View {
     private func startLoraRun() {
         let outDir = URL(fileURLWithPath: dataDir).appending(path: "adapters/\(UUID().uuidString.prefix(8))").path
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = ["python3", "-u", "-m", "mlx_lm.lora", "--model", loraBase, "--train", "--data", loraDataDir, "--adapter-path", outDir, "--iters", "\(loraIters)", "--grad-checkpoint"]
+        let base = loraBase.trimmingCharacters(in: .whitespacesAndNewlines), data = loraDataDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !data.isEmpty else { return }
+        p.arguments = ["python3", "-u", "-m", "mlx_lm.lora", "--model", base, "--train", "--data", data, "--adapter-path", outDir, "--iters", "\(loraIters)", "--grad-checkpoint"]
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         let (exits, exit) = AsyncStream.makeStream(of: Int32.self)
         p.terminationHandler = { exit.yield($0.terminationStatus); exit.finish() }
@@ -472,9 +474,9 @@ struct LocalPowerToolsSheet: View {
         let draft = (newRoutineTitle, newRoutineCron, newRoutinePrompt, newRoutineWeb)
         let routine: [String: Any] = [
             "id": UUID().uuidString,
-            "title": newRoutineTitle,
-            "scheduleCron": newRoutineCron,
-            "prompt": newRoutinePrompt,
+            "title": newRoutineTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            "scheduleCron": newRoutineCron.trimmingCharacters(in: .whitespacesAndNewlines),
+            "prompt": newRoutinePrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             "allowWebResearch": newRoutineWeb,
             "enabled": true,
         ]

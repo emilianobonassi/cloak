@@ -376,7 +376,7 @@ fn win_verify_trust_status(file: &Path) -> Result<i32, SidecarIntegrityError> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
     #[repr(C)]
     struct Guid {
@@ -429,7 +429,7 @@ fn win_verify_trust_status(file: &Path) -> Result<i32, SidecarIntegrityError> {
     };
 
     let dll_name: Vec<u16> = "wintrust.dll\0".encode_utf16().collect();
-    let lib = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    let lib = unsafe { LoadLibraryExW(dll_name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if lib.is_null() {
         return Err(SidecarIntegrityError::AuthenticodeInvalid(
             "unable to load wintrust.dll".into(),

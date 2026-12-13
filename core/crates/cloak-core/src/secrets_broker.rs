@@ -535,13 +535,9 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     use std::{fs::{self, Permissions}, io, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::Path, sync::atomic::{AtomicBool, Ordering}, time::Duration};
     pub type BrokerStream = UnixStream; pub type UpstreamAgent = UnixStream;
     pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
-        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
-            let _ = crate::storage::make_owner_only_dir(parent);
-        }
+        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() { let _ = crate::storage::make_owner_only_dir(parent); }
         if fs::symlink_metadata(path).is_ok() {
-            if UnixStream::connect(path).is_ok() {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active"));
-            }
+            if UnixStream::connect(path).is_ok() { return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active")); }
             let _ = fs::remove_file(path);
         }
         let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
@@ -557,10 +553,7 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     pub fn accept_loop(l: UnixListener, running: &AtomicBool, serve: impl Fn(BrokerStream)) {
         while running.load(Ordering::SeqCst) {
             match l.accept() {
-                Ok((s, _)) => {
-                    let _ = s.set_nonblocking(false);
-                    if verify_peer_uid(&s) { serve(s); }
-                }
+                Ok((s, _)) => { let _ = s.set_nonblocking(false); if verify_peer_uid(&s) { serve(s); } }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(60)),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,

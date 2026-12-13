@@ -8,6 +8,7 @@
 //! 4. Strict custody isolation: linked Privy wallets are read-only informational records in v1.
 
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, atomic::{AtomicU64, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -20,9 +21,9 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{self, Ed25519KeyPair, KeyPair},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     security_profile::SecurityProfile,
@@ -34,6 +35,7 @@ pub const DEFAULT_REGENTS_LINK_TTL_SECS: i64 = 300;
 pub const REGENTS_LINK_SIGN_DOMAIN: &str = "cloak-regents-link-v1";
 const SEALED_ENTROPY: &[u8] = b"sh.regents.cloak.regents-account.v1";
 const SESSION_FILENAME: &str = "regents-account.sealed";
+const MAX_REGENTS_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Frozen v1 scopes requested during QR / browser device linking.
 pub const DEFAULT_V1_SCOPES: &[&str] = &["identity:read", "devices:pair", "wallets:read"];
@@ -138,7 +140,7 @@ pub struct RegentsAccountStatusDto {
     pub session_expires_at_unix: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SealedRegentsSession {
     version: u32,
@@ -153,10 +155,38 @@ struct SealedRegentsSession {
     device_box_secret_key_b64_url: Option<String>,
     account: RegentsAccountSummary,
 }
+
+impl fmt::Debug for SealedRegentsSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedRegentsSession")
+            .field("version", &self.version)
+            .field("device_id", &self.device_id)
+            .field("device_session_token", &"<redacted>")
+            .field("session_expires_at_unix", &self.session_expires_at_unix)
+            .field("device_signing_pub_key_b64_url", &self.device_signing_pub_key_b64_url)
+            .field("device_box_pub_key_b64_url", &self.device_box_pub_key_b64_url)
+            .field("device_signing_pkcs8_b64_url", &self.device_signing_pkcs8_b64_url.as_ref().map(|_| "<redacted>"))
+            .field("device_box_secret_key_b64_url", &self.device_box_secret_key_b64_url.as_ref().map(|_| "<redacted>"))
+            .field("account", &self.account)
+            .finish()
+    }
+}
+
+impl Drop for SealedRegentsSession {
+    fn drop(&mut self) {
+        self.device_session_token.zeroize();
+        if let Some(ref mut s) = self.device_signing_pkcs8_b64_url { s.zeroize(); }
+        if let Some(ref mut s) = self.device_box_secret_key_b64_url { s.zeroize(); }
+    }
+}
+
 fn validate_optional_tailscale_origin(raw: Option<&str>) -> Result<Option<String>, RegentsAccountError> {
     let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None); };
     let u = reqwest::Url::parse(t).map_err(|e| RegentsAccountError::InvalidEndpoint(e.to_string()))?;
-    let host_ok = u.host_str().is_some_and(|h| { let l = h.to_ascii_lowercase(); l.ends_with(".ts.net") && l.len() > ".ts.net".len() });
+    let host_ok = u.host_str().is_some_and(|h| {
+        let l = h.to_ascii_lowercase();
+        l.ends_with(".ts.net") && l.len() > ".ts.net".len() && !l.starts_with('.') && !l.contains("..")
+    });
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() || !matches!(u.path(), "" | "/") || !host_ok {
         return Err(RegentsAccountError::InvalidEndpoint("tailscaleOrigin must be an https://*.ts.net origin.".into()));
     }
@@ -365,6 +395,31 @@ fn validate_api_base(raw_base: &str, allow_loopback_http: bool) -> Result<Url, R
     }
 }
 
+fn validate_same_origin(candidate: &Url, base: &Url) -> Result<(), RegentsAccountError> {
+    let same_scheme = candidate.scheme().eq_ignore_ascii_case(base.scheme());
+    let same_host = candidate
+        .host_str()
+        .zip(base.host_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_port = candidate.port_or_known_default() == base.port_or_known_default();
+    if same_scheme && same_host && same_port {
+        Ok(())
+    } else {
+        Err(RegentsAccountError::InvalidEndpoint("qrUrl origin does not match configured Regents API base.".into()))
+    }
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(mut resp: reqwest::Response) -> Result<T, RegentsAccountError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REGENTS_HTTP_BODY_BYTES {
+            return Err(RegentsAccountError::Protocol("Regents response exceeded 2 MiB size limit.".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| RegentsAccountError::Protocol(e.to_string()))
+}
+
 // Constant-time RFC 7748 Curve25519 scalar multiplication so Desktop retains
 // its X25519 box private key inside `SealedRegentsSession` rather than dropping
 // a single-use `ring::agreement::EphemeralPrivateKey`.
@@ -519,6 +574,7 @@ impl RegentsAccountManager {
     ) -> Result<Self, RegentsAccountError> {
         let api_base = validate_api_base(raw_api_base, allow_loopback_http_for_tests)?;
         let client = Client::builder()
+            .no_proxy()
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
@@ -598,8 +654,8 @@ impl RegentsAccountManager {
                 dto.profile_notice = (!allowed).then(|| {
                     "Regents Account paused under this Security Profile (zero background requests).".to_owned()
                 });
-                dto.device_id = Some(s.device_id);
-                dto.account = Some(s.account);
+                dto.device_id = Some(s.device_id.clone());
+                dto.account = Some(s.account.clone());
             }
         }
         Ok(dto)
@@ -647,8 +703,9 @@ impl RegentsAccountManager {
             return Err(RegentsAccountError::Network(format!("device-link/start returned HTTP {status}")));
         }
 
-        let wire: StartDeviceLinkWireReply = resp.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))?;
-        validate_api_base(&wire.qr_url, self.allow_loopback_http_for_tests)?;
+        let wire: StartDeviceLinkWireReply = read_bounded_json(resp).await?;
+        let qr_parsed = validate_api_base(&wire.qr_url, self.allow_loopback_http_for_tests)?;
+        validate_same_origin(&qr_parsed, &self.api_base)?;
 
         Ok(PendingDeviceLink {
             link_id: wire.link_id,
@@ -691,16 +748,19 @@ impl RegentsAccountManager {
         if status == 410 {
             return Ok(DeviceLinkPollStatus::Expired);
         }
+        if status >= 400 && status != 403 {
+            return Err(RegentsAccountError::Network(format!("device-link/poll returned HTTP {status}")));
+        }
 
-        let wire: PollDeviceLinkWireReply = resp.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))?;
+        let wire: PollDeviceLinkWireReply = read_bounded_json(resp).await?;
         match wire.status.as_str() {
-            "pending" => Ok(DeviceLinkPollStatus::Pending {
+            "pending" if (200..300).contains(&status) => Ok(DeviceLinkPollStatus::Pending {
                 expires_at_unix: wire.expires_at_unix.unwrap_or(pending.expires_at_unix),
             }),
             "denied" => Ok(DeviceLinkPollStatus::Denied),
             "expired" => Ok(DeviceLinkPollStatus::Expired),
             "consumed" => Ok(DeviceLinkPollStatus::Consumed),
-            "approved" => {
+            "approved" if (200..300).contains(&status) => {
                 let device_id = wire.device_id.ok_or_else(|| RegentsAccountError::Protocol("missing deviceId in approved poll".into()))?;
                 let device_session_token = wire.device_session_token.ok_or_else(|| RegentsAccountError::Protocol("missing deviceSessionToken in approved poll".into()))?;
                 let mut account = wire.account.ok_or_else(|| RegentsAccountError::Protocol("missing account in approved poll".into()))?;
@@ -727,39 +787,44 @@ impl RegentsAccountManager {
         }
     }
 
+    fn load_active_session_locked(&self) -> Result<(u64, SealedRegentsSession), RegentsAccountError> {
+        let _lock = self.lock_session();
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let Some(session) = self.load_sealed_session()? else {
+            return Err(RegentsAccountError::ChallengeRejected("No Regents account is currently linked.".into()));
+        };
+        if self.now_unix() >= session.session_expires_at_unix {
+            let _ = self.wipe_local_session();
+            return Err(RegentsAccountError::ChallengeExpired);
+        }
+        Ok((epoch, session))
+    }
+
+    fn wipe_if_epoch(&self, epoch_before: u64) {
+        let _lock = self.lock_session();
+        if self.session_epoch.load(Ordering::SeqCst) == epoch_before {
+            let _ = self.wipe_local_session();
+        }
+    }
+
     /// Refreshes the linked Regents account summary & paired iOS/Web devices (`All modes` only).
     pub async fn refresh_summary(
         &self,
         profile: SecurityProfile,
     ) -> Result<RegentsAccountSummary, RegentsAccountError> {
         assert_profile_allows_regents_account(profile)?;
-        let (epoch_before, mut session) = {
-            let _lock = self.lock_session();
-            let epoch = self.session_epoch.load(Ordering::SeqCst);
-            let Some(session) = self.load_sealed_session()? else {
-                return Err(RegentsAccountError::ChallengeRejected("No Regents account is currently linked.".into()));
-            };
-            if self.now_unix() >= session.session_expires_at_unix {
-                let _ = self.wipe_local_session();
-                return Err(RegentsAccountError::ChallengeExpired);
-            }
-            (epoch, session)
-        };
-
+        let (epoch_before, mut session) = self.load_active_session_locked()?;
         let url = self.endpoint_url("/api/v1/cloak/account/summary")?;
         let (status, resp) = self.send_checked(self.client.get(url).bearer_auth(&session.device_session_token)).await?;
         if status == 401 || status == 403 {
-            let _lock = self.lock_session();
-            if self.session_epoch.load(Ordering::SeqCst) == epoch_before {
-                let _ = self.wipe_local_session();
-            }
+            self.wipe_if_epoch(epoch_before);
             return Err(RegentsAccountError::ChallengeRejected("Regents session was revoked; local token cleared.".into()));
         }
         if status >= 400 {
             return Err(RegentsAccountError::Network(format!("account/summary returned HTTP {status}")));
         }
 
-        let mut account: RegentsAccountSummary = resp.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))?;
+        let mut account: RegentsAccountSummary = read_bounded_json(resp).await?;
         force_read_only_wallets(&mut account);
         {
             let _lock = self.lock_session();
@@ -780,14 +845,12 @@ impl RegentsAccountManager {
     }
     async fn authed_request(&self, profile: SecurityProfile, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<reqwest::Response, RegentsAccountError> {
         assert_profile_allows_regents_account(profile)?;
-        let Some(session) = self.load_sealed_session()? else {
-            return Err(RegentsAccountError::ChallengeRejected("No Regents account is currently linked.".into()));
-        };
+        let (epoch_before, session) = self.load_active_session_locked()?;
         let mut req = self.client.request(method, self.endpoint_url(path)?).bearer_auth(&session.device_session_token);
         if let Some(b) = body { req = req.json(&b); }
         let (status, resp) = self.send_checked(req).await?;
         if status == 401 || status == 403 {
-            let _ = self.wipe_local_session();
+            self.wipe_if_epoch(epoch_before);
             return Err(RegentsAccountError::ChallengeRejected("Regents session was revoked; local token cleared.".into()));
         }
         if status >= 400 { return Err(RegentsAccountError::Network(format!("{path} returned HTTP {status}"))); }
@@ -807,14 +870,14 @@ impl RegentsAccountManager {
         Ok(())
     }
     pub async fn fetch_directory(&self, profile: SecurityProfile) -> Result<RegentsDirectoryResponse, RegentsAccountError> {
-        self.authed_request(profile, reqwest::Method::GET, "/api/v1/cloak/directory", None).await?.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))
+        read_bounded_json(self.authed_request(profile, reqwest::Method::GET, "/api/v1/cloak/directory", None).await?).await
     }
     pub async fn fetch_inbox(&self, profile: SecurityProfile) -> Result<RegentsInboxResponse, RegentsAccountError> {
-        self.authed_request(profile, reqwest::Method::GET, "/api/v1/cloak/inbox", None).await?.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))
+        read_bounded_json(self.authed_request(profile, reqwest::Method::GET, "/api/v1/cloak/inbox", None).await?).await
     }
     pub async fn post_inbox_approval(&self, profile: SecurityProfile, req: &RegentsInboxApprovalRequest) -> Result<RegentsInboxCreateResponse, RegentsAccountError> {
         let body = serde_json::to_value(req).map_err(|e| RegentsAccountError::Protocol(e.to_string()))?;
-        self.authed_request(profile, reqwest::Method::POST, "/api/v1/cloak/inbox", Some(body)).await?.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))
+        read_bounded_json(self.authed_request(profile, reqwest::Method::POST, "/api/v1/cloak/inbox", Some(body)).await?).await
     }
     /// Disconnects the Regents account. Always wipes the local sealed session token first,
     /// and best-effort revokes the server token when `SecurityProfile` allows cloud integrations.
@@ -1084,17 +1147,21 @@ mod tests {
         assert!(matches!(mgr.poll_device_link(SecurityProfile::PrivateCloud, &pending).await.unwrap(), DeviceLinkPollStatus::Approved { .. }));
 
         let sealed = mgr.load_sealed_session().unwrap().unwrap();
+        let dbg = format!("{sealed:?}");
+        assert!(!dbg.contains(&sealed.device_session_token) && dbg.contains("<redacted>"));
+        assert!(validate_optional_tailscale_origin(Some("https://..ts.net")).is_err());
+        assert!(validate_optional_tailscale_origin(Some("https://a..ts.net")).is_err());
         assert!(sealed.device_signing_pkcs8_b64_url.is_some());
         let saved_box_sk: [u8; 32] = URL_SAFE_NO_PAD.decode(sealed.device_box_secret_key_b64_url.as_deref().unwrap()).unwrap().try_into().unwrap();
         assert_eq!(URL_SAFE_NO_PAD.encode(x25519_public_key(&saved_box_sk)), sealed.device_box_pub_key_b64_url);
 
-        // Advance clock past session_expires_at_unix -> status() reports disconnected and refresh_summary() makes 0 requests.
+        // Advance clock past session_expires_at_unix -> status() reports disconnected and refresh_summary()/fetch_directory() make 0 requests.
         mgr.set_clock_override_unix(Some(sealed.session_expires_at_unix + 10));
         let st_exp = mgr.status(SecurityProfile::PrivateCloud).unwrap();
         assert!(!st_exp.connected);
         assert!(st_exp.profile_notice.as_deref().is_some_and(|n| n.contains("expired")));
         let reqs_before = state.lock().unwrap().request_count;
-        assert!(matches!(mgr.refresh_summary(SecurityProfile::PrivateCloud).await, Err(RegentsAccountError::ChallengeExpired)));
+        assert!(matches!(mgr.fetch_directory(SecurityProfile::PrivateCloud).await, Err(RegentsAccountError::ChallengeExpired)));
         assert_eq!(state.lock().unwrap().request_count, reqs_before);
         assert!(!dir.path().join(SESSION_FILENAME).exists());
     }

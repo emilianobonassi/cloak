@@ -40,7 +40,7 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "tempo", title: "Boundless", subtitle: () => "Tempo USDC.e · Local rewrite", tab: "boundless", group: "private" },
   { route: "venice", title: "Venice", subtitle: (s) => `Zero-retention · ${s.venicePays === "key" ? "DIEM / key" : "Base USDC"}`, tab: "venice", group: "private" },
   { route: "surplus", title: "Surplus", subtitle: () => "Order-book · ZDR / Base USDC", tab: "surplus", group: "private" },
-  { route: "chutes", title: "Chutes", subtitle: () => "SN64 · Standard HTTPS / E2EE", tab: "chutes", group: "private" },
+  { route: "chutes", title: "Chutes", subtitle: (s) => s.chutesE2eeEnabled ? "SN64 · E2EE blocked (501)" : "SN64 · Standard HTTPS", tab: "chutes", group: "private" },
   { route: "orbio_incognito", title: "Orbio Incognito", subtitle: () => "Attested TEE · Orbio OAuth", tab: "orbio", group: "private" },
   { route: "orbio_gateway", title: "Orbio Gateway", subtitle: () => "Model gateway · Orbio OAuth", tab: "orbio", group: "private" },
   { route: "opengradient_private", title: "OpenGradient Private", subtitle: () => "Confidential OHTTP · No wallet", tab: "opengradient", group: "private" },
@@ -70,7 +70,7 @@ const chainCheck = (c: ChainBalanceSummaryDto["chains"][number] | undefined, err
 export function evaluateCloudProviderState(
   route: CloudRoute,
   ctx: {
-    state: Pick<AppStateSnapshot, "platform" | "venicePays">;
+    state: Pick<AppStateSnapshot, "platform" | "venicePays"> & Partial<Pick<AppStateSnapshot, "chutesE2eeEnabled" | "surplusUncertainPayment">>;
     credentialsStatus: ProviderCredentialsStatusDto | null; phase3Status: Phase3RuntimeStatusDto | null;
     balances: ChainBalanceSummaryDto | null; veniceCredit: VeniceCreditBalanceDto | null;
     orbio: OrbioSuiteStatusDto | null; og: OgStatusLite | null; ogOpg: OgOpgLite | null;
@@ -149,6 +149,9 @@ export function evaluateCloudProviderState(
       return mk(false, "Fund", chain?.amountText ?? "$0.00", "Add Venice credit or Base USDC");
     }
     case "surplus": {
+      if (state.surplusUncertainPayment) {
+        return mk(false, "Configure", "Pending", "Pending Surplus x402 payment guard needs review");
+      }
       if (creds?.hasSurplusKey) return apiKeyState(true, "Surplus");
       if (creditsHidden && !balances) return creditsOff("Surplus Base USDC balance");
       const chain = findChain("surplus");
@@ -212,6 +215,9 @@ export function evaluateCloudProviderState(
       return mk(false, "Configure", "Wallet ready", "Check Base $OPG balance in Cloud AI");
     }
     default:
+      if (route === "chutes" && state.chutesE2eeEnabled) {
+        return mk(false, "Configure", "E2EE blocked", "Chutes E2EE requires session negotiation (chat blocked 501)");
+      }
       return apiKeyState(creds?.configuredProviders?.includes(route), DOOR_ROUTE_META[route].shortLabel);
   }
 }

@@ -227,7 +227,8 @@ impl FramesAccountAdapter {
                 json!([routing_hex, "pending"]),
             )
             .await?;
-        let nonce = parse_hex_u128(&nonce_hex, "frames nonce")? as u64;
+        let nonce = u64::try_from(parse_hex_u128(&nonce_hex, "frames nonce")?)
+            .map_err(|_| Failure::network("frames nonce"))?;
 
         let gas_price_hex = self
             .rpc_call_string(&format!("{}_gas", req.op_id), "eth_gasPrice", json!([]))
@@ -290,6 +291,17 @@ impl FramesAccountAdapter {
             return Err(Failure::rejected(
                 "Prepared plan PROTOCOL_VERSION does not match pinned leanVM build.",
                 "pq signer protocol_mismatch",
+            ));
+        }
+        let recomputed_sig = format!("0x{}", hex::encode(plan.unsigned_tx.compute_sig_hash()?));
+        if plan.unsigned_tx.chain_id != self.chain_id
+            || plan.unsigned_tx.nonce != plan.nonce
+            || plan.unsigned_tx.sender != self.signer.routing_address()
+            || !recomputed_sig.eq_ignore_ascii_case(&plan.sig_hash_hex)
+        {
+            return Err(Failure::rejected(
+                "Prepared unsigned EIP-8141 transaction does not match the approved plan digest.",
+                "frames unsigned_tx_tampered",
             ));
         }
         let recomputed_intent = compute_plan_intent_sha256(plan)?;
@@ -493,14 +505,21 @@ impl FramesAccountAdapter {
         let pending_receipt = |tx_hash: String| ReconciledFramesReceipt { op_id: op_id.to_owned(), tx_hash, journal_status: entry.status, outcome: None, frame_statuses: Vec::new() };
         let receipt = self.rpc_call_value(&format!("{op_id}_rcpt"), "eth_getTransactionReceipt", json!([tx_hash])).await?;
         if receipt.is_null() { return Ok(pending_receipt(tx_hash)); }
+        if !receipt.get("transactionHash").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(&tx_hash)) {
+            return Err(Failure::new(Code::Network, "RPC receipt transactionHash did not match submitted transaction.", "frames receipt_hash_mismatch"));
+        }
         let frame_statuses = parse_frame_receipt_statuses(&receipt)?;
         if let Some(sec_url) = secondary_rpc_url.map(str::trim).filter(|s| !s.is_empty()) {
             let sec_receipt = self.rpc_call_value_at(sec_url, &format!("{op_id}_rcpt2"), "eth_getTransactionReceipt", json!([tx_hash])).await?;
             if sec_receipt.is_null() { return Ok(pending_receipt(tx_hash)); }
+            if !sec_receipt.get("transactionHash").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(&tx_hash)) {
+                return Err(Failure::new(Code::Network, "Secondary RPC receipt transactionHash did not match submitted transaction.", "frames receipt_hash_mismatch"));
+            }
             let sec_statuses = parse_frame_receipt_statuses(&sec_receipt)?;
             let primary_bh = receipt.get("blockHash").and_then(Value::as_str);
             let sec_bh = sec_receipt.get("blockHash").and_then(Value::as_str);
-            if sec_statuses != frame_statuses || (primary_bh.is_some() || sec_bh.is_some()) && primary_bh != sec_bh {
+            let bh_eq = match (primary_bh, sec_bh) { (Some(a), Some(b)) => a.eq_ignore_ascii_case(b), (None, None) => true, _ => false };
+            if sec_statuses != frame_statuses || !bh_eq {
                 return Err(Failure::new(Code::Network, "Primary and secondary RPC endpoints disagreed on the EIP-8141 frame receipt.", "frames dual_receipt_mismatch"));
             }
         }
@@ -535,7 +554,7 @@ impl FramesAccountAdapter {
         &mut self, plan: &PreparedFramesPlan, auth: &OwnerFramesAuthorization, nonce_keys: Vec<[u8; 32]>,
     ) -> Result<SubmittedFramesTx, Failure> {
         let sender_arr: [u8; 20] = *self.signer.routing_address().as_ref();
-        let (daisugi_frames, total_exec_gas) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, true);
+        let (daisugi_frames, total_exec_gas) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, true)?;
         let prio_fee = plan.max_priority_fee_per_gas_wei.max(1_000_000_000);
         let effective_per_gas = plan.max_fee_per_gas_wei.max(prio_fee.saturating_mul(2));
         let computed_total_fee = u128::from(total_exec_gas.saturating_add(100_000)).saturating_mul(effective_per_gas);
@@ -570,7 +589,7 @@ impl FramesAccountAdapter {
         )?;
         let sender_arr: [u8; 20] = *self.signer.routing_address().as_ref();
         let pk_bytes = self.signer.public_key().0;
-        let (exec_frames, _) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, false);
+        let (exec_frames, _) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, false)?;
         let mut all_frames = Vec::with_capacity(exec_frames.len() + 1);
         all_frames.push(DaisugiFrame::dep_verify_lean_sphincs(pk_bytes));
         all_frames.extend(exec_frames);
@@ -665,7 +684,7 @@ fn map_plan_frames_to_daisugi(
     frames: &[Eip8141Frame],
     sender_arr: [u8; 20],
     clamp_verify_gas: bool,
-) -> (Vec<DaisugiFrame>, u64) {
+) -> Result<(Vec<DaisugiFrame>, u64), Failure> {
     let mut out = Vec::new();
     let mut total_exec_gas = 0u64;
     for f in frames {
@@ -674,28 +693,22 @@ fn map_plan_frames_to_daisugi(
             FrameMode::Default => (FRAME_MODE_DEFAULT, f.limits.execution, f.data.clone()),
             FrameMode::Verify => (
                 FRAME_MODE_VERIFY,
-                if clamp_verify_gas {
-                    f.limits.execution.clamp(250_000, 450_000)
-                } else {
-                    f.limits.execution
-                },
+                if clamp_verify_gas { f.limits.execution.clamp(250_000, 450_000) } else { f.limits.execution },
                 Vec::new(),
             ),
             FrameMode::Sender => (FRAME_MODE_SENDER, f.limits.execution, f.data.clone()),
         };
         total_exec_gas = total_exec_gas.saturating_add(exec_gas);
         let target_arr: [u8; 20] = *f.target.as_ref();
+        let value_wei: u128 = f.value.try_into().map_err(|_| {
+            Failure::invalid_request("Frame value exceeds u128 wei limit.", "frames value_overflow")
+        })?;
         out.push(DaisugiFrame {
-            mode,
-            flags: f.flags,
-            target: (target_arr != sender_arr).then_some(target_arr),
-            execution_gas_limit: exec_gas,
-            state_gas_limit: 0,
-            value_wei: f.value.try_into().unwrap_or(u128::MAX),
-            data,
+            mode, flags: f.flags, target: (target_arr != sender_arr).then_some(target_arr),
+            execution_gas_limit: exec_gas, state_gas_limit: 0, value_wei, data,
         });
     }
-    (out, total_exec_gas)
+    Ok((out, total_exec_gas))
 }
 
 // MARK: - Dev-Only IPC Payloads & Offline Preview Builder
@@ -971,9 +984,10 @@ pub fn compute_plan_intent_sha256(plan: &PreparedFramesPlan) -> Result<String, F
         "nonceKeys": plan.nonce_keys,
         "atomicBatch": plan.atomic_batch,
         "feePayer": plan.fee_payer,
-        "maxFeePerGasWei": plan.max_fee_per_gas_wei,
-        "maxPriorityFeePerGasWei": plan.max_priority_fee_per_gas_wei,
-        "estimatedFeeCeilingWei": plan.estimated_fee_ceiling_wei,
+        "maxFeePerGasWei": plan.max_fee_per_gas_wei.to_string(),
+        "maxPriorityFeePerGasWei": plan.max_priority_fee_per_gas_wei.to_string(),
+        "estimatedFeeCeilingWei": plan.estimated_fee_ceiling_wei.to_string(),
+        "maxFeeCeilingWei": plan.max_fee_ceiling_wei.to_string(),
         "sigHashHex": plan.sig_hash_hex,
         "frameSummaries": plan.frame_summaries,
     }))
@@ -1123,7 +1137,7 @@ mod tests {
         let vault_key = [0x99u8; 32];
 
         let primary_rpc = spawn_single_rpc(
-            r#"{"jsonrpc":"2.0","id":1,"result":{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","frameReceipts":[{"status":"0x1"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"transactionHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","frameReceipts":[{"status":"0x1"}]}}"#,
         )
         .await;
         let secondary_null_rpc = spawn_single_rpc(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).await;

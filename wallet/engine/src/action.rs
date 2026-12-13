@@ -87,7 +87,8 @@ impl Move {
 /// The fee the RAILGUN contract keeps from `amount` at its rate in basis points, as its
 /// `getFee` computes it: inclusive in the amount and rounded down.
 pub fn protocol_fee(amount: u128, basis_points: U256) -> u128 {
-    (U256::from(amount) * basis_points / U256::from(10_000)).to()
+    let fee = U256::from(amount).saturating_mul(basis_points) / U256::from(10_000);
+    u128::try_from(fee).unwrap_or(u128::MAX)
 }
 
 /// A base-ten integer of plain digits: no sign, no spaces, no decimal point.
@@ -175,5 +176,6 @@ mod tests {
         // Single flipped case character in mixed-case address MUST be rejected
         assert!(hex_address("0xa0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").is_none());
         assert!(hex_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eb48").is_none());
+        assert_eq!(protocol_fee(u128::MAX, U256::from(20_000u64)), u128::MAX);
     }
 }

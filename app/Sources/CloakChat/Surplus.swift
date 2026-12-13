@@ -2,7 +2,6 @@ import Foundation
 
 public typealias SurplusRequest = VeniceRequest
 public typealias SurplusResponse = VeniceResponse
-public typealias SurplusUnreachable = VeniceUnreachable
 public typealias SurplusTransport = VeniceTransport
 
 public enum SurplusAuth: Sendable {
@@ -60,7 +59,6 @@ public struct SurplusUpstreamProvider: Sendable, Equatable, Identifiable {
 public struct SurplusProviderCatalog: Sendable, Equatable {
     public let zdrRoutingAvailable: Bool, minPrivacyAvailable: Bool, providers: [SurplusUpstreamProvider]
     public var trustedCount: Int { providers.filter(\.trusted).count }
-    public var zdrCount: Int { providers.filter(\.zdr).count }
     public init(zdrRoutingAvailable: Bool, minPrivacyAvailable: Bool = false, providers: [SurplusUpstreamProvider] = []) {
         self.zdrRoutingAvailable = zdrRoutingAvailable; self.minPrivacyAvailable = minPrivacyAvailable; self.providers = providers
     }
@@ -105,13 +103,14 @@ public struct SurplusTurnReceipt: Codable, Sendable, Equatable {
     }
 
     public static func from(headers: [String: String], modelRequested: String, inlineBuyerCostMicro: UInt64? = nil, inlineListCostMicro: UInt64? = nil, now: Date = .now) -> SurplusTurnReceipt {
-        SurplusTurnReceipt(
-            requestID: headers["x-request-id"], servedBy: headers["x-si-served-by"], providerFamily: headers["x-si-provider-family"],
-            privacyLevel: headers["x-si-privacy-level"], attempts: (headers["x-si-marketplace-attempts"] ?? headers["x-si-attempts"]).flatMap(Int.init),
-            routingDecisionMs: headers["x-si-routing-decision-ms"].flatMap(Int.init),
-            buyerCostMicro: inlineBuyerCostMicro ?? headers["x-si-buyer-cost-micro"].flatMap(UInt64.init),
-            listCostMicro: inlineListCostMicro ?? headers["x-si-list-cost-micro"].flatMap(UInt64.init), adaptedParams: headers["x-si-adapted-params"],
-            paymentTxHash: SurplusWallet.parsePaymentResponse(headers: headers)?.transaction, modelRequested: modelRequested, timestamp: now)
+        let h = Dictionary(headers.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { _, latest in latest })
+        return SurplusTurnReceipt(
+            requestID: h["x-request-id"], servedBy: h["x-si-served-by"], providerFamily: h["x-si-provider-family"],
+            privacyLevel: h["x-si-privacy-level"], attempts: (h["x-si-marketplace-attempts"] ?? h["x-si-attempts"]).flatMap(Int.init),
+            routingDecisionMs: h["x-si-routing-decision-ms"].flatMap(Int.init),
+            buyerCostMicro: inlineBuyerCostMicro ?? h["x-si-buyer-cost-micro"].flatMap(UInt64.init),
+            listCostMicro: inlineListCostMicro ?? h["x-si-list-cost-micro"].flatMap(UInt64.init), adaptedParams: h["x-si-adapted-params"],
+            paymentTxHash: SurplusWallet.parsePaymentResponse(headers: h)?.transaction, modelRequested: modelRequested, timestamp: now)
     }
 
     public var savingsPercent: Int? {
@@ -192,7 +191,8 @@ public struct SurplusStop: Error, Sendable, Equatable {
 
     static func answered(status: Int, headers: [String: String], body: Data, auth: SurplusAuth?) -> SurplusStop {
         let p = String(decoding: body.prefix(1024), as: UTF8.self).lowercased()
-        if headers["cf-mitigated"] != nil || (status == 403 && (p.contains("just a moment") || p.contains("cf-browser-verification") || p.contains("challenge-platform"))) {
+        let cfMitigated = headers.first { $0.key.lowercased() == "cf-mitigated" } != nil
+        if cfMitigated || (status == 403 && (p.contains("just a moment") || p.contains("cf-browser-verification") || p.contains("challenge-platform"))) {
             return SurplusStop(.torExitBlocked, sent: true, "HTTP \(status) Cloudflare challenge")
         }
         let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
@@ -323,13 +323,23 @@ public struct Surplus: Sendable {
             guard challengeRes.status == 402 else { throw SurplusStop.answered(status: challengeRes.status, headers: challengeRes.headers, body: challengeBody, auth: auth) }
             let wantUpto = preferPermit2Upto && permit2Typed != nil && permit2AllowanceMicroUSD > 0
             var terms = try SurplusWallet.parseChallenge(headers: challengeRes.headers, body: challengeBody, preferUpto: wantUpto)
-            if terms.scheme == "upto", terms.amount.units > permit2AllowanceMicroUSD { terms = try SurplusWallet.parseChallenge(headers: challengeRes.headers, body: challengeBody, preferUpto: false) }
+            if terms.scheme == "upto", (terms.amount.units > permit2AllowanceMicroUSD || terms.facilitatorAddress == nil || permit2Typed == nil) {
+                if let exact = try? SurplusWallet.parseChallenge(headers: challengeRes.headers, body: challengeBody, preferUpto: false), exact.scheme == "exact" {
+                    terms = exact
+                } else {
+                    let low = terms.amount.units > permit2AllowanceMicroUSD
+                    throw SurplusStop(low ? .permit2AllowanceRequired : .notUSDC, sent: false, low ? "Permit2 USDC allowance on Base is below this turn's ceiling." : "Surplus upto challenge requires Permit2 signing and a valid facilitator.")
+                }
+            }
             if terms.amount.units > maxTurnCapMicroUSD {
                 throw SurplusStop(.exceedsTurnSpendCap, sent: false, "Surplus quoted \(UnifiedBalanceSummary.formatUSD(terms.amount.units)) for this turn, exceeding your \(UnifiedBalanceSummary.formatUSD(maxTurnCapMicroUSD)) per-turn cap. Nothing was signed.")
             }
             try Self.enforceSpendPolicy(spendPolicy, amountMicroUSD: terms.amount.units, payTo: terms.payTo)
             let epoch = Int(now().timeIntervalSince1970), paymentHeader: String, signedNonce: String
-            if terms.scheme == "upto", let facilitator = terms.facilitatorAddress, let signPermit2 = permit2Typed {
+            if terms.scheme == "upto" {
+                guard let facilitator = terms.facilitatorAddress, let signPermit2 = permit2Typed else {
+                    throw SurplusStop(.notUSDC, sent: false, "Surplus upto challenge requires Permit2 signing and a valid facilitator.")
+                }
                 let nonce = SurplusWallet.decimalUint256(from: random(32))
                 let transfer = SurplusPermit2Transfer(from: signer.address, token: terms.asset, amount: terms.amount, spender: SurplusWallet.uptoPermit2Proxy,
                                                       nonce: nonce, deadline: epoch + terms.maxTimeoutSeconds, to: terms.payTo, facilitator: facilitator, validAfter: 0)
@@ -415,6 +425,7 @@ public struct Surplus: Sendable {
             struct Failure: Decodable { let code: String? }
             let choices: [Choice]?, usage: Usage?, buyer_cost_micro: UInt64?, list_cost_micro: UInt64?, error: Failure?
         }
+        let decoder = JSONDecoder()
         var events = Events(), text = "", finish: String?, usage: Chunk.Usage?, buyerCost: UInt64?, listCost: UInt64?
         func makeAnswer(_ resolvedFinish: String) -> SurplusAnswer {
             SurplusAnswer(text: text, finish: resolvedFinish, promptTokens: usage?.prompt_tokens, answerTokens: usage?.completion_tokens,
@@ -422,12 +433,14 @@ public struct Surplus: Sendable {
         }
         do {
             for try await piece in response.body {
-                for event in events.add(piece) {
+                let batch: [String]
+                do { batch = try events.addChecked(piece) } catch { throw SurplusStop(.failed, sent: true, "stream line exceeded safety limit") }
+                for event in batch {
                     if event == "[DONE]" {
                         guard !text.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { throw SurplusStop(.failed, sent: true, "empty answer") }
                         return makeAnswer(finish ?? "stop")
                     }
-                    guard let chunk = try? JSONDecoder().decode(Chunk.self, from: Data(event.utf8)) else { continue }
+                    guard let chunk = try? decoder.decode(Chunk.self, from: Data(event.utf8)) else { continue }
                     if let failure = chunk.error { throw SurplusStop(.failed, sent: true, "stream error \(failure.code ?? "unknown")") }
                     for choice in chunk.choices ?? [] {
                         if let c = choice.delta?.content, !c.isEmpty { text += c; partial(text) }

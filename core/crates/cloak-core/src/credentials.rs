@@ -264,8 +264,6 @@ impl EncryptedCredentialStore {
         }
     }
 
-    pub fn has_provider_key(&self, provider_id: &str) -> bool { self.provider_api_key(provider_id).is_some() }
-
     pub fn set_provider_api_key(&mut self, provider_id: &str, key: Option<String>) -> Result<(), CredentialError> {
         self.ensure_unlocked()?;
         let id = crate::provider_registry::ProviderId::parse(provider_id);
@@ -287,16 +285,6 @@ impl EncryptedCredentialStore {
 
     pub fn provider_key_meta(&self, provider_id: &str) -> Option<&ProviderKeyMetadata> {
         self.payload.provider_key_meta.get(crate::provider_registry::ProviderId::parse(provider_id).as_str())
-    }
-
-    pub fn set_provider_key_meta(&mut self, provider_id: &str, meta: Option<ProviderKeyMetadata>) -> Result<(), CredentialError> {
-        self.ensure_unlocked()?;
-        let norm = crate::provider_registry::ProviderId::parse(provider_id).as_str().to_string();
-        match meta {
-            Some(m) => { self.payload.provider_key_meta.insert(norm, m); }
-            None => { self.payload.provider_key_meta.remove(&norm); }
-        }
-        self.persist()
     }
 
     pub fn configured_provider_ids(&self) -> Vec<String> {

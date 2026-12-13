@@ -88,7 +88,17 @@ final class OrbioMode {
         }
     }
 
+    func refreshStatusAsync() {
+        struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy: String? }
+        let req = Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL())
+        Task { [weak self] in
+            do { let st: OrbioSuiteStatusDTO = try await CloakFFI.invokeDetached("orbio.status", params: req); self?.status = st }
+            catch { self?.errorMessage = error.localizedDescription }
+        }
+    }
+
     func startOAuth(extraScopes: [String] = []) {
+        guard busyMessage == nil else { return }
         errorMessage = nil
         struct Req: Encodable, Sendable { let dataDir, profile, redirectUri: String; let extraScopes: [String] }
         let req = Req(dataDir: dataDirPath, profile: profileRaw(), redirectUri: redirectURI, extraScopes: extraScopes)
@@ -100,10 +110,12 @@ final class OrbioMode {
                 if shouldStartTor, Launch.supervisor.torSocket == nil, Launch.supervisor.phase.state != .preparing {
                     _ = Launch.supervisor.send(.start)
                 }
-                if let url = URL(string: pending.authUrl) {
-                    self.pendingRedirectURL = url
-                    NSWorkspace.shared.open(url)
+                guard let url = URL(string: pending.authUrl), url.scheme?.lowercased() == "https" else {
+                    self.errorMessage = "Invalid Orbio sign-in URL returned."
+                    return
                 }
+                self.pendingRedirectURL = url
+                NSWorkspace.shared.open(url)
             } catch {
                 self.errorMessage = error.localizedDescription
             }
@@ -143,12 +155,13 @@ final class OrbioMode {
         _ op: String, params: P, busy: String, refreshAfter: Bool = false,
         onError: (@MainActor () -> Void)? = nil, onSuccess: @escaping @MainActor (Res) -> Void
     ) {
+        guard busyMessage == nil else { return }
         busyMessage = busy; errorMessage = nil
         Task {
             defer { self.busyMessage = nil }
             do { let res: Res = try await CloakFFI.invokeDetached(op, params: params); onSuccess(res) }
             catch { onError?(); self.errorMessage = error.localizedDescription }
-            if refreshAfter { self.refreshStatus() }
+            if refreshAfter { self.refreshStatusAsync() }
         }
     }
     private func runOrbio<Res: Decodable & Sendable>(_ op: String, busy: String, onSuccess: @escaping @MainActor (Res) -> Void) {
@@ -202,6 +215,7 @@ final class OrbioMode {
     }
 
     func runPrivateText(provider: String, model: String, prompt: String, maxTokens: UInt32?) {
+        guard busyMessage == nil else { return }
         struct InnerReq: Encodable, Sendable { let provider, model, prompt: String; let maxTokens: UInt32?; let viaTor: Bool; let operationId: String }
         let opId = UUID().uuidString.lowercased(); activeOperationId = opId
         let req = scopedReq(InnerReq(provider: provider, model: model, prompt: prompt, maxTokens: maxTokens, viaTor: wantsTor(), operationId: opId))
@@ -210,7 +224,7 @@ final class OrbioMode {
             defer { self.busyMessage = nil; if self.activeOperationId == opId { self.activeOperationId = nil } }
             do { self.lastPrivateResult = try await CloakFFI.invokeDetached("orbio.run_private_text", params: req) }
             catch { self.errorMessage = error.localizedDescription }
-            self.refreshStatus()
+            self.refreshStatusAsync()
         }
     }
 

@@ -26,7 +26,8 @@ const composedPrompt = (draft: string, clip: string | null) => { const t = draft
 
 async function readyCloudProviders(): Promise<ReadyCloudProviders> {
   const [s, c, rt] = await Promise.all([cloakIpc.getAppState(), cloakIpc.getProviderCredentialsStatus(), cloakIpc.getPhase3RuntimeStatus()]);
-  return { near: routeAllowedInProfile("near", s.securityProfile) && c.hasNearKey && (!s.firewallSnapshot.nearTor || rt.torState === "running"), surplus: routeAllowedInProfile("surplus", s.securityProfile) && Boolean(c.hasSurplusKey) && (!s.firewallSnapshot.tokenTor || rt.torState === "running") };
+  const online = !s.offlineSessionEnforced;
+  return { near: online && routeAllowedInProfile("near", s.securityProfile) && c.hasNearKey && (!s.firewallSnapshot.nearTor || rt.torState === "running"), surplus: online && routeAllowedInProfile("surplus", s.securityProfile) && Boolean(c.hasSurplusKey) && (!s.firewallSnapshot.tokenTor || rt.torState === "running") };
 }
 const Chip = ({ label, icon, tone, pressed, shrinks = false, disabled = false, describedBy, onClick }: { label: string; icon: ReactNode; tone: keyof typeof CHIP_TONES; pressed?: boolean; shrinks?: boolean; disabled?: boolean; describedBy?: string; onClick: () => void }) => (
   <button type="button" aria-pressed={pressed} aria-describedby={describedBy} disabled={disabled} onClick={onClick} className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 ${shrinks ? "min-w-0" : "shrink-0"} ${CHIP_TONES[tone]}`}>{icon}<span className="truncate">{label}</span></button>

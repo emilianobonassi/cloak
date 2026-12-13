@@ -77,7 +77,8 @@ public enum SecurityProfile: String, CaseIterable, Identifiable, Codable, Sendab
     public var allowsBoundlessAttribution: Bool { self == .privateCloud }
 
     public func refusalMessage(for feature: String) -> String {
-        let req: SecurityProfile = feature.lowercased().contains("anon") ? .anonCloud : .privateCloud
+        let lower = feature.lowercased()
+        let req: SecurityProfile = (lower.contains("zkapi") || lower.contains("anon inference") || lower == "anon") ? .anonCloud : .privateCloud
         return "\(feature) is off under \(title). Choose \(req.title) in Settings → General → Connections."
     }
 }

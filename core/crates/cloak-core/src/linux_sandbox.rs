@@ -195,14 +195,18 @@ pub fn build_bwrap_args(policy: &LinuxSandboxPolicy, program: &Path, program_arg
     if policy.network == SandboxNetworkPolicy::UnshareNet { args.push("--unshare-net".into()); }
     if policy.die_with_parent { args.push("--die-with-parent".into()); }
     if policy.new_session { args.push("--new-session".into()); }
-    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].into_iter().map(str::to_string));
+    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp"].into_iter().map(str::to_string));
     let bind = |out: &mut Vec<String>, flag: &str, path: &str| out.extend([flag.into(), path.into(), path.into()]);
     if policy.include_system_runtime_ro {
-        for p in STANDARD_READ_ONLY_SYSTEM_PATHS.iter().copied().filter(|&p| p != "/dev/urandom") { bind(&mut args, "--ro-bind-try", p); }
+        for p in STANDARD_READ_ONLY_SYSTEM_PATHS.iter().copied().filter(|&p| p != "/dev/urandom").chain(["/bin", "/etc/alternatives"]) { bind(&mut args, "--ro-bind-try", p); }
         if policy.network == SandboxNetworkPolicy::LoopbackOnly {
-            // LNX-10: Mount GPU devices AFTER `--dev /dev` so they are never masked by devtmpfs.
+            // LNX-10: Mount GPU devices AFTER `--dev /dev` so they are never masked by devtmpfs,
+            // plus read-only sysfs device topology needed by Mesa Vulkan (`libdrm`), ROCm (`libhsakmt`), and CUDA.
             for dev in ["/dev/dri", "/dev/kfd", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset", "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia2", "/dev/nvidia3"] {
                 bind(&mut args, "--dev-bind-try", dev);
+            }
+            for sys in ["/sys/dev/char", "/sys/devices", "/sys/class/drm", "/sys/bus/pci", "/sys/module"] {
+                bind(&mut args, "--ro-bind-try", sys);
             }
             // GHF-5 + Vulkan/OpenCL ICDs: allow DNS/TLS/GPU config for loopback/browser helpers.
             for cfg in ["/etc/vulkan", "/etc/OpenCL", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/pki"] {
@@ -320,6 +324,11 @@ mod tests {
         let llama = LinuxSandboxPolicy::local_inference_worker("/opt/cloak/llama-runtime", "/var/lib/cloak/models", None);
         let llama_args = build_bwrap_args(&llama, Path::new("/opt/cloak/llama-runtime/llama-server"), &["--host".into(), "127.0.0.1".into()]).unwrap();
         assert!(!llama_args.iter().any(|a| a == "--unshare-net") && llama_args.iter().any(|a| a == "--die-with-parent"));
+        assert!(llama_args.windows(2).any(|w| w[0] == "--chdir" && w[1] == "/tmp"));
+        for sys in ["/sys/dev/char", "/sys/devices", "/sys/class/drm", "/sys/bus/pci"] {
+            assert!(llama_args.iter().any(|a| a == sys), "LoopbackOnly GPU worker missing {sys}");
+            assert!(!args.iter().any(|a| a == sys), "UnshareNet worker must not mount {sys}");
+        }
         let dev_pos = llama_args.iter().position(|a| a == "--dev").unwrap();
         let dri_pos = llama_args.iter().position(|a| a == "/dev/dri").unwrap();
         assert!(dri_pos > dev_pos, "GPU devices must be bound after --dev /dev (LNX-10)");

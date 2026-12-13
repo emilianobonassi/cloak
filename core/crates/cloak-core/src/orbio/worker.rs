@@ -93,24 +93,17 @@ impl SandboxedOrbioWorker {
                     )
                 })?;
                 let mut c = Command::new(bwrap_bin);
-                c.args([
-                    "--unshare-net",
-                    "--die-with-parent",
-                    "--new-session",
-                    "--ro-bind", "/", "/",
-                    "--dev", "/dev",
-                    "--proc", "/proc",
-                    "--tmpfs", "/tmp",
-                ])
-                .arg(node_bin)
-                .arg(worker_script);
+                c.args(build_orbio_linux_bwrap_args(node_bin, worker_script));
                 c
             };
 
             if let Some(parent) = stderr_log.parent() {
                 let _ = crate::storage::make_owner_only_dir(parent);
             }
-            let stderr_file = fs::File::create(&stderr_log)?;
+            let stderr_file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&stderr_log)?
+            };
 
             // Explicitly clear environment: NEVER leak OAuth tokens, proxies, or API keys into worker.
             cmd.env_clear();
@@ -122,8 +115,7 @@ impl SandboxedOrbioWorker {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::from(stderr_file));
 
-            let mut child = cmd
-                .spawn()
+            let mut child = crate::storage::spawn_managed_child(cmd)
                 .map_err(|e| OrbioError::WorkerUnavailable(format!("failed to spawn Orbio worker: {e}")))?;
 
             let stdin = child.stdin.take();
@@ -409,4 +401,54 @@ pub fn locate_incognito_worker(data_dir: &Path) -> (Option<PathBuf>, Option<Path
         script_cands.push(cwd.join("../workers/orbio-incognito/src/worker.mjs"));
     }
     (node_cands.into_iter().find(|p| p.is_file()), script_cands.into_iter().find(|p| p.is_file()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_orbio_linux_bwrap_args(node_bin: &Path, worker_script: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+        "--die-with-parent", "--new-session", "--clearenv",
+        "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "NODE_NO_WARNINGS", "1",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp",
+    ].into_iter().map(str::to_string).collect();
+    for p in ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives", "/etc/ssl", "/etc/ca-certificates"] {
+        args.extend(["--ro-bind-try".into(), p.into(), p.into()]);
+    }
+    let mut extra_ro: Vec<PathBuf> = Vec::new();
+    for src in [node_bin, worker_script] {
+        // Bind the immediate directory (and worker root when `.../src/worker.mjs`) read-only, never host `/`.
+        let mount_dir = if src == worker_script && src.parent().and_then(Path::file_name).is_some_and(|n| n == "src") {
+            src.parent().and_then(Path::parent)
+        } else {
+            src.parent()
+        };
+        if let Some(dir) = mount_dir.filter(|d| !d.starts_with("/usr") && !d.starts_with("/bin") && *d != Path::new("/"))
+            && !extra_ro.iter().any(|e| e == dir)
+        {
+            extra_ro.push(dir.to_path_buf());
+        }
+    }
+    for dir in extra_ro {
+        let s = dir.to_string_lossy().into_owned();
+        args.extend(["--ro-bind".into(), s.clone(), s]);
+    }
+    args.extend(["--".into(), node_bin.to_string_lossy().into_owned(), worker_script.to_string_lossy().into_owned()]);
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn orbio_linux_bwrap_never_exposes_host_root_and_isolates_namespaces() {
+        let args = build_orbio_linux_bwrap_args(Path::new("/opt/cloak/node/bin/node"), Path::new("/opt/cloak/orbio/src/worker.mjs"));
+        assert!(!args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"), "must never bind host /");
+        for flag in ["--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--clearenv", "--die-with-parent", "--chdir", "--"] {
+            assert!(args.iter().any(|a| a == flag), "missing {flag}");
+        }
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/opt/cloak/orbio"));
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!((args[sep + 1].as_str(), args[sep + 2].as_str()), ("/opt/cloak/node/bin/node", "/opt/cloak/orbio/src/worker.mjs"));
+    }
 }

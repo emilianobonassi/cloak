@@ -143,4 +143,56 @@ struct NanoWorkerTests {
         #expect(jang4m.files.contains(where: { $0.path == "mtp_draft/vmlx_mtp_proposal_head.safetensors" }))
         #expect(jang4m.files.contains(where: { $0.path == "preprocessor_config.json" }))
     }
+
+    private static func makeStubBinary(_ script: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "nano-audit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bin = dir.appending(path: "nano-stub.sh")
+        try Data(script.utf8).write(to: bin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+        return bin
+    }
+
+    @Test func helperWithLargeStderrDoesNotDeadlockPipe() throws {
+        let bin = try Self.makeStubBinary("""
+        #!/bin/sh
+        if [ "$1" = "tokenize" ]; then
+          dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'e' >&2
+          printf '[11,22,33]'
+          exit 0
+        fi
+        exit 1
+        """)
+        defer { try? FileManager.default.removeItem(at: bin.deletingLastPathComponent()) }
+        let bridge = NanoSessionBridge(nanoBinary: bin, modelDirectory: bin.deletingLastPathComponent(), draftDirectory: nil, knobsFile: bin, maxContext: 4096)
+        #expect(try bridge.tokenize("hello") == [11, 22, 33])
+    }
+
+    @Test func concurrentCancelDuringSessionReadDoesNotRaceOrHang() throws {
+        let bin = try Self.makeStubBinary("""
+        #!/bin/sh
+        case "$1" in
+          tokenize) printf '[1,2,3]' ;;
+          detokenize) printf 'ok' ;;
+          session) while IFS= read -r _line; do sleep 5; done ;;
+        esac
+        """)
+        defer { try? FileManager.default.removeItem(at: bin.deletingLastPathComponent()) }
+        let conv = try JSONDecoder().decode(Conversation.self, from: Data(#"{"messages":[{"role":"user","content":"race"}]}"#.utf8))
+        let bridge = NanoSessionBridge(nanoBinary: bin, modelDirectory: bin.deletingLastPathComponent(), draftDirectory: nil, knobsFile: bin, maxContext: 4096)
+        defer { bridge.shutdown() }
+        for _ in 0..<5 {
+            let turn = bridge.beginTurn(), done = DispatchSemaphore(value: 0)
+            let box = NSLock(); nonisolated(unsafe) var caught: Error?
+            DispatchQueue.global().async {
+                do { _ = try bridge.complete(conversation: conv, turn: turn) } catch { box.withLock { caught = error } }
+                done.signal()
+            }
+            usleep(30_000)
+            bridge.cancelCurrent()
+            #expect(done.wait(timeout: .now() + 5) == .success)
+            let err = box.withLock { caught }
+            if case NanoSessionBridge.BridgeError.cancelled? = err {} else { Issue.record("Expected .cancelled, got \(String(describing: err))") }
+        }
+    }
 }

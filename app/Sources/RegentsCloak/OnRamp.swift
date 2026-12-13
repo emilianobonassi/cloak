@@ -1,4 +1,5 @@
 import AppKit
+import CloakChat
 import CloakControl
 import Foundation
 import SwiftUI
@@ -48,6 +49,7 @@ enum CardOnRamp {
     static func checkoutURL(for target: Target, amountUSD: Int, preferredMethod: PaymentMethod = .stripeLink) async throws(Failure) -> URL {
         let profile = AppSettings.securityProfile(in: .standard)
         guard profile == .privateCloud else { throw .unavailable("Card checkout is disabled in \(profile.title) mode because it connects directly to an external KYC provider.") }
+        guard ArcClient.isValidEVMAddress(target.address) else { throw .unavailable("Invalid wallet address for card checkout.") }
         guard (5...500).contains(amountUSD) else { throw .invalidAmount }
         if target.network != "tempo", let appID = coinbaseAppID {
             var comps = URLComponents(string: "https://pay.coinbase.com/buy/select-asset")!

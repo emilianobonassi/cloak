@@ -19,16 +19,17 @@ public final class WorkerChannel: Sendable {
     private let output: FileHandle
     private let state = Mutex(State.idle)
 
-    private init(executable: URL, arguments: [String]) throws {
+    private init(executable: URL, arguments: [String], environment: [String: String]? = nil) throws {
         let toWorker = Pipe(), fromWorker = Pipe(), process = Process()
         process.executableURL = executable; process.arguments = arguments
+        if let environment { process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new } }
         process.standardInput = toWorker; process.standardOutput = fromWorker
         child = try Child(process) { _ in }
         input = toWorker.fileHandleForWriting; output = fromWorker.fileHandleForReading
     }
 
-    public static func start(executable: URL, arguments: [String]) async throws -> WorkerChannel {
-        let channel = try WorkerChannel(executable: executable, arguments: arguments)
+    public static func start(executable: URL, arguments: [String], environment: [String: String]? = nil) async throws -> WorkerChannel {
+        let channel = try WorkerChannel(executable: executable, arguments: arguments, environment: environment)
         let stopWithKill: @Sendable () -> Void = {
             channel.child.process.terminate()
             Task { await channel.child.stopped("the worker") }

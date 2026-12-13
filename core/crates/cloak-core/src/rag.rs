@@ -342,8 +342,7 @@ impl RagWatcher {
         };
         if let Some(path) = unwatch_path { let _ = self.watcher.unwatch(&path); }
     }
-    pub fn is_watching(&self, folder_id: &str) -> bool { self.watched.lock().ok().is_some_and(|g| g.contains_key(folder_id)) }
-    pub fn watched_folder_ids(&self) -> Vec<String> { self.watched.lock().ok().map(|g| g.keys().cloned().collect()).unwrap_or_default() } }
+    pub fn is_watching(&self, folder_id: &str) -> bool { self.watched.lock().ok().is_some_and(|g| g.contains_key(folder_id)) } }
 #[cfg(test)]
 mod tests { use super::*;
     #[test]

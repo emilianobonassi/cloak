@@ -119,18 +119,13 @@ pub fn probe_worker_sandbox_posture() -> WorkerSandboxPosture {
     #[cfg(target_os = "windows")]
     {
         // Per PRD §2.4 & §5.2: a Job Object alone is NOT filesystem confinement.
-        // Report sandbox_enforced = false until AppContainer / restricted-token launch is active.
-        let appcontainer_active = std::env::var_os("CLOAK_SHARE_WORKER_APPCONTAINER").is_some_and(|v| v == "1");
+        // Fail closed unconditionally until AppContainer launch is implemented in worker_ipc.
         WorkerSandboxPosture {
             platform: "windows".into(),
-            sandbox_mode: if appcontainer_active { "windows-appcontainer+job".into() } else { "job-only-unconfined".into() },
-            sandbox_enforced: appcontainer_active,
+            sandbox_mode: "job-only-unconfined".into(),
+            sandbox_enforced: false,
             parent_death_wired: true,
-            detail: if appcontainer_active {
-                "Windows AppContainer restricted context + non-breakaway Job Object (KILL_ON_JOB_CLOSE)".into()
-            } else {
-                "Windows Job Object alone is not filesystem confinement; AppContainer launch required before enabling P2P (fail-closed)".into()
-            },
+            detail: "Windows Job Object alone is not filesystem confinement; AppContainer launch required before enabling P2P (fail-closed)".into(),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

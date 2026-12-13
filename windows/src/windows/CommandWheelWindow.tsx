@@ -38,7 +38,7 @@ export function CommandWheelWindow({ onCloseBrowserPreview, onBrowserAction }: {
       try {
         const [snap, connected, catalog, managed] = await Promise.all([cloakIpc.getAppState(), cloakIpc.listConnectedApps().catch(() => []), cloakIpc.listGgufCatalog().catch(() => null), cloakIpc.getManagedLlamaStatus().catch(() => null)]);
         if (refreshSeqRef.current !== seq) return;
-        const nextSnap = buildCommandWheelSnapshot({ profile: snap.securityProfile, localReady: Boolean(managed?.running || snap.localServerUrl || catalog?.models.some((m) => m.installed)), connectedAppsCount: connected.length, appsPaused: snap.doorPaused, balanceSummary: snap.trayCreditGlance && snap.securityProfile !== "localOnly" ? snap.trayCreditGlance.headline : null });
+        const nextSnap = buildCommandWheelSnapshot({ profile: snap.securityProfile, localReady: Boolean(managed?.running || snap.localServerUrl || catalog?.models.some((m) => m.installed)), connectedAppsCount: connected.length, appsPaused: snap.doorPaused, balanceSummary: snap.trayCreditGlance && snap.securityProfile !== "localOnly" && !snap.offlineSessionEnforced ? snap.trayCreditGlance.headline : null, offline: snap.offlineSessionEnforced });
         refs.current.state = snap; refs.current.snapshot = nextSnap; hydratedRef.current = true;
         setState(snap); setSnapshot(nextSnap);
       } catch { /* retain last known snapshot */ }
@@ -144,7 +144,7 @@ export function CommandWheelWindow({ onCloseBrowserPreview, onBrowserAction }: {
             );
           })}
         </g>
-        <g role="button" tabIndex={0} aria-label={hubSubtitle ? `Cancel Command Wheel (${hubTitle}, ${hubSubtitle})` : `Cancel Command Wheel (${hubTitle})`} data-wheel-hub="true" className="cursor-pointer">
+        <g role="button" tabIndex={0} aria-label={hubSubtitle ? `Cancel Command Wheel (${hubTitle}, ${hubSubtitle})` : `Cancel Command Wheel (${hubTitle})`} data-wheel-hub="true" className="cursor-pointer" onClick={() => dismiss()} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); dismiss(); } }}>
           <circle cx={center} cy={center} r={hubRadius} className="cloak-wheel-hub" />
           <foreignObject x={center - hubRadius + 5} y={center - hubRadius + 8} width={(hubRadius - 5) * 2} height={(hubRadius - 8) * 2} className="pointer-events-none overflow-visible"><div className="flex h-full w-full flex-col items-center justify-center px-1 text-center"><span className="max-w-full line-clamp-2 text-[11.5px] font-semibold leading-tight text-ink" title={hubTitle}>{hubTitle}</span>{hubSubtitle && <span className="mt-0.5 line-clamp-2 max-w-full text-[9.5px] font-medium leading-tight text-sec" title={hubSubtitle}>{hubSubtitle}</span>}</div></foreignObject>
         </g>

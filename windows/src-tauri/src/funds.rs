@@ -63,6 +63,7 @@ pub fn ensure_wallet_terms(cfg: &CloakConfig) -> Result<(), AppError> {
     Ok(())
 }
 fn ensure_private_cloud(cfg: &CloakConfig, msg: &str) -> Result<(), AppError> {
+    crate::require_clearnet_session(cfg, "Cloud wallets")?;
     if cfg.security_profile() != SecurityProfile::PrivateCloud { return Err(AppError::SecurityProfileBlocked(msg.into())); }
     Ok(())
 }
@@ -78,9 +79,21 @@ fn ensure_cloud_tor_ready(cfg: &CloakConfig, rt: &CloakRuntime, msg: &str) -> Re
     if use_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(crate::START_CLOAK_WORDS.into())); }
     Ok(use_tor)
 }
-fn ensure_spend_networks(cfg: &CloakConfig, required: &[PaymentNetworkId]) -> Result<(), AppError> {
+pub(crate) fn ensure_spend_networks(cfg: &CloakConfig, required: &[PaymentNetworkId]) -> Result<(), AppError> {
     if cfg.spend_policy.enabled && let Some(n) = required.iter().find(|n| !cfg.spend_policy.allowed_networks.contains(n)) {
         return Err(AppError::InvalidInput(format!("{} is turned off in Allowed networks under Apps & Firewall. Turn it on there to continue.", n.name())));
+    }
+    Ok(())
+}
+const GATEWAY_HARD_MAX_FEE_MICROS: u64 = 50_000_000;
+fn ensure_positive_micros(amount: u64, label: &str) -> Result<(), AppError> {
+    if amount == 0 { return Err(AppError::InvalidInput(format!("{label} must be greater than $0.00."))); }
+    Ok(())
+}
+fn validate_gateway_transfer_bounds(amount_micro_usd: u64, max_fee_micro_usd: u64) -> Result<(), AppError> {
+    ensure_positive_micros(amount_micro_usd, "Transfer amount")?;
+    if max_fee_micro_usd == 0 || max_fee_micro_usd > GATEWAY_HARD_MAX_FEE_MICROS {
+        return Err(AppError::InvalidInput("Gateway max fee must be above $0.00 and at most $50.00.".into()));
     }
     Ok(())
 }
@@ -172,6 +185,7 @@ pub async fn reveal_wallet_private_key(wallet_id: Uuid, app: AppHandle, runtime:
 
 pub(crate) fn ensure_zkapi_wallet(cfg: &CloakConfig) -> Result<(), AppError> {
     ensure_wallet_terms(cfg)?;
+    if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("zkAPI wallet is disabled while Offline Session is enabled.".into())); }
     if !cfg.security_profile().allows_route(DoorRoute::Zkapi) { return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed or zkAPI only to use this wallet.".into())); }
     Ok(())
 }
@@ -254,7 +268,9 @@ funds_cmds! { zkapi_quote
 pub async fn top_up_venice_credit(amount_micro_usd: u64, before_usdc_micro_usd: Option<u64>, before_credit_micro_usd: Option<u64>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<VeniceTopUpOutcome, AppError> {
     let _in_flight = runtime.venice_top_up_gate.try_lock().map_err(|_| AppError::Runtime("A Venice top-up is already in progress. Wait for it to finish.".into()))?;
     let cfg = runtime.door_state.config();
+    ensure_positive_micros(amount_micro_usd, "Venice top-up amount")?;
     ensure_token_wallet(&cfg, runtime.vm_sender().is_some())?;
+    ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
     let now = Utc::now().timestamp().max(0) as u64;
     if let Some(g) = &cfg.venice_uncertain_top_up {
         if now < g.expires_at_unix { return Err(AppError::Runtime("An earlier Venice top-up has an uncertain status. Check your Base USDC and Venice credit balances and clear the alert before trying again.".into())); }
@@ -386,20 +402,24 @@ rt_cmds! { pub async
         Ok(receipt)
     };
     send_arc_usdc(to: String, amount_micro_usd: u64) -> ArcTransferReceipt, |rt| {
+        ensure_positive_micros(amount_micro_usd, "Arc send amount")?;
         let (tor, sender, key) = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
         sender.send_arc_usdc(&key, &to, amount_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))
     };
     circle_gateway_deposit(amount_micro_usd: u64) -> CircleGatewayDepositReceipt, |rt| {
+        ensure_positive_micros(amount_micro_usd, "Gateway deposit amount")?;
         let (tor, sender, key) = wallet_sender_key(rt, &[PaymentNetworkId::Arc], WalletKind::Arc).await?;
         sender.circle_gateway_deposit(&key, amount_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, true))
     };
     circle_gateway_estimate(recipient: String, amount_micro_usd: u64) -> GatewayBridgeQuote, |rt| {
+        ensure_positive_micros(amount_micro_usd, "Gateway bridge amount")?;
         let (tor, sender) = token_wallet_sender(rt, &[]).await?;
         let depositor = lock_state(&rt.credentials)?.wallet_address_for_kind(WalletKind::Arc).ok_or_else(|| wallet_missing(WalletKind::Arc))?.to_string();
         let estimate = sender.circle_gateway_estimate(&depositor, &recipient, amount_micro_usd).await.map_err(|f| wallet_stop(f, "USDC on Arc", tor, false))?;
         Ok(GatewayBridgeQuote { max_fee_micros: recommended_gateway_max_fee(estimate.total_fee_micros), estimate })
     };
     circle_gateway_transfer(recipient: String, amount_micro_usd: u64, max_fee_micro_usd: u64) -> CircleGatewayTransferReceipt, |rt| {
+        validate_gateway_transfer_bounds(amount_micro_usd, max_fee_micro_usd)?;
         let (tor, sender) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
         ensure_arc_journal_healthy(rt)?;
         let key = wallet_key(rt, WalletKind::Arc)?;
@@ -416,6 +436,7 @@ rt_cmds! { pub async
     };
     list_arc_bridges() -> ArcBridgesDto, |rt| { ensure_wallet_terms(&rt.door_state.config())?; arc_bridges(rt) };
     circle_cctp_burn(recipient: String, amount_micro_usd: u64) -> CircleCctpBurnReceipt, |rt| {
+        ensure_positive_micros(amount_micro_usd, "CCTP burn amount")?;
         let (tor, helper) = token_wallet_sender(rt, &[PaymentNetworkId::Arc, PaymentNetworkId::Base]).await?;
         ensure_arc_journal_healthy(rt)?;
         let (arc_address, key) = wallet_addr_and_key(rt, WalletKind::Arc)?;
@@ -442,7 +463,10 @@ rt_cmds! { pub async
     };
     circle_cctp_mint(burn_tx_hash: String, gas_wallet: Option<String>) -> CircleCctpMintReceipt, |rt| {
         let _mint_lock = rt.cctp_mint_gate.lock().await;
-        let ((tor, helper), hash, key) = (token_wallet_sender(rt, &[PaymentNetworkId::Base]).await?, burn_tx_hash.trim(), resolve_cctp_mint_gas_key(rt, gas_wallet.as_deref())?);
+        let hash = burn_tx_hash.trim();
+        if !is_tx_hash(hash) { return Err(AppError::InvalidInput("That burn transaction hash does not read. Check it, then try again.".into())); }
+        ensure_arc_journal_healthy(rt)?;
+        let ((tor, helper), key) = (token_wallet_sender(rt, &[PaymentNetworkId::Base]).await?, resolve_cctp_mint_gas_key(rt, gas_wallet.as_deref())?);
         let Some(att) = fetch_cctp_attestation(rt, &helper, hash, tor).await? else { return Ok(CircleCctpMintReceipt { mint_tx_hash: String::new(), destination_domain: 6, already_minted: Some(true) }); };
         let receipt = helper.circle_cctp_mint(&key, &att).await.map_err(|f| wallet_stop(f, "ETH on Base", tor, true))?;
         drop(key);
@@ -560,5 +584,6 @@ mod tests {
         { let mut c = rt.credentials.lock().unwrap(); for (k, n) in [(WalletKind::Arc, "Arc"), (WalletKind::Venice, "Venice"), (WalletKind::Surplus, "Surplus")] { c.create_wallet(k, n).unwrap(); } }
         let (arc_k, venice_k, surplus_k) = (wallet_key(&rt, WalletKind::Arc).unwrap(), wallet_key(&rt, WalletKind::Venice).unwrap(), wallet_key(&rt, WalletKind::Surplus).unwrap());
         for (sel, exp) in [(None, &venice_k), (Some("venice"), &venice_k), (Some("surplus"), &surplus_k), (Some("arc"), &arc_k)] { assert_eq!(&resolve_cctp_mint_gas_key(&rt, sel).unwrap(), exp); }
+        assert!(validate_gateway_transfer_bounds(0, 100).is_err() && validate_gateway_transfer_bounds(100, 0).is_err() && validate_gateway_transfer_bounds(100, 50_000_001).is_err() && validate_gateway_transfer_bounds(1_000_000, 50_000_000).is_ok());
     }
 }

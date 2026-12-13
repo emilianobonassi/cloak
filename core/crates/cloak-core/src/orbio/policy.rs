@@ -126,50 +126,39 @@ fn parse_verification_checks(arr: Option<&Vec<Value>>, label: &str) -> Result<(V
     for item in items {
         if let Some(s) = item.as_str() {
             let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_string());
-                passed += 1;
+            if trimmed.is_empty() { continue; }
+            let low = trimmed.to_ascii_lowercase();
+            if ["fail", "error", "invalid", "mismatch", "denied", "unverified"].iter().any(|k| low.contains(k)) {
+                return Err(OrbioError::VerificationFailed(format!("{label} check failed: {trimmed}")));
             }
+            lines.push(trimmed.to_string());
+            passed += 1;
             continue;
         }
         if let Some(obj) = item.as_object() {
-            let id = obj
-                .get("id")
-                .or_else(|| obj.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("check");
+            let id = obj.get("id").or_else(|| obj.get("name")).and_then(Value::as_str).unwrap_or("check");
             let status_str = obj.get("status").and_then(Value::as_str);
             let ok_bool = obj.get("ok").and_then(Value::as_bool);
-            let failed = status_str.is_some_and(|s| s.eq_ignore_ascii_case("fail") || s.eq_ignore_ascii_case("failed"))
+            let failed = status_str.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "fail" | "failed" | "error" | "invalid"))
                 || ok_bool == Some(false);
+            let explicitly_passed = ok_bool == Some(true)
+                || status_str.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "pass" | "passed" | "ok" | "verified"));
             let title = obj.get("title").and_then(Value::as_str);
             let section = obj.get("section").and_then(Value::as_str);
-            let detail = obj
-                .get("detail")
-                .or_else(|| obj.get("reason"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let detail = obj.get("detail").or_else(|| obj.get("reason")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
-            let status_tag = status_str.unwrap_or(if ok_bool == Some(false) { "fail" } else { "pass" });
+            let status_tag = status_str.unwrap_or(if ok_bool == Some(false) { "fail" } else if explicitly_passed { "pass" } else { "unknown" });
             let mut line = match (section, title) {
                 (Some(sec), Some(t)) => format!("[{status_tag}] {id} (§{sec}): {t}"),
                 (None, Some(t)) => format!("[{status_tag}] {id}: {t}"),
                 (Some(sec), None) => format!("[{status_tag}] {id} (§{sec})"),
                 (None, None) => format!("[{status_tag}] {id}"),
             };
-            if let Some(d) = detail {
-                line.push_str(" — ");
-                line.push_str(d);
-            }
+            if let Some(d) = detail { line.push_str(" — "); line.push_str(d); }
             if failed {
-                return Err(OrbioError::VerificationFailed(format!(
-                    "{label} check failed: {line}"
-                )));
+                return Err(OrbioError::VerificationFailed(format!("{label} check failed: {line}")));
             }
-            if status_tag.eq_ignore_ascii_case("pass") || ok_bool == Some(true) {
-                passed += 1;
-            }
+            if explicitly_passed { passed += 1; }
             lines.push(line);
         }
     }
@@ -207,7 +196,7 @@ pub fn verify_worker_evidence_payload(
         ev.get("attestationChecks").and_then(Value::as_array),
         "Attestation",
     )?;
-    let (receipt_checks, _rcpt_passed) = parse_verification_checks(
+    let (receipt_checks, rcpt_passed) = parse_verification_checks(
         ev.get("receiptChecks").and_then(Value::as_array),
         "Receipt",
     )?;
@@ -215,6 +204,11 @@ pub fn verify_worker_evidence_payload(
     if attestation_checks.is_empty() || att_passed == 0 {
         return Err(OrbioError::VerificationFailed(
             "Attestation verification produced zero passing check lines.".into(),
+        ));
+    }
+    if receipt_checks.is_empty() || rcpt_passed == 0 {
+        return Err(OrbioError::VerificationFailed(
+            "Receipt verification produced zero passing check lines.".into(),
         ));
     }
 

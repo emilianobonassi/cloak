@@ -52,8 +52,9 @@ pub fn spawn_network_telemetry_watcher(app: AppHandle, runtime: Arc<CloakRuntime
             tick.tick().await;
             let visible = app.webview_windows().values().any(|w| w.is_visible().unwrap_or(false));
             if !visible { hidden_ticks = (hidden_ticks + 1) % 5; if hidden_ticks != 0 { continue; } } else { hidden_ticks = 0; }
+            let extra_prov = app.try_state::<crate::offline_data::OfflineData>().is_some_and(|o| o.has_active_downloads());
             let (rt, sw, smp) = (Arc::clone(&runtime), Arc::clone(&shielded_wallet), Arc::clone(&sampler));
-            if let Ok(s) = tokio::task::spawn_blocking(move || sample_once(&rt, &sw, &smp)).await {
+            if let Ok(s) = tokio::task::spawn_blocking(move || sample_once(&rt, &sw, &smp, extra_prov)).await {
                 let emit = visible || s.anomaly_message.is_some();
                 state.update(s.clone());
                 if emit { let _ = app.emit(EVENT_NETWORK_TELEMETRY, &s); }
@@ -66,12 +67,12 @@ fn watcher_backend_name() -> &'static str { if cfg!(target_os = "linux") { "/pro
 fn pname(names: &HashMap<u32, String>, pid: u32) -> String { names.get(&pid).cloned().unwrap_or_else(|| format!("pid-{pid}")) }
 fn push_hist(buf: &mut [u64; HISTORY_LEN], v: u64) { buf.rotate_left(1); buf[HISTORY_LEN - 1] = v; }
 
-fn sample_once(runtime: &CloakRuntime, shielded_wallet: &crate::shielded_wallet::ShieldedWalletManager, sampler: &Mutex<SamplerState>) -> NetworkTelemetrySnapshotDto {
+fn sample_once(runtime: &CloakRuntime, shielded_wallet: &crate::shielded_wallet::ShieldedWalletManager, sampler: &Mutex<SamplerState>, extra_provisioning: bool) -> NetworkTelemetrySnapshotDto {
     let cfg = runtime.door_state.config();
     let profile = cfg.security_profile();
     let offline_session_enforced = cfg.offline_session_enforced;
     let (share_https_active, p2p_download_grant_active, p2p_sharing_grant_active) = cloak_model_share::runtime::global_share_runtime().telemetry_flags();
-    let provisioning_active = share_https_active || runtime.downloads.lock().map(|g| !g.is_empty()).unwrap_or(false);
+    let provisioning_active = share_https_active || extra_provisioning || runtime.supertonic_voice.is_downloading() || runtime.downloads.lock().map(|g| !g.is_empty()).unwrap_or(false);
     let profile_str = match profile { SecurityProfile::LocalOnly => "localOnly", SecurityProfile::AnonCloud => "anonCloud", SecurityProfile::PrivateCloud => "privateCloud" };
     let (tor_pid, raw_tor_state) = (runtime.tor_manager.pid(), runtime.tor_manager.status().state);
     let (cloud_tor_running, wallet_tor_running) = (raw_tor_state == TorState::Bootstrapped, shielded_wallet.is_tor_active(runtime));
@@ -249,8 +250,17 @@ fn inspect_external_sockets<F: Fn(u32) -> bool>(pids: &HashSet<u32>, names: &Has
     fn for_rows<R: Copy>(af: u32, mut f: impl FnMut(R)) {
         let mut sz = 0u32;
         if unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &raw mut sz, 0, af, 5, 0) } != 122 || sz < 4 { return; }
-        let (mut buf, mut cap) = (vec![0u8; sz as usize + 64], sz + 64);
-        if unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &raw mut cap, 0, af, 5, 0) } != 0 || buf.len() < 4 { return; }
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            let mut cap = sz.saturating_add(1024);
+            buf.resize(cap as usize, 0);
+            match unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &raw mut cap, 0, af, 5, 0) } {
+                0 => break,
+                122 => { sz = cap; buf.clear(); }
+                _ => return,
+            }
+        }
+        if buf.len() < 4 { return; }
         let (n, rsz) = (u32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4])) as usize, std::mem::size_of::<R>());
         for i in 0..n { if 4 + (i + 1) * rsz > buf.len() { break; } f(unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4 + i * rsz).cast::<R>()) }); }
     }

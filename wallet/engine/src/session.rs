@@ -23,6 +23,7 @@ use kohaku_railgun::{
 };
 use serde::de::DeserializeOwned;
 use tokio::time::MissedTickBehavior;
+use zeroize::Zeroizing;
 
 use crate::{
     action::{self, Destination, Move, digits, hex_address, private_address},
@@ -338,6 +339,7 @@ struct Wallet {
     pending_swap_quotes: BTreeMap<String, PrivateSwapQuote>,
     pending_ai_fund_quotes: BTreeMap<String, PrivateAIFundingQuote>,
     pp_live: Option<crate::privacy_pools_live::PrivacyPoolsLiveSession>,
+    poi_synced: bool,
 }
 
 #[derive(Clone)]
@@ -429,7 +431,7 @@ impl Wallet {
             synced_block: railgun.synced_block(),
             pending_recovery_keys: meta.recovery_rows.keys().cloned().collect(),
         };
-        let mut pp_secret = [0u8; 32];
+        let mut pp_secret = Zeroizing::new([0u8; 32]);
         pp_secret.copy_from_slice(&keys.viewing.as_bytes()[..32]);
         let mut pp_live = crate::privacy_pools_live::PrivacyPoolsLiveSession::open_if_supported(
             network.chain_id(),
@@ -441,21 +443,10 @@ impl Wallet {
             pp.spawn_idle_reaper();
         }
         let wallet = Self {
-            network,
-            rpc,
-            keys,
-            state,
-            artifacts,
-            sync_cache,
-            _artifact_server: artifact_server,
-            railgun,
-            last_snapshot: snapshot,
-            meta,
-            pending_quote: None,
-            stuck_self_eoa: None,
-            pending_swap_quotes: BTreeMap::new(),
-            pending_ai_fund_quotes: BTreeMap::new(),
-            pp_live,
+            network, rpc, keys, state, artifacts, sync_cache, _artifact_server: artifact_server,
+            railgun, last_snapshot: snapshot, meta, pending_quote: None, stuck_self_eoa: None,
+            pending_swap_quotes: BTreeMap::new(), pending_ai_fund_quotes: BTreeMap::new(),
+            pp_live, poi_synced: false,
         };
         Ok((wallet, opened))
     }
@@ -897,7 +888,10 @@ impl Wallet {
                                 }
                                 existing.broadcaster_url = Some(fb.url.clone());
                             }
-                            let _ = self.persist_metadata_if_saved();
+                            if let Err(err) = self.persist_metadata_if_saved() {
+                                self.railgun.discard(&fb_proved.proved_operations).await;
+                                return Err(err);
+                            }
                             proved = fb_proved;
                             fb_nfs
                         };
@@ -1667,11 +1661,7 @@ impl Wallet {
     }
 
     async fn read_ephemeral_balances(&self, addr: Address, at: BlockId) -> (u128, u128, u128, bool) {
-        let usdc_res = self.erc20_u128_checked(self.network.usdc(), addr, at).await;
-        let weth_res = self.erc20_u128_checked(self.network.config().wrapped_base_token, addr, at).await;
-        let eth_res = self.rpc.eth_balance(addr, at).await.ok().and_then(|v| u128::try_from(v).ok());
-        let any_failed = usdc_res.is_none() || weth_res.is_none() || eth_res.is_none();
-        (usdc_res.unwrap_or(0), weth_res.unwrap_or(0), eth_res.unwrap_or(0), any_failed)
+        read_ephemeral_balances_with(&self.rpc, self.network.usdc(), self.network.config().wrapped_base_token, addr, at).await
     }
 
     async fn erc20_u128_checked(&self, token: Address, owner: Address, at: BlockId) -> Option<u128> {
@@ -1867,12 +1857,12 @@ impl Wallet {
                     net_sell,
                 )
                 .await?;
-                let expected_dec = format_units_decimal(
-                    cow.quote.buy_amount.parse::<u128>().unwrap_or(0),
-                    buy_dec,
-                );
-                let total_fee =
-                    railgun_fee.saturating_add(cow.quote.fee_amount.parse::<u128>().unwrap_or(0));
+                let buy_u128 = cow.quote.buy_amount.parse::<u128>()
+                    .map_err(|_| Failure::network("cow quote buy_amount"))?;
+                let fee_u128 = cow.quote.fee_amount.parse::<u128>()
+                    .map_err(|_| Failure::network("cow quote fee_amount"))?;
+                let expected_dec = format_units_decimal(buy_u128, buy_dec);
+                let total_fee = railgun_fee.saturating_add(fee_u128);
                 let impact_bps = compute_swap_price_impact_bps(
                     parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
                     oracle_expected_e8,
@@ -1915,7 +1905,8 @@ impl Wallet {
                     net_sell,
                 )
                 .await?;
-                let relay_fee = across.total_relay_fee.total.parse::<u128>().unwrap_or(0);
+                let relay_fee = across.total_relay_fee.total.parse::<u128>()
+                    .map_err(|_| Failure::network("across relay_fee"))?;
                 let expected_dec = format_units_decimal(net_sell.saturating_sub(relay_fee), buy_dec);
                 let impact_bps = compute_swap_price_impact_bps(
                     parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
@@ -2141,6 +2132,9 @@ impl Wallet {
         }
         let expected_dest_e8 = src_e8.saturating_sub(fee_e8).saturating_mul(rate_e8) / 100_000_000;
         let min_received_e8 = phase3_swap_ai::apply_slippage_bps(expected_dest_e8, req.max_slippage_bps);
+        if min_received_e8 == 0 {
+            return Err(Failure::rejected("That amount is too small after fees and slippage.", "ai min zero"));
+        }
         let usd_rate = if dest_symbol == "ETH" { eth_usd_e8 } else { usdc_usd_e8 };
         let estimated_usd_e8 = expected_dest_e8.saturating_mul(usd_rate) / 100_000_000;
 
@@ -2362,18 +2356,23 @@ impl Wallet {
         let at = BlockId::latest();
         let (min_gas_wei, dust_reserve_wei) = self.ephemeral_gas_thresholds();
         let has_sponsor = self.network.test_chain().and_then(|t| t.ai_fund_url.as_deref()).is_some();
+        let mut balances = vec![(0u128, 0u128, 0u128, false); self.meta.ephemeral_vaults.len()];
+        let mut set = tokio::task::JoinSet::new();
+        let (usdc_tok, weth_tok) = (self.network.usdc(), self.network.config().wrapped_base_token);
+        for (i, r) in self.meta.ephemeral_vaults.iter().enumerate() {
+            let should_poll = self.network.is_test() || r.destination_chain_id == self.network.chain_id()
+                || r.status == "allocated_unfunded" || r.target.eq_ignore_ascii_case("darkbloom_payout");
+            if should_poll && let Ok(addr) = r.ephemeral_address.parse::<Address>() {
+                let rpc = self.rpc.clone();
+                set.spawn(async move { (i, read_ephemeral_balances_with(&rpc, usdc_tok, weth_tok, addr, at).await) });
+            }
+        }
+        while let Some(Ok((i, bal))) = set.join_next().await { balances[i] = bal; }
         let mut vaults = Vec::with_capacity(self.meta.ephemeral_vaults.len());
-        for r in &self.meta.ephemeral_vaults {
-            let should_poll = self.network.is_test()
-                || r.destination_chain_id == self.network.chain_id()
-                || r.status == "allocated_unfunded"
-                || r.target.eq_ignore_ascii_case("darkbloom_payout");
-            let (usdc, weth, eth, read_failed) =
-                if should_poll && let Ok(addr) = r.ephemeral_address.parse::<Address>() {
-                    self.read_ephemeral_balances(addr, at).await
-                } else {
-                    (0, 0, 0, false)
-                };
+        for (i, r) in self.meta.ephemeral_vaults.iter().enumerate() {
+            let should_poll = self.network.is_test() || r.destination_chain_id == self.network.chain_id()
+                || r.status == "allocated_unfunded" || r.target.eq_ignore_ascii_case("darkbloom_payout");
+            let (usdc, weth, eth, read_failed) = balances[i];
             let has_live_balance = usdc > 0 || weth > 0 || eth > 0;
             let (can_sweep, sweep_blocked_reason) = if !should_poll {
                 (false, Some("Switch Private Funds network to inspect or sweep this vault.".to_owned()))
@@ -2391,7 +2390,10 @@ impl Wallet {
                 else { (false, Some("Needs ETH gas on this ephemeral address to shield ERC-20 tokens.".to_owned())) }
             } else if eth > dust_reserve_wei { (true, None) }
             else { (false, None) };
-            let effective_status = if (r.status == "allocated_unfunded" || r.status == "swept") && has_live_balance {
+            let swept_eth_floor = if has_sponsor { 20_000_000_000_000_000 } else { dust_reserve_wei };
+            let effective_status = if (r.status == "allocated_unfunded" && has_live_balance)
+                || (r.status == "swept" && (usdc > 0 || weth > 0 || eth > swept_eth_floor))
+            {
                 "funded".to_owned()
             } else {
                 r.status.clone()
@@ -2531,7 +2533,7 @@ impl Wallet {
                 let s = pp.live_state();
                 s.verifier_codehash_verified && s.synced_block > 0 && s.asp_leaf_count > 0
             })),
-            "local-merkle-poi" => Some(self.railgun.synced_block() > 0 && rpc_quorum_agreed),
+            "local-merkle-poi" => Some(self.poi_synced && self.railgun.synced_block() > 0 && rpc_quorum_agreed),
             _ => None,
         };
 
@@ -2880,7 +2882,9 @@ impl Wallet {
         if synced_block > last_saved_block {
             self.save_checkpoint_progress();
         }
-        beating(self.railgun.refresh_proofs(), report, Progress::Sync { block: synced_block, target }).await
+        beating(self.railgun.refresh_proofs(), report, Progress::Sync { block: synced_block, target }).await?;
+        self.poi_synced = true;
+        Ok(())
     }
 
     async fn snapshot(&mut self, block: u64, read_block: u64) -> Result<Snapshot, Failure> {
@@ -3029,7 +3033,11 @@ impl Wallet {
             }
             Move::Spend { to: Destination::Private(_), .. } => return Ok(0),
         };
-        Ok(action::protocol_fee(chosen.amount(), U256::from(bps)))
+        let bps_u256 = U256::from(bps);
+        if bps_u256 > U256::from(10_000u64) {
+            return Err(Failure::rejected("Protocol fee rate exceeded 100%.", "protocol fee bps"));
+        }
+        Ok(action::protocol_fee(chosen.amount(), bps_u256))
     }
 
     async fn deposit_transactions(
@@ -3281,6 +3289,20 @@ fn ensure_no_inflight_nullifier_collision(rows: &BTreeMap<String, RecoveryRow>, 
         return Err(Failure::rejected("A pending private transaction is already using these notes. Sync before sending again.", "in_flight_nullifier"));
     }
     Ok(())
+}
+
+async fn read_ephemeral_balances_with(
+    rpc: &QuorumRpc, usdc: Address, weth: Address, addr: Address, at: BlockId,
+) -> (u128, u128, u128, bool) {
+    let (u, w, e) = tokio::join!(
+        rpc.read_required(usdc, Erc20::balanceOfCall { owner: addr }, at),
+        rpc.read_required(weth, Erc20::balanceOfCall { owner: addr }, at),
+        rpc.eth_balance(addr, at),
+    );
+    let u = u.ok().and_then(|v| u128::try_from(v).ok());
+    let w = w.ok().and_then(|v| u128::try_from(v).ok());
+    let e = e.ok().and_then(|v| u128::try_from(v).ok());
+    (u.unwrap_or(0), w.unwrap_or(0), e.unwrap_or(0), u.is_none() || w.is_none() || e.is_none())
 }
 
 #[cfg(test)]

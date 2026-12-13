@@ -178,6 +178,7 @@ public enum Remote {
 
     public static func createOffline(store: @Sendable (_ key: Data, _ address: String) async throws -> Void) async throws(RemoteStop) -> String {
         var key = Data(count: 32)
+        defer { Places.zeroize(&key) }
         guard key.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess else {
             throw RemoteStop(code: .failed, detail: "random key generation failed")
         }
@@ -187,7 +188,8 @@ public enum Remote {
     public static func importOffline(privateKeyHex: String, store: @Sendable (_ key: Data, _ address: String) async throws -> Void) async throws(RemoteStop) -> String {
         let cleaned = privateKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
         let stripped = cleaned.hasPrefix("0x") || cleaned.hasPrefix("0X") ? String(cleaned.dropFirst(2)) : cleaned
-        guard let key = Data(hex: stripped), key.count == 32 else { throw RemoteStop(code: .failed, detail: "Enter a 64-character hex private key.") }
+        guard var key = Data(hex: stripped), key.count == 32 else { throw RemoteStop(code: .failed, detail: "Enter a 64-character hex private key.") }
+        defer { Places.zeroize(&key) }
         return try await importOffline(keyData: key, store: store)
     }
 
@@ -376,7 +378,8 @@ public enum Remote {
 
 extension Data {
     init?(hex: String) {
-        let digits = Array((hex.hasPrefix("0x") ? hex.dropFirst(2) : Substring(hex)).utf8); guard digits.count.isMultiple(of: 2) else { return nil }
+        let body = (hex.hasPrefix("0x") || hex.hasPrefix("0X")) ? hex.dropFirst(2) : Substring(hex)
+        let digits = Array(body.utf8); guard digits.count.isMultiple(of: 2) else { return nil }
         var bytes: [UInt8] = []; bytes.reserveCapacity(digits.count / 2)
         for i in stride(from: 0, to: digits.count, by: 2) {
             guard let b = UInt8(String(decoding: digits[i...i + 1], as: UTF8.self), radix: 16) else { return nil }; bytes.append(b)

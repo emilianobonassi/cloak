@@ -40,6 +40,22 @@ pub fn proxy_url_is_usable(raw: &str) -> bool {
 
 pub fn has_active_proxy() -> bool { std::env::var("HTTPS_PROXY").ok().is_some_and(|v| proxy_url_is_usable(&v)) }
 
+fn no_proxy_is_loopback_only(raw: &str) -> bool {
+    let mut count = 0usize;
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        count += 1;
+        let host = if let Some(rest) = item.strip_prefix('[') {
+            let Some((h, tail)) = rest.split_once(']') else { return false };
+            if !tail.is_empty() && !tail.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()) { return false; }
+            h
+        } else {
+            match item.rsplit_once(':') { Some((h, p)) if p.parse::<u16>().is_ok() => h, _ => item }
+        };
+        if !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" && host != "::1" { return false; }
+    }
+    count > 0
+}
+
 /// Builds a hardened `reqwest::Client` isolated to `scope`.
 pub fn build_client(scope: &str, timeout: Duration) -> Result<Client, Failure> {
     let provider = rustls::crypto::CryptoProvider::get_default()
@@ -53,6 +69,7 @@ pub fn build_client(scope: &str, timeout: Duration) -> Result<Client, Failure> {
     tls.resumption = Resumption::disabled();
 
     let mut builder = Client::builder()
+        .no_proxy()
         .tls_backend_preconfigured(tls)
         .referer(false)
         .redirect(redirect::Policy::none())
@@ -74,11 +91,12 @@ pub fn build_client(scope: &str, timeout: Duration) -> Result<Client, Failure> {
         let mut proxy = Proxy::all(trimmed)
             .map_err(|_| Failure::rejected("Invalid HTTPS_PROXY URL.", "http proxy_unusable"))?
             .basic_auth(&tag, "x");
-        if let Ok(bypass) = std::env::var("CLOAK_WALLET_NO_PROXY")
-            && !bypass.trim().is_empty()
-            && let Some(no_proxy) = NoProxy::from_string(bypass.trim())
-        {
-            proxy = proxy.no_proxy(Some(no_proxy));
+        if let Ok(bypass) = std::env::var("CLOAK_WALLET_NO_PROXY") && !bypass.trim().is_empty() {
+            let trimmed_bypass = bypass.trim();
+            if !no_proxy_is_loopback_only(trimmed_bypass) {
+                return Err(Failure::rejected("CLOAK_WALLET_NO_PROXY may only bypass loopback hosts; refusing clearnet bypass.", "http no_proxy_non_loopback"));
+            }
+            if let Some(no_proxy) = NoProxy::from_string(trimmed_bypass) { proxy = proxy.no_proxy(Some(no_proxy)); }
         }
         builder = builder.proxy(proxy);
     }

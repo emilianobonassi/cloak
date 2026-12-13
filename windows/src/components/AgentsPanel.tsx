@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ExternalLink, UsersRound } from "lucide-react";
 import { useAsyncAction } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
+import { evaluateRegentsAccess } from "../lib/regentsGuard";
 import type { AppStateSnapshot, RegentsItem } from "../types/cloak";
 import { Modal } from "./Controls";
 
@@ -11,8 +12,13 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
   const [agents, setAgents] = useState<RegentsItem[]>([]), [id, setId] = useState(""), [name, setName] = useState("");
   const [hasCode, setHasCode] = useState(false), code = useRef<HTMLInputElement>(null);
   const agent = agents.find((item) => item.input === id);
-  const online = state.securityProfile === "privateCloud" && !state.offlineSessionEnforced;
-  const torNeeded = online && state.firewallSnapshot.tokenTor && !torRunning;
+  const { online, canRunAgentOnlineOp } = evaluateRegentsAccess({
+    securityProfile: state.securityProfile,
+    offlineSessionEnforced: state.offlineSessionEnforced,
+    tokenTor: state.firewallSnapshot.tokenTor,
+    torRunning,
+  });
+  const torNeeded = online && !canRunAgentOnlineOp;
   function clearCode() {
     if (code.current) code.current.value = "";
     setHasCode(false);
@@ -26,6 +32,7 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
 
   const action = useAsyncAction(async (op: "create" | "pair" | "status" | "open") => {
     if (op === "open") return cloakIpc.openRegentsUrl("https://regents.sh/account/agents");
+    if ((op === "pair" || op === "status") && (!online || torNeeded)) return;
     const input = op === "create" ? name.trim() : id;
     const rawCode = (code.current?.value ?? "").trim();
     const request = op === "pair" ? { op, input, code: rawCode } as const : { op, input };
@@ -66,7 +73,7 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
               <button type="button" data-testid="cloak.agents.getCode" disabled={busy || !online} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => action.run("open")}>
                 {agent.op === "pair" ? "Get pairing code" : "Manage on Regents"} <ExternalLink aria-hidden="true" size={13} />
               </button>
-              <button type="button" data-testid="cloak.agents.status" className="cloak-btn-secondary" disabled={busy || !online} onClick={() => action.run("status")}>Check status</button>
+              <button type="button" data-testid="cloak.agents.status" className="cloak-btn-secondary" disabled={busy || !online || torNeeded} onClick={() => action.run("status")}>Check status</button>
             </div>
             {agent.op === "pair" && <>
               <label className="block font-medium">Pairing code
@@ -74,7 +81,7 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
                   onChange={(e) => setHasCode(!!e.target.value.trim())} />
               </label>
               <p className="text-sec">On regents.sh, choose Pair New Agent. Pairing sends your code and {agent.title}’s identity to Regents.</p>
-              <button type="button" data-testid="cloak.agents.pair" disabled={busy || !online || !hasCode} className="cloak-btn-primary" onClick={() => action.run("pair")}>Pair agent</button>
+              <button type="button" data-testid="cloak.agents.pair" disabled={busy || !online || torNeeded || !hasCode} className="cloak-btn-primary" onClick={() => action.run("pair")}>Pair agent</button>
             </>}
           </>}
         </>}

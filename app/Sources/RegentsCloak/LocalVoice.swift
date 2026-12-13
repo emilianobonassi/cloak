@@ -398,6 +398,7 @@ private struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T; init
 
 struct VoiceMicButton: View {
     let voice: LocalVoice; let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var side: CGFloat = 28
     var body: some View {
         let listening = voice.isListening
@@ -408,8 +409,8 @@ struct VoiceMicButton: View {
                 .frame(width: side, height: side)
                 .background(Circle().fill(listening ? Color.red : Color.primary.opacity(0.06)))
                 .overlay(Circle().strokeBorder(listening ? Color.red.opacity(0.4) : Color.primary.opacity(0.08), lineWidth: listening ? 1.5 : 0.75)
-                    .scaleEffect(listening ? CGFloat(1.0 + Double(voice.level) * 0.25) : 1.0)
-                    .animation(.easeOut(duration: 0.08), value: voice.level))
+                    .scaleEffect(listening && !reduceMotion ? CGFloat(1.0 + Double(voice.level) * 0.25) : 1.0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: voice.level))
                 .contentShape(Circle())
         }
         .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0.08))
@@ -437,12 +438,13 @@ struct VoiceSpeakButton: View {
 
 struct VoiceLevelBars: View {
     let level: Float
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let weights: [Float] = [0.55, 1.0, 0.8, 0.45]
     var body: some View {
         HStack(spacing: 2) {
             ForEach(0..<weights.count, id: \.self) { i in
                 Capsule().fill(Color.red).frame(width: 2.5, height: max(3, CGFloat(3 + level * 11 * weights[i])))
-                    .animation(.easeOut(duration: 0.08), value: level)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: level)
             }
         }.frame(height: 14).accessibilityHidden(true)
     }

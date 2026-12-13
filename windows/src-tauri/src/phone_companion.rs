@@ -31,6 +31,7 @@ const KEY_FILE: &str = "phone-handoff.key";
 const STORE_FILE: &str = "phone-handoff.sealed";
 const TAILSCALE_ORIGIN_FILE: &str = "phone-handoff-tailscale.txt";
 const MAX_LINE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_INFLIGHT_COMPANION_TASKS: usize = 8;
 
 // Public IPC DTOs
 camel_struct!(#[derive(Default)] #[serde(default)] pub struct PhoneApprovalPrivacyMetadataDto {
@@ -111,6 +112,11 @@ type CompanionEmitCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct PhoneCompanionRuntime {
     data_dir: PathBuf, helper: Mutex<Option<HelperProcess>>, wake: Arc<Notify>, drain_started: Mutex<bool>,
     app_handle: OnceLock<AppHandle>, emit_callback: OnceLock<CompanionEmitCallback>, cached_fingerprint: OnceLock<String>,
+    inflight_tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+}
+
+fn is_long_running_companion_op(op: &str) -> bool {
+    matches!(op, "chat-turn" | "chat-stream" | "mesh-embeddings" | "mesh-decisions" | "mesh-systemone")
 }
 
 impl PhoneCompanionRuntime {
@@ -121,8 +127,17 @@ impl PhoneCompanionRuntime {
     }
     pub fn app_handle(&self) -> Option<&AppHandle> { self.app_handle.get() }
     pub fn has_persisted_pairing(&self) -> bool { self.data_dir.join(STORE_FILE).is_file() }
-    pub fn shutdown(&self) { if let Ok(mut slot) = self.helper.lock() { *slot = None; } }
+    pub fn cancel_inflight_tasks(&self) {
+        if let Ok(mut tasks) = self.inflight_tasks.lock() {
+            for (_, handle) in tasks.drain() { handle.abort(); }
+        }
+    }
+    pub fn shutdown(&self) {
+        self.cancel_inflight_tasks();
+        if let Ok(mut slot) = self.helper.lock() { *slot = None; }
+    }
     pub fn lock_mesh_on_emergency(&self) {
+        self.cancel_inflight_tasks();
         if let Ok(mut slot) = self.helper.lock() && let Some(p) = slot.as_mut() { let _ = p.exchange(&json!({ "command": "mesh-lock" })); }
     }
     fn saved_tailscale_origin(&self) -> Option<String> {
@@ -204,11 +219,11 @@ impl PhoneCompanionRuntime {
                 && let Ok(GoCompanionDelivery { request: Some(req) }) = serde_json::from_value(raw)
             {
                 handled = true;
-                let (code, body, replied) = handle_companion_callback(runtime, &req).await;
-                if !replied && self.is_helper_running() {
-                    let mut resp = json!({ "code": code });
-                    if let Some(bytes) = body { resp["body"] = Value::String(BASE64.encode(bytes)); }
-                    let _ = self.run_if_running(json!({ "command": "companion-reply", "id": req.ticket, "companionResponse": resp })).await;
+                if is_long_running_companion_op(&req.operation) {
+                    self.spawn_long_companion_callback(Arc::clone(runtime), req).await;
+                } else {
+                    let (code, body, replied) = handle_companion_callback(runtime, &req).await;
+                    if !replied { self.send_companion_reply(&req.ticket, code, body).await; }
                 }
             }
             if !self.is_helper_running() { hit_cap = false; break; }
@@ -237,9 +252,38 @@ impl PhoneCompanionRuntime {
             let _ = companion_resolve_taskmarket_approval(&runtime.data_dir, id, status, bio, &policy).await;
         }
     }
+    async fn send_companion_reply(self: &Arc<Self>, ticket: &str, code: u16, body: Option<Vec<u8>>) {
+        if !self.is_helper_running() { return; }
+        let mut resp = json!({ "code": code });
+        if let Some(bytes) = body { resp["body"] = Value::String(BASE64.encode(bytes)); }
+        let _ = self.run_if_running(json!({ "command": "companion-reply", "id": ticket, "companionResponse": resp })).await;
+    }
+    async fn spawn_long_companion_callback(self: &Arc<Self>, runtime: Arc<CloakRuntime>, req: GoCompanionRequest) {
+        let overloaded = self.inflight_tasks.lock().ok().is_some_and(|mut map| {
+            map.retain(|_, h| !h.inner().is_finished());
+            map.len() >= MAX_INFLIGHT_COMPANION_TASKS
+        });
+        if overloaded { self.send_companion_reply(&req.ticket, 429, None).await; return; }
+        let (ticket, companion) = (req.ticket.clone(), Arc::clone(self));
+        let cleanup_ticket = ticket.clone();
+        let handle = tauri::async_runtime::spawn(async move {
+            let (code, body, replied) = handle_companion_callback(&runtime, &req).await;
+            if !replied { companion.send_companion_reply(&req.ticket, code, body).await; }
+            if let Ok(mut map) = companion.inflight_tasks.lock() { map.remove(&cleanup_ticket); }
+            if let Some(emit) = companion.emit_callback.get() { emit(); }
+        });
+        if let Ok(mut map) = self.inflight_tasks.lock() { map.insert(ticket, handle); }
+    }
     fn helper_command(&self, payload: Value) -> Result<Value, String> { self.exchange_with_helper(&payload, true) }
     pub fn send_stream_chunk(&self, ticket: &str, text: &str) -> bool {
-        text.is_empty() || self.exchange_with_helper(&json!({ "command": "companion-stream-chunk", "id": ticket, "text": text }), false).ok().and_then(|v| v.get("ok").and_then(Value::as_bool)).unwrap_or(false)
+        if text.is_empty() { return true; }
+        let payload = json!({ "command": "companion-stream-chunk", "id": ticket, "text": text });
+        let send = || self.exchange_with_helper(&payload, false).ok().and_then(|v| v.get("ok").and_then(Value::as_bool)).unwrap_or(false);
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(send)
+        } else {
+            send()
+        }
     }
     async fn run_cmd(self: &Arc<Self>, payload: Value) -> Result<Value, AppError> {
         let c = Arc::clone(self);
@@ -340,15 +384,19 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
         },
         "control-security-profile" => match req.control_security_profile.as_ref() {
             Some(b) if b.security_profile == "localOnly" => {
-                let updated = runtime.door_state.update_config(|cfg| { cfg.set_security_profile(SecurityProfile::LocalOnly); crate::enforce_core_profile_invariants(cfg); });
+                runtime.phone_companion.cancel_inflight_tasks();
+                runtime.regents_account.clear_pending();
+                let updated = runtime.door_state.update_config(|cfg| {
+                    cfg.door_paused = true;
+                    cfg.set_security_profile(SecurityProfile::LocalOnly);
+                    crate::enforce_core_profile_invariants(cfg);
+                });
                 runtime.trust_state.clear_checks();
                 if runtime.save_config_and_sync(&updated).is_err() { return (500, None, false); }
                 { let _tm_lock = runtime.taskmarket_gate.lock().await; let _ = companion_taskmarket_control(&runtime.data_dir, SecurityProfile::LocalOnly, None, None, Some("pause"), None, None, false); }
                 // Send 200 ACK before force_local_only tears down cloak-handoff so emergency lockdown never respawns it.
                 let (code, body) = json_resp(200, &build_control_status_json(runtime).await);
-                let mut resp = json!({ "code": code });
-                if let Some(bytes) = body { resp["body"] = Value::String(BASE64.encode(bytes)); }
-                let _ = runtime.phone_companion.run_if_running(json!({ "command": "companion-reply", "id": req.ticket, "companionResponse": resp })).await;
+                runtime.phone_companion.send_companion_reply(&req.ticket, code, body).await;
                 if let Some(app) = runtime.phone_companion.app_handle() && let Some(control) = app.try_state::<Arc<crate::control::Control>>() {
                     control.force_local_only().await;
                 } else {
@@ -572,7 +620,7 @@ pub fn is_valid_tailscale_origin(raw: &str) -> bool {
     if t.is_empty() || t.len() > 512 { return false; }
     let Ok(p) = reqwest::Url::parse(t) else { return false; };
     p.scheme() == "https" && p.username().is_empty() && p.password().is_none() && p.query().is_none() && p.fragment().is_none()
-        && matches!(p.path(), "" | "/") && p.host_str().is_some_and(|h| { let l = h.to_ascii_lowercase(); l.ends_with(".ts.net") && l.len() > ".ts.net".len() })
+        && matches!(p.path(), "" | "/") && p.host_str().is_some_and(|h| { let l = h.to_ascii_lowercase(); l.ends_with(".ts.net") && l.len() > ".ts.net".len() && !l.starts_with('.') && !l.contains("..") })
 }
 pub fn compute_vault_envelope_sha256(e: &VaultEnvelope) -> String {
     hex::encode(Sha256::digest(format!("{}|{}|{}|{}|{}|{}", e.format, e.version, e.kdf, e.rounds, e.salt_base64, e.ciphertext_base64).as_bytes()))
@@ -679,7 +727,7 @@ mod tests {
     #[test]
     fn phone_companion_validation_leak_guard_guardian_and_profiles() {
         for ok in ["https://workstation.tail1234.ts.net", "https://pc.tail1234.ts.net:8443/"] { assert!(is_valid_tailscale_origin(ok)); }
-        for bad in ["http://pc.tail1234.ts.net:8443", "https://evil.example.com", "https://user:pass@pc.tail1234.ts.net", "https://pc.tail1234.ts.net/path", "https://.ts.net"] { assert!(!is_valid_tailscale_origin(bad)); }
+        for bad in ["http://pc.tail1234.ts.net:8443", "https://evil.example.com", "https://user:pass@pc.tail1234.ts.net", "https://pc.tail1234.ts.net/path", "https://.ts.net", "https://..ts.net", "https://a..ts.net"] { assert!(!is_valid_tailscale_origin(bad)); }
         for (a, b, c, d) in [(192, 168, 1, 42), (10, 0, 12, 5), (172, 20, 1, 8), (100, 101, 102, 103)] { assert!(is_usable_lan_ipv4(Ipv4Addr::new(a, b, c, d))); }
         for (a, b, c, d) in [(127, 0, 0, 1), (169, 254, 1, 1), (8, 8, 8, 8)] { assert!(!is_usable_lan_ipv4(Ipv4Addr::new(a, b, c, d))); }
         for bad in [r"C:\Users\alice\AppData\Local\Cloak", r#"{"model":"C:\\Users\\alice\\qwen.gguf"}"#, "/home/alice/.config/regents-cloak", "/Users/alice/Library/Application Support", "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"] { assert!(contains_forbidden_leak(bad)); }
@@ -699,5 +747,21 @@ mod tests {
             assert!(val["totalSpendableMicroUSD"].as_u64() == Some(0) && val["boundless"]["depositAddress"].is_null() && !contains_forbidden_leak(&val.to_string()));
             for k in ["boundless", "surplus", "venice", "arc"] { assert_eq!(val[k]["status"].as_str(), Some("disabled")); }
         }
+    }
+
+    #[tokio::test]
+    async fn emergency_lock_cancels_inflight_long_running_companion_tasks() {
+        assert!(is_long_running_companion_op("chat-stream"));
+        assert!(is_long_running_companion_op("chat-turn"));
+        assert!(is_long_running_companion_op("mesh-embeddings"));
+        assert!(!is_long_running_companion_op("control-security-profile"));
+        assert!(!is_long_running_companion_op("control-status"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let companion = PhoneCompanionRuntime::open(dir.path());
+        let handle = tauri::async_runtime::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await; });
+        companion.inflight_tasks.lock().unwrap().insert("ticket-1".into(), handle);
+        companion.cancel_inflight_tasks();
+        assert!(companion.inflight_tasks.lock().unwrap().is_empty());
     }
 }

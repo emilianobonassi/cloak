@@ -277,7 +277,6 @@ public final class Door {
     public var underWay: Bool { !serving.isEmpty }
     public var activeLocalRequestCount: Int { requests.count { ($0.stage == .rewording || $0.stage == .sending) && ($0.route ?? parts.macRoute()) == .local } }
     public var activeCloudRequestCount: Int { requests.count { ($0.stage == .rewording || $0.stage == .sending) && ($0.route ?? parts.macRoute()) != .local } }
-    public var hasSpendOrActivityToday: Bool { !requests.isEmpty || spendSnapshot.spentTodayMicroUSD > 0 || spendSnapshot.reservedMicroUSD > 0 }
     /// Active Context API grants that can actually be exercised right now (Door unpaused and owning app unpaused).
     public var liveActiveGrants: [PermissionGrant] {
         guard !isPaused else { return [] }

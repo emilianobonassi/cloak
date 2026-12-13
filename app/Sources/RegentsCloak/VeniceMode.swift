@@ -14,7 +14,6 @@ final class VeniceMode: EVMWalletMode {
     struct Partial { let press: Int; var text: String }
     enum AccountReadiness: Equatable {
         case noKey, keychainUnreadable, uncheckedSaved, checkFailed(VeniceStop), expired(VeniceAccount), accessDenied(VeniceAccount), zeroCredit(VeniceAccount), ready(VeniceAccount)
-        var isVerifiedReady: Bool { if case .ready = self { true } else { false } }
     }
 
     let supervisor: Supervisor; let settings: AppSettings

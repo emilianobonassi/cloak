@@ -285,6 +285,7 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
         }
         "unlock" => {
             require_terms()?; let net = w.current_network(); let prot = make_prot(p.get("unlockPassphrase").and_then(Value::as_str))?;
+            crate::funds::require_owner(&app, "Confirm it's you to unlock your Cloak Zcash wallet.", "Unlock was canceled.").await?;
             let db_key = ZcashWalletVault::new(&w.data_dir, net).read_db_key_hex(&prot).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
             w.open_session_with(rt, net, "OpenWallet", json!({ "dbKeyHex": &*db_key })).await?;
             to_v(w.status(rt).await?)

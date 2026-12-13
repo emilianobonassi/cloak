@@ -221,7 +221,7 @@ pub const FINANCIAL_STATE_REL_PATHS: &[&str] = &["credentials.enc", "spend-ledge
     "taskmarket/wallet.seal", "taskmarket/journal.json", "taskmarket/config.json", "taskmarket/legal-receipts.seal", "wallet/spend-receipts.json", "wallet/shielded-grants.json",];
 /// Relative paths inside `default_data_dir()` holding non-financial settings/caches safe to reset.
 pub const NON_FINANCIAL_DATA_REL_PATHS: &[&str] = &["config.json", "connected-apps.json", "ai-profile.json", "private-inbox.json",
-    "permissions", "knowledge-history", "rag.sqlite", "models", "tor-data", "run",];
+    "permissions", "knowledge-history", "rag.sqlite", "chat-history.sqlite3", "models", "tor-data", "run",];
 /// Removes only non-financial app data under `data_dir`, preserving all wallets, ledgers, and journals.
 pub fn purge_non_financial_app_data(data_dir: &Path) -> io::Result<Vec<PathBuf>> { let mut removed = Vec::new(); for rel in NON_FINANCIAL_DATA_REL_PATHS {
         let p = data_dir.join(rel); if p.is_dir() { fs::remove_dir_all(&p)?; removed.push(p); } else if p.exists() { fs::remove_file(&p)?; removed.push(p); } } Ok(removed) }
@@ -348,9 +348,6 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
         #[cfg(not(target_os = "linux"))]
         { false }
     }
-    pub fn is_macos_keychain_available() -> bool {
-        #[cfg(target_os = "macos")] { macos_keychain_impl::is_available(None) }
-        #[cfg(not(target_os = "macos"))] { false } }
     #[cfg(not(windows))]
     fn is_macos_keychain_available_for(key_dir: &Path) -> bool {
         #[cfg(target_os = "macos")] { macos_keychain_impl::is_available(Some(key_dir)) }
@@ -484,6 +481,10 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
                         if Self::is_macos_keychain_available_for(&self.key_dir) {
                             let _ = macos_keychain_impl::migrate_legacy_key_if_present(&self.key_dir);
                         }
+                        #[cfg(target_os = "linux")]
+                        if Self::is_secret_service_available() {
+                            let _ = self.load_or_create_secret_service_key();
+                        }
                         k
                     } else if Self::is_macos_keychain_available_for(&self.key_dir) {
                         self.load_or_create_macos_keychain_key(false)?
@@ -511,7 +512,7 @@ fn key_dir_fingerprint(key_dir: &Path) -> String {
     let canonical = key_dir.canonicalize().unwrap_or_else(|_| key_dir.to_path_buf());
     hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))
 }
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn decode_hex_key_32(stdout: &[u8]) -> Option<[u8; 32]> {
     let text = Zeroizing::new(String::from_utf8_lossy(stdout).trim().to_string());
     let raw = Zeroizing::new(hex::decode(text.as_str()).ok()?);
@@ -520,17 +521,50 @@ fn decode_hex_key_32(stdout: &[u8]) -> Option<[u8; 32]> {
     key.copy_from_slice(&raw);
     Some(key)
 }
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn scrub_and_remove_legacy_file(path: &Path) {
-    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
-        let _ = f.write_all(&[0u8; 32]);
-        let _ = f.sync_all();
+/// Decodes a 32-byte master key stored in Freedesktop Secret Service as canonical 64-char ASCII hex
+/// (shared between `cloak` CLI and `regents-cloak` desktop), while remaining backward-compatible
+/// with legacy 32-byte raw binary secrets written by earlier `oo7` builds.
+#[cfg(any(target_os = "linux", test))]
+fn decode_secret_service_master_key(raw: &[u8]) -> Option<[u8; 32]> {
+    if let Some(key) = decode_hex_key_32(raw) {
+        return Some(key);
     }
-    let _ = fs::remove_file(path);
+    if raw.len() == 32 {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(raw);
+        return Some(key);
+    }
+    None
+}
+/// Returns true if `path` exists as a non-symlink socket/file owned by the current effective UID.
+#[cfg(unix)]
+pub fn unix_socket_owned_by_self(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == unsafe { libc::geteuid() })
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cleanup_matching_legacy_key(legacy_path: &Path, key: &[u8; 32]) {
+    if legacy_path.is_file() && let Ok(raw) = fs::read(legacy_path) {
+        let raw = Zeroizing::new(raw);
+        if raw.len() == 32 && crate::state::constant_time_eq(&raw, key) { scrub_and_remove_legacy_file(legacy_path); }
+    }
+}
+#[cfg(target_os = "linux")]
+fn read_legacy_or_generate_key(legacy_path: &Path) -> Result<([u8; 32], bool), StorageError> {
+    let mut key = [0u8; 32];
+    if legacy_path.is_file() {
+        let raw = Zeroizing::new(fs::read(legacy_path)?);
+        if raw.len() != 32 { return Err(StorageError::Crypto("legacy .cloak-secret-key has invalid length".into())); }
+        key.copy_from_slice(&raw);
+        Ok((key, true))
+    } else {
+        OsRng.fill_bytes(&mut key);
+        Ok((key, false))
+    }
 }
 #[cfg(target_os = "macos")]
 mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path, PathBuf}; use std::process::{Command, Stdio}; use chacha20poly1305::aead::OsRng; use rand::RngCore;
-    use zeroize::{Zeroize, Zeroizing}; use super::{StorageError, decode_hex_key_32, key_dir_fingerprint, scrub_and_remove_legacy_file}; const SERVICE: &str = "sh.regents.cloak.secret-store";
+    use zeroize::{Zeroize, Zeroizing}; use super::{StorageError, cleanup_matching_legacy_key, decode_hex_key_32, key_dir_fingerprint, scrub_and_remove_legacy_file}; const SERVICE: &str = "sh.regents.cloak.secret-store";
     fn custom_keychain() -> Option<PathBuf> { std::env::var_os("CLOAK_MACOS_KEYCHAIN_PATH").filter(|v| !v.is_empty()).map(PathBuf::from) }
     pub(super) fn is_temp_dir(dir: &Path) -> bool { let tmp = std::env::temp_dir(); let tmp_canon = tmp.canonicalize().unwrap_or_else(|_| tmp.clone());
         let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -568,13 +602,7 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
         if !legacy_path.is_file() { return Ok(None); }
         let account = key_dir_fingerprint(key_dir);
         if let Some(existing) = find_keychain_key(&account, kc) {
-            // Keychain already holds a key; remove plaintext file only if identical.
-            if let Ok(raw) = fs::read(&legacy_path) {
-                let raw = Zeroizing::new(raw);
-                if raw.len() == 32 && crate::state::constant_time_eq(&raw, &existing) {
-                    scrub_and_remove_legacy_file(&legacy_path);
-                }
-            }
+            cleanup_matching_legacy_key(&legacy_path, &existing);
             return Ok(Some(existing));
         }
         let raw = Zeroizing::new(fs::read(&legacy_path)?);
@@ -598,14 +626,7 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
     pub(super) fn load_master_key_in(key_dir: &Path, create: bool, kc: Option<&PathBuf>) -> Result<[u8; 32], StorageError> {
         let account = key_dir_fingerprint(key_dir);
         if let Some(key) = find_keychain_key(&account, kc) {
-            // Clean up any redundant legacy key file if identical.
-            let legacy_path = key_dir.join(".cloak-secret-key");
-            if legacy_path.is_file() && let Ok(raw) = fs::read(&legacy_path) {
-                let raw = Zeroizing::new(raw);
-                if raw.len() == 32 && crate::state::constant_time_eq(&raw, &key) {
-                    scrub_and_remove_legacy_file(&legacy_path);
-                }
-            }
+            cleanup_matching_legacy_key(&key_dir.join(".cloak-secret-key"), &key);
             return Ok(key);
         }
         if let Some(migrated) = migrate_legacy_key_in(key_dir, kc)? {
@@ -616,61 +637,54 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
         store_keychain_key(&account, kc, &key)?;
         Ok(key)
     } }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn scrub_and_remove_legacy_file(path: &Path) {
+    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.write_all(&[0u8; 32]);
+        let _ = f.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
 #[cfg(target_os = "linux")]
 mod linux_secret_tool_impl {
-    use std::fs; use std::io::Write; use std::path::{Path, PathBuf}; use std::process::{Command, Stdio};
-    use chacha20poly1305::aead::OsRng; use rand::RngCore; use zeroize::{Zeroize, Zeroizing};
-    use super::{StorageError, decode_hex_key_32, key_dir_fingerprint, scrub_and_remove_legacy_file};
+    use std::io::Write; use std::path::{Path, PathBuf}; use std::process::{Command, Stdio};
+    use zeroize::{Zeroize, Zeroizing};
+    use super::{StorageError, cleanup_matching_legacy_key, decode_secret_service_master_key, key_dir_fingerprint, read_legacy_or_generate_key, scrub_and_remove_legacy_file};
     const APP_ID: &str = "sh.regents.cloak";
     fn secret_tool_bin() -> Option<PathBuf> {
-        for p in ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"] {
-            let pb = PathBuf::from(p);
-            if pb.is_file() { return Some(pb); }
-        }
-        None
+        ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"].into_iter().map(PathBuf::from).find(|p| p.is_file())
     }
     pub fn probe_available() -> bool {
-        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() && secret_tool_bin().is_some()
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() { return false; }
+        let Some(bin) = secret_tool_bin() else { return false; };
+        let (prog, args): (&Path, &[&str]) = if Path::new("/usr/bin/gdbus").is_file() {
+            (Path::new("/usr/bin/gdbus"), &["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets", "--method", "org.freedesktop.DBus.Peer.Ping"])
+        } else {
+            (&bin, &["search", "application", APP_ID, "purpose", "__cloak_probe__"])
+        };
+        Command::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
     }
     fn lookup(bin: &Path, id: &str) -> Option<[u8; 32]> {
-        let out = Command::new(bin)
-            .args(["lookup", "application", APP_ID, "purpose", "master-key", "store_id", id])
-            .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        out.status.success().then(|| decode_hex_key_32(&out.stdout)).flatten()
+        let out = Command::new(bin).args(["lookup", "application", APP_ID, "purpose", "master-key", "store_id", id]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then(|| decode_secret_service_master_key(&out.stdout)).flatten()
     }
     fn store(bin: &Path, id: &str, key: &[u8; 32]) -> Result<(), StorageError> {
         let key_hex = Zeroizing::new(hex::encode(key));
-        let mut child = Command::new(bin)
-            .args(["store", "--label=Regents Cloak Master Key", "application", APP_ID, "purpose", "master-key", "store_id", id])
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
-            .map_err(|e| StorageError::Crypto(format!("secret-tool spawn failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(key_hex.as_bytes()).map_err(|e| StorageError::Crypto(format!("secret-tool stdin write: {e}")))?;
-        }
+        let mut child = Command::new(bin).args(["store", "--label=Regents Cloak Master Key", "application", APP_ID, "purpose", "master-key", "store_id", id])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| StorageError::Crypto(format!("secret-tool spawn failed: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() { stdin.write_all(key_hex.as_bytes()).map_err(|e| StorageError::Crypto(format!("secret-tool stdin write: {e}")))?; }
         let out = child.wait_with_output().map_err(|e| StorageError::Crypto(format!("secret-tool wait: {e}")))?;
-        if !out.status.success() {
-            return Err(StorageError::Crypto(format!("secret-tool store failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
-        }
+        if !out.status.success() { return Err(StorageError::Crypto(format!("secret-tool store failed: {}", String::from_utf8_lossy(&out.stderr).trim()))); }
         Ok(())
     }
     pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> {
         let bin = secret_tool_bin().ok_or_else(|| StorageError::Crypto("secret-tool unavailable".into()))?;
-        let id = key_dir_fingerprint(key_dir);
-        if let Some(key) = lookup(&bin, &id) { return Ok(key); }
-        let legacy_path = key_dir.join(".cloak-secret-key");
-        let mut key = [0u8; 32];
-        let migrating = legacy_path.is_file();
-        if migrating {
-            let raw = Zeroizing::new(fs::read(&legacy_path)?);
-            if raw.len() != 32 { return Err(StorageError::Crypto("legacy .cloak-secret-key has invalid length".into())); }
-            key.copy_from_slice(&raw);
-        } else {
-            OsRng.fill_bytes(&mut key);
-        }
+        let (id, legacy_path) = (key_dir_fingerprint(key_dir), key_dir.join(".cloak-secret-key"));
+        if let Some(key) = lookup(&bin, &id) { cleanup_matching_legacy_key(&legacy_path, &key); return Ok(key); }
+        let (mut key, migrating) = read_legacy_or_generate_key(&legacy_path)?;
         store(&bin, &id, &key)?;
         if migrating {
-            let verified = lookup(&bin, &id).filter(|rb| crate::state::constant_time_eq(rb, &key));
-            if verified.is_none() {
+            if lookup(&bin, &id).filter(|rb| crate::state::constant_time_eq(rb, &key)).is_none() {
                 key.zeroize();
                 return Err(StorageError::Crypto("Linux Secret Service migration readback verification failed".into()));
             }
@@ -680,21 +694,47 @@ mod linux_secret_tool_impl {
     }
 }
 #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
-mod linux_keyring_impl { use std::path::Path; use chacha20poly1305::aead::OsRng; use rand::RngCore; use super::{StorageError, key_dir_fingerprint};
+mod linux_keyring_impl {
+    use std::path::Path; use zeroize::{Zeroize, Zeroizing};
+    use super::{StorageError, cleanup_matching_legacy_key, decode_secret_service_master_key, key_dir_fingerprint, read_legacy_or_generate_key, scrub_and_remove_legacy_file};
     const APP_ID: &str = "sh.regents.cloak";
-    fn run_async<T: Send + 'static, F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static>(fut: F) -> Result<T, StorageError> { std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| StorageError::Crypto(format!("keyring runtime failed: {e}")))?; rt.block_on(fut)
-        }).join().map_err(|_| StorageError::Crypto("keyring worker thread panicked".into()))? }
+    fn run_async<T: Send + 'static, F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static>(fut: F) -> Result<T, StorageError> {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| StorageError::Crypto(format!("keyring runtime failed: {e}")))?;
+            rt.block_on(fut)
+        }).join().map_err(|_| StorageError::Crypto("keyring worker thread panicked".into()))?
+    }
     async fn open_unlocked_keyring() -> Result<oo7::Keyring, StorageError> {
         let kr = oo7::Keyring::new().await.map_err(|e| StorageError::Crypto(format!("Secret Service unavailable: {e}")))?;
-        kr.unlock().await.map_err(|e| StorageError::Crypto(format!("Secret Service unlock failed: {e}")))?; Ok(kr) }
+        kr.unlock().await.map_err(|e| StorageError::Crypto(format!("Secret Service unlock failed: {e}")))?;
+        Ok(kr)
+    }
     pub fn probe_available() -> bool { std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() && run_async(async { open_unlocked_keyring().await.map(|_| true) }).unwrap_or(false) }
-    pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> { let id = key_dir_fingerprint(key_dir); run_async(async move { let kr = open_unlocked_keyring().await?;
+    pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> {
+        let (id, legacy_path) = (key_dir_fingerprint(key_dir), key_dir.join(".cloak-secret-key"));
+        run_async(async move {
+            let kr = open_unlocked_keyring().await?;
             let attrs: Vec<(String, String)> = vec![("application".into(), APP_ID.into()), ("purpose".into(), "master-key".into()), ("store_id".into(), id)];
             for item in kr.search_items(&attrs).await.map_err(|e| StorageError::Crypto(format!("Secret Service lookup failed: {e}")))? {
-                let secret = item.secret().await.map_err(|e| StorageError::Crypto(format!("Secret Service read failed: {e}")))?; if secret.as_bytes().len() == 32 {
-                    let mut key = [0u8; 32]; key.copy_from_slice(secret.as_bytes()); return Ok(key); } } let mut key = [0u8; 32]; OsRng.fill_bytes(&mut key);
-            kr.create_item("Regents Cloak Master Key", &attrs, &key[..], true).await.map_err(|e| StorageError::Crypto(format!("Secret Service write failed: {e}")))?; Ok(key) }) } }
+                let secret = item.secret().await.map_err(|e| StorageError::Crypto(format!("Secret Service read failed: {e}")))?;
+                if let Some(key) = decode_secret_service_master_key(secret.as_bytes()) { cleanup_matching_legacy_key(&legacy_path, &key); return Ok(key); }
+            }
+            let (mut key, migrating) = read_legacy_or_generate_key(&legacy_path)?;
+            let key_hex = Zeroizing::new(hex::encode(key));
+            kr.create_item("Regents Cloak Master Key", &attrs, key_hex.as_bytes(), true).await.map_err(|e| StorageError::Crypto(format!("Secret Service write failed: {e}")))?;
+            if migrating {
+                let mut verified = false;
+                for item in kr.search_items(&attrs).await.map_err(|e| StorageError::Crypto(format!("Secret Service lookup failed: {e}")))? {
+                    let secret = item.secret().await.map_err(|e| StorageError::Crypto(format!("Secret Service read failed: {e}")))?;
+                    if decode_secret_service_master_key(secret.as_bytes()).is_some_and(|rb| crate::state::constant_time_eq(&rb, &key)) { verified = true; break; }
+                }
+                if !verified { key.zeroize(); return Err(StorageError::Crypto("Linux Secret Service migration readback verification failed".into())); }
+                scrub_and_remove_legacy_file(&legacy_path);
+            }
+            Ok(key)
+        })
+    }
+}
 #[cfg(windows)] pub(crate) use windows_impl::{current_user_sid_string, runs_as_this_account};
 #[cfg(windows)]
 mod windows_impl { use std::ffi::OsStr; use std::io; use std::os::windows::ffi::OsStrExt; use std::path::Path; use std::ptr;
@@ -709,7 +749,7 @@ mod windows_impl { use std::ffi::OsStr; use std::io; use std::os::windows::ffi::
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
         JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
         JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-        JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject, };
+        JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, };
     use windows_sys::Win32::System::Threading::{ GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, };
     use zeroize::Zeroize; use super::StorageError;
     fn to_wide_null(s: &OsStr) -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() }
@@ -782,7 +822,8 @@ mod windows_impl { use std::ffi::OsStr; use std::io; use std::os::windows::ffi::
         let ui: JOBOBJECT_BASIC_UI_RESTRICTIONS = query(job.0, JobObjectBasicUIRestrictions)?; Ok((info.BasicLimitInformation.LimitFlags, ui.UIRestrictionsClass)) }
     pub fn assign_pid_to_job(job: &WinJobHandle, pid: u32) -> io::Result<()> { let proc = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
         if proc.is_null() { return Err(io::Error::last_os_error()); } let _guard = HandleGuard(proc);
-        if unsafe { AssignProcessToJobObject(job.0, proc) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } } }
+        if unsafe { AssignProcessToJobObject(job.0, proc) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }
+    pub fn terminate_job(job: &WinJobHandle) { if !job.0.is_null() { unsafe { let _ = TerminateJobObject(job.0, 1); } } } }
 /// A process's program and arguments, as `Command` holds them.
 pub fn command_line(cmd: &std::process::Command) -> Vec<String> { std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|w| w.to_string_lossy().into_owned()).collect() }
 pub const fn worker_sandbox_posture_summary() -> &'static str {
@@ -834,6 +875,7 @@ impl ProcessJobObject {
     pub fn disarm(&self) {
         #[cfg(target_os = "linux")] { self.pids.lock().unwrap_or_else(|e| e.into_inner()).clear(); } }
     pub fn terminate_all(&self) {
+        #[cfg(windows)] { windows_impl::terminate_job(&self.inner); }
         #[cfg(target_os = "linux")] { let pids = std::mem::take(&mut *self.pids.lock().unwrap_or_else(|e| e.into_inner()));
             for pid in pids.into_iter().filter(|&p| p > 1 && p <= i32::MAX as u32) { let raw = pid as libc::pid_t;
                 unsafe { let _ = libc::kill(-raw, libc::SIGKILL); let _ = libc::kill(raw, libc::SIGKILL); } } } }
@@ -899,6 +941,15 @@ mod tests { use super::*;
         assert!(!SecretStore::plaintext_keyfile_fallback_gate(false, Some("true")));
         assert!(SecretStore::plaintext_keyfile_fallback_gate(false, Some("1")));
         assert!(SecretStore::plaintext_keyfile_fallback_gate(true, None));
+    }
+    #[test]
+    fn linux_secret_service_decoder_accepts_canonical_hex_and_legacy_raw_32_bytes() {
+        let key = [0xABu8; 32];
+        let hex_bytes = format!("{}\n", hex::encode(key)).into_bytes();
+        assert_eq!(decode_secret_service_master_key(&hex_bytes), Some(key));
+        assert_eq!(decode_secret_service_master_key(&key), Some(key));
+        assert_eq!(decode_secret_service_master_key(b"too-short"), None);
+        assert_eq!(decode_secret_service_master_key(&[b'z'; 64]), None);
     }
     #[cfg(target_os = "macos")]
     #[test]

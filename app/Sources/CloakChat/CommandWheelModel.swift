@@ -21,15 +21,6 @@ public enum CommandWheelQuadrant: String, CaseIterable, Identifiable, Sendable {
     }
     /// Ring 1 angular bounds `[startDegrees, endDegrees]` in SwiftUI coordinates.
     public var ring1RangeDegrees: (start: Double, end: Double) { (centerDegrees - 45, centerDegrees + 45) }
-    /// Ring 2 ordered action slots (4 per quadrant = 16 total actions).
-    public var actionIDs: [CommandWheelActionID] {
-        switch self {
-        case .north: [.quickBar, .newLocalChat, .newCloudChat, .voiceNote]
-        case .east: [.profileLocalOnly, .profileAnonOnly, .profileAllModes, .togglePauseApps]
-        case .south: [.scrubClipboard, .testSecretBlock, .liveActivity, .trustProofs]
-        case .west: [.connectedApps, .cloudAndFunds, .library, .settings]
-        }
-    }
 }
 
 /// Every command reachable in a single flick on the 4×4 Radial Command Wheel.

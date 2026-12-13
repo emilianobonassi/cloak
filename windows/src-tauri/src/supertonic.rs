@@ -73,6 +73,7 @@ impl SupertonicVoiceManager {
             model_id: "supertonic-3".into(), revision: SUPERTONIC_REVISION.into(), voice_name: SUPERTONIC_VOICE_NAME.into(), loaded,
         }
     }
+    pub fn is_downloading(&self) -> bool { self.lock_progress().state == OfflineVoiceState::Downloading }
     pub fn is_installed_quick(&self) -> bool { SUPERTONIC_PINS.iter().all(|p| file_matches_size(&self.root_dir, p)) }
     pub fn verify_installed_pins(&self) -> bool {
         SUPERTONIC_PINS.iter().all(|p| file_matches_size(&self.root_dir, p) && sha256_file_hex(&self.root_dir.join(p.rel_path)).is_ok_and(|h| h == p.sha256))
@@ -359,6 +360,8 @@ fn emit_voice(app: &AppHandle, status: OfflineVoiceStatusDto) -> Result<OfflineV
 }
 tauri_rt_cmd!(pub get_offline_voice_status() -> OfflineVoiceStatusDto, |rt| Ok(rt.supertonic_voice.status()));
 #[tauri::command] pub async fn download_offline_voice(app: AppHandle, runtime: tauri::State<'_, Arc<CloakRuntime>>) -> Result<OfflineVoiceStatusDto, AppError> {
+    let cfg = runtime.door_state.config();
+    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Offline voice download").map_err(AppError::SecurityProfileBlocked)?;
     let (voice, emit_app) = (Arc::clone(&runtime.supertonic_voice), app.clone());
     emit_voice(&app, voice.download(move |p| { let _ = emit_app.emit(EVENT_VOICE_DOWNLOAD_PROGRESS, p); }).await.map_err(AppError::Model)?)
 }

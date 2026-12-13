@@ -30,6 +30,8 @@ struct OrbioPane: View {
     ]
     private var parsedMaxTokens: UInt32? { let t = maxTokensText.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : UInt32(t) }
     private var maxTokensInvalid: Bool { let t = maxTokensText.trimmingCharacters(in: .whitespacesAndNewlines); if t.isEmpty { return false }; guard let v = UInt32(t) else { return true }; return v == 0 || v > 262_144 }
+    private var torBlocked: Bool { settings.orbioTor && supervisor.torSocket == nil }
+    private var isBusy: Bool { orbio.busyMessage != nil }
 
     var body: some View {
         let conn = orbio.status?.connection
@@ -72,9 +74,9 @@ struct OrbioPane: View {
                             Spacer(minLength: 0)
                         }
                         TMFlowLayout(spacing: 8) {
-                            Button("Refresh Balance") { orbio.refreshBalance() }.controlSize(.small)
-                            Button("Disconnect Locally") { orbio.disconnectLocal() }.controlSize(.small)
-                            Button("Revoke Upstream…", role: .destructive) { confirmingRevoke = true }.controlSize(.small)
+                            Button("Refresh Balance") { orbio.refreshBalance() }.controlSize(.small).disabled(isBusy || torBlocked)
+                            Button("Disconnect Locally") { orbio.disconnectLocal() }.controlSize(.small).disabled(isBusy)
+                            Button("Revoke Upstream…", role: .destructive) { confirmingRevoke = true }.controlSize(.small).disabled(isBusy || torBlocked)
                         }
                     }
                 } else {
@@ -98,9 +100,9 @@ struct OrbioPane: View {
                             }
                         }
                         TMFlowLayout(spacing: 6) {
-                            if !allScopes.contains("tools") { Button("+ Tools") { orbio.startOAuth(extraScopes: ["tools"]) }.controlSize(.mini) }
-                            if !allScopes.contains("social") { Button("+ Social") { orbio.startOAuth(extraScopes: ["tools", "social"]) }.controlSize(.mini) }
-                            if !allScopes.contains("infra") { Button("+ Infra") { orbio.startOAuth(extraScopes: ["tools", "infra"]) }.controlSize(.mini) }
+                            if !allScopes.contains("tools") { Button("+ Tools") { orbio.startOAuth(extraScopes: ["tools"]) }.controlSize(.mini).disabled(isBusy) }
+                            if !allScopes.contains("social") { Button("+ Social") { orbio.startOAuth(extraScopes: ["tools", "social"]) }.controlSize(.mini).disabled(isBusy) }
+                            if !allScopes.contains("infra") { Button("+ Infra") { orbio.startOAuth(extraScopes: ["tools", "infra"]) }.controlSize(.mini).disabled(isBusy) }
                         }
                     }
                 }
@@ -147,12 +149,12 @@ struct OrbioPane: View {
         }
         .onAppear {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            if !BreakUIStore.shared.isActive { orbio.refreshStatus() }
+            if !BreakUIStore.shared.isActive { orbio.refreshStatusAsync() }
             #else
-            orbio.refreshStatus()
+            orbio.refreshStatusAsync()
             #endif
         }
-        .onChange(of: settings.securityProfile) { _, _ in orbio.refreshStatus() }
+        .onChange(of: settings.securityProfile) { _, _ in orbio.refreshStatusAsync() }
         .sheet(item: $inspectingReceipt) { receipt in OrbioReceiptSheet(receipt: receipt) { inspectingReceipt = nil } }
         .alert("Revoke Orbio access upstream?", isPresented: $confirmingRevoke) {
             Button("Revoke & Disconnect", role: .destructive) { orbio.revokeUpstream() }; Button("Cancel", role: .cancel) {}
@@ -169,9 +171,9 @@ struct OrbioPane: View {
             if let prov = servingProviders.first(where: { $0.id == selectedProvider }) { Text(prov.note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             let modelField = TextField("Model ID", text: $selectedModel, prompt: Text("Model ID")).labelsHidden().textFieldStyle(.roundedBorder)
             let modelActions = HStack(spacing: 6) {
-                Button("Fetch Models") { orbio.refreshPrivateModels() }.controlSize(.small).fixedSize()
-                Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady)
-                    .tip(workerReady ? "Verify remote enclave attestation via zero-network worker." : "Orbio zero-network runtime is missing.")
+                Button("Fetch Models") { orbio.refreshPrivateModels() }.controlSize(.small).fixedSize().disabled(isBusy || torBlocked)
+                Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(isBusy || torBlocked || !orbio.isConnected || !workerReady)
+                    .tip(torBlocked ? "Start Tor or disable Orbio Tor routing first." : (workerReady ? "Verify remote enclave attestation via zero-network worker." : "Orbio zero-network runtime is missing."))
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { Text("Model ID").fixedSize(); modelField.frame(minWidth: 140); modelActions }
@@ -187,7 +189,7 @@ struct OrbioPane: View {
                 TextField("Max tokens", text: $maxTokensText, prompt: Text("Max tokens")).labelsHidden().frame(width: 76).textFieldStyle(.roundedBorder).monospacedDigit()
                 if orbio.activeOperationId != nil { Button("Cancel") { orbio.cancelActiveOperation() }.controlSize(.small).fixedSize() }
                 Button("Send Private Text") { orbio.runPrivateText(provider: selectedProvider, model: selectedModel, prompt: promptText, maxTokens: parsedMaxTokens) }
-                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || orbio.busyMessage != nil)
+                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady || torBlocked || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || isBusy)
                     .tip(workerReady ? "Send attested E2EE private text." : "Orbio zero-network runtime is missing.")
             }
             ViewThatFits(in: .horizontal) {
@@ -222,7 +224,7 @@ struct OrbioPane: View {
             HStack {
                 let total = orbio.gatewayModels.count
                 Text("Live catalog: \(total.formatted()) \(total == 1 ? "model" : "models") loaded").font(.callout).monospacedDigit()
-                Spacer(); Button("Refresh Catalog") { gatewayShown = pageStep; orbio.refreshGatewayModels() }.controlSize(.small)
+                Spacer(); Button("Refresh Catalog") { gatewayShown = pageStep; orbio.refreshGatewayModels() }.controlSize(.small).disabled(isBusy || torBlocked)
             }
             if !orbio.gatewayModels.isEmpty {
                 TextField("Filter models…", text: $gatewayQuery, prompt: Text("Filter models…")).labelsHidden().textFieldStyle(.roundedBorder).onChange(of: gatewayQuery) { _, _ in gatewayShown = pageStep }
@@ -245,7 +247,7 @@ struct OrbioPane: View {
         let selectedTool = orbio.tools.first(where: { $0.name == selectedToolName })
         Section("Orbio Hosted Tools & MCP (Outside Enclave)") {
             Text("External tools receive plaintext inputs outside the confidential enclave. Publishing tools (`social.post`, `social.post.delete`) require the `social` scope plus explicit confirmation.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small) }
+            HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small).disabled(isBusy || torBlocked) }
             if !orbio.tools.isEmpty {
                 cappedPicker("Available tools", items: orbio.tools, limit: 200, selection: $selectedToolName, tag: \.name, overflowNoun: "tools")
                 if let desc = selectedTool?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -253,7 +255,7 @@ struct OrbioPane: View {
             TextEditor(text: $toolArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             HStack {
                 Toggle("Confirm public publish (required for social.*)", isOn: $toolPublishConfirmed).font(.caption); Spacer()
-                Button("Run Tool") { orbio.invokeTool(name: selectedToolName, argsJSON: toolArgsJSON, publishConfirmed: toolPublishConfirmed) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || orbio.busyMessage != nil)
+                Button("Run Tool") { orbio.invokeTool(name: selectedToolName, argsJSON: toolArgsJSON, publishConfirmed: toolPublishConfirmed) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked)
             }
             if let out = orbio.lastToolOutput { ScrollView { Text(out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
@@ -263,7 +265,7 @@ struct OrbioPane: View {
         let selectedInfra = orbio.infraTools.first(where: { $0.name == selectedInfraName })
         Section("Orbio Managed Agent Infrastructure (`infra` scope)") {
             Text("Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key in Cloak's operation journal before dispatch and are never auto-replayed on lost responses.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected) }
+            HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked) }
             if !orbio.infraTools.isEmpty {
                 cappedPicker("Infra operations", items: orbio.infraTools, limit: 200, selection: $selectedInfraName, tag: \.name, label: { "\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")" }, overflowNoun: "operations")
                 if let desc = selectedInfra?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -272,7 +274,7 @@ struct OrbioPane: View {
             TextEditor(text: $infraArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             Toggle("I acknowledge funded workspaces may be deleted upon expiry.", isOn: $infraExpiryAccepted).font(.caption)
             Toggle("I acknowledge local cancel does not stop remote resources.", isOn: $infraNonAbortableAccepted).font(.caption)
-            HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || orbio.busyMessage != nil || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.") }
+            HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(torBlocked ? "Start Tor or disable Orbio Tor routing first." : (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.")) }
             if let out = orbio.lastInfraOutput { ScrollView { Text(out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
     }

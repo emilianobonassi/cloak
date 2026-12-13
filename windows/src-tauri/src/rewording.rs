@@ -92,7 +92,7 @@ impl CloakRuntime {
         let weights = tokio::task::spawn_blocking(move || verify_rewording_model(&dir, &spec)).await.inspect_err(|e| fail(e)).ok()?.inspect_err(|e| fail(e)).ok()?;
         let worker = pins::checked(pins::WORKER, locate_llama_server()).await.inspect_err(|e| fail(e)).ok()?;
         let mut cfg = ManagedLlamaConfig::new(&pin.name, &pin.label, weights);
-        cfg.binary_override = Some(crate::maybe_wrap_llama_with_bwrap(&worker, &models_dir));
+        cfg.binary_override = Some(crate::maybe_wrap_llama_with_bwrap(&worker, &models_dir, &cfg.weights_path));
         cfg.ctx_size = pin.context_tokens; cfg.startup_timeout = startup;
         cfg.sleep_idle = self.door_state.config().free_memory.after();
         cfg.chat_template = Some(ChatTemplate { file: pin.dir(&models_dir).join("chat_template.jinja"), kwargs: pin.chat_template_kwargs });

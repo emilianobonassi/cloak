@@ -607,7 +607,6 @@ impl OrbioOAuthManager {
             .map(str::to_string)
             .ok_or_else(|| OrbioError::OAuthFailed("RFC 7591 response missing client_id".into()))
     }
-
     /// Binds `127.0.0.1:17659` synchronously BEFORE launching the user's browser so fast redirects
     /// never race ahead of listener setup.
     pub async fn bind_loopback_callback() -> Result<TcpListener, OrbioError> {
@@ -684,15 +683,6 @@ impl OrbioOAuthManager {
                 _ => Err(OrbioError::OAuthFailed("Callback missing code or state parameters.".into())),
             };
         }
-    }
-
-    /// Listens on `127.0.0.1:17659` (`http://localhost:17659/oauth/orbio/callback`) for desktop
-    /// loopback OAuth callbacks on Windows/Linux (or macOS fallback), returning `(code, state, iss)`.
-    pub async fn await_loopback_callback(
-        timeout: Duration,
-    ) -> Result<(String, String, Option<String>), OrbioError> {
-        let listener = Self::bind_loopback_callback().await?;
-        Self::await_loopback_callback_on(listener, timeout).await
     }
 }
 

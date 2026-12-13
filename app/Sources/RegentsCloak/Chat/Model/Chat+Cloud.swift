@@ -55,7 +55,7 @@ extension Chat {
             } else if activePay == .phala {
                 (settings.tokenTor ? "Tor" : "Direct HTTPS") + " · hardware-checked Phala gateway"
             } else if activePay.isCompat {
-                (tokenUsesTor(for: conversation) ? "Tor · " : "Direct HTTPS · ") + activePay.title
+                ((activePay == .primeInference ? settings.primeTor : tokenUsesTor(for: conversation)) ? "Tor · " : "Direct HTTPS · ") + activePay.title
             } else {
                 (settings.tokenTor ? "Tor · Boundless" : "Direct HTTPS · Boundless")
                     + (settings.boundlessAttribution ? " · User-Agent: Cloak" : "")

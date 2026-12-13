@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -183,7 +182,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid device", 400)
 			return
 		}
-		if s.pending != nil && now.Before(s.pending.Until) && auth(r, s.pending.InviteHash) && s.pending.Hash == digest(pair.Token) {
+		tokHash := digest(pair.Token)
+		if s.pending != nil && now.Before(s.pending.Until) && auth(r, s.pending.InviteHash) &&
+			subtle.ConstantTimeCompare([]byte(s.pending.Hash), []byte(tokHash)) == 1 {
 			s.replyPendingAccepted(w)
 			return
 		}
@@ -191,8 +192,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invitation unavailable", 401)
 			return
 		}
+		if db.hasDeviceHash(tokHash) {
+			http.Error(w, "device token already paired", 409)
+			return
+		}
 		s.pending = &pending{
-			device:     device{Name: pair.Name, Hash: digest(pair.Token), PublicKey: strings.TrimSpace(pair.PublicKey), DeviceKind: kind, Capabilities: caps},
+			device:     device{Name: pair.Name, Hash: tokHash, PublicKey: strings.TrimSpace(pair.PublicKey), DeviceKind: kind, Capabilities: caps},
 			InviteHash: s.inviteHash,
 			Until:      s.until,
 		}
@@ -258,12 +263,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 409)
 			return
 		}
-		seen := maps.Clone(db.Seen)
-		if seen == nil {
-			seen = map[string]string{}
-		}
-		seen[id] = hash
-		db.Seen = seen
+		db.recordSeen(id, hash)
 		err = s.store.save(db)
 	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/transfers/"):
 		id := strings.TrimPrefix(r.URL.Path, "/v1/transfers/")
@@ -344,7 +344,7 @@ func (s *server) control(c command) (any, error) {
 		if c.Text == "" {
 			return map[string]bool{"ok": true}, nil
 		}
-		timer := time.NewTimer(15 * time.Second)
+		timer := time.NewTimer(500 * time.Millisecond)
 		defer timer.Stop()
 		select {
 		case <-closed:
@@ -443,7 +443,7 @@ func (s *server) control(c command) (any, error) {
 		}
 		return st, nil
 	case "approve":
-		if s.pending == nil || now.After(s.pending.Until) || s.pending.Hash != c.ID {
+		if s.pending == nil || !now.Before(s.pending.Until) || s.pending.Hash != c.ID {
 			return nil, errors.New("pairing request expired or changed")
 		}
 		next := db

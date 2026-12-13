@@ -6,7 +6,7 @@ use std::{
 };
 
 use cloak_core::{
-    SecurityProfile, WalletKind, WalletSigningKey,
+    PaymentNetworkId, SecurityProfile, WalletKind, WalletSigningKey,
     opengradient::{
         OpenGradientError,
         service::{OpenGradientDispatchCtx, OpenGradientService},
@@ -51,6 +51,31 @@ pub(crate) fn opengradient_wallet(
         .map(|(a, k)| (a.to_string(), WalletSigningKey::new(k.to_string()))))
 }
 
+fn resolve_via_tor(cfg_tor: bool, p: &Value) -> Result<bool, AppError> {
+    let req = p.get("viaTor").and_then(Value::as_bool);
+    if cfg_tor && req == Some(false) {
+        return Err(AppError::SecurityProfileBlocked("Tor routing is enabled for cloud requests; refusing to downgrade to Direct HTTPS.".into()));
+    }
+    Ok(req.unwrap_or(cfg_tor))
+}
+
+fn parse_callback_port(p: &Value) -> Result<u16, AppError> {
+    match p.get("callbackPort") {
+        None | Some(Value::Null) => Ok(17661),
+        Some(v) => v.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&n| n > 0)
+            .ok_or_else(|| AppError::InvalidInput("callbackPort must be an integer between 1 and 65535.".into())),
+    }
+}
+
+fn validate_opg_cap(raw: &str) -> Result<&str, AppError> {
+    let t = raw.trim();
+    let v: f64 = t.parse().unwrap_or(f64::NAN);
+    if t.is_empty() || !v.is_finite() || v <= 0.0 || v > 1_000_000.0 {
+        return Err(AppError::InvalidInput("opgCap must be greater than 0 and at most 1,000,000 OPG.".into()));
+    }
+    Ok(t)
+}
+
 fn og_val<T: serde::Serialize>(v: T) -> Result<Value, AppError> {
     Ok(serde_json::to_value(v).unwrap_or_default())
 }
@@ -66,13 +91,15 @@ pub async fn opengradient_action(
     let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
     let cfg = rt.door_state.config();
     let profile = cfg.security_profile();
-    // Authoritative host config only (`allow_param_via_tor = false`): WebView params cannot override Tor.
-    let via_tor = cfg.firewall_snapshot.token_tor;
+    let via_tor = resolve_via_tor(cfg.firewall_snapshot.token_tor, &params)?;
     let svc = opengradient_service(&rt);
     let wallet_addr = lock_state(&rt.credentials)?
         .wallet_address_for_kind(WalletKind::OpenGradient)
         .map(str::to_string);
 
+    if matches!(action.as_str(), "start_cli_auth" | "list_active_tees" | "opg_status" | "opg_approve_permit2" | "doctor" | "run_private_chat" | "run_verified_chat") {
+        crate::require_clearnet_session(&cfg, "OpenGradient")?;
+    }
     match action.as_str() {
         "set_api_key" => {
             svc.set_api_key(str_opt("apiKey").map(str::to_string)).map_err(map_og_err)?;
@@ -89,14 +116,16 @@ pub async fn opengradient_action(
             if profile != SecurityProfile::PrivateCloud {
                 return Err(AppError::SecurityProfileBlocked(profile.refusal_message("OpenGradient")));
             }
-            let port = params.get("callbackPort").and_then(Value::as_u64).unwrap_or(17661) as u16;
+            let port = parse_callback_port(&params)?;
             let prev = cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(prev) = prev {
                 prev.abort();
                 tokio::task::yield_now().await;
             }
-            let (listener, bound_port, auth_url) =
-                OpenGradientService::bind_cli_auth_listener(port).await.map_err(AppError::Runtime)?;
+            let (listener, bound_port, auth_url) = OpenGradientService::bind_cli_auth_listener(port).await.map_err(AppError::Runtime)?;
+            if !auth_url.starts_with("https://") {
+                return Err(AppError::InvalidInput("Refusing non-HTTPS OpenGradient authorization URL.".into()));
+            }
             let (svc_bg, app_bg, rt_bg) = (Arc::clone(&svc), app.clone(), Arc::clone(&rt));
             let handle = tokio::spawn(async move {
                 if matches!(
@@ -111,7 +140,10 @@ pub async fn opengradient_action(
                 }
             });
             *cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-            let _ = app.opener().open_url(&auth_url, None::<&str>);
+            if let Err(err) = app.opener().open_url(&auth_url, None::<&str>) {
+                if let Some(h) = cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()).take() { h.abort(); }
+                return Err(AppError::Runtime(format!("Failed to open browser for OpenGradient sign-in: {err}")));
+            }
             Ok(json!({ "authUrl": auth_url, "callbackPort": bound_port }))
         }
         "ingest_cli_auth" => {
@@ -138,6 +170,10 @@ pub async fn opengradient_action(
             if needs_key {
                 funds::ensure_wallet_terms(&cfg)?;
             }
+            if other == "opg_approve_permit2" {
+                funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+                validate_opg_cap(str_opt("opgCap").unwrap_or("5.0"))?;
+            }
             let wallet_pair = if needs_key { opengradient_wallet(&rt)? } else { None };
             let effective_addr = wallet_pair.as_ref().map(|(a, _)| a.as_str()).or(wallet_addr.as_deref());
             let effective_key = wallet_pair.as_ref().map(|(_, k)| k.as_str());
@@ -154,5 +190,18 @@ pub async fn opengradient_action(
                 .map_err(map_og_err)?
                 .ok_or_else(|| AppError::InvalidInput(format!("Unknown opengradient action '{other}'")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opengradient_ipc_guards_reject_tor_downgrade_bad_port_and_bad_cap() {
+        assert!(matches!(resolve_via_tor(true, &json!({ "viaTor": false })), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(resolve_via_tor(true, &json!({})).unwrap());
+        assert_eq!(parse_callback_port(&json!({})).unwrap(), 17661);
+        assert!(parse_callback_port(&json!({ "callbackPort": 0 })).is_err() && parse_callback_port(&json!({ "callbackPort": 70000 })).is_err());
+        assert!(validate_opg_cap("0").is_err() && validate_opg_cap("-1").is_err() && validate_opg_cap("1000001").is_err() && validate_opg_cap("5.0").is_ok());
     }
 }

@@ -38,8 +38,6 @@ struct WorkspaceGroundedResult: Sendable, Equatable {
     let modelLabel: String
     let usedAgentSelection: Bool
 
-    var citedHits: [LocalFolderRAGHit] { citedSources.map(\.hit) }
-    var checkedHits: [LocalFolderRAGHit] { checkedSources.map(\.hit) }
     var displaySources: [WorkspaceCitedSource] { citedSources.isEmpty ? checkedSources : citedSources }
     var formattedWithCitations: String {
         guard !displaySources.isEmpty else { return answer }

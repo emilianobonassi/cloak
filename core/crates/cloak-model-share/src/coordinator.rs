@@ -729,10 +729,6 @@ impl ModelDistributionCoordinator {
         Ok(snap)
     }
 
-    pub fn pause_job(&mut self, job_id: &str) -> Result<TransferJobRecord, CoordinatorError> {
-        self.stop_job(job_id, TransferJobPhase::Paused, true, "job_paused", "Paused transfer; resumable staging preserved")
-    }
-
     /// Cancels an install job while retaining staging by default and NEVER touching prior committed installs (`LIFE-02`).
     pub fn cancel_job(&mut self, job_id: &str) -> Result<TransferJobRecord, CoordinatorError> {
         self.stop_job(job_id, TransferJobPhase::Cancelled, false, "job_cancelled", "Cancelled transfer; staging retained until explicit discard")

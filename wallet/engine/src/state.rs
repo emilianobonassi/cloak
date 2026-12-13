@@ -131,24 +131,22 @@ pub(crate) mod csw2 {
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".tmp");
         let tmp_path = PathBuf::from(tmp);
+        let _ = fs::remove_file(&tmp_path);
         {
             let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             opts.mode(0o600);
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|_| Failure::internal(place))?;
-            file.write_all(sealed)
-                .map_err(|_| Failure::internal(place))?;
+            let mut file = opts.open(&tmp_path).map_err(|_| Failure::internal(place))?;
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| Failure::internal(place))?;
+            file.write_all(sealed).map_err(|_| Failure::internal(place))?;
             file.sync_all().map_err(|_| Failure::internal(place))?;
         }
         fs::rename(&tmp_path, path).map_err(|_| Failure::internal(place))?;
         #[cfg(unix)]
         if let Some(parent) = path.parent() {
-            File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| Failure::internal(place))?;
+            File::open(parent).and_then(|dir| dir.sync_all()).map_err(|_| Failure::internal(place))?;
         }
         Ok(())
     }

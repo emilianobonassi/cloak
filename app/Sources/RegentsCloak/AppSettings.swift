@@ -63,6 +63,7 @@ final class AppSettings {
     private static let veniceUncertainTopUpKey = "veniceUncertainTopUp"
     private static let surplusUncertainPaymentKey = "surplusUncertainPayment"
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var projectProfilesCache: (Data, [ProjectProfile])?
     @ObservationIgnored private var decodedCache: [String: Any?] = [:]
     init(_ defaults: UserDefaults) { self.defaults = defaults }
     // MARK: - Typed UserDefaults Helpers
@@ -161,6 +162,9 @@ final class AppSettings {
     var doorPaused: Bool { get { read(\.doorPaused, Self.doorPaused(in:)) } set { write(\.doorPaused, .doorPaused, newValue) } }
     nonisolated static func doorPaused(in defaults: UserDefaults) -> Bool { defaults.object(forKey: Key.doorPaused.rawValue) as? Bool ?? Places.isWalletPreview }
     nonisolated static func doorRouteRefusal(for route: Door.MacRoute, in defaults: UserDefaults) -> String? {
+        if route != .local, offlineSessionEnforced(in: defaults) {
+            return "Strict Offline Session is active — only Local models are allowed until you end the offline session."
+        }
         let profile = securityProfile(in: defaults)
         return switch route {
         case .local: nil
@@ -227,7 +231,7 @@ final class AppSettings {
     var deviceLabel: String { get { string(\.deviceLabel, .deviceLabel) } set { write(\.deviceLabel, .deviceLabel, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) } }
     var effectiveDeviceLabel: String { deviceLabel.isEmpty ? (Host.current().localizedName ?? "Cloak on Mac") : deviceLabel }
     var remoteControlEnabled: Bool { get { bool(\.remoteControlEnabled, .remoteControlEnabled, default: true) } set { write(\.remoteControlEnabled, .remoteControlEnabled, newValue) } }
-    var effectiveRemoteControlEnabled: Bool { securityProfile != .localOnly && remoteControlEnabled }
+    var effectiveRemoteControlEnabled: Bool { securityProfile != .localOnly && !offlineSessionEnforced && remoteControlEnabled }
     var appIconStyle: CloakAppIconStyle { get { raw(\.appIconStyle, .appIconStyle, default: .dynamic) } set { write(\.appIconStyle, .appIconStyle, newValue.rawValue); CloakAppIconRenderer.apply(style: newValue) } }
     var appIconVisibility: AppIconVisibility { get { raw(\.appIconVisibility, .appIconVisibility, default: .dockAndMenuBar) } set { write(\.appIconVisibility, .appIconVisibility, newValue.rawValue); AppWindow.applyPresentationPreferences(settings: self) } }
     var colorSchemePreference: ColorSchemePreference { get { raw(\.colorSchemePreference, .colorSchemePreference, default: .auto) } set { write(\.colorSchemePreference, .colorSchemePreference, newValue.rawValue); AppWindow.applyPresentationPreferences(settings: self) } }
@@ -285,9 +289,10 @@ final class AppSettings {
         set { write(\.persistEncryptedKVCache, .persistEncryptedKVCache, newValue) }
     }
     var offlineSessionEnforced: Bool {
-        get { bool(\.offlineSessionEnforced, .offlineSessionEnforced, default: false) }
-        set { write(\.offlineSessionEnforced, .offlineSessionEnforced, newValue) }
+        get { read(\.offlineSessionEnforced, Self.offlineSessionEnforced(in:)) }
+        set { write(\.offlineSessionEnforced, .offlineSessionEnforced, newValue); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil) }
     }
+    nonisolated static func offlineSessionEnforced(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: Key.offlineSessionEnforced.rawValue) }
     var lastChat: (id: UUID, at: Date)? {
         get {
             access(keyPath: \.lastChat)
@@ -457,8 +462,14 @@ final class AppSettings {
     }
     // MARK: - Saved Project Profiles
     var projectProfiles: [ProjectProfile] {
-        get { read(\.projectProfiles, Self.projectProfiles(in:)) }
-        set { withMutation(keyPath: \.projectProfiles) { if let d = try? JSONEncoder().encode(newValue) { defaults.set(d, forKey: Key.projectProfiles.rawValue) } } }
+        get {
+            access(keyPath: \.projectProfiles)
+            guard let data = defaults.data(forKey: Key.projectProfiles.rawValue) else { projectProfilesCache = nil; return [] }
+            if let cached = projectProfilesCache, cached.0 == data { return cached.1 }
+            let decoded = (try? JSONDecoder().decode([ProjectProfile].self, from: data)) ?? []
+            projectProfilesCache = (data, decoded); return decoded
+        }
+        set { withMutation(keyPath: \.projectProfiles) { if let d = try? JSONEncoder().encode(newValue) { defaults.set(d, forKey: Key.projectProfiles.rawValue); projectProfilesCache = (d, newValue) } } }
     }
     nonisolated static func projectProfiles(in defaults: UserDefaults) -> [ProjectProfile] {
         defaults.data(forKey: Key.projectProfiles.rawValue).flatMap { try? JSONDecoder().decode([ProjectProfile].self, from: $0) } ?? []
@@ -588,7 +599,7 @@ final class AppSettings {
     var spendDailyLimitUSD: String { get { string(\.spendDailyLimitUSD, .spendDailyLimitUSD, default: "5.00") } set { write(\.spendDailyLimitUSD, .spendDailyLimitUSD, newValue) } }
     var spendMonthlyLimitUSD: String { get { string(\.spendMonthlyLimitUSD, .spendMonthlyLimitUSD, default: "50.00") } set { write(\.spendMonthlyLimitUSD, .spendMonthlyLimitUSD, newValue) } }
     var smartAutoFailover: Bool { get { read(\.smartAutoFailover, Self.smartAutoFailover(in:)) } set { write(\.smartAutoFailover, .smartAutoFailover, newValue) } }
-    nonisolated static func smartAutoFailover(in defaults: UserDefaults) -> Bool { securityProfile(in: defaults) == .privateCloud && defaults.bool(forKey: Key.smartAutoFailover.rawValue) }
+    nonisolated static func smartAutoFailover(in defaults: UserDefaults) -> Bool { securityProfile(in: defaults) == .privateCloud && !offlineSessionEnforced(in: defaults) && defaults.bool(forKey: Key.smartAutoFailover.rawValue) }
     var spendPerCallLimitUSD: String { get { string(\.spendPerCallLimitUSD, .spendPerCallLimitUSD, default: "0.50") } set { write(\.spendPerCallLimitUSD, .spendPerCallLimitUSD, newValue) } }
     var spendAllowedNetworks: Set<PaymentNetwork.ID> {
         get { read(\.spendAllowedNetworks, Self.spendAllowedNetworks(in:)) }

@@ -106,142 +106,69 @@ struct Stage {
     config_logs: Arc<Mutex<Vec<Value>>>,
 }
 
+fn new_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+fn dead_port() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+}
+
+fn exchange_on(rt: &tokio::runtime::Runtime, network: &Network, request: Value) -> Exchanged {
+    let (sender, host) = UnixStream::pair().unwrap();
+    std::thread::scope(|scope| {
+        let served = scope.spawn(|| serve(rt, network, sender).unwrap());
+        let mut frames = Frames::new(host);
+        assert_eq!(frames.read().unwrap().unwrap().0, b'Y');
+        frames.write(b'R', &serde_json::to_vec(&request).unwrap()).unwrap();
+        let (mut kept, mut head, mut body) = (vec![], None, vec![]);
+        loop {
+            let (kind, payload) = frames.read().unwrap().unwrap();
+            match kind {
+                b'S' => { kept.push(serde_json::from_slice(&payload).unwrap()); frames.write(b'K', &[]).unwrap(); }
+                b'L' => { assert!(head.is_none(), "a second head"); head = Some(serde_json::from_slice(&payload).unwrap()); }
+                b'P' => { assert!(head.is_some(), "a piece before the head"); body.extend(payload); }
+                b'A' => return Exchanged { reply: serde_json::from_slice(&payload).unwrap(), kept, head, body, logged: served.join().unwrap() },
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+    })
+}
+
 impl Stage {
     fn new(status: u16, body: Value, balance: u128) -> Self {
-        let stand_ins = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let seen = Seen {
-            connections: Default::default(),
-            requests: Default::default(),
-            rpc: Default::default(),
-            venice: Default::default(),
-            cut: Default::default(),
-        };
-        let channel = Arc::new(Mutex::new(0));
-        let config_commitment = Arc::new(Mutex::new(format!("0x{}", "00".repeat(32))));
-        let config_logs = Arc::new(Mutex::new(Vec::new()));
+        let stand_ins = new_rt();
+        let seen = Seen { connections: Default::default(), requests: Default::default(), rpc: Default::default(), venice: Default::default(), cut: Default::default() };
+        let (channel, config_commitment, config_logs) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(format!("0x{}", "00".repeat(32)))), Arc::new(Mutex::new(Vec::new())));
         let tor = stand_ins.block_on(async {
             let provider = Router::new()
-                .route(
-                    "/mpp/setup",
-                    get(|| async { format!("Tempo mainnet, chain 4217, pays in USDC.e {USDC}") }),
-                )
-                .route(
-                    "/mpp/v1/models",
-                    get(|| async {
-                        Json(json!({ "data": [
-                            { "id": "cheap", "pricing": { "input": 0.1, "output": 0.2 } },
-                            { "id": "unpriced" },
-                        ] }))
-                    }),
-                )
+                .route("/mpp/setup", get(|| async { format!("Tempo mainnet, chain 4217, pays in USDC.e {USDC}") }))
+                .route("/mpp/v1/models", get(|| async { Json(json!({ "data": [{ "id": "cheap", "pricing": { "input": 0.1, "output": 0.2 } }, { "id": "unpriced" }] })) }))
                 .route("/mpp/v1/chat/completions", post(chat))
-                .with_state(Provider {
-                    seen: seen.clone(),
-                    status,
-                    body,
-                });
-            let rpc = Router::new().route("/", post(rpc)).with_state(Chain {
-                seen: seen.clone(),
-                balance,
-                channel: channel.clone(),
-                config_commitment: config_commitment.clone(),
-                config_logs: config_logs.clone(),
-            });
-            let rpc = listen(rpc).await;
+                .with_state(Provider { seen: seen.clone(), status, body });
+            let rpc = listen(Router::new().route("/", post(rpc)).with_state(Chain { seen: seen.clone(), balance, channel: channel.clone(), config_commitment: config_commitment.clone(), config_logs: config_logs.clone() })).await;
             let venice_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let venice_address = venice_listener.local_addr().unwrap();
             tokio::spawn(venice(venice_listener, seen.clone()));
-            let routes = HashMap::from([
-                (PROVIDER.to_owned(), listen(provider).await),
-                (RPC.to_owned(), rpc),
-                (BASE.to_owned(), rpc),
-                (VENICE.to_owned(), venice_address),
-            ]);
+            let routes = HashMap::from([(PROVIDER.to_owned(), listen(provider).await), (RPC.to_owned(), rpc), (BASE.to_owned(), rpc), (VENICE.to_owned(), venice_address)]);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let tor = listener.local_addr().unwrap();
             tokio::spawn(socks(listener, routes, seen.clone()));
             tor
         });
-        let sender = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let network = Network {
-            provider: format!("http://{PROVIDER}/mpp"),
-            rpc: format!("http://{RPC}/"),
-            venice: format!("http://{VENICE}"),
-            surplus: format!("http://{VENICE}"),
-            base: format!("http://{BASE}/"),
-            tor: Some(tor),
-        };
-        Self {
-            _stand_ins: stand_ins,
-            sender,
-            network,
-            seen,
-            channel,
-            config_commitment,
-            config_logs,
-        }
+        let sender = new_rt();
+        let network = Network { provider: format!("http://{PROVIDER}/mpp"), rpc: format!("http://{RPC}/"), venice: format!("http://{VENICE}"), surplus: format!("http://{VENICE}"), base: format!("http://{BASE}/"), tor: Some(tor) };
+        Self { _stand_ins: stand_ins, sender, network, seen, channel, config_commitment, config_logs }
     }
 
-    /// One request as the host makes it: waits for the turn, sends it, keeps
-    /// each deposit reported, and returns the answer and what was kept.
     fn ask(&self, request: Value) -> (Value, Vec<Value>) {
         let exchanged = self.exchange(request);
         assert!(exchanged.head.is_none() && exchanged.body.is_empty());
         (exchanged.reply, exchanged.kept)
     }
 
-    /// As `ask`, also taking a Venice answer's head and body as they come.
-    fn exchange(&self, request: Value) -> Exchanged {
-        let (sender, host) = UnixStream::pair().unwrap();
-        std::thread::scope(|scope| {
-            let served = scope.spawn(|| serve(&self.sender, &self.network, sender).unwrap());
-            let mut frames = Frames::new(host);
-            assert_eq!(frames.read().unwrap().unwrap().0, b'Y');
-            frames
-                .write(b'R', &serde_json::to_vec(&request).unwrap())
-                .unwrap();
-            let (mut kept, mut head, mut body) = (vec![], None, vec![]);
-            loop {
-                let (kind, payload) = frames.read().unwrap().unwrap();
-                match kind {
-                    b'S' => {
-                        kept.push(serde_json::from_slice(&payload).unwrap());
-                        frames.write(b'K', &[]).unwrap();
-                    }
-                    b'L' => {
-                        assert!(head.is_none(), "a second head");
-                        head = Some(serde_json::from_slice(&payload).unwrap());
-                    }
-                    b'P' => {
-                        assert!(head.is_some(), "a piece before the head");
-                        body.extend(payload);
-                    }
-                    b'A' => {
-                        return Exchanged {
-                            reply: serde_json::from_slice(&payload).unwrap(),
-                            kept,
-                            head,
-                            body,
-                            logged: served.join().unwrap(),
-                        };
-                    }
-                    other => panic!("unexpected frame {other}"),
-                }
-            }
-        })
-    }
-
-    fn connections(&self) -> Vec<Connection> {
-        self.seen.connections.lock().unwrap().clone()
-    }
+    fn exchange(&self, request: Value) -> Exchanged { exchange_on(&self.sender, &self.network, request) }
+    fn connections(&self) -> Vec<Connection> { self.seen.connections.lock().unwrap().clone() }
 }
 
 /// What one request brought the host.
@@ -736,17 +663,10 @@ fn each_way_a_send_stops_has_its_code() {
 #[test]
 fn a_tor_port_that_refuses_is_tor_down() {
     let mut stage = Stage::new(200, json!({}), 5_000_000);
-    stage.network.tor = Some(
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap(),
-    );
+    stage.network.tor = Some(dead_port());
     for request in [
         json!({ "op": "wallet", "address": "0x0000000000000000000000000000000000000001", "deposit": null }),
-        json!({ "op": "models" }),
-        send(&"ab".repeat(32), Value::Null),
-        send(&"ab".repeat(32), usable()),
+        json!({ "op": "models" }), send(&"ab".repeat(32), Value::Null), send(&"ab".repeat(32), usable()),
         venice_chat(&format!("http://{VENICE}/api/v1/chat/completions")),
         json!({ "op": "venice_funds", "address": "0x0000000000000000000000000000000000000001" }),
     ] {
@@ -833,124 +753,61 @@ fn venice_chat(url: &str) -> Value {
 /// nothing else leaves. Through the stand-ins, what reaches Venice is the
 /// Mac's body and headers and HTTP's own, and its answer comes back as it
 /// came.
-#[test]
-fn venice_requests_leave_for_venices_api_alone_with_its_header_names() {
-    let mut stage = Stage::new(200, json!({}), 0);
-    let live = Network {
-        tor: stage.network.tor,
-        ..Network::live()
-    };
-    let stood_in = std::mem::replace(&mut stage.network, live);
-    let good = venice_chat("https://api.venice.ai/api/v1/chat/completions");
-    let mut refused = vec![];
-    for url in [
-        "http://api.venice.ai/api/v1/chat/completions",
-        "https://api.venice.ai.example/api/v1/chat/completions",
-        "https://example.com/api/v1/chat/completions",
-        "https://api.venice.ai:8443/api/v1/chat/completions",
-        "https://cloak@api.venice.ai/api/v1/chat/completions",
-        "https://api.venice.ai./api/v1/chat/completions",
-        "https://api.venice.ai/api/v2/chat/completions",
-        "https://api.venice.ai/api/v1",
-        "https://api.venice.ai/api/v1/../v2/x",
-        "https://api.venice.ai/api/v1/%2e%2e/x",
-        "https://api.venice.ai/",
-        "api.venice.ai/api/v1/chat/completions",
-    ] {
-        let mut request = good.clone();
-        request["url"] = json!(url);
-        refused.push(request);
-    }
-    for (name, value) in [
-        ("cookie", "a=b"),
-        ("x-venice-version", "1"),
-        ("Authorization", "Bearer x"),
-        ("host", "example.com"),
-        (
-            "content-type",
-            "application/json\r\nx-forwarded-for: 1.2.3.4",
-        ),
-    ] {
-        let mut request = good.clone();
-        request["headers"][name] = json!(value);
-        refused.push(request);
-    }
-    for (field, value) in [
-        ("method", json!("PUT")),
-        ("method", json!("CONNECT")),
-        ("identity", json!("not-hex")),
-        ("identity", json!("ab".repeat(31))),
-    ] {
-        let mut request = good.clone();
-        request[field] = value;
-        refused.push(request);
-    }
+fn assert_refused_variants(stage: &Stage, good: &Value, urls: &[&str], headers: &[(&str, &str)], fields: &[(&str, Value)]) {
+    let mut refused = Vec::new();
+    for url in urls { let mut r = good.clone(); r["url"] = json!(url); refused.push(r); }
+    for &(name, value) in headers { let mut r = good.clone(); r["headers"][name] = json!(value); refused.push(r); }
+    for (field, value) in fields { let mut r = good.clone(); r[*field] = value.clone(); refused.push(r); }
     for request in refused {
         let exchanged = stage.exchange(request.clone());
         assert_eq!(exchanged.reply["stop"]["code"], "failed", "{request}");
         assert!(exchanged.head.is_none(), "{request}");
-        assert!(
-            stage.connections().is_empty(),
-            "{request}: {:?}",
-            stage.connections()
-        );
+        assert!(stage.connections().is_empty(), "{request}: {:?}", stage.connections());
     }
+}
 
-    // The SOCKS stand-in knows neither name, so each stops there.
+#[test]
+fn venice_requests_leave_for_venices_api_alone_with_its_header_names() {
+    let mut stage = Stage::new(200, json!({}), 0);
+    let tor = stage.network.tor;
+    let stood_in = std::mem::replace(&mut stage.network, Network { tor, ..Network::live() });
+    let good = venice_chat("https://api.venice.ai/api/v1/chat/completions");
+    assert_refused_variants(
+        &stage, &good,
+        &[
+            "http://api.venice.ai/api/v1/chat/completions", "https://api.venice.ai.example/api/v1/chat/completions",
+            "https://example.com/api/v1/chat/completions", "https://api.venice.ai:8443/api/v1/chat/completions",
+            "https://cloak@api.venice.ai/api/v1/chat/completions", "https://api.venice.ai./api/v1/chat/completions",
+            "https://api.venice.ai/api/v2/chat/completions", "https://api.venice.ai/api/v1",
+            "https://api.venice.ai/api/v1/../v2/x", "https://api.venice.ai/api/v1/%2e%2e/x",
+            "https://api.venice.ai/", "api.venice.ai/api/v1/chat/completions",
+        ],
+        &[("cookie", "a=b"), ("x-venice-version", "1"), ("Authorization", "Bearer x"), ("host", "example.com"), ("content-type", "application/json\r\nx-forwarded-for: 1.2.3.4")],
+        &[("method", json!("PUT")), ("method", json!("CONNECT")), ("identity", json!("not-hex")), ("identity", json!("ab".repeat(31)))],
+    );
+
     stage.exchange(good);
     stage.exchange(json!({ "op": "venice_funds", "address": TEST_ADDRESS }));
     let connections = stage.connections();
     assert_eq!(connections.len(), 5, "{connections:?}");
     let venice = &connections[0];
     assert!(venice.named && venice.host == "api.venice.ai" && venice.user == "ab".repeat(32));
-    let expected_base_hosts = [
-        "base.drpc.org",
-        "base.public.blockpi.network",
-        "1rpc.io",
-        "mainnet.base.org",
-    ];
-    for (base, expected_host) in connections[1..].iter().zip(expected_base_hosts) {
-        assert!(
-            base.named
-                && base.host == expected_host
-                && is_identity(&base.user)
-                && base.user != venice.user,
-            "{base:?}"
-        );
+    for (base, expected_host) in connections[1..].iter().zip(["base.drpc.org", "base.public.blockpi.network", "1rpc.io", "mainnet.base.org"]) {
+        assert!(base.named && base.host == expected_host && is_identity(&base.user) && base.user != venice.user, "{base:?}");
     }
 
     stage.network = stood_in;
-    let exchanged = stage.exchange(venice_chat(&format!(
-        "http://{VENICE}/api/v1/chat/completions"
-    )));
+    let exchanged = stage.exchange(venice_chat(&format!("http://{VENICE}/api/v1/chat/completions")));
     assert_eq!(exchanged.reply, json!({ "ok": {} }));
     let head = exchanged.head.unwrap();
-    assert_eq!(head["status"], 200);
-    assert_eq!(head["headers"]["content-type"], "text/event-stream");
-    assert_eq!(exchanged.body, EVENTS.concat().as_bytes());
+    assert_eq!((&head["status"], &head["headers"]["content-type"], exchanged.body.as_slice()), (&json!(200), &json!("text/event-stream"), EVENTS.concat().as_bytes()));
     let asked = stage.seen.venice.lock().unwrap().clone();
-    let [asked] = asked.as_slice() else {
-        panic!("{asked:?}")
-    };
-    assert_eq!(asked.line, "POST /api/v1/chat/completions HTTP/1.1");
-    assert_eq!(
-        asked.body,
-        venice_chat("")["body"].as_str().unwrap().as_bytes()
-    );
+    let [asked] = asked.as_slice() else { panic!("{asked:?}") };
+    assert_eq!((asked.line.as_str(), asked.body.as_slice()), ("POST /api/v1/chat/completions HTTP/1.1", venice_chat("")["body"].as_str().unwrap().as_bytes()));
     let mut headers = asked.headers.clone();
     headers.sort();
     let length = asked.body.len().to_string();
-    assert_eq!(
-        headers,
-        [
-            ("accept", "*/*"),
-            ("authorization", &*format!("Bearer {VENICE_KEY}")),
-            ("content-length", &*length),
-            ("content-type", "application/json"),
-            ("host", VENICE),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-    );
+    assert_eq!(headers, [("accept", "*/*"), ("authorization", &*format!("Bearer {VENICE_KEY}")), ("content-length", &*length), ("content-type", "application/json"), ("host", VENICE)].map(|(n, v)| (n.to_owned(), v.to_owned())));
 }
 
 /// The signatures are the known ones, from Foundry's cast 1.8.6, which gives
@@ -1106,112 +963,38 @@ fn no_key_reaches_a_stop_or_the_log() {
     for request in &requests {
         check(&stage, request);
     }
-    stage.network.tor = Some(
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap(),
-    );
-    check(
-        &stage,
-        &venice_chat(&format!("http://{VENICE}/api/v1/chat/completions")),
-    );
+    stage.network.tor = Some(dead_port());
+    check(&stage, &venice_chat(&format!("http://{VENICE}/api/v1/chat/completions")));
 }
 
 #[test]
 fn direct_mode_reaches_provider_and_venice_without_tor() {
-    let stand_ins = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let seen = Seen {
-        connections: Default::default(),
-        requests: Default::default(),
-        rpc: Default::default(),
-        venice: Default::default(),
-        cut: Default::default(),
-    };
+    let stand_ins = new_rt();
+    let seen = Seen { connections: Default::default(), requests: Default::default(), rpc: Default::default(), venice: Default::default(), cut: Default::default() };
     let (provider_addr, venice_addr) = stand_ins.block_on(async {
-        let provider = Router::new().route(
-            "/mpp/v1/models",
-            get(|| async { Json(json!({ "data": [{ "id": "direct-model", "pricing": { "input": 0.1, "output": 0.2 } }] })) }),
-        );
+        let provider = Router::new().route("/mpp/v1/models", get(|| async { Json(json!({ "data": [{ "id": "direct-model", "pricing": { "input": 0.1, "output": 0.2 } }] })) }));
         let provider_addr = listen(provider).await;
         let venice_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let venice_addr = venice_listener.local_addr().unwrap();
         tokio::spawn(venice(venice_listener, seen.clone()));
         (provider_addr, venice_addr)
     });
-    let sender = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let network = Network {
-        provider: format!("http://{provider_addr}/mpp"),
-        rpc: format!("http://{provider_addr}/"),
-        venice: format!("http://{venice_addr}"),
-        surplus: format!("http://{venice_addr}"),
-        base: format!("http://{provider_addr}/"),
-        tor: None,
-    };
+    let sender = new_rt();
+    let network = Network { provider: format!("http://{provider_addr}/mpp"), rpc: format!("http://{provider_addr}/"), venice: format!("http://{venice_addr}"), surplus: format!("http://{venice_addr}"), base: format!("http://{provider_addr}/"), tor: None };
 
-    // Boundless models list over direct HTTP (no SOCKS5 proxy).
-    let (s1, h1) = UnixStream::pair().unwrap();
-    let reply: Value = std::thread::scope(|scope| {
-        let served = scope.spawn(|| serve(&sender, &network, s1).unwrap());
-        let mut frames = Frames::new(h1);
-        assert_eq!(frames.read().unwrap().unwrap().0, b'Y');
-        frames
-            .write(b'R', &serde_json::to_vec(&json!({ "op": "models" })).unwrap())
-            .unwrap();
-        let (kind, payload) = frames.read().unwrap().unwrap();
-        assert_eq!(kind, b'A');
-        assert_eq!(served.join().unwrap(), ("models", "ok"));
-        serde_json::from_slice(&payload).unwrap()
-    });
-    assert!(reply["ok"]["models"].as_str().unwrap().contains("direct-model"));
+    let m = exchange_on(&sender, &network, json!({ "op": "models" }));
+    assert_eq!(m.logged, ("models", "ok"));
+    assert!(m.reply["ok"]["models"].as_str().unwrap().contains("direct-model"));
 
-    // Venice streaming chat over direct HTTP (no SOCKS5 proxy).
-    let (s2, h2) = UnixStream::pair().unwrap();
-    let venice_url = format!("http://{venice_addr}/api/v1/chat/completions");
-    let body: Vec<u8> = std::thread::scope(|scope| {
-        let served = scope.spawn(|| serve(&sender, &network, s2).unwrap());
-        let mut frames = Frames::new(h2);
-        assert_eq!(frames.read().unwrap().unwrap().0, b'Y');
-        frames
-            .write(b'R', &serde_json::to_vec(&venice_chat(&venice_url)).unwrap())
-            .unwrap();
-        let mut out = vec![];
-        loop {
-            let (kind, payload) = frames.read().unwrap().unwrap();
-            match kind {
-                b'L' => {}
-                b'P' => out.extend(payload),
-                b'A' => {
-                    assert_eq!(served.join().unwrap(), ("venice", "ok"));
-                    break out;
-                }
-                other => panic!("unexpected frame {other}"),
-            }
-        }
-    });
-    assert!(String::from_utf8_lossy(&body).contains("Sage"));
-    assert!(seen.connections.lock().unwrap().is_empty());
+    let v = exchange_on(&sender, &network, venice_chat(&format!("http://{venice_addr}/api/v1/chat/completions")));
+    assert_eq!(v.logged, ("venice", "ok"));
+    assert!(String::from_utf8_lossy(&v.body).contains("Sage") && seen.connections.lock().unwrap().is_empty());
 }
 
 fn surplus_chat(url: &str) -> Value {
     json!({
-        "op": "surplus",
-        "identity": "cd".repeat(32),
-        "method": "POST",
-        "url": url,
-        "headers": {
-            "content-type": "application/json",
-            "x-si-support-hint": "off",
-            "x-si-route-objective": "price",
-        },
+        "op": "surplus", "identity": "cd".repeat(32), "method": "POST", "url": url,
+        "headers": { "content-type": "application/json", "x-si-support-hint": "off", "x-si-route-objective": "price" },
         "body": r#"{"model":"claude-opus-4.6","messages":[{"role":"user","content":"hi"}]}"#,
     })
 }
@@ -1219,74 +1002,28 @@ fn surplus_chat(url: &str) -> Value {
 #[test]
 fn surplus_requests_leave_for_surplus_api_alone_with_its_header_names() {
     let mut stage = Stage::new(200, json!({}), 0);
-    let live = Network {
-        tor: stage.network.tor,
-        ..Network::live()
-    };
-    let stood_in = std::mem::replace(&mut stage.network, live);
+    let tor = stage.network.tor;
+    let stood_in = std::mem::replace(&mut stage.network, Network { tor, ..Network::live() });
     let good = surplus_chat("https://api.surplusintelligence.ai/v1/chat/completions");
-    let mut refused = vec![];
-    for url in [
-        "http://api.surplusintelligence.ai/v1/chat/completions",
-        "https://api.surplusintelligence.ai.example/v1/chat/completions",
-        "https://example.com/v1/chat/completions",
-        "https://api.surplusintelligence.ai:8443/v1/chat/completions",
-        "https://cloak@api.surplusintelligence.ai/v1/chat/completions",
-        "https://api.surplusintelligence.ai/v2/chat/completions",
-        "https://api.surplusintelligence.ai/v1/keys",
-        "https://api.surplusintelligence.ai/v1/seller/offers",
-        "https://api.surplusintelligence.ai/v1/../admin",
-        "https://api.surplusintelligence.ai/v1/%2e%2e/admin",
-        "https://api.surplusintelligence.ai/zdr/zdr/v1/chat/completions",
-        "https://api.surplusintelligence.ai/min0/v1/chat/completions",
-        "https://api.surplusintelligence.ai/min100/v1/chat/completions",
-        "https://api.surplusintelligence.ai/",
-        "api.surplusintelligence.ai/v1/chat/completions",
-    ] {
-        let mut request = good.clone();
-        request["url"] = json!(url);
-        refused.push(request);
-    }
-    for (name, value) in [
-        ("cookie", "a=b"),
-        ("x-forwarded-for", "1.2.3.4"),
-        ("Authorization", "Bearer inf_x"),
-        ("host", "example.com"),
-        (
-            "content-type",
-            "application/json\r\nx-forwarded-for: 1.2.3.4",
-        ),
-    ] {
-        let mut request = good.clone();
-        request["headers"][name] = json!(value);
-        refused.push(request);
-    }
-    for (field, value) in [
-        ("method", json!("DELETE")),
-        ("identity", json!("not-hex")),
-        ("identity", json!("cd".repeat(31))),
-    ] {
-        let mut request = good.clone();
-        request[field] = value;
-        refused.push(request);
-    }
-    for request in refused {
-        let exchanged = stage.exchange(request.clone());
-        assert_eq!(exchanged.reply["stop"]["code"], "failed", "{request}");
-        assert!(exchanged.head.is_none(), "{request}");
-        assert!(
-            stage.connections().is_empty(),
-            "{request}: {:?}",
-            stage.connections()
-        );
-    }
+    assert_refused_variants(
+        &stage, &good,
+        &[
+            "http://api.surplusintelligence.ai/v1/chat/completions", "https://api.surplusintelligence.ai.example/v1/chat/completions",
+            "https://example.com/v1/chat/completions", "https://api.surplusintelligence.ai:8443/v1/chat/completions",
+            "https://cloak@api.surplusintelligence.ai/v1/chat/completions", "https://api.surplusintelligence.ai/v2/chat/completions",
+            "https://api.surplusintelligence.ai/v1/keys", "https://api.surplusintelligence.ai/v1/seller/offers",
+            "https://api.surplusintelligence.ai/v1/../admin", "https://api.surplusintelligence.ai/v1/%2e%2e/admin",
+            "https://api.surplusintelligence.ai/zdr/zdr/v1/chat/completions", "https://api.surplusintelligence.ai/min0/v1/chat/completions",
+            "https://api.surplusintelligence.ai/min100/v1/chat/completions", "https://api.surplusintelligence.ai/",
+            "api.surplusintelligence.ai/v1/chat/completions",
+        ],
+        &[("cookie", "a=b"), ("x-forwarded-for", "1.2.3.4"), ("Authorization", "Bearer inf_x"), ("host", "example.com"), ("content-type", "application/json\r\nx-forwarded-for: 1.2.3.4")],
+        &[("method", json!("DELETE")), ("identity", json!("not-hex")), ("identity", json!("cd".repeat(31)))],
+    );
 
-    // Valid allowlisted Surplus paths reach api.surplusintelligence.ai over Tor with our identity.
     for valid_url in [
-        "https://api.surplusintelligence.ai/v1/chat/completions",
-        "https://api.surplusintelligence.ai/zdr/v1/chat/completions",
-        "https://api.surplusintelligence.ai/min30/v1/chat/completions",
-        "https://api.surplusintelligence.ai/api/providers",
+        "https://api.surplusintelligence.ai/v1/chat/completions", "https://api.surplusintelligence.ai/zdr/v1/chat/completions",
+        "https://api.surplusintelligence.ai/min30/v1/chat/completions", "https://api.surplusintelligence.ai/api/providers",
         "https://api.surplusintelligence.ai/api/markets/claude-opus-4.6",
     ] {
         let mut req = good.clone();
@@ -1296,12 +1033,7 @@ fn surplus_requests_leave_for_surplus_api_alone_with_its_header_names() {
     let connections = stage.connections();
     assert_eq!(connections.len(), 5, "{connections:?}");
     for conn in &connections {
-        assert!(
-            conn.named
-                && conn.host == "api.surplusintelligence.ai"
-                && conn.user == "cd".repeat(32),
-            "{conn:?}"
-        );
+        assert!(conn.named && conn.host == "api.surplusintelligence.ai" && conn.user == "cd".repeat(32), "{conn:?}");
     }
     stage.network = stood_in;
 }

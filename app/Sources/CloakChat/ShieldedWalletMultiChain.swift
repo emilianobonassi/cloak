@@ -87,16 +87,17 @@ public struct SupportedChainsResponse: ShieldedRPCModel, Hashable, Sendable { pu
 
 public struct ChainlinkOracleReference: Codable, Hashable, Sendable {
     public static let maxFutureSkewSeconds: Int64 = 120
+    public static let maxHeartbeatSeconds = 86_700
     public let feedAddress, pairLabel, referenceRateDecimal: String; public let updatedAtUnix: Int64; public let heartbeatSeconds: Int; public let roundId: String?
 
     public init(feedAddress: String, pairLabel: String, referenceRateDecimal: String, updatedAtUnix: Int64, heartbeatSeconds: Int, roundId: String? = nil) {
         self.feedAddress = feedAddress; self.pairLabel = pairLabel; self.referenceRateDecimal = referenceRateDecimal
         self.updatedAtUnix = updatedAtUnix; self.heartbeatSeconds = heartbeatSeconds; self.roundId = roundId
     }
-    public func ageSeconds(nowUnix: Int64) -> Int64 { max(0, nowUnix - updatedAtUnix) }
-    public func futureSkewSeconds(nowUnix: Int64) -> Int64 { max(0, updatedAtUnix - nowUnix) }
+    public func ageSeconds(nowUnix: Int64) -> Int64 { let (d, ov) = nowUnix.subtractingReportingOverflow(updatedAtUnix); return ov ? (nowUnix >= updatedAtUnix ? Int64.max : 0) : max(0, d) }
+    public func futureSkewSeconds(nowUnix: Int64) -> Int64 { let (d, ov) = updatedAtUnix.subtractingReportingOverflow(nowUnix); return ov ? (updatedAtUnix >= nowUnix ? Int64.max : 0) : max(0, d) }
     public func isFutureSkewed(nowUnix: Int64) -> Bool { futureSkewSeconds(nowUnix: nowUnix) > Self.maxFutureSkewSeconds }
-    public func isStale(nowUnix: Int64) -> Bool { updatedAtUnix <= 0 || heartbeatSeconds <= 0 || (nowUnix - updatedAtUnix > Int64(heartbeatSeconds)) }
+    public func isStale(nowUnix: Int64) -> Bool { updatedAtUnix <= 0 || heartbeatSeconds <= 0 || heartbeatSeconds > Self.maxHeartbeatSeconds || ageSeconds(nowUnix: nowUnix) > Int64(heartbeatSeconds) }
 }
 
 public struct PrivateSwapQuoteRequest: ShieldedRPCModel, Hashable, Sendable {
@@ -272,7 +273,9 @@ public enum PrivateSwapQuoteVerifier {
         else if oracle.isStale(nowUnix: nowUnix) { reasons.append(.oracleStale(ageSeconds: oracle.ageSeconds(nowUnix: nowUnix), heartbeatSeconds: oracle.heartbeatSeconds)) }
         if let rate = ShieldedDecimalParser.parsePOSIX(oracle.referenceRateDecimal), rate > 0 {
             if let qs = quoteSell, qs > 0, let eb = expectedBuy, eb > 0, qs * rate > 0 {
-                let dev = max(0, Int(NSDecimalNumber(decimal: ((qs * rate - eb) / (qs * rate)) * Decimal(10_000)).doubleValue.rounded(.up)))
+                let fair = qs * rate, diff = fair >= eb ? fair - eb : eb - fair
+                let rawDev = NSDecimalNumber(decimal: (diff / fair) * Decimal(10_000)).doubleValue.rounded(.up)
+                let dev = (rawDev.isFinite && rawDev >= 0 && rawDev < Double(Int.max)) ? Int(rawDev) : Int.max
                 computedDev = dev; if dev > policy.maxOracleDeviationBps { reasons.append(.oracleRateDivergence(deviationBps: dev, maxAllowedBps: policy.maxOracleDeviationBps)) }
             }
         } else { reasons.append(.invalidNumericField(field: "chainlinkOracle.referenceRateDecimal")) }
@@ -282,7 +285,11 @@ public enum PrivateSwapQuoteVerifier {
             if c.count < 8 || c.contains(where: \.isWhitespace) { reasons.append(.missingIsolatedTorCircuit) }
         }
         if nowUnix >= quote.expiresAtUnix { reasons.append(.quoteExpired(expiresAtUnix: quote.expiresAtUnix, nowUnix: nowUnix)) }
-        else if quote.expiresAtUnix - nowUnix > policy.maxQuoteLifetimeSeconds { reasons.append(.quoteLifetimeExceedsCeiling(lifetimeSeconds: quote.expiresAtUnix - nowUnix, maxLifetimeSeconds: policy.maxQuoteLifetimeSeconds)) }
+        else {
+            let (life, ov) = quote.expiresAtUnix.subtractingReportingOverflow(nowUnix)
+            let safeLife = ov ? Int64.max : life
+            if safeLife > policy.maxQuoteLifetimeSeconds { reasons.append(.quoteLifetimeExceedsCeiling(lifetimeSeconds: safeLife, maxLifetimeSeconds: policy.maxQuoteLifetimeSeconds)) }
+        }
         let expectedHash = quote.computeCanonicalSha256()
         if quote.exactQuoteSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedHash { reasons.append(.quoteHashMismatch) }
         else if Set(consumedQuoteHashes.map { $0.lowercased() }).contains(expectedHash) { reasons.append(.quoteAlreadyConsumed(exactQuoteSha256: expectedHash)) }

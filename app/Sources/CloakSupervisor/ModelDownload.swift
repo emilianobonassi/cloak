@@ -28,6 +28,7 @@ public final class ModelDownload {
     public private(set) var verification: Verification?
     public var secondsLeft: Double? { bytesPerSecond.flatMap { $0 > 0 ? Double(total - done) / $0 : nil } }
     private var inPlace: Set<String> = []; private var partial: [String: Int] = [:]; private var partialOnDisk: Set<String> = []; private var free: Int?
+    private var willStage = false; private var stagingDone = 0
     public let model: Manifest.Model; public let rewords: Bool; public let fits: Bool; public let total: Int; public let hosts: [String]
     static let diskSpare = 1 << 30
     @ObservationIgnored public var onTransferStarted: (@MainActor () -> Void)?
@@ -56,11 +57,12 @@ public final class ModelDownload {
         files = model.files; total = model.size
         hosts = files.compactMap { $0.url.host() }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
         state = .stopped(nil); let s = Self.scanFiles(files: files, folder: folder); inPlace = s.inPlace; partial = s.partial; partialOnDisk = s.partialOnDisk
-        if inPlace.count == files.count { state = .installed }; refreshAsync()
+        if inPlace.count == files.count { state = .installed } else { updateStagingPreflight(s) }
+        refreshAsync()
     }
     public convenience init(adapter: Manifest.Model.Adapter, manifest: Manifest, layout: Layout) { self.init(model: adapter.asDownloadModel(), manifest: manifest, layout: layout) }
 
-    private static func doneBytes(files: [Manifest.Model.File], inPlace: Set<String>, partial: [String: Int]) -> Int {
+    private nonisolated static func doneBytes(files: [Manifest.Model.File], inPlace: Set<String>, partial: [String: Int]) -> Int {
         files.reduce(0) { $0 + (inPlace.contains($1.path) ? $1.size : min(partial[$1.path] ?? 0, $1.size)) }
     }
     public var done: Int { Self.doneBytes(files: files, inPlace: inPlace, partial: partial) }
@@ -90,6 +92,7 @@ public final class ModelDownload {
         guard fits else { return .mac }
         let rem: Int
         if state == .installed, case .mismatch = verification { rem = total }
+        else if !isReplacing, willStage { rem = total - stagingDone }
         else { rem = total - done }
         return free.flatMap { $0 < rem + Self.diskSpare ? .disk(needed: rem + Self.diskSpare, free: $0) : nil }
     }
@@ -121,20 +124,35 @@ public final class ModelDownload {
         }.map(\.path))
         return (ip, partMap, onDisk)
     }
-    @concurrent private static func scanDisk(files: [Manifest.Model.File], folder: URL) async -> (Set<String>, [String: Int], Set<String>, Int?) {
-        let (ip, p, od) = scanFiles(files: files, folder: folder); return (ip, p, od, cachedFreeSpace(at: folder))
+    nonisolated private static func needsStaging(files: [Manifest.Model.File], installedFolder: URL, inPlace: Set<String>, hasPartials: Bool) -> Bool {
+        if !hasPartials { return (try? FileManager.default.contentsOfDirectory(atPath: installedFolder.path).isEmpty) == false }
+        return files.contains { !inPlace.contains($0.path) && FileManager.default.fileExists(atPath: installedFolder.appending(path: $0.path).path) }
+    }
+    @concurrent private static func scanDisk(
+        files: [Manifest.Model.File], folder: URL, installedFolder: URL, stagingFolder: URL, isReplacing: Bool
+    ) async -> (Set<String>, [String: Int], Set<String>, Int?, Bool, Int) {
+        let (ip, p, od) = scanFiles(files: files, folder: folder)
+        let ws = !isReplacing && ip.count < files.count && needsStaging(files: files, installedFolder: installedFolder, inPlace: ip, hasPartials: !od.isEmpty || p.values.contains { $0 > 0 })
+        let sd = ws ? { let st = scanFiles(files: files, folder: stagingFolder); return doneBytes(files: files, inPlace: st.inPlace, partial: st.partial) }() : 0
+        return (ip, p, od, cachedFreeSpace(at: folder), ws, sd)
+    }
+    private func updateStagingPreflight(_ s: (inPlace: Set<String>, partial: [String: Int], partialOnDisk: Set<String>)) {
+        let ws = !isReplacing && s.inPlace.count < files.count && Self.needsStaging(files: files, installedFolder: installedFolder, inPlace: s.inPlace, hasPartials: !s.partialOnDisk.isEmpty || s.partial.values.contains { $0 > 0 })
+        let sd = ws ? { let st = Self.scanFiles(files: files, folder: stagingFolder); return Self.doneBytes(files: files, inPlace: st.inPlace, partial: st.partial) }() : 0
+        if willStage != ws { willStage = ws }; if stagingDone != sd { stagingDone = sd }
     }
 
     public func refreshAsync() {
-        guard !isUnderWay else { return }; let files = self.files, folder = self.folder
+        guard !isUnderWay else { return }; let files = self.files, folder = self.folder, inst = self.installedFolder, stg = self.stagingFolder, rep = self.isReplacing
         diskScan?.cancel()
         diskScan = Task { [weak self] in
-            let (inPlace, partial, partialOnDisk, free) = await Self.scanDisk(files: files, folder: folder)
+            let (inPlace, partial, partialOnDisk, free, ws, sd) = await Self.scanDisk(files: files, folder: folder, installedFolder: inst, stagingFolder: stg, isReplacing: rep)
             guard let self, !Task.isCancelled, !self.isUnderWay else { return }
             if self.inPlace != inPlace { self.inPlace = inPlace }
             if self.partial != partial { self.partial = partial }
             if self.partialOnDisk != partialOnDisk { self.partialOnDisk = partialOnDisk }
             if self.free != free { self.free = free }
+            if self.willStage != ws { self.willStage = ws }; if self.stagingDone != sd { self.stagingDone = sd }
             self.syncStateFromDisk()
         }
     }
@@ -170,16 +188,7 @@ public final class ModelDownload {
         pendingStart = nil
         action?(transferring)
     }
-    private var needsStaging: Bool {
-        if !hasPartials {
-            return (try? FileManager.default.contentsOfDirectory(atPath: installedFolder.path).isEmpty) == false
-        }
-        // Resume a partially downloaded first install in place, unless doing
-        // that would overwrite a file from a previous version.
-        return files.contains {
-            !inPlace.contains($0.path) && FileManager.default.fileExists(atPath: installedFolder.appending(path: $0.path).path)
-        }
-    }
+    private var needsStaging: Bool { Self.needsStaging(files: files, installedFolder: installedFolder, inPlace: inPlace, hasPartials: hasPartials) }
     public func pause() {
         guard isUnderWay else { return }
         let cancellingTaskID = activeTaskID
@@ -217,7 +226,7 @@ public final class ModelDownload {
             struct Req: Encodable { let modelsDir, modelId: String }; struct Res: Decodable { let removedFiles, preservedSidecars: [String] }
             let r: Res? = try? CloakFFI.invoke("models.delete_preserving_shared", params: Req(modelsDir: d.folder.deletingLastPathComponent().path, modelId: d.model.name))
             if r == nil || (r?.removedFiles.isEmpty == true && r?.preservedSidecars.isEmpty == true) { try? FileManager.default.removeItem(at: d.folder) }
-            d.read()
+            try? FileManager.default.removeItem(at: d.stagingFolder); d.read()
         }
     }
     public func repair() {
@@ -241,7 +250,7 @@ public final class ModelDownload {
         if inPlace != s.inPlace { inPlace = s.inPlace }
         if partial != s.partial { partial = s.partial }
         if partialOnDisk != s.partialOnDisk { partialOnDisk = s.partialOnDisk }
-        if free != f { free = f }
+        if free != f { free = f }; updateStagingPreflight(s)
     }
 
     private func removePartial(_ file: Manifest.Model.File) {
@@ -309,13 +318,14 @@ public final class ModelDownload {
                 // Swap whole directories in one filesystem operation. A failed
                 // exchange leaves the installed folder in its original location.
                 if renamex_np(stagingFolder.path, installedFolder.path, UInt32(RENAME_SWAP)) != 0 {
-                    if errno == ENOENT, !FileManager.default.fileExists(atPath: installedFolder.path) {
+                    let swapErr = errno
+                    if swapErr == ENOENT, !FileManager.default.fileExists(atPath: installedFolder.path) {
                         try FileManager.default.createDirectory(at: installedFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
                         guard renamex_np(stagingFolder.path, installedFolder.path, UInt32(RENAME_EXCL)) == 0 else {
                             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                         }
                     } else {
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        throw POSIXError(POSIXErrorCode(rawValue: swapErr) ?? .EIO)
                     }
                 }
                 isReplacing = false

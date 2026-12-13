@@ -295,37 +295,54 @@ impl DaisugiMempoolWrapper {
             .map(|(_, bytes)| rlp_bytes(&bytes))
             .collect();
 
-        // Sort & deduplicate deps; encode each as a 96-byte RLP byte string.
-        let mut sorted_deps = self.deps.clone();
-        sorted_deps.sort();
-        sorted_deps.dedup();
-        for d in &sorted_deps {
+        let check_scheme = |d: &DependencyTriple| -> Result<(), InteropError> {
             if d.scheme != 0x10 && d.scheme != 0x11 {
                 return Err(InteropError::InvalidEnvelope(format!(
                     "Daisugi MempoolWrapper only allows scheme 0x10 or 0x11, got 0x{:02x}",
                     d.scheme
                 )));
             }
-        }
-        let dep_items: Vec<Vec<u8>> = sorted_deps
-            .iter()
-            .map(|d| rlp_bytes(&encode_dep_triple_96(d)))
-            .collect();
+            Ok(())
+        };
 
-        let (mode_byte, proof_content_rlp) = match &self.content {
+        let (dep_items, mode_byte, proof_content_rlp) = match &self.content {
             DaisugiWrapperContent::DirectWitnesses(witnesses) => {
-                if witnesses.len() != sorted_deps.len() {
+                if witnesses.len() != self.deps.len() {
                     return Err(InteropError::InvalidEnvelope(format!(
                         "ModeDirect witness count {} != deps count {}",
                         witnesses.len(),
-                        sorted_deps.len()
+                        self.deps.len()
                     )));
                 }
-                let w_items: Vec<Vec<u8>> = witnesses.iter().map(|w| rlp_bytes(w)).collect();
-                (WRAPPER_MODE_DIRECT, rlp_list(&w_items))
+                let mut pairs: Vec<(&DependencyTriple, &Vec<u8>)> =
+                    self.deps.iter().zip(witnesses.iter()).collect();
+                pairs.sort_by_key(|(a, _)| *a);
+                let mut deduped: Vec<(&DependencyTriple, &Vec<u8>)> = Vec::with_capacity(pairs.len());
+                for (dep, w) in pairs {
+                    check_scheme(dep)?;
+                    if let Some((prev_dep, prev_w)) = deduped.last() && *prev_dep == dep {
+                        if *prev_w != w {
+                            return Err(InteropError::InvalidEnvelope(
+                                "duplicate dependency triple has conflicting direct witnesses".to_string(),
+                            ));
+                        }
+                        continue;
+                    }
+                    deduped.push((dep, w));
+                }
+                let dep_items: Vec<Vec<u8>> = deduped.iter().map(|(d, _)| rlp_bytes(&encode_dep_triple_96(d))).collect();
+                let w_items: Vec<Vec<u8>> = deduped.iter().map(|(_, w)| rlp_bytes(w)).collect();
+                (dep_items, WRAPPER_MODE_DIRECT, rlp_list(&w_items))
             }
             DaisugiWrapperContent::RecursiveStark(stark) => {
-                (WRAPPER_MODE_RECURSIVE, rlp_bytes(stark))
+                let mut sorted_deps = self.deps.clone();
+                sorted_deps.sort();
+                sorted_deps.dedup();
+                for d in &sorted_deps {
+                    check_scheme(d)?;
+                }
+                let dep_items: Vec<Vec<u8>> = sorted_deps.iter().map(|d| rlp_bytes(&encode_dep_triple_96(d))).collect();
+                (dep_items, WRAPPER_MODE_RECURSIVE, rlp_bytes(stark))
             }
         };
 

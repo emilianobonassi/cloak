@@ -123,11 +123,11 @@ export function TrayPanelWindow() {
   const modelNames = Object.fromEntries(models.flatMap((m) => (m.unfiltered ? [[m.id, m.name], [m.unfiltered.id, "Unfiltered"]] : [[m.id, m.name]])));
   const runningModel = llama?.running ? (models.find((m) => m.id === llama.modelId) ?? null) : null;
   const modelDownloading = modelStop !== null && active.some((d) => d.modelId === modelStop.modelId);
-  const cloudAllowed = state !== null && state.securityProfile !== "localOnly", spent = state ? spendLine(state) : null, blockedEntry = activity.find((e) => e.status === "blocked");
+  const cloudAllowed = state !== null && state.securityProfile !== "localOnly" && !state.offlineSessionEnforced, spent = state ? spendLine(state) : null, blockedEntry = activity.find((e) => e.status === "blocked");
   const liveGrants = state ? liveActiveGrants(grants, apps, state.doorPaused).length : 0;
   const [gwLabel, gwDot] = state?.doorPaused ? ["Apps Paused", "bg-warn"] : attention ? ["Needs Attention", "bg-warn"] : torBooting ? ["Starting Tor…", "bg-info"] : state?.door.state === "open" ? [torRunning ? "Running · Tor" : "Running", "bg-ok"] : state?.door.state === "refused" ? ["Port Conflict", "bg-warn"] : ["Ready", "bg-muted"];
   const doorMode = state?.doorPaused ? "Paused" : torRunning ? "Tor" : "Local";
-  const availUpdate = state?.securityProfile === "privateCloud" && state.platform !== "linux" ? state.updateAvailable : null;
+  const availUpdate = state?.securityProfile === "privateCloud" && !state.offlineSessionEnforced && state.platform !== "linux" ? state.updateAvailable : null;
   const updateTitle = !state ? "Updates…" : state.platform === "linux" ? "Update Cloak Manually…"
     : availUpdate ? `Update Available v${availUpdate.replace(/^v/i, "")}` : "Check for Updates…";
   const allInfoCopy = `Cloak ${version}\nOpenAI: ${openaiUrl}\nAnthropic: ${baseUrl}\nContext MCP: ${mcpUrl}`;
@@ -143,7 +143,7 @@ export function TrayPanelWindow() {
               <p className="mt-0.5 flex items-center gap-1.5 text-[11.5px]"><span aria-hidden="true" className={`h-[7px] w-[7px] shrink-0 rounded-full ${gwDot}`} /><span className={`truncate ${state?.doorPaused ? "text-warn" : "text-sec"}`}>{gwLabel}</span></p>
             </div>
           </button>
-          <button type="button" disabled={!cloudAllowed || startAgainAction.busy} onClick={() => void (torRunning || torBooting ? run(cloakIpc.stopTorDaemon(), setPhase3) : startAgainAction.run("tor"))} aria-label="Toggle Tor" aria-pressed={torRunning} title={!cloudAllowed ? "Tor is disabled in Local PC only mode." : torRunning ? "Tor running — click to stop Tor." : "Start Tor."} className={`inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full border transition-colors ${torRunning ? "border-purple-400/60 bg-purple-500/20 text-purple-300" : "border-hairline bg-subtle text-sec hover:text-ink"} ${!cloudAllowed ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
+          <button type="button" disabled={!cloudAllowed || startAgainAction.busy} onClick={() => void (torRunning || torBooting ? run(cloakIpc.stopTorDaemon(), setPhase3) : startAgainAction.run("tor"))} aria-label="Toggle Tor" aria-pressed={torRunning} title={!cloudAllowed ? (state?.offlineSessionEnforced ? "Tor is disabled while Offline is on." : "Tor is disabled in Local PC only mode.") : torRunning ? "Tor running — click to stop Tor." : "Start Tor."} className={`inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full border transition-colors ${torRunning ? "border-purple-400/60 bg-purple-500/20 text-purple-300" : "border-hairline bg-subtle text-sec hover:text-ink"} ${!cloudAllowed ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}>
             <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 3.5Q7.2 1.8 5.8 1M8 3.5Q8.8 1.8 10.2 1M8 3.5C9.9 4.5 13.4 6.7 13.4 9.9C13.4 13.1 10.9 15 8 15C5.1 15 2.6 13.1 2.6 9.9C2.6 6.7 6.1 4.5 8 3.5ZM8 4C5 7.7 5 12.5 8 14.9M8 4C11 7.7 11 12.5 8 14.9" /></svg>
           </button>
           <button type="button" aria-expanded={showEndpoints} aria-label={showEndpoints ? "Hide Cloak Incognito endpoints" : "Show Cloak Incognito endpoints"} onClick={() => setShowEndpoints((v) => !v)} className="inline-flex h-6 w-5 shrink-0 items-center justify-center text-sec cursor-pointer">

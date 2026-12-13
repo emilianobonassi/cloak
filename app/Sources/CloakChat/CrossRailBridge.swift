@@ -13,7 +13,6 @@ public enum BridgeAsset: String, CaseIterable, Identifiable, Codable, Hashable, 
     public var symbol: String { spec.1 }
     public var displayName: String { spec.2 }
     public var shortLabel: String { spec.3 }
-    public var relayDecimals: Int { spec.4 }
     public var gasSummary: String { spec.5 }
     public var defaultPresets: [String] { self == .ethereumETH ? ["0.005", "0.01", "0.02"] : ["5", "10", "20"] }
 
@@ -73,7 +72,6 @@ public struct RelayBridgeQuote: Codable, Equatable, Sendable {
     public let amountOutFormatted: String, amountOutSymbol: String, amountOutUsd: String
     public let relayerFeeUsd: String, gasFeeUsd: String, timeEstimateSeconds: UInt64
 
-    public var originAsset: BridgeAsset? { BridgeAsset.from(chainID: originChainId) }
     public var destinationAsset: BridgeAsset? { BridgeAsset.from(chainID: destinationChainId) }
     public var totalFeeUSD: Decimal { max(0, Self.dec(relayerFeeUsd)) + max(0, Self.dec(gasFeeUsd)) }
     public var inputUSD: Decimal { Self.dec(amountInUsd) }
@@ -98,7 +96,6 @@ public struct RelayBridgeQuote: Codable, Equatable, Sendable {
 public struct RelayIntentStatus: Codable, Equatable, Sendable {
     public let requestId: String, status: String, inTxHashes: [String], txHashes: [String], details: String?
     public var isTerminalSuccess: Bool { status.lowercased() == "success" }
-    public var isTerminalFailure: Bool { ["failure", "failed", "refund", "refunded"].contains(status.lowercased()) }
 }
 
 public struct RelayDepositReceipt: Codable, Equatable, Sendable { public let txHash: String, chainId: UInt64, from: String, to: String, amountMicros: Amount }
@@ -133,16 +130,21 @@ public enum CrossRailBridgePolicy {
         }
         guard quote.originChainId == origin.chainID, quote.destinationChainId == destination.chainID else { return .failure(.malformedExecutionTarget("Quote chain IDs do not match selected networks.")) }
         guard quote.outputAmountDecimal > 0 else { return .failure(.zeroOutput) }
-        let feeUSD = quote.totalFeeUSD, inputUSD = quote.inputUSD
-        if feeUSD > hardMaxFeeUSD { return .failure(.feeExceedsHardCap(feeUSD: feeUSD, capUSD: hardMaxFeeUSD)) }
-        if inputUSD > 0, feeUSD > inputUSD * (inputUSD >= 5 ? maxStandardFeeRatio : maxMicroFeeRatio) { return .failure(.feeRatioTooHigh(feeUSD: feeUSD, inputUSD: inputUSD)) }
+        let posix = Locale(identifier: "en_US_POSIX")
+        guard let inputUSD = Decimal(string: quote.amountInUsd, locale: posix), inputUSD > 0 else { return .failure(.malformedExecutionTarget("Quote is missing a valid positive USD input valuation.")) }
+        guard let outputUSD = Decimal(string: quote.amountOutUsd, locale: posix), outputUSD > 0 else { return .failure(.zeroOutput) }
+        let effectiveLoss = max(quote.totalFeeUSD, max(0, inputUSD - outputUSD))
+        if effectiveLoss > hardMaxFeeUSD { return .failure(.feeExceedsHardCap(feeUSD: effectiveLoss, capUSD: hardMaxFeeUSD)) }
+        if effectiveLoss > inputUSD * (inputUSD >= 5 ? maxStandardFeeRatio : maxMicroFeeRatio) { return .failure(.feeRatioTooHigh(feeUSD: effectiveLoss, inputUSD: inputUSD)) }
         switch quote.executionKind {
         case .depositAddress:
             guard origin != .baseUSDC else { return .failure(.malformedExecutionTarget("Base USDC bridges must use gasless EIP-3009 permits.")) }
             guard let addr = quote.depositAddress, ArcClient.isValidEVMAddress(addr) else { return .failure(.malformedExecutionTarget("Missing or invalid Relay deposit address.")) }
         case .baseEip3009Permit:
             guard origin == .baseUSDC else { return .failure(.malformedExecutionTarget("EIP-3009 permit execution is valid for Base USDC only.")) }
-            guard let p = quote.basePermit, ArcClient.isValidEVMAddress(p.to), p.value == quote.amountInAtomic, ArcClient.isValidTxHash(p.nonce) else {
+            guard let p = quote.basePermit, ArcClient.isValidEVMAddress(p.to), p.value == quote.amountInAtomic, ArcClient.isValidTxHash(p.nonce),
+                  p.validBefore > p.validAfter, !p.api.isEmpty, !p.api.contains(".."),
+                  p.api.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." || $0 == "/") }) else {
                 return .failure(.malformedExecutionTarget("Incomplete or mismatched Base EIP-3009 permit."))
             }
         }
@@ -266,7 +268,7 @@ public enum CrossRailQuoteState: Equatable, Sendable {
         if now.timeIntervalSince(fetchedAt) > Self.maxQuoteAgeSeconds {
             return .failure(.expired)
         }
-        if let permit = quote.basePermit, Int64(now.timeIntervalSince1970) >= Int64(permit.validBefore) {
+        if let permit = quote.basePermit, permit.validBefore <= permit.validAfter || UInt64(max(0, now.timeIntervalSince1970)) >= permit.validBefore {
             return .failure(.permitExpired)
         }
         return .success((id, boundParams, quote))

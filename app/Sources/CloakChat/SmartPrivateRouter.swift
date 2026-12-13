@@ -21,7 +21,6 @@ public struct PrivateCloudAvailability: Equatable, Sendable {
     public init(nearReady: Bool = false, veniceReady: Bool = false, surplusReady: Bool = false, boundlessReady: Bool = false, zkapiReady: Bool = false) {
         self.nearReady = nearReady; self.veniceReady = veniceReady; self.surplusReady = surplusReady; self.boundlessReady = boundlessReady; self.zkapiReady = zkapiReady
     }
-    public var anyReady: Bool { nearReady || veniceReady || surplusReady || boundlessReady || zkapiReady }
 }
 
 public enum PrivateCloudRail: String, CaseIterable, Hashable, Equatable, Sendable {
@@ -150,19 +149,30 @@ public enum SmartPrivateRouter {
     private struct SelectRes: Decodable { let routes: [String]; let decision: SmartAutoRouteDecision? }
     private struct ClassifyReq: Encodable { let route, errorCode: String; let retryAfterSecs: UInt64?; let acceptedPaidWork: Bool }
 
+    private static let nonFallbackRefusals = [
+        "attestation_failed", "phala_receipt_failed", "zdr_unavailable", "privacy_level_unavailable",
+        "chutes_e2ee_not_configured", "chutes_attestation_failed", "signature_invalid", "signature_unavailable",
+        "not_usdc", "exceeds_turn_spend_cap", "network_not_allowed",
+    ]
+
     /// Classifies an error code using Rust `failover.classify_outcome` for 1:1 Swift/Rust outcome parity.
     public static func classifyOutcome(
         rail: PrivateCloudRail, errorCode: String, retryAfterSeconds: UInt64? = nil, acceptedPaidWork: Bool = false
     ) -> NormalizedRoutingOutcome {
+        let trimmed = errorCode.trimmingCharacters(in: .whitespacesAndNewlines), lower = trimmed.lowercased()
+        let detail = trimmed.isEmpty ? nil : String(trimmed.prefix(120))
+        if Self.nonFallbackRefusals.contains(where: lower.contains) {
+            let needsRec = acceptedPaidWork || lower.contains("phala_receipt_failed")
+            return .init(kind: needsRec ? .acceptedOutcomeUncertain : .unsupportedCapabilityOrContext, cooldownSecs: 0,
+                         modelScopedCooldown: false, allowsFallback: false, penalizesProviderHealth: false,
+                         requiresReconciliation: needsRec, vendorDetail: detail)
+        }
         if let res: NormalizedRoutingOutcome = try? CloakFFI.invoke(
             "failover.classify_outcome",
             params: ClassifyReq(route: rail.doorRouteRaw, errorCode: errorCode, retryAfterSecs: retryAfterSeconds, acceptedPaidWork: acceptedPaidWork)
         ) {
             return res
         }
-        let trimmed = errorCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        let detail = trimmed.isEmpty ? nil : String(trimmed.prefix(120))
         let uncertain = acceptedPaidWork || [
             "accepted_outcome_uncertain",
             "payment_outcome_uncertain",
@@ -194,12 +204,14 @@ public enum SmartPrivateRouter {
         preset: SmartPrivatePreset, availability: PrivateCloudAvailability, profile: SecurityProfile = .privateCloud,
         prompt: String?, localReady: Bool, decisionURL: String? = nil
     ) -> (routes: [String], decision: SmartAutoRouteDecision?) {
-        let ready = preferredOrder(for: preset).filter { isReady($0, in: availability) }.map(\.doorRouteRaw)
+        guard profile.allowsAnyCloud else { return (localReady ? ["local"] : [], nil) }
+        let ready = preferredOrder(for: preset).filter { $0.isAllowed(in: profile) && isReady($0, in: availability) }.map(\.doorRouteRaw)
         let req = SelectReq(preset: preset.rawValue, profile: profile.rawValue, prompt: prompt, localReady: localReady, readyRoutes: ready, decisionUrl: decisionURL)
         guard let res: SelectRes = try? CloakFFI.invoke("failover.select_route", params: req) else {
-            return (profile == .localOnly ? (localReady ? ["local"] : []) : plan(preset: preset, availability: availability, profile: profile).orderedRails.map(\.doorRouteRaw), nil)
+            return (plan(preset: preset, availability: availability, profile: profile).orderedRails.map(\.doorRouteRaw), nil)
         }
-        return (res.routes, res.decision)
+        let filtered = res.routes.filter { $0 == "local" ? localReady : (PrivateCloudRail.fromDoorRoute($0)?.isAllowed(in: profile) ?? false) }
+        return (filtered, res.decision)
     }
 
     public static func plan(

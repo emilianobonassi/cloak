@@ -33,12 +33,10 @@ public enum PqFramesDisclosure {
     public static let honestSecurityLabel = "Experimental post-quantum account signing (disposable software-held devnet keys)"
     public static let pinnedProtocolVersion: UInt32 = 5
     public static let pinnedSignatureBytes: Int = 7_740
-    public static let pinnedPublicKeyBytes: Int = 32
     public static let pinnedDaisugiChainId: UInt64 = 701_563_864
     public static let firstUseDeploymentNotice = "Includes automatic first-use smart-account CREATE2 deployment frame before execution."
     public static let atomicBatchNotice = "Atomic batch enabled (EIP-8141 ATOMIC_BATCH_FLAG): if any batched sender frame reverts, subsequent frames in the batch are skipped."
     public static let nonAtomicBatchNotice = "Non-atomic frames: earlier frames can succeed even if a later frame reverts (per-frame receipt status is tracked individually)."
-    public static let partialRevertWarning = "One or more EIP-8141 frames reverted or were skipped. Inspect per-frame statuses before retrying."
 }
 
 public struct PqFramesCapabilitiesReply: Codable, Equatable, Sendable {

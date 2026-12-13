@@ -246,7 +246,7 @@ struct RegentsWorkspaceView: View {
         case "patchbay":
             TextField("Describe the problem in 120 characters or fewer", text: $session.search)
                 .textFieldStyle(.roundedBorder).accessibilityIdentifier("cloak.regents.search")
-                .onSubmit { if valid && online && loading == nil { load(product.op, query) } }
+                .onSubmit { if valid && online && !torNeeded && loading == nil { load(product.op, query) } }
                 .onChange(of: session.search) { clearResults() }
             Text(query.unicodeScalars.count > 120 ? "Shorten the phrase to 120 characters." : "Search sends only this phrase to regents.sh. Leave out personal details.").font(.caption).foregroundStyle(.secondary)
             TMFlowLayout(spacing: 8) { action("Search fixes", product.op, query); action("Search threads", "threads", query) }.disabled(!valid)
@@ -268,7 +268,7 @@ struct RegentsWorkspaceView: View {
     }
 
     private func action(_ label: String, _ op: String, _ input: String = "", detail: Bool = false) -> some View {
-        Button(label) { load(op, input, detail: detail) }.buttonStyle(.cloakProminent).disabled(loading != nil || (!online && op != "identities"))
+        Button(label) { load(op, input, detail: detail) }.buttonStyle(.cloakProminent).disabled(loading != nil || ((!online || torNeeded) && op != "identities"))
             .accessibilityIdentifier("cloak.regents.action.\(op)")
     }
 

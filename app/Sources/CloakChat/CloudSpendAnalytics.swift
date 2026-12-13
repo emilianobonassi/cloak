@@ -105,7 +105,7 @@ public enum CloudSpendAnalytics {
     ) -> Summary {
         let cutoff = timeframe.cutoff(relativeTo: now, calendar: calendar); var collected: [Event] = []
         for conv in conversations where !conv.isLlama {
-            let inferred = conv.isNear ? "near" : ((conv.isSurplus || conv.tokenProvider == "surplus") ? "surplus" : ((conv.isVenice || conv.tokenProvider == "venice") ? "venice" : (conv.isToken ? "boundless" : "zkapi")))
+            let inferred = conv.isNear ? "near" : ((conv.isSurplus || conv.tokenProvider == "surplus") ? "surplus" : ((conv.isVenice || conv.tokenProvider == "venice") ? "venice" : (conv.tokenProvider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap({ $0.isEmpty ? nil : $0 }) ?? (conv.isToken ? "boundless" : "zkapi")))
             for turn in conv.turns {
                 guard let u = turn.cloudUsage else { continue }
                 let pid = matchProvider(u.railLabel, fallback: inferred, matchAnon: false), ts = turn.answeredAt ?? conv.created
@@ -212,22 +212,40 @@ public enum CloudSpendAnalytics {
     public static func saveCSVOwnerOnly(summary: Summary, to url: URL) throws { try Places.writeOwnerOnlyAtomically(Data(exportCSV(summary: summary).utf8), to: url) }
     public static func saveJSONOwnerOnly(summary: Summary, to url: URL) throws { try Places.writeOwnerOnlyAtomically(try exportJSON(summary: summary), to: url) }
 
-    private static func matchProvider(_ raw: String?, fallback: String, matchAnon: Bool) -> String {
+    package static func matchProvider(_ raw: String?, fallback: String, matchAnon: Bool) -> String {
         guard let l = raw?.lowercased() else { return fallback }
         if l.contains("surplus") { return "surplus" }
         if l.contains("venice") { return "venice" }
         if l.contains("boundless") || l.contains("tempo") { return "boundless" }
         if l.contains("near") { return "near" }
+        if l.contains("orbio") { return l.contains("gateway") ? "orbio_gateway" : "orbio_incognito" }
+        if l.contains("opengradient") { return l.contains("verified") || l.contains("opg") ? "opengradient_verified" : "opengradient_private" }
+        for (needle, id) in [("phala", "phala"), ("openrouter", "openrouter"), ("prime", "prime_inference"), ("engy", "engy"), ("deepinfra", "deepinfra"), ("akashml", "akashml"), ("chutes", "chutes")] where l.contains(needle) { return id }
         if l.contains("zkapi") || (matchAnon ? l.contains("anon") : l.contains("eth deposit")) { return "zkapi" }
         return fallback
     }
 
     public static func displayName(for providerID: String) -> String {
-        switch providerID { case "surplus": "Surplus"; case "venice": "Venice"; case "boundless": "Boundless"; case "near": "NEAR AI"; case "zkapi": "Anon Inference"; default: providerID.capitalized }
+        switch providerID {
+        case "surplus": "Surplus"; case "venice": "Venice"; case "boundless": "Boundless"; case "near": "NEAR AI"; case "zkapi": "Anon Inference"
+        case "phala": "Phala"; case "orbio_incognito", "orbioincognito": "Orbio Incognito"; case "orbio_gateway", "orbiogateway": "Orbio Gateway"
+        case "opengradient_private", "opengradientprivate": "OpenGradient Private"; case "opengradient_verified", "opengradientverified": "OpenGradient Verified"
+        case "prime_inference", "primeinference": "Prime"; case "openrouter": "OpenRouter"; case "engy": "Engy"
+        case "deepinfra": "DeepInfra"; case "akashml": "AkashML"; case "chutes": "Chutes"
+        default: providerID.capitalized
+        }
     }
     private static func decimalString(_ microUnits: UInt64) -> String { String(format: "%llu.%06llu", microUnits / 1_000_000, microUnits % 1_000_000) }
     private static func escapeCSVField(_ raw: String) -> String {
         struct Req: Encodable { let raw: String }; struct Res: Decodable { let safe: String }
-        return (try? CloakFFI.invoke("cloud_usage.csv_formula_safe", params: Req(raw: raw)) as Res)?.safe ?? raw
+        if let safe = (try? CloakFFI.invoke("cloud_usage.csv_formula_safe", params: Req(raw: raw)) as Res)?.safe { return safe }
+        return escapeCSVFieldFallback(raw)
+    }
+    package static func escapeCSVFieldFallback(_ raw: String) -> String {
+        let trimmedLead = raw.drop(while: { $0 == " " || $0 == "\t" })
+        let startsFormula = raw.first.map({ "=+-\t\r@".contains($0) }) == true || trimmedLead.first.map({ "=+-@".contains($0) }) == true
+        let safe = startsFormula ? "'" + raw : raw
+        guard safe.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" }) || startsFormula else { return safe }
+        return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }

@@ -58,10 +58,8 @@ pub const ORBIO_SCOPE_TOOLS: &str = "tools";
 pub const ORBIO_SCOPE_SOCIAL: &str = "social";
 pub const ORBIO_SCOPE_INFRA: &str = "infra";
 
-/// Current live default models on `https://api.orbio.so/api/v1/incognito/models`.
+/// Current live default model on `https://api.orbio.so/api/v1/incognito/models`.
 pub const DEFAULT_ORBIO_PHALA_MODEL: &str = "deepseek/deepseek-v3.2";
-pub const DEFAULT_ORBIO_NEAR_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
-pub const DEFAULT_ORBIO_PRIVATE_MODEL: &str = "orbio/deepseek-v4.1-flash-uncensored";
 
 /// Formats a micro-USD / micro-CREDIT ceiling as Orbio's required 6-decimal CREDIT string
 /// (e.g., `5_500` -> `"0.005500"`, `250_000` -> `"0.250000"`).

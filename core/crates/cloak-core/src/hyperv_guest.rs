@@ -365,7 +365,6 @@ impl HyperVGuestSupervisor {
     }
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, SupervisorInner> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn preflight(&self) -> HyperVPreflightReport { check_hyperv_preflight(&self.data_dir) }
-    pub fn hcs_spec_preview(&self) -> Value { build_hcs_compute_system_json(&HyperVGuestConfig::for_data_dir(&self.data_dir)) }
     /// Reclaims idle Sealed VM RAM down to `GUEST_MEMORY_MIN_MIB` (`256 MiB`, matching macOS `Guest.reclaimIdleMemory`).
     pub fn reclaim_idle_memory(&self) -> Result<u64, HyperVError> { self.set_dynamic_memory_mib(GUEST_MEMORY_MIN_MIB) }
     /// Restores full Sealed VM startup RAM (`GUEST_MEMORY_MIB` = `512 MiB`, matching macOS `Guest.restoreFullMemory`).
@@ -557,7 +556,7 @@ pub mod windows_hcs {
         HMODULE, LocalFree,
     };
     use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
-    use windows_sys::Win32::System::LibraryLoader::{ GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use super::{
         AF_HYPERV, HV_PROTOCOL_RAW, HyperVError, HyperVGuestConfig, SockAddrHv, VSOCK_PORT_PAY,
         VSOCK_PORT_SENDER, WinGuid, build_hcs_compute_system_json,
@@ -586,7 +585,7 @@ pub mod windows_hcs {
         Some(unsafe { std::mem::transmute_copy(&proc) })
     }
     fn query_windows_version() -> (u32, u32, u32) {
-        let module = unsafe { LoadLibraryW(to_wide_null("ntdll.dll").as_ptr()) };
+        let module = unsafe { LoadLibraryExW(to_wide_null("ntdll.dll").as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() { return (10, 0, 0); }
         let res = unsafe {
             load_symbol::<RtlGetVersionFn>(module, c"RtlGetVersion").map_or((10, 0, 0), |f| {
@@ -602,7 +601,7 @@ pub mod windows_hcs {
         let (major, minor, build) = query_windows_version();
         let os_version = format!("Windows {major}.{minor} (Build {build})");
         let supported_os = major > 10 || (major == 10 && build >= 19041);
-        let module = unsafe { LoadLibraryW(to_wide_null("computecore.dll").as_ptr()) };
+        let module = unsafe { LoadLibraryExW(to_wide_null("computecore.dll").as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() { return (supported_os, os_version, false, false); }
         let has_create = unsafe { GetProcAddress(module, c"HcsCreateComputeSystem".as_ptr().cast()).is_some() };
         unsafe { FreeLibrary(module); }

@@ -9,11 +9,20 @@ import Testing
 
 @Suite("State Machine Audit — P0/P1 & Wave 3 Regression Suite")
 struct StateMachineAuditRegressionTests {
-    private static func makeTempDir(_ label: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appending(path: "cloak-audit-\(label)-\(UUID().uuidString)", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    private static func makeTempDir(_ label: String) throws -> URL { try makeCloakTestTempDir("cloak-audit-\(label)") }
+
+    @MainActor
+    private static func makeModelDownloadFixture(
+        _ label: String, filePath: String, size: Int, sha: String, modelName: String, modelLabel: String, engine: Manifest.Model.Engine
+    ) throws -> (root: URL, layout: Layout, model: Manifest.Model, manifest: Manifest) {
+        let root = try Self.makeTempDir(label)
+        let bundle = root.appending(path: "bundle", directoryHint: .isDirectory), support = root.appending(path: "support", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let file = Manifest.Model.File(path: filePath, size: size, sha256: sha, url: URL(string: "https://huggingface.co/example/model/resolve/main/\(filePath)")!)
+        let model = Manifest.Model(name: modelName, label: modelLabel, engine: engine, memory: 0, files: [file])
+        let manifest = Manifest(release: "0.9.6", build: "test", cloakMemory: 8 << 30, model: "other", answerModels: [model], pins: [])
+        return (root, Layout(bundle: bundle, support: support), model, manifest)
     }
 
     private struct UnexpectedDownloadError: LocalizedError {
@@ -72,86 +81,37 @@ struct StateMachineAuditRegressionTests {
     @Test("ModelDownload never wedges at .downloading on non-Fault error or CancellationError")
     @MainActor
     func modelDownloadNeverWedgesOnUnexpectedErrorOrCancellation() async throws {
-        let root = try Self.makeTempDir("model-download")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let bundle = root.appending(path: "bundle", directoryHint: .isDirectory)
-        let support = root.appending(path: "support", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-
-        let file = Manifest.Model.File(
-            path: "weights.gguf",
-            size: 1024,
-            sha256: String(repeating: "b", count: 64),
-            url: URL(string: "https://huggingface.co/example/model/resolve/main/weights.gguf")!)
-        let model = Manifest.Model(name: "test-model", label: "Test", engine: .llama, memory: 0, files: [file])
-        let manifest = Manifest(release: "0.9.6", build: "test", cloakMemory: 8 << 30, model: "other", answerModels: [model], pins: [])
-        let layout = Layout(bundle: bundle, support: support)
-
-        let dl = ModelDownload(model: model, manifest: manifest, layout: layout)
+        let fx = try Self.makeModelDownloadFixture("model-download", filePath: "weights.gguf", size: 1024, sha: String(repeating: "b", count: 64), modelName: "test-model", modelLabel: "Test", engine: .llama)
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+        let dl = ModelDownload(model: fx.model, manifest: fx.manifest, layout: fx.layout)
         dl.fetchOverride = { (_: Manifest.Model.File) in throw UnexpectedDownloadError() }
-        dl.start()
-        await dl.waitForWork()
+        dl.start(); await dl.waitForWork()
         #expect(dl.state == ModelDownload.State.stopped(.failed(.other("unexpected non-Fault failure"))))
-
         dl.fetchOverride = { (_: Manifest.Model.File) in throw CancellationError() }
-        dl.start()
-        await dl.waitForWork()
+        dl.start(); await dl.waitForWork()
         #expect(dl.state == ModelDownload.State.stopped(nil))
     }
 
     @Test("ModelDownload reports checkpointed bytes on paused parallel preallocated .part files instead of full sparse length")
     @MainActor
     func modelDownloadUsesParallelCheckpointBytesWhenPaused() async throws {
-        let root = try Self.makeTempDir("model-download-ckpt")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let bundle = root.appending(path: "bundle", directoryHint: .isDirectory)
-        let support = root.appending(path: "support", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-
-        let totalSize = 3_000_000
-        let sha = String(repeating: "a", count: 64)
-        let file = Manifest.Model.File(
-            path: "model.safetensors", size: totalSize, sha256: sha,
-            url: URL(string: "https://huggingface.co/example/model/resolve/main/model.safetensors")!)
-        let model = Manifest.Model(name: "parallel-test", label: "Parallel Test", engine: .vmlx, memory: 0, files: [file])
-        let manifest = Manifest(release: "0.9.6", build: "test", cloakMemory: 8 << 30, model: "other", answerModels: [model], pins: [])
-        let layout = Layout(bundle: bundle, support: support)
-        let folder = layout.model(model)
+        let totalSize = 3_000_000, sha = String(repeating: "a", count: 64)
+        let fx = try Self.makeModelDownloadFixture("model-download-ckpt", filePath: "model.safetensors", size: totalSize, sha: sha, modelName: "parallel-test", modelLabel: "Parallel Test", engine: .vmlx)
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+        let folder = fx.layout.model(fx.model)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-
-        // Preallocate .part to full size (matching Rust download_parallel_ranges set_len) with only 250_000 bytes completed.
         let partURL = folder.appending(path: "model.safetensors.part")
         FileManager.default.createFile(atPath: partURL.path, contents: nil)
-        let fh = try FileHandle(forWritingTo: partURL)
-        try fh.truncate(atOffset: UInt64(totalSize))
-        try fh.close()
-        let ckptJSON = """
-        {"totalBytes":\(totalSize),"sha256":"\(sha)","segments":[{"start":0,"end":1499999,"completed":150000},{"start":1500000,"end":2999999,"completed":100000}]}
-        """
-        try Data(ckptJSON.utf8).write(to: folder.appending(path: "model.safetensors.part.json"))
-
-        let dl = ModelDownload(model: model, manifest: manifest, layout: layout)
-        #expect(dl.done == 250_000)
-        #expect(dl.hasPartials)
-
-        // Zero completed bytes in checkpoint still reports 0 done (not 3_000_000), while keeping hasPartials = true for Cancel.
-        let zeroCkpt = """
-        {"totalBytes":\(totalSize),"sha256":"\(sha)","segments":[{"start":0,"end":2999999,"completed":0}]}
-        """
-        try Data(zeroCkpt.utf8).write(to: folder.appending(path: "model.safetensors.part.json"))
-        dl.refresh()
-        #expect(dl.done == 0)
-        #expect(dl.hasPartials)
-
-        // Without .part.json (sequential single-stream fallback), falls back to .part file length.
-        try FileManager.default.removeItem(at: folder.appending(path: "model.safetensors.part.json"))
-        let fh2 = try FileHandle(forWritingTo: partURL)
-        try fh2.truncate(atOffset: 400_000)
-        try fh2.close()
-        dl.refresh()
-        #expect(dl.done == 400_000)
+        let fh = try FileHandle(forWritingTo: partURL); try fh.truncate(atOffset: UInt64(totalSize)); try fh.close()
+        let ckptURL = folder.appending(path: "model.safetensors.part.json")
+        try Data(#"{"totalBytes":\#(totalSize),"sha256":"\#(sha)","segments":[{"start":0,"end":1499999,"completed":150000},{"start":1500000,"end":2999999,"completed":100000}]}"#.utf8).write(to: ckptURL)
+        let dl = ModelDownload(model: fx.model, manifest: fx.manifest, layout: fx.layout)
+        #expect(dl.done == 250_000 && dl.hasPartials)
+        try Data(#"{"totalBytes":\#(totalSize),"sha256":"\#(sha)","segments":[{"start":0,"end":2999999,"completed":0}]}"#.utf8).write(to: ckptURL)
+        dl.refresh(); #expect(dl.done == 0 && dl.hasPartials)
+        try FileManager.default.removeItem(at: ckptURL)
+        let fh2 = try FileHandle(forWritingTo: partURL); try fh2.truncate(atOffset: 400_000); try fh2.close()
+        dl.refresh(); #expect(dl.done == 400_000)
     }
 
     // MARK: - 3. DarkbloomMode enforceSecurityProfile Ordering
@@ -340,77 +300,38 @@ struct StateMachineAuditRegressionTests {
         let p1 = CrossRailQuoteParams(origin: .arcUSDC, destination: .baseUSDC, amountText: "10.00", recipient: "0x1111111111111111111111111111111111111111")
         let p2 = CrossRailQuoteParams(origin: .arcUSDC, destination: .baseUSDC, amountText: "25.00", recipient: "0x1111111111111111111111111111111111111111")
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let permit = RelayBasePermitPayload(
-            to: "0x2222222222222222222222222222222222222222",
-            value: "10000000", validAfter: 0,
-            validBefore: UInt64(now.timeIntervalSince1970) + 120,
-            nonce: "0x" + String(repeating: "1", count: 64),
-            api: "https://api.relay.link/execute/permits")
-        let quote = RelayBridgeQuote(
-            requestId: "req-1", originChainId: BridgeAsset.arcUSDC.chainID, destinationChainId: BridgeAsset.baseUSDC.chainID,
-            executionKind: .baseEip3009Permit, depositAddress: nil, basePermit: permit,
-            amountInAtomic: "10000000", amountInFormatted: "10.00", amountInSymbol: "USDC", amountInUsd: "10.00",
-            amountOutFormatted: "9.95", amountOutSymbol: "USDC", amountOutUsd: "9.95",
-            relayerFeeUsd: "0.04", gasFeeUsd: "0.01", timeEstimateSeconds: 3)
+        func mkQuote(_ reqID: String, validBeforeDelta: UInt64) -> RelayBridgeQuote {
+            RelayBridgeQuote(
+                requestId: reqID, originChainId: BridgeAsset.arcUSDC.chainID, destinationChainId: BridgeAsset.baseUSDC.chainID,
+                executionKind: .baseEip3009Permit, depositAddress: nil,
+                basePermit: RelayBasePermitPayload(
+                    to: "0x2222222222222222222222222222222222222222", value: "10000000", validAfter: 0,
+                    validBefore: UInt64(now.timeIntervalSince1970) + validBeforeDelta,
+                    nonce: "0x" + String(repeating: "1", count: 64), api: "https://api.relay.link/execute/permits"),
+                amountInAtomic: "10000000", amountInFormatted: "10.00", amountInSymbol: "USDC", amountInUsd: "10.00",
+                amountOutFormatted: "9.95", amountOutSymbol: "USDC", amountOutUsd: "9.95",
+                relayerFeeUsd: "0.04", gasFeeUsd: "0.01", timeEstimateSeconds: 3)
+        }
+        let quote = mkQuote("req-1", validBeforeDelta: 120)
 
-        // Stale quote arriving after user edited amount must be rejected.
         var state = CrossRailQuoteState.idle
         let staleID = state.beginQuoting(p1)
         state.invalidateIfInputsChanged(currentParams: p2)
-        let acceptedStale = state.acceptQuote(quote, id: staleID, params: p1, now: now)
-        #expect(!acceptedStale)
-        #expect(state == .idle)
+        let staleAccepted = state.acceptQuote(quote, id: staleID, params: p1, now: now)
+        #expect(!staleAccepted && state == .idle)
 
-        // Fresh quote accepted for p1, then rejected if recipient/amount changes before confirm.
-        let freshID = state.beginQuoting(p1)
-        let acceptedFresh = state.acceptQuote(quote, id: freshID, params: p1, now: now)
-        #expect(acceptedFresh)
-        if case .failure(let reason) = state.beginExecuting(currentParams: p2, now: now.addingTimeInterval(5)) {
-            #expect(reason == .inputsChanged)
-        } else {
-            Issue.record("Expected inputsChanged rejection")
+        func acceptAndTry(_ q: RelayBridgeQuote, current: CrossRailQuoteParams, dt: TimeInterval) -> Result<(id: UUID, params: CrossRailQuoteParams, quote: RelayBridgeQuote), CrossRailQuoteState.ExecutionRejection> {
+            let id = state.beginQuoting(p1)
+            let ok = state.acceptQuote(q, id: id, params: p1, now: now)
+            #expect(ok)
+            return state.beginExecuting(currentParams: current, now: now.addingTimeInterval(dt))
         }
-
-        // Expired quote (>60s old) is rejected.
-        let id2 = state.beginQuoting(p1)
-        let accepted2 = state.acceptQuote(quote, id: id2, params: p1, now: now)
-        #expect(accepted2)
-        if case .failure(let reason) = state.beginExecuting(currentParams: p1, now: now.addingTimeInterval(65)) {
-            #expect(reason == .expired)
-        } else {
-            Issue.record("Expected expired rejection")
-        }
-
-        // Quote with expired EIP-3009/permit validBefore is rejected even within 60s window.
-        let expiredPermit = RelayBasePermitPayload(
-            to: permit.to, value: permit.value, validAfter: 0,
-            validBefore: UInt64(now.timeIntervalSince1970) + 10,
-            nonce: permit.nonce, api: permit.api)
-        let expiringQuote = RelayBridgeQuote(
-            requestId: "req-2", originChainId: BridgeAsset.arcUSDC.chainID, destinationChainId: BridgeAsset.baseUSDC.chainID,
-            executionKind: .baseEip3009Permit, depositAddress: nil, basePermit: expiredPermit,
-            amountInAtomic: "10000000", amountInFormatted: "10.00", amountInSymbol: "USDC", amountInUsd: "10.00",
-            amountOutFormatted: "9.95", amountOutSymbol: "USDC", amountOutUsd: "9.95",
-            relayerFeeUsd: "0.04", gasFeeUsd: "0.01", timeEstimateSeconds: 3)
-        let id3 = state.beginQuoting(p1)
-        let accepted3 = state.acceptQuote(expiringQuote, id: id3, params: p1, now: now)
-        #expect(accepted3)
-        if case .failure(let reason) = state.beginExecuting(currentParams: p1, now: now.addingTimeInterval(15)) {
-            #expect(reason == .permitExpired)
-        } else {
-            Issue.record("Expected permitExpired rejection")
-        }
-
-        // Valid quote transitions cleanly into .executing bound to p1.
-        let id4 = state.beginQuoting(p1)
-        let accepted4 = state.acceptQuote(quote, id: id4, params: p1, now: now)
-        #expect(accepted4)
-        if case .success(let bound) = state.beginExecuting(currentParams: p1, now: now.addingTimeInterval(5)) {
-            #expect(bound.params == p1 && bound.quote.requestId == "req-1")
-            #expect(state.isExecuting)
-        } else {
-            Issue.record("Expected valid quote to enter .executing")
-        }
+        if case .failure(let reason) = acceptAndTry(quote, current: p2, dt: 5) { #expect(reason == .inputsChanged) } else { Issue.record("Expected inputsChanged rejection") }
+        if case .failure(let reason) = acceptAndTry(quote, current: p1, dt: 65) { #expect(reason == .expired) } else { Issue.record("Expected expired rejection") }
+        if case .failure(let reason) = acceptAndTry(mkQuote("req-2", validBeforeDelta: 10), current: p1, dt: 15) { #expect(reason == .permitExpired) } else { Issue.record("Expected permitExpired rejection") }
+        if case .success(let bound) = acceptAndTry(quote, current: p1, dt: 5) {
+            #expect(bound.params == p1 && bound.quote.requestId == "req-1" && state.isExecuting)
+        } else { Issue.record("Expected valid quote to enter .executing") }
     }
 
     // MARK: - 7. Conversation Mode Mutual-Exclusion Decoding
@@ -561,28 +482,16 @@ struct StateMachineAuditRegressionTests {
     @Test("ModelDownload low-disk preflight refuses start() and repair() without trapping isReplacing = true")
     @MainActor
     func modelDownloadLowDiskPreflightDoesNotTrapIsReplacing() throws {
-        let root = try Self.makeTempDir("model-low-disk")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let bundle = root.appending(path: "bundle", directoryHint: .isDirectory)
-        let support = root.appending(path: "support", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        let file = Manifest.Model.File(path: "huge.gguf", size: 1 << 50, sha256: String(repeating: "c", count: 64), url: URL(string: "https://huggingface.co/example/huge/resolve/main/huge.gguf")!)
-        let model = Manifest.Model(name: "huge-model", label: "Huge", engine: .llama, memory: 0, files: [file])
-        let manifest = Manifest(release: "0.11.0", build: "qa", cloakMemory: 8 << 30, model: "other", answerModels: [model], pins: [])
-        let layout = Layout(bundle: bundle, support: support)
-        let installedDir = layout.model(model)
+        let fx = try Self.makeModelDownloadFixture("model-low-disk", filePath: "huge.gguf", size: 1 << 50, sha: String(repeating: "c", count: 64), modelName: "huge-model", modelLabel: "Huge", engine: .llama)
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+        let installedDir = fx.layout.model(fx.model)
         try FileManager.default.createDirectory(at: installedDir, withIntermediateDirectories: true)
         try Data("prior-version".utf8).write(to: installedDir.appending(path: "old-weights.gguf"))
-
-        let dl = ModelDownload(model: model, manifest: manifest, layout: layout)
+        let dl = ModelDownload(model: fx.model, manifest: fx.manifest, layout: fx.layout)
         dl.start()
-        #expect(!dl.isReplacing)
-        #expect(dl.state == .stopped(nil))
+        #expect(!dl.isReplacing && dl.state == .stopped(nil))
         if case .disk = dl.blocked {} else { Issue.record("Expected .disk block, got \(String(describing: dl.blocked))") }
-
         dl.repair()
-        #expect(!dl.isReplacing)
-        #expect(dl.state == .stopped(nil))
+        #expect(!dl.isReplacing && dl.state == .stopped(nil))
     }
 }

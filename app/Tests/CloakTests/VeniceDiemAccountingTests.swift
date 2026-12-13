@@ -20,10 +20,7 @@ struct VeniceDiemAccountingTests {
         return try await Venice(auth: .key("sk-test-diem"), transport: transport).ask(VeniceChat(model: "llama-3.3-70b", tier: .private, pays: .key), turn: turn.id, in: Conversation(turns: [turn]), partial: { _ in })
     }
     private static func httpPost(port: UInt16, path: String, auth: String, body: String) async throws -> (status: Int, body: String) {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
-        req.httpMethod = "POST"; req.setValue(auth, forHTTPHeaderField: "Authorization"); req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = Data(body.utf8)
-        let (data, response) = try await URLSession.shared.data(for: req)
-        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+        try await cloakTestHTTPPostAuth(port: port, path: path, auth: auth, body: body)
     }
     private static func accountCheck(key: String, body: String, now: Date) async throws -> VeniceAccount {
         try await Venice(auth: .key(key), transport: Self.makeTransport { _ in (200, [:], body) }, now: { now }, random: { Array(repeating: 0, count: $0) }).account()

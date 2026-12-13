@@ -394,7 +394,10 @@ impl ProviderRegistry {
         if !url.username().is_empty() || url.password().is_some() { return Err(RegistryError::DisallowedUrl(raw_url.into())); }
         let compiled = Self::compiled_origins_for(&def.id).unwrap_or(&[]);
         let origin_ok = def.allowed_origins.iter().any(|o| compiled.contains(&o.as_str()) && Url::parse(o).ok().is_some_and(|exp| exp.origin() == url.origin()));
-        let path_ok = def.allowed_path_prefixes.iter().any(|p| url.path() == p || url.path().starts_with(p));
+        let path_ok = def.allowed_path_prefixes.iter().any(|p| {
+            if p == "/" { return url.path() == "/"; }
+            if p.ends_with('/') { url.path().starts_with(p) } else { url.path() == p || url.path().strip_prefix(p).is_some_and(|r| r.starts_with('/')) }
+        });
         if origin_ok && path_ok { Ok(url) } else { Err(RegistryError::DisallowedUrl(raw_url.into())) }
     }
     pub fn apply_overlay(&mut self, overlay: &SignedCatalogOverlay) -> Result<(), RegistryError> {
@@ -426,6 +429,8 @@ impl ProviderRegistry {
         for entry in &overlay.providers {
             if let Some(def) = self.providers.get_mut(&entry.id) {
                 if let Some(ref name) = entry.display_name { def.display_name = name.clone(); }
+                if let Some(ref origins) = entry.allowed_origins { def.allowed_origins = origins.clone(); }
+                if let Some(req) = entry.required_profile { def.required_profile = req; }
                 if let Some(caps) = entry.capabilities { def.capabilities = caps; }
                 if let Some(ref pm) = entry.privacy_matrix { def.privacy_matrix = pm.clone(); }
             }

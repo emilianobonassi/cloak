@@ -104,6 +104,17 @@ public enum SparklePQVerifier {
         return file
     }
 
+    public static func verifyDownloadedArchive(filenames: [String], manifest: VerifiedManifest, sparkleCacheRoot: URL) throws -> URL {
+        let candidates = filenames.filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { throw VerificationError.artifactNotFound("downloaded archive") }
+        var lastMissing: Error = VerificationError.artifactNotFound(candidates[0])
+        for name in candidates {
+            do { return try verifyDownloadedArchive(filename: name, manifest: manifest, sparkleCacheRoot: sparkleCacheRoot) }
+            catch VerificationError.artifactNotFound { lastMissing = VerificationError.artifactNotFound(name) }
+        }
+        throw lastMissing
+    }
+
     public static func verifyStagedAppBundle(manifest: VerifiedManifest, sparkleCacheRoot: URL, codeVerifier: CodeVerifier = { await ReleaseVerification.inspectBundle(at: $0) }) async throws -> URL {
         let fm = FileManager.default
         guard let appURL = newest(under: sparkleCacheRoot, skip: "PersistentDownloads", match: {

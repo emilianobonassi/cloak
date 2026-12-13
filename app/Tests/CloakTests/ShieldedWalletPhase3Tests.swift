@@ -175,4 +175,26 @@ struct ShieldedWalletPhase3Tests {
             #expect(fundRes.isApproved, "Expected preview \(target.rawValue) quote to pass verifier, got \(fundRes.reasons)")
         }
     }
+
+    @Test("Adversarial oracle heartbeat cap, two-sided divergence, and extreme ratio/timestamp overflow fail closed without trapping")
+    func adversarialOracleHeartbeatDivergenceAndOverflow() {
+        let (req, _) = Self.makeValidSwapPair()
+        let hugeHb = ChainlinkOracleReference(feedAddress: Self.ethUsdFeed, pairLabel: "USDC / ETH", referenceRateDecimal: "0.0004", updatedAtUnix: Self.nowUnix - 10, heartbeatSeconds: Int.max)
+        #expect(hugeHb.isStale(nowUnix: Self.nowUnix))
+        let minTs = ChainlinkOracleReference(feedAddress: Self.ethUsdFeed, pairLabel: "USDC / ETH", referenceRateDecimal: "0.0004", updatedAtUnix: Int64.min, heartbeatSeconds: 3600)
+        #expect(minTs.isStale(nowUnix: Self.nowUnix) && !minTs.isFutureSkewed(nowUnix: Self.nowUnix))
+        let (_, overQuoted) = Self.makeValidSwapPair(expectedBuy: "5.0000", minBuy: "4.9800")
+        let overRes = PrivateSwapQuoteVerifier.verify(quote: overQuoted, against: req, securityProfile: .privateCloud, nowUnix: Self.nowUnix)
+        #expect(!overRes.isApproved && overRes.reasons.contains { if case .oracleRateDivergence = $0 { return true }; return false })
+        let (aiReq, aiBase) = Self.makeValidAIFundPair(target: .veniceBaseUsdc, ephemeral: Self.ephemeralVenice)
+        let extremeFee = PrivateAIFundingQuote(
+            quoteId: aiBase.quoteId, target: aiBase.target, sourceChainId: aiBase.sourceChainId, sourceTokenSymbol: aiBase.sourceTokenSymbol, sourceAmountDecimal: aiBase.sourceAmountDecimal,
+            freshEphemeralAddress: aiBase.freshEphemeralAddress, addressIndex: aiBase.addressIndex, isolatedTorCircuitId: aiBase.isolatedTorCircuitId, routeSummary: aiBase.routeSummary,
+            estimatedAiCreditsUsd: aiBase.estimatedAiCreditsUsd, minReceivedDecimal: aiBase.minReceivedDecimal, feeDecimal: "999999999999999999999999999999",
+            chainlinkReferenceRateDecimal: aiBase.chainlinkReferenceRateDecimal, chainlinkOracle: aiBase.chainlinkOracle, expiresAtUnix: Int64.max,
+            privacyGuarantees: aiBase.privacyGuarantees, residualRisks: aiBase.residualRisks
+        )
+        let feeRes = PrivateAIFundingVerifier.verify(quote: extremeFee, against: aiReq, securityProfile: .privateCloud, nowUnix: Self.nowUnix)
+        #expect(!feeRes.isApproved && feeRes.reasons.contains { if case .feeExceedsCeiling = $0 { return true }; return false })
+    }
 }

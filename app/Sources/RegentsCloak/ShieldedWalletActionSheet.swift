@@ -337,7 +337,6 @@ struct ShieldedWalletActionSheet: View {
 
 private extension ShieldedWalletAction.Kind {
     var title: String { switch self { case .deposit: "Deposit"; case .send: "Send"; case .withdraw: "Withdraw" } }
-    var phase2ActionKind: ShieldedActionKind { switch self { case .deposit: .shield; case .send: .privateTransfer; case .withdraw: .unshield } }
     func visibility(for mode: ShieldedWalletBroadcastMode, on chain: ShieldedChainId) -> String {
         switch self {
         case .deposit: "Visible on \(chain.displayName): your public address, the token and the amount."

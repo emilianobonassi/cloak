@@ -118,7 +118,7 @@ export default function TrustProofsDialog({ platform, onClose, onAnnounce }: { p
             </SectionCard>
 
             <SectionCard title="Formal Checks" icon={<FunctionSquare aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-2"><StatusPill tone="neutral">19 models (89 configs)</StatusPill><StatusPill tone="green">6 VM checks · 0 undecided</StatusPill></div>
+              <div className="flex flex-wrap items-center gap-2"><StatusPill tone="neutral">44 models (205 configs)</StatusPill><StatusPill tone="green">6 VM checks · 0 undecided</StatusPill></div>
               <KvList rows={[{
                 label: "Account",
                 value: account?.connected ? (account.suspendedByProfile ? "Linked (paused outside All modes)" : "Linked (All modes only)") : "Cloak needs no Regents account.",

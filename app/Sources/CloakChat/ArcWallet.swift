@@ -4,9 +4,7 @@ import Foundation
 public enum CircleContracts {
     public static let arcUSDC = "0x3600000000000000000000000000000000000000"
     public static let baseUSDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-    public static let ethereumUSDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
     public static let tokenMessengerV2 = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
-    public static let messageTransmitterV2 = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
     public static let gatewayWallet = "0x77777777Dcc4d5A8B6E418Fd04D8997ef11000eE"
     public static let gatewayMinter = "0x2222222d7164433c4C09B0b0D809a9b52C04C205"
     public static let fastTransferFinalityThreshold: UInt32 = 1000, standardFinalityThreshold: UInt32 = 2000
@@ -258,7 +256,11 @@ public enum ArcClient {
 
     public static func cctpMint(destination: PaymentNetwork = .base, message: String, attestation: String, key: @escaping Remote.Key, exchange: Exchange) async throws(RemoteStop) -> CircleCCTPMintReceipt {
         guard let dstDomain = destination.circleDomain else { throw RemoteStop(code: .failed, detail: "Destination network has no Circle domain ID.") }
-        return try await Remote.run(exchange) { ["op": "circle_cctp_mint", "key": try Remote.hexKey(key), "destinationDomain": dstDomain, "message": message, "attestation": attestation] }
+        let msg = message.trimmingCharacters(in: .whitespacesAndNewlines), att = attestation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isNonEmptyHexPayload(msg), isNonEmptyHexPayload(att) else {
+            throw RemoteStop(code: .failed, detail: "CCTP mint requires valid 0x-prefixed message and attestation hex payloads.")
+        }
+        return try await Remote.run(exchange) { ["op": "circle_cctp_mint", "key": try Remote.hexKey(key), "destinationDomain": dstDomain, "message": msg, "attestation": att] }
     }
 
     public static func gatewayDeposit(source: PaymentNetwork = .arc, amount: ArcUSDC, key: @escaping Remote.Key, exchange: Exchange) async throws(RemoteStop) -> CircleGatewayDepositReceipt {
@@ -274,6 +276,9 @@ public enum ArcClient {
     ) async throws(RemoteStop) -> CircleGatewayTransferReceipt {
         let (srcDomain, dstDomain) = try distinctDomains(source, destination), to = try requireAddress(recipient)
         try requirePositive(amount, label: "Transfer")
+        guard maxFee.microUnits > 0, maxFee.microUnits <= CircleGatewayEstimate.hardMaxFeeCeilingMicros else {
+            throw RemoteStop(code: .failed, detail: "Circle Gateway maxFee must be between $0.000001 and \(ArcUSDC(microUnits: CircleGatewayEstimate.hardMaxFeeCeilingMicros).formattedUSD).")
+        }
         return try await Remote.run(exchange) {
             ["op": "circle_gateway_transfer", "key": try Remote.hexKey(key), "sourceDomain": srcDomain, "destinationDomain": dstDomain,
              "recipient": to, "amount": String(amount.erc20Units), "maxFee": String(maxFee.erc20Units), "enableForwarder": enableForwarder, "executeMint": executeMint]
@@ -305,6 +310,11 @@ public enum ArcClient {
     private static func distinctDomains(_ s: PaymentNetwork, _ d: PaymentNetwork) throws(RemoteStop) -> (UInt32, UInt32) {
         guard let src = s.circleDomain, let dst = d.circleDomain, src != dst else { throw RemoteStop(code: .failed, detail: "Both source and destination must be distinct Circle domains.") }
         return (src, dst)
+    }
+    private static func isNonEmptyHexPayload(_ raw: String) -> Bool {
+        guard raw.hasPrefix("0x") || raw.hasPrefix("0X") else { return false }
+        let hex = raw.dropFirst(2)
+        return !hex.isEmpty && hex.count.isMultiple(of: 2) && hex.allSatisfy(\.isHexDigit)
     }
     private static func requireAddress(_ address: String) throws(RemoteStop) -> String {
         guard isValidEVMAddress(address) else { throw RemoteStop(code: .failed, detail: "Recipient must be a valid 0x EVM address.") }

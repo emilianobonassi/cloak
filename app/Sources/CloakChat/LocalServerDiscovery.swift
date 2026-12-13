@@ -113,14 +113,6 @@ public struct DiscoveredLocalModel: Identifiable, Equatable, Hashable, Sendable,
     }
     public var supportsEmbeddings: Bool { capabilities.contains("embeddings") }
     public var supportsDecisions: Bool { capabilities.contains("decision") }
-    public var localityDisclosure: String {
-        switch server {
-        case .lmStudio:
-            "External loopback API — execution location is not verified by Cloak (LM Link or remote MCP tools may forward requests off-device)."
-        default:
-            "External loopback API — execution location is not verified by Cloak (remote plugins or proxies configured in this server may leave this device)."
-        }
-    }
     public var displayName: String {
         (modelID.split(separator: "/").last.map(String.init) ?? modelID)
             .replacingOccurrences(of: ".gguf", with: "", options: .caseInsensitive)

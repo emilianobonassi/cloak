@@ -1371,7 +1371,13 @@ fn systemd_user_unit_path() -> PathBuf {
         .join("systemd").join("user").join("cloakd.service")
 }
 
-fn quote_systemd_arg(value: &str) -> String { format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")) }
+fn quote_systemd_arg(value: &str) -> String {
+    let escaped: String = value.chars().fold(String::with_capacity(value.len()), |mut out, ch| {
+        match ch { '\r' | '\n' | '\0' => out.push(' '), '\\' => out.push_str("\\\\"), '"' => out.push_str("\\\""), '%' => out.push_str("%%"), _ => out.push(ch) }
+        out
+    });
+    format!("\"{escaped}\"")
+}
 
 fn render_systemd_unit(cloak_exe: &Path, port: u16, local_url: Option<&str>) -> String {
     let mut exec = format!("{} serve --port {port}", quote_systemd_arg(&cloak_exe.to_string_lossy()));
@@ -1380,7 +1386,7 @@ fn render_systemd_unit(cloak_exe: &Path, port: u16, local_url: Option<&str>) -> 
     }
     format!(
         "[Unit]\nDescription=Regents Cloak — Local AI Privacy Gateway (127.0.0.1)\nDocumentation=https://github.com/regents-ai/cloak\nAfter=network.target\n\n\
-         [Service]\nType=simple\nExecStart={exec}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\nPrivateTmp=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\nUMask=0077\n\n\
+         [Service]\nType=simple\nExecStart={exec}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\nUMask=0077\n\n\
          [Install]\nWantedBy=default.target\n"
     )
 }
@@ -1483,7 +1489,7 @@ fn run_desktop_overlay(
     {
         use std::os::unix::net::UnixStream;
         let sock = storage::default_runtime_dir().join("quickbar.sock");
-        if sock.exists() && let Ok(mut s) = UnixStream::connect(&sock) {
+        if storage::unix_socket_owned_by_self(&sock) && let Ok(mut s) = UnixStream::connect(&sock) {
             let _ = (s.set_read_timeout(Some(Duration::from_secs(2))), s.set_write_timeout(Some(Duration::from_secs(2))));
             if s.write_all(format!("{socket_cmd}\n").as_bytes()).is_ok() {
                 let _ = (s.flush(), s.read(&mut [0u8; 32]));
@@ -2039,9 +2045,11 @@ mod tests {
     #[test]
     fn renders_hardened_systemd_user_unit_and_registers_wired_app_key() {
         let unit = render_systemd_unit(Path::new("/usr/local/bin/cloak"), 8742, Some("http://127.0.0.1:11434"));
-        for needle in ["[Unit]", "ExecStart=\"/usr/local/bin/cloak\" serve --port 8742 --local-url \"http://127.0.0.1:11434\"", "NoNewPrivileges=yes", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX", "UMask=0077", "WantedBy=default.target"] {
+        for needle in ["[Unit]", "ExecStart=\"/usr/local/bin/cloak\" serve --port 8742 --local-url \"http://127.0.0.1:11434\"", "NoNewPrivileges=yes", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK", "UMask=0077", "WantedBy=default.target"] {
             assert!(unit.contains(needle), "missing {needle}");
         }
+        assert!(!unit.contains("PrivateTmp=yes"), "unprivileged user unit must avoid PrivateTmp mount namespace failures");
+        assert_eq!(quote_systemd_arg("/opt/100%/cloak\n--evil"), "\"/opt/100%%/cloak --evil\"");
         let dir = tempfile::tempdir().unwrap();
         let key = generate_app_api_key();
         register_wired_app_key(dir.path(), "Claude Code", &key).unwrap();

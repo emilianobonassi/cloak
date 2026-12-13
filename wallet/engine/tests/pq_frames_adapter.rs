@@ -95,7 +95,12 @@ async fn start_mock_frames_rpc(state: Arc<Mutex<MockRpcState>>) -> String {
                         }
                         "eth_getTransactionReceipt" => {
                             let h = params.first().and_then(Value::as_str).unwrap_or("");
-                            st.receipts.get(h).cloned().or_else(|| st.receipts.values().last().cloned()).unwrap_or(Value::Null)
+                            st.receipts.get(h).cloned().or_else(|| {
+                                st.receipts.values().last().cloned().map(|mut v| {
+                                    if !h.is_empty() { v["transactionHash"] = json!(h); }
+                                    v
+                                })
+                            }).unwrap_or(Value::Null)
                         }
                         _ => Value::Null,
                     }

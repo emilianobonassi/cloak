@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -135,7 +136,15 @@ func parseBareOrigin(raw string, maxLen int) (*url.URL, bool) {
 
 func validTailscaleOrigin(raw string) bool {
 	u, ok := parseBareOrigin(raw, 512)
-	return ok && u.Scheme == "https" && strings.HasSuffix(strings.ToLower(u.Hostname()), ".ts.net")
+	if !ok || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return len(host) > len(".ts.net") &&
+		strings.HasSuffix(host, ".ts.net") &&
+		!strings.HasPrefix(host, ".") &&
+		!strings.Contains(host, "..") &&
+		!strings.ContainsAny(host, " \t\r\n")
 }
 
 func validLANOrigin(raw string) bool {
@@ -147,7 +156,8 @@ func validLANOrigin(raw string) bool {
 	if host == "" {
 		return false
 	}
-	if strings.HasSuffix(host, ".local") && len(host) > len(".local") && !strings.ContainsAny(host, " \t\r\n") {
+	if strings.HasSuffix(host, ".local") && len(host) > len(".local") &&
+		!strings.HasPrefix(host, ".") && !strings.Contains(host, "..") && !strings.ContainsAny(host, " \t\r\n") {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -218,6 +228,19 @@ func currentHandoffSANIPs() []net.IP {
 	return ips
 }
 
+func writePrivateFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil { return err }
+	f, err := os.CreateTemp(dir, ".cloak-tls-*")
+	if err != nil { return err }
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0o600); err == nil { _, err = f.Write(data) }
+	if err == nil { err = f.Sync() }
+	if closeErr := f.Close(); err == nil { err = closeErr }
+	if err != nil { return err }
+	return os.Rename(f.Name(), path)
+}
+
 func loadOrCreateTLSConfig(storagePath, certPath, keyPath string) (*tls.Config, string, error) {
 	if strings.TrimSpace(certPath) != "" || strings.TrimSpace(keyPath) != "" {
 		return loadOptionalTLSConfig(certPath, keyPath)
@@ -234,7 +257,7 @@ func loadOrCreateTLSConfig(storagePath, certPath, keyPath string) (*tls.Config, 
 		if priv, err = ecdsa.GenerateKey(elliptic.P256(), crand.Reader); err != nil { return nil, "", err }
 		der, err := x509.MarshalECPrivateKey(priv)
 		if err != nil { return nil, "", err }
-		if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), 0o600); err != nil { return nil, "", err }
+		if err := writePrivateFileAtomic(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})); err != nil { return nil, "", err }
 	}
 	ips := currentHandoffSANIPs()
 	reuse := false
@@ -257,7 +280,7 @@ func loadOrCreateTLSConfig(storagePath, certPath, keyPath string) (*tls.Config, 
 		}
 		der, err := x509.CreateCertificate(crand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 		if err != nil { return nil, "", err }
-		if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil { return nil, "", err }
+		if err := writePrivateFileAtomic(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); err != nil { return nil, "", err }
 	}
 	return loadOptionalTLSConfig(certFile, keyFile)
 }
@@ -411,6 +434,20 @@ func containsForbiddenLeak(raw string) bool {
 		}
 	}
 	return privKeyHexPattern.MatchString(raw)
+}
+
+func streamDeltaContainsLeak(accumulated, delta string) bool {
+	if containsForbiddenLeak(delta) {
+		return true
+	}
+	if accumulated == "" {
+		return false
+	}
+	const overlap = 128
+	if len(accumulated) > overlap {
+		accumulated = accumulated[len(accumulated)-overlap:]
+	}
+	return containsForbiddenLeak(accumulated + delta)
 }
 
 func marshalRedactedChecked(v any, errMsg string, allowTxHash bool) ([]byte, error) {
@@ -1097,13 +1134,6 @@ func (s *server) registerStreamLocked(parent context.Context, deviceHash string)
 	}
 }
 
-func (s *server) activateEmergencyLock() {
-	s.mu.Lock()
-	s.meshLocked = true
-	s.cancelActiveStreamsLocked()
-	s.mu.Unlock()
-}
-
 func (s *server) isMeshLocked() bool {
 	s.mu.Lock()
 	locked := s.meshLocked
@@ -1552,6 +1582,7 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 		return
 	}
 	var reqPayload companionRequest
+	emergencyLock := false
 
 	switch {
 	case r.Method == "GET" && subpath == "status":
@@ -1630,7 +1661,7 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 			})
 			return
 		}
-		s.activateEmergencyLock()
+		emergencyLock = true
 		reqPayload.Operation, reqPayload.ControlSecurityProfile = "control-security-profile", body
 	default:
 		http.NotFound(w, r)
@@ -1640,6 +1671,10 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 	deviceHash, ok := s.requirePairedLocked(w, r)
 	if !ok {
 		return
+	}
+	if emergencyLock {
+		s.meshLocked = true
+		s.cancelActiveStreamsLocked()
 	}
 	res, ok := s.dispatchCompanionLocked(w, r, 10*time.Second, 503, "Cloak Desktop is unavailable", reqPayload)
 	if !ok {
@@ -1786,7 +1821,7 @@ func (e *streamDeltaEmitter) emit(delta string) error {
 	if delta == "" {
 		return nil
 	}
-	if containsForbiddenLeak(delta) || containsForbiddenLeak(e.replyBuf.String()+delta) {
+	if streamDeltaContainsLeak(e.replyBuf.String(), delta) {
 		e.leaked = true
 		e.endStream()
 		return errStreamLeakBlocked
@@ -2051,6 +2086,18 @@ func (s *server) doorBaseURL() string {
 	return validLoopbackDoorURL(os.Getenv("CLOAK_DOOR_URL"))
 }
 
+var loopbackDoorHTTPClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}()
+
 func proxyLoopbackDoor(ctx context.Context, method, targetURL string, body []byte) (int, []byte, error) {
 	var r io.Reader
 	if body != nil {
@@ -2066,11 +2113,14 @@ func proxyLoopbackDoor(ctx context.Context, method, targetURL string, body []byt
 	if tok := strings.TrimSpace(os.Getenv("CLOAK_DOOR_TOKEN")); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := loopbackDoorHTTPClient.Do(req)
 	if err != nil {
 		return 502, nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return 502, nil, errors.New("loopback door redirect rejected")
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil || len(data) > maxBody {
 		return 502, nil, errors.New("upstream response too large")

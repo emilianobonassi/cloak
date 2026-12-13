@@ -68,10 +68,14 @@ public struct RegentsAccountSummary: Codable, Equatable, Sendable {
     }
 }
 
-public struct PendingRegentsDeviceLink: Sendable {
+public struct PendingRegentsDeviceLink: Sendable, CustomDebugStringConvertible {
     public let linkId: String, shortCode: String, qrUrl: URL, pollIntervalSeconds: Int, expiresAtUnix: Int64
     public let requestedScopes: [String], deviceSigningPubKeyB64Url: String, deviceBoxPubKeyB64Url: String
     let pkceVerifier: String, signingPrivateKeyRaw: Data
+
+    public var debugDescription: String {
+        "PendingRegentsDeviceLink(linkId: \(linkId), shortCode: \(shortCode), qrUrl: \(qrUrl.absoluteString), expiresAtUnix: \(expiresAtUnix), pkceVerifier: <redacted>, signingPrivateKeyRaw: <redacted>)"
+    }
 
     public init(
         linkId: String, shortCode: String, qrUrl: URL, pollIntervalSeconds: Int, expiresAtUnix: Int64, requestedScopes: [String],
@@ -97,10 +101,14 @@ public struct RegentsAccountStatus: Equatable, Sendable {
     }
 }
 
-public struct SealedRegentsAccountSession: Codable, Equatable, Sendable {
+public struct SealedRegentsAccountSession: Codable, Equatable, Sendable, CustomDebugStringConvertible {
     public let version: Int, deviceId: String, deviceSessionToken: String, sessionExpiresAtUnix: Int64
     public let deviceSigningPubKeyB64Url: String, deviceBoxPubKeyB64Url: String
     public var account: RegentsAccountSummary
+
+    public var debugDescription: String {
+        "SealedRegentsAccountSession(version: \(version), deviceId: \(deviceId), deviceSessionToken: <redacted>, sessionExpiresAtUnix: \(sessionExpiresAtUnix), account: \(account.privyUserId))"
+    }
 }
 private func decodeFlexibleID<K: CodingKey>(_ c: KeyedDecodingContainer<K>, forKey key: K) -> String {
     if let s = try? c.decode(String.self, forKey: key) { return s }
@@ -207,6 +215,7 @@ public struct RegentsHTTPResponse: Sendable {
 public protocol RegentsAccountTransport: Sendable { func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse }
 
 public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable {
+    private static let maxResponseBytes = 2 * 1024 * 1024
     private let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 15, resourceTimeout: 20) {
         $0.httpCookieAcceptPolicy = .never
     }
@@ -216,6 +225,7 @@ public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable
         do {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw RegentsAccountError.protocolError("non-HTTP response") }
+            guard data.count <= Self.maxResponseBytes else { throw RegentsAccountError.protocolError("response exceeded 2 MiB limit") }
             return RegentsHTTPResponse(statusCode: http.statusCode, body: data)
         } catch let err as RegentsAccountError { throw err } catch { throw .network(error.localizedDescription) }
     }
@@ -234,13 +244,25 @@ public enum RegentsAccountCrypto {
         data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
     public static func generatePKCEPair() -> (verifier: String, challengeS256: String) {
-        let p: PKCEPairRes = try! CloakFFI.invoke("regents_account.generate_pkce_pair"); return (p.verifier, p.challenge)
+        if let p: PKCEPairRes = try? CloakFFI.invoke("regents_account.generate_pkce_pair") { return (p.verifier, p.challenge) }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
+        }
+        let verifier = base64URLNoPad(Data(bytes))
+        return (verifier, pkceS256Challenge(for: verifier))
     }
     public static func pkceS256Challenge(for verifier: String) -> String {
-        (try! CloakFFI.invoke("regents_account.compute_pkce_s256_challenge", params: VerifierReq(verifier: verifier)) as ChallengeRes).challenge
+        if let res: ChallengeRes = try? CloakFFI.invoke("regents_account.compute_pkce_s256_challenge", params: VerifierReq(verifier: verifier)) {
+            return res.challenge
+        }
+        return base64URLNoPad(Data(SHA256.hash(data: Data(verifier.utf8))))
     }
     public static func canonicalPollMessage(linkId: String, pkceVerifier: String) -> String {
-        (try! CloakFFI.invoke("regents_account.canonical_link_poll_message", params: PollMsgReq(linkId: linkId, pkceVerifier: pkceVerifier)) as MsgRes).message
+        if let res: MsgRes = try? CloakFFI.invoke("regents_account.canonical_link_poll_message", params: PollMsgReq(linkId: linkId, pkceVerifier: pkceVerifier)) {
+            return res.message
+        }
+        return "\(RegentsAccountConstants.signDomain):\(linkId):\(pkceVerifier)"
     }
     public static func verifyPollSignature(publicKeyB64Url: String, linkId: String, pkceVerifier: String, signatureB64Url: String) -> Bool {
         (try? CloakFFI.invoke("regents_account.verify_link_poll_signature", params: VerifyReq(publicKeyB64: publicKeyB64Url, signatureB64: signatureB64Url, linkId: linkId, pkceVerifier: pkceVerifier)) as ValidRes)?.valid ?? false
@@ -274,12 +296,31 @@ public struct RegentsAccountClient: Sendable {
         throw .httpsRequired
     }
 
+    public static func validateSameOrigin(_ url: URL, base: URL) throws(RegentsAccountError) {
+        guard let cand = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let origin = URLComponents(url: base, resolvingAgainstBaseURL: true),
+              let cScheme = cand.scheme?.lowercased(), let oScheme = origin.scheme?.lowercased(),
+              let cHost = cand.host?.lowercased(), let oHost = origin.host?.lowercased() else {
+            throw .invalidEndpoint(url.absoluteString)
+        }
+        let cPort = cand.port ?? (cScheme == "https" ? 443 : 80)
+        let oPort = origin.port ?? (oScheme == "https" ? 443 : 80)
+        guard cScheme == oScheme, cHost == oHost, cPort == oPort else {
+            throw .invalidEndpoint("qrUrl origin does not match configured Regents API base")
+        }
+    }
+
     public func status(in profile: SecurityProfile) throws(RegentsAccountError) -> RegentsAccountStatus {
         let allowed = profile.allowsCloudIntegrations
         guard let s = try storage.load() else {
             return RegentsAccountStatus(connected: false, suspendedByProfile: false, allowedInCurrentProfile: allowed,
                                         profileNotice: allowed ? nil : profile.refusalMessage(for: "Regents Account (Privy)"),
                                         deviceId: nil, account: nil, sessionExpiresAtUnix: nil)
+        }
+        if nowUnix() >= s.sessionExpiresAtUnix {
+            return RegentsAccountStatus(connected: false, suspendedByProfile: false, allowedInCurrentProfile: allowed,
+                                        profileNotice: "Regents Account session expired; reconnect to refresh.",
+                                        deviceId: nil, account: nil, sessionExpiresAtUnix: s.sessionExpiresAtUnix)
         }
         return RegentsAccountStatus(connected: true, suspendedByProfile: !allowed, allowedInCurrentProfile: allowed,
                                     profileNotice: allowed ? nil : "Regents Account paused under \(profile.title) (zero background requests).",
@@ -311,6 +352,7 @@ public struct RegentsAccountClient: Sendable {
         let wire: StartReply = try decodeJSON(resp.body, error: "malformed start reply")
         guard let qrURL = URL(string: wire.qrUrl) else { throw .protocolError("invalid qrUrl") }
         try Self.validateURL(qrURL, allowLoopbackHTTP: allowLoopbackHTTPForTests)
+        try Self.validateSameOrigin(qrURL, base: apiBase)
         return PendingRegentsDeviceLink(linkId: wire.linkId, shortCode: wire.shortCode, qrUrl: qrURL, pollIntervalSeconds: max(1, min(30, wire.pollIntervalSeconds ?? 2)),
                                         expiresAtUnix: wire.expiresAtUnix, requestedScopes: RegentsAccountConstants.defaultV1Scopes,
                                         deviceSigningPubKeyB64Url: signingPubB64, deviceBoxPubKeyB64Url: boxPubB64, pkceVerifier: verifier, signingPrivateKeyRaw: signingKey.rawRepresentation)
@@ -331,65 +373,79 @@ public struct RegentsAccountClient: Sendable {
         let resp = try await sendRequest(path: "api/v1/cloak/device-link/poll", method: "POST", bodyData: pollBody)
         try Self.assertAllowed(in: currentProfile?() ?? profile)
         if resp.statusCode == 410 { return .expired }
+        if resp.statusCode >= 400 && resp.statusCode != 403 {
+            throw .network("Regents poll service returned HTTP \(resp.statusCode).")
+        }
         let wire: PollReply = try decodeJSON(resp.body, error: "malformed poll reply")
         switch wire.status {
-        case "pending": return .pending(expiresAtUnix: wire.expiresAtUnix ?? pending.expiresAtUnix)
+        case "pending" where (200..<300).contains(resp.statusCode): return .pending(expiresAtUnix: wire.expiresAtUnix ?? pending.expiresAtUnix)
         case "denied": return .denied; case "expired": return .expired; case "consumed": return .consumed
-        case "approved":
+        case "approved" where (200..<300).contains(resp.statusCode):
             guard let deviceId = wire.deviceId, let token = wire.deviceSessionToken, let account = wire.account else { throw .protocolError("incomplete approved reply") }
             let normalized = normalizeAccount(account)
             try storage.save(SealedRegentsAccountSession(version: 1, deviceId: deviceId, deviceSessionToken: token,
                                                          sessionExpiresAtUnix: wire.sessionExpiresAtUnix ?? (nowUnix() + 30 * 86_400),
                                                          deviceSigningPubKeyB64Url: pending.deviceSigningPubKeyB64Url, deviceBoxPubKeyB64Url: pending.deviceBoxPubKeyB64Url, account: normalized))
             return .approved(deviceId: deviceId, account: normalized)
-        default: throw .protocolError("unknown poll status \(wire.status)")
+        default: throw .protocolError("unknown or disallowed poll status \(wire.status) (HTTP \(resp.statusCode))")
         }
     }
 
-    public func refreshSummary(profile: SecurityProfile) async throws(RegentsAccountError) -> RegentsAccountSummary {
+    private func loadActiveSession() throws(RegentsAccountError) -> SealedRegentsAccountSession {
+        guard let session = try storage.load() else { throw .challengeRejected("No Regents account is connected.") }
+        if nowUnix() >= session.sessionExpiresAtUnix {
+            try? storage.clear()
+            throw .challengeExpired
+        }
+        return session
+    }
+
+    private func clearSessionIfMatches(_ token: String) {
+        if let current = try? storage.load(), current.deviceSessionToken == token {
+            try? storage.clear()
+        }
+    }
+
+    private func sendAuthenticated(profile: SecurityProfile, path: String, method: String, bodyData: Data? = nil, label: String) async throws(RegentsAccountError) -> (SealedRegentsAccountSession, Data) {
         try Self.assertAllowed(in: profile)
-        guard var session = try storage.load() else { throw .challengeRejected("No Regents account is connected.") }
-        let resp = try await sendRequest(path: "api/v1/cloak/account/summary", method: "GET", bearer: session.deviceSessionToken)
-        if resp.statusCode == 401 || resp.statusCode == 403 { try? storage.clear(); throw .challengeRejected("Regents session was revoked; local session cleared.") }
-        guard (200..<300).contains(resp.statusCode) else { throw .network("Account summary returned HTTP \(resp.statusCode).") }
-        let normalized = normalizeAccount(try decodeJSON(resp.body, error: "malformed account summary"))
+        let session = try loadActiveSession()
+        let resp = try await sendRequest(path: path, method: method, bearer: session.deviceSessionToken, bodyData: bodyData)
+        if resp.statusCode == 401 || resp.statusCode == 403 {
+            clearSessionIfMatches(session.deviceSessionToken)
+            throw .challengeRejected("Regents session was revoked; local session cleared.")
+        }
+        guard (200..<300).contains(resp.statusCode) else { throw .network("\(label) returned HTTP \(resp.statusCode).") }
+        return (session, resp.body)
+    }
+
+    public func refreshSummary(profile: SecurityProfile) async throws(RegentsAccountError) -> RegentsAccountSummary {
+        var (session, body) = try await sendAuthenticated(profile: profile, path: "api/v1/cloak/account/summary", method: "GET", label: "Account summary")
+        let normalized = normalizeAccount(try decodeJSON(body, error: "malformed account summary"))
+        guard let current = try storage.load(), current.deviceSessionToken == session.deviceSessionToken else {
+            throw .challengeRejected("Regents session was disconnected during refresh.")
+        }
         session.account = normalized; try storage.save(session); return normalized
     }
     public func reportPresence(profile: SecurityProfile, activeAtKeyboard: Bool, idleSeconds: Int? = nil, tailscaleOrigin: String? = nil, fingerprint: String? = nil) async throws(RegentsAccountError) {
         try Self.assertAllowed(in: profile)
         let validTS = try Self.validateOptionalTailscaleOrigin(tailscaleOrigin)
         let cleanFP = fingerprint.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
-        guard let session = try storage.load() else { throw .challengeRejected("No Regents account is connected.") }
         struct PresenceBody: Encodable { let activeAtKeyboard: Bool; let idleSeconds: Int?; let tailscaleOrigin, fingerprint: String? }
         let body = try encodeJSON(PresenceBody(activeAtKeyboard: activeAtKeyboard, idleSeconds: idleSeconds.map { max(0, $0) }, tailscaleOrigin: validTS, fingerprint: cleanFP), error: "could not encode presence")
-        let resp = try await sendRequest(path: "api/v1/cloak/presence", method: "POST", bearer: session.deviceSessionToken, bodyData: body)
-        if resp.statusCode == 401 || resp.statusCode == 403 { try? storage.clear(); throw .challengeRejected("Regents session was revoked; local session cleared.") }
-        guard (200..<300).contains(resp.statusCode) else { throw .network("Presence update returned HTTP \(resp.statusCode).") }
+        _ = try await sendAuthenticated(profile: profile, path: "api/v1/cloak/presence", method: "POST", bodyData: body, label: "Presence update")
     }
     public func fetchDirectory(profile: SecurityProfile) async throws(RegentsAccountError) -> RegentsDirectoryResponse {
-        try Self.assertAllowed(in: profile)
-        guard let session = try storage.load() else { throw .challengeRejected("No Regents account is connected.") }
-        let resp = try await sendRequest(path: "api/v1/cloak/directory", method: "GET", bearer: session.deviceSessionToken)
-        if resp.statusCode == 401 || resp.statusCode == 403 { try? storage.clear(); throw .challengeRejected("Regents session was revoked; local session cleared.") }
-        guard (200..<300).contains(resp.statusCode) else { throw .network("Directory returned HTTP \(resp.statusCode).") }
-        return try decodeJSON(resp.body, error: "malformed directory response")
+        let (_, body) = try await sendAuthenticated(profile: profile, path: "api/v1/cloak/directory", method: "GET", label: "Directory")
+        return try decodeJSON(body, error: "malformed directory response")
     }
     public func fetchInbox(profile: SecurityProfile) async throws(RegentsAccountError) -> RegentsInboxResponse {
-        try Self.assertAllowed(in: profile)
-        guard let session = try storage.load() else { throw .challengeRejected("No Regents account is connected.") }
-        let resp = try await sendRequest(path: "api/v1/cloak/inbox", method: "GET", bearer: session.deviceSessionToken)
-        if resp.statusCode == 401 || resp.statusCode == 403 { try? storage.clear(); throw .challengeRejected("Regents session was revoked; local session cleared.") }
-        guard (200..<300).contains(resp.statusCode) else { throw .network("Inbox returned HTTP \(resp.statusCode).") }
-        return try decodeJSON(resp.body, error: "malformed inbox response")
+        let (_, body) = try await sendAuthenticated(profile: profile, path: "api/v1/cloak/inbox", method: "GET", label: "Inbox")
+        return try decodeJSON(body, error: "malformed inbox response")
     }
     public func postInboxApproval(profile: SecurityProfile, request: RegentsInboxApprovalRequest) async throws(RegentsAccountError) -> RegentsInboxCreateResponse {
-        try Self.assertAllowed(in: profile)
-        guard let session = try storage.load() else { throw .challengeRejected("No Regents account is connected.") }
-        let body = try encodeJSON(request, error: "could not encode inbox approval")
-        let resp = try await sendRequest(path: "api/v1/cloak/inbox", method: "POST", bearer: session.deviceSessionToken, bodyData: body)
-        if resp.statusCode == 401 || resp.statusCode == 403 { try? storage.clear(); throw .challengeRejected("Regents session was revoked; local session cleared.") }
-        guard (200..<300).contains(resp.statusCode) else { throw .network("Inbox approval returned HTTP \(resp.statusCode).") }
-        return try decodeJSON(resp.body, error: "malformed inbox create response")
+        let reqBody = try encodeJSON(request, error: "could not encode inbox approval")
+        let (_, body) = try await sendAuthenticated(profile: profile, path: "api/v1/cloak/inbox", method: "POST", bodyData: reqBody, label: "Inbox approval")
+        return try decodeJSON(body, error: "malformed inbox create response")
     }
     @discardableResult
     public func disconnect(profile: SecurityProfile) async throws(RegentsAccountError) -> Bool {

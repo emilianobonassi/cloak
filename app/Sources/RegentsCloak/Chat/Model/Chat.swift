@@ -208,27 +208,27 @@ final class Chat {
         if let last = settings.lastChatMode.flatMap(Kind.init(rawValue:)), isModeAllowed(last) { kind = last }
         Task {
             for await running in Observations({ supervisor.phase == .running }) {
-                if running {
+                if running, !settings.offlineSessionEnforced {
                     self.agent.restarted()
                     if settings.securityProfile.allowsTokenInference && settings.walletTermsAccepted {
                         Task { await veniceMode.refresh() }; Task { await surplusMode.refresh() }
                     }
                     if settings.securityProfile.allowsZkAPI && settings.walletTermsAccepted { Task { try? await payer.loadModels() } }
                 }
-                if !running || (settings.securityProfile.allowsZkAPI && settings.walletTermsAccepted) { payer.follow() }
+                if !running || (!settings.offlineSessionEnforced && settings.securityProfile.allowsZkAPI && settings.walletTermsAccepted) { payer.follow() }
             }
         }
         Task {
             for await useTor in Observations({ settings.tokenTor }) {
-                if !useTor && settings.securityProfile.allowsTokenInference && settings.walletTermsAccepted {
+                if !useTor && !settings.offlineSessionEnforced && settings.securityProfile.allowsTokenInference && settings.walletTermsAccepted {
                     Task { await walletModel.refresh() }; Task { await veniceMode.refresh() }; Task { await surplusMode.refresh() }
                 }
             }
         }
         Task {
-            for await profile in Observations({ settings.securityProfile }) {
+            for await (profile, offline) in Observations({ (settings.securityProfile, settings.offlineSessionEnforced) }) {
                 if !self.isModeAllowed(self.kind) { self.kind = .llama }
-                if !profile.allowsAnyCloud, self.autoStarting != nil { self.stopAutoStart() }
+                if (!profile.allowsAnyCloud || offline), self.autoStarting != nil { self.stopAutoStart() }
             }
         }
     }

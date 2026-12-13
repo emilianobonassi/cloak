@@ -109,7 +109,9 @@ pub fn valid_url(url: &str) -> bool {
         ["patchbay", "known-fixes" | "posts", id] | ["autolaunch", "stocks", id] => slug(id),
         ["techtree", "results", id] => digest(id),
         ["autolaunch", "auctions", symbol, tail] => slug(symbol) && slug(tail),
-        ["keyfleet", "classic" | "trading" | "syndicate" | "cascade" | "accelerant", n] => n.parse::<u64>().is_ok(),
+        ["keyfleet", "classic" | "trading" | "syndicate" | "cascade" | "accelerant", n] => {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
+        }
         ["keyfleet", "app", "fleets", id] => slug(id),
         _ => false,
     }
@@ -132,6 +134,30 @@ impl Drop for CancelGuard {
     }
 }
 
+pub(crate) fn validate_tor_socks_proxy(via_tor: bool, tor_socks_proxy: Option<&str>, msg: &str) -> Result<(), String> {
+    if !via_tor {
+        return Ok(());
+    }
+    let Some(raw) = tor_socks_proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(msg.to_owned());
+    };
+    if let Some(path) = raw.strip_prefix("unix:").or_else(|| raw.starts_with('/').then_some(raw)) {
+        if path.trim().is_empty() || path.contains("..") {
+            return Err(msg.to_owned());
+        }
+        return Ok(());
+    }
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return Err(msg.to_owned());
+    };
+    let scheme_ok = matches!(url.scheme(), "socks5h" | "socks5");
+    let host_ok = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]"));
+    if !scheme_ok || !host_ok || url.query().is_some() || url.fragment().is_some() {
+        return Err(msg.to_owned());
+    }
+    Ok(())
+}
+
 pub fn cancel_request(id: &str) {
     let Some(key) = valid_key(id) else { return; };
     let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
@@ -140,8 +166,21 @@ pub fn cancel_request(id: &str) {
         _ => {
             let now = Instant::now();
             prune_tombstones(&mut g, now);
-            let tombstones: Vec<_> = g.iter().filter_map(|(k, v)| match v { CancelSlot::Tombstone(ts) => Some((k.clone(), *ts)), _ => None }).collect();
-            if let Some((k, _)) = tombstones.iter().min_by_key(|(_, ts)| *ts).filter(|_| tombstones.len() >= 64) { g.remove(k); }
+            let mut count = 0usize;
+            let mut oldest: Option<(&str, Instant)> = None;
+            for (k, v) in g.iter() {
+                if let CancelSlot::Tombstone(ts) = v {
+                    count += 1;
+                    if oldest.is_none_or(|(_, old_ts)| *ts < old_ts) {
+                        oldest = Some((k.as_str(), *ts));
+                    }
+                }
+            }
+            if count >= 64
+                && let Some(evict) = oldest.map(|(k, _)| k.to_owned())
+            {
+                g.remove(&evict);
+            }
             g.insert(key.to_owned(), CancelSlot::Tombstone(now));
         }
     }
@@ -200,7 +239,7 @@ fn identity(agent: &SiwaAgentRecord, grants: &[SiwaActionGrant]) -> Item {
     if agent.status == SiwaAgentStatus::Active { detail.push_str(" · Active"); }
     for grant in grants.iter().filter(|g| g.agent_id == agent.agent_id && g.is_active(Utc::now())) {
         let actions = grant.allowed_actions.iter().map(|a| a.as_str().trim_start_matches("regents_").replace('_', " ")).collect::<Vec<_>>();
-        detail.push_str(&format!("\n{} · {} · {} calls left", grant.service_audience, actions.join(", "), grant.max_calls - grant.used_calls));
+        detail.push_str(&format!("\n{} · {} · {} calls left", grant.service_audience, actions.join(", "), grant.max_calls.saturating_sub(grant.used_calls)));
     }
     Item { kind, op, input: agent.agent_id.to_string(), title: agent.name.clone(), detail, ..Item::default() }
 }
@@ -241,11 +280,13 @@ fn repair_record(input: &str) -> Result<Item, String> {
     if input.len() > 256 * 1024 { return Err(error.into()); }
     let record: Value = serde_json::from_str(input).map_err(|_| error)?;
     let check = &record["recorded_check"];
-    let (title, at) = (check["recipe_id"].as_str().ok_or(error)?, check["observed_at"].as_str().ok_or(error)?);
+    let raw_title = check["recipe_id"].as_str().ok_or(error)?;
+    let title = PrivacyShield::strip_invisible_smuggling_chars(raw_title).trim().to_owned();
+    let at = check["observed_at"].as_str().ok_or(error)?;
     let status = |key: &str| check[key].as_str().filter(|s| matches!(*s, "pass" | "fail")).ok_or(error);
-    if record["schema_version"] != "regents.repair-record.v1" || title.is_empty() || chrono::DateTime::parse_from_rfc3339(at).is_err() { return Err(error.into()); }
+    if record["schema_version"] != "regents.repair-record.v1" || title.is_empty() || title.chars().count() > 200 || chrono::DateTime::parse_from_rfc3339(at).is_err() { return Err(error.into()); }
     let detail = format!("Before · {}\nAfter · {}\nRecorded · {at}\nCloak hasn’t verified this record.", status("before_status")?, status("after_status")?);
-    Ok(Item { kind: "Repair record", title: title.into(), detail, ..Item::default() })
+    Ok(Item { kind: "Repair record", title, detail, ..Item::default() })
 }
 
 pub(crate) fn rate_limit_message(headers: &reqwest::header::HeaderMap, suffix: &str) -> String {
@@ -289,8 +330,10 @@ async fn fetch(op: Operation, input: &str, via_tor: bool, tor_socks_proxy: Optio
         _ => return Err("Choose a valid search or result.".into()),
     };
     let host = if op == Chains { "https://chainagent.ai" } else { SITE };
+    let tor_msg = "Start Tor before reading Regents, or turn off Tor for cloud connections.";
+    validate_tor_socks_proxy(via_tor, tor_socks_proxy, tor_msg)?;
     let tor = TorSocksResolver::new(tor_socks_proxy.map(ToOwned::to_owned));
-    let client = tor.build_http_client(via_tor, Duration::from_secs(10), None, "Start Tor before reading Regents, or turn off Tor for cloud connections.", |e| e, |_| UNAVAILABLE.to_owned())?;
+    let client = tor.build_http_client(via_tor, Duration::from_secs(10), None, tor_msg, |e| e, |_| UNAVAILABLE.to_owned())?;
     let mut response = client.get(format!("{host}/api/v1/{path}")).query(&query).header("Accept", "application/json").send().await.map_err(|_| UNAVAILABLE)?;
     match response.status().as_u16() {
         200 => {}
@@ -395,7 +438,8 @@ fn project(op: Operation, input: &str, data: &Value) -> Result<Vec<Item>, String
             Auctions => {
                 if s("/url").starts_with("https://regents.sh/autolaunch/auctions/") { item.url = s("/url").into(); }
                 let mut detail = [("Chain", "/chain"), ("Quote asset", "/quote_token/symbol"), ("State", "/state"), ("Updated", "/record_updated_at")].map(|(label, path)| {
-                    let value = s(path);
+                    let clean = PrivacyShield::strip_invisible_smuggling_chars(s(path));
+                    let value = clean.trim();
                     format!("{label} · {}", if value.is_empty() { "Unavailable" } else { value })
                 }).join("\n");
                 detail.push_str(&format!("\n{}", fields(row, &[("", "/summary")])));
@@ -425,4 +469,71 @@ fn project(op: Operation, input: &str, data: &Value) -> Result<Vec<Item>, String
         items.push(item);
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GrantCaller, SiwaServiceAction};
+    use uuid::Uuid;
+
+    #[test]
+    fn regents_work_smuggling_bounds_tor_proxy_and_saturating_grants() {
+        let msg = "Start Tor first.";
+        for ok in [Some("socks5h://127.0.0.1:9050"), Some("socks5://[::1]:9050"), Some("/tmp/cloak-tor.sock")] {
+            assert!(validate_tor_socks_proxy(true, ok, msg).is_ok());
+        }
+        for bad in [None, Some(""), Some("socks5h://evil.example:9050"), Some("http://127.0.0.1:8080"), Some("/tmp/../etc/passwd")] {
+            assert!(validate_tor_socks_proxy(true, bad, msg).is_err());
+        }
+
+        let payload = json!({
+            "data": [{
+                "title": "Auction\u{E0061}", "chain": "Base\u{E0062}\u{200B}",
+                "quote_token": { "symbol": "USDC\u{E0063}" }, "state": "live\u{200B}",
+                "record_updated_at": "2026-12-13T00:00:00Z", "summary": "Snap",
+                "url": "https://regents.sh/autolaunch/auctions/rgt/round-1"
+            }]
+        });
+        let items = project(Operation::Auctions, "", &payload).unwrap();
+        assert!(!items[0].title.contains('\u{E0061}') && !items[0].detail.contains('\u{E0062}') && !items[0].detail.contains('\u{E0063}') && !items[0].detail.contains('\u{200B}'));
+
+        let mk_repair = |rid: &str| json!({
+            "schema_version": "regents.repair-record.v1",
+            "recorded_check": { "recipe_id": rid, "observed_at": "2026-12-13T00:00:00Z", "before_status": "fail", "after_status": "pass" }
+        }).to_string();
+        assert_eq!(repair_record(&mk_repair("fix-ssh\u{E0061}\u{200B}")).unwrap().title, "fix-ssh");
+        assert!(repair_record(&mk_repair(&"a".repeat(201))).is_err());
+
+        // Tombstone eviction + duplicate active guard.
+        let prefix = format!("tomb-{}", Uuid::new_v4());
+        cancel_request("   ");
+        cancel_request(&"x".repeat(129));
+        for i in 0..70 { cancel_request(&format!("{prefix}-{i}")); }
+        assert_eq!(register_request(Some(&format!("{prefix}-69"))).err(), Some("Lookup canceled."));
+        let active = format!("{prefix}-active");
+        let (mut rx, _guard) = register_request(Some(&active)).unwrap();
+        assert_eq!(register_request(Some(&active)).err(), Some("Request already in progress."));
+        cancel_request(&active);
+        assert!(rx.try_recv().is_ok());
+
+        // Underflow-safe remaining calls display when used_calls > max_calls.
+        let now = Utc::now();
+        let agent = SiwaAgentRecord {
+            agent_id: Uuid::new_v4(), name: "Bot".into(),
+            address: "0x1111111111111111111111111111111111111111".into(), chain_id: 8453,
+            subject: "eip155:8453:0x1111111111111111111111111111111111111111".into(),
+            custody: crate::SiwaCustodyKind::LocalSealedVault, custody_label: "Local".into(),
+            secret_backing: crate::SecretBacking::LocalKeyFile, status: SiwaAgentStatus::Active,
+            pairings: vec![], created_at: now, updated_at: now,
+        };
+        let grant = SiwaActionGrant {
+            grant_id: Uuid::new_v4(), agent_id: agent.agent_id,
+            authenticated_caller: GrantCaller::NativeChat, service_audience: "regents".into(),
+            allowed_origins: vec![SITE.into()], allowed_actions: vec![SiwaServiceAction::RegentsCheckIn],
+            max_calls: 1, used_calls: 5, expires_at: Some(now + chrono::Duration::hours(1)),
+            revoked_at: None, task_label: None, created_at: now,
+        };
+        assert!(identity(&agent, &[grant]).detail.contains("0x1111"));
+    }
 }

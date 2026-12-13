@@ -6,6 +6,7 @@ import { errText, formatDateTime } from "../lib/format";
 import { useCopyText } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { moveTabFocus } from "../lib/navigation";
+import { evaluateRegentsAccess } from "../lib/regentsGuard";
 import { SECURITY_PROFILE_META, type AppStateSnapshot, type RegentsItem, type RegentsReply } from "../types/cloak";
 
 const icons: Record<string, typeof Users> = { today: CalendarDays, techtree: Network, keyfleet: Users, patchbay: MessageSquare,
@@ -47,13 +48,17 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false);
   const [busy, setBusy] = useState(""), [error, setError] = useState("");
   const request = useRef(0), activeReqId = useRef<string | null>(null), listRef = useRef<HTMLDivElement>(null);
+  const prevAgentsOpen = useRef(agentsOpen), siwaLoaded = useRef(false);
   const { copy } = useCopyText(onAnnounce);
-  const online = state.securityProfile === "privateCloud" && !state.offlineSessionEnforced;
+  const { online, local, torNeeded } = evaluateRegentsAccess({
+    securityProfile: state.securityProfile,
+    offlineSessionEnforced: state.offlineSessionEnforced,
+    tokenTor: state.firewallSnapshot.tokenTor,
+    torRunning,
+  }, slug);
   const profile = state.offlineSessionEnforced ? "Offline session" : SECURITY_PROFILE_META[state.securityProfile].title;
   const current = catalog.find((p) => p.kind === slug), page = pages[slug], draft = drafts[slug];
   const selected = page?.selected == null ? null : page.list.items[page.selected];
-  const local = ["siwa", "defend", "mobile", "cloak", "today"].includes(slug);
-  const torNeeded = online && !local && state.firewallSnapshot.tokenTor && !torRunning;
 
   function cancel() {
     request.current++;
@@ -106,7 +111,19 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   }, [state.securityProfile, state.offlineSessionEnforced]);
 
   useEffect(() => () => cancel(), []);
-  useEffect(() => { if (agentsOpen && slug === "siwa") clearPage("siwa"); }, [agentsOpen]);
+  useEffect(() => {
+    if (slug === "siwa" && pages.siwa) siwaLoaded.current = true;
+    else if (slug !== "siwa") siwaLoaded.current = false;
+  }, [slug, pages.siwa]);
+  useEffect(() => {
+    const wasOpen = prevAgentsOpen.current;
+    prevAgentsOpen.current = agentsOpen;
+    if (agentsOpen && slug === "siwa") {
+      clearPage("siwa");
+    } else if (wasOpen && !agentsOpen && slug === "siwa" && siwaLoaded.current) {
+      void read("identities");
+    }
+  }, [agentsOpen]);
 
   if (!current) return error ? <p role="alert">{error} <button type="button" className="cloak-btn-secondary" onClick={() => read("catalog")}>Try again</button></p> : <p role="status">Opening Regents…</p>;
 
@@ -122,7 +139,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const lookup = (action: string) => {
     const search = action === "fixes" || action === "threads";
     const input = search ? query.trim() : action === "experiments" ? lane : "";
-    return <button type="button" data-testid={actionId(action)} disabled={!!busy || (!online && !local) || (search && !input)}
+    return <button type="button" data-testid={actionId(action)} disabled={!!busy || ((!online || torNeeded) && !local) || (search && !input)}
       className={action === op || local ? "cloak-btn-primary" : "cloak-btn-secondary"}
       onClick={() => read(action, input)}>{actions[action]}</button>;
   };
@@ -204,7 +221,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
             `Public lookup · ${slug === "chainagent" ? "chainagent.ai is a separate service" : "regents.sh"} · No account details sent`}</p>}
           <div className={row}>
             {slug === "patchbay" && <input type="search" aria-label="Search Patchbay" placeholder="Describe the issue" className="cloak-input min-w-0 flex-auto" maxLength={120} value={query}
-              onChange={(e) => { clearPage(); setQuery(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && online && !busy && query.trim()) void read(op, query.trim()); }} />}
+              onChange={(e) => { clearPage(); setQuery(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && online && !torNeeded && !busy && query.trim()) void read(op, query.trim()); }} />}
             {slug === "techtree" && <select className="cloak-input" aria-label="Experiment lane" value={lane} onChange={(e) => { clearPage(); setLane(e.target.value); }}>
               <option value="">All lanes</option>{["skills", "models", "environments", "evals", "forecasting", "model_climb"].map((id) => <option key={id} value={id}>{id === "model_climb" ? "Model climb" : id[0].toUpperCase() + id.slice(1)}</option>)}</select>}
             {slug === "defend" ? <label className="min-w-0 max-w-full">Choose a repair record · JSON, up to 256 KB
@@ -228,7 +245,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
               <p className="whitespace-pre-wrap select-text" dir="auto">{item.detail}</p>
               {selected.op === "pulse" && detail && (detail.items.length ? detail.items.map((entry, index) => <p key={index} dir="auto">{entry.title} <span className="text-sec">{entry.detail}</span></p>) : <p>No recent activity.</p>)}
               <div className={row}>
-                {slug !== "siwa" && selected.op && <button type="button" data-testid={actionId(selected.op)} className="cloak-btn-primary" disabled={!!busy || !online} onClick={() => read(selected.op, selected.input)}>{detail ? "Refresh details" : actions[selected.op]}</button>}
+                {slug !== "siwa" && selected.op && <button type="button" data-testid={actionId(selected.op)} className="cloak-btn-primary" disabled={!!busy || !online || torNeeded} onClick={() => read(selected.op, selected.input)}>{detail ? "Refresh details" : actions[selected.op]}</button>}
                 {link(item.url, `Open ${item.kind.toLowerCase()}`)}
               </div>
             </article> : page.list.items.length > 0 ? <div ref={listRef} className="divide-y divide-hairline rounded-xl border border-hairline max-h-[46vh] overflow-auto">

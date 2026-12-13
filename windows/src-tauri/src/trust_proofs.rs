@@ -254,7 +254,7 @@ fn minisign_key_id(pubkey: &str) -> Option<String> {
 fn verification_commands(version: &str, exe: &Path) -> Vec<VerificationCommandDto> {
     #[cfg(target_os = "linux")] { linux_verification_commands(version, exe) }
     #[cfg(not(target_os = "linux"))] {
-        let (app, inst) = (powershell_literal(&exe.to_string_lossy()), format!("\"$HOME\\Downloads\\Regents Cloak_{version}_x64-setup.exe\""));
+        let (app, inst) = (powershell_literal(&exe.to_string_lossy()), format!("\"$HOME\\Downloads\\Regents.Cloak_{version}_x64-setup.exe\""));
         let fp = |p: &str| format!("Get-FileHash -Algorithm SHA256 -LiteralPath {p}");
         let sig = |p: &str| format!("Get-AuthenticodeSignature -LiteralPath {p} | Format-List Status, SignerCertificate");
         [("App fingerprint", fp(&app)), ("App signature", sig(&app)), ("Installer fingerprint", fp(&inst)), ("Installer signature", sig(&inst))]
@@ -266,7 +266,7 @@ fn linux_verification_commands(version: &str, exe: &Path) -> Vec<VerificationCom
     let app = format!("'{}'", exe.to_string_lossy().replace('\'', "'\\''"));
     [
         ("App fingerprint", format!("sha256sum {app}")),
-        ("Package integrity", "dpkg -V regents-cloak 2>/dev/null || rpm -V regents-cloak 2>/dev/null || echo 'Verify AppImage SHA-256 against GitHub Releases'".into()),
+        ("Package integrity", "if command -v dpkg >/dev/null 2>&1; then dpkg -V regents-cloak; elif command -v rpm >/dev/null 2>&1; then rpm -V regents-cloak; else echo 'Verify AppImage SHA-256 against GitHub Releases'; fi".into()),
         ("Installer fingerprint", format!("sha256sum ~/Downloads/*cloak*{version}*")),
     ].into_iter().map(|(label, command)| VerificationCommandDto { label, command }).collect()
 }
@@ -607,7 +607,7 @@ mod tests {
         assert_eq!((minisign_key_id(&pubkey).as_deref(), minisign_key_id("bm90IGEga2V5"), base64_decode("aGk="), base64_decode("a$")), (Some(commented.as_str()), None, Some(b"hi".to_vec()), None));
         assert_eq!(powershell_literal("C:\\Users\\O'Brien\u{2019}s $HOME\\Cloak.exe"), "'C:\\Users\\O''Brien\u{2019}\u{2019}s $HOME\\Cloak.exe'");
         let cmds = linux_verification_commands("0.9.4", Path::new("/opt/O'Brien/regents-cloak"));
-        assert!(cmds.len() == 3 && cmds[0].command == "sha256sum '/opt/O'\\''Brien/regents-cloak'" && cmds[1].command.contains("dpkg -V") && cmds[1].command.contains("rpm -V") && cmds[2].command.contains("0.9.4"));
+        assert!(cmds.len() == 3 && cmds[0].command == "sha256sum '/opt/O'\\''Brien/regents-cloak'" && cmds[1].command.contains("dpkg -V") && cmds[1].command.contains("rpm -V") && !cmds[1].command.contains("|| echo") && cmds[2].command.contains("0.9.4"));
         assert!(toast_outcome("Accepted").ok);
         for r in ["DisabledForApplication", "DisabledForUser", "DisabledByGroupPolicy", "DisabledByManifest", "Error: Element not found.", ""] { assert!(!toast_outcome(r).ok); }
         assert_eq!(PassedCheck { proof: proof(1_796_500_740), via_tor: true }.details().map(|d| d.checked_at), Some(at("2026-12-05T19:59:00Z")));

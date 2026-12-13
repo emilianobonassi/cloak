@@ -191,13 +191,6 @@ struct ContextAPIPermissionsAndFMTests {
         }
     }
     private func sendHTTP(method: String, url urlString: String, apiKey: String?, body: Data? = nil, extraHeaders: [String: String] = [:]) async throws -> (status: Int, data: Data) {
-        var request = URLRequest(url: try #require(URL(string: urlString)))
-        request.httpMethod = method; request.timeoutInterval = 10
-        if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
-        if let body { request.httpBody = body; request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
-        let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request)
-        return (try #require(response as? HTTPURLResponse).statusCode, data)
+        try await cloakTestSendHTTP(method: method, url: urlString, apiKey: apiKey, body: body, extraHeaders: extraHeaders)
     }
 }

@@ -5,8 +5,8 @@ use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
 use alloy::primitives::B256;
 use aws_lc_rs::signature::{ED25519, ML_DSA_65, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+pub use crate::artifacts::sha256_hex;
 use crate::{chain::QuorumRpc, protocol::{Code, Failure}, state::csw2};
 
 pub const SYNC_CACHE_SIGNING_DOMAIN: &[u8] = b"regents-cloak-sync-cache-v2\n";
@@ -107,8 +107,6 @@ pub struct SyncCacheStatusReply {
     pub dual_signature_required: bool,
     pub quorum_anchor_required: bool,
 }
-
-pub fn sha256_hex(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
 
 fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -249,7 +247,11 @@ impl SyncCacheV2Store {
         };
         let Ok(raw) = fs::read_to_string(self.manifest_path()) else { return empty; };
         let Ok((m, _)) = parse_manifest(&raw, chain_id) else { return empty; };
-        let verified = m.files.iter().filter(|f| matches!(self.read_verified_object(f), Ok(Some(_)))).count();
+        let verified = m.files.iter().filter(|f| {
+            self.object_path(&f.sha256).ok().is_some_and(|p| {
+                matches!(crate::artifacts::verify_file_sha256_streaming(&p, Some(f.bytes), &f.sha256), Ok(true))
+            })
+        }).count();
         let total = m.files.len();
         SyncCacheStatusReply {
             installed: verified == total && total > 0, release: Some(m.release),

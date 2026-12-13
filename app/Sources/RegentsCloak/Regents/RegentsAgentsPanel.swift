@@ -102,7 +102,7 @@ struct RegentsAgentsPanel: View {
                     HStack {
                         SecureField("One-time pairing code", text: $code).textFieldStyle(.roundedBorder).privacySensitive().accessibilityIdentifier("cloak.agents.code")
                         Button("Pair agent") { submit("pair", agent.input) }.buttonStyle(.cloakProminent)
-                            .disabled(!(1...128).contains(length)).accessibilityIdentifier("cloak.agents.pair")
+                            .disabled(!(1...128).contains(length) || torNeeded).accessibilityIdentifier("cloak.agents.pair")
                     }
                     if length > 128 { Text("Use a code of up to 128 characters.") }
                 }.disabled(!online)
@@ -110,7 +110,7 @@ struct RegentsAgentsPanel: View {
             TMFlowLayout(spacing: 8) {
                 Button { code = ""; showCodePage = true } label: { Label(agent.op == "pair" ? "Get pairing code" : "Manage on Regents", systemImage: "arrow.up.right") }
                     .accessibilityIdentifier("cloak.agents.web")
-                Button("Check pairing on Regents") { submit("status", agent.input) }.accessibilityIdentifier("cloak.agents.status")
+                Button("Check pairing on Regents") { submit("status", agent.input) }.disabled(torNeeded).accessibilityIdentifier("cloak.agents.status")
             }.disabled(!online)
         }
     }
@@ -131,7 +131,7 @@ struct RegentsAgentsPanel: View {
     }
 
     private func submit(_ op: String, _ input: String) {
-        guard !busy, op == "create" || online else { return }
+        guard !busy, op == "create" || (online && !torNeeded) else { return }
         var request = ["op": op, "input": input]
         if op == "pair" { request["code"] = code.trimmingCharacters(in: .whitespacesAndNewlines) }
         code = ""; problem = nil

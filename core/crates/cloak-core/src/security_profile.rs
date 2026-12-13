@@ -18,14 +18,6 @@ impl PlatformKind {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         { Self::Linux }
     }
-
-    pub const fn device_noun(self) -> &'static str {
-        match self {
-            Self::Windows => "PC",
-            Self::Macos => "Mac",
-            Self::Linux => "device",
-        }
-    }
 }
 
 /// Destination rail for `CloakDoor` and Connected Apps (matches macOS `v0.6.3`).
@@ -84,7 +76,7 @@ impl DoorRoute {
                 "None", "Answered on this PC.",
             ),
             Self::Near => (
-                "near", "NEAR", "NEAR (E2EE v3)", "NEAR · Hardware TEE (E2EE v3)", "NEAR TEE", "cloud-api.near.ai", false,
+                "near", "NEAR", "NEAR (E2EE v4)", "NEAR · Hardware TEE (E2EE v4)", "NEAR TEE", "cloud-api.near.ai", false,
                 "NEAR key", "Billed to your NEAR AI account.",
             ),
             Self::Venice => (
@@ -139,7 +131,7 @@ impl DoorRoute {
             ),
             Self::OpenGradientPrivate => (
                 "opengradient_private", "OpenGradient Private", "OpenGradient (OHTTP)", "OpenGradient Private · Confidential OHTTP",
-                "OpenGradient Private (OHTTP)", "chat-api.memchat.io", false,
+                "OpenGradient Private (OHTTP)", "chat-api.memchat.io", true,
                 "OpenGradient account", "Billed to your OpenGradient account via OHTTP relay (no user wallet).",
             ),
             Self::OpenGradientVerified => (
@@ -224,44 +216,6 @@ impl SecurityProfile {
         }
     }
 
-    pub fn allowed_items(self) -> Vec<&'static str> {
-        match self {
-            Self::LocalOnly => vec![
-                "Chat locally (built-in models + 127.0.0.1 local servers)",
-                "Connected Apps routed locally ($0) with Privacy Shield",
-                "Local Access, Projects, Local Voice, and explicit Model / Offline Data downloads",
-            ],
-            Self::AnonCloud => vec![
-                "Everything in Local only",
-                "zkAPI (fresh one-time ZK keys over Tor + Cover Traffic + local rewriting locked ON)",
-                "Connected Apps routed locally ($0) or zkAPI",
-            ],
-            Self::PrivateCloud => vec![
-                "Local and Cloud providers (NEAR, Venice, Boundless, zkAPI) — each keeps its own distinct protections",
-                "Connected Apps on every route (local or cloud)",
-                "Optional background serving and cloud integrations",
-            ],
-        }
-    }
-
-    pub fn blocked_items(self) -> Vec<&'static str> {
-        match self {
-            Self::LocalOnly => vec![
-                "NEAR, Venice, Boundless, and zkAPI cloud requests",
-                "Cloud wallet RPC reads and cloud Connected Apps billing",
-                "App-attribution headers, network serving while idle, and cloud integrations",
-            ],
-            Self::AnonCloud => vec![
-                "Account-linked NEAR and single-wallet Venice / Boundless routes",
-                "Direct non-Tor cloud traffic, turning off Cover Traffic, or turning off local rewriting",
-                "App-attribution headers (e.g. Boundless User-Agent), account-linked network serving, and non-anonymous integrations",
-            ],
-            Self::PrivateCloud => vec![
-                "No routes blocked — each cloud provider still enforces its own privacy, attestation, and spending rules",
-            ],
-        }
-    }
-
     pub const fn allows_near(self) -> bool { matches!(self, Self::PrivateCloud) }
     pub const fn allows_token_inference(self) -> bool { matches!(self, Self::PrivateCloud) }
     pub const fn allows_zkapi(self) -> bool { matches!(self, Self::AnonCloud | Self::PrivateCloud) }
@@ -301,7 +255,7 @@ impl SecurityProfile {
 
     fn required_profile(feature: &str) -> Self {
         let lower = feature.to_ascii_lowercase();
-        if lower.contains("zkapi") || lower.contains("anon") { Self::AnonCloud } else { Self::PrivateCloud }
+        if lower.contains("zkapi") || lower.contains("anon inference") || lower.contains("anon-only") { Self::AnonCloud } else { Self::PrivateCloud }
     }
 }
 

@@ -99,7 +99,7 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
       </SectionCard>
 
       <SectionCard headingId={`${id}-audit`} title="Live Privacy Self-Audit" icon={<ShieldCheck aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
-        badge={report && (checks.length > 0 && checks.every((i) => i.status === "passed") ? <span className="text-[12px] text-sec">All checks passed</span> : checks.some((i) => i.status === "attention") ? <StatusPill tone="amber">Attention required</StatusPill> : <StatusPill tone="neutral">Artifacts not pre-warmed</StatusPill>)}
+        badge={report && (checks.length > 0 && checks.every((i) => i.status === "passed") ? <span className="text-[12px] text-sec">All checks passed</span> : checks.some((i) => i.status === "attention") ? <StatusPill tone="amber">Attention required</StatusPill> : <StatusPill tone="neutral">{checks.filter((i) => i.status === "pending").every((i) => i.id === "pinned-artifacts") ? "Artifacts not pre-warmed" : "Checks pending"}</StatusPill>)}
         subtitle={report ? `Chain ${report.chainId} · Audited ${formatDateTime(report.auditedAtUnix)}` : "Cryptographic verification of local state encryption, pinned ZK artifacts, RPC quorum, Chainlink oracle, and ephemeral isolation."}>
         {auditData?.status === "unavailable" || !report ? <SubtlePanel className="flex items-start gap-2 p-3.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><span>{auditData?.reason ?? "Live privacy self-audit is not available yet for the current session."}</span></SubtlePanel> : (
           <ul className="grid gap-2.5 sm:grid-cols-2" aria-label="Privacy self-audit checklist">

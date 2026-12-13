@@ -62,10 +62,12 @@ fn workspace_blocks_unconfirmed_ids_shell_injection_and_quarantine_traversal() {
     let env = std::fs::read_to_string(ws.env_path.unwrap()).unwrap();
     assert!(env.contains("export CLOAK_TASK_ID='tm-safe-42'"));
 
+    // Nested `{"task": ...}` wrapper must parse real ID in list/highlighted flows
     let list = parse_rich_task_list(&json!([{"task": {"id": "tm-wrap-1", "title": "Wrapped"}}]), Utc::now());
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, "tm-wrap-1");
 
+    // Quarantine filename traversal (`..`, `.`) must remain strictly inside quarantine subdir
     for evil_name in ["..", ".", "..."] {
         let q = ctrl.inspect_quarantined_bytes("tm-safe-42", "sub-1", evil_name, None, b"hello", None, &[]).unwrap();
         let q_root = std::fs::canonicalize(tmp.path().join("taskmarket/quarantine/tm-safe-42/sub-1")).unwrap();
@@ -235,6 +237,7 @@ async fn untrusted_webview_ipc_and_state_machine_execution_guards() {
         submission_id: None, artifact_id: None, artifact_ids: vec![], body: json!({}), escrow_micro_usd: 0, fee_ceiling_micro_usd: 0,
     }).is_err());
 
+    // 3. GetTask & CreateIsolatedWorkspace enforce checked_task and refuse 302 redirects
     assert!(dispatch_taskmarket_action(&mut ctrl, tmp.path(), "get_task", json!({"taskId": "wrong-id"}), &untrusted).await.is_err());
     assert!(dispatch_taskmarket_action(&mut ctrl, tmp.path(), "get_task", json!({"taskId": "missing-id"}), &untrusted).await.is_err());
     assert!(dispatch_taskmarket_action(&mut ctrl, tmp.path(), "create_isolated_workspace", json!({"taskId": "wrong-id"}), &untrusted).await.is_err());

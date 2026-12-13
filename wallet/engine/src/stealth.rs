@@ -320,7 +320,7 @@ pub async fn resolve_ens_over_tor(
     Ok(ResolvedEnsRecord {
         schema_version: "cloak-wallet/v1".to_owned(), name: name.trim().to_ascii_lowercase(),
         namehash: format!("{node:#x}"), resolver: resolver.to_checksum(None),
-        address: resolved_addr, stealth_meta_address, routed_via_isolated_tor: true, ccip_used,
+        address: resolved_addr, stealth_meta_address, routed_via_isolated_tor: crate::http::has_active_proxy(), ccip_used,
     })
 }
 

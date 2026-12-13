@@ -265,26 +265,14 @@ struct PrivacyShieldTests {
         let standIn = PayTests.StandIn(answers: ["GET /v1/models": Self.modelsPayload, "R": completionJSON])
         final class LocalCounter: @unchecked Sendable { var calls = 0 }
         let localCounter = LocalCounter()
-        let key = SymmetricKey(size: .bits256)
-        let door = Door(
-            file: folder.appending(path: "apps"),
-            wallet: folder.appending(path: "wallet"),
-            parts: Door.Parts(
-                reword: { texts throws(RewriteStop) in texts },
-                queue: PayQueue(line: standIn.line),
-                exchange: { _, _ in throw POSIXError(.EIO) },
-                wallet: { nil },
-                key: { Data() },
-                sealing: { key },
-                localModels: { Data(#"{"object":"list","data":[{"id":"qwen3-local:8b"}]}"#.utf8) },
-                localComplete: { _ in
-                    localCounter.calls += 1
-                    return Data(#"{"id":"local-aux","object":"chat.completion","model":"qwen3-local:8b","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Local summary ok."}}]}"#.utf8)
-                },
-                privacyPolicy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: true, privateTerms: []) }
-            ),
-            port: { 0 }
-        )
+        let door = Self.makeDoor(
+            in: folder, standIn: standIn,
+            localModels: { Data(#"{"object":"list","data":[{"id":"qwen3-local:8b"}]}"#.utf8) },
+            localComplete: { _ in
+                localCounter.calls += 1
+                return Data(#"{"id":"local-aux","object":"chat.completion","model":"qwen3-local:8b","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Local summary ok."}}]}"#.utf8)
+            },
+            policy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: true, privateTerms: []) })
         await door.open(); try #require(door.state == .open); let pass = try #require(await door.add("Hermes"))
         // Session A with Hermes prompt-cache multi-part content array + cache_control
         let payloadA = #"{"model":"qwen/qwen3-coder","messages":[{"role":"system","content":[{"type":"text","text":"Scaffold for alice@acme.example","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Tail"}]},{"role":"user","content":"Check alice@acme.example"}]}"#
@@ -310,28 +298,15 @@ struct PrivacyShieldTests {
     func doorLeanLocalPrunesToolsAndHealsMalformedLocalToolCalls() async throws {
         let folder = Self.tempDir("cloak-lean-heal"); defer { try? FileManager.default.removeItem(at: folder) }
         final class CaptureBox: @unchecked Sendable { var lastSentBody = "" }
-        let box = CaptureBox()
-        let key = SymmetricKey(size: .bits256)
-        let standIn = PayTests.StandIn(answers: ["GET /v1/models": Self.modelsPayload])
-        let door = Door(
-            file: folder.appending(path: "apps"),
-            wallet: folder.appending(path: "wallet"),
-            parts: Door.Parts(
-                reword: { texts throws(RewriteStop) in texts },
-                queue: PayQueue(line: standIn.line),
-                exchange: { _, _ in throw POSIXError(.EIO) },
-                wallet: { nil },
-                key: { Data() },
-                sealing: { key },
-                localModels: { Data(#"{"object":"list","data":[{"id":"qwen3-local:8b"}]}"#.utf8) },
-                localComplete: { reqBody in
-                    box.lastSentBody = String(decoding: reqBody, as: UTF8.self)
-                    return Data(#"{"id":"local-heal","object":"chat.completion","model":"qwen3-local:8b","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Inspecting now.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Package.swift\",}}</tool_call>"}}]}"#.utf8)
-                },
-                privacyPolicy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: false, privateTerms: []) }
-            ),
-            port: { 0 }
-        )
+        let box = CaptureBox(), standIn = PayTests.StandIn(answers: ["GET /v1/models": Self.modelsPayload])
+        let door = Self.makeDoor(
+            in: folder, standIn: standIn,
+            localModels: { Data(#"{"object":"list","data":[{"id":"qwen3-local:8b"}]}"#.utf8) },
+            localComplete: { reqBody in
+                box.lastSentBody = String(decoding: reqBody, as: UTF8.self)
+                return Data(#"{"id":"local-heal","object":"chat.completion","model":"qwen3-local:8b","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Inspecting now.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Package.swift\",}}</tool_call>"}}]}"#.utf8)
+            },
+            policy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: false, privateTerms: []) })
         await door.open(); try #require(door.state == .open)
         let pass = try #require(await door.add("Hermes"))
         let appID = try #require(door.apps.first?.id)
@@ -403,23 +378,14 @@ struct PrivacyShieldTests {
         let exportedUser = try String(contentsOf: outDir.appending(path: "memories/USER.md"), encoding: .utf8)
         #expect(!exportedUser.contains(fakeSecret) && !exportedUser.contains("alice@acme.example"))
 
-        let key = SymmetricKey(size: .bits256)
-        let standIn = PayTests.StandIn()
-        let door = Door(
-            file: dir.appending(path: "apps"), wallet: dir.appending(path: "wallet"),
-            parts: Door.Parts(
-                reword: { texts throws(RewriteStop) in texts }, queue: PayQueue(line: standIn.line),
-                exchange: { _, _ in throw POSIXError(.EIO) }, wallet: { nil }, key: { Data() }, sealing: { key },
-                macRoute: { .local },
-                localModels: { Data(#"{"object":"list","data":[{"id":"qwen3-local"}]}"#.utf8) },
-                localComplete: { _ in
-                    Data(#"{"id":"c-p2","object":"chat.completion","model":"qwen3-local","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":1000,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":750}}}"#.utf8)
-                },
-                privacyPolicy: { .disabled },
-                remoteMCPPolicy: { (dataDir: dir.path, securityProfile: "privateCloud", offlineEnforced: false) }
-            ),
-            port: { 0 }
-        )
+        let door = Self.makeDoor(
+            in: dir, standIn: PayTests.StandIn(), macRoute: { .local },
+            localModels: { Data(#"{"object":"list","data":[{"id":"qwen3-local"}]}"#.utf8) },
+            localComplete: { _ in
+                Data(#"{"id":"c-p2","object":"chat.completion","model":"qwen3-local","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":1000,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":750}}}"#.utf8)
+            },
+            policy: { .disabled },
+            remoteMCPPolicy: { (dataDir: dir.path, securityProfile: "privateCloud", offlineEnforced: false) })
         await door.open()
         let localKey = try #require(await door.add("Hermes"))
         let chat = try await Self.httpPostWithHeaders(port: door.port, path: "/v1/chat/completions", apiKeyHeader: "Authorization: Bearer \(localKey)", body: #"{"model":"qwen3-local","messages":[{"role":"user","content":"hi"}]}"#)
@@ -519,21 +485,22 @@ struct PrivacyShieldTests {
     }
 
     private static func tempDir(_ prefix: String) -> URL { FileManager.default.temporaryDirectory.appending(path: "\(prefix)-\(UUID().uuidString.prefix(8))") }
-    private static func makeDoor(in folder: URL, standIn: PayTests.StandIn, policy: @escaping @Sendable () -> PrivacyShieldPolicy, neuralDetector: NeuralSpanDetector? = nil) -> Door {
+    private static func makeDoor(
+        in folder: URL, standIn: PayTests.StandIn,
+        macRoute: (@Sendable () -> Door.MacRoute)? = nil,
+        localModels: @escaping @Sendable () async throws -> Data = { Data(#"{"object":"list","data":[{"id":"cloak-local"}]}"#.utf8) },
+        localComplete: (@Sendable (Data) async throws -> Data)? = nil,
+        policy: @escaping @Sendable () -> PrivacyShieldPolicy,
+        neuralDetector: NeuralSpanDetector? = nil,
+        remoteMCPPolicy: (@Sendable () -> (dataDir: String, securityProfile: String, offlineEnforced: Bool))? = nil
+    ) -> Door {
         let key = SymmetricKey(size: .bits256)
-        return Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(reword: { texts throws(RewriteStop) in texts }, queue: PayQueue(line: standIn.line), exchange: { _, _ in throw POSIXError(.EIO) }, wallet: { nil }, key: { Data() }, sealing: { key }, privacyPolicy: policy, neuralDetector: neuralDetector), port: { 0 })
+        return Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(reword: { texts throws(RewriteStop) in texts }, queue: PayQueue(line: standIn.line), exchange: { _, _ in throw POSIXError(.EIO) }, wallet: { nil }, key: { Data() }, sealing: { key }, macRoute: macRoute, localModels: localModels, localComplete: localComplete, privacyPolicy: policy, neuralDetector: neuralDetector, remoteMCPPolicy: remoteMCPPolicy), port: { 0 })
     }
     private static func httpPost(port: UInt16, path: String, apiKeyHeader: String, body: String) async throws -> (status: Int, body: String) {
-        let res = try await httpPostWithHeaders(port: port, path: path, apiKeyHeader: apiKeyHeader, body: body); return (res.status, res.body)
+        let res = try await cloakTestHTTPPost(port: port, path: path, apiKeyHeader: apiKeyHeader, body: body); return (res.status, res.body)
     }
     private static func httpPostWithHeaders(port: UInt16, path: String, apiKeyHeader: String, body: String, extraHeaders: [String: String] = [:]) async throws -> (status: Int, headers: [String: String], body: String) {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!); req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let parts = apiKeyHeader.split(separator: ":", maxSplits: 1); req.setValue(String(parts[1]).trimmingCharacters(in: .whitespaces), forHTTPHeaderField: String(parts[0]))
-        for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        req.httpBody = Data(body.utf8)
-        let config = URLSessionConfiguration.ephemeral; config.connectionProxyDictionary = [:]; let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: req); let http = response as? HTTPURLResponse
-        let lowerHeaders = Dictionary(uniqueKeysWithValues: (http?.allHeaderFields ?? [:]).map { (String(describing: $0.key).lowercased(), String(describing: $0.value)) })
-        return (http?.statusCode ?? 0, lowerHeaders, String(decoding: data, as: UTF8.self))
+        try await cloakTestHTTPPost(port: port, path: path, apiKeyHeader: apiKeyHeader, extraHeaders: extraHeaders, body: body)
     }
 }

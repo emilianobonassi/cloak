@@ -106,15 +106,20 @@ final class IMDStore {
     func canRead(at now: Date) -> Bool { available && (retryAfter ?? .distantPast) <= now }
     func canInspect(at now: Date) -> Bool { canRead(at: now) && protocolFailure == nil }
 
+    private func abortPending() {
+        request?.cancel()
+        request = nil
+    }
+
     func connect(_ connection: IMDConnection) {
-        cancel()
+        abortPending()
         session?.invalidateAndCancel()
         session = connection.session(configuration)
         if available && snapshot == nil && failure == nil && path.count == 1 { refresh() }
     }
 
     func show(_ next: IMDRoute) {
-        cancel()
+        abortPending()
         if next == .workers || next == .activity {
             path = [next]
         } else if let index = path.firstIndex(of: next) {

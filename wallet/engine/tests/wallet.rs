@@ -5,8 +5,8 @@ mod support;
 
 use std::{
     fs,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    io::Write,
+    net::TcpListener,
     path::Path,
     time::{Duration, Instant},
 };
@@ -18,8 +18,8 @@ use alloy::{
 use serde_json::{Value, json};
 use support::{
     Chain, Engine, Folder, TEST_PHRASE, THIRD, TestChain, UNREACHABLE, amount, find_state2_file,
-    private, public_eth, public_usdc, quote_and_send, read_http_request, viewing_key,
-    write_http_json,
+    forward_http_raw, private, public_eth, public_usdc, quote_and_send, read_http_request,
+    viewing_key, write_http_json,
 };
 
 fn between(progress: &[(Duration, Value)], from: &str, to: &str) -> f64 {
@@ -387,12 +387,7 @@ fn multi_rpc_quorum_and_tampered_artifact_rejection() {
                         write_http_json(&mut client, "200 OK", &json!({"jsonrpc": "2.0", "id": req["id"], "result": "0xdeadbeef"}).to_string());
                         return;
                     }
-                    if let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port)) {
-                        let fwd = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                        let _ = upstream.write_all(fwd.as_bytes());
-                        let _ = upstream.write_all(&body);
-                        let mut reply = Vec::new();
-                        let _ = upstream.read_to_end(&mut reply);
+                    if let Some(reply) = forward_http_raw(target_port, "POST", "/", &body) {
                         let _ = client.write_all(&reply);
                     }
                 });

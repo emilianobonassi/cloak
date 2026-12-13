@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, Url, ipc::Channel};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::{Child, Command}, sync::mpsc};
 use uuid::Uuid;
-use super::{CloakRuntime, noted, platform_io::open_sqlite, require_clearnet_allowed, session_log};
+use super::{CloakRuntime, noted, platform_io::open_sqlite, require_clearnet_session, session_log};
 
 const TOOLS_MISSING: &str = "The website tools are missing. Reinstall Cloak to use website import.";
 const TOOLS_UNOPENED: &str = "Cloak couldn't open the website tools. Restart Cloak, then try again.";
@@ -78,7 +78,7 @@ fn build_web_command(helper: &Path, args: &[String], headed_browse: bool) -> Com
 pub async fn start_website_import(
     app: AppHandle, url: String, mode: ImportMode, events: Channel<ImportEvent>, active: State<'_, ActiveImport>, runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<String, String> {
-    require_clearnet_allowed(runtime.door_state.config().security_profile(), "Website import").map_err(|e| e.to_string())?;
+    require_clearnet_session(&runtime.door_state.config(), "Website import").map_err(|e| e.to_string())?;
     let url = import_url(&url)?;
     if let Some(host) = url.host_str() && let Some(port) = url.port_or_known_default()
         && let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port))).await

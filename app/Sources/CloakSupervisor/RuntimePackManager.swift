@@ -19,8 +19,11 @@ private final class LoopbackUnixRelay: Sendable {
             client.start(queue: Self.queue)
             let upstream = NWConnection(to: .unix(path: unixSocketPath), using: .tcp)
             upstream.stateUpdateHandler = { state in
-                if case .ready = state { upstream.stateUpdateHandler = nil; Self.pump(client, upstream); Self.pump(upstream, client) }
-                else if case .failed = state { client.cancel(); upstream.cancel() }
+                switch state {
+                case .ready: upstream.stateUpdateHandler = nil; Self.pump(client, upstream); Self.pump(upstream, client)
+                case .failed, .waiting, .cancelled: client.cancel(); upstream.cancel()
+                default: break
+                }
             }
             upstream.start(queue: Self.queue)
         }
@@ -28,24 +31,26 @@ private final class LoopbackUnixRelay: Sendable {
     }
     static func startAsync(unixSocketPath: String) async throws(Failure) -> LoopbackUnixRelay {
         let listener = try makeListener(unixSocketPath: unixSocketPath)
-        let port: UInt16? = await withCheckedContinuation { cont in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            let finish: @Sendable (UInt16?) -> Void = { value in
-                guard resumed.withLock({ let was = $0; $0 = true; return !was }) else { return }
-                listener.stateUpdateHandler = nil
-                cont.resume(returning: value)
-            }
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready: finish(listener.port?.rawValue)
-                case .failed, .waiting, .cancelled: finish(nil)
-                default: break
+        let port: UInt16? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let finish: @Sendable (UInt16?) -> Void = { value in
+                    guard resumed.withLock({ let was = $0; $0 = true; return !was }) else { return }
+                    listener.stateUpdateHandler = nil
+                    cont.resume(returning: value)
                 }
+                listener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready: finish(listener.port?.rawValue)
+                    case .failed, .waiting, .cancelled: finish(nil)
+                    default: break
+                    }
+                }
+                Self.queue.asyncAfter(deadline: .now() + .seconds(5)) { finish(nil) }
+                listener.start(queue: Self.queue)
             }
-            Self.queue.asyncAfter(deadline: .now() + .seconds(5)) { finish(nil) }
-            listener.start(queue: Self.queue)
-        }
-        guard let port, port > 0 else { listener.cancel(); throw Failure(.partMissing, "Tor loopback bridge failed to start.") }
+        } onCancel: { listener.cancel() }
+        guard !Task.isCancelled, let port, port > 0 else { listener.cancel(); throw Failure(.partMissing, "Tor loopback bridge failed to start.") }
         return LoopbackUnixRelay(port: port, listener: listener)
     }
     init(unixSocketPath: String) throws(Failure) {
@@ -126,7 +131,10 @@ public final class RuntimePackManager {
     }
     public func refresh() {
         for pack in manifest.runtimePacks where !(states[pack.id]?.isBusy == true) {
-            let local = computeLocalState(for: pack.id); if case .stalePin = states[pack.id], case .installed = local { continue }; states[pack.id] = local
+            let local = computeLocalState(for: pack.id)
+            if case .stalePin = states[pack.id], case .installed = local { continue }
+            if case .failed = states[pack.id], !local.isReady { continue }
+            states[pack.id] = local
         }
     }
     public func refreshAsync() { Task { [weak self] in await self?.refreshVerified() } }
@@ -151,7 +159,11 @@ public final class RuntimePackManager {
         let verified = !pins.isEmpty && states[id]?.isBusy != true ? await Self.allPinsVerified(pins, layout: layout) : false
         let task: Task<Void, any Error>
         if let active = inflight[id]?.task, !active.isCancelled { task = active }
-        else if Task.isCancelled || version != versions[id] { throw Failure(.partMissing, "\(id.rawValue): runtime check interrupted. Try again.") }
+        else if Task.isCancelled { throw Failure(.partMissing, "\(id.rawValue): runtime download cancelled") }
+        else if version != versions[id] {
+            if state(for: id).isReady, !pins.isEmpty, await Self.allPinsVerified(pins, layout: layout) { return }
+            throw Failure(.partMissing, "\(id.rawValue): runtime check interrupted. Try again.")
+        }
         else if verified { states[id] = computeLocalState(for: id); return }
         else if let pack = manifest.pack(id) { task = launchInstallTask(pack, explicitTransport: transport) }
         else { throw Failure(.partMissing, "\(id.rawValue): runtime pack is not configured in manifest and its files are missing") }
@@ -258,24 +270,14 @@ public final class RuntimePackManager {
         if existingSize > total { try? fm.removeItem(at: partURL); existingSize = 0 }
         if existingSize == total && existingSize > 0 { if (try? await Checks.sha256(partURL)) == pack.archiveSHA256 { onProgress(existingSize, total); return }; try? fm.removeItem(at: partURL); existingSize = 0 }
         var req = URLRequest(url: pack.archiveURL); if existingSize > 0 { req.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range") }
-        let (bytes, response) = try await session.bytes(for: req)
-        if let http = response as? HTTPURLResponse { if http.statusCode == 200 { try? fm.removeItem(at: partURL); existingSize = 0 } else if http.statusCode != 206 { throw Failure(.partMissing, "\(pack.id.rawValue): download server returned HTTP \(http.statusCode)") } }
-        var hasher = SHA256()
-        if existingSize > 0 { let rh = try FileHandle(forReadingFrom: partURL); defer { try? rh.close() }; while let chunk = try rh.read(upToCount: 4 << 20), !chunk.isEmpty { hasher.update(data: chunk) } }
-        else { fm.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
-        let wh = try FileHandle(forWritingTo: partURL); defer { try? wh.close() }; try wh.seekToEnd()
-        var written = existingSize, lastReported = written, buffer = Data(); buffer.reserveCapacity(256 * 1024); onProgress(written, total)
-        for try await byte in bytes {
-            try Task.checkCancellation(); buffer.append(byte)
-            if buffer.count >= 256 * 1024 {
-                hasher.update(data: buffer); try wh.write(contentsOf: buffer); written += Int64(buffer.count); buffer.removeAll(keepingCapacity: true)
-                if written - lastReported >= 512 * 1024 || written == total { lastReported = written; onProgress(written, total) }
+        let delegate = ArchiveStreamDelegate(pack: pack, partURL: partURL, existingSize: existingSize, total: total, requireHTTPS: pack.archiveURL.scheme?.lowercased() == "https", onProgress: onProgress)
+        let streamSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
+        defer { streamSession.finishTasksAndInvalidate() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.start(continuation: cont, task: streamSession.dataTask(with: req))
             }
-        }
-        if !buffer.isEmpty { hasher.update(data: buffer); try wh.write(contentsOf: buffer); written += Int64(buffer.count) }
-        try wh.synchronize(); onProgress(written, total)
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        guard written == total, digest == pack.archiveSHA256 else { try? fm.removeItem(at: partURL); throw Failure(.partChanged, "\(pack.id.rawValue): archive verification failed (expected \(pack.archiveSize) bytes / \(pack.archiveSHA256.prefix(12)), got \(written) bytes / \(digest.prefix(12)))") }
+        } onCancel: { delegate.cancel() }
     }
     @concurrent private static func extract(pack: Manifest.RuntimePack, pins: [Manifest.Pin], archiveURL: URL, staging: URL) async throws -> Int64 {
         let fm = FileManager.default
@@ -320,5 +322,68 @@ public final class RuntimePackManager {
         let outData = out.fileHandleForReading.readDataToEndOfFile(); group.wait(); p.waitUntilExit(); let errData = errBox.withLock { $0 }
         guard p.terminationStatus == 0 else { throw Failure(.partChanged, "tar exited \(p.terminationStatus): \(String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))") }
         return String(decoding: outData, as: UTF8.self)
+    }
+}
+private final class ArchiveStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let pack: Manifest.RuntimePack, partURL: URL, existingSize: Int64, total: Int64, requireHTTPS: Bool, onProgress: @Sendable (Int64, Int64) -> Void
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Void, any Error>?, task: URLSessionDataTask?, handle: FileHandle?
+    private var hasher = SHA256(), written: Int64 = 0, lastReported: Int64 = 0, cancelled = false, streamError: (any Error)?
+    init(pack: Manifest.RuntimePack, partURL: URL, existingSize: Int64, total: Int64, requireHTTPS: Bool, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+        self.pack = pack; self.partURL = partURL; self.existingSize = existingSize; self.total = total; self.requireHTTPS = requireHTTPS; self.onProgress = onProgress
+    }
+    func start(continuation: CheckedContinuation<Void, any Error>, task: URLSessionDataTask) {
+        if lock.withLock({ self.task = task; if cancelled { return true }; cont = continuation; return false }) { task.cancel(); continuation.resume(throwing: CancellationError()) } else { task.resume() }
+    }
+    func cancel() { let t = lock.withLock { () -> URLSessionDataTask? in cancelled = true; try? handle?.close(); handle = nil; return task }; t?.cancel(); finish(.failure(CancellationError())) }
+    private func finish(_ r: Result<Void, any Error>) { lock.withLock { () -> CheckedContinuation<Void, any Error>? in try? handle?.close(); handle = nil; defer { cont = nil }; return cont }?.resume(with: r) }
+    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest req: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard !requireHTTPS || req.url?.scheme?.lowercased() == "https" else {
+            let err = Failure(.partMissing, "\(pack.id.rawValue): refused insecure HTTP redirect.")
+            lock.withLock { streamError = err }; completionHandler(nil); finish(.failure(err)); return
+        }
+        completionHandler(req)
+    }
+    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let fm = FileManager.default; var resumeSize = existingSize
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 200 { try? fm.removeItem(at: partURL); resumeSize = 0 }
+            else if http.statusCode != 206 { let err = Failure(.partMissing, "\(pack.id.rawValue): download server returned HTTP \(http.statusCode)"); lock.withLock { streamError = err }; completionHandler(.cancel); finish(.failure(err)); return }
+        }
+        do {
+            var h = SHA256()
+            if resumeSize > 0 { let rh = try FileHandle(forReadingFrom: partURL); defer { try? rh.close() }; while let c = try rh.read(upToCount: 4 << 20), !c.isEmpty { h.update(data: c) } }
+            else { fm.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
+            let wh = try FileHandle(forWritingTo: partURL); try wh.seekToEnd()
+            if lock.withLock({ if cancelled { try? wh.close(); return true }; handle = wh; hasher = h; written = resumeSize; lastReported = resumeSize; return false }) { completionHandler(.cancel); return }
+            onProgress(resumeSize, total); completionHandler(.allow)
+        } catch { lock.withLock { streamError = error }; completionHandler(.cancel); finish(.failure(error)) }
+    }
+    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let step: (Int64?, (any Error)?, URLSessionDataTask?) = lock.withLock {
+            guard !cancelled, streamError == nil, let wh = handle else { return (nil, nil, nil) }
+            do {
+                hasher.update(data: data); try wh.write(contentsOf: data); written += Int64(data.count)
+                if written - lastReported >= 512 * 1024 || written == total { lastReported = written; return (written, nil, nil) }
+                return (nil, nil, nil)
+            } catch { streamError = error; return (nil, error, task) }
+        }
+        if let err = step.1 { finish(.failure(err)); step.2?.cancel(); return }; if let n = step.0 { onProgress(n, total) }
+    }
+    func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let err = lock.withLock({ streamError }) { finish(.failure(err)); return }
+        if let error { finish(.failure((error as NSError).code == NSURLErrorCancelled ? CancellationError() : error)); return }
+        do {
+            let (n, digest): (Int64, String) = try lock.withLock {
+                if let wh = handle { try wh.synchronize(); try wh.close(); handle = nil }
+                return (written, hasher.finalize().map { String(format: "%02x", $0) }.joined())
+            }
+            onProgress(n, total)
+            guard n == total, digest == pack.archiveSHA256 else {
+                try? FileManager.default.removeItem(at: partURL)
+                finish(.failure(Failure(.partChanged, "\(pack.id.rawValue): archive verification failed (expected \(pack.archiveSize) bytes / \(pack.archiveSHA256.prefix(12)), got \(n) bytes / \(digest.prefix(12)))"))); return
+            }
+            finish(.success(()))
+        } catch { finish(.failure(error)) }
     }
 }

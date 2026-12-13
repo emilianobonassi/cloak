@@ -333,9 +333,16 @@ export function ArcTransfersModal({ open, veniceAddress, balances = null, onBala
   const [f, setF] = useState({ sendTo: "", sendAmt: "1", depAmt: "5", bridgeTo: "", bridgeAmt: "5", resume: "", gasWallet: (veniceAddress ? "venice" : "arc") as "venice" | "surplus" | "arc" });
   const [kept, setKept] = useState<ArcBridges>({ cctpBurns: [], gatewayTransfers: [] });
   const { note, setNote, confirming, setConfirming, busy, busyRef, run: runLocked } = useBusyNote();
+  const seededBridgeToRef = useRef(false);
 
   const loadKept = async () => { try { setKept(await cloakIpc.listArcBridges()); } catch (err) { setNote({ tone: "error", text: errText(err) }); } };
-  useEffect(() => { if (open && veniceAddress && !f.bridgeTo) setF((p) => ({ ...p, bridgeTo: veniceAddress })); }, [open, veniceAddress, f.bridgeTo]);
+  useEffect(() => {
+    if (!open) { seededBridgeToRef.current = false; return; }
+    if (veniceAddress && !seededBridgeToRef.current) {
+      seededBridgeToRef.current = true;
+      setF((p) => (p.bridgeTo ? p : { ...p, bridgeTo: veniceAddress }));
+    }
+  }, [open, veniceAddress]);
   useEffect(() => { if (open) void loadKept(); else { setNote(null); setConfirming(null); } }, [open]);
 
   const setField = (p: Partial<typeof f>) => { setF((c) => ({ ...c, ...p })); setNote(null); };
@@ -359,7 +366,8 @@ export function ArcTransfersModal({ open, veniceAddress, balances = null, onBala
   };
   const checkBurn = (h: string) => run("Checking…", async () => { const c = await cloakIpc.checkCctpBurn(h); return c.alreadyMinted ? `Burn ${shortHash(h.trim())} was already minted on Base — cleared from pending queue.` : c.ready ? "Circle is ready. Choose a Base ETH gas wallet and press Mint to receive it on Base." : `Circle hasn't finished burn ${shortHash(h.trim())} yet. Check again in a few seconds.`; });
   const arcRow = balances?.chains.find((c) => c.id.toLowerCase() === "arc");
-  const arcAvailMicros = arcRow && !arcRow.unavailable ? parseArcUsd(arcRow.amountText.replace(/[^0-9.]/g, "")) : null;
+  const arcMatch = arcRow && !arcRow.unavailable ? arcRow.amountText.match(/[\d,]+(?:\.\d+)?/) : null;
+  const arcAvailMicros = arcMatch ? parseArcUsd(arcMatch[0].replaceAll(",", "")) : null;
   const gwMatch = arcRow?.detailText?.match(/Gateway\s*\$?([0-9.,]+)/i);
   const gwAvailMicros = gwMatch ? parseArcUsd(gwMatch[1].replaceAll(",", "")) : null;
   const amtInvalid = (raw: string, avail: number | null) => { const m = parseArcUsd(raw); return !m || (avail !== null && m > avail); };

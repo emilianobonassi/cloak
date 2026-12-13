@@ -218,15 +218,6 @@ fn dispatch_security(op: &str, params: Value) -> FfiResult {
         "firewall.detect_level" => val(FirewallLevel::detect(&ffi_params!(params; snapshot: FirewallSettingsSnapshot).snapshot)),
         "firewall.apply_preset" => { let p = ffi_params!(params; preset: FirewallPreset, current: FirewallSettingsSnapshot); val(FirewallLevel::applying(p.preset, &p.current)) }
         "firewall.custom_highlights" => val(FirewallLevel::custom_highlights(&ffi_params!(params; snapshot: FirewallSettingsSnapshot).snapshot)),
-        "security_profile.evaluate" => {
-            let p = ffi_params!(params; profile: SecurityProfile, route: Option<DoorRoute>);
-            Ok(json!({
-                "allowsAnyCloud": p.profile.allows_any_cloud(), "allowsNear": p.profile.allows_near(),
-                "allowsTokenInference": p.profile.allows_token_inference(), "allowsZkapi": p.profile.allows_zkapi(),
-                "enforcesTorAndCover": p.profile.enforces_tor_and_cover(), "enforcesPromptRewriting": p.profile.enforces_prompt_rewriting(),
-                "routeAllowed": p.route.map(|r| p.profile.allows_route(r)), "routeRefusal": p.route.and_then(|r| p.profile.route_refusal(r)),
-            }))
-        }
         "security_profile.evaluate_network_policy" => {
             let p = ffi_params!(params;
                 profile: SecurityProfile,
@@ -657,13 +648,6 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             ).map_err(|e| FfiError::new("share_stop_error", e))?;
             Ok(json!({ "stopped": stopped }))
         }
-        "models.share_discard_staging" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, job_id: String);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let removed = cloak_model_share::runtime::global_share_runtime().discard_staging(&dir, &p.job_id)
-                .map_err(|e| FfiError::new(e.code(), e.to_string()))?;
-            Ok(json!({ "removed": removed }))
-        }
         "models.inspect_local_torrent" => {
             let p = ffi_params!(params; input: String);
             let trimmed = p.input.trim();
@@ -1037,37 +1021,12 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
         return val(cloak_core::evaluate_compute_arbitration(&parse_params::<cloak_core::ComputeArbiterInput>(params)?));
     }
     if action == "recommend_model" {
-        let p = ffi_params!(
-            params;
-            data_dir: Option<PathBuf>,
-            task: Option<cloak_core::RichTaskDetail>,
-            raw_task: Option<Value>,
-            host_ram_gib: Option<u64>,
-            installed_models: Option<Vec<String>>
-        );
+        let p = ffi_params!(params; data_dir: Option<PathBuf>, task: Option<cloak_core::RichTaskDetail>, raw_task: Option<Value>, host_ram_gib: Option<u64>, installed_models: Option<Vec<String>>);
         let dir = p.data_dir.unwrap_or_else(default_data_dir);
-        let detail = match (p.task, p.raw_task) {
-            (Some(t), _) => t,
-            (None, Some(r)) => cloak_core::parse_rich_task_detail(&r, Utc::now()),
-            _ => return Err(FfiError::invalid("provide task or rawTask")),
-        };
-        let inst = p.installed_models.unwrap_or_else(|| {
-            cloak_core::models::scan_installed_models(&cloak_core::models::default_models_dir(&dir), None)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| m.installed)
-                .map(|m| m.spec.id)
-                .collect()
-        });
+        let detail = match (p.task, p.raw_task) { (Some(t), _) => t, (None, Some(r)) => cloak_core::parse_rich_task_detail(&r, Utc::now()), _ => return Err(FfiError::invalid("provide task or rawTask")) };
+        let inst = p.installed_models.unwrap_or_else(|| cloak_core::models::scan_installed_models(&cloak_core::models::default_models_dir(&dir), None).unwrap_or_default().into_iter().filter(|m| m.installed).map(|m| m.spec.id).collect());
         let pin_store = cloak_core::local_models_studio::PinnedArtifactStore::open(&dir);
-        let ram = p.host_ram_gib.or_else(cloak_core::models::detect_system_memory_gib).unwrap_or(16);
-        return val(cloak_core::recommend_model_for_task_with_flywheel(
-            &detail,
-            ram,
-            &inst,
-            &pin_store,
-            &dir.join("taskmarket"),
-        ));
+        return val(cloak_core::recommend_model_for_task_with_flywheel(&detail, p.host_ram_gib.or_else(cloak_core::models::detect_system_memory_gib).unwrap_or(16), &inst, &pin_store, &dir.join("taskmarket")));
     }
     if action == "safe_staging_probe" {
         let p = ffi_params!(params; data_dir: Option<PathBuf>, source_path: PathBuf);
@@ -1343,6 +1302,7 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
                 .map_err(og_err)?
                 .ok_or_else(|| FfiError::new("unknown_op", format!("unsupported opengradient op: {op}")))
         }
+
     }
 }
 

@@ -6,11 +6,7 @@ import Testing
 
 @Suite("SecretsBroker (nearai/op-broker native port)")
 struct SecretsBrokerTests {
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "cloak-sb-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private func makeTempDir() throws -> URL { try makeCloakTestTempDir("cloak-sb") }
 
     private func buildHostboundSignRequest(keyBlob: Data, hostKey: Data, user: String) -> Data {
         var data = Data()

@@ -378,8 +378,9 @@ fn build_info(
 fn hkdf_extract_sha512(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 64]> {
     let mut mac = <HmacSha512 as Mac>::new_from_slice(salt).expect("HMAC accepts any salt length");
     mac.update(ikm);
+    let digest = Zeroizing::new(mac.finalize().into_bytes());
     let mut out = Zeroizing::new([0u8; 64]);
-    out.copy_from_slice(&mac.finalize().into_bytes());
+    out.copy_from_slice(&digest);
     out
 }
 
@@ -403,9 +404,9 @@ fn hkdf_expand_sha512(
         mac.update(&prev);
         mac.update(info);
         mac.update(&[counter as u8]);
-        let block = mac.finalize().into_bytes();
+        let block = Zeroizing::new(mac.finalize().into_bytes());
         prev.clear();
-        prev.extend_from_slice(&block);
+        prev.extend_from_slice(&block[..]);
         let remaining = target - okm.len();
         okm.extend_from_slice(&block[..remaining.min(64)]);
     }

@@ -4,6 +4,16 @@ import SwiftUI
 
 /// Display LaTeX math block rendered natively in SwiftUI with horizontal
 /// scrolling and a quiet top-right Copy LaTeX button matching `CodeBlock`.
+@MainActor private enum MathParseCache {
+    private static var store: [String: [LatexMath.Node]] = [:]
+    static func parse(_ latex: String) -> [LatexMath.Node] {
+        if let hit = store[latex] { return hit }
+        let nodes = LatexMath.parse(latex)
+        if store.count >= 256 { store.removeAll(keepingCapacity: true) }
+        store[latex] = nodes; return nodes
+    }
+}
+
 struct MathBlock: View {
     let latex: String
     @State private var hovering = false
@@ -12,7 +22,7 @@ struct MathBlock: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             ScrollView(.horizontal) {
-                MathNodesView(nodes: LatexMath.parse(latex), fontSize: mathSize)
+                MathNodesView(nodes: MathParseCache.parse(latex), fontSize: mathSize)
                     .padding(.horizontal, 18).padding(.vertical, 14).padding(.trailing, 24).frame(minWidth: 120)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal).frame(maxWidth: .infinity, alignment: .center)

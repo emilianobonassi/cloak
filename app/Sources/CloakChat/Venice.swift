@@ -305,7 +305,10 @@ public struct Venice: Sendable {
     public func complete(body: Data) async throws(VeniceStop) -> Data {
         guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw VeniceStop(.failed, sent: false, "request body did not read as JSON") }
         root["stream"] = false
-        if root["venice_parameters"] == nil { root["venice_parameters"] = ["include_venice_system_prompt": false, "enable_web_search": "off"] }
+        var vp = (root["venice_parameters"] as? [String: Any]) ?? [:]
+        if vp["include_venice_system_prompt"] == nil { vp["include_venice_system_prompt"] = false }
+        vp["enable_web_search"] = "off"
+        root["venice_parameters"] = vp
         guard let outbound = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]) else { throw VeniceStop(.failed, sent: false, "request body could not be encoded") }
         let res = try await Self.carry(try await request("POST", "chat/completions", body: outbound), transport), resBody = try await Self.whole(res)
         guard res.status == 200 else { throw VeniceStop.answered(res.status, resBody, auth: auth) }
@@ -350,21 +353,25 @@ public struct Venice: Sendable {
             struct Failure: Decodable { let code: String? }
             let model: String?, choices: [Choice]?, usage: Usage?, cost: Cost?, error: Failure?
         }
+        let decoder = JSONDecoder()
         var events = Events(), text = "", finish: String?, usage: Chunk.Usage?, usageCost: VeniceCost?
         do {
             for try await piece in response.body {
-                for event in events.add(piece) {
+                let batch: [String]
+                do { batch = try events.addChecked(piece) } catch { throw VeniceStop(.failed, sent: true, "stream line exceeded safety limit") }
+                for event in batch {
                     if event == "[DONE]" {
                         guard let finish, ["stop", "length"].contains(finish) else {
                             let named = finish.flatMap { ["tool_calls", "content_filter"].contains($0) ? $0 : nil }
                             throw VeniceStop(.failed, sent: true, "finish reason \(named ?? "missing or unknown")")
                         }
                         guard !text.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { throw VeniceStop(.failed, sent: true, "no text") }
+                        let balRaw = response.headers.first { $0.key.lowercased() == "x-balance-remaining" }?.value
                         return VeniceAnswer(text: text, finish: finish, promptTokens: usage?.prompt_tokens, answerTokens: usage?.completion_tokens,
                                             cost: usageCost?.computeValueUSD, usageCost: usageCost,
-                                            balance: response.headers["x-balance-remaining"].flatMap { Decimal(string: $0, locale: Locale(identifier: "en_US_POSIX")) })
+                                            balance: balRaw.flatMap { Decimal(string: $0, locale: Locale(identifier: "en_US_POSIX")) })
                     }
-                    guard let chunk = try? JSONDecoder().decode(Chunk.self, from: Data(event.utf8)) else { throw VeniceStop(.failed, sent: true, "a chunk did not read") }
+                    guard let chunk = try? decoder.decode(Chunk.self, from: Data(event.utf8)) else { throw VeniceStop(.failed, sent: true, "a chunk did not read") }
                     if let failure = chunk.error { throw VeniceStop.midway(failure.code.flatMap(VeniceCode.init(rawValue:))) }
                     guard chunk.model == nil || chunk.model == model else { throw VeniceStop(.otherModel, sent: true, "a chunk named another model") }
                     for choice in chunk.choices ?? [] {
@@ -384,15 +391,22 @@ public struct Venice: Sendable {
 }
 
 struct Events {
+    enum LimitError: Error { case lineTooLong }
+    static let maxLineBytes = 1 << 20
     private var line = Data(), data: [String] = []
-    mutating func add(_ bytes: Data) -> [String] {
-        var complete: [String] = []
-        for byte in bytes {
-            guard byte == UInt8(ascii: "\n") else { line.append(byte); continue }
-            if line.last == UInt8(ascii: "\r") { line.removeLast() }
+    mutating func add(_ bytes: Data) -> [String] { (try? addChecked(bytes)) ?? [] }
+    mutating func addChecked(_ bytes: Data) throws(LimitError) -> [String] {
+        var complete: [String] = [], cursor = bytes.startIndex
+        while cursor < bytes.endIndex {
+            let nl = bytes[cursor...].firstIndex(of: 0x0a), end = nl ?? bytes.endIndex
+            guard line.count + bytes.distance(from: cursor, to: end) <= Self.maxLineBytes else { line.removeAll(); throw .lineTooLong }
+            line.append(bytes[cursor..<end])
+            guard let nl else { break }
+            if line.last == 0x0d { line.removeLast() }
             let text = String(decoding: line, as: UTF8.self); line.removeAll(keepingCapacity: true)
             if text.isEmpty { if !data.isEmpty { complete.append(data.joined(separator: "\n")) }; data.removeAll() }
             else if text.hasPrefix("data:") { let v = text.dropFirst(5); data.append(String(v.hasPrefix(" ") ? v.dropFirst() : v)) }
+            cursor = bytes.index(after: nl)
         }
         return complete
     }

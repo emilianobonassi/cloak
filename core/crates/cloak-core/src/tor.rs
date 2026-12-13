@@ -467,14 +467,6 @@ impl CoverTrafficPolicy {
     pub fn embedded() -> Self {
         Self { config: serde_json::from_str(EMBEDDED_COVER_JSON).expect("embedded reference/cover.json must remain valid JSON") }
     }
-    pub fn load_from_path_or_embedded(path: Option<&Path>) -> Self {
-        if let Some(p) = path
-            && let Ok(text) = fs::read_to_string(p) && let Ok(cfg) = serde_json::from_str::<CoverConfig>(&text) && !cfg.urls.is_empty()
-        {
-            return Self { config: cfg };
-        }
-        Self::embedded()
-    }
     pub const fn locked_on_for_zkapi(&self) -> bool { true }
     pub const fn effective_enabled_for_route(&self, route: DoorRoute, user_enabled: bool) -> bool {
         match route {

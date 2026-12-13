@@ -10,10 +10,7 @@ import Testing
 @MainActor
 struct HostileChaosHarnessTests {
     private static let modelsPayload = #"{"object":"list","data":[{"id":"qwen/qwen3-coder"}]}"#
-    private static func makeTempDir(_ prefix: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "cloak-chaos-\(prefix)-\(UUID().uuidString.prefix(8))")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true); return dir
-    }
+    private static func makeTempDir(_ prefix: String) throws -> URL { try makeCloakTestTempDir("cloak-chaos-\(prefix)") }
     private static func perms(_ url: URL) throws -> Int? {
         (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
     }

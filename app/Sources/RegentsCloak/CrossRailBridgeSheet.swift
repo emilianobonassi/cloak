@@ -331,7 +331,9 @@ struct CrossRailBridgeSheet: View {
                 switch CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.securityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
                 case .success:
                     if quoteState.acceptQuote(quote, id: quoteID, params: params) {
-                        quoteExpiresAtUnix = Int64(Date().timeIntervalSince1970) + 60
+                        let baseExp = Int64(Date().timeIntervalSince1970) + Int64(CrossRailQuoteState.maxQuoteAgeSeconds)
+                        let permitCap = quote.basePermit.map { Int64(min($0.validBefore, UInt64(Int64.max))) }
+                        quoteExpiresAtUnix = permitCap.map { min(baseExp, $0) } ?? baseExp
                     }
                 case .failure(let v):
                     if quoteState.failQuoting(id: quoteID) { errorMessage = v.message }
@@ -366,6 +368,12 @@ struct CrossRailBridgeSheet: View {
             quoteState = .idle
             if error != .cancelled { errorMessage = error.localizedDescription }
             return
+        }
+        if let exp = quoteExpiresAtUnix, Int64(Date().timeIntervalSince1970) >= exp {
+            quoteState = .idle; quoteExpiresAtUnix = nil; errorMessage = CrossRailQuoteState.ExecutionRejection.expired.message; return
+        }
+        if let permit = quote.basePermit, UInt64(max(0, Date().timeIntervalSince1970)) >= permit.validBefore {
+            quoteState = .idle; quoteExpiresAtUnix = nil; errorMessage = CrossRailQuoteState.ExecutionRejection.permitExpired.message; return
         }
         let ex = exchange(forOrigin: params.origin, destination: params.destination)
         errorMessage = nil; successNotice = nil

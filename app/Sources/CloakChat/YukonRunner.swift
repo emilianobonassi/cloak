@@ -151,28 +151,43 @@ public enum YukonRunner {
         return targets
     }
 
+    private static let maxSkillBytes = 512 * 1024
+    private static let ephemeralSkillSession = URLSession.cloakEphemeralNoRedirect(requestTimeout: 20, resourceTimeout: 30) {
+        $0.httpCookieAcceptPolicy = .never
+    }
+
     public static func installSkill(
         from url: URL = YukonRunnerConfig.skillURL,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) async throws -> [URL] {
+        guard url.scheme?.lowercased() == "https" else {
+            throw YukonSkillError.downloadFailed("HTTPS is required to download regents-yukon.")
+        }
         var req = URLRequest(url: url); req.setValue("text/markdown", forHTTPHeaderField: "Accept")
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let text = String(data: data, encoding: .utf8) else { throw YukonSkillError.downloadFailed("HTTP error") }
+        let (data, resp) = try await (session ?? ephemeralSkillSession).data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw YukonSkillError.downloadFailed("HTTP error")
+        }
+        guard data.count <= maxSkillBytes else {
+            throw YukonSkillError.downloadFailed("Skill file exceeded 512 KB size limit.")
+        }
+        guard let text = String(data: data, encoding: .utf8) else { throw YukonSkillError.downloadFailed("Invalid UTF-8") }
         return try writeSkill(text, home: home)
     }
 
     private static func shQuote(_ s: String) -> String { "'\(s.replacingOccurrences(of: "'", with: "'\"'\"'"))'" }
 
     public static func launchCommand(config: YukonRunnerConfig, doorPort: UInt16 = 8742, apiKey: String = "<cloak-app-key>", bundleID: String = "sh.regents.cloak") -> String {
+        let safeAgent = YukonRunnerConfig.supportedAgents.contains(config.agentCLI) ? config.agentCLI : "claude"
         let fleetClause = config.fleetID.isEmpty ? "" : " Log every run via `regents yukon run --fleet \(config.fleetID) --task <task#N> --lens \(config.lens.rawValue)` so dead ends sync to Keyfleet."
         let prompt = "[\(config.lens.title)] \(config.lens.instruction) Follow regents-yukon SKILL.md and edit only benchmark.json editablePaths.\(fleetClause)"
         let dom = shQuote(bundleID), key = shQuote(apiKey)
         var checks = [
             "[ \"$(defaults read \(dom) spendGuardEnabled 2>/dev/null)\" = \"1\" ] || { echo 'Blocked: enable Cloak Daily spend cap' >&2; exit 1; }",
             "[ \"$(defaults read \(dom) doorBlockSecrets 2>/dev/null || echo 1)\" = \"1\" ] || { echo 'Blocked: enable Cloak Private Data Mask' >&2; exit 1; }",
-            "[ \"$(defaults read \(dom) securityProfile 2>/dev/null || echo privateCloud)\" != \"localOnly\" ] || { echo 'Blocked: Cloak is in Local only mode' >&2; exit 1; }",
+            "[ \"$(defaults read \(dom) securityProfile 2>/dev/null || echo privateCloud)\" = \"privateCloud\" ] || { echo 'Blocked: Cloak must be in All modes (privateCloud)' >&2; exit 1; }",
+            "[ \"$(defaults read \(dom) offlineSessionEnforced 2>/dev/null || echo 0)\" != \"1\" ] || { echo 'Blocked: Cloak Offline Session is active' >&2; exit 1; }",
             "[ \"$(defaults read \(dom) doorPaused 2>/dev/null || echo 0)\" != \"1\" ] || { echo 'Blocked: Cloak Connected Apps are paused' >&2; exit 1; }",
         ]
         if config.pauseOnBattery {
@@ -185,6 +200,6 @@ public enum YukonRunner {
             let cond = s < e ? "[ \"$h\" -ge \(s) ] && [ \"$h\" -lt \(e) ]" : "{ [ \"$h\" -ge \(s) ] || [ \"$h\" -lt \(e) ]; }"
             checks.append("h=$(date +%H); h=${h#0}; \(cond) || { echo 'Paused: outside overnight window (\(s):00-\(e):00)' >&2; exit 1; }")
         }
-        return "(\n\(checks.joined(separator: "\n"))\nANTHROPIC_BASE_URL=http://127.0.0.1:\(doorPort) ANTHROPIC_API_KEY=\(key) OPENAI_BASE_URL=http://127.0.0.1:\(doorPort)/v1 OPENAI_API_KEY=\(key) CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 yukon automining dispatch \(shQuote(config.benchmark)) --agent \(config.agentCLI) --stop-on-promoted --prompt \(shQuote(prompt))\n)"
+        return "(\n\(checks.joined(separator: "\n"))\nANTHROPIC_BASE_URL=http://127.0.0.1:\(doorPort) ANTHROPIC_API_KEY=\(key) OPENAI_BASE_URL=http://127.0.0.1:\(doorPort)/v1 OPENAI_API_KEY=\(key) CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 yukon automining dispatch \(shQuote(config.benchmark)) --agent \(shQuote(safeAgent)) --stop-on-promoted --prompt \(shQuote(prompt))\n)"
     }
 }

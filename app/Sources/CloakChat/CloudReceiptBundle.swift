@@ -169,7 +169,7 @@ public enum FormalVerificationCatalog {
         let z3SummaryNote: String; let stateMachines, containmentPolicies: [SpecItem]
     }
     private static let wire: WireCatalog? = try? CloakFFI.invoke("trust_bundle.formal_catalog")
-    public static var tlaConfigCount: Int { wire?.tlaConfigCount ?? 89 }
+    public static var tlaConfigCount: Int { wire?.tlaConfigCount ?? 205 }
     public static var z3EvaluatedCount: Int { wire?.z3EvaluatedCount ?? 6 }
     public static var z3UnsupportedCount: Int { wire?.z3UnsupportedCount ?? 0 }
     public static var z3SummaryNote: String { wire?.z3SummaryNote ?? "" }

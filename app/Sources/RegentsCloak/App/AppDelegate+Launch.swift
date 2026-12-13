@@ -86,8 +86,8 @@ extension AppDelegate {
         }
         Notifier.shared.start()
         noticeFinishedDownloads()
-        supervisor.allowStart = { AppSettings.standard.securityProfile.allowsAnyCloud }
-        supervisor.allowDirectCloud = { AppSettings.standard.securityProfile == .privateCloud }
+        supervisor.allowStart = { AppSettings.standard.securityProfile.allowsAnyCloud && !AppSettings.standard.offlineSessionEnforced }
+        supervisor.allowDirectCloud = { AppSettings.standard.securityProfile == .privateCloud && !AppSettings.standard.offlineSessionEnforced }
         supervisor.persistEncryptedKVCache = { AppSettings.standard.persistEncryptedKVCache }
         supervisor.door = { [door] socket in door.accept(guest: socket) }
         Task { [door] in await door.refreshSpendSnapshot() }
@@ -225,7 +225,7 @@ extension AppDelegate {
             for await _ in Observations({
                 (supervisor.phase == .running, supervisor.phase.state == .stopping, AppSettings.standard.doorPayment,
                  AppSettings.standard.nearTor, AppSettings.standard.tokenTor, AppSettings.standard.securityProfile,
-                 AppSettings.standard.doorPort, Places.isWalletPreview && AppSettings.standard.doorPaused, self.door.apps)
+                 AppSettings.standard.offlineSessionEnforced, AppSettings.standard.doorPort, Places.isWalletPreview && AppSettings.standard.doorPaused, self.door.apps)
             }) { turnDoor() }
         }
         Task { [unowned self] in

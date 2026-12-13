@@ -28,7 +28,7 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
   const [nowMs, setNowMs] = useState(() => Date.now()), [openDisc, setOpenDisc] = useState<Record<string, boolean>>({}), [limitCount, setLimitCount] = useState(50);
   const [watchAddr, setWatchAddr] = useState(() => { try { return window.localStorage.getItem(WATCH_KEY) ?? ""; } catch { return ""; } });
   const [holdings, setHoldings] = useState<VeniceOnChainHoldingsDto | null>(null);
-  const checkHoldings = useAsyncAction(async () => { const c = watchAddr.trim(); if (!c) throw new Error("Paste a Base 0x address to check read-only VVV / sVVV / DIEM balances."); setHoldings(await cloakIpc.getVeniceOnchainHoldings(c)); });
+  const checkHoldings = useAsyncAction(async () => { const c = watchAddr.trim(); if (!/^0x[0-9a-fA-F]{40}$/.test(c)) throw new Error("Paste a valid 42-character Base 0x address to check read-only VVV / sVVV / DIEM balances."); setHoldings(await cloakIpc.getVeniceOnchainHoldings(c)); });
   usePolling(true, 60_000, () => setNowMs(Date.now()));
   const toggle = (k: string) => setOpenDisc((p) => ({ ...p, [k]: !p[k] }));
   const countdown = fmtEpoch(credit?.apiKeyNextEpochBegins, nowMs), expiry = fmtExpiry(credit?.apiKeyExpiration, nowMs), rateLimits = credit?.apiKeyRateLimits ?? [];

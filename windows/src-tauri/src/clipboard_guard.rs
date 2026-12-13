@@ -20,7 +20,7 @@ fn clipboard_failed<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> App
 camel_struct!(pub struct ClipboardSecretAlertDto { pub kinds: Vec<String> });
 camel_struct!(pub struct ClipboardScrubResultDto { pub scrubbed_count: usize });
 
-#[derive(Default)] pub struct ClipboardGuardState { last_hash: Mutex<Option<[u8; 32]>> }
+#[derive(Default)] pub struct ClipboardGuardState { last_hash: Mutex<Option<[u8; 32]>>, key_clipboard: Mutex<Option<Arc<AutoClearClipboard>>> }
 impl ClipboardGuardState {
     fn hash_text(text: &str) -> [u8; 32] { Sha256::digest(text.as_bytes()).into() }
     pub fn mark_seen(&self, text: &str) { if let Ok(mut g) = self.last_hash.lock() { *g = Some(Self::hash_text(text)); } }
@@ -28,6 +28,10 @@ impl ClipboardGuardState {
     fn is_new(&self, text: &str) -> bool {
         let hash = Self::hash_text(text);
         self.last_hash.lock().is_ok_and(|mut g| if *g == Some(hash) { false } else { *g = Some(hash); true })
+    }
+    fn shared_key_clipboard(self: &Arc<Self>, app: &AppHandle) -> Arc<AutoClearClipboard> {
+        let mut g = self.key_clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(g.get_or_insert_with(|| Arc::new(AutoClearClipboard::new(Arc::new(SystemClipboardBacking::with_guard(app.clone(), Arc::clone(self))), Duration::from_secs(60)))))
     }
 }
 
@@ -49,10 +53,26 @@ pub fn detect_clipboard_secret_kinds(text: &str) -> Vec<String> {
     use arboard::SetExtWindows;
     arboard::Clipboard::new().and_then(|mut cb| if sensitive { cb.set().exclude_from_monitoring().text(text) } else { cb.set_text(text) }).map_err(|e| e.to_string())
 }
-#[cfg(target_os = "linux")] fn write_text_raw(app: &AppHandle, text: String, sensitive: bool) -> Result<(), String> {
+#[cfg(target_os = "linux")]
+static LINUX_CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+fn write_text_raw(app: &AppHandle, text: String, sensitive: bool) -> Result<(), String> {
     use arboard::SetExtLinux;
-    let res = arboard::Clipboard::new().and_then(|mut cb| if sensitive { cb.set().exclude_from_history().text(text.clone()) } else { cb.set_text(text.clone()) });
-    res.or_else(|_| app.clipboard().write_text(text).map_err(|e| e.to_string())).map_err(|e| e.to_string())
+    // Hold the arboard Clipboard handle alive so X11/Wayland selection ownership persists until cleared.
+    let res = LINUX_CLIPBOARD.lock().map_err(|_| arboard::Error::Unknown { description: "clipboard lock poisoned".into() }).and_then(|mut slot| {
+        if slot.is_none() { *slot = Some(arboard::Clipboard::new()?); }
+        let set_res = {
+            let cb = slot.as_mut().expect("clipboard initialized");
+            if sensitive { cb.set().exclude_from_history().text(text.clone()) } else { cb.set_text(text.clone()) }
+        };
+        if set_res.is_err() { *slot = None; }
+        set_res
+    });
+    res.or_else(|_| app.clipboard().write_text(text).map_err(|e| e.to_string()))
+}
+#[cfg(target_os = "linux")]
+fn clear_linux_clipboard_holder() {
+    if let Ok(mut slot) = LINUX_CLIPBOARD.lock() && let Some(mut cb) = slot.take() { let _ = cb.clear(); }
 }
 #[cfg(not(any(windows, target_os = "linux")))] fn write_text_raw(app: &AppHandle, text: String, _sensitive: bool) -> Result<(), String> { app.clipboard().write_text(text).map_err(|e| e.to_string()) }
 #[cfg(not(windows))] fn hash_marker(text: &str) -> u64 {
@@ -81,10 +101,17 @@ impl ClipboardBacking for SystemClipboardBacking {
     }
     fn current_marker(&self) -> u64 {
         #[cfg(windows)] { u64::from(clipboard_change_count()) }
-        #[cfg(not(windows))] { self.app.clipboard().read_text().map(|t| hash_marker(&t)).unwrap_or(0) }
+        #[cfg(target_os = "linux")]
+        {
+            self.app.clipboard().read_text().ok()
+                .or_else(|| LINUX_CLIPBOARD.lock().ok().and_then(|mut s| s.as_mut().and_then(|cb| cb.get_text().ok())))
+                .map(|t| hash_marker(&t)).unwrap_or(0)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))] { self.app.clipboard().read_text().map(|t| hash_marker(&t)).unwrap_or(0) }
     }
     fn clear(&self) -> Result<(), String> {
         if let Some(g) = &self.guard_state { g.mark_seen(""); }
+        #[cfg(target_os = "linux")] clear_linux_clipboard_holder();
         self.app.clipboard().clear().map_err(|e| e.to_string())
     }
 }
@@ -103,7 +130,7 @@ impl AutoClearClipboard {
             *g = Some(TrackedCopy { generation, marker });
         }
         let (this, delay) = (Arc::clone(self), self.clear_delay);
-        tokio::spawn(async move { tokio::time::sleep(delay).await; this.clear_if_match(generation); });
+        tokio::spawn(async move { tokio::time::sleep(delay).await; let _ = tokio::task::spawn_blocking(move || this.clear_if_match(generation)).await; });
         Ok(self.clear_delay.as_secs())
     }
     pub fn clear_now_if_owned(&self) -> bool {
@@ -115,10 +142,23 @@ impl AutoClearClipboard {
     }
 }
 
+pub(crate) fn poll_step(enabled: bool, was_enabled: &mut bool, concealed: bool, text: Option<&str>, guard: &ClipboardGuardState) -> Vec<String> {
+    if !enabled { if *was_enabled { guard.clear_seen(); *was_enabled = false; } return Vec::new(); }
+    if !*was_enabled {
+        *was_enabled = true;
+        match (!concealed).then_some(text).flatten() { Some(t) => guard.mark_seen(t), None => guard.clear_seen() }
+        return Vec::new();
+    }
+    if concealed { return Vec::new(); }
+    let Some(t) = text else { return Vec::new(); };
+    if !guard.is_new(t) { return Vec::new(); }
+    detect_clipboard_secret_kinds(t)
+}
+
 #[tauri::command]
 pub async fn copy_private_key(private_key_hex: String, app: AppHandle, guard_state: State<'_, Arc<ClipboardGuardState>>) -> Result<(), AppError> {
-    let cb = Arc::new(AutoClearClipboard::new(Arc::new(SystemClipboardBacking::with_guard(app, Arc::clone(&guard_state))), Duration::from_secs(60)));
-    cb.copy_with_auto_clear(&private_key_hex, true).map_err(clipboard_failed("copy the key"))?;
+    let cb = guard_state.shared_key_clipboard(&app);
+    tokio::task::spawn_blocking(move || cb.copy_with_auto_clear(&private_key_hex, true)).await?.map_err(clipboard_failed("copy the key"))?;
     Ok(())
 }
 pub fn spawn_clipboard_secret_guard(app: AppHandle, runtime: Arc<CloakRuntime>, guard_state: Arc<ClipboardGuardState>) {
@@ -127,27 +167,33 @@ pub fn spawn_clipboard_secret_guard(app: AppHandle, runtime: Arc<CloakRuntime>, 
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if !runtime.door_state.config().firewall_snapshot.clipboard_secret_guard { if was_enabled { guard_state.clear_seen(); was_enabled = false; } continue; }
-            if clipboard_is_concealed() { continue; }
-            let app_read = app.clone();
-            let Ok(Ok(text)) = tokio::task::spawn_blocking(move || app_read.clipboard().read_text()).await else { continue; };
-            if !was_enabled { guard_state.mark_seen(&text); was_enabled = true; continue; }
-            if !guard_state.is_new(&text) { continue; }
-            let kinds = detect_clipboard_secret_kinds(&text);
+            let enabled = runtime.door_state.config().firewall_snapshot.clipboard_secret_guard;
+            if !enabled { poll_step(false, &mut was_enabled, false, None, &guard_state); continue; }
+            let concealed = clipboard_is_concealed();
+            let text = if concealed { None } else { let a = app.clone(); tokio::task::spawn_blocking(move || a.clipboard().read_text().ok()).await.ok().flatten() };
+            let kinds = poll_step(true, &mut was_enabled, concealed, text.as_deref(), &guard_state);
             if !kinds.is_empty() { let _ = app.emit(EVENT_CLIPBOARD_SECRET, ClipboardSecretAlertDto { kinds }); }
         }
     });
 }
 #[tauri::command]
 pub async fn scrub_clipboard_secrets(app: AppHandle, guard_state: State<'_, Arc<ClipboardGuardState>>) -> Result<ClipboardScrubResultDto, AppError> {
-    let text = app.clipboard().read_text().map_err(clipboard_failed("read the clipboard"))?;
-    let (scrubbed, scrubbed_count) = PrivacyShield::scrub_secrets(&text);
-    if scrubbed_count > 0 { guard_state.mark_seen(&scrubbed); app.clipboard().write_text(scrubbed).map_err(clipboard_failed("change the clipboard"))?; }
-    Ok(ClipboardScrubResultDto { scrubbed_count })
+    let gs = Arc::clone(&guard_state);
+    tokio::task::spawn_blocking(move || {
+        let text = app.clipboard().read_text().map_err(clipboard_failed("read the clipboard"))?;
+        let (scrubbed, scrubbed_count) = PrivacyShield::scrub_secrets(&text);
+        if scrubbed_count > 0 { gs.mark_seen(&scrubbed); app.clipboard().write_text(scrubbed).map_err(clipboard_failed("change the clipboard"))?; }
+        Ok(ClipboardScrubResultDto { scrubbed_count })
+    }).await?
 }
 #[tauri::command]
 pub async fn clear_clipboard(app: AppHandle, guard_state: State<'_, Arc<ClipboardGuardState>>) -> Result<(), AppError> {
-    guard_state.mark_seen(""); app.clipboard().clear().map_err(clipboard_failed("clear the clipboard"))
+    let gs = Arc::clone(&guard_state);
+    tokio::task::spawn_blocking(move || {
+        gs.mark_seen("");
+        #[cfg(target_os = "linux")] clear_linux_clipboard_holder();
+        app.clipboard().clear().map_err(clipboard_failed("clear the clipboard"))
+    }).await?
 }
 
 #[cfg(test)]
@@ -171,5 +217,15 @@ mod tests {
         let expected_hash = ClipboardGuardState::hash_text(&key_hex);
         assert!(should_clear_clipboard_by_hash(Some(&key_hex), expected_hash) && !should_clear_clipboard_by_hash(Some("user copied something else within 60 seconds"), expected_hash) && !should_clear_clipboard_by_hash(None, expected_hash));
         state.mark_seen(&key_hex); assert!(!state.is_new(&key_hex));
+        // Empty-start poll_step must catch the very first copied secret; pre-existing text is suppressed once.
+        let (g_empty, mut armed) = (ClipboardGuardState::default(), false);
+        assert!(poll_step(true, &mut armed, false, None, &g_empty).is_empty() && armed);
+        let first = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        assert!(!poll_step(true, &mut armed, false, Some(&first), &g_empty).is_empty());
+        assert!(poll_step(true, &mut armed, false, Some(&first), &g_empty).is_empty());
+        let (g_pre, mut pre_armed) = (ClipboardGuardState::default(), false);
+        assert!(poll_step(true, &mut pre_armed, false, Some(&first), &g_pre).is_empty());
+        assert!(poll_step(true, &mut pre_armed, true, Some("AKIAIOSFODNN7EXAMPLE"), &g_pre).is_empty());
+        assert!(!poll_step(true, &mut pre_armed, false, Some("AKIAIOSFODNN7EXAMPLE"), &g_pre).is_empty());
     }
 }

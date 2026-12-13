@@ -5,6 +5,7 @@ import { CopyableField, CopyButton, QrCodeSvg, SectionCard, ShowMoreFooter, Subt
 import { errText, formatCountdown, shortMiddle } from "../lib/format";
 import { useKeyedAsync, usePolling } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
+import { isRegentsAccountAllowed } from "../lib/regentsGuard";
 import type { PendingDeviceLinkDto, RegentsAccountStatusDto, SecurityProfile } from "../types/cloak";
 
 const POLL_FAIL: Record<string, string> = {
@@ -17,17 +18,18 @@ const DeviceIcon = ({ platform }: { platform: string }) => {
   return <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />;
 };
 
-export function RegentsAccountCard({ securityProfile, onAnnounce }: { securityProfile: SecurityProfile; onAnnounce: (msg: string) => void }) {
+export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = false, onAnnounce }: { securityProfile: SecurityProfile; offlineSessionEnforced?: boolean; onAnnounce: (msg: string) => void }) {
   const [status, setStatus] = useState<RegentsAccountStatusDto | null>(null), [sheetOpen, setSheetOpen] = useState(false);
   const [pending, setPending] = useState<PendingDeviceLinkDto | null>(null), [sheetError, setSheetError] = useState<string | null>(null);
   const [devicesLimit, setDevicesLimit] = useState(50), [walletsLimit, setWalletsLimit] = useState(50);
   const act = useKeyedAsync(), pollingRef = useRef(false), linkSeqRef = useRef(0);
 
   const loadStatus = useCallback(async () => { try { setStatus(await cloakIpc.getRegentsAccountState()); } catch { /* keep last */ } }, []);
-  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud") { linkSeqRef.current += 1; setSheetOpen(false); setPending(null); setSheetError(null); } }, [securityProfile, loadStatus]);
+  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud" || offlineSessionEnforced) { linkSeqRef.current += 1; setSheetOpen(false); setPending(null); setSheetError(null); } }, [securityProfile, offlineSessionEnforced, loadStatus]);
 
+  const allowed = isRegentsAccountAllowed(securityProfile, status?.allowedInCurrentProfile, offlineSessionEnforced);
   const { secondsLeft, expired: isExpired } = useQuoteCountdown(sheetOpen ? pending?.expiresAtUnix : null);
-  usePolling(Boolean(sheetOpen && pending && !isExpired), pending ? Math.max(2000, Math.min(5000, pending.pollIntervalSeconds * 1000)) : 2000, async () => {
+  usePolling(Boolean(allowed && sheetOpen && pending && !isExpired), pending ? Math.max(2000, Math.min(5000, pending.pollIntervalSeconds * 1000)) : 2000, async () => {
     if (pollingRef.current) return;
     const seq = linkSeqRef.current;
     pollingRef.current = true;
@@ -56,7 +58,7 @@ export function RegentsAccountCard({ securityProfile, onAnnounce }: { securityPr
   };
   const closeSheet = () => { linkSeqRef.current += 1; setSheetOpen(false); setPending(null); setSheetError(null); void cloakIpc.cancelRegentsDeviceLink().catch(() => {}); };
   const runCard = (kind: "refresh" | "disconnect", fn: () => Promise<RegentsAccountStatusDto>, msg: string) => void act.run(kind, async () => { setStatus(await fn()); onAnnounce(msg); });
-  const allowed = securityProfile === "privateCloud", account = status?.connected ? status.account : null;
+  const account = status?.connected ? status.account : null;
 
   return (
     <>

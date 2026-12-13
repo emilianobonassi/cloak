@@ -21,9 +21,6 @@ public struct GitHookInstallResult: Codable, Equatable, Sendable {
 
 /// Zero-network secret/PII scanner, staged diff scanner, and Git pre-commit hook helper backed by `cloak-core`.
 public enum ScrubEngine {
-    public static let hookManagedStart = "# >>> cloak-scrub-hook >>>"
-    public static let hookManagedEnd = "# <<< cloak-scrub-hook <<<"
-
     private struct ScrubTextOut: Decodable { let scrubbed: String; let secretCount: Int; let entityCount: Int }
 
     public static func scanLines(in text: String, filename: String) -> [ScrubSecretHit] {

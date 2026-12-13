@@ -123,6 +123,7 @@ struct GeneralPane: View {
 
     @ViewBuilder
     private func runtimePackUpdatesSection(profile: SecurityProfile) -> some View {
+        let packsBlocked = profile == .localOnly || settings.offlineSessionEnforced
         let allPacks = supervisor.manifest.runtimePacks
         let stalePacks = allPacks.filter { if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }; return false }
         let activePacks = allPacks.filter { supervisor.runtimePacks.state(for: $0.id).isBusy }
@@ -150,8 +151,8 @@ struct GeneralPane: View {
                         Button("Update All (\(sizeText))") {
                             for pack in stalePacks { trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id) }
                         }
-                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(profile == .localOnly)
-                        .tip(profile == .localOnly ? "Switch Connections out of Local only to update runtime packs." : "Download and SHA-256 verify all stale runtime packs.")
+                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(packsBlocked)
+                        .tip(packsBlocked ? "Exit Local only / Offline Session to update runtime packs." : "Download and SHA-256 verify all stale runtime packs.")
                     } else if !activePacks.isEmpty {
                         ProgressView().controlSize(.small)
                         VStack(alignment: .leading, spacing: 2) {
@@ -166,7 +167,7 @@ struct GeneralPane: View {
                         Spacer(minLength: 8)
                         Button("Retry Failed") {
                             for pack in failedPacks { trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id) }
-                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(profile == .localOnly)
+                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(packsBlocked)
                     } else {
                         Label("Runtime packs verified & up to date (SHA-256 matched)", systemImage: "checkmark.seal.fill")
                             .font(.callout.weight(.semibold)).foregroundStyle(.green)
@@ -186,13 +187,13 @@ struct GeneralPane: View {
                             case .stalePin:
                                 Button("Update \(CloakByteFormat.string(pack.archiveSize))") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
-                                }.controlSize(.small).disabled(profile == .localOnly)
+                                }.controlSize(.small).disabled(packsBlocked)
                             case .downloading, .extracting:
                                 Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
                             case .failed:
                                 Button("Retry") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
-                                }.controlSize(.small).disabled(profile == .localOnly)
+                                }.controlSize(.small).disabled(packsBlocked)
                             case .installed, .bundled, .notInstalled: EmptyView()
                             }
                         }
@@ -383,6 +384,7 @@ private struct UpdatesSection: View {
             }
         }
         .onChange(of: profile) { _, _ in checks = updates.checksAutomatically }
+        .onChange(of: AppSettings.standard.offlineSessionEnforced) { _, _ in checks = updates.checksAutomatically }
         .onReturn { checks = updates.checksAutomatically }
     }
 
@@ -409,7 +411,7 @@ private struct UpdatesSection: View {
         case .switching: return "Waiting for the previous update to finish before checking again."
         case .checking: return "Cloak \(updates.currentVersion)"
         case .available(_, let channel): return "Installed: Cloak \(updates.currentVersion) · \(channel.title) updates"
-        case .paused: return "Switch Connections to All modes to check over HTTPS."
+        case .paused(let p): return p == "Offline session" ? "End Strict Offline Session to check over HTTPS." : "Switch Connections to All modes to check over HTTPS."
         case .devBuild: return "Cloak \(updates.currentVersion) · Release Cloak.app updates independently."
         case .error(let msg): return msg
         case .upToDate, .idle:

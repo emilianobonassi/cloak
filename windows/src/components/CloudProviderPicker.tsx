@@ -57,19 +57,25 @@ export function CloudProviderPicker({
   const [og, setOg] = useState<OgStatusLite | null>(null);
   const [ogOpg, setOgOpg] = useState<OgOpgLite | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const metaSeqRef = useRef(0);
   const allowsCloud = state.securityProfile !== "localOnly";
+  const isPrivateCloud = state.securityProfile === "privateCloud";
 
   const refreshCloudMeta = useCallback(async (includeBalances: boolean) => {
     if (!allowsCloud) return;
-    const [o, ogSt] = await Promise.all([
-      cloakIpc.orbioAction<OrbioSuiteStatusDto>("status").catch(() => null),
-      cloakIpc.opengradientAction<OgStatusLite>("status").catch(() => null),
-    ]);
-    if (o) setOrbio(o);
-    if (ogSt) {
-      setOg(ogSt);
-      if (includeBalances && ogSt.walletAddress) {
-        void cloakIpc.opengradientAction<OgOpgLite>("opg_status").then(setOgOpg, () => {});
+    const seq = ++metaSeqRef.current;
+    if (isPrivateCloud) {
+      const [o, ogSt] = await Promise.all([
+        cloakIpc.orbioAction<OrbioSuiteStatusDto>("status").catch(() => null),
+        cloakIpc.opengradientAction<OgStatusLite>("status").catch(() => null),
+      ]);
+      if (metaSeqRef.current !== seq) return;
+      if (o) setOrbio(o);
+      if (ogSt) {
+        setOg(ogSt);
+        if (includeBalances && ogSt.walletAddress) {
+          void cloakIpc.opengradientAction<OgOpgLite>("opg_status").then((v) => { if (metaSeqRef.current === seq) setOgOpg(v); }, () => {});
+        }
       }
     }
     if (!includeBalances) return;
@@ -79,9 +85,10 @@ export function CloudProviderPicker({
       state.walletTermsAccepted ? cloakIpc.getWalletBalances().catch(() => null) : Promise.resolve(null),
       canVenice ? cloakIpc.getVeniceCreditBalance().catch(() => null) : Promise.resolve(null),
     ]);
+    if (metaSeqRef.current !== seq) return;
     if (bal) setBalances(bal);
     if (vc) setVeniceCredit(vc);
-  }, [allowsCloud, state.walletTermsAccepted, state.securityProfile, credentialsStatus?.hasVeniceKey]);
+  }, [allowsCloud, isPrivateCloud, state.walletTermsAccepted, credentialsStatus?.hasVeniceKey]);
 
   useEffect(() => { if (open) void refreshCloudMeta(showCredits); }, [open, showCredits, refreshCloudMeta]);
   useDismissOnOutsideOrEscape(open, containerRef, () => setOpen(false));
@@ -101,10 +108,10 @@ export function CloudProviderPicker({
         state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg, showCredits,
       }),
     })), [tempoAvailable, state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg, showCredits]);
-  const privateGroup = providers.filter(({ provider }) => provider.group === "private");
-  const otherGroup = providers.filter(({ provider }) => provider.group === "other");
-  const activeMeta = CLOUD_PROVIDERS.find((p) => p.route === route);
-  const activeState = providers.find(({ provider }) => provider.route === route)?.item;
+  const privateGroup = useMemo(() => providers.filter(({ provider }) => provider.group === "private"), [providers]);
+  const otherGroup = useMemo(() => providers.filter(({ provider }) => provider.group === "other"), [providers]);
+  const activeMeta = useMemo(() => CLOUD_PROVIDERS.find((p) => p.route === route), [route]);
+  const activeState = useMemo(() => providers.find(({ provider }) => provider.route === route)?.item, [providers, route]);
 
   const renderProviderRow = ({ provider: p, item }: (typeof providers)[number]) => {
     const selected = route === p.route;

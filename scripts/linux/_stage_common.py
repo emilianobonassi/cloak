@@ -38,15 +38,23 @@ def extract_tar_members(
             if target_dir is None:
                 continue
             target_dir.mkdir(parents=True, exist_ok=True)
+            resolved_out = output.resolve()
+            if not target_dir.resolve().is_relative_to(resolved_out):
+                raise ValueError(f"Refusing extraction outside output dir: {target_dir}")
             dest = target_dir / basename
             if member.issym():
+                link_name = Path(member.linkname).name
+                if not link_name or link_name in (".", "..") or "/" in link_name or "\\" in link_name:
+                    continue
                 if dest.exists() or dest.is_symlink():
                     dest.unlink()
-                dest.symlink_to(Path(member.linkname).name)
+                dest.symlink_to(link_name)
             else:
                 src = tar.extractfile(member)
                 if src is None:
                     continue
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
                 with src, dest.open("wb") as out:
                     shutil.copyfileobj(src, out)
                 dest.chmod(0o755 if (basename in exec_names or (member.mode & 0o111)) else 0o644)

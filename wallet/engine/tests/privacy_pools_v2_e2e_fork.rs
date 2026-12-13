@@ -19,7 +19,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use alloy::{primitives::{Address, U256, keccak256}, signers::local::PrivateKeySigner};
+use alloy::{primitives::{U256, keccak256}, signers::local::PrivateKeySigner};
 use cloak_wallet::{
     chain::QuorumRpc,
     privacy_pools::{
@@ -37,9 +37,9 @@ use cloak_wallet::{
 };
 use serde_json::{Value, json};
 use support::{
-    base_fork_rpc_url, curl_rpc, default_pp_cache_dir, encode_erc20_word_call, find_node_bin,
-    parse_u256_hex, read_http_request, sign_pp_derivation, spawn_anvil_fork, temp_dir,
-    wait_for_mined_receipt, worker_script_path, write_http_json,
+    base_fork_rpc_url, curl_rpc, default_pp_cache_dir, encode_erc20_word_call, erc20_bal, eth_bal,
+    find_node_bin, read_http_request, run_pp_node_script, sign_pp_derivation, spawn_anvil_fork,
+    temp_dir, wait_for_mined_receipt, worker_script_path, write_http_json,
 };
 
 const COINBASE_BASE_USDC_HOLDER: &str = "0x3304E22DDaa22bCdC5fCa2269b418046aE7b566A";
@@ -47,20 +47,9 @@ const BASE_ASP_POSTMAN_EOA: &str = "0xa05B43E1dcdCe0c6A40471a602038BC346900758";
 const BASE_PP_USDC_ROUTER: &str = "0xaaE55aFcF94c1604C5713CD19510c5140e8Afa0e";
 
 fn unix_now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
-fn eth_call_hex(rpc: &str, to: &str, data: &str) -> String { curl_rpc(rpc, "eth_call", json!([{"to": to, "data": data}, "latest"])).unwrap()["result"].as_str().unwrap().to_owned() }
-fn eth_bal(rpc: &str, addr: &str) -> U256 { parse_u256_hex(curl_rpc(rpc, "eth_getBalance", json!([addr, "latest"])).unwrap()["result"].as_str().unwrap()) }
-fn erc20_bal(rpc: &str, token: &str, owner: Address) -> U256 { parse_u256_hex(&eth_call_hex(rpc, token, &format!("0x{}", hex::encode(encode_erc20_word_call([0x70, 0xa0, 0x82, 0x31], owner, None))))) }
-
 fn run_node_helper(script: &str, stdin_json: &Value) -> Value {
-    let nm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../privacy-pools-worker/node_modules").canonicalize().unwrap();
-    let mut child = std::process::Command::new(find_node_bin())
-        .env("NODE_PATH", nm).arg("-e").arg(script)
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .spawn().expect("spawn node helper");
-    child.stdin.as_mut().unwrap().write_all(stdin_json.to_string().as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "node helper failed:\nstderr={}\nstdout={}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-    serde_json::from_slice(&out.stdout).unwrap()
+    let raw = run_pp_node_script(&find_node_bin(), script, Some(stdin_json.to_string().as_bytes()));
+    serde_json::from_str(&raw).unwrap()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,7 +396,8 @@ async fn privacy_pools_v2_base_mainnet_fork_e2e_full_cluster_verification() {
         store.save(&st).unwrap();
         let mut rec_sess = open_sess(&dir_m12, [0xc3u8; 32], false);
         rec_sess.reconcile(None, &alice).await.unwrap();
-        assert_eq!(rec_sess.vault_state().recovery_rows[&m12_key].status, "in_flight");
+        assert_eq!(rec_sess.vault_state().recovery_rows[&m12_key].status, "outcome_unknown");
+        assert_eq!(rec_sess.notes_records().iter().find(|n| n.nullifier == inflight_in.nullifier).unwrap().status, PrivacyPoolsNoteStatus::InFlight);
         assert_eq!(rec_sess.vault_state().recovery_rows[&m46_key].status, "dropped_on_chain");
         assert_eq!(rec_sess.notes_records().iter().find(|n| n.nullifier == dropped_note.nullifier).unwrap().status, PrivacyPoolsNoteStatus::AspScreeningPending);
         let _ = fs::remove_dir_all(&dir_m12);

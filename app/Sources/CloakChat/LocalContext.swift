@@ -519,23 +519,26 @@ public enum ApprovedFolderSearch {
         for folderPath in folders {
             let rootURL = URL(filePath: folderPath).resolvingSymlinksInPath().standardizedFileURL
             guard fm.fileExists(atPath: rootURL.path),
-                  let en = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .isHiddenKey], options: [.skipsPackageDescendants])
+                  let en = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .isHiddenKey], options: [.skipsPackageDescendants])
             else { continue }
             let isDevDocs = rootURL.lastPathComponent.lowercased() == "devdocs"
             let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/", rootComps = rootURL.pathComponents.count
             for case let fileURL as URL in en {
                 if scanned >= maxFiles { break }
+                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+                if vals?.isSymbolicLink == true { continue }
+                let rawName = fileURL.lastPathComponent, rawLower = rawName.lowercased()
                 let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL, name = resolved.lastPathComponent, lowerName = name.lowercased()
-                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
-                if name.hasPrefix(".") || lowerName == "env" || lowerName.hasPrefix(".env") || (lowerName.contains("secret") && lowerName.hasSuffix(".json")) {
-                    if vals?.isDirectory == true { en.skipDescendants() }; continue
-                }
+                let hiddenOrSecret = name.hasPrefix(".") || rawName.hasPrefix(".") || lowerName == "env" || rawLower == "env"
+                    || lowerName.hasPrefix(".env") || rawLower.hasPrefix(".env") || ((lowerName.contains("secret") || rawLower.contains("secret")) && lowerName.hasSuffix(".json"))
+                if hiddenOrSecret { if vals?.isDirectory == true { en.skipDescendants() }; continue }
                 if vals?.isDirectory == true {
-                    if resolved.pathComponents.count - rootComps >= 4 || skippedDirectoryNames.contains(name) { en.skipDescendants() }; continue
+                    if !resolved.path.hasPrefix(rootPrefix) || resolved.pathComponents.count - rootComps >= 4 || skippedDirectoryNames.contains(name) { en.skipDescendants() }; continue
                 }
                 let ext = resolved.pathExtension.lowercased(), fileSize = vals?.fileSize ?? 0
-                guard vals?.isRegularFile == true, fileSize > 0, !secretExtensions.contains(ext), allowedExtensions.contains(ext) else { continue }
-                let fullPath = resolved.path, rel = fullPath.hasPrefix(rootPrefix) ? String(fullPath.dropFirst(rootPrefix.count)) : name
+                let fullPath = resolved.path
+                guard vals?.isRegularFile == true, fileSize > 0, fullPath.hasPrefix(rootPrefix), !secretExtensions.contains(ext), allowedExtensions.contains(ext) else { continue }
+                let rel = String(fullPath.dropFirst(rootPrefix.count))
                 let displayPath = "\(rootURL.lastPathComponent)/\(rel)", lowerPath = displayPath.lowercased()
                 if fileSize > maxFileBytes {
                     guard isDevDocs, ext == "json", fileSize <= maxDevDocsBytes else { continue }

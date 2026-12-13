@@ -201,6 +201,15 @@ test("Phase 4C hardware formatting, 0zk-only sweep guard, and privacy audit chec
   assert.match(offlineOracle?.detail ?? "", /offline/i);
   const onlineStaleOracle = evaluatePrivacyAuditChecks({ ...baseAudit, chainlinkLive: false, ethUsdPrice: null, usdcUsdPrice: null, oracleAgeSeconds: null }, true).find((c) => c.id === "chainlink-oracle");
   assert.equal(onlineStaleOracle?.status, "attention");
+
+  // Adversarial privacy hints: self-address & persona collisions force ack; 18-decimal DAI dust detected.
+  const ownAddr = "0x1111111111111111111111111111111111111111";
+  const personaAddr = "0x2222222222222222222222222222222222222222";
+  const selfCollision = evaluatePrivacyHints({ kind: "withdraw", symbol: "USDC", decimals: 6, amountUnits: "100000000", transportMode: "tor", buckets: [], recentActivity: [], notes: [], recipientAddress: ownAddr.toUpperCase(), ownDepositAddress: ownAddr });
+  assert.equal(selfCollision.some((h) => h.id === "self-address-collision" && h.requiresAck), true);
+  const personaCollision = evaluatePrivacyHints({ kind: "withdraw", symbol: "DAI", decimals: 18, amountUnits: "5000000000000000000", transportMode: "tor", buckets: [], recentActivity: [], notes: [], recipientAddress: personaAddr, knownPersonas: [{ label: "Venice", address: personaAddr }] });
+  assert.equal(personaCollision.some((h) => h.id === "persona-collision" && h.requiresAck), true);
+  assert.equal(personaCollision.some((h) => h.id === "amount-dust"), true);
 });
 
 test("Audit hardening & break-ui formatters handle positive sub-micro dust, NaN, invalid dates, and verbose RPC errors", () => {

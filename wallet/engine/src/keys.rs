@@ -104,25 +104,21 @@ fn bip39_seed(phrase: &str) -> Result<Zeroizing<[u8; 64]>, InvalidSecret> {
 pub fn from_phrase(phrase: &str) -> Result<Keys, InvalidSecret> {
     let phrase = normalize(phrase)?;
     let erc8499_seed = bip39_seed(&phrase)?;
-    let spending = SpendingKey::from_bytes(*derive(erc8499_seed.as_ref(), SPENDING_PATH));
-    let viewing = ViewingKey::from_bytes(*derive(erc8499_seed.as_ref(), VIEWING_PATH));
+    let (spending, viewing) = railgun_keys_from_seed(erc8499_seed.as_ref());
     let public = MnemonicBuilder::<English>::default()
-        .phrase(phrase.as_str())
-        .build()
-        .map_err(|_| InvalidSecret)?;
+        .phrase(phrase.as_str()).build().map_err(|_| InvalidSecret)?;
     let mut eph_hash = Sha256::new();
     eph_hash.update(b"cloak-ephemeral-root-v1:");
     eph_hash.update(spending.as_bytes());
     eph_hash.update(viewing.as_bytes());
+    let eph_digest = Zeroizing::new(eph_hash.finalize());
     let mut eph_root = Zeroizing::new([0u8; 32]);
-    eph_root.copy_from_slice(&eph_hash.finalize());
+    eph_root.copy_from_slice(&eph_digest);
     Ok(Keys {
         wallet_id: wallet_id(&viewing, &spending.public_key()),
         railgun: signer::PrivateKeySigner::new(spending, viewing, ChainId::All),
-        public: Some(public),
-        ephemeral_root: Some(eph_root),
-        erc8499_bip39_seed: Some(erc8499_seed),
-        viewing,
+        public: Some(public), ephemeral_root: Some(eph_root),
+        erc8499_bip39_seed: Some(erc8499_seed), viewing,
     })
 }
 
@@ -191,12 +187,14 @@ fn normalize(phrase: &str) -> Result<Zeroizing<String>, InvalidSecret> {
     }
 }
 
+fn railgun_keys_from_seed(seed: &[u8]) -> (SpendingKey, ViewingKey) {
+    (SpendingKey::from_bytes(*derive(seed, SPENDING_PATH)), ViewingKey::from_bytes(*derive(seed, VIEWING_PATH)))
+}
+
 /// The RAILGUN spending and viewing keys at index 0, derived as the official engine does.
 pub fn railgun_keys(phrase: &str) -> Result<(SpendingKey, ViewingKey), InvalidSecret> {
     let seed = bip39_seed(phrase)?;
-    let spending = SpendingKey::from_bytes(*derive(seed.as_ref(), SPENDING_PATH));
-    let viewing = ViewingKey::from_bytes(*derive(seed.as_ref(), VIEWING_PATH));
-    Ok((spending, viewing))
+    Ok(railgun_keys_from_seed(seed.as_ref()))
 }
 
 /// RAILGUN's BIP-32 variant: the master node is HMAC-SHA512 keyed with `babyjubjub seed`, and

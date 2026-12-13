@@ -398,7 +398,11 @@ fn read_capped_plain_file(path: &str, max_bytes: u64, type_err: &str, size_err: 
     let meta = fs::symlink_metadata(&file_path).map_err(|_| AppError::InvalidInput("Could not read that file.".into()))?;
     if !meta.file_type().is_file() { return Err(AppError::InvalidInput(type_err.into())); }
     if meta.len() > max_bytes { return Err(AppError::InvalidInput(size_err.into())); }
-    let bytes = fs::read(&file_path).map_err(|_| AppError::InvalidInput("Could not read file contents.".into()))?;
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    fs::File::open(&file_path).map_err(|_| AppError::InvalidInput("Could not read file contents.".into()))?
+        .take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| AppError::InvalidInput("Could not read file contents.".into()))?;
+    if bytes.len() as u64 > max_bytes { return Err(AppError::InvalidInput(size_err.into())); }
     Ok((file_path, name, bytes))
 }
 

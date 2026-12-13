@@ -140,10 +140,6 @@ public enum LedgerHIDFramer {
         return out
     }
 
-    public static func getPublicKeyAPDU(accountIndex: UInt32, displayOnDevice: Bool = false) -> Data {
-        let p = encodeEthBip32Path(accountIndex: accountIndex); return Data([0xE0, 0x02, displayOnDevice ? 0x01 : 0x00, 0x00, UInt8(p.count)]) + p
-    }
-
     public static func signPersonalMessageAPDUs(accountIndex: UInt32, message: String) -> [Data] {
         let msg = Data(message.utf8); var payload = encodeEthBip32Path(accountIndex: accountIndex), lenBE = UInt32(msg.count).bigEndian
         withUnsafeBytes(of: &lenBE) { payload.append(contentsOf: $0) }; payload.append(msg)

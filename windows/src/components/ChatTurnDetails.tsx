@@ -168,8 +168,13 @@ function ContinueForm({ source, options, nearKey, onAddNearKey, onContinue, onCl
     <div className="space-y-4">
       <Section title="Destination">
         <div role="radiogroup" aria-label="Destination" className="space-y-1.5">
-          {options.map((o) => { const sel = o === chosen; return (
-            <button key={o.route} type="button" role="radio" aria-checked={sel} onClick={() => setPicked(o.route)} className={`flex w-full items-start gap-2 rounded-[8px] px-2.5 py-2 text-left cursor-pointer transition-colors duration-150 hover:bg-hover ${sel ? "bg-[color-mix(in_srgb,var(--status-blue)_10%,transparent)]" : "bg-card"}`}>
+          {options.map((o, idx) => { const sel = o === chosen; return (
+            <button key={o.route} type="button" role="radio" aria-checked={sel} tabIndex={sel ? 0 : -1} onClick={() => setPicked(o.route)} onKeyDown={(e) => {
+              const d = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 0;
+              const next = d ? (idx + d + options.length) % options.length : e.key === "Home" ? 0 : e.key === "End" ? options.length - 1 : -1;
+              if (next < 0) return; e.preventDefault(); setPicked(options[next].route);
+              e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
+            }} className={`flex w-full items-start gap-2 rounded-[8px] px-2.5 py-2 text-left cursor-pointer transition-colors duration-150 hover:bg-hover ${sel ? "bg-[color-mix(in_srgb,var(--status-blue)_10%,transparent)]" : "bg-card"}`}>
               {sel ? <CheckCircle2 aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" /> : <Circle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />}
               <span dir="auto" className="min-w-0 space-y-0.5"><span className={`block text-[12.5px] break-words ${sel ? "font-semibold" : "font-medium"}`}>{DOOR_ROUTE_META[o.route].label}{o.model && ` · ${o.model}`}</span><span className="block text-[11.5px] text-sec">{CONTINUE_DETAILS[o.route]}</span></span>
             </button>

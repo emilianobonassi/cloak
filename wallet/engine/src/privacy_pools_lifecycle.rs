@@ -251,10 +251,6 @@ impl SandboxedPrivacyPoolsBackend {
         self.clock_override_unix = unix_secs;
     }
 
-    pub fn set_require_finalized_block(&mut self, required: bool) {
-        self.config.require_finalized_block = required;
-    }
-
     pub fn attach_signed_raw_tx(&mut self, op_id: &str, raw_tx_hex: String) -> Result<(), Failure> {
         let trimmed = raw_tx_hex.trim();
         let hex_body = trimmed.strip_prefix("0x").ok_or_else(|| {
@@ -312,10 +308,6 @@ impl SandboxedPrivacyPoolsBackend {
         false
     }
 
-    pub fn is_worker_running(&self) -> bool {
-        self.worker.is_some()
-    }
-
     pub fn respawn_worker(&mut self) -> Result<(), Failure> {
         let worker = SandboxedPrivacyPoolsWorker::spawn(
             &self.config.node_bin,
@@ -327,10 +319,6 @@ impl SandboxedPrivacyPoolsBackend {
         self.worker_unlocked = false;
         self.last_worker_activity = Some(std::time::Instant::now());
         Ok(())
-    }
-
-    pub fn is_worker_unlocked(&self) -> bool {
-        self.worker.is_some() && self.worker_unlocked
     }
 
     fn now_unix(&self) -> i64 {
@@ -456,10 +444,6 @@ impl SandboxedPrivacyPoolsBackend {
             }),
         )
         .await
-    }
-
-    pub async fn lock_account(&mut self) -> Result<Value, Failure> {
-        self.call_worker("lock_session", json!({})).await
     }
 
     pub async fn prewarm_circuit(
@@ -688,7 +672,12 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
             ));
         }
 
-        let on_chain_asp_root = asp_sync["onChainRoot"].as_str().unwrap_or_default().to_owned();
+        let on_chain_asp_root = asp_sync["onChainRoot"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Failure::rejected("ASP sync returned an empty or missing on-chain root.", "pp asp missing_root"))?
+            .to_owned();
         let approved_set: BTreeSet<String> = asp_sync["approvedLabels"]
             .as_array()
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
@@ -813,7 +802,12 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                         ),
                         _ => err,
                     })?;
-                quoted_fee_raw = quote_json["feeRaw"].as_str().unwrap_or("21000").to_owned();
+                quoted_fee_raw = quote_json["feeRaw"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Failure::rejected("Relayer quote omitted feeRaw.", "pp quote missing_fee"))?
+                    .to_owned();
                 quoted_fee_u128 = quoted_fee_raw.parse::<u128>().map_err(|_| {
                     Failure::rejected(
                         "Relayer quote returned an invalid fee amount.",
@@ -822,7 +816,9 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 })?;
                 processor_address = quote_json["processor"]
                     .as_str()
-                    .unwrap_or(self.manifest.privacy_pool_relay)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Failure::rejected("Relayer quote omitted processor address.", "pp relayer processor_mismatch"))?
                     .to_owned();
                 if !processor_address.eq_ignore_ascii_case(self.manifest.privacy_pool_relay) {
                     return Err(Failure::rejected(

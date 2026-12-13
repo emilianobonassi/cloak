@@ -217,18 +217,7 @@ struct CloakDoorFixBoundaryTests {
         return try await session.data(for: req).0
     }
     private static func httpPost(port: UInt16, path: String, apiKeyHeader: String, extraHeaders: [String: String] = [:], body: String) async throws -> (status: Int, headers: [String: String], body: String) {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
-        req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let parts = apiKeyHeader.split(separator: ":", maxSplits: 1)
-        req.setValue(String(parts[1]).trimmingCharacters(in: .whitespaces), forHTTPHeaderField: String(parts[0]))
-        for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        req.httpBody = Data(body.utf8)
-        let cfg = URLSessionConfiguration.ephemeral; cfg.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: cfg); defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: req)
-        let http = response as? HTTPURLResponse
-        let lowerHeaders = Dictionary(uniqueKeysWithValues: (http?.allHeaderFields ?? [:]).map { (String(describing: $0.key).lowercased(), String(describing: $0.value)) })
-        return (http?.statusCode ?? 0, lowerHeaders, String(decoding: data, as: UTF8.self))
+        try await cloakTestHTTPPost(port: port, path: path, apiKeyHeader: apiKeyHeader, extraHeaders: extraHeaders, body: body)
     }
 }
 private final class LoopbackMockUpstreamServer: Sendable {

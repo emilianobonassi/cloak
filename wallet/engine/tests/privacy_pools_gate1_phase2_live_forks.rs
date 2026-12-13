@@ -30,28 +30,12 @@ use cloak_wallet::{
 use serde_json::{Value, json};
 use support::{
     BASE_PUBLIC_RPC, EnvGuard, SEPOLIA_PUBLIC_RPC, base_fork_rpc_url, circuit_files_json, curl_rpc,
-    default_pp_cache_dir, encode_erc20_word_call, find_node_bin, fork_max_fee, parse_u256_hex,
-    parse_u64_hex, sign_eip1559_raw, sign_pp_derivation, spawn_anvil_fork, spawn_connect_proxy,
-    temp_dir, wait_for_mined_receipt, worker_script_path,
+    default_pp_cache_dir, encode_erc20_word_call, erc20_bal, eth_bal, eth_call_str, find_node_bin,
+    fork_max_fee, parse_u256_hex, parse_u64_hex, sign_eip1559_raw, sign_pp_derivation,
+    spawn_anvil_fork, spawn_connect_proxy, temp_dir, wait_for_mined_receipt, worker_script_path,
 };
 
 const COINBASE_BASE_USDC_HOLDER: &str = "0x3304E22DDaa22bCdC5fCa2269b418046aE7b566A";
-
-fn eth_call_str(rpc: &str, to: &str, data: &str) -> String {
-    curl_rpc(rpc, "eth_call", json!([{"to": to, "data": data}, "latest"])).unwrap()["result"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-fn eth_bal(rpc: &str, addr: &str) -> U256 {
-    parse_u256_hex(curl_rpc(rpc, "eth_getBalance", json!([addr, "latest"])).unwrap()["result"].as_str().unwrap())
-}
-
-fn erc20_bal(rpc: &str, token: &str, owner: Address) -> U256 {
-    let data = format!("0x{}", hex::encode(encode_erc20_word_call([0x70, 0xa0, 0x82, 0x31], owner, None)));
-    parse_u256_hex(&eth_call_str(rpc, token, &data))
-}
 
 fn sign_call(signer: &PrivateKeySigner, chain_id: u64, nonce: u64, to: Address, data: Vec<u8>, gas: u64, max_fee: u128) -> String {
     sign_eip1559_raw(signer, chain_id, nonce, TxKind::Call(to), U256::ZERO, data, gas, max_fee, (max_fee / 10).max(1)).1

@@ -29,6 +29,8 @@ import (
 )
 
 func strPtr(s string) *string { return &s }
+func u64Ptr(v uint64) *uint64 { return &v }
+func boolPtr(v bool) *bool    { return &v }
 
 func doReq(srv *server, bearer, method, path string, body any) *httptest.ResponseRecorder {
 	var r io.Reader
@@ -92,6 +94,49 @@ func replyCompanion(t *testing.T, srv *server, ticket string, code int, payload 
 	t.Helper()
 	b, _ := json.Marshal(payload)
 	mustControl(t, srv, command{Command: "companion-reply", ID: ticket, CompanionResponse: &companionResponse{Code: code, Body: b}})
+}
+
+func companionRoundtrip(t *testing.T, srv *server, tok, method, path string, body any, op string, replyCode int, replyPayload any, wantCode int) *httptest.ResponseRecorder {
+	t.Helper()
+	done := asyncReq(srv, tok, method, path, body)
+	replyCompanion(t, srv, pollCompanionNext(t, srv, op), replyCode, replyPayload)
+	return wantStatus(t, <-done, wantCode)
+}
+
+func pairNewDevice(t *testing.T, srv *server, inv, name, pub string, extra map[string]any) string {
+	t.Helper()
+	if inv == "" {
+		inv = mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
+	}
+	devTok := token()
+	payload := map[string]any{"name": name, "token": devTok}
+	if pub != "" {
+		payload["publicKey"] = pub
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	wantStatus(t, doReq(srv, inv, "POST", "/v1/pair", payload), 202)
+	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
+	return devTok
+}
+
+func bridgeApproval(id string, ttl int) *approvalCreateInput {
+	return &approvalCreateInput{
+		ID: id, Kind: "arc_bridge", Title: "Bridge", Summary: "Test",
+		AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00", SourceRail: "arc", DestinationRail: "base", Reason: "Co-sign", TTLSeconds: ttl,
+	}
+}
+
+func signEd25519Decision(priv ed25519.PrivateKey, ap *approvalRecord, decision string) string {
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(ap.ID+"|"+ap.ChallengeNonce+"|"+decision)))
+}
+
+func localChatResp(turnID, answer, model, route string) chatTurnResponse {
+	return chatTurnResponse{
+		TurnID: turnID, ThreadID: turnID, Answer: answer, Model: model, Route: route,
+		SecurityProfile: "localOnly", GroundedFolderNames: []string{}, LatencyMs: 30, CompletedAt: "2026-12-08T10:00:00Z",
+	}
 }
 
 func newTestServer(t *testing.T, name string) (*server, string) {
@@ -325,13 +370,9 @@ func TestChatTurnBrokerAndFolderAuthorization(t *testing.T) {
 	}), 403)
 
 	turnID := "44444444-4444-4444-4444-444444444444"
-	done := asyncReq(srv, tok, "POST", "/chat/turn", chatTurnRequest{TurnID: turnID, Prompt: "Summarize notes", SharedFolderIDs: []string{sharedFolder}})
-	replyCompanion(t, srv, pollCompanionNext(t, srv, ""), 200, chatTurnResponse{
-		TurnID: turnID, ThreadID: turnID, Answer: "Architecture summary from local Gemma.",
-		Model: "gemma-4-e4b-it (Local)", Route: "cloak_mac_local", SecurityProfile: "localOnly",
-		GroundedFolderNames: []string{"Architecture"}, LatencyMs: 410, CompletedAt: "2026-12-06T23:31:00Z",
-	})
-	w := wantStatus(t, <-done, 200)
+	chatRes := localChatResp(turnID, "Architecture summary from local Gemma.", "gemma-4-e4b-it (Local)", "cloak_mac_local")
+	chatRes.GroundedFolderNames = []string{"Architecture"}
+	w := companionRoundtrip(t, srv, tok, "POST", "/chat/turn", chatTurnRequest{TurnID: turnID, Prompt: "Summarize notes", SharedFolderIDs: []string{sharedFolder}}, "", 200, chatRes, 200)
 	var resp chatTurnResponse
 	if strict(bytes.NewReader(w.Body.Bytes()), &resp) != nil || resp.Route != "cloak_mac_local" || resp.Answer != "Architecture summary from local Gemma." {
 		t.Fatalf("unexpected chat/turn response: %s", w.Body.String())
@@ -341,18 +382,13 @@ func TestChatTurnBrokerAndFolderAuthorization(t *testing.T) {
 func TestWalletsSummaryLiveBrokerFallbackAndChatPathLeakRejection(t *testing.T) {
 	srv, tok, _ := newTestPairedServer(t)
 
-	summaryDone := asyncReq(srv, tok, "GET", "/v1/wallets/summary", nil)
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "wallets-summary"), 200, sampleWalletSummary("privateCloud"))
-	sw := wantStatus(t, <-summaryDone, 200)
+	sw := companionRoundtrip(t, srv, tok, "GET", "/v1/wallets/summary", nil, "wallets-summary", 200, sampleWalletSummary("privateCloud"), 200)
 	verifySignature(t, tok, sw.Body.Bytes(), sw.Header().Get("X-Cloak-Signature"))
 
 	turnID := "55555555-5555-5555-5555-555555555555"
-	chatDone := asyncReq(srv, tok, "POST", "/v1/chat/turn", chatTurnRequest{TurnID: turnID, Prompt: "Hello"})
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "chat-turn"), 200, chatTurnResponse{
-		TurnID: turnID, ThreadID: turnID, Answer: "Answer", Model: "gemma-4", Route: "cloak_mac_local",
-		SecurityProfile: "localOnly", GroundedFolderNames: []string{"/Users/alice/Documents"}, LatencyMs: 100, CompletedAt: "2026-12-06T23:31:00Z",
-	})
-	wantStatus(t, <-chatDone, 500)
+	leakedChat := localChatResp(turnID, "Answer", "gemma-4", "cloak_mac_local")
+	leakedChat.GroundedFolderNames = []string{"/Users/alice/Documents"}
+	companionRoundtrip(t, srv, tok, "POST", "/v1/chat/turn", chatTurnRequest{TurnID: turnID, Prompt: "Hello"}, "chat-turn", 200, leakedChat, 500)
 
 	cancelID := "66666666-6666-6666-6666-666666666666"
 	created := mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
@@ -386,10 +422,7 @@ func TestCompanionRejectsWindowsAndLinuxPathLeaks(t *testing.T) {
 	}
 	turnID := "77777777-7777-7777-7777-777777777777"
 	for _, badModel := range []string{`C:\Users\alice\models\qwen.gguf`, `/home/alice/models/qwen.gguf`} {
-		body, _ := json.Marshal(chatTurnResponse{
-			TurnID: turnID, ThreadID: turnID, Answer: "Answer", Model: badModel, Route: "cloak_mac_local",
-			SecurityProfile: "localOnly", GroundedFolderNames: []string{}, LatencyMs: 42, CompletedAt: "2026-12-06T23:45:00Z",
-		})
+		body, _ := json.Marshal(localChatResp(turnID, "Answer", badModel, "cloak_mac_local"))
 		if _, err := validateChatTurnResponse(body, turnID); err == nil {
 			t.Fatalf("expected validateChatTurnResponse to reject model %q", badModel)
 		}
@@ -427,32 +460,26 @@ func TestControlStatusAppsEarnAndFailClosedEmergencyLock(t *testing.T) {
 		t.Fatalf("expected platform %q in /v1/device, got %s", desktopPlatform(), devW.Body.String())
 	}
 
-	// GET /v1/control/status returns HMAC-signed redacted status
-	stDone := asyncReq(srv, tok, "GET", "/v1/control/status", nil)
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "control-status"), 200, sampleControlStatus("privateCloud", false, "serving"))
-	stW := wantStatus(t, <-stDone, 200)
-	verifySignature(t, tok, stW.Body.Bytes(), stW.Header().Get("X-Cloak-Signature"))
-
-	// POST /v1/control/apps toggles Cloak Incognito pause
-	pauseDone := asyncReq(srv, tok, "POST", "/v1/control/apps", controlAppsRequest{Paused: true})
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "control-apps"), 200, sampleControlStatus("privateCloud", true, "serving"))
-	pauseW := wantStatus(t, <-pauseDone, 200)
-	verifySignature(t, tok, pauseW.Body.Bytes(), pauseW.Header().Get("X-Cloak-Signature"))
-
-	// POST /v1/control/earn validates provider & action and proxies Darkbloom/Antseed control
-	wantStatus(t, doReq(srv, tok, "POST", "/v1/control/earn", controlEarnRequest{Provider: "unknown", Action: "start"}), 400)
-	earnDone := asyncReq(srv, tok, "POST", "/v1/control/earn", controlEarnRequest{Provider: "darkbloom", Action: "stop"})
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "control-earn"), 200, sampleControlStatus("privateCloud", true, "stopped"))
-	earnW := wantStatus(t, <-earnDone, 200)
-	verifySignature(t, tok, earnW.Body.Bytes(), earnW.Header().Get("X-Cloak-Signature"))
-
-	// POST /v1/control/security-profile strictly rejects weakening profiles (fail-closed)
-	wantStatus(t, doReq(srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "privateCloud"}), 403)
-	wantStatus(t, doReq(srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "anonCloud"}), 403)
-	lockDone := asyncReq(srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "localOnly"})
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "control-security-profile"), 200, sampleControlStatus("localOnly", true, "stopped"))
-	lockW := wantStatus(t, <-lockDone, 200)
-	verifySignature(t, tok, lockW.Body.Bytes(), lockW.Header().Get("X-Cloak-Signature"))
+	for _, tc := range []struct {
+		method, path, op string
+		body             any
+		reply            remoteControlStatus
+	}{
+		{"GET", "/v1/control/status", "control-status", nil, sampleControlStatus("privateCloud", false, "serving")},
+		{"POST", "/v1/control/apps", "control-apps", controlAppsRequest{Paused: true}, sampleControlStatus("privateCloud", true, "serving")},
+		{"POST", "/v1/control/earn", "control-earn", controlEarnRequest{Provider: "darkbloom", Action: "stop"}, sampleControlStatus("privateCloud", true, "stopped")},
+		{"POST", "/v1/control/security-profile", "control-security-profile", controlSecurityProfileRequest{SecurityProfile: "localOnly"}, sampleControlStatus("localOnly", true, "stopped")},
+	} {
+		if tc.op == "control-earn" {
+			wantStatus(t, doReq(srv, tok, "POST", "/v1/control/earn", controlEarnRequest{Provider: "unknown", Action: "start"}), 400)
+		}
+		if tc.op == "control-security-profile" {
+			wantStatus(t, doReq(srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "privateCloud"}), 403)
+			wantStatus(t, doReq(srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "anonCloud"}), 403)
+		}
+		w := companionRoundtrip(t, srv, tok, tc.method, tc.path, tc.body, tc.op, 200, tc.reply, 200)
+		verifySignature(t, tok, w.Body.Bytes(), w.Header().Get("X-Cloak-Signature"))
+	}
 
 	// Redaction check rejects local filesystem leaks in control status
 	bad := sampleControlStatus("privateCloud", false, "serving")
@@ -489,11 +516,7 @@ func TestControlAuthOrderingApprovalSignaturePinningAndPlatformRoutes(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	devToken := token()
-	wantStatus(t, doReq(srv, invRes["invite"], "POST", "/v1/pair", map[string]string{
-		"name": "Signed iPhone", "token": devToken, "publicKey": base64.StdEncoding.EncodeToString(pub),
-	}), 202)
-	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
+	devToken := pairNewDevice(t, srv, invRes["invite"], "Signed iPhone", base64.StdEncoding.EncodeToString(pub), nil)
 
 	created := mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
 		ID: "88888888-8888-8888-8888-888888888888", Kind: "shielded_withdrawal", Title: "Withdraw 1 ETH",
@@ -501,36 +524,28 @@ func TestControlAuthOrderingApprovalSignaturePinningAndPlatformRoutes(t *testing
 		SourceRail: "shielded", DestinationRail: "base", Reason: "Biometric co-sign", TTLSeconds: 300,
 	}}).(*approvalRecord)
 
-	// Unsigned decision rejected when device key is registered
-	wantStatus(t, doReq(srv, devToken, "POST", "/v1/approvals/"+created.ID+"/decision", approvalDecisionRequest{
-		Decision: "approved", ChallengeNonce: created.ChallengeNonce, BiometricVerified: true, DecidedByDevice: "Signed iPhone",
-	}), 403)
-	// Forged signature rejected
 	forged := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, ed25519.SignatureSize))
-	wantStatus(t, doReq(srv, devToken, "POST", "/v1/approvals/"+created.ID+"/decision", approvalDecisionRequest{
-		Decision: "approved", ChallengeNonce: created.ChallengeNonce, BiometricVerified: true, DecidedByDevice: "Signed iPhone", Signature: &forged,
-	}), 403)
-	// Valid Ed25519 signature over approvalId|challengeNonce|decision accepted
-	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(created.ID+"|"+created.ChallengeNonce+"|approved")))
-	wantStatus(t, doReq(srv, devToken, "POST", "/v1/approvals/"+created.ID+"/decision", approvalDecisionRequest{
-		Decision: "approved", ChallengeNonce: created.ChallengeNonce, BiometricVerified: true, DecidedByDevice: "Signed iPhone", Signature: &sig,
-	}), 200)
+	sig := signEd25519Decision(priv, created, "approved")
+	for _, tc := range []struct {
+		sig  *string
+		want int
+	}{{nil, 403}, {&forged, 403}, {&sig, 200}} {
+		wantStatus(t, doReq(srv, devToken, "POST", "/v1/approvals/"+created.ID+"/decision", approvalDecisionRequest{
+			Decision: "approved", ChallengeNonce: created.ChallengeNonce, BiometricVerified: true, DecidedByDevice: "Signed iPhone", Signature: tc.sig,
+		}), tc.want)
+	}
 
 	// 4. Platform-aware local chat route labels accepted (backwards compatible)
 	turnID := "99999999-9999-9999-9999-999999999999"
 	for _, route := range []string{"cloak_mac_local", "cloak_windows_local", "cloak_linux_local", "cloak_desktop_local"} {
-		body, _ := json.Marshal(chatTurnResponse{
-			TurnID: turnID, ThreadID: turnID, Answer: "ok", Model: "qwen", Route: route,
-			SecurityProfile: "localOnly", GroundedFolderNames: []string{}, LatencyMs: 10, CompletedAt: "2026-12-07T19:00:00Z",
-		})
+		body, _ := json.Marshal(localChatResp(turnID, "ok", "qwen", route))
 		if _, err := validateChatTurnResponse(body, turnID); err != nil {
 			t.Fatalf("expected local route %q to be accepted: %v", route, err)
 		}
 	}
-	cloudBody, _ := json.Marshal(chatTurnResponse{
-		TurnID: turnID, ThreadID: turnID, Answer: "ok", Model: "qwen", Route: "venice_cloud",
-		SecurityProfile: "privateCloud", GroundedFolderNames: []string{}, LatencyMs: 10, CompletedAt: "2026-12-07T19:00:00Z",
-	})
+	cloudResp := localChatResp(turnID, "ok", "qwen", "venice_cloud")
+	cloudResp.SecurityProfile = "privateCloud"
+	cloudBody, _ := json.Marshal(cloudResp)
 	if _, err := validateChatTurnResponse(cloudBody, turnID); err == nil {
 		t.Fatal("expected cloud route to be rejected")
 	}
@@ -961,23 +976,15 @@ func TestMeshModelsEmbeddingsDecisionsAndLoopbackProxy(t *testing.T) {
 func TestMultiDevicePhoneAndDesktopPairingNoClobber(t *testing.T) {
 	srv, _ := newTestServer(t, "GPU Rig")
 	phonePub, phonePriv, _ := ed25519.GenerateKey(rand.Reader)
-	phoneTok := token()
-	inv1 := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.50:17654"}).(map[string]string)["invite"]
-	wantStatus(t, doReq(srv, inv1, "POST", "/v1/pair", map[string]any{
-		"name": "Companion iPhone", "token": phoneTok, "publicKey": base64.StdEncoding.EncodeToString(phonePub),
-	}), 202)
-	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
+	phoneTok := pairNewDevice(t, srv, "", "Companion iPhone", base64.StdEncoding.EncodeToString(phonePub), nil)
 
 	inv2 := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.50:17654"}).(map[string]string)["invite"]
 	wantStatus(t, doReq(srv, inv2, "POST", "/v1/pair", map[string]any{"name": "Bad", "token": token(), "deviceKind": "toaster"}), 400)
 
 	laptopPub, laptopPriv, _ := ed25519.GenerateKey(rand.Reader)
-	laptopTok := token()
-	wantStatus(t, doReq(srv, inv2, "POST", "/v1/pair", map[string]any{
-		"name": "Thin MacBook Air", "token": laptopTok, "publicKey": base64.StdEncoding.EncodeToString(laptopPub),
+	laptopTok := pairNewDevice(t, srv, inv2, "Thin MacBook Air", base64.StdEncoding.EncodeToString(laptopPub), map[string]any{
 		"deviceKind": "desktop", "capabilities": []string{"chat", "stream", "models", "embeddings", "decisions"},
-	}), 202)
-	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
+	})
 
 	st := mustControl(t, srv, command{Command: "status"}).(status)
 	if st.Name != "Companion iPhone" || len(st.Devices) != 2 || st.Devices[0].DeviceKind != "phone" || st.Devices[1].DeviceKind != "desktop" {
@@ -994,19 +1001,10 @@ func TestMultiDevicePhoneAndDesktopPairingNoClobber(t *testing.T) {
 		verifySignature(t, tc.tok, mRec.Body.Bytes(), mRec.Header().Get("X-Cloak-Signature"))
 	}
 
-	ap := mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
-		ID: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", Kind: "arc_bridge", Title: "Bridge",
-		Summary: "Arc bridge", AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00",
-		SourceRail: "arc", DestinationRail: "base", Reason: "Co-sign", TTLSeconds: 300,
-	}}).(*approvalRecord)
-	phoneSig := base64.StdEncoding.EncodeToString(ed25519.Sign(phonePriv, []byte(ap.ID+"|"+ap.ChallengeNonce+"|approved")))
-	laptopSig := base64.StdEncoding.EncodeToString(ed25519.Sign(laptopPriv, []byte(ap.ID+"|"+ap.ChallengeNonce+"|approved")))
-	wantStatus(t, doReq(srv, laptopTok, "POST", "/v1/approvals/"+ap.ID+"/decision", approvalDecisionRequest{
-		Decision: "approved", ChallengeNonce: ap.ChallengeNonce, BiometricVerified: true, Signature: &phoneSig,
-	}), 403)
-	wantStatus(t, doReq(srv, laptopTok, "POST", "/v1/approvals/"+ap.ID+"/decision", approvalDecisionRequest{
-		Decision: "approved", ChallengeNonce: ap.ChallengeNonce, BiometricVerified: true, Signature: &laptopSig,
-	}), 200)
+	ap := mustControl(t, srv, command{Command: "approval-create", Approval: bridgeApproval("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 300)}).(*approvalRecord)
+	phoneSig, laptopSig := signEd25519Decision(phonePriv, ap, "approved"), signEd25519Decision(laptopPriv, ap, "approved")
+	wantStatus(t, doReq(srv, laptopTok, "POST", "/v1/approvals/"+ap.ID+"/decision", approvalDecisionRequest{Decision: "approved", ChallengeNonce: ap.ChallengeNonce, BiometricVerified: true, Signature: &phoneSig}), 403)
+	wantStatus(t, doReq(srv, laptopTok, "POST", "/v1/approvals/"+ap.ID+"/decision", approvalDecisionRequest{Decision: "approved", ChallengeNonce: ap.ChallengeNonce, BiometricVerified: true, Signature: &laptopSig}), 200)
 
 	wantStatus(t, doReq(srv, laptopTok, "DELETE", "/v1/device", nil), 204)
 	wantStatus(t, doReq(srv, laptopTok, "GET", "/v1/device", nil), 401)
@@ -1065,56 +1063,12 @@ func TestTailscaleOriginResolutionAndPersistenceRoundTrip(t *testing.T) {
 
 func TestPillar3PrivateMoneyApprovalsAndFailClosedGuards(t *testing.T) {
 	srv, tok, _ := newTestPairedServer(t)
-
-	strPtr := func(s string) *string { return &s }
-	u64Ptr := func(v uint64) *uint64 { return &v }
-	boolPtr := func(v bool) *bool { return &v }
-
-	// 1. All 4 Pillar 3 Private Money kinds succeed when valid
 	validCases := []approvalCreateInput{
-		{
-			ID: "11111111-1111-1111-1111-111111111101", Kind: "railgun_shielded",
-			Title: "RAILGUN Shielded Transfer", Summary: "Unshield 25.00 USDC via relayer",
-			AmountMicroUSD: 25_000_000, FormattedAmount: "$25.00 USDC",
-			SourceRail: "railgun", DestinationRail: "base", Reason: "RAILGUN shielded operation requires biometric co-sign.",
-			PrivacyMetadata: &approvalPrivacyMetadata{
-				ProtocolBadge: strPtr("RAILGUN v3"), ProofCommitment: strPtr("0xabc1234567890def"),
-				RelayerFeeFormatted: strPtr("$0.12 USDC"), TorRouted: boolPtr(true), SpendGuardrailCap: strPtr("$50.00 / day"),
-			},
-		},
-		{
-			ID: "11111111-1111-1111-1111-111111111102", Kind: "privacy_pools_v2",
-			Title: "Privacy Pools v2 Withdraw", Summary: "Base ppUSDC -> x402 handoff",
-			AmountMicroUSD: 15_000_000, FormattedAmount: "$15.00 ppUSDC",
-			SourceRail: "privacy_pools_v2", DestinationRail: "x402", Reason: "ASP-verified withdrawal requires Face ID.",
-			PrivacyMetadata: &approvalPrivacyMetadata{
-				ProtocolBadge: strPtr("Privacy Pools v2 · Base"), ASPStatus: strPtr("verified"),
-				ASPRoot: strPtr("0x99887766554433221100aabbccddeeff"), TorRouted: boolPtr(true),
-				FormalModelRef: strPtr("PrivacyPoolsV2Lifecycle.tla"),
-			},
-		},
-		{
-			ID: "11111111-1111-1111-1111-111111111103", Kind: "zkapi_credential",
-			Title: "Mint zkAPI Anon Credential", Summary: "One-time blinded inference credit over Tor",
-			AmountMicroUSD: 5_000_000, FormattedAmount: "$5.00 ETH",
-			SourceRail: "zkapi", DestinationRail: "tor_anon", Reason: "Anonymous credential issuance requires Face ID.",
-			PrivacyMetadata: &approvalPrivacyMetadata{
-				ProtocolBadge: strPtr("zkAPI Blinded"), ProofCommitment: strPtr("0xfeedface00112233"),
-				TorRouted: boolPtr(true),
-			},
-		},
-		{
-			ID: "11111111-1111-1111-1111-111111111104", Kind: "pq_frame_tx",
-			Title: "Post-Quantum Frame Tx", Summary: "Authorize EIP-8141 LeanSPHINCS frame",
-			AmountMicroUSD: 10_000_000, FormattedAmount: "$10.00 USDC",
-			SourceRail: "pq_frames", DestinationRail: "base", Reason: "Post-quantum frame requires biometric co-sign.",
-			PrivacyMetadata: &approvalPrivacyMetadata{
-				ProtocolBadge: strPtr("EIP-8141 · LeanSPHINCS-128s"), PQScheme: strPtr("LeanSPHINCS-128s"),
-				FrameNonce: u64Ptr(7), TorRouted: boolPtr(true), FormalModelRef: strPtr("PqFramesAccountLifecycle.tla"),
-			},
-		},
+		{ID: "11111111-1111-1111-1111-111111111101", Kind: "railgun_shielded", Title: "RAILGUN Shielded Transfer", Summary: "Unshield 25.00 USDC via relayer", AmountMicroUSD: 25_000_000, FormattedAmount: "$25.00 USDC", SourceRail: "railgun", DestinationRail: "base", Reason: "RAILGUN shielded operation requires biometric co-sign.", PrivacyMetadata: &approvalPrivacyMetadata{ProtocolBadge: strPtr("RAILGUN v3"), ProofCommitment: strPtr("0xabc1234567890def"), RelayerFeeFormatted: strPtr("$0.12 USDC"), TorRouted: boolPtr(true), SpendGuardrailCap: strPtr("$50.00 / day")}},
+		{ID: "11111111-1111-1111-1111-111111111102", Kind: "privacy_pools_v2", Title: "Privacy Pools v2 Withdraw", Summary: "Base ppUSDC -> x402 handoff", AmountMicroUSD: 15_000_000, FormattedAmount: "$15.00 ppUSDC", SourceRail: "privacy_pools_v2", DestinationRail: "x402", Reason: "ASP-verified withdrawal requires Face ID.", PrivacyMetadata: &approvalPrivacyMetadata{ProtocolBadge: strPtr("Privacy Pools v2 · Base"), ASPStatus: strPtr("verified"), ASPRoot: strPtr("0x99887766554433221100aabbccddeeff"), TorRouted: boolPtr(true), FormalModelRef: strPtr("PrivacyPoolsV2Lifecycle.tla")}},
+		{ID: "11111111-1111-1111-1111-111111111103", Kind: "zkapi_credential", Title: "Mint zkAPI Anon Credential", Summary: "One-time blinded inference credit over Tor", AmountMicroUSD: 5_000_000, FormattedAmount: "$5.00 ETH", SourceRail: "zkapi", DestinationRail: "tor_anon", Reason: "Anonymous credential issuance requires Face ID.", PrivacyMetadata: &approvalPrivacyMetadata{ProtocolBadge: strPtr("zkAPI Blinded"), ProofCommitment: strPtr("0xfeedface00112233"), TorRouted: boolPtr(true)}},
+		{ID: "11111111-1111-1111-1111-111111111104", Kind: "pq_frame_tx", Title: "Post-Quantum Frame Tx", Summary: "Authorize EIP-8141 LeanSPHINCS frame", AmountMicroUSD: 10_000_000, FormattedAmount: "$10.00 USDC", SourceRail: "pq_frames", DestinationRail: "base", Reason: "Post-quantum frame requires biometric co-sign.", PrivacyMetadata: &approvalPrivacyMetadata{ProtocolBadge: strPtr("EIP-8141 · LeanSPHINCS-128s"), PQScheme: strPtr("LeanSPHINCS-128s"), FrameNonce: u64Ptr(7), TorRouted: boolPtr(true), FormalModelRef: strPtr("PqFramesAccountLifecycle.tla")}},
 	}
-
 	for i := range validCases {
 		in := validCases[i]
 		rec := mustControl(t, srv, command{Command: "approval-create", Approval: &in}).(*approvalRecord)
@@ -1122,51 +1076,26 @@ func TestPillar3PrivateMoneyApprovalsAndFailClosedGuards(t *testing.T) {
 			t.Fatalf("expected %s approval with privacyMetadata, got %+v", in.Kind, rec)
 		}
 	}
-
-	// Verify /v1/approvals/pending exposes privacyMetadata cleanly
 	rec := wantStatus(t, doReq(srv, tok, "GET", "/v1/approvals/pending", nil), 200)
-	if !strings.Contains(rec.Body.String(), `"railgun_shielded"`) ||
-		!strings.Contains(rec.Body.String(), `"privacy_pools_v2"`) ||
-		!strings.Contains(rec.Body.String(), `"zkapi_credential"`) ||
-		!strings.Contains(rec.Body.String(), `"pq_frame_tx"`) ||
-		!strings.Contains(rec.Body.String(), `"LeanSPHINCS-128s"`) {
-		t.Fatalf("expected Pillar 3 approvals in pending response, got %s", rec.Body.String())
+	for _, needle := range []string{`"railgun_shielded"`, `"privacy_pools_v2"`, `"zkapi_credential"`, `"pq_frame_tx"`, `"LeanSPHINCS-128s"`} {
+		if !strings.Contains(rec.Body.String(), needle) {
+			t.Fatalf("expected %s in pending response, got %s", needle, rec.Body.String())
+		}
 	}
-
-	// 2. Fail-closed: Privacy Pools v2 with pending ASP root MUST be rejected
-	if _, err := srv.control(command{Command: "approval-create", Approval: &approvalCreateInput{
-		ID: "11111111-1111-1111-1111-111111111198", Kind: "privacy_pools_v2",
-		Title: "Unsafe Pending ASP", Summary: "Blocked withdrawal", AmountMicroUSD: 1_000_000,
-		FormattedAmount: "$1.00", SourceRail: "privacy_pools_v2", DestinationRail: "x402",
-		Reason: "Test ASP guard", PrivacyMetadata: &approvalPrivacyMetadata{ASPStatus: strPtr("pending")},
-	}}); err == nil {
-		t.Fatal("expected privacy_pools_v2 with pending ASP status to fail closed")
-	}
-
-	// 3. Fail-closed: PQ Frame with torRouted=false (clearnet bypass) MUST be rejected
-	if _, err := srv.control(command{Command: "approval-create", Approval: &approvalCreateInput{
-		ID: "11111111-1111-1111-1111-111111111199", Kind: "pq_frame_tx",
-		Title: "Unsafe Clearnet PQ Frame", Summary: "Blocked frame", AmountMicroUSD: 1_000_000,
-		FormattedAmount: "$1.00", SourceRail: "pq_frames", DestinationRail: "base",
-		Reason: "Test clearnet guard", PrivacyMetadata: &approvalPrivacyMetadata{TorRouted: boolPtr(false)},
-	}}); err == nil {
-		t.Fatal("expected pq_frame_tx with torRouted=false to fail closed")
+	for _, bad := range []*approvalCreateInput{
+		{ID: "11111111-1111-1111-1111-111111111198", Kind: "privacy_pools_v2", Title: "Unsafe Pending ASP", Summary: "Blocked", AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00", SourceRail: "privacy_pools_v2", DestinationRail: "x402", Reason: "Test ASP guard", PrivacyMetadata: &approvalPrivacyMetadata{ASPStatus: strPtr("pending")}},
+		{ID: "11111111-1111-1111-1111-111111111199", Kind: "pq_frame_tx", Title: "Unsafe Clearnet PQ Frame", Summary: "Blocked", AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00", SourceRail: "pq_frames", DestinationRail: "base", Reason: "Test clearnet guard", PrivacyMetadata: &approvalPrivacyMetadata{TorRouted: boolPtr(false)}},
+	} {
+		if _, err := srv.control(command{Command: "approval-create", Approval: bad}); err == nil {
+			t.Fatalf("expected %s to fail closed", bad.Kind)
+		}
 	}
 }
 
 func TestApprovalDecisionRejectsDeviceWithoutPublicKey(t *testing.T) {
 	srv, _ := newTestServer(t, "Studio MacBook Pro")
-	inv := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
-	devTok := token()
-	wantStatus(t, doReq(srv, inv, "POST", "/v1/pair", map[string]string{"name": "Unsigned iPhone", "token": devTok}), 202)
-	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
-
-	ap := mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
-		ID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1", Kind: "arc_bridge", Title: "Bridge",
-		Summary: "Move USDC", AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00",
-		SourceRail: "arc", DestinationRail: "base", Reason: "Co-sign required", TTLSeconds: 300,
-	}}).(*approvalRecord)
-	// Device without a registered public key must fail closed with 403.
+	devTok := pairNewDevice(t, srv, "", "Unsigned iPhone", "", nil)
+	ap := mustControl(t, srv, command{Command: "approval-create", Approval: bridgeApproval("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1", 300)}).(*approvalRecord)
 	wantStatus(t, doReq(srv, devTok, "POST", "/v1/approvals/"+ap.ID+"/decision", approvalDecisionRequest{
 		Decision: "approved", ChallengeNonce: ap.ChallengeNonce, BiometricVerified: true, DecidedByDevice: "Unsigned iPhone",
 	}), 403)
@@ -1174,28 +1103,16 @@ func TestApprovalDecisionRejectsDeviceWithoutPublicKey(t *testing.T) {
 
 func TestEmergencyLockPersistsAcrossUnpairAndSurfacesNonLocalAck(t *testing.T) {
 	srv, tok, _ := newTestPairedServer(t)
-
-	// If desktop replies 200 without localOnly profile, bridge fails closed (502) and keeps meshLocked=true.
-	badLock := asyncReq(srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "localOnly"})
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "control-security-profile"), 200, sampleControlStatus("privateCloud", false, "serving"))
-	wantStatus(t, <-badLock, 502)
+	companionRoundtrip(t, srv, tok, "POST", "/v1/control/security-profile", controlSecurityProfileRequest{SecurityProfile: "localOnly"}, "control-security-profile", 200, sampleControlStatus("privateCloud", false, "serving"), 502)
 	if !srv.isMeshLocked() {
 		t.Fatal("expected meshLocked to remain true even when desktop failed to confirm localOnly")
 	}
-
-	// Unpairing / revoking must NEVER clear an active emergency lockdown.
 	wantStatus(t, doReq(srv, tok, "DELETE", "/v1/device", nil), 204)
 	if !srv.isMeshLocked() {
 		t.Fatal("unpairing a phone must never clear meshLocked")
 	}
-	// Re-pairing a new phone must still see meshLocked=true until explicit desktop mesh-unlock.
-	inv := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
-	tok2 := token()
-	wantStatus(t, doReq(srv, inv, "POST", "/v1/pair", map[string]string{"name": "Re-paired Phone", "token": tok2}), 202)
-	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
+	tok2 := pairNewDevice(t, srv, "", "Re-paired Phone", "", nil)
 	wantStatus(t, doReq(srv, tok2, "GET", "/v1/models", nil), 403)
-
-	// Only explicit local desktop mesh-unlock lifts emergency lockdown.
 	mustControl(t, srv, command{Command: "mesh-unlock"})
 	if srv.isMeshLocked() {
 		t.Fatal("expected explicit mesh-unlock to clear meshLocked")
@@ -1203,56 +1120,33 @@ func TestEmergencyLockPersistsAcrossUnpairAndSurfacesNonLocalAck(t *testing.T) {
 }
 
 func TestApprovalCapPreservesPendingAndSweepRollbacksOnSaveError(t *testing.T) {
-	if err := validateApprovalTransition("approved", "rejected"); err == nil {
-		t.Fatal("expected terminal->terminal transition to fail")
+	if validateApprovalTransition("approved", "rejected") == nil || validateApprovalTransition("pending", "bogus") == nil {
+		t.Fatal("expected invalid approval transitions to fail")
 	}
-	if err := validateApprovalTransition("pending", "bogus"); err == nil {
-		t.Fatal("expected invalid target state to fail")
-	}
-
 	srv, _, storePath := newTestPairedServer(t)
 	now := time.Date(2026, 12, 6, 23, 30, 0, 0, time.UTC)
 	srv.clock = func() time.Time { return now }
 
 	makeID := func(n int) string { return fmt.Sprintf("11111111-1111-1111-1111-%012d", n) }
 	for i := 1; i <= 64; i++ {
-		mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
-			ID: makeID(i), Kind: "arc_bridge", Title: "Bridge", Summary: "Test",
-			AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00", SourceRail: "arc", DestinationRail: "base", Reason: "Cap test", TTLSeconds: 300,
-		}})
+		mustControl(t, srv, command{Command: "approval-create", Approval: bridgeApproval(makeID(i), 300)})
 	}
-	// With all 64 pending, a 65th must fail rather than evict an active pending approval.
-	if _, err := srv.control(command{Command: "approval-create", Approval: &approvalCreateInput{
-		ID: makeID(65), Kind: "arc_bridge", Title: "Bridge", Summary: "Test",
-		AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00", SourceRail: "arc", DestinationRail: "base", Reason: "Cap test", TTLSeconds: 300,
-	}}); err == nil {
+	if _, err := srv.control(command{Command: "approval-create", Approval: bridgeApproval(makeID(65), 300)}); err == nil {
 		t.Fatal("expected 65th active pending approval to be rejected instead of evicting pending")
 	}
-	// Cancelling one finalized slot frees space and evicts only that finalized slot, preserving all 63 pending.
 	mustControl(t, srv, command{Command: "approval-cancel", ID: makeID(10)})
-	mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
-		ID: makeID(65), Kind: "arc_bridge", Title: "Bridge", Summary: "Test",
-		AmountMicroUSD: 1_000_000, FormattedAmount: "$1.00", SourceRail: "arc", DestinationRail: "base", Reason: "Cap test", TTLSeconds: 300,
-	}})
-	if findApproval(srv.store.data.Approvals, makeID(10)) >= 0 {
-		t.Fatal("expected cancelled approval to be evicted under cap")
+	mustControl(t, srv, command{Command: "approval-create", Approval: bridgeApproval(makeID(65), 300)})
+	if findApproval(srv.store.data.Approvals, makeID(10)) >= 0 || findApproval(srv.store.data.Approvals, makeID(1)) < 0 {
+		t.Fatal("expected cancelled approval evicted and active pending #1 preserved")
 	}
-	if findApproval(srv.store.data.Approvals, makeID(1)) < 0 {
-		t.Fatal("expected active pending approval #1 to be preserved")
-	}
-
-	// Simulate store.save failure during sweep: RAM must NOT diverge from disk.
 	srv.store.path = filepath.Join(storePath, "not-a-dir", "fail.sealed")
 	now = now.Add(400 * time.Second)
 	srv.mu.Lock()
 	err := srv.sweepAndSaveApprovalsLocked(now)
 	stillPending := srv.store.data.Approvals[0].Status
 	srv.mu.Unlock()
-	if err == nil {
-		t.Fatal("expected sweep save error on unwritable path")
-	}
-	if stillPending != "pending" {
-		t.Fatalf("expected RAM approval status rolled back to pending on save failure, got %q", stillPending)
+	if err == nil || stillPending != "pending" {
+		t.Fatalf("expected save failure rollback to pending, got err=%v status=%q", err, stillPending)
 	}
 }
 
@@ -1261,20 +1155,12 @@ func TestMultiDeviceRevokeCancelsStreamClosedChunkRaceWalletCacheTTLAndTailscale
 	now := time.Date(2026, 12, 6, 23, 30, 0, 0, time.UTC)
 	srv.clock = func() time.Time { return now }
 
-	// Wallet cache expires after walletCacheTTL via s.clock.
 	mustControl(t, srv, command{Command: "wallets-summary-set", WalletSummary: sampleWalletSummary("privateCloud")})
 	wantStatus(t, doReq(srv, tok1, "GET", "/v1/wallets/summary", nil), 200)
 	now = now.Add(walletCacheTTL + time.Second)
-	summaryDone := asyncReq(srv, tok1, "GET", "/v1/wallets/summary", nil)
-	replyCompanion(t, srv, pollCompanionNext(t, srv, "wallets-summary"), 200, sampleWalletSummary("privateCloud"))
-	wantStatus(t, <-summaryDone, 200)
+	companionRoundtrip(t, srv, tok1, "GET", "/v1/wallets/summary", nil, "wallets-summary", 200, sampleWalletSummary("privateCloud"), 200)
 
-	// Pair a second device, open streams for both, and revoke device 2 -> only device 2's stream cancels.
-	inv2 := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
-	tok2 := token()
-	wantStatus(t, doReq(srv, inv2, "POST", "/v1/pair", map[string]string{"name": "Second Phone", "token": tok2}), 202)
-	mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
-
+	tok2 := pairNewDevice(t, srv, "", "Second Phone", "", nil)
 	srv.mu.Lock()
 	ctx1, end1 := srv.registerStreamLocked(context.Background(), digest(tok1))
 	ctx2, end2 := srv.registerStreamLocked(context.Background(), digest(tok2))
@@ -1283,52 +1169,32 @@ func TestMultiDeviceRevokeCancelsStreamClosedChunkRaceWalletCacheTTLAndTailscale
 	defer end2()
 
 	mustControl(t, srv, command{Command: "revoke", ID: digest(tok2)})
-	if ctx2.Err() == nil {
-		t.Fatal("expected revoked device's active stream to be cancelled")
-	}
-	if ctx1.Err() != nil {
-		t.Fatal("expected remaining paired device's stream to stay active")
+	if ctx2.Err() == nil || ctx1.Err() != nil {
+		t.Fatal("expected only revoked device's stream to cancel")
 	}
 
-	// Closed stream must deterministically return ok=false for companion-stream-chunk (even with buffered chunks).
 	closedCh := make(chan struct{})
 	close(closedCh)
 	srv.mu.Lock()
-	srv.companion.calls = append(srv.companion.calls, &pendingCall[companionRequest, companionResponse]{
-		ticket: "closed-ticket",
-		sent:   true,
-		chunks: make(chan string, 16),
-		closed: closedCh,
-	})
+	srv.companion.calls = append(srv.companion.calls, &pendingCall[companionRequest, companionResponse]{ticket: "closed-ticket", sent: true, chunks: make(chan string, 16), closed: closedCh})
 	srv.mu.Unlock()
-	for i := 0; i < 20; i++ {
-		res := mustControl(t, srv, command{Command: "companion-stream-chunk", ID: "closed-ticket", Text: "delta"}).(map[string]bool)
-		if res["ok"] {
+	for range 20 {
+		if res := mustControl(t, srv, command{Command: "companion-stream-chunk", ID: "closed-ticket", Text: "delta"}).(map[string]bool); res["ok"] {
 			t.Fatal("expected companion-stream-chunk to return ok=false on closed stream")
 		}
 	}
 
-	// Tailscale listener retries transient listen failures with bounded backoff.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var listenAttempts int
-	serveTailscaleWithBackoff(
-		ctx,
-		"https://rig.tailnet.ts.net:8443",
-		func(context.Context) (string, string, error) { return "https://rig.tailnet.ts.net:8443", "100.88.12.34", nil },
-		nil,
-		func(string) (net.Listener, error) {
-			listenAttempts++
-			if listenAttempts < 3 {
-				return nil, errors.New("address not yet ready")
-			}
-			cancel()
-			return nil, errors.New("stop")
-		},
-		func(net.Listener) error { return nil },
-		2*time.Millisecond,
-		4*time.Millisecond,
-	)
+	serveTailscaleWithBackoff(ctx, "https://rig.tailnet.ts.net:8443", func(context.Context) (string, string, error) { return "https://rig.tailnet.ts.net:8443", "100.88.12.34", nil }, nil, func(string) (net.Listener, error) {
+		listenAttempts++
+		if listenAttempts < 3 {
+			return nil, errors.New("address not yet ready")
+		}
+		cancel()
+		return nil, errors.New("stop")
+	}, func(net.Listener) error { return nil }, 2*time.Millisecond, 4*time.Millisecond)
 	if listenAttempts != 3 {
 		t.Fatalf("expected 3 Tailscale listen retry attempts, got %d", listenAttempts)
 	}
@@ -1420,4 +1286,187 @@ func TestAutoTLSAndWiFiInviteClearsStickyTailscale(t *testing.T) {
 	if st := mustControl(t, srv, command{Command: "status"}).(status); st.TailscaleOrigin == "" { t.Fatal("expected Tailscale origin saved") }
 	mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"})
 	if st := mustControl(t, srv, command{Command: "status"}).(status); st.TailscaleOrigin != "" { t.Fatalf("expected Wi-Fi-only invite to clear sticky Tailscale origin, got %q", st.TailscaleOrigin) }
+}
+
+type blockingBodyReader struct {
+	data    []byte
+	offset  int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingBodyReader) Read(p []byte) (int, error) {
+	if b.offset == 0 {
+		close(b.started)
+		<-b.release
+	}
+	if b.offset >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.offset:])
+	b.offset += n
+	return n, nil
+}
+
+func TestRevokedDeviceCannotTriggerEmergencyLockTOCTOU(t *testing.T) {
+	srv, _ := newTestServer(t, "Audit Mac")
+	tok1, tok2 := token(), token()
+	for _, dev := range []struct{ name, tok string }{{"Phone 1", tok1}, {"Phone 2", tok2}} {
+		inv := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
+		wantStatus(t, doReq(srv, inv, "POST", "/v1/pair", map[string]string{"name": dev.name, "token": dev.tok}), 202)
+		mustControl(t, srv, command{Command: "approve", ID: mustControl(t, srv, command{Command: "status"}).(status).RequestID})
+	}
+	// Simulate Phone 1 starting POST /v1/control/security-profile, then getting revoked
+	// before its body finishes reading (closing the pre-lock TOCTOU window).
+	br := &blockingBodyReader{
+		data:    []byte(`{"securityProfile":"localOnly"}`),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	req := httptest.NewRequest("POST", "/v1/control/security-profile", br)
+	req.Header.Set("Authorization", "Bearer "+tok1)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		srv.ServeHTTP(rec, req)
+		close(done)
+	}()
+	<-br.started
+	mustControl(t, srv, command{Command: "revoke", ID: digest(tok1)})
+	close(br.release)
+	<-done
+	wantStatus(t, rec, 401)
+	if srv.isMeshLocked() {
+		t.Fatal("revoked device must NOT be able to activate emergency meshLock")
+	}
+}
+
+func TestOriginValidationDuplicatePairAndApproveExpiryBoundary(t *testing.T) {
+	for _, bad := range []string{"https://.ts.net", "https://.ts.net:8443", "https://a..ts.net", "http://box.ts.net"} {
+		if validTailscaleOrigin(bad) {
+			t.Fatalf("expected invalid Tailscale origin %q", bad)
+		}
+	}
+	if !validTailscaleOrigin("https://mac.tail1234.ts.net:8443") {
+		t.Fatal("expected valid Tailscale origin")
+	}
+	for _, bad := range []string{"http://.local:17654", "http://a..local:17654", "http://example.com:17654"} {
+		if validLANOrigin(bad) {
+			t.Fatalf("expected invalid LAN origin %q", bad)
+		}
+	}
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	srv, _ := newTestServer(t, "Audit Mac")
+	srv.clock = func() time.Time { return now }
+
+	// Pair first device.
+	inv1 := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
+	tok1 := token()
+	wantStatus(t, doReq(srv, inv1, "POST", "/v1/pair", map[string]string{"name": "Phone 1", "token": tok1}), 202)
+	reqID1 := mustControl(t, srv, command{Command: "status"}).(status).RequestID
+	mustControl(t, srv, command{Command: "approve", ID: reqID1})
+
+	// Reject re-pairing with an already-paired device token (prevents overwriting PublicKey/metadata).
+	inv2 := mustControl(t, srv, command{Command: "invite", LAN: "http://192.168.1.42:17654"}).(map[string]string)["invite"]
+	wantStatus(t, doReq(srv, inv2, "POST", "/v1/pair", map[string]string{"name": "Evil Phone", "token": tok1}), 409)
+
+	// Approve must reject exact expiry boundary (now == pending.Until).
+	tok2 := token()
+	wantStatus(t, doReq(srv, inv2, "POST", "/v1/pair", map[string]string{"name": "Phone 2", "token": tok2}), 202)
+	reqID2 := mustControl(t, srv, command{Command: "status"}).(status).RequestID
+	now = now.Add(5 * time.Minute)
+	if _, err := srv.control(command{Command: "approve", ID: reqID2}); err == nil {
+		t.Fatal("expected approve at exact expiry boundary to fail")
+	}
+}
+
+func TestSeenTransferEvictionAndFreshNestedTLS(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	storePath := filepath.Join(dir, "nested", "sub", "handoff.enc")
+	// Fresh install in non-existent nested dir must succeed for auto-TLS.
+	cfg, pin, err := loadOrCreateTLSConfig(storePath, "", "")
+	if err != nil || cfg == nil || !validSPKIPin(pin) {
+		t.Fatalf("expected fresh nested auto-TLS to succeed, got err=%v pin=%q", err, pin)
+	}
+	st, err := openStorage(storePath, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protectedID := "00000000-0000-0000-0000-000000000001"
+	db := st.data
+	db.Inbox = []transfer{{ID: protectedID, ThreadID: protectedID, Title: "Keep"}}
+	db.recordSeen(protectedID, "hash-protected")
+	evictableID := "00000000-0000-0000-0000-000000000002"
+	db.recordSeen(evictableID, "hash-evictable")
+	for i := 3; i <= maxSeenTransfers+25; i++ {
+		id := fmt.Sprintf("00000000-0000-0000-0000-%012x", i)
+		db.recordSeen(id, fmt.Sprintf("hash-%d", i))
+	}
+	if len(db.Seen) > maxSeenTransfers {
+		t.Fatalf("expected db.Seen bounded to <= %d, got %d", maxSeenTransfers, len(db.Seen))
+	}
+	if _, ok := db.Seen[protectedID]; !ok {
+		t.Fatal("expected active Inbox ID to be protected from eviction")
+	}
+	if _, ok := db.Seen[evictableID]; ok {
+		t.Fatal("expected oldest non-Inbox ID to be evicted")
+	}
+	if err := st.save(db); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openStorage(storePath, key)
+	if err != nil || len(reopened.data.Seen) != len(db.Seen) {
+		t.Fatalf("reopen failed: err=%v len=%d", err, len(reopened.data.Seen))
+	}
+}
+
+func TestLoopbackDoorRejectsRedirectsSlidingLeakAndBoundedChunkTimeout(t *testing.T) {
+	// 1. proxyLoopbackDoor must reject 3xx redirects without following them.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	code, _, err := proxyLoopbackDoor(context.Background(), "GET", redirectSrv.URL+"/v1/models", nil)
+	if err == nil || code != 502 {
+		t.Fatalf("expected 502 redirect rejection, got code=%d err=%v", code, err)
+	}
+
+	// 2. Sliding-window leak detector must catch leaks split across chunk boundaries even after long prefix.
+	longPrefix := strings.Repeat("safe-token ", 300)
+	if !streamDeltaContainsLeak(longPrefix+"0x"+strings.Repeat("ab", 31), "cd") {
+		t.Fatal("expected sliding window to catch 64-hex private key split across chunks")
+	}
+	if !streamDeltaContainsLeak(longPrefix+"/User", "s/alice/secret") {
+		t.Fatal("expected sliding window to catch path leak split across chunks")
+	}
+	if streamDeltaContainsLeak(longPrefix, "completely harmless text") {
+		t.Fatal("unexpected false positive on safe delta")
+	}
+
+	// 3. Backpressured companion-stream-chunk must return quickly (not stall stdin loop for 15s).
+	srv, _ := newTestServer(t, "Audit Mac")
+	call := &pendingCall[companionRequest, companionResponse]{
+		ticket: "full-buf-ticket",
+		done:   make(chan companionResponse, 1),
+		chunks: make(chan string, 1),
+		closed: make(chan struct{}),
+	}
+	call.chunks <- "already-full"
+	srv.mu.Lock()
+	srv.companion.calls = append(srv.companion.calls, call)
+	srv.mu.Unlock()
+	start := time.Now()
+	res, err := srv.control(command{Command: "companion-stream-chunk", ID: "full-buf-ticket", Text: "overflow"})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if okMap, ok := res.(map[string]bool); !ok || okMap["ok"] {
+		t.Fatalf("expected backpressured chunk to return ok=false, got %#v", res)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("backpressured chunk stalled control loop for %v (expected < 2s)", elapsed)
+	}
 }

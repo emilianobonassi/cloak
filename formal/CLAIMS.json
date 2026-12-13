@@ -50,7 +50,7 @@
       "layer": "bounded_tla_wallet_lifecycle",
       "property": "NoSpendOfPendingAspNote",
       "plantedBugConfig": "PrivacyPoolsV2UnsafeAspPending.cfg",
-      "conformanceBugTrace": "formal/conformance/privacy-pools-asp-pending-bug.jsonl",
+      "conformanceBugTrace": "formal/conformance/privacy-pools-v2-asp-pending-bug.jsonl",
       "codeMapped": [
         "wallet/engine/src/privacy_pools_lifecycle.rs",
         "wallet/engine/src/privacy_pools_live.rs",

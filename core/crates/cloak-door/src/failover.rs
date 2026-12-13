@@ -137,6 +137,14 @@ pub fn classify_routing_outcome(
         return mk(RoutingOutcomeKind::TemporarilyBusy, wait, true, true, false, false);
     }
     if [
+        "attestation_failed", "phala_receipt_failed", "zdr_unavailable", "privacy_level_unavailable",
+        "chutes_e2ee_not_configured", "chutes_attestation_failed", "signature_invalid", "signature_unavailable",
+    ].iter().any(|k| low.contains(k)) {
+        let uncertain = accepted_paid_work || low.contains("phala_receipt_failed");
+        let kind = if uncertain { RoutingOutcomeKind::AcceptedOutcomeUncertain } else { RoutingOutcomeKind::UnsupportedCapabilityOrContext };
+        return mk(kind, 0, false, false, false, uncertain);
+    }
+    if [
         "unavailable", "timed_out", "timeout", "tor_down", "tor_exit_blocked", "unreachable", "failed",
         "provider_upstream_error", "sender_failed", "deposit_persist_failed", "invalid_upstream_response",
         "model_budget_unavailable", "pay_frame_too_large", "pay_stream_closed", "pay_frame_error",
@@ -247,13 +255,6 @@ impl ProviderHealth {
         if !primary.is_cloud() || primary == DoorRoute::OrbioIncognito { return Vec::new(); }
         let core = core_preset_order(preset);
         let mut routes = self.plan(preset, profile, |r| core.contains(&r), now);
-        routes.retain(|&r| r != primary);
-        routes
-    }
-
-    pub fn failover_all(&self, primary: DoorRoute, preset: SmartPrivatePreset, profile: SecurityProfile, ready: impl Fn(DoorRoute) -> bool, now: Instant) -> Vec<DoorRoute> {
-        if !primary.is_cloud() || primary == DoorRoute::OrbioIncognito { return Vec::new(); }
-        let mut routes = self.plan(preset, profile, ready, now);
         routes.retain(|&r| r != primary);
         routes
     }
@@ -392,5 +393,12 @@ mod tests {
         );
         // Surplus is healthy; Venice (model busy) and OpenRouter (funding cooldown) are moved behind Surplus.
         assert_eq!(planned[0], DoorRoute::Surplus);
+        // Security/attestation/E2EE/ZDR/Phala-receipt refusals must never allow silent fallback.
+        for code in ["attestation_failed", "zdr_unavailable", "chutes_e2ee_not_configured", "signature_invalid"] {
+            let o = classify_routing_outcome(DoorRoute::Near, code, None, false);
+            assert!(!o.allows_fallback && !o.requires_reconciliation, "{code}");
+        }
+        let phala_rcpt = classify_routing_outcome(DoorRoute::Phala, "phala_receipt_failed", None, false);
+        assert!(!phala_rcpt.allows_fallback && phala_rcpt.requires_reconciliation && phala_rcpt.kind == RoutingOutcomeKind::AcceptedOutcomeUncertain);
     }
 }

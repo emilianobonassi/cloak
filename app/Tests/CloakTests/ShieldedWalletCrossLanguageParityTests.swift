@@ -99,11 +99,4 @@ struct ShieldedWalletCrossLanguageParityTests {
         let obj = try #require(try JSONSerialization.jsonObject(with: Data(jsonLine.utf8)) as? [String: Any])
         return try JSONSerialization.data(withJSONObject: try #require(obj["ok"]))
     }
-
-    private func locateCompiledWalletBinary() -> URL? {
-        var candidates: [String] = []
-        if let envTarget = ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"] { candidates.append("\(envTarget)/release/cloak-wallet") }
-        candidates.append("\(FileManager.default.homeDirectoryForCurrentUser.path)/.cache/cloak-wallet-target/release/cloak-wallet")
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map(URL.init(fileURLWithPath:))
-    }
 }

@@ -19,7 +19,6 @@ final class UpdateAvailability {
     var availableVersion: String?
     var status: Status = .idle
     var lastCheckedAt: Date?
-    var hasUpdate: Bool { availableVersion != nil }
 }
 
 /// Sparkle updates: clearnet-only maintenance traffic, EdDSA + optional ML-DSA-65,
@@ -51,7 +50,12 @@ final class Updates: NSObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private var profileAllowsClearnetUpdates: Bool { AppSettings.securityProfile(in: .standard) == .privateCloud }
+    private var profileAllowsClearnetUpdates: Bool {
+        AppSettings.securityProfile(in: .standard) == .privateCloud && !AppSettings.offlineSessionEnforced(in: .standard)
+    }
+    private var pausedPolicyTitle: String {
+        AppSettings.offlineSessionEnforced(in: .standard) ? "Offline session" : AppSettings.securityProfile(in: .standard).title
+    }
     var currentVersion: String {
         let info = Bundle.main.infoDictionary
         return "\(info?["CFBundleShortVersionString"] as? String ?? "–") (\(info?["CFBundleVersion"] as? String ?? "–"))"
@@ -97,7 +101,7 @@ final class Updates: NSObject {
                 }
             }
         } else {
-            let title = AppSettings.securityProfile(in: .standard).title
+            let title = pausedPolicyTitle
             availability.availableVersion = nil; availability.status = .paused(title); lastSilentCheck = nil
             interactiveInstall = false
             if UserDefaults.standard.object(forKey: Self.savedAutoCheckKey) == nil {
@@ -164,7 +168,7 @@ final class Updates: NSObject {
         guard updatesEnabled else { availability.availableVersion = nil; availability.status = .devBuild; return }
         guard profileAllowsClearnetUpdates else {
             availability.availableVersion = nil
-            availability.status = .paused(AppSettings.securityProfile(in: .standard).title)
+            availability.status = .paused(pausedPolicyTitle)
             return
         }
         guard force || checksAutomatically else { return }
@@ -184,6 +188,7 @@ final class Updates: NSObject {
         startUpdaterIfNeeded()
         guard updaterStarted else { availability.status = .error("Update engine could not start."); return }
         guard pendingChannelCheck == nil, updater.canCheckForUpdates, !updater.sessionInProgress else { return }
+        UserDefaults.standard.removeObject(forKey: "SUSkippedVersion")
         interactiveInstall = true
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -193,6 +198,9 @@ final class Updates: NSObject {
     var updatesAvailabilityReason: String? {
         if !updatesEnabled { return "Disabled in Cloak Dev — release Cloak.app updates independently." }
         if !profileAllowsClearnetUpdates {
+            if AppSettings.offlineSessionEnforced(in: .standard) {
+                return "Paused during Strict Offline Session (updates use direct HTTPS). End Offline Session to enable."
+            }
             let profile = AppSettings.securityProfile(in: .standard)
             return "Paused under \(profile.title) (updates use direct HTTPS). Switch Connections to All modes to enable."
         }
@@ -296,10 +304,10 @@ extension Updates: @preconcurrency SPUStandardUserDriverDelegate {
 private final class SparklePQSessionGate {
     let publicKeyBase64: String?
     private let logger: Logger, cacheRoot = SparklePQVerifier.sparkleCacheRoot()
-    private var manifest: SparklePQVerifier.VerifiedManifest?, archiveVerified = false, archiveFailure: Error?
+    private var manifest: SparklePQVerifier.VerifiedManifest?, archiveVerified = false, archiveFailure: Error?, archiveTask: Task<Void, Never>?
     init(publicKeyBase64: String?, logger: Logger) { self.publicKeyBase64 = publicKeyBase64; self.logger = logger }
     var isEnforced: Bool { publicKeyBase64 != nil }
-    func reset() { manifest = nil; archiveVerified = false; archiveFailure = nil }
+    func reset() { archiveTask?.cancel(); archiveTask = nil; manifest = nil; archiveVerified = false; archiveFailure = nil }
     func validateEndpoint(for item: SUAppcastItem) throws {
         guard isEnforced else { return }
         do { _ = try SparklePQVerifier.parseReleaseEndpoint(from: item.fileURL) } catch {
@@ -315,12 +323,25 @@ private final class SparklePQSessionGate {
     }
     func verifyDownloadedArchive(for item: SUAppcastItem) {
         guard isEnforced else { return }
-        guard let manifest, let name = item.fileURL?.lastPathComponent else { archiveVerified = false; archiveFailure = SparklePQVerifier.VerificationError.artifactNotFound("downloaded archive"); return }
-        do { _ = try SparklePQVerifier.verifyDownloadedArchive(filename: name, manifest: manifest, sparkleCacheRoot: cacheRoot); archiveVerified = true; archiveFailure = nil }
-        catch { archiveVerified = false; archiveFailure = error; logger.error("ML-DSA-65 Stage 2 archive verification failed") }
+        archiveTask?.cancel(); archiveVerified = false; archiveFailure = nil
+        let delta = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap { item.deltaUpdates?[$0]?.fileURL?.lastPathComponent }
+        let names = [delta, item.fileURL?.lastPathComponent].compactMap { $0 }
+        guard let manifest, !names.isEmpty else { archiveFailure = SparklePQVerifier.VerificationError.artifactNotFound("downloaded archive"); return }
+        let cacheRoot = self.cacheRoot, logger = self.logger
+        archiveTask = Task { [weak self] in
+            let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try SparklePQVerifier.verifyDownloadedArchive(filenames: names, manifest: manifest, sparkleCacheRoot: cacheRoot) }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            switch outcome {
+            case .success: self.archiveVerified = true; self.archiveFailure = nil
+            case .failure(let err): self.archiveVerified = false; self.archiveFailure = err; logger.error("ML-DSA-65 Stage 2 archive verification failed")
+            }
+        }
     }
     func verifyBeforeInstall() async -> Error? {
         guard isEnforced else { return nil }
+        await archiveTask?.value
         guard let manifest else { return SparklePQVerifier.VerificationError.signatureInvalid("missing verified release manifest") }
         if let archiveFailure { return archiveFailure }
         do { _ = try await SparklePQVerifier.verifyStagedAppBundle(manifest: manifest, sparkleCacheRoot: cacheRoot); return nil }

@@ -32,45 +32,23 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use support::{
     EnvGuard, SEPOLIA_PUBLIC_RPC, allow_all_pp_roles, broker_rpc, default_pp_cache_dir,
-    find_node_bin, read_http_request, sign_pp_derivation, spawn_connect_proxy, temp_dir,
-    worker_script_path, write_http_json,
+    find_node_bin, read_http_request, run_pp_node_script, sign_pp_derivation, spawn_connect_proxy,
+    temp_dir, worker_script_path, write_http_json,
 };
 
 fn compute_poseidon_lean_imt_root(node_bin: &Path, leaves: &[&str]) -> String {
-    let node_modules = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../privacy-pools-worker/node_modules")
-        .canonicalize()
-        .unwrap();
     let leaves_json = serde_json::to_string(leaves).unwrap();
     let script = format!(
         "const sdk = require('@0xbow/privacy-pools-v2-sdk');(async()=>{{const h=new sdk.PoseidonHashService();await h.initialize();const m=new sdk.MerkleService({{hashService:h}});const t=m.generateTree({leaves_json}.map(l=>sdk.bigintToHex(BigInt(l))));process.stdout.write(BigInt(t.root).toString());}})();"
     );
-    let out = std::process::Command::new(node_bin)
-        .env("NODE_PATH", node_modules)
-        .arg("-e")
-        .arg(script)
-        .output()
-        .expect("compute poseidon root");
-    assert!(out.status.success(), "poseidon helper failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    run_pp_node_script(node_bin, &script, None).trim().to_owned()
 }
 
 fn compute_poseidon_label_hash(node_bin: &Path, label: &str) -> String {
-    let node_modules = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../privacy-pools-worker/node_modules")
-        .canonicalize()
-        .unwrap();
     let script = format!(
         "const sdk = require('@0xbow/privacy-pools-v2-sdk');(async()=>{{const h=new sdk.PoseidonHashService();await h.initialize();const n=new sdk.NoteComputationService({{hashService:h,cryptoService:new sdk.CryptoService()}});const lh=n.computeLabelHash(sdk.bigintToHex(BigInt({label:?})));process.stdout.write(BigInt(lh).toString());}})();"
     );
-    let out = std::process::Command::new(node_bin)
-        .env("NODE_PATH", node_modules)
-        .arg("-e")
-        .arg(script)
-        .output()
-        .expect("compute poseidon label hash");
-    assert!(out.status.success(), "label hash helper failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    run_pp_node_script(node_bin, &script, None).trim().to_owned()
 }
 
 struct EmulatorState {

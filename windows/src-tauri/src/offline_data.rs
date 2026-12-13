@@ -60,6 +60,7 @@ struct Active { run: Uuid, task: JoinHandle<()>, cancel: Arc<AtomicBool>, extrac
 #[derive(Default)] pub struct OfflineData(Mutex<Runs>);
 impl OfflineData {
     fn runs(&self) -> Result<MutexGuard<'_, Runs>, AppError> { lock_state(&self.0) }
+    pub fn has_active_downloads(&self) -> bool { self.0.lock().is_ok_and(|r| !r.active.is_empty()) }
     pub fn cancel_all(&self) {
         if let Ok(mut runs) = self.0.lock() {
             for (_, a) in runs.active.drain() { a.cancel.store(true, Ordering::SeqCst); a.task.abort(); }
@@ -101,6 +102,8 @@ fn save_level(runtime: &CloakRuntime, dataset: &Dataset, level: Option<u8>) -> R
     let dataset = find(&dataset_id)?; save_level(&runtime, dataset, Some(dataset.clamp(level)))?; datasets(&runtime, &data)
 }
 #[tauri::command] pub async fn download_offline_data(dataset_id: String, level: u8, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, data: State<'_, OfflineData>) -> Result<Vec<OfflineDatasetDto>, AppError> {
+    let cfg = runtime.door_state.config();
+    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Offline dataset download").map_err(AppError::SecurityProfileBlocked)?;
     let dataset = find(&dataset_id)?;
     { let runs = data.runs()?; if runs.active.contains_key(dataset.id.as_str()) || runs.removing.contains(dataset.id.as_str()) { return datasets(&runtime, &data); } }
     let level = dataset.clamp(level);
@@ -230,7 +233,6 @@ async fn fetch(client: &reqwest::Client, file: &DataFile, destination: &Path, mu
         if written - reported >= REPORT_EVERY_BYTES { reported = written; on_bytes(written); }
     }
     drop(out); on_bytes(written);
-    let _ = fs::remove_file(destination);
     fs::rename(&part, destination).map_err(|e| save_error(e, &file.filename))?;
     let _ = fs::remove_file(&val_path);
     Ok(())
@@ -241,7 +243,9 @@ fn extract_tar_gz(archive: &Path, dir: &Path, cancel: &AtomicBool) -> Result<(),
     let inspect_err = |_| format!("Couldn't inspect {name}.");
     for entry in open().map_err(inspect_err)?.entries().map_err(inspect_err)? {
         if cancel.load(Ordering::SeqCst) { return Err("Cancelled.".into()); }
-        if entry.map_err(inspect_err)?.path().map_err(inspect_err)?.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_) | Component::ParentDir)) {
+        let entry = entry.map_err(inspect_err)?;
+        let ty = entry.header().entry_type();
+        if (!ty.is_file() && !ty.is_dir()) || entry.path().map_err(inspect_err)?.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_) | Component::ParentDir)) {
             return Err(format!("Refused unsafe archive path in {name}."));
         }
     }
@@ -285,5 +289,11 @@ mod tests {
             raw_file(b, b"TinfoilKit/out/owned.txt", b"owned");
         });
         assert!(extract_tar_gz(&archive, &dir, &no_cancel).is_err() && fs::read_dir(&outside).unwrap().next().is_none());
+        // Standalone symlink without any follow-up file must also be rejected before unpacking.
+        tar_gz(&archive, |b| {
+            let mut link = tar::Header::new_gnu(); link.set_entry_type(tar::EntryType::Symlink); link.set_size(0); link.set_mode(0o777);
+            b.append_link(&mut link, "TinfoilKit/dangling", &outside).unwrap();
+        });
+        assert_eq!(extract_tar_gz(&archive, &dir, &no_cancel), Err("Refused unsafe archive path in kit.tar.gz.".into()));
     }
 }

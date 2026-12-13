@@ -267,7 +267,6 @@ struct MenuHeader: Equatable {
         if case .needsAttention(let reason) = phase { line = .failure(reason, fix: Fix(for: reason, download: download)) }
         else { line = .state(stateLabel, unloaded: phase == .running && resting, downloading: download.isUnderWay) }
     }
-    var offersDownload: Bool { if case .failure(_, .download?) = line { true } else { false } }
 }
 
 final class MenuHeaderView: NSView {

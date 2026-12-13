@@ -65,11 +65,15 @@ public enum Antseed {
         return (p, Task { var status: Int32 = -1; for await s in ends { status = s }; return withExtendedLifetime(p) { status } })
     }
 
+    private static func signalProcess(_ pid: Int32, _ sig: Int32) {
+        if kill(-pid, sig) != 0 && errno == ESRCH { _ = kill(pid, sig) }
+    }
+
     private static func stop(_ process: Process, _ exit: Task<Int32, Never>, grace: Duration) async {
-        let group = -process.processIdentifier
-        kill(group, SIGTERM)
-        let force = Task { try await Task.sleep(for: grace); kill(group, SIGKILL) }
-        _ = await exit.value; force.cancel(); kill(group, SIGKILL)
+        let pid = process.processIdentifier
+        signalProcess(pid, SIGTERM)
+        let force = Task { try await Task.sleep(for: grace); signalProcess(pid, SIGKILL) }
+        _ = await exit.value; force.cancel(); signalProcess(pid, SIGKILL)
     }
 
     @concurrent public static func run(_ tool: Tool, _ arguments: [String], timeout: Duration = .seconds(60)) async throws(AntseedFailure) -> Output {
@@ -231,10 +235,10 @@ public enum Antseed {
 
     @concurrent public static func stop(_ process: AntseedProcess, grace: Duration) async {
         guard isAlive(process) else { return }
-        kill(-process.pid, SIGTERM)
+        signalProcess(process.pid, SIGTERM)
         let end = ContinuousClock.now + grace
         while isAlive(process), .now < end, (try? await Task.sleep(for: .milliseconds(100))) != nil {}
-        if isAlive(process) { kill(-process.pid, SIGKILL) }
+        if isAlive(process) { signalProcess(process.pid, SIGKILL) }
     }
 }
 

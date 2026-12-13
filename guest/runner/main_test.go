@@ -88,3 +88,27 @@ func TestResetRunDirClearsStaleSessionFolder(t *testing.T) {
 		t.Fatal("expected invalid session id to be rejected")
 	}
 }
+
+func TestSessionValidationAndAgentFileExclusivity(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "../etc", "a/b", "sess\x00id", "sess with space"} {
+		if _, err := resetRunDir(t.TempDir(), bad); err == nil {
+			t.Fatalf("expected invalid session %q to be rejected", bad)
+		}
+	}
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "models.json")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentFile(link, []byte("pwned"), 0o600); err == nil {
+		t.Fatal("agentFile must refuse existing symlink via O_EXCL")
+	}
+	got, _ := os.ReadFile(victim)
+	if string(got) != "keep" {
+		t.Fatalf("symlink target was clobbered: %q", got)
+	}
+}

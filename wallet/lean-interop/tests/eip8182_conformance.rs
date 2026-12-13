@@ -99,20 +99,20 @@ fn eip8250_matches_all_six_official_transaction_hash_vectors() {
     let [vf0, sf] = verify_and_sender_frames(0);
     let [vf200, sf2] = verify_and_sender_frames(200_000);
 
-    type ConformanceCase<'a> = (&'a str, Eip8250FrameTx, &'a str, &'a str, Vec<&'a str>, &'a str, &'a str, Option<&'a str>);
-    let cases: Vec<ConformanceCase<'_>> = vec![
+    let mk_tx = |nonce_keys, nonce_seq, frames, blobs| Eip8250FrameTx {
+        chain_id: 1, nonce_keys, nonce_seq, sender: [0x11; 20], frames,
+        max_fee_per_gas: 1_000_000_000_000_000_000, max_priority_fee_per_gas: 1_000_000_000,
+        blob_versioned_hashes: blobs,
+    };
+    let pd1 = "0x49d03a195e239b52779866b33024210fc7dc66e9c2998975c0aa45c1702549d5";
+    let pd2 = "0x3f36a6d26b0e24b34ebff24e48cf83e846d3c7e6f8fc24b4c3536e4be3fe6e5b";
+    let wh_mixed = "0xef7e3d8196c47f96bce16b7384851b2f72df40e2ef39c1e3f778bc1e4e3dc9b2";
+
+    type VectorCase<'a> = (&'a str, Eip8250FrameTx, &'a str, &'a str, Vec<&'a str>, &'a str, &'a str, Option<&'a str>);
+    let cases: Vec<VectorCase<'_>> = vec![
         (
             "legacy-domain-no-proofs",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![],
-                nonce_seq: 7,
-                sender: [0x11; 20],
-                frames: vec![vf0, sf],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![],
-            },
+            mk_tx(vec![], 7, vec![vf0, sf], vec![]),
             "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
             "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
             vec![],
@@ -122,16 +122,7 @@ fn eip8250_matches_all_six_official_transaction_hash_vectors() {
         ),
         (
             "single-key-empty-proof",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![u256_from_u64(0)],
-                nonce_seq: 0,
-                sender: [0x11; 20],
-                frames: vec![proof_frame(1, 0, &[]), vf200.clone(), sf2.clone()],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![],
-            },
+            mk_tx(vec![u256_from_u64(0)], 0, vec![proof_frame(1, 0, &[]), vf200.clone(), sf2.clone()], vec![]),
             "0x06f8c101c18080941111111111111111111111111111111111111111f896f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
             "0xe7b84d0a615813ac5d4ca299b29082184f81ff739c44d4116268c90804ec3072",
             vec!["0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"],
@@ -141,135 +132,50 @@ fn eip8250_matches_all_six_official_transaction_hash_vectors() {
         ),
         (
             "mixed",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![key_80, key_max],
-                nonce_seq: 0,
-                sender: [0x11; 20],
-                frames: vec![
-                    proof_frame(1, 0, &[0x00, 0x01]),
-                    proof_frame(2, 3, &[0x00, 0x02]),
-                    vf200.clone(),
-                    sf2.clone(),
-                ],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![blob],
-            },
+            mk_tx(vec![key_80, key_max], 0, vec![proof_frame(1, 0, &[0x00, 0x01]), proof_frame(2, 3, &[0x00, 0x02]), vf200.clone(), sf2.clone()], vec![blob]),
             "0x06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
             "0xdba43a21662fc237308f610926276f6a313618d62f8e91771ab378c99a56f71f",
-            vec![
-                "0x49d03a195e239b52779866b33024210fc7dc66e9c2998975c0aa45c1702549d5",
-                "0x3f36a6d26b0e24b34ebff24e48cf83e846d3c7e6f8fc24b4c3536e4be3fe6e5b",
-            ],
-            "0xef7e3d8196c47f96bce16b7384851b2f72df40e2ef39c1e3f778bc1e4e3dc9b2",
+            vec![pd1, pd2],
+            wh_mixed,
             "0xf6a5cd806474ccd1d4f5fb6566b46ea31b680efec35d79fe40dff3c300c22a04",
             Some("0x06f9016b01e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fdf8620380942222222222222222222222222222222222222222c4821f408080f843b8400000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000002f8620380942222222222222222222222222222222222222222c4821f408080f843b8400000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000302d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014"),
         ),
         (
             "different-keys",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![key_7f, key_max],
-                nonce_seq: 0,
-                sender: [0x11; 20],
-                frames: vec![
-                    proof_frame(1, 0, &[0x00, 0x01]),
-                    proof_frame(2, 3, &[0x00, 0x02]),
-                    vf200.clone(),
-                    sf2.clone(),
-                ],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![blob],
-            },
+            mk_tx(vec![key_7f, key_max], 0, vec![proof_frame(1, 0, &[0x00, 0x01]), proof_frame(2, 3, &[0x00, 0x02]), vf200.clone(), sf2.clone()], vec![blob]),
             "0x06f9016801e27fa0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
             "0xaa6822d1adedc822aa8c5fb1706453a7dd4a00adfe124a7a99fc26e334432f5f",
-            vec![
-                "0x49d03a195e239b52779866b33024210fc7dc66e9c2998975c0aa45c1702549d5",
-                "0x3f36a6d26b0e24b34ebff24e48cf83e846d3c7e6f8fc24b4c3536e4be3fe6e5b",
-            ],
-            "0xef7e3d8196c47f96bce16b7384851b2f72df40e2ef39c1e3f778bc1e4e3dc9b2",
+            vec![pd1, pd2],
+            wh_mixed,
             "0xcc140066d19204972879f30803018de3db9a32bf3f8ac9797b387924d5ad51f4",
             None,
         ),
         (
             "single-use",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![key_80, key_max],
-                nonce_seq: MAX_NONCE_SEQ,
-                sender: [0x11; 20],
-                frames: vec![
-                    proof_frame(1, 0, &[0x00, 0x01]),
-                    proof_frame(2, 3, &[0x00, 0x02]),
-                    vf200.clone(),
-                    sf2.clone(),
-                ],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![blob],
-            },
+            mk_tx(vec![key_80, key_max], MAX_NONCE_SEQ, vec![proof_frame(1, 0, &[0x00, 0x01]), proof_frame(2, 3, &[0x00, 0x02]), vf200.clone(), sf2.clone()], vec![blob]),
             "0x06f9017101e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff88ffffffffffffffff941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
             "0x5b95b059b4ecd19c25a7b518d8710c4dbe97ed6f37edd481c1f5d0e310385d03",
-            vec![
-                "0x49d03a195e239b52779866b33024210fc7dc66e9c2998975c0aa45c1702549d5",
-                "0x3f36a6d26b0e24b34ebff24e48cf83e846d3c7e6f8fc24b4c3536e4be3fe6e5b",
-            ],
-            "0xef7e3d8196c47f96bce16b7384851b2f72df40e2ef39c1e3f778bc1e4e3dc9b2",
+            vec![pd1, pd2],
+            wh_mixed,
             "0x3d75c49844df70b137336dabceb1d8f327f9eebf5bc541e199f12d0d3746e660",
             None,
         ),
         (
             "replace-sighash-proof",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![key_80, key_max],
-                nonce_seq: 0,
-                sender: [0x11; 20],
-                frames: vec![
-                    proof_frame(1, 0, &[0x00, 0x02]),
-                    proof_frame(2, 3, &[0x00, 0x02]),
-                    vf200.clone(),
-                    sf2.clone(),
-                ],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![blob],
-            },
+            mk_tx(vec![key_80, key_max], 0, vec![proof_frame(1, 0, &[0x00, 0x02]), proof_frame(2, 3, &[0x00, 0x02]), vf200.clone(), sf2.clone()], vec![blob]),
             "0x06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
             "0xdba43a21662fc237308f610926276f6a313618d62f8e91771ab378c99a56f71f",
-            vec![
-                "0x3f36a6d26b0e24b34ebff24e48cf83e846d3c7e6f8fc24b4c3536e4be3fe6e5b",
-                "0x3f36a6d26b0e24b34ebff24e48cf83e846d3c7e6f8fc24b4c3536e4be3fe6e5b",
-            ],
+            vec![pd2, pd2],
             "0x529e2c9a8c1a79af4f9a0896205a1504eecab91a5702bfe38a49c75495658272",
             "0xdbc447e141e8c01afffb5ecf40e229b7ef5fb189dfc6d7ae863ac8a1b5a61c85",
             None,
         ),
         (
             "replace-explicit-proof",
-            Eip8250FrameTx {
-                chain_id: 1,
-                nonce_keys: vec![key_80, key_max],
-                nonce_seq: 0,
-                sender: [0x11; 20],
-                frames: vec![
-                    proof_frame(1, 0, &[0x00, 0x01]),
-                    proof_frame(2, 3, &[0x00, 0x01]),
-                    vf200,
-                    sf2,
-                ],
-                max_fee_per_gas: 1_000_000_000_000_000_000,
-                max_priority_fee_per_gas: 1_000_000_000,
-                blob_versioned_hashes: vec![blob],
-            },
+            mk_tx(vec![key_80, key_max], 0, vec![proof_frame(1, 0, &[0x00, 0x01]), proof_frame(2, 3, &[0x00, 0x01]), vf200, sf2], vec![blob]),
             "0x06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
             "0xdba43a21662fc237308f610926276f6a313618d62f8e91771ab378c99a56f71f",
-            vec![
-                "0x49d03a195e239b52779866b33024210fc7dc66e9c2998975c0aa45c1702549d5",
-                "0x49d03a195e239b52779866b33024210fc7dc66e9c2998975c0aa45c1702549d5",
-            ],
+            vec![pd1, pd1],
             "0xbaffc1e6f31bbe4c1f834a7777eaecaa1b8006fd6618056a95b7b9f2cab43773",
             "0x13aa1923fbce19ef8df470182b204bee8a14bdb0b4b9e14a42f44f18f269282d",
             None,
@@ -402,22 +308,16 @@ fn eip8272_matches_official_reference_vector_and_enforces_slot_window() {
     // Canonical frame shape negatives (flags != 0, state_gas != 0, value != 0, wrong target)
     let good = eip8272_recent_root_frame(&[tuple], 12_000).unwrap();
     assert!(eip8272_validate_recent_root_frame(&good, Some(2)).is_ok());
-
-    let mut bad_flags = good.clone();
-    bad_flags.flags = 1;
-    assert!(eip8272_validate_recent_root_frame(&bad_flags, Some(2)).is_err());
-
-    let mut bad_state = good.clone();
-    bad_state.state_gas_limit = 1;
-    assert!(eip8272_validate_recent_root_frame(&bad_state, Some(2)).is_err());
-
-    let mut bad_val = good.clone();
-    bad_val.value_wei = 1;
-    assert!(eip8272_validate_recent_root_frame(&bad_val, Some(2)).is_err());
-
-    let mut bad_target = good;
-    bad_target.target = Some([0x99; 20]);
-    assert!(eip8272_validate_recent_root_frame(&bad_target, Some(2)).is_err());
+    for mutate in [
+        (|f: &mut Eip8250Frame| f.flags = 1) as fn(&mut Eip8250Frame),
+        |f| f.state_gas_limit = 1,
+        |f| f.value_wei = 1,
+        |f| f.target = Some([0x99; 20]),
+    ] {
+        let mut bad = good.clone();
+        mutate(&mut bad);
+        assert!(eip8272_validate_recent_root_frame(&bad, Some(2)).is_err());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,75 +458,34 @@ fn eip8182_adversarial_mutations_all_fail_closed() {
     dup_params.nullifiers = [u256_from_u64(100), u256_from_u64(100), u256_from_u64(200)];
     assert!(build_eip8182_spend_tx(&dup_params).is_err());
 
-    // 2. Non-single-use nonce_seq or wrong nullifier count rejected
-    let mut bad_seq = spend.tx.clone();
-    bad_seq.nonce_seq = 0;
-    assert!(validate_eip8182_spend_tx(&bad_seq, &ctx).is_err());
+    // 2-8. Tx-level adversarial mutations all fail closed
+    type TxMut = (&'static str, fn(&mut Eip8250FrameTx));
+    let tx_mutations: [TxMut; 9] = [
+        ("non_single_use_seq", |t| t.nonce_seq = 0),
+        ("wrong_arity", |t| { t.nonce_keys.pop(); }),
+        ("blobs_forbidden", |t| t.blob_versioned_hashes.push([0x01; 32])),
+        ("second_sender", |t| t.frames.push(Eip8250Frame { mode: FRAME_MODE_SENDER, flags: APPROVE_NONE, target: Some(RECENT_ROOT_ADDR), execution_gas_limit: 50_000, state_gas_limit: 0, value_wei: 0, data: vec![0u8; 64] })),
+        ("atomic_batch_settle", |t| t.frames[3].flags = ATOMIC_BATCH_FLAG),
+        ("nonzero_trailing", |t| t.frames[5].value_wei = 1),
+        ("over_verify_gas", |t| t.frames[2].execution_gas_limit += 1),
+        ("under_state_gas", |t| t.frames[2].state_gas_limit -= 1),
+        ("over_state_gas", |t| t.frames[2].state_gas_limit = MAX_VERIFY_STATE_GAS + 1),
+    ];
+    for (name, m) in tx_mutations {
+        let mut t = spend.tx.clone();
+        m(&mut t);
+        assert!(validate_eip8182_spend_tx(&t, &ctx).is_err(), "{name} must fail closed");
+    }
 
-    let mut bad_arity = spend.tx.clone();
-    bad_arity.nonce_keys.pop();
-    assert!(validate_eip8182_spend_tx(&bad_arity, &ctx).is_err());
-
-    // 3. Blobs forbidden
-    let mut with_blob = spend.tx.clone();
-    with_blob.blob_versioned_hashes.push([0x01; 32]);
-    assert!(validate_eip8182_spend_tx(&with_blob, &ctx).is_err());
-
-    // 4. Second SENDER frame (attacker forging stateRoot or draining pool) rejected
-    let mut second_sender = spend.tx.clone();
-    second_sender.frames.push(Eip8250Frame {
-        mode: FRAME_MODE_SENDER,
-        flags: APPROVE_NONE,
-        target: Some(RECENT_ROOT_ADDR),
-        execution_gas_limit: 50_000,
-        state_gas_limit: 0,
-        value_wei: 0,
-        data: vec![0u8; 64],
-    });
-    assert!(validate_eip8182_spend_tx(&second_sender, &ctx).is_err());
-
-    // 5. Atomic batch flag on pool_settle rejected
-    let mut batched_settle = spend.tx.clone();
-    batched_settle.frames[3].flags = ATOMIC_BATCH_FLAG;
-    assert!(validate_eip8182_spend_tx(&batched_settle, &ctx).is_err());
-
-    // 6. Trailing DEFAULT frame with nonzero value rejected
-    let mut nonzero_trailing = spend.tx.clone();
-    nonzero_trailing.frames[5].value_wei = 1;
-    assert!(validate_eip8182_spend_tx(&nonzero_trailing, &ctx).is_err());
-
-    // 7. MAX_VERIFY_GAS exceeded by 1 gas rejected
-    let mut over_verify_gas = spend.tx.clone();
-    over_verify_gas.frames[2].execution_gas_limit += 1;
-    assert!(validate_eip8182_spend_tx(&over_verify_gas, &ctx).is_err());
-
-    // 8. MAX_VERIFY_STATE_GAS exceeded or underfunded for 3 nullifiers rejected
-    let mut under_state_gas = spend.tx.clone();
-    under_state_gas.frames[2].state_gas_limit -= 1;
-    assert!(validate_eip8182_spend_tx(&under_state_gas, &ctx).is_err());
-
-    let mut over_state_gas = spend.tx.clone();
-    over_state_gas.frames[2].state_gas_limit = MAX_VERIFY_STATE_GAS + 1;
-    assert!(validate_eip8182_spend_tx(&over_state_gas, &ctx).is_err());
-
-    // 9. Root freshness bounds (expiry < publishedTimestamp, expiry > published + MAX_ROOT_AGE, expiry > validUntil)
-    let mut expired_root_ctx = ctx.clone();
-    expired_root_ctx.max_root_age_secs = 600; // frame_expiry is +1800s -> rejected
-    assert!(validate_eip8182_spend_tx(&spend.tx, &expired_root_ctx).is_err());
-
-    let mut past_valid_until_ctx = ctx.clone();
-    past_valid_until_ctx.valid_until = params.frame_expiry - 1;
-    assert!(validate_eip8182_spend_tx(&spend.tx, &past_valid_until_ctx).is_err());
-
-    // 10. Stale EIP-8272 slot (age = 8192) rejected
-    let mut stale_slot_ctx = ctx.clone();
-    stale_slot_ctx.current_slot = Some(params.recent_root_slot + RECENT_ROOT_USABLE_WINDOW + 1);
-    assert!(validate_eip8182_spend_tx(&spend.tx, &stale_slot_ctx).is_err());
-
-    // 11. Underfunded publicGasFee < tx.max_fee rejected
-    let mut underfunded_ctx = ctx.clone();
-    underfunded_ctx.public_gas_fee_wei = underfunded_ctx.max_tx_fee_wei - 1;
-    assert!(validate_eip8182_spend_tx(&spend.tx, &underfunded_ctx).is_err());
+    // 9-11. Context freshness, slot staleness & fee funding bounds
+    let mut c = ctx.clone(); c.max_root_age_secs = 600;
+    assert!(validate_eip8182_spend_tx(&spend.tx, &c).is_err());
+    let mut c = ctx.clone(); c.valid_until = params.frame_expiry - 1;
+    assert!(validate_eip8182_spend_tx(&spend.tx, &c).is_err());
+    let mut c = ctx.clone(); c.current_slot = Some(params.recent_root_slot + RECENT_ROOT_USABLE_WINDOW + 1);
+    assert!(validate_eip8182_spend_tx(&spend.tx, &c).is_err());
+    let mut c = ctx.clone(); c.public_gas_fee_wei = c.max_tx_fee_wei - 1;
+    assert!(validate_eip8182_spend_tx(&spend.tx, &c).is_err());
 
     // 12. Invalid public withdrawal invariants (§3.1/§3.2)
     assert!(Eip8182PublicWithdrawal::eth([0u8; 20], 1).validate().is_err());

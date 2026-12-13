@@ -64,7 +64,9 @@ export function PrivacyPoolsPanel({
       if (rcpt.toLowerCase().endsWith(".eth")) rcpt = await resolveEnsRecipient(rcpt);
       else if (!/^0x[0-9a-fA-F]{40}$/.test(rcpt)) throw new Error("Enter a valid 0x Ethereum address or .eth name.");
     }
-    if (opModal.kind === "relayed_withdraw" && ppNeedsRiskAck && !form.riskAck) throw new Error("Acknowledge the high linkability risk warning (or adjust amount / recipient) before reviewing.");
+    const rcptLower = rcpt.toLowerCase();
+    const resolvedCollision = opModal.kind === "relayed_withdraw" && Boolean(rcptLower) && (ownDepositAddress?.trim().toLowerCase() === rcptLower || knownPersonas.some((k) => k.address.trim().toLowerCase() === rcptLower));
+    if (opModal.kind === "relayed_withdraw" && (ppNeedsRiskAck || resolvedCollision) && !form.riskAck) throw new Error("Acknowledge the high linkability risk warning (or adjust amount / recipient) before reviewing.");
     setPlan(await shieldedWalletIpc.privacyPoolsPrepare({ kind: opModal.kind, assetSymbol: form.asset, amountDecimal: form.amount.trim(), recipient: rcpt || null, noteCommitment: opModal.noteCommitment ?? null, preferYieldRoute: form.preferYield }));
   });
   const execAct = useAsyncAction(async () => {
@@ -107,12 +109,13 @@ export function PrivacyPoolsPanel({
   };
   const ppHints = useMemo(() => {
     if (!opModal) return [];
-    const dec = /^USDC|USDT|DAI$/i.test(form.asset) ? 6 : 18, parsed = parseShieldedAmount(form.amount, dec);
+    const dec = /^(USDC|USDT)$/i.test(form.asset) ? 6 : 18, parsed = parseShieldedAmount(form.amount, dec);
     const kind = opModal.kind === "deposit" ? "deposit" : opModal.kind === "private_transfer" ? "send" : "withdraw";
     const availStr = state?.spendableByAsset?.[form.asset], availP = availStr ? parseShieldedAmount(availStr, dec) : null;
-    const recentAct = (state?.notes ?? []).map((n) => { const ts = (n as { createdAtUnix?: number }).createdAtUnix; return { id: n.commitment, timestamp: ts && ts > 0 ? new Date(ts * 1000).toISOString() : "", kind: "deposit" as const, token: null, symbol: n.assetSymbol, amountUnits: parseShieldedAmount(n.amountDecimal, /^USDC|USDT|DAI$/i.test(n.assetSymbol) ? 6 : 18).units ?? "0", decimals: /^USDC|USDT|DAI$/i.test(n.assetSymbol) ? 6 : 18, feeUnits: null, status: "confirmed" as const, blockNumber: null, counterparty: null, txHash: n.depositTxHash ?? null, memo: null }; });
-    return evaluatePrivacyHints({ kind, symbol: form.asset, decimals: dec, amountUnits: parsed.ok ? parsed.units ?? null : null, transportMode, buckets: (poolStats ?? state?.poolStats)?.buckets ?? [], recentActivity: recentAct, notes: [], recipientAddress: opModal.kind === "relayed_withdraw" ? form.recipient : null, ownDepositAddress, knownPersonas, availableBalanceUnits: kind === "withdraw" && availP?.ok ? availP.units ?? null : null, usesRelayer: opModal.kind !== "ragequit_public_exit", isRagequit: opModal.kind === "ragequit_public_exit", aspLeafCount: state?.aspLeafCount ?? null });
-  }, [opModal, form.asset, form.amount, form.recipient, state, poolStats, transportMode, ownDepositAddress, knownPersonas]);
+    const recentAct = (state?.notes ?? []).map((n) => { const ts = (n as { createdAtUnix?: number }).createdAtUnix; const nd = /^(USDC|USDT)$/i.test(n.assetSymbol) ? 6 : 18; return { id: n.commitment, timestamp: ts && ts > 0 ? new Date(ts * 1000).toISOString() : "", kind: "deposit" as const, token: null, symbol: n.assetSymbol, amountUnits: parseShieldedAmount(n.amountDecimal, nd).units ?? "0", decimals: nd, feeUnits: null, status: "confirmed" as const, blockNumber: null, counterparty: null, txHash: n.depositTxHash ?? null, memo: null }; });
+    const effRcpt = ensPreview && ensPreview.name.toLowerCase() === form.recipient.trim().toLowerCase() ? ensPreview.address : form.recipient;
+    return evaluatePrivacyHints({ kind, symbol: form.asset, decimals: dec, amountUnits: parsed.ok ? parsed.units ?? null : null, transportMode, buckets: (poolStats ?? state?.poolStats)?.buckets ?? [], recentActivity: recentAct, notes: [], recipientAddress: opModal.kind === "relayed_withdraw" ? effRcpt : null, ownDepositAddress, knownPersonas, availableBalanceUnits: kind === "withdraw" && availP?.ok ? availP.units ?? null : null, usesRelayer: opModal.kind !== "ragequit_public_exit", isRagequit: opModal.kind === "ragequit_public_exit", aspLeafCount: state?.aspLeafCount ?? null });
+  }, [opModal, form.asset, form.amount, form.recipient, ensPreview, state, poolStats, transportMode, ownDepositAddress, knownPersonas]);
   const ppNeedsRiskAck = ppHints.some((h) => h.requiresAck);
   const runOp = (kind: "prewarm" | "sync" | "reconcile", fn: () => Promise<PrivacyPoolsLiveStateDto>, msg: string) => {
     const seq = refreshLockRef.current.bump();
@@ -211,9 +214,12 @@ export function PrivacyPoolsPanel({
 
       <PoolExplorerSection title="Privacy Pools v2 Pool Explorer" data={poolStats ?? state?.poolStats ?? null} loading={loading || loadingPoolStats} canSelectAmount={canOperate} onlineAllowed={onlineAllowed} onRefresh={() => void refreshAll()} onSyncNow={() => runOp("sync", () => shieldedWalletIpc.privacyPoolsSync(), "Privacy Pools v2 ASP state synced")} onSelectAmount={(amt, sym) => openOp("deposit", { asset: sym, amount: amt })} />
 
-      {opModal && (
+      {opModal && (() => {
+        const exSt = (executed?.status ?? "").toLowerCase(), exRev = exSt.includes("revert") || exSt === "failed", exPend = exSt.includes("in_flight") || exSt.includes("pending");
+        const doneTitle = exRev ? "Reverted on-chain — funds remain in pool" : exPend ? `Submitted (${executed?.status}) — awaiting confirmation` : `Confirmed (${executed?.status ?? ""})`;
+        return (
         <ShieldedTxStepModal open title={OP_META[opModal.kind].title} subtitle={`${state?.chainName ?? network} · Per-tx Tor isolated`} busy={execAct.busy || prepareAct.busy} onClose={() => setOpModal(null)} step={executed ? "done" : plan ? "review" : "form"}
-          done={{ title: `Submitted (${executed?.status ?? ""})`, body: <p className="text-sec">Tor circuit scope: <code className="font-mono-cloak">{executed?.torCircuitScope}</code></p>, hashes: executed ? [executed.txHash] : [], onCopyHash: (h) => void shieldedWalletIpc.copySecret(h, true).then(() => onAnnounce("Transaction hash copied")) }}
+          done={{ title: doneTitle, tone: exRev ? "err" : exPend ? "warn" : "ok", body: <p className="text-sec">Tor circuit scope: <code className="font-mono-cloak">{executed?.torCircuitScope}</code></p>, hashes: executed ? [executed.txHash] : [], onCopyHash: (h) => void shieldedWalletIpc.copySecret(h, true).then(() => onAnnounce("Transaction hash copied")) }}
           review={{
             rows: plan ? [{ label: "Route", value: <span className="font-medium">{plan.routeLabel}</span> }, { label: "Amount", value: <span className="font-semibold">{formatDecimalString(plan.amountDecimal)} {plan.assetSymbol}</span> }, { label: "Recipient", value: plan.recipient ? shortShieldedAddress(plan.recipient) : "", mono: true, show: Boolean(plan.recipient) }, { label: "Fee", value: `${formatDecimalString(plan.feeDecimal)} ${plan.feeSymbol}` }, { label: "Tor isolation", value: plan.torCircuitScope, mono: true }, { label: "Expires", value: <span className={planExpired ? "text-err font-semibold" : "text-sec"}>{planExpired ? "Expired — go Back to re-quote" : `In ${formatCountdown(secondsLeft)}`}</span> }] : [],
             extra: plan && <><AlertBanner tone={plan.requiresRagequitAck ? "warn" : "info"}><p className="text-sec">{plan.privacyImpactSummary}</p></AlertBanner>{plan.requiresRagequitAck && <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={form.ragequitAck} onChange={(e) => setForm((f) => ({ ...f, ragequitAck: e.target.checked }))} /><span>I understand Ragequit is a <strong>public on-chain exit</strong> back to the original depositor address and permanently links this note publicly.</span></label>}</>,
@@ -232,7 +238,8 @@ export function PrivacyPoolsPanel({
             </>,
           }}
         />
-      )}
+        );
+      })()}
     </div>
   );
 }

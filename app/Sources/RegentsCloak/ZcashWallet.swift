@@ -80,10 +80,6 @@ final class ZcashWallet {
         hasWallet = (try? vault.exists(network: network)) ?? false
         if !hasWallet { state = .locked; opened = nil; balances = nil; history = []; receiveAddress = nil; pendingReview = nil } else if !online && engine == nil { state = .offline }
     }
-    func selectNetwork(_ next: ZcashNetwork) {
-        if next == .mainnet && !ZcashNetwork.isMainnetEnabled { lastError = ZcashWalletError.mainnetDisabled.localizedDescription; return }
-        guard next != network else { return }; lock(); network = next; refreshLocalPresence()
-    }
     func securityProfileChanged() { invalidateRouteAndLock() }
     func stopForQuit() { lock(); stopTor() }
     private func invalidateRouteAndLock() { routeEpoch = UUID().uuidString; pendingReview = nil; lock(); if !online { state = .offline } }
@@ -200,7 +196,10 @@ final class ZcashWallet {
     }
     func unlock() async throws {
         lastError = nil; busy = true; defer { busy = false }
-        guard try vault.exists(network: network), let dbKey = try vault.readDBKeyHex(network: network) else { throw ZcashWalletError.noWallet }
+        guard try vault.exists(network: network) else { throw ZcashWalletError.noWallet }
+        do { try await OwnerAuth.authenticateForSigning(reason: "unlock your Cloak Zcash wallet", bypassGrace: true) }
+        catch { throw ZcashWalletError.authenticationCancelled }
+        guard let dbKey = try vault.readDBKeyHex(network: network) else { throw ZcashWalletError.noWallet }
         let eng = try await startEngine(online: online), res = try await eng.openWallet(dbKeyHex: dbKey, endpoint: online ? activeEndpoint.map { "https://\($0.host):\($0.port)" } : nil)
         await eng.setWalletId(res.walletId); opened = res; applyPostOpenState(res); await refreshBalancesAndHistory()
     }

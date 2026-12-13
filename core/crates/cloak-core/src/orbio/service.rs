@@ -99,12 +99,6 @@ impl OrbioService {
         self.broker.set_tor_socks_proxy(tor_socks_proxy);
     }
 
-    pub fn with_worker_paths(mut self, node_bin: Option<PathBuf>, worker_script: Option<PathBuf>) -> Self {
-        self.node_bin_override = node_bin;
-        self.worker_script_override = worker_script;
-        self
-    }
-
     pub fn oauth(&self) -> &OrbioOAuthManager { &self.oauth }
     pub fn broker(&self) -> &OrbioNetworkBroker { &self.broker }
 
@@ -225,13 +219,6 @@ impl OrbioService {
             method, suffix, headers, body, !method.eq_ignore_ascii_case("GET"),
             "orbio_gateway_http_error", via_tor,
         ).await
-    }
-
-    pub fn active_operation_ids(&self) -> Vec<Uuid> {
-        self.active_ops
-            .lock()
-            .map(|g| g.keys().copied().collect())
-            .unwrap_or_default()
     }
 
     pub fn cancel_operation(&self, operation_id: Uuid) -> bool {
@@ -816,6 +803,26 @@ mod tests {
     use axum::{Router, extract::State, http::HeaderMap, routing::{get, post}};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    async fn spawn_router(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        format!("http://{addr}")
+    }
+
+    async fn connect_oauth(oauth: &OrbioOAuthManager, code: &str, iss: &str, now: chrono::DateTime<Utc>) -> OrbioConnectionStatus {
+        let p = oauth.start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await.unwrap();
+        oauth.complete_oauth(SecurityProfile::PrivateCloud, &p.state, code, Some(iss), false, now).await.unwrap()
+    }
+
+    fn tool_req(tool_name: &str, arguments: Value, max_cost_micro_usd: Option<u64>, idempotency_key: Option<&str>) -> OrbioToolCallRequest {
+        OrbioToolCallRequest { tool_name: tool_name.into(), arguments, publish_confirmed: false, max_cost_micro_usd, idempotency_key: idempotency_key.map(str::to_string), via_tor: false }
+    }
+
+    fn infra_req(tool_name: &str, arguments: Value, max_cost_micro_usd: Option<u64>, idempotency_key: Option<&str>, accepted: bool) -> OrbioInfraCallRequest {
+        OrbioInfraCallRequest { tool_name: tool_name.into(), arguments, idempotency_key: idempotency_key.map(str::to_string), max_cost_micro_usd, expiry_deletion_accepted: accepted, non_abortable_accepted: accepted, via_tor: false }
+    }
+
     #[tokio::test]
     async fn dispatch_orbio_fail_closed_blocks_param_via_tor_override() {
         let dir = std::env::temp_dir().join(format!("cloak-orbio-fc-{}", Uuid::new_v4()));
@@ -838,356 +845,123 @@ mod tests {
 
     #[test]
     fn policy_enforces_incognito_capability_gate_and_distinct_provider_scopes() {
-        // Streaming, tools, multi-role, and vision MUST fail closed before dispatch.
-        assert!(matches!(
-            policy::validate_incognito_openai_compat_request(&json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]})),
-            Err(OrbioError::CapabilityUnsupported(_))
-        ));
-        assert!(matches!(
-            policy::validate_incognito_openai_compat_request(&json!({"tools": [{"type": "function"}], "messages": [{"role": "user", "content": "hi"}]})),
-            Err(OrbioError::CapabilityUnsupported(_))
-        ));
-        assert!(matches!(
-            policy::validate_incognito_openai_compat_request(&json!({"messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]})),
-            Err(OrbioError::CapabilityUnsupported(_))
-        ));
-        assert!(matches!(
-            policy::validate_incognito_openai_compat_request(&json!({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]})),
-            Err(OrbioError::CapabilityUnsupported(_))
-        ));
-        let (prompt, max_tok) = policy::validate_incognito_openai_compat_request(
-            &json!({"messages": [{"role": "user", "content": "Explain TDX"}], "max_tokens": 512}),
-        )
-        .unwrap();
+        for bad_req in [
+            json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"tools": [{"type": "function"}], "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}),
+        ] {
+            assert!(matches!(policy::validate_incognito_openai_compat_request(&bad_req), Err(OrbioError::CapabilityUnsupported(_))));
+        }
+        let (prompt, max_tok) = policy::validate_incognito_openai_compat_request(&json!({"messages": [{"role": "user", "content": "Explain TDX"}], "max_tokens": 512})).unwrap();
         assert_eq!((prompt.as_str(), max_tok), ("Explain TDX", Some(512)));
 
-        // Provider trust scopes are distinct and strictly preserve keyCustodyAppraised = false.
-        let phala = policy::trust_scope_for(OrbioServingProvider::Phala);
-        let near = policy::trust_scope_for(OrbioServingProvider::Near);
-        let orbio = policy::trust_scope_for(OrbioServingProvider::OrbioPrivate);
-        assert_eq!(phala.upstream_evidence, "attested-gateway-assertion");
-        assert_eq!(near.upstream_evidence, "model-enclave-signature");
-        assert!(orbio.compose_pinned && !near.compose_pinned);
-        assert!(!phala.key_custody_appraised && !near.key_custody_appraised && !orbio.key_custody_appraised);
+        let (phala, near, orbio) = (policy::trust_scope_for(OrbioServingProvider::Phala), policy::trust_scope_for(OrbioServingProvider::Near), policy::trust_scope_for(OrbioServingProvider::OrbioPrivate));
+        assert_eq!((phala.upstream_evidence.as_str(), near.upstream_evidence.as_str()), ("attested-gateway-assertion", "model-enclave-signature"));
+        assert!(orbio.compose_pinned && !near.compose_pinned && !phala.key_custody_appraised && !near.key_custody_appraised && !orbio.key_custody_appraised);
 
-        // Tampered or mismatched evidence fails closed.
-        let bad = json!({"evidence": {"provider": "phala", "attestationChecks": ["ok"]}});
-        assert!(matches!(
-            policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Near, "m", &bad),
-            Err(OrbioError::VerificationFailed(_))
-        ));
-        let empty = json!({"evidence": {"provider": "near", "attestationChecks": []}});
-        assert!(matches!(
-            policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Near, "m", &empty),
-            Err(OrbioError::VerificationFailed(_))
-        ));
-
-        // Real @orbiodotso/incognito SDK object shapes (Phala TranscriptLine & NEAR NearCheck) MUST parse.
-        let phala_sdk = json!({
-            "receiptId": "rcpt_phala_1",
-            "model": "deepseek/deepseek-v3.2",
-            "usage": {"promptTokens": 120, "completionTokens": 45},
-            "evidence": {
-                "provider": "phala",
-                "attestationChecks": [
-                    {"id": "id-1", "section": "9.1(1)", "title": "Hardware quote", "status": "pass", "detail": "Intel TDX verified"},
-                    {"id": "id-5", "section": "9.1(5)", "title": "Key custody", "status": "skip", "reason": "not appraised"}
-                ],
-                "receiptChecks": [
-                    {"id": "receipt-1", "section": "9.3(1)", "title": "Receipt signature", "status": "pass"}
-                ],
-                "scope": {"upstreamEvidence": "attested-gateway-assertion", "composePinned": false, "keyCustodyAppraised": false}
-            }
-        });
+        let phala_sdk = json!({"receiptId": "rcpt_phala_1", "model": "deepseek/deepseek-v3.2", "usage": {"promptTokens": 120, "completionTokens": 45}, "evidence": {"provider": "phala", "attestationChecks": [{"id": "id-1", "section": "9.1(1)", "title": "Hardware quote", "status": "pass", "detail": "Intel TDX verified"}, {"id": "id-5", "section": "9.1(5)", "title": "Key custody", "status": "skip", "reason": "not appraised"}], "receiptChecks": [{"id": "receipt-1", "section": "9.3(1)", "title": "Receipt signature", "status": "pass"}], "scope": {"upstreamEvidence": "attested-gateway-assertion", "composePinned": false, "keyCustodyAppraised": false}}});
         let phala_rcpt = policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Phala, "deepseek/deepseek-v3.2", &phala_sdk).unwrap();
-        assert_eq!(phala_rcpt.attestation_checks.len(), 2);
-        assert_eq!(phala_rcpt.receipt_checks.len(), 1);
-        assert!(!phala_rcpt.scope.key_custody_appraised);
+        assert_eq!((phala_rcpt.attestation_checks.len(), phala_rcpt.receipt_checks.len(), phala_rcpt.scope.key_custody_appraised), (2, 1, false));
 
-        let near_sdk = json!({
-            "receiptId": "rcpt_near_1",
-            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "evidence": {
-                "provider": "near",
-                "attestationChecks": [
-                    {"id": "tdx_quote", "status": "pass", "detail": "UpToDate"},
-                    {"id": "nvidia_gpu", "status": "pass"}
-                ],
-                "receiptChecks": [
-                    {"id": "sig", "status": "pass"}
-                ],
-                "scope": {"upstreamEvidence": "model-enclave-signature", "composePinned": false, "keyCustodyAppraised": false}
-            }
-        });
-        let near_rcpt = policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Near, "deepseek-ai/DeepSeek-V4.1-Flash-1017", &near_sdk).unwrap();
-        assert_eq!(near_rcpt.attestation_checks.len(), 2);
+        let near_sdk = json!({"receiptId": "rcpt_near_1", "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "evidence": {"provider": "near", "attestationChecks": [{"id": "tdx_quote", "status": "pass", "detail": "UpToDate"}, {"id": "nvidia_gpu", "status": "pass"}], "receiptChecks": [{"id": "sig", "status": "pass"}], "scope": {"upstreamEvidence": "model-enclave-signature", "composePinned": false, "keyCustodyAppraised": false}}});
+        assert_eq!(policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Near, "deepseek-ai/DeepSeek-V4.1-Flash-1017", &near_sdk).unwrap().attestation_checks.len(), 2);
 
-        // Any check object with status: "fail" MUST fail closed.
-        let near_fail = json!({
-            "evidence": {
-                "provider": "near",
-                "attestationChecks": [
-                    {"id": "tdx_quote", "status": "pass"},
-                    {"id": "nvidia_gpu", "status": "fail", "detail": "expired nonce"}
-                ]
-            }
-        });
-        assert!(matches!(
-            policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Near, "m", &near_fail),
-            Err(OrbioError::VerificationFailed(_))
-        ));
+        for bad_ev in [
+            json!({"evidence": {"provider": "phala", "attestationChecks": ["ok"]}}),
+            json!({"evidence": {"provider": "near", "attestationChecks": []}}),
+            json!({"evidence": {"provider": "near", "attestationChecks": [{"id": "tdx_quote", "status": "pass"}, {"id": "nvidia_gpu", "status": "fail", "detail": "expired nonce"}]}}),
+            json!({"evidence": {"provider": "near", "attestationChecks": ["FAIL: compose mismatch"], "receiptChecks": ["ok"]}}),
+            json!({"evidence": {"provider": "near", "attestationChecks": [{"id": "x"}], "receiptChecks": [{"id": "r", "status": "pass"}]}}),
+            json!({"evidence": {"provider": "near", "attestationChecks": [{"id": "x", "status": "pass"}]}}),
+        ] {
+            assert!(matches!(policy::verify_worker_evidence_payload(Uuid::new_v4(), OrbioServingProvider::Near, "m", &bad_ev), Err(OrbioError::VerificationFailed(_))));
+        }
     }
 
     #[tokio::test]
     async fn broker_partitions_bearer_strictly_to_orbio_api_and_strips_on_collateral() {
-        let seen_api_auth = Arc::new(Mutex::new(Option::<String>::None));
-        let seen_col_auth = Arc::new(Mutex::new(Option::<String>::None));
+        let (seen_api_auth, seen_col_auth) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let (api_ref, col_ref) = (seen_api_auth.clone(), seen_col_auth.clone());
+        let api_base = spawn_router(Router::new().route("/api/v1/incognito/models", get(move |h: HeaderMap| {
+            *api_ref.lock().unwrap() = h.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+            async { r#"{"data":[{"id":"deepseek/deepseek-v3.2","provider":"phala"}]}"# }
+        }))).await;
+        let col_base = spawn_router(Router::new().route("/sgx/certification/v4/tcb", get(move |h: HeaderMap| {
+            *col_ref.lock().unwrap() = h.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+            async { "{}" }
+        }))).await;
 
-        let api_auth_ref = seen_api_auth.clone();
-        let api_app = Router::new().route(
-            "/api/v1/incognito/models",
-            get(move |headers: HeaderMap| {
-                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
-                *api_auth_ref.lock().unwrap() = auth;
-                async { r#"{"data":[{"id":"deepseek/deepseek-v3.2","provider":"phala"}]}"# }
-            }),
-        );
-        let col_auth_ref = seen_col_auth.clone();
-        let col_app = Router::new().route(
-            "/sgx/certification/v4/tcb",
-            get(move |headers: HeaderMap| {
-                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
-                *col_auth_ref.lock().unwrap() = auth;
-                async { "{}" }
-            }),
-        );
+        let broker = OrbioNetworkBroker::with_test_origins(Some(api_base.clone()), Some(col_base.clone()));
+        let req_api = WorkerHttpRequest { method: "GET".into(), url: format!("{api_base}/api/v1/incognito/models"), headers: BTreeMap::new(), body_base64: None };
+        for prof in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud] {
+            assert!(matches!(broker.execute_worker_request(prof, &req_api, Some("tok-123"), false).await, Err(OrbioError::ProfileBlocked(_))));
+        }
+        assert!(matches!(broker.execute_worker_request(SecurityProfile::PrivateCloud, &req_api, Some("tok-123"), true).await, Err(OrbioError::TorNotQualified(_))));
 
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_addr = api_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(api_listener, api_app).await.unwrap(); });
-
-        let col_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let col_addr = col_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(col_listener, col_app).await.unwrap(); });
-
-        let broker = OrbioNetworkBroker::with_test_origins(
-            Some(format!("http://{api_addr}")),
-            Some(format!("http://{col_addr}")),
-        );
-
-        // LocalOnly and AnonCloud MUST block every broker call.
-        let req_api = WorkerHttpRequest {
-            method: "GET".into(),
-            url: format!("http://{api_addr}/api/v1/incognito/models"),
-            headers: BTreeMap::new(),
-            body_base64: None,
-        };
-        assert!(matches!(
-            broker.execute_worker_request(SecurityProfile::LocalOnly, &req_api, Some("tok-123"), false).await,
-            Err(OrbioError::ProfileBlocked(_))
-        ));
-        assert!(matches!(
-            broker.execute_worker_request(SecurityProfile::AnonCloud, &req_api, Some("tok-123"), false).await,
-            Err(OrbioError::ProfileBlocked(_))
-        ));
-
-        // Tor requested without configured proxy MUST fail closed.
-        assert!(matches!(
-            broker.execute_worker_request(SecurityProfile::PrivateCloud, &req_api, Some("tok-123"), true).await,
-            Err(OrbioError::TorNotQualified(_))
-        ));
-
-        // PrivateCloud injects Bearer on OrbioApi...
-        let resp = broker
-            .execute_worker_request(SecurityProfile::PrivateCloud, &req_api, Some("tok-123"), false)
-            .await
-            .unwrap();
-        assert_eq!(resp.status, 200);
+        assert_eq!(broker.execute_worker_request(SecurityProfile::PrivateCloud, &req_api, Some("tok-123"), false).await.unwrap().status, 200);
         assert_eq!(seen_api_auth.lock().unwrap().as_deref(), Some("Bearer tok-123"));
 
-        // ...and STRIPS Authorization even if the worker tried to pass one on AttestationCollateral!
-        let mut hostile_headers = BTreeMap::new();
-        hostile_headers.insert("authorization".into(), "Bearer leaked-attempt".into());
-        let req_col = WorkerHttpRequest {
-            method: "GET".into(),
-            url: format!("http://{col_addr}/sgx/certification/v4/tcb"),
-            headers: hostile_headers,
-            body_base64: None,
-        };
-        let col_resp = broker
-            .execute_worker_request(SecurityProfile::PrivateCloud, &req_col, Some("tok-123"), false)
-            .await
-            .unwrap();
-        assert_eq!(col_resp.status, 200);
+        let req_col = WorkerHttpRequest { method: "GET".into(), url: format!("{col_base}/sgx/certification/v4/tcb"), headers: BTreeMap::from([("authorization".into(), "Bearer leaked-attempt".into())]), body_base64: None };
+        assert_eq!(broker.execute_worker_request(SecurityProfile::PrivateCloud, &req_col, Some("tok-123"), false).await.unwrap().status, 200);
         assert_eq!(*seen_col_auth.lock().unwrap(), None, "Bearer MUST NEVER reach collateral hosts");
 
-        // Unallowlisted external host MUST fail closed.
-        let evil = WorkerHttpRequest {
-            method: "GET".into(),
-            url: "https://evil.example/steal".into(),
-            headers: BTreeMap::new(),
-            body_base64: None,
-        };
-        assert!(matches!(
-            broker.execute_worker_request(SecurityProfile::PrivateCloud, &evil, Some("tok-123"), false).await,
-            Err(OrbioError::BrokerBlocked(_))
-        ));
+        let evil = WorkerHttpRequest { method: "GET".into(), url: "https://evil.example/steal".into(), headers: BTreeMap::new(), body_base64: None };
+        assert!(matches!(broker.execute_worker_request(SecurityProfile::PrivateCloud, &evil, Some("tok-123"), false).await, Err(OrbioError::BrokerBlocked(_))));
     }
 
     #[tokio::test]
     async fn oauth_single_refresh_authority_prevents_replay_and_recovers_safely() {
         #[derive(Clone)]
-        struct MockState {
-            refresh_calls: Arc<AtomicUsize>,
-            fail_next_refresh: Arc<Mutex<bool>>,
-        }
-        let st = MockState {
-            refresh_calls: Arc::new(AtomicUsize::new(0)),
-            fail_next_refresh: Arc::new(Mutex::new(false)),
-        };
-
+        struct MockState { refresh_calls: Arc<AtomicUsize>, fail_next_refresh: Arc<Mutex<bool>> }
+        let st = MockState { refresh_calls: Arc::new(AtomicUsize::new(0)), fail_next_refresh: Arc::new(Mutex::new(false)) };
         let app = Router::new()
-            .route(
-                "/api/oauth/token",
-                post(|State(s): State<MockState>, body: String| async move {
-                    if body.contains("grant_type=authorization_code") {
-                        return (
-                            axum::http::StatusCode::OK,
-                            axum::Json(json!({
-                                "access_token": "acc_v1",
-                                "refresh_token": "ref_v1",
-                                "expires_in": 60,
-                                "scope": "balance inference tools infra"
-                            })),
-                        );
-                    }
-                    let n = s.refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    if *s.fail_next_refresh.lock().unwrap() {
-                        return (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            axum::Json(json!({"error": "server_error"})),
-                        );
-                    }
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(json!({
-                            "access_token": format!("acc_v{}", n + 1),
-                            "refresh_token": format!("ref_v{}", n + 1),
-                            "expires_in": 3600,
-                            "scope": "balance inference tools infra"
-                        })),
-                    )
-                }),
-            )
-            .route(
-                "/api/v1/key",
-                get(|| async {
-                    axum::Json(json!({
-                        "balance_usd": 14.50,
-                        "usage_usd": 1.25,
-                        "app": { "fee_bps": 50 },
-                        "scopes": ["balance", "inference", "tools", "infra"]
-                    }))
-                }),
-            )
+            .route("/api/oauth/token", post(|State(s): State<MockState>, body: String| async move {
+                if body.contains("grant_type=authorization_code") {
+                    return (axum::http::StatusCode::OK, axum::Json(json!({"access_token": "acc_v1", "refresh_token": "ref_v1", "expires_in": 60, "scope": "balance inference tools infra"})));
+                }
+                let n = s.refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if *s.fail_next_refresh.lock().unwrap() {
+                    return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": "server_error"})));
+                }
+                (axum::http::StatusCode::OK, axum::Json(json!({"access_token": format!("acc_v{}", n + 1), "refresh_token": format!("ref_v{}", n + 1), "expires_in": 3600, "scope": "balance inference tools infra"})))
+            }))
+            .route("/api/v1/key", get(|| async { axum::Json(json!({"balance_usd": 14.50, "usage_usd": 1.25, "app": { "fee_bps": 50 }, "scopes": ["balance", "inference", "tools", "infra"]})) }))
             .route("/api/oauth/revoke", post(|| async { axum::http::StatusCode::OK }))
             .with_state(st.clone());
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-
+        let base = spawn_router(app).await;
         let dir = tempfile::tempdir().unwrap();
-        let base = format!("http://{addr}");
-        let oauth = Arc::new(OrbioOAuthManager::with_endpoints(
-            dir.path().to_path_buf(),
-            base.clone(),
-            format!("{base}/api/v1"),
-        ));
+        let oauth = Arc::new(OrbioOAuthManager::with_endpoints(dir.path().to_path_buf(), base.clone(), format!("{base}/api/v1")));
         let now = Utc::now();
 
-        // Restricted profile blocks start_oauth.
-        assert!(matches!(
-            oauth.start_oauth(SecurityProfile::LocalOnly, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await,
-            Err(OrbioError::ProfileBlocked(_))
-        ));
-        // Unregistered redirect URI rejected.
-        assert!(matches!(
-            oauth.start_oauth(SecurityProfile::PrivateCloud, "https://evil.example/cb", &[], now).await,
-            Err(OrbioError::OAuthFailed(_))
-        ));
+        assert!(matches!(oauth.start_oauth(SecurityProfile::LocalOnly, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await, Err(OrbioError::ProfileBlocked(_))));
+        assert!(matches!(oauth.start_oauth(SecurityProfile::PrivateCloud, "https://evil.example/cb", &[], now).await, Err(OrbioError::OAuthFailed(_))));
 
-        let pending = oauth
-            .start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now)
-            .await
-            .unwrap();
-        // Wrong iss rejected; missing iss ALSO rejected per RFC 9207.
-        assert!(matches!(
-            oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", None, false, now).await,
-            Err(OrbioError::OAuthFailed(_))
-        ));
-        assert!(matches!(
-            oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", Some("https://evil.orbio.so"), false, now).await,
-            Err(OrbioError::OAuthFailed(_))
-        ));
-        // Tor requested without configured proxy MUST fail closed without consuming pending challenge.
-        assert!(matches!(
-            oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", Some(&base), true, now).await,
-            Err(OrbioError::TorNotQualified(_))
-        ));
+        let pending = oauth.start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await.unwrap();
+        assert!(matches!(oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", None, false, now).await, Err(OrbioError::OAuthFailed(_))));
+        assert!(matches!(oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", Some("https://evil.orbio.so"), false, now).await, Err(OrbioError::OAuthFailed(_))));
+        assert!(matches!(oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", Some(&base), true, now).await, Err(OrbioError::TorNotQualified(_))));
 
-        // Re-start because Tor check occurred after consuming single-use pending challenge.
-        let pending = oauth
-            .start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now)
-            .await
-            .unwrap();
-        let status = oauth
-            .complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "code1", Some(&base), false, now)
-            .await
-            .unwrap();
+        let status = connect_oauth(&oauth, "code1", &base, now).await;
         assert_eq!(status.state, super::super::OrbioConnectionState::Connected);
         assert_eq!(status.key_info.as_ref().and_then(|k| k.app_fee_bps), Some(50));
 
-        // Two concurrent callers requesting expired token (even via two separate manager handles
-        // pointing at the same data_dir) MUST serialize to exactly ONE refresh call!
         let later = now + chrono::Duration::seconds(120);
-        let o1 = oauth.clone();
-        let o2 = Arc::new(OrbioOAuthManager::with_endpoints(
-            dir.path().to_path_buf(),
-            base.clone(),
-            format!("{base}/api/v1"),
-        ));
-        let (t1, t2) = tokio::join!(
-            o1.access_token(SecurityProfile::PrivateCloud, false, later),
-            o2.access_token(SecurityProfile::PrivateCloud, false, later),
-        );
-        assert_eq!(t1.unwrap().as_str(), "acc_v2");
-        assert_eq!(t2.unwrap().as_str(), "acc_v2");
-        assert_eq!(st.refresh_calls.load(Ordering::SeqCst), 1, "concurrent refresh must execute exactly once");
+        let o2 = Arc::new(OrbioOAuthManager::with_endpoints(dir.path().to_path_buf(), base.clone(), format!("{base}/api/v1")));
+        let (t1, t2) = tokio::join!(oauth.access_token(SecurityProfile::PrivateCloud, false, later), o2.access_token(SecurityProfile::PrivateCloud, false, later));
+        assert_eq!((t1.unwrap().as_str(), t2.unwrap().as_str(), st.refresh_calls.load(Ordering::SeqCst)), ("acc_v2", "acc_v2", 1));
 
-        // Requesting expired token with via_tor=true and no Tor proxy fails closed BEFORE marking uncertain.
         let much_later = later + chrono::Duration::seconds(4000);
-        assert!(matches!(
-            oauth.access_token(SecurityProfile::PrivateCloud, true, much_later).await,
-            Err(OrbioError::TorNotQualified(_))
-        ));
+        assert!(matches!(oauth.access_token(SecurityProfile::PrivateCloud, true, much_later).await, Err(OrbioError::TorNotQualified(_))));
         assert_eq!(oauth.status(SecurityProfile::PrivateCloud).state, super::super::OrbioConnectionState::Connected);
 
-        // Failed/uncertain refresh transitions to RefreshUncertain and blocks subsequent replays!
         *st.fail_next_refresh.lock().unwrap() = true;
-        assert!(matches!(
-            oauth.access_token(SecurityProfile::PrivateCloud, false, much_later).await,
-            Err(OrbioError::RefreshUncertain(_))
-        ));
+        assert!(matches!(oauth.access_token(SecurityProfile::PrivateCloud, false, much_later).await, Err(OrbioError::RefreshUncertain(_))));
         let calls_after_fail = st.refresh_calls.load(Ordering::SeqCst);
-        // Subsequent call MUST NOT hit /api/oauth/token again while RefreshUncertain!
-        assert!(matches!(
-            oauth.access_token(SecurityProfile::PrivateCloud, false, much_later).await,
-            Err(OrbioError::RefreshUncertain(_))
-        ));
+        assert!(matches!(oauth.access_token(SecurityProfile::PrivateCloud, false, much_later).await, Err(OrbioError::RefreshUncertain(_))));
         assert_eq!(st.refresh_calls.load(Ordering::SeqCst), calls_after_fail);
 
-        // Offline local disconnect works even under LocalOnly.
         oauth.disconnect_local().await.unwrap();
         assert_eq!(oauth.status(SecurityProfile::LocalOnly).state, super::super::OrbioConnectionState::Disconnected);
     }
@@ -1195,497 +969,180 @@ mod tests {
     #[tokio::test]
     async fn broker_allows_aci_receipts_and_query_encoded_slashes_but_blocks_path_traversal() {
         use super::super::broker::{OrbioBrokerClass, classify_url};
-
-        // Phala ACI receipt & session endpoints MUST be allowlisted on api.orbio.so.
-        let (_, cls1) = classify_url("https://api.orbio.so/api/v1/aci/receipts/rcpt_123", None, None).unwrap();
-        assert_eq!(cls1, OrbioBrokerClass::OrbioApi);
-        let (_, cls2) = classify_url("https://api.orbio.so/api/v1/aci/sessions/sess_456", None, None).unwrap();
-        assert_eq!(cls2, OrbioBrokerClass::OrbioApi);
-
-        // NEAR & Orbio-Private attestation URLs carry `%2F` in query params (`?model=org%2Fname`).
-        let (_, cls3) = classify_url(
-            "https://cloud-api.near.ai/v1/attestation/report?model=deepseek-ai%2FDeepSeek-V4.1-Flash-1017&nonce=abc",
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(cls3, OrbioBrokerClass::AttestationCollateral);
-        let (_, cls4) = classify_url(
-            "https://api.orbio.so/api/v1/incognito/orbio/attestation?model=orbio%2Fdeepseek-v4.1-flash-uncensored&nonce=abc",
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(cls4, OrbioBrokerClass::OrbioApi);
-
-        // Traversal sequences in the PATH component MUST remain blocked.
-        assert!(classify_url("https://api.orbio.so/api/v1/incognito/..%2Fadmin", None, None).is_err());
-        assert!(classify_url("https://api.orbio.so/api/v1/%2e%2e/secret", None, None).is_err());
-        assert!(classify_url("https://api.orbio.so/api/v1/incognito/foo%2fbar", None, None).is_err());
+        for (url, expected) in [
+            ("https://api.orbio.so/api/v1/aci/receipts/rcpt_123", OrbioBrokerClass::OrbioApi),
+            ("https://api.orbio.so/api/v1/aci/sessions/sess_456", OrbioBrokerClass::OrbioApi),
+            ("https://cloud-api.near.ai/v1/attestation/report?model=deepseek-ai%2FDeepSeek-V4.1-Flash-1017&nonce=abc", OrbioBrokerClass::AttestationCollateral),
+            ("https://api.orbio.so/api/v1/incognito/orbio/attestation?model=orbio%2Fdeepseek-v4.1-flash-uncensored&nonce=abc", OrbioBrokerClass::OrbioApi),
+        ] {
+            assert_eq!(classify_url(url, None, None).unwrap().1, expected);
+        }
+        for bad in ["https://api.orbio.so/api/v1/incognito/..%2Fadmin", "https://api.orbio.so/api/v1/%2e%2e/secret", "https://api.orbio.so/api/v1/incognito/foo%2fbar"] {
+            assert!(classify_url(bad, None, None).is_err());
+        }
     }
 
     #[test]
     fn model_pricing_context_qualification_and_runtime_pack_discovery_match_live_schemas() {
-        // Live /api/v1/incognito/models sample: per-token USD strings & `context` field.
-        let inc_json = br#"{"data":[
-            {"id":"phala/deepseek-v4.1-flash-1017-uncensored","provider":"phala","context":1048576,"maxOutput":262144,"pricing":{"prompt":"0.0000003","completion":"0.0000012"}},
-            {"id":"orbio/deepseek-v4.1-flash-uncensored","provider":"orbio-private","context":262144,"maxOutput":24576,"pricing":{"prompt":"0.00000027","completion":"0.0000011"}}
-        ]}"#;
-        let inc = parse_incognito_models(inc_json).unwrap();
-        assert_eq!(inc.len(), 2);
-        assert_eq!(inc[0].context_length, Some(1_048_576));
-        assert!((inc[0].input_usd_per_mtok.unwrap() - 0.30).abs() < 1e-6);
-        assert!((inc[0].output_usd_per_mtok.unwrap() - 1.20).abs() < 1e-6);
-        assert_eq!(
-            super::super::qualified_incognito_model_id(inc[0].provider, &inc[0].id),
-            "phala/deepseek-v4.1-flash-1017-uncensored"
-        );
-        assert_eq!(
-            super::super::split_incognito_model_id("phala/deepseek-v4.1-flash-1017-uncensored"),
-            (OrbioServingProvider::Phala, "phala/deepseek-v4.1-flash-1017-uncensored".into())
-        );
-        assert_eq!(
-            super::super::split_incognito_model_id("orbio-private/orbio/deepseek-v4.1-flash-uncensored"),
-            (OrbioServingProvider::OrbioPrivate, "orbio/deepseek-v4.1-flash-uncensored".into())
-        );
+        let inc = parse_incognito_models(br#"{"data":[{"id":"phala/deepseek-v4.1-flash-1017-uncensored","provider":"phala","context":1048576,"maxOutput":262144,"pricing":{"prompt":"0.0000003","completion":"0.0000012"}},{"id":"orbio/deepseek-v4.1-flash-uncensored","provider":"orbio-private","context":262144,"maxOutput":24576,"pricing":{"prompt":"0.00000027","completion":"0.0000011"}}]}"#).unwrap();
+        assert_eq!((inc.len(), inc[0].context_length), (2, Some(1_048_576)));
+        assert!((inc[0].input_usd_per_mtok.unwrap() - 0.30).abs() < 1e-6 && (inc[0].output_usd_per_mtok.unwrap() - 1.20).abs() < 1e-6);
+        assert_eq!(super::super::qualified_incognito_model_id(inc[0].provider, &inc[0].id), "phala/deepseek-v4.1-flash-1017-uncensored");
+        assert_eq!(super::super::split_incognito_model_id("phala/deepseek-v4.1-flash-1017-uncensored"), (OrbioServingProvider::Phala, "phala/deepseek-v4.1-flash-1017-uncensored".into()));
+        assert_eq!(super::super::split_incognito_model_id("orbio-private/orbio/deepseek-v4.1-flash-uncensored"), (OrbioServingProvider::OrbioPrivate, "orbio/deepseek-v4.1-flash-uncensored".into()));
 
-        // Live /api/v1/models sample: per-token USD string `"0.00000013"` -> $0.13 / Mtok.
-        let gw_json = br#"{"data":[{"id":"deepseek/deepseek-v3.2","context_length":163840,"pricing":{"prompt":"0.00000013","completion":"0.0000005"}}]}"#;
-        let gw = parse_gateway_models(gw_json).unwrap();
-        assert!((gw[0].input_usd_per_mtok.unwrap() - 0.13).abs() < 1e-6);
-        assert!((gw[0].output_usd_per_mtok.unwrap() - 0.50).abs() < 1e-6);
+        let gw = parse_gateway_models(br#"{"data":[{"id":"deepseek/deepseek-v3.2","context_length":163840,"pricing":{"prompt":"0.00000013","completion":"0.0000005"}}]}"#).unwrap();
+        assert!((gw[0].input_usd_per_mtok.unwrap() - 0.13).abs() < 1e-6 && (gw[0].output_usd_per_mtok.unwrap() - 0.50).abs() < 1e-6);
 
-        // Live /api/v1/tools sample: `price.credit_per_unit` + `social.accounts` scope.
-        let tools_json = br#"{"object":"list","data":[
-            {"name":"social.accounts","description":"List accounts","price":{"credit_per_unit":"0.000000"}},
-            {"name":"social.instagram","description":"IG","price":{"credit_per_unit":"0.002530","credit_to_start":"0.006600"}}
-        ]}"#;
-        let parsed_tools = tools::parse_tools_list(tools_json).unwrap();
-        assert!(parsed_tools[0].requires_social_scope && !parsed_tools[0].requires_publish_consent);
-        assert_eq!(parsed_tools[1].estimated_cost_micro_usd, Some(9_130));
+        let parsed_tools = tools::parse_tools_list(br#"{"object":"list","data":[{"name":"social.accounts","description":"List accounts","price":{"credit_per_unit":"0.000000"}},{"name":"social.instagram","description":"IG","price":{"credit_per_unit":"0.002530","credit_to_start":"0.006600"}}]}"#).unwrap();
+        assert!(parsed_tools[0].requires_social_scope && !parsed_tools[0].requires_publish_consent && parsed_tools[1].estimated_cost_micro_usd == Some(9_130));
 
-        // Live /api/v1/infra/tools sample: camelCase `inputSchema`, `permission`, singular `resource.list`.
-        let infra_json = br#"{"version":1,"tools":[
-            {"name":"resource.list","description":"List","permission":"infra.read","inputSchema":{"type":"object","required":[]}},
-            {"name":"workspace.create","description":"Create","permission":"workspace.manage","inputSchema":{"type":"object","required":["idempotency_key","max_cost","name"]}}
-        ]}"#;
-        let parsed_infra = infra::parse_infra_tools(infra_json).unwrap();
-        assert!(!parsed_infra[0].mutates_remote_state);
-        assert!(parsed_infra[0].input_schema.is_some());
-        assert!(parsed_infra[1].mutates_remote_state);
+        let parsed_infra = infra::parse_infra_tools(br#"{"version":1,"tools":[{"name":"resource.list","description":"List","permission":"infra.read","inputSchema":{"type":"object","required":[]}},{"name":"workspace.create","description":"Create","permission":"workspace.manage","inputSchema":{"type":"object","required":["idempotency_key","max_cost","name"]}}]}"#).unwrap();
+        assert!(!parsed_infra[0].mutates_remote_state && parsed_infra[0].input_schema.is_some() && parsed_infra[1].mutates_remote_state);
 
-        // Packaged RuntimePack layout (`runtime-packs/orbio_incognito/...`) is discovered cleanly.
         let tmp = tempfile::tempdir().unwrap();
-        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
-        let node_path = tmp.path().join("runtime-packs/orbio_incognito").join(node_name);
+        let node_path = tmp.path().join("runtime-packs/orbio_incognito").join(if cfg!(windows) { "node.exe" } else { "node" });
         let script_path = tmp.path().join("runtime-packs/orbio_incognito/worker/src/worker.mjs");
         fs::create_dir_all(script_path.parent().unwrap()).unwrap();
         fs::write(&node_path, b"bin").unwrap();
         fs::write(&script_path, b"// worker").unwrap();
         let (found_node, found_script) = locate_incognito_worker(tmp.path());
-        assert_eq!(found_node.as_deref(), Some(node_path.as_path()));
-        assert_eq!(found_script.as_deref(), Some(script_path.as_path()));
+        assert_eq!((found_node.as_deref(), found_script.as_deref()), (Some(node_path.as_path()), Some(script_path.as_path())));
     }
 
     #[tokio::test]
     async fn oauth_revoked_missing_refresh_token_and_loopback_favicon_skip() {
-        let app = Router::new()
-            .route(
-                "/api/oauth/token",
-                post(|body: String| async move {
-                    if body.contains("grant_type=authorization_code") {
-                        let ref_tok = if body.contains("code=c_rev") { "ref_revoked" } else { "ref_1" };
-                        return (
-                            axum::http::StatusCode::OK,
-                            axum::Json(json!({
-                                "access_token": "acc_1",
-                                "refresh_token": ref_tok,
-                                "expires_in": 60,
-                                "scope": "balance inference tools social infra"
-                            })),
-                        );
-                    }
-                    if body.contains("refresh_token=ref_1") {
-                        // Omit refresh_token -> MUST fail closed instead of retaining consumed token.
-                        return (
-                            axum::http::StatusCode::OK,
-                            axum::Json(json!({ "access_token": "acc_2", "expires_in": 3600 })),
-                        );
-                    }
-                    (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(json!({ "error": "invalid_grant", "error_description": "revoked" })),
-                    )
-                }),
-            )
+        let base = spawn_router(Router::new()
+            .route("/api/oauth/token", post(|body: String| async move {
+                if body.contains("grant_type=authorization_code") {
+                    let ref_tok = if body.contains("code=c_rev") { "ref_revoked" } else { "ref_1" };
+                    return (axum::http::StatusCode::OK, axum::Json(json!({"access_token": "acc_1", "refresh_token": ref_tok, "expires_in": 60, "scope": "balance inference tools social infra"})));
+                }
+                if body.contains("refresh_token=ref_1") {
+                    return (axum::http::StatusCode::OK, axum::Json(json!({ "access_token": "acc_2", "expires_in": 3600 })));
+                }
+                (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "revoked" })))
+            }))
             .route("/api/v1/key", get(|| async { axum::Json(json!({"balance_usd": 5.0})) }))
-            .route("/api/oauth/revoke", post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            .route("/api/oauth/revoke", post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }))
+        ).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let base = format!("http://{addr}");
         let oauth = OrbioOAuthManager::with_endpoints(dir.path().to_path_buf(), base.clone(), format!("{base}/api/v1"));
         let now = Utc::now();
-
-        let p = oauth.start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await.unwrap();
-        oauth.complete_oauth(SecurityProfile::PrivateCloud, &p.state, "c1", Some(&base), false, now).await.unwrap();
-
-        // Omitted replacement refresh_token MUST trigger RefreshUncertain.
         let later = now + chrono::Duration::seconds(120);
-        assert!(matches!(
-            oauth.access_token(SecurityProfile::PrivateCloud, false, later).await,
-            Err(OrbioError::RefreshUncertain(_))
-        ));
 
-        // HTTP 400 invalid_grant MUST transition to OrbioConnectionState::Revoked.
-        let p_rev = oauth.start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await.unwrap();
-        oauth.complete_oauth(SecurityProfile::PrivateCloud, &p_rev.state, "c_rev", Some(&base), false, now).await.unwrap();
-        assert!(matches!(
-            oauth.access_token(SecurityProfile::PrivateCloud, false, later).await,
-            Err(OrbioError::OAuthFailed(_))
-        ));
+        connect_oauth(&oauth, "c1", &base, now).await;
+        assert!(matches!(oauth.access_token(SecurityProfile::PrivateCloud, false, later).await, Err(OrbioError::RefreshUncertain(_))));
+
+        connect_oauth(&oauth, "c_rev", &base, now).await;
+        assert!(matches!(oauth.access_token(SecurityProfile::PrivateCloud, false, later).await, Err(OrbioError::OAuthFailed(_))));
         assert_eq!(oauth.status(SecurityProfile::PrivateCloud).state, super::super::OrbioConnectionState::Revoked);
 
-        // Shared service authority MUST remain identical across Tor proxy toggles.
         let svc_a = OrbioService::shared(dir.path().to_path_buf());
         svc_a.set_tor_socks_proxy(Some("socks5h://127.0.0.1:9050".into()));
         let svc_b = OrbioService::shared(dir.path().to_path_buf());
-        assert!(Arc::ptr_eq(&svc_a, &svc_b));
-        assert!(svc_b.broker().tor_qualified());
+        assert!(Arc::ptr_eq(&svc_a, &svc_b) && svc_b.broker().tor_qualified());
         svc_b.set_tor_socks_proxy(None);
         assert!(!svc_a.broker().tor_qualified());
 
-        // Reconnect and test HTTP 500 on revoke_upstream -> returns Ok(false) (NOT Ok(true)) & wipes local file.
-        let p2 = oauth.start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await.unwrap();
-        oauth.complete_oauth(SecurityProfile::PrivateCloud, &p2.state, "c2", Some(&base), false, now).await.unwrap();
-        let revoked_ok = oauth.revoke_upstream(SecurityProfile::PrivateCloud, false).await.unwrap();
-        assert!(!revoked_ok, "HTTP 500 from /api/oauth/revoke must report false");
+        connect_oauth(&oauth, "c2", &base, now).await;
+        assert!(!oauth.revoke_upstream(SecurityProfile::PrivateCloud, false).await.unwrap(), "HTTP 500 from /api/oauth/revoke must report false");
         assert_eq!(oauth.status(SecurityProfile::PrivateCloud).state, super::super::OrbioConnectionState::Disconnected);
 
-        // Loopback callback listener ignores /favicon.ico and delivers /oauth/orbio/callback.
         let cb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cb_addr = cb_listener.local_addr().unwrap();
-        let wait_task = tokio::spawn(async move {
-            OrbioOAuthManager::await_loopback_callback_on(cb_listener, std::time::Duration::from_secs(5)).await
-        });
+        let wait_task = tokio::spawn(async move { OrbioOAuthManager::await_loopback_callback_on(cb_listener, std::time::Duration::from_secs(5)).await });
         let client = reqwest::Client::new();
-        let fav = client.get(format!("http://{cb_addr}/favicon.ico")).send().await.unwrap();
-        assert_eq!(fav.status().as_u16(), 404);
-        let cb = client
-            .get(format!("http://{cb_addr}/oauth/orbio/callback?code=abc&state=st1&iss=https%3A%2F%2Fwww.orbio.so"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(cb.status().as_u16(), 200);
+        assert_eq!(client.get(format!("http://{cb_addr}/favicon.ico")).send().await.unwrap().status().as_u16(), 404);
+        assert_eq!(client.get(format!("http://{cb_addr}/oauth/orbio/callback?code=abc&state=st1&iss=https%3A%2F%2Fwww.orbio.so")).send().await.unwrap().status().as_u16(), 200);
         let (code, state, iss) = wait_task.await.unwrap().unwrap();
         assert_eq!((code.as_str(), state.as_str(), iss.as_deref()), ("abc", "st1", Some("https://www.orbio.so")));
     }
 
     #[tokio::test]
     async fn tools_and_infra_inject_body_max_cost_idempotency_key_and_settle_reported_cost() {
-        let seen_tool_body = Arc::new(Mutex::new(Option::<Value>::None));
-        let seen_infra_body = Arc::new(Mutex::new(Option::<Value>::None));
-        let tb = seen_tool_body.clone();
-        let ib = seen_infra_body.clone();
-
-        let app = Router::new()
-            .route(
-                "/api/oauth/token",
-                post(|| async {
-                    axum::Json(json!({
-                        "access_token": "acc_live",
-                        "refresh_token": "ref_live",
-                        "expires_in": 3600,
-                        "scope": "balance inference tools social infra"
-                    }))
-                }),
-            )
+        let (seen_tool_body, seen_infra_body) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let (tb, ib) = (seen_tool_body.clone(), seen_infra_body.clone());
+        let base = spawn_router(Router::new()
+            .route("/api/oauth/token", post(|| async { axum::Json(json!({"access_token": "acc_live", "refresh_token": "ref_live", "expires_in": 3600, "scope": "balance inference tools social infra"})) }))
             .route("/api/v1/key", get(|| async { axum::Json(json!({"balance_usd": 20.0})) }))
-            .route(
-                "/api/v1/tools/web.search",
-                post(move |axum::Json(body): axum::Json<Value>| {
-                    *tb.lock().unwrap() = Some(body);
-                    async { axum::Json(json!({"result": {"hits": 3}, "charged_credits": "0.004200"})) }
-                }),
-            )
-            .route(
-                "/api/v1/infra/tools/workspace.create",
-                post(move |axum::Json(body): axum::Json<Value>| {
-                    *ib.lock().unwrap() = Some(body);
-                    async { axum::Json(json!({"result": {"id": "ws_1"}, "cost_usd": "0.012500"})) }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            .route("/api/v1/tools/web.search", post(move |axum::Json(b): axum::Json<Value>| { *tb.lock().unwrap() = Some(b); async { axum::Json(json!({"result": {"hits": 3}, "charged_credits": "0.004200"})) } }))
+            .route("/api/v1/infra/tools/workspace.create", post(move |axum::Json(b): axum::Json<Value>| { *ib.lock().unwrap() = Some(b); async { axum::Json(json!({"result": {"id": "ws_1"}, "cost_usd": "0.012500"})) } }))
+        ).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let base = format!("http://{addr}");
         let api_base = format!("{base}/api/v1");
         let oauth = OrbioOAuthManager::with_endpoints(dir.path().to_path_buf(), base.clone(), api_base.clone());
-        let now = Utc::now();
-        let p = oauth.start_oauth(SecurityProfile::PrivateCloud, super::super::ORBIO_MAC_REDIRECT_URI, &[], now).await.unwrap();
-        oauth.complete_oauth(SecurityProfile::PrivateCloud, &p.state, "c", Some(&base), false, now).await.unwrap();
+        connect_oauth(&oauth, "c", &base, Utc::now()).await;
 
-        let broker = OrbioNetworkBroker::with_test_origins(Some(base.clone()), None);
-        let mut ledger = SpendLedger::in_memory();
-        let journal = Mutex::new(OperationJournal::in_memory());
-        let policy = SpendPolicy::enabled_defaults();
+        let broker = OrbioNetworkBroker::with_test_origins(Some(base), None);
+        let (mut ledger, journal, policy) = (SpendLedger::in_memory(), Mutex::new(OperationJournal::in_memory()), SpendPolicy::enabled_defaults());
 
-        let tool_res = tools::call_tool(
-            SecurityProfile::PrivateCloud,
-            &oauth,
-            &broker,
-            Some(&api_base),
-            &OrbioToolCallRequest {
-                tool_name: "web.search".into(),
-                arguments: json!({"query": "cloak"}),
-                publish_confirmed: false,
-                max_cost_micro_usd: Some(50_000),
-                idempotency_key: Some("idem-tool-1".into()),
-                via_tor: false,
-            },
-            &policy,
-            &mut ledger,
-        )
-        .await
-        .unwrap();
-        assert_eq!(tool_res.cost_status, CostStatus::Settled);
-        let tb_val = seen_tool_body.lock().unwrap().clone().unwrap();
-        assert_eq!(tb_val["max_cost"], json!("0.050000"));
+        let tool_res = tools::call_tool(SecurityProfile::PrivateCloud, &oauth, &broker, Some(&api_base), &tool_req("web.search", json!({"query": "cloak"}), Some(50_000), Some("idem-tool-1")), &policy, &mut ledger).await.unwrap();
+        assert_eq!((tool_res.cost_status, &seen_tool_body.lock().unwrap().as_ref().unwrap()["max_cost"]), (CostStatus::Settled, &json!("0.050000")));
 
-        let infra_res = infra::call_infra_tool(
-            SecurityProfile::PrivateCloud,
-            &oauth,
-            &broker,
-            Some(&api_base),
-            &OrbioInfraCallRequest {
-                tool_name: "workspace.create".into(),
-                arguments: json!({"name": "sbx"}),
-                idempotency_key: Some("idem-infra-1".into()),
-                max_cost_micro_usd: Some(250_000),
-                expiry_deletion_accepted: true,
-                non_abortable_accepted: true,
-                via_tor: false,
-            },
-            &journal,
-            &policy,
-            &mut ledger,
-        )
-        .await
-        .unwrap();
-        assert_eq!(infra_res.cost_status, CostStatus::Settled);
+        let infra_res = infra::call_infra_tool(SecurityProfile::PrivateCloud, &oauth, &broker, Some(&api_base), &infra_req("workspace.create", json!({"name": "sbx"}), Some(250_000), Some("idem-infra-1"), true), &journal, &policy, &mut ledger).await.unwrap();
         let ib_val = seen_infra_body.lock().unwrap().clone().unwrap();
-        assert_eq!(ib_val["idempotency_key"], json!("idem-infra-1"));
-        assert_eq!(ib_val["max_cost"], json!("0.250000"));
+        assert_eq!((infra_res.cost_status, &ib_val["idempotency_key"], &ib_val["max_cost"], ledger.snapshot(Utc::now()).spent_today_micro_usd), (CostStatus::Settled, &json!("idem-infra-1"), &json!("0.250000"), 16_700));
 
-        // Verify SpendLedger settled actual reported amounts (4_200 + 12_500 = 16_700), NOT 50_000 + 250_000!
-        let snap = ledger.snapshot(Utc::now());
-        assert_eq!(snap.spent_today_micro_usd, 16_700);
-
-        // Regression: body-supplied `max_cost` cannot bypass SpendPolicy per-call cap ($0.50 default).
-        let bypass_tool = tools::call_tool(
-            SecurityProfile::PrivateCloud,
-            &oauth,
-            &broker,
-            Some(&format!("{api_base}/api/v1")),
-            &OrbioToolCallRequest {
-                tool_name: "web.search".into(),
-                arguments: json!({"query": "cloak", "max_cost": "50.000000"}),
-                publish_confirmed: false,
-                max_cost_micro_usd: None,
-                idempotency_key: Some("idem-bypass-1".into()),
-                via_tor: false,
-            },
-            &policy,
-            &mut ledger,
-        )
-        .await;
+        let nested_api = format!("{api_base}/api/v1");
+        let bypass_tool = tools::call_tool(SecurityProfile::PrivateCloud, &oauth, &broker, Some(&nested_api), &tool_req("web.search", json!({"query": "cloak", "max_cost": "50.000000"}), None, Some("idem-bypass-1")), &policy, &mut ledger).await;
         assert!(matches!(bypass_tool, Err(OrbioError::BudgetRejected(_))), "body max_cost bypassed SpendPolicy: {bypass_tool:?}");
 
-        // Regression: non-object arguments and conflicting infra idempotency_key are rejected.
-        let bad_args = tools::call_tool(
-            SecurityProfile::PrivateCloud,
-            &oauth,
-            &broker,
-            Some(&format!("{api_base}/api/v1")),
-            &OrbioToolCallRequest {
-                tool_name: "web.search".into(),
-                arguments: json!(["not", "an", "object"]),
-                publish_confirmed: false,
-                max_cost_micro_usd: None,
-                idempotency_key: None,
-                via_tor: false,
-            },
-            &policy,
-            &mut ledger,
-        )
-        .await;
+        let bad_args = tools::call_tool(SecurityProfile::PrivateCloud, &oauth, &broker, Some(&nested_api), &tool_req("web.search", json!(["not", "an", "object"]), None, None), &policy, &mut ledger).await;
         assert!(matches!(bad_args, Err(OrbioError::BrokerBlocked(_))));
 
-        let conflict_infra = infra::call_infra_tool(
-            SecurityProfile::PrivateCloud,
-            &oauth,
-            &broker,
-            Some(&format!("{api_base}/api/v1")),
-            &OrbioInfraCallRequest {
-                tool_name: "workspace.create".into(),
-                arguments: json!({"name": "sbx", "idempotency_key": "body-key"}),
-                idempotency_key: Some("req-key".into()),
-                max_cost_micro_usd: Some(250_000),
-                expiry_deletion_accepted: true,
-                non_abortable_accepted: true,
-                via_tor: false,
-            },
-            &journal,
-            &policy,
-            &mut ledger,
-        )
-        .await;
+        let conflict_infra = infra::call_infra_tool(SecurityProfile::PrivateCloud, &oauth, &broker, Some(&nested_api), &infra_req("workspace.create", json!({"name": "sbx", "idempotency_key": "body-key"}), Some(250_000), Some("req-key"), true), &journal, &policy, &mut ledger).await;
         assert!(matches!(conflict_infra, Err(OrbioError::BrokerBlocked(_))));
     }
 
     #[tokio::test]
     async fn tools_and_infra_enforce_scopes_and_explicit_consent() {
         let dir = tempfile::tempdir().unwrap();
-        let oauth = OrbioOAuthManager::new(dir.path().to_path_buf());
-        let broker = OrbioNetworkBroker::new(None);
-        let mut ledger = SpendLedger::in_memory();
-        let journal = Mutex::new(OperationJournal::in_memory());
-        let policy = SpendPolicy::enabled_defaults();
-
-        // Missing tools/social scope fails closed — including `social.accounts` (read-only social tool).
-        let pub_req = OrbioToolCallRequest {
-            tool_name: "social.post".into(),
-            arguments: json!({"text": "hello"}),
-            publish_confirmed: false,
-            max_cost_micro_usd: Some(10_000),
-            idempotency_key: None,
-            via_tor: false,
-        };
-        assert!(matches!(
-            tools::call_tool(SecurityProfile::PrivateCloud, &oauth, &broker, None, &pub_req, &policy, &mut ledger).await,
-            Err(OrbioError::ScopeRequired(s)) if s == "social"
-        ));
-        let acc_req = OrbioToolCallRequest {
-            tool_name: "social.accounts".into(),
-            arguments: json!({}),
-            publish_confirmed: false,
-            max_cost_micro_usd: Some(0),
-            idempotency_key: None,
-            via_tor: false,
-        };
-        assert!(matches!(
-            tools::call_tool(SecurityProfile::PrivateCloud, &oauth, &broker, None, &acc_req, &policy, &mut ledger).await,
-            Err(OrbioError::ScopeRequired(s)) if s == "social"
-        ));
-
-        // Missing infra scope fails closed.
-        let infra_req = OrbioInfraCallRequest {
-            tool_name: "workspace.create".into(),
-            arguments: json!({"provider": "e2b"}),
-            idempotency_key: None,
-            max_cost_micro_usd: Some(100_000),
-            expiry_deletion_accepted: false,
-            non_abortable_accepted: false,
-            via_tor: false,
-        };
-        assert!(matches!(
-            infra::call_infra_tool(SecurityProfile::PrivateCloud, &oauth, &broker, None, &infra_req, &journal, &policy, &mut ledger).await,
-            Err(OrbioError::ScopeRequired(s)) if s == "infra"
-        ));
+        let (oauth, broker, mut ledger, journal, policy) = (OrbioOAuthManager::new(dir.path().to_path_buf()), OrbioNetworkBroker::new(None), SpendLedger::in_memory(), Mutex::new(OperationJournal::in_memory()), SpendPolicy::enabled_defaults());
+        for req in [tool_req("social.post", json!({"text": "hello"}), Some(10_000), None), tool_req("social.accounts", json!({}), Some(0), None)] {
+            assert!(matches!(tools::call_tool(SecurityProfile::PrivateCloud, &oauth, &broker, None, &req, &policy, &mut ledger).await, Err(OrbioError::ScopeRequired(s)) if s == "social"));
+        }
+        assert!(matches!(infra::call_infra_tool(SecurityProfile::PrivateCloud, &oauth, &broker, None, &infra_req("workspace.create", json!({"provider": "e2b"}), Some(100_000), None, false), &journal, &policy, &mut ledger).await, Err(OrbioError::ScopeRequired(s)) if s == "infra"));
     }
 
     #[tokio::test]
     async fn sandboxed_incognito_worker_runs_under_zero_network_containment() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let worker_script = manifest_dir.join("../../../workers/orbio-incognito/src/worker.mjs");
-        if !worker_script.is_file() {
-            return;
-        }
+        let worker_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../workers/orbio-incognito/src/worker.mjs");
+        if !worker_script.is_file() { return; }
         let dir = tempfile::tempdir().unwrap();
-        let (node_opt, _) = locate_incognito_worker(dir.path());
-        let Some(node_bin) = node_opt else { return; };
+        let Some(node_bin) = locate_incognito_worker(dir.path()).0 else { return; };
 
         #[cfg(target_os = "windows")]
-        {
-            match SandboxedOrbioWorker::spawn(
-                &node_bin,
-                &worker_script,
-                dir.path().join("orbio-sandbox-test.log"),
-            ) {
-                Err(OrbioError::WorkerUnavailable(_)) => return,
-                Err(err) => panic!("expected WorkerUnavailable on Windows, got {err:?}"),
-                Ok(_) => panic!("Windows must fail closed until AppContainer isolation ships"),
-            }
+        match SandboxedOrbioWorker::spawn(&node_bin, &worker_script, dir.path().join("orbio-sandbox-test.log")) {
+            Err(OrbioError::WorkerUnavailable(_)) => return,
+            Err(err) => panic!("expected WorkerUnavailable on Windows, got {err:?}"),
+            Ok(_) => panic!("Windows must fail closed until AppContainer isolation ships"),
         }
 
         #[cfg(not(target_os = "windows"))]
         {
             #[cfg(target_os = "linux")]
-            if crate::linux_sandbox::probe_linux_sandbox_capabilities().unprivileged_userns_allowed != Some(true) {
-                return;
-            }
-            let mut worker = SandboxedOrbioWorker::spawn(
-                &node_bin,
-                &worker_script,
-                dir.path().join("orbio-sandbox-test.log"),
-            )
-            .expect("sandboxed worker should spawn cleanly under zero-network sandbox");
-            let broker = OrbioNetworkBroker::new(None);
-            let pong = worker
-                .call(SecurityProfile::PrivateCloud, "ping", json!({}), &broker, None, false, |_| {})
-                .await
-                .expect("sandboxed worker ping must succeed");
-            assert_eq!(pong["ok"], json!(true));
-            assert_eq!(pong["fetchPatched"], json!(true));
-            assert_eq!(pong["packageVersion"], json!("0.1.0-alpha.9"));
+            if crate::linux_sandbox::probe_linux_sandbox_capabilities().unprivileged_userns_allowed != Some(true) { return; }
+            let mut worker = SandboxedOrbioWorker::spawn(&node_bin, &worker_script, dir.path().join("orbio-sandbox-test.log")).expect("sandboxed worker should spawn cleanly under zero-network sandbox");
+            let pong = worker.call(SecurityProfile::PrivateCloud, "ping", json!({}), &OrbioNetworkBroker::new(None), None, false, |_| {}).await.expect("sandboxed worker ping must succeed");
+            assert_eq!((&pong["ok"], &pong["fetchPatched"], &pong["packageVersion"]), (&json!(true), &json!(true), &json!("0.1.0-alpha.9")));
         }
     }
 
     #[tokio::test]
     async fn complete_oauth_tor_preflight_failure_preserves_pending_pkce_state() {
         let dir = tempfile::tempdir().unwrap();
-        let broker = OrbioNetworkBroker::new(None);
-        let oauth = OrbioOAuthManager::with_broker(dir.path().to_path_buf(), broker);
+        let oauth = OrbioOAuthManager::with_broker(dir.path().to_path_buf(), OrbioNetworkBroker::new(None));
         let now = Utc::now();
-        let pending = oauth
-            .start_oauth(SecurityProfile::PrivateCloud, "cloak://oauth/orbio/callback", &[], now)
-            .await
-            .expect("start_oauth should succeed");
-        let err = oauth
-            .complete_oauth(
-                SecurityProfile::PrivateCloud,
-                &pending.state,
-                "test-code",
-                Some("https://www.orbio.so"),
-                true,
-                now,
-            )
-            .await
-            .expect_err("via_tor=true with no Tor proxy must fail closed");
+        let pending = oauth.start_oauth(SecurityProfile::PrivateCloud, "cloak://oauth/orbio/callback", &[], now).await.expect("start_oauth should succeed");
+        let err = oauth.complete_oauth(SecurityProfile::PrivateCloud, &pending.state, "test-code", Some("https://www.orbio.so"), true, now).await.expect_err("via_tor=true with no Tor proxy must fail closed");
         assert!(matches!(err, OrbioError::TorNotQualified(_)));
-        // Pending PKCE state must also survive process restart via the sealed disk fallback.
         let fresh_mgr = OrbioOAuthManager::with_broker(dir.path().to_path_buf(), OrbioNetworkBroker::new(None));
-        let restart_err = fresh_mgr.complete_oauth(SecurityProfile::PrivateCloud, "wrong-state", "test-code", Some("https://www.orbio.so"), false, now).await.expect_err("wrong state should report state mismatch rather than missing session");
-        assert!(restart_err.to_string().contains("state mismatch"), "expected state mismatch after restart, got: {restart_err}");
-        // Pending PKCE state must still be intact (not burned by local Tor preflight failure):
-        // passing a mismatched state proves the challenge is still active rather than "No active sign-in session".
-        let err2 = oauth
-            .complete_oauth(
-                SecurityProfile::PrivateCloud,
-                "wrong-state",
-                "test-code",
-                Some("https://www.orbio.so"),
-                false,
-                now,
-            )
-            .await
-            .expect_err("wrong state should reject with CSRF mismatch");
-        assert!(err2.to_string().contains("state mismatch"), "unexpected error: {err2}");
+        for mgr in [&fresh_mgr, &oauth] {
+            let e = mgr.complete_oauth(SecurityProfile::PrivateCloud, "wrong-state", "test-code", Some("https://www.orbio.so"), false, now).await.expect_err("wrong state should reject with CSRF mismatch");
+            assert!(e.to_string().contains("state mismatch"), "unexpected error: {e}");
+        }
     }
 }

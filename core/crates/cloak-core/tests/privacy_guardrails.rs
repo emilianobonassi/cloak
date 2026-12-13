@@ -87,3 +87,42 @@ fn shielded_grant_ledger_and_private_data_mask_enforce_boundaries() {
     let (masked, count) = map.mask(text, &[]);
     assert!(count >= 2 && masked.contains("[SHIELDED_ADDR_1]") && masked.contains("[NOTE_REF_1]") && map.restore(&masked) == text);
 }
+
+#[test]
+fn audit_overlay_tightening_path_boundaries_and_chat_history_purge() {
+    use cloak_core::provider_registry::{ProviderOverlayEntry, ProviderRegistry, SignedCatalogOverlay};
+    use cloak_core::storage::{NON_FINANCIAL_DATA_REL_PATHS, ProcessJobObject, purge_non_financial_app_data};
+    use cloak_core::SecurityProfile;
+
+    let mut reg = ProviderRegistry::bundled().clone();
+    assert!(reg.validate_url("prime_inference", "https://api.pinference.ai/api/v1/models").is_ok());
+    assert!(reg.validate_url("prime_inference", "https://api.pinference.ai/api/v1-evil/models").is_err());
+    assert!(reg.validate_url("phala", "https://inference.phala.com/v1/models").is_ok());
+    assert!(reg.validate_url("phala", "https://inference.phala.com/v1-evil/models").is_err());
+
+    let tighten = SignedCatalogOverlay {
+        catalog_revision: "2026-12-13.1".into(),
+        providers: vec![ProviderOverlayEntry {
+            id: "venice".into(),
+            display_name: None,
+            allowed_origins: Some(vec![]),
+            required_profile: Some(SecurityProfile::PrivateCloud),
+            capabilities: None,
+            privacy_matrix: None,
+        }],
+    };
+    reg.apply_overlay(&tighten).unwrap();
+    assert!(reg.get("venice").unwrap().allowed_origins.is_empty());
+    assert_eq!(reg.get("venice").unwrap().required_profile, SecurityProfile::PrivateCloud);
+    assert!(reg.validate_url("venice", "https://api.venice.ai/api/v1/models").is_err());
+
+    assert!(NON_FINANCIAL_DATA_REL_PATHS.contains(&"chat-history.sqlite3"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("chat-history.sqlite3"), b"db").unwrap();
+    std::fs::write(dir.path().join("credentials.enc"), b"keep").unwrap();
+    std::fs::write(dir.path().join("spend-ledger.json"), b"keep").unwrap();
+    purge_non_financial_app_data(dir.path()).unwrap();
+    assert!(!dir.path().join("chat-history.sqlite3").exists());
+    assert!(dir.path().join("credentials.enc").exists() && dir.path().join("spend-ledger.json").exists());
+    let _ = ProcessJobObject::attach_pid(std::process::id());
+}

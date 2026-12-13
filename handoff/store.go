@@ -23,6 +23,7 @@ const (
 	maxBody          = 1 << 20
 	maxQueuedBytes   = 8 << 20
 	maxPairedDevices = 8
+	maxSeenTransfers = 1024
 	storageAAD       = "cloak-phone-handoff-v1"
 )
 
@@ -118,6 +119,7 @@ type disk struct {
 	Inbox             []transfer
 	Outbox            []transfer
 	Seen              map[string]string
+	SeenOrder         []string         `json:"seenOrder,omitempty"`
 	Approvals         []approvalRecord `json:",omitempty"`
 	GuardianBundle    *guardianBundle  `json:",omitempty"`
 	TailscaleOrigin   string           `json:"tailscaleOrigin,omitempty"`
@@ -180,6 +182,44 @@ func (d *disk) removeDevice(hash string) bool {
 		d.Device = &first
 	}
 	return true
+}
+
+func (d *disk) recordSeen(id, hash string) {
+	seen := make(map[string]string, len(d.Seen)+1)
+	for k, v := range d.Seen {
+		seen[k] = v
+	}
+	order, inOrder := make([]string, 0, len(seen)+1), make(map[string]bool, len(seen)+1)
+	for _, k := range d.SeenOrder {
+		if _, ok := seen[k]; ok && !inOrder[k] {
+			order, inOrder[k] = append(order, k), true
+		}
+	}
+	for k := range seen {
+		if !inOrder[k] {
+			order, inOrder[k] = append(order, k), true
+		}
+	}
+	if _, existed := seen[id]; !existed {
+		order = append(order, id)
+	}
+	seen[id] = hash
+	if len(seen) > maxSeenTransfers {
+		inbox := make(map[string]bool, len(d.Inbox))
+		for _, item := range d.Inbox {
+			inbox[strings.ToLower(item.ID)] = true
+		}
+		kept := order[:0]
+		for _, candidate := range order {
+			if len(seen) > maxSeenTransfers && candidate != id && !inbox[candidate] {
+				delete(seen, candidate)
+				continue
+			}
+			kept = append(kept, candidate)
+		}
+		order = kept
+	}
+	d.Seen, d.SeenOrder = seen, order
 }
 
 type storage struct {
@@ -317,10 +357,6 @@ func (s *service) revoke() error {
 	}
 	s.pending, s.inviteHash = nil, ""
 	return nil
-}
-
-func (s *service) issue() (string, error) {
-	return s.issueAt(time.Now())
 }
 
 func (s *service) issueAt(now time.Time) (string, error) {

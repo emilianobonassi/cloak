@@ -1078,7 +1078,6 @@ fn parse_legal_bundle_info(v: Value) -> LegalBundleInfo {
         cand.anchor_cursor = cur_state.anchor_cursor.clone(); cand.last_cursor = cur_state.last_cursor.clone(); cand.scope_cursors.insert(scope, cur_state); cand.persist(path)?; *self = cand;
         Ok(added)
     }
-    pub async fn bootstrap_and_poll(&mut self, path: &Path, adapter: &dyn TaskmarketAdapter, chain_id: Option<u64>, address: Option<&str>, tracked_task_ids: &[String], auth: Option<&CallerAuth>,) -> Result<Vec<MarketEvent>, TaskmarketError> { self.bootstrap_and_poll_scoped(path, adapter, canonical_base_url_for_chain(chain_id.unwrap_or(TASKMARKET_TEST_CHAIN_ID)), chain_id, address, tracked_task_ids, auth,).await }
 }
 // ---- Rich Live Task Parser, Prompt-Injection Fence, Wallet Balance, Workspace & Local Playbook ----
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct BriefSafetyReport { pub flagged: bool, pub risk_level: String, pub reasons: Vec<String> } pub fn scan_brief_for_prompt_injection(text: &str) -> BriefSafetyReport { let mut reasons = Vec::new();

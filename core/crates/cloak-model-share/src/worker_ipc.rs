@@ -4,6 +4,7 @@
 //! stdout. Each request carries the 256-bit launch nonce and the job ID. Closing stdin ends the worker.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -12,10 +13,12 @@ use thiserror::Error;
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
-use tokio::process::{ChildStdin, ChildStdout};
-use tokio::process::{Child, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::process::Child;
 
-use crate::sandbox::{SandboxConfig, WorkerSandboxPosture, probe_worker_sandbox_posture};
+#[cfg(unix)]
+use crate::sandbox::SandboxConfig;
+use crate::sandbox::{WorkerSandboxPosture, probe_worker_sandbox_posture};
 use crate::transport::{TorrentTransferStats, TransferSessionSpec, TransportCapabilities};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -132,58 +135,53 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
     if !posture.p2p_allowed() {
         return Err(WorkerIpcError::SandboxUnavailable(posture.detail));
     }
-    let worker_bin = std::fs::canonicalize(&cfg.worker_bin).unwrap_or_else(|_| cfg.worker_bin.clone());
-    let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-
-    let sandbox_cfg = SandboxConfig {
-        writable_staging_dir: cfg.writable_staging_dir.clone(),
-        readonly_seed_dir: cfg.readonly_seed_dir.clone(),
-        worker_exe_path: worker_bin.clone(),
-    };
-
-    let mut cmd = {
-        #[cfg(target_os = "macos")]
-        {
-            let profile = crate::sandbox::build_macos_seatbelt_profile(&sandbox_cfg);
-            let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(profile).arg(&worker_bin);
-            c
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let confinement = crate::linux_confine::LinuxConfinement::build(&sandbox_cfg)
-                .map_err(|e| WorkerIpcError::SandboxUnavailable(e.to_string()))?;
-            let mut c = Command::new(&worker_bin);
-            // SAFETY: `apply_in_child` is async-signal-safe (raw syscalls on data built before fork).
-            unsafe { c.pre_exec(move || confinement.apply_in_child()) };
-            c
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = &sandbox_cfg;
-            Command::new(&worker_bin)
-        }
-    };
-
-    cmd.arg("--job-id").arg(&cfg.job_id)
-        .env_clear()
-        .env("CLOAK_WORKER_NONCE", &nonce)
-        .stdin(Stdio::piped()) // Requests in; closing it ends the worker (parent-death supervision).
-        .stdout(Stdio::piped()) // Responses out.
-        .stderr(Stdio::null());
-    if let Some(st) = &cfg.writable_staging_dir { cmd.arg("--staging-dir").arg(st); }
-    if let Some(sd) = &cfg.readonly_seed_dir { cmd.arg("--seed-dir").arg(sd); }
-
-    let mut child = cmd.spawn().map_err(|e| WorkerIpcError::Launch(format!("spawn failed: {e}")))?;
-
     #[cfg(not(unix))]
     {
-        let _ = child.kill().await;
-        Err(WorkerIpcError::SandboxUnavailable("Windows AppContainer worker IPC pending qualification".into()))
+        let _ = cfg;
+        Err(WorkerIpcError::SandboxUnavailable("Windows AppContainer worker confinement is not yet implemented".into()))
     }
-
     #[cfg(unix)]
     {
+        let worker_bin = std::fs::canonicalize(&cfg.worker_bin).unwrap_or_else(|_| cfg.worker_bin.clone());
+        let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let sandbox_cfg = SandboxConfig {
+            writable_staging_dir: cfg.writable_staging_dir.clone(),
+            readonly_seed_dir: cfg.readonly_seed_dir.clone(),
+            worker_exe_path: worker_bin.clone(),
+        };
+        let mut cmd = {
+            #[cfg(target_os = "macos")]
+            {
+                let profile = crate::sandbox::build_macos_seatbelt_profile(&sandbox_cfg);
+                let mut c = Command::new("/usr/bin/sandbox-exec");
+                c.arg("-p").arg(profile).arg(&worker_bin);
+                c
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let confinement = crate::linux_confine::LinuxConfinement::build(&sandbox_cfg)
+                    .map_err(|e| WorkerIpcError::SandboxUnavailable(e.to_string()))?;
+                let mut c = Command::new(&worker_bin);
+                // SAFETY: `apply_in_child` is async-signal-safe (raw syscalls on data built before fork).
+                unsafe { c.pre_exec(move || confinement.apply_in_child()) };
+                c
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (&sandbox_cfg, &worker_bin, &nonce);
+                return Err(WorkerIpcError::SandboxUnavailable("OS worker confinement is not implemented on this Unix target".into()));
+            }
+        };
+        cmd.arg("--job-id").arg(&cfg.job_id)
+            .env_clear()
+            .env("CLOAK_WORKER_NONCE", &nonce)
+            .stdin(Stdio::piped()) // Requests in; closing it ends the worker (parent-death supervision).
+            .stdout(Stdio::piped()) // Responses out.
+            .stderr(Stdio::null());
+        if let Some(st) = &cfg.writable_staging_dir { cmd.arg("--staging-dir").arg(st); }
+        if let Some(sd) = &cfg.readonly_seed_dir { cmd.arg("--seed-dir").arg(sd); }
+
+        let mut child = cmd.spawn().map_err(|e| WorkerIpcError::Launch(format!("spawn failed: {e}")))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill().await;
             return Err(WorkerIpcError::Launch("worker pipes unavailable".into()));

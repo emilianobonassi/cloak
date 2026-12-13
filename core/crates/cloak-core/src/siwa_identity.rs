@@ -196,7 +196,6 @@ impl SiwaServiceAction {
     pub const fn http_method(self) -> &'static str { self.meta().1 }
     pub const fn http_path(self) -> &'static str { self.meta().2 }
     pub const fn service_audience(self) -> &'static str { DEFAULT_SIWA_AUDIENCE }
-    pub const fn is_consequential_write(self) -> bool { self.meta().3 }
     pub const fn summary(self) -> &'static str { self.meta().4 }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -442,16 +441,18 @@ pub struct SiwaIdentityManager {
     secret_store: SecretStore,
     endpoints: SiwaEndpointConfig,
     via_tor: bool,
+    tor_socks_proxy: Option<String>,
     tor: crate::taskmarket_tempo::TorSocksResolver,
 }
 
 impl SiwaIdentityManager {
     fn from_store(data_dir: PathBuf, secret_store: SecretStore, endpoints: SiwaEndpointConfig) -> Self {
-        Self { data_dir, secret_store, endpoints, via_tor: false, tor: crate::taskmarket_tempo::TorSocksResolver::new(None) }
+        Self { data_dir, secret_store, endpoints, via_tor: false, tor_socks_proxy: None, tor: crate::taskmarket_tempo::TorSocksResolver::new(None) }
     }
 
     pub fn with_tor(mut self, via_tor: bool, tor_socks_proxy: Option<String>) -> Self {
         self.via_tor = via_tor;
+        self.tor_socks_proxy = tor_socks_proxy.clone();
         self.tor.set(tor_socks_proxy);
         self
     }
@@ -725,14 +726,6 @@ impl SiwaIdentityManager {
         })
     }
 
-    pub fn revoke_grant(&self, grant_id: Uuid) -> Result<SiwaActionGrant, SiwaError> {
-        self.mutate_state(|state| {
-            let grant = state.grant_mut(grant_id)?;
-            grant.revoked_at = Some(Utc::now());
-            Ok(grant.clone())
-        })
-    }
-
     pub fn read_audit_log(&self, limit: usize) -> Result<Vec<SiwaSigningAuditEntry>, SiwaError> {
         let path = self.audit_path();
         if !path.exists() {
@@ -865,6 +858,11 @@ impl SiwaIdentityManager {
             _ => None,
         };
 
+        // Validate endpoint and Tor transport readiness BEFORE reserving a grant
+        // call slot so a missing or invalid Tor proxy never burns a 1-shot grant.
+        validate_endpoint(&self.endpoints.regents_url, self.endpoints.allow_loopback_http)?;
+        let _ = self.build_http_client()?;
+
         // 1 & 2. Atomically evaluate privacy profile + agent lifecycle + grant
         // and reserve the call slot (`used_calls += 1`) under the state lock
         // BEFORE sending any signed HTTP request. This prevents TOCTOU races
@@ -936,9 +934,12 @@ impl SiwaIdentityManager {
     }
 
     fn build_http_client(&self) -> Result<Client, SiwaError> {
+        let tor_msg = "Start Tor before pairing or checking agent status on Regents, or turn off Tor for cloud connections.";
+        crate::regents_work::validate_tor_socks_proxy(self.via_tor, self.tor_socks_proxy.as_deref(), tor_msg)
+            .map_err(|reason| SiwaError::ActionRefused { code: "tor_required".into(), reason })?;
         self.tor.build_http_client(
             self.via_tor, Duration::from_secs(MAX_HTTP_TIMEOUT_SECS), None,
-            "Start Tor before pairing or checking agent status on Regents, or turn off Tor for cloud connections.",
+            tor_msg,
             |reason| SiwaError::ActionRefused { code: "tor_required".into(), reason },
             |e| SiwaError::Network("http".into(), e),
         )
@@ -1068,15 +1069,14 @@ impl SiwaIdentityManager {
                 .body(b.to_vec());
         }
 
-        let res = req
+        let mut res = req
             .send()
             .await
             .map_err(|e| SiwaError::Network(url.clone(), e.to_string()))?;
         let status = res.status().as_u16();
         let retry_msg = (status == 429).then(|| crate::regents_work::rate_limit_message(res.headers(), "checking status again"));
-        let text = res
-            .text()
-            .await
+        let bytes = read_bounded_siwa_body(&mut res, &url).await?;
+        let text = String::from_utf8(bytes)
             .map_err(|e| SiwaError::Protocol(url.clone(), e.to_string()))?;
         let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
         Ok((status, parsed, retry_msg))
@@ -1138,11 +1138,25 @@ fn normalize_origin(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+const MAX_SIWA_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_bounded_siwa_body(resp: &mut reqwest::Response, url: &str) -> Result<Vec<u8>, SiwaError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| SiwaError::Protocol(url.to_string(), e.to_string()))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SIWA_HTTP_BODY_BYTES {
+            return Err(SiwaError::Protocol(url.to_string(), "response body exceeded 2 MiB limit".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn post_json_checked(client: &Client, url: &str, payload: &Value) -> Result<Value, SiwaError> {
-    let resp = client.post(url).json(payload).send().await
+    let mut resp = client.post(url).json(payload).send().await
         .map_err(|e| SiwaError::Network(url.to_string(), e.to_string()))?;
     let status = resp.status().as_u16();
-    let body: Value = resp.json().await.map_err(|e| SiwaError::Protocol(url.to_string(), e.to_string()))?;
+    let bytes = read_bounded_siwa_body(&mut resp, url).await?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(|e| SiwaError::Protocol(url.to_string(), e.to_string()))?;
     if !(200..300).contains(&status) {
         return Err(SiwaError::Protocol(url.to_string(), format!("HTTP {status}: {body}")));
     }
@@ -1254,511 +1268,165 @@ pub fn build_rfc9421_signed_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Json, Router,
-        extract::State,
-        http::{HeaderMap, StatusCode},
-        routing::{get, post},
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use axum::{Json, Router, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     use tokio::net::TcpListener;
+
+    async fn spawn_axum(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        format!("http://{addr}")
+    }
+
+    fn loopback_mgr(dir: &std::path::Path, base_url: &str) -> SiwaIdentityManager {
+        SiwaIdentityManager::with_local_key_store(dir, SiwaEndpointConfig { broker_url: base_url.into(), regents_url: base_url.into(), allow_loopback_http: true })
+    }
+
+    fn check_in_grant(mgr: &SiwaIdentityManager, agent_id: Uuid, caller: GrantCaller, base_url: &str, max_calls: u32, reason: Option<&str>) -> SiwaActionGrant {
+        mgr.create_action_grant(agent_id, caller, "regents", vec![base_url.into()], vec![SiwaServiceAction::RegentsCheckIn], max_calls, Some(30), reason.map(str::to_string)).unwrap()
+    }
 
     #[test]
     fn native_identity_creates_sealed_key_offline_and_never_leaks_private_key() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = SiwaIdentityManager::with_local_key_store(dir.path(), SiwaEndpointConfig::default());
-
         let agent = mgr.create_identity("Research Assistant", Some(8453)).unwrap();
         assert!(agent.address.starts_with("0x") && agent.address.len() == 42);
-        assert_eq!(
-            agent.subject,
-            format!("eip155:8453:{}", agent.address.to_ascii_lowercase())
-        );
-        assert_eq!(agent.custody, SiwaCustodyKind::LocalSealedVault);
-        assert_eq!(agent.status, SiwaAgentStatus::Active);
+        assert_eq!((agent.subject.as_str(), agent.custody, agent.status), (format!("eip155:8453:{}", agent.address.to_ascii_lowercase()).as_str(), SiwaCustodyKind::LocalSealedVault, SiwaAgentStatus::Active));
 
-        // Sealed key file exists and is NOT raw plaintext JSON
-        let sealed_path = dir
-            .path()
-            .join(SIWA_KEYS_DIR_REL)
-            .join(format!("{}.sealed", agent.agent_id));
-        assert!(sealed_path.exists());
+        assert!(dir.path().join(SIWA_KEYS_DIR_REL).join(format!("{}.sealed", agent.agent_id)).exists());
         let state_json = fs::read_to_string(dir.path().join(SIWA_STATE_REL)).unwrap();
         let sk = mgr.load_signing_key(agent.agent_id).unwrap();
-        let priv_hex = hex::encode(sk.to_bytes());
-        assert!(!state_json.contains(&priv_hex), "state.json must never contain private key");
+        assert!(!state_json.contains(&hex::encode(sk.to_bytes())), "state.json must never contain private key");
 
-        // EIP-191 + RFC 9421 signing round-trips with exact address recovery
-        let hdrs = build_rfc9421_signed_headers(
-            &sk,
-            "GET",
-            "/api/agents/v1/me",
-            "regents.sh",
-            "test.receipt",
-            &agent.address,
-            &agent.address,
-            8453,
-            None,
-            1_750_000_000,
-            1_750_000_120,
-            Some("sig-nonce-fixed"),
-        )
-        .unwrap();
-        let sig_hdr = hdrs.get("x-siwa-signature").unwrap();
-        let b64 = sig_hdr
-            .strip_prefix("sig1=:")
-            .and_then(|s| s.strip_suffix(':'))
-            .unwrap();
-        let raw_sig = B64_STD.decode(b64).unwrap();
-        let sig_params = hdrs
-            .get("x-siwa-signature-input")
-            .unwrap()
-            .strip_prefix("sig1=")
-            .unwrap();
-        let base = format!(
-            "\"@method\": get\n\"@path\": /api/agents/v1/me\n\"@authority\": regents.sh\n\"x-siwa-receipt\": test.receipt\n\"x-key-id\": {}\n\"x-timestamp\": 1750000000\n\"x-agent-wallet-address\": {}\n\"x-agent-chain-id\": 8453\n\"@signature-params\": {}",
-            agent.address, agent.address, sig_params
-        );
-        let recovered = recover_eip191_address(&base, &raw_sig).unwrap();
-        assert_eq!(recovered, agent.address.to_ascii_lowercase());
+        let hdrs = build_rfc9421_signed_headers(&sk, "GET", "/api/agents/v1/me", "regents.sh", "test.receipt", &agent.address, &agent.address, 8453, None, 1_750_000_000, 1_750_000_120, Some("sig-nonce-fixed")).unwrap();
+        let b64 = hdrs.get("x-siwa-signature").unwrap().strip_prefix("sig1=:").and_then(|s| s.strip_suffix(':')).unwrap();
+        let sig_params = hdrs.get("x-siwa-signature-input").unwrap().strip_prefix("sig1=").unwrap();
+        let base = format!("\"@method\": get\n\"@path\": /api/agents/v1/me\n\"@authority\": regents.sh\n\"x-siwa-receipt\": test.receipt\n\"x-key-id\": {}\n\"x-timestamp\": 1750000000\n\"x-agent-wallet-address\": {}\n\"x-agent-chain-id\": 8453\n\"@signature-params\": {}", agent.address, agent.address, sig_params);
+        assert_eq!(recover_eip191_address(&base, &B64_STD.decode(b64).unwrap()).unwrap(), agent.address.to_ascii_lowercase());
     }
 
     #[tokio::test]
     async fn end_to_end_step1_and_step2_pair_allow_checked_in_refuse_outside_grant_and_audit() {
         #[derive(Clone, Default)]
-        struct MockState {
-            pair_hits: Arc<AtomicUsize>,
-            status_hits: Arc<AtomicUsize>,
-            me_hits: Arc<AtomicUsize>,
-            publish_hits: Arc<AtomicUsize>,
-            expected_addr: Arc<std::sync::Mutex<String>>,
-        }
-
-        async fn handle_nonce(Json(body): Json<Value>) -> Json<Value> {
-            let addr = body["wallet_address"].as_str().unwrap_or_default();
-            Json(json!({
-                "code": "wallet_nonce_issued",
-                "data": {
-                    "nonce": "nonce_mock_1",
-                    "message": format!("regents.sh wants you to sign in with {addr} nonce=nonce_mock_1"),
-                }
-            }))
-        }
-
-        async fn handle_verify(
-            State(st): State<MockState>,
-            Json(body): Json<Value>,
-        ) -> (StatusCode, Json<Value>) {
-            let addr = body["wallet_address"].as_str().unwrap_or_default();
-            let msg = body["message"].as_str().unwrap_or_default();
-            let sig_hex = body["signature"]
-                .as_str()
-                .unwrap_or_default()
-                .trim_start_matches("0x");
-            let sig_bytes = hex::decode(sig_hex).unwrap();
-            let recovered = recover_eip191_address(msg, &sig_bytes).unwrap();
-            assert_eq!(recovered, addr.to_ascii_lowercase());
-            *st.expected_addr.lock().unwrap() = recovered;
-
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "code": "wallet_verified",
-                    "data": {
-                        "receipt": "mock.siwa.receipt.token",
-                        "keyId": addr,
-                        "receiptExpiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
-                    }
-                })),
-            )
-        }
-
-        async fn handle_pair(
-            State(st): State<MockState>,
-            headers: HeaderMap,
-            Json(body): Json<Value>,
-        ) -> (StatusCode, Json<Value>) {
-            assert_eq!(
-                headers.get("x-siwa-receipt").and_then(|v| v.to_str().ok()),
-                Some("mock.siwa.receipt.token")
-            );
-            assert!(headers.contains_key("x-siwa-signature"));
-            assert!(headers.contains_key("content-digest"));
-            if body != json!({"name": "Project Assistant", "code": "PAIR-1234", "harness": "other"}) {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "pairing_failed"}})));
-            }
-            st.pair_hits.fetch_add(1, Ordering::SeqCst);
-            (StatusCode::CREATED, Json(json!({"data": {
-                "id": "594331ba-fe33-4b67-9ae8-26f9fc280363", "name": body["name"], "harness": "other",
-                "wallet": st.expected_addr.lock().unwrap().clone(), "paired_at": "2026-01-01T00:00:00Z"
-            }})))
-        }
-
-        async fn handle_whoami(State(st): State<MockState>, headers: HeaderMap) -> Json<Value> {
-            assert!(headers.contains_key("x-siwa-signature"));
-            let count = st.status_hits.fetch_add(1, Ordering::SeqCst);
-            let status = match count { 0 => "paired", 1 => "person_not_here", _ => "not_paired" };
-            let pairing = (count < 2).then(|| json!({"id": "594331ba-fe33-4b67-9ae8-26f9fc280363", "paired_at": "2026-01-01T00:00:00Z"}));
-            Json(json!({"data": {
-                "authenticated": true, "audience": "regents", "status": status, "pairing": pairing,
-                "agent": {"wallet": st.expected_addr.lock().unwrap().clone()}
-            }}))
-        }
-
-        async fn handle_me(
-            State(st): State<MockState>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            assert_eq!(
-                headers.get("x-siwa-receipt").and_then(|v| v.to_str().ok()),
-                Some("mock.siwa.receipt.token")
-            );
-            let wallet = headers
-                .get("x-agent-wallet-address")
-                .and_then(|v| v.to_str().ok())
-                .unwrap()
-                .to_ascii_lowercase();
-            assert_eq!(wallet, *st.expected_addr.lock().unwrap());
-            st.me_hits.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "ok": true,
-                    "account": "@sean",
-                    "agent": "Project Assistant",
-                    "paired": true,
-                })),
-            )
-        }
-
-        async fn handle_publish(State(st): State<MockState>) -> StatusCode {
-            st.publish_hits.fetch_add(1, Ordering::SeqCst);
-            StatusCode::OK
-        }
+        struct MockState { pair_hits: Arc<AtomicUsize>, status_hits: Arc<AtomicUsize>, me_hits: Arc<AtomicUsize>, publish_hits: Arc<AtomicUsize>, expected_addr: Arc<std::sync::Mutex<String>> }
 
         let mock = MockState::default();
-        let app = Router::new()
-            .route("/api/shared/siwa/wallet/nonce", post(handle_nonce))
-            .route("/api/shared/siwa/wallet/verify", post(handle_verify))
-            .route("/api/agents/v1/pair", post(handle_pair))
-            .route("/api/agents/v1/whoami", get(handle_whoami))
-            .route("/api/agents/v1/me", get(handle_me))
-            .route("/api/agents/v1/proposals", post(handle_publish))
-            .with_state(mock.clone());
+        let base_url = spawn_axum(Router::new()
+            .route("/api/shared/siwa/wallet/nonce", post(|Json(body): Json<Value>| async move {
+                let addr = body["wallet_address"].as_str().unwrap_or_default();
+                Json(json!({"code": "wallet_nonce_issued", "data": {"nonce": "nonce_mock_1", "message": format!("regents.sh wants you to sign in with {addr} nonce=nonce_mock_1")}}))
+            }))
+            .route("/api/shared/siwa/wallet/verify", post(|State(st): State<MockState>, Json(body): Json<Value>| async move {
+                let (addr, msg) = (body["wallet_address"].as_str().unwrap_or_default(), body["message"].as_str().unwrap_or_default());
+                let sig_bytes = hex::decode(body["signature"].as_str().unwrap_or_default().trim_start_matches("0x")).unwrap();
+                let recovered = recover_eip191_address(msg, &sig_bytes).unwrap();
+                assert_eq!(recovered, addr.to_ascii_lowercase());
+                *st.expected_addr.lock().unwrap() = recovered;
+                (StatusCode::OK, Json(json!({"code": "wallet_verified", "data": {"receipt": "mock.siwa.receipt.token", "keyId": addr, "receiptExpiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339()}})))
+            }))
+            .route("/api/agents/v1/pair", post(|State(st): State<MockState>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers.get("x-siwa-receipt").and_then(|v| v.to_str().ok()), Some("mock.siwa.receipt.token"));
+                assert!(headers.contains_key("x-siwa-signature") && headers.contains_key("content-digest"));
+                if body != json!({"name": "Project Assistant", "code": "PAIR-1234", "harness": "other"}) {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "pairing_failed"}})));
+                }
+                st.pair_hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::CREATED, Json(json!({"data": {"id": "594331ba-fe33-4b67-9ae8-26f9fc280363", "name": body["name"], "harness": "other", "wallet": st.expected_addr.lock().unwrap().clone(), "paired_at": "2026-01-01T00:00:00Z"}})))
+            }))
+            .route("/api/agents/v1/whoami", get(|State(st): State<MockState>, headers: HeaderMap| async move {
+                assert!(headers.contains_key("x-siwa-signature"));
+                let count = st.status_hits.fetch_add(1, Ordering::SeqCst);
+                let status = match count { 0 => "paired", 1 => "person_not_here", _ => "not_paired" };
+                let pairing = (count < 2).then(|| json!({"id": "594331ba-fe33-4b67-9ae8-26f9fc280363", "paired_at": "2026-01-01T00:00:00Z"}));
+                Json(json!({"data": {"authenticated": true, "audience": "regents", "status": status, "pairing": pairing, "agent": {"wallet": st.expected_addr.lock().unwrap().clone()}}}))
+            }))
+            .route("/api/agents/v1/me", get(|State(st): State<MockState>, headers: HeaderMap| async move {
+                assert_eq!(headers.get("x-siwa-receipt").and_then(|v| v.to_str().ok()), Some("mock.siwa.receipt.token"));
+                assert_eq!(headers.get("x-agent-wallet-address").and_then(|v| v.to_str().ok()).unwrap().to_ascii_lowercase(), *st.expected_addr.lock().unwrap());
+                st.me_hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, Json(json!({"ok": true, "account": "@sean", "agent": "Project Assistant", "paired": true})))
+            }))
+            .route("/api/agents/v1/proposals", post(|State(st): State<MockState>| async move { st.publish_hits.fetch_add(1, Ordering::SeqCst); StatusCode::OK }))
+            .with_state(mock.clone())
+        ).await;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base_url = format!("http://{addr}");
         let dir = tempfile::tempdir().unwrap();
-        let mgr = SiwaIdentityManager::with_local_key_store(
-            dir.path(),
-            SiwaEndpointConfig {
-                broker_url: base_url.clone(),
-                regents_url: base_url.clone(),
-                allow_loopback_http: true,
-            },
-        );
-
-        // Step 1a: Create native SIWA agent (works offline)
+        let mgr = loopback_mgr(dir.path(), &base_url);
         let agent = mgr.create_identity("Project Assistant", Some(8453)).unwrap();
+        for prof in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud] {
+            assert!(matches!(mgr.pair_with_regents(agent.agent_id, "PAIR-1234", prof).await, Err(SiwaError::ProfileBlocked(_))));
+        }
 
-        // 8C privacy check: pairing MUST fail closed in LocalOnly and AnonCloud
-        assert!(matches!(
-            mgr.pair_with_regents(agent.agent_id, "PAIR-1234", SecurityProfile::LocalOnly)
-                .await,
-            Err(SiwaError::ProfileBlocked(_))
-        ));
-        assert!(matches!(
-            mgr.pair_with_regents(agent.agent_id, "PAIR-1234", SecurityProfile::AnonCloud)
-                .await,
-            Err(SiwaError::ProfileBlocked(_))
-        ));
+        let paired = mgr.pair_with_regents(agent.agent_id, "PAIR-1234", SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!((mock.pair_hits.load(Ordering::SeqCst), paired.pairings.len(), paired.pairings[0].pairing_label.as_str(), mock.status_hits.load(Ordering::SeqCst), mock.me_hits.load(Ordering::SeqCst)), (1, 1, "Paired with a Regents account", 1, 0));
+        assert!(mgr.list_grants(None).unwrap().is_empty() && !std::fs::read_to_string(mgr.state_path()).unwrap().contains("PAIR-1234"));
 
-        // Step 1b: Pair with Regents in All modes (PrivateCloud)
-        let paired = mgr
-            .pair_with_regents(agent.agent_id, "PAIR-1234", SecurityProfile::PrivateCloud)
-            .await
-            .unwrap();
-        assert_eq!(mock.pair_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(paired.pairings.len(), 1);
-        assert_eq!(paired.pairings[0].pairing_label, "Paired with a Regents account");
-        assert_eq!(mock.status_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(mock.me_hits.load(Ordering::SeqCst), 0);
-        assert!(mgr.list_grants(None).unwrap().is_empty());
-        assert!(!std::fs::read_to_string(mgr.state_path()).unwrap().contains("PAIR-1234"));
-
-        // Step 2: Create a scoped grant allowing ONLY RegentsCheckIn for one specific local caller
         let caller_app_id = Uuid::new_v4();
-        let grant = mgr
-            .create_action_grant(
-                agent.agent_id,
-                GrantCaller::App(caller_app_id),
-                "regents",
-                vec![base_url.clone()],
-                vec![SiwaServiceAction::RegentsCheckIn],
-                5,
-                Some(30),
-                Some("Implementation review".into()),
-            )
-            .unwrap();
+        let grant = check_in_grant(&mgr, agent.agent_id, GrantCaller::App(caller_app_id), &base_url, 5, Some("Implementation review"));
 
-        // Allowed operation succeeds end-to-end!
-        let ok_res = mgr
-            .execute_typed_action(
-                agent.agent_id,
-                grant.grant_id,
-                GrantCaller::App(caller_app_id),
-                SiwaServiceAction::RegentsCheckIn,
-                None,
-                SecurityProfile::PrivateCloud,
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok_res.http_status, 200);
-        assert_eq!(ok_res.response_body["account"], "@sean");
-        assert_eq!(ok_res.remaining_calls, 4);
-        assert_eq!(mock.me_hits.load(Ordering::SeqCst), 1);
+        let ok_res = mgr.execute_typed_action(agent.agent_id, grant.grant_id, GrantCaller::App(caller_app_id), SiwaServiceAction::RegentsCheckIn, None, SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!((ok_res.http_status, &ok_res.response_body["account"], ok_res.remaining_calls, mock.me_hits.load(Ordering::SeqCst)), (200, &json!("@sean"), 4, 1));
 
-        // Operation OUTSIDE the grant is visibly refused BEFORE any HTTP request!
-        let err_outside = mgr
-            .execute_typed_action(
-                agent.agent_id,
-                grant.grant_id,
-                GrantCaller::App(caller_app_id),
-                SiwaServiceAction::RegentsPublishProposal,
-                Some(&json!({ "title": "Unauthorized" })),
-                SecurityProfile::PrivateCloud,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err_outside, SiwaError::ActionRefused { ref code, .. } if code == "action_not_permitted"),
-            "expected action_not_permitted, got {err_outside:?}"
-        );
+        let err_outside = mgr.execute_typed_action(agent.agent_id, grant.grant_id, GrantCaller::App(caller_app_id), SiwaServiceAction::RegentsPublishProposal, Some(&json!({ "title": "Unauthorized" })), SecurityProfile::PrivateCloud).await.unwrap_err();
+        assert!(matches!(err_outside, SiwaError::ActionRefused { ref code, .. } if code == "action_not_permitted"), "expected action_not_permitted, got {err_outside:?}");
         assert_eq!(mock.publish_hits.load(Ordering::SeqCst), 0);
 
-        // Impostor local caller is visibly refused!
-        let err_caller = mgr
-            .execute_typed_action(
-                agent.agent_id,
-                grant.grant_id,
-                GrantCaller::App(Uuid::new_v4()),
-                SiwaServiceAction::RegentsCheckIn,
-                None,
-                SecurityProfile::PrivateCloud,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err_caller,
-            SiwaError::ActionRefused { ref code, .. } if code == "caller_mismatch"
-        ));
+        let err_caller = mgr.execute_typed_action(agent.agent_id, grant.grant_id, GrantCaller::App(Uuid::new_v4()), SiwaServiceAction::RegentsCheckIn, None, SecurityProfile::PrivateCloud).await.unwrap_err();
+        assert!(matches!(err_caller, SiwaError::ActionRefused { ref code, .. } if code == "caller_mismatch"));
 
         let (pending, status) = mgr.regents_status(agent.agent_id, SecurityProfile::PrivateCloud).await.unwrap();
-        assert_eq!(status, "Sign in on Regents");
-        assert_eq!(pending.pairings.len(), 1);
+        assert_eq!((status, pending.pairings.len()), ("Sign in on Regents", 1));
         let (unpaired, status) = mgr.regents_status(agent.agent_id, SecurityProfile::PrivateCloud).await.unwrap();
-        assert_eq!(status, "Not paired");
-        assert!(unpaired.pairings.is_empty());
-        assert_eq!(mock.me_hits.load(Ordering::SeqCst), 1);
-        assert!(!std::fs::read_to_string(mgr.audit_path()).unwrap().contains("PAIR-1234"));
+        assert!(status == "Not paired" && unpaired.pairings.is_empty() && mock.me_hits.load(Ordering::SeqCst) == 1 && !std::fs::read_to_string(mgr.audit_path()).unwrap().contains("PAIR-1234"));
 
-        // Pausing the agent stops further local signing immediately!
         mgr.pause_identity(agent.agent_id).unwrap();
-        let err_paused = mgr
-            .execute_typed_action(
-                agent.agent_id,
-                grant.grant_id,
-                GrantCaller::App(caller_app_id),
-                SiwaServiceAction::RegentsCheckIn,
-                None,
-                SecurityProfile::PrivateCloud,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err_paused,
-            SiwaError::ActionRefused { ref code, .. } if code == "agent_paused"
-        ));
-        assert_eq!(mock.me_hits.load(Ordering::SeqCst), 1);
+        let err_paused = mgr.execute_typed_action(agent.agent_id, grant.grant_id, GrantCaller::App(caller_app_id), SiwaServiceAction::RegentsCheckIn, None, SecurityProfile::PrivateCloud).await.unwrap_err();
+        assert!(matches!(err_paused, SiwaError::ActionRefused { ref code, .. } if code == "agent_paused") && mock.me_hits.load(Ordering::SeqCst) == 1);
 
-        // Audit log captured pair + allow + all 3 refusals without leaking private key
         let audit = mgr.read_audit_log(20).unwrap();
-        assert_eq!(audit.len(), 8);
-        assert_eq!(audit[0].refusal_code.as_deref(), Some("agent_paused"));
-        assert_eq!(audit[1].action, "regents_whoami");
-        assert_eq!(audit[2].action, "regents_whoami");
-        assert_eq!(audit[3].refusal_code.as_deref(), Some("caller_mismatch"));
-        assert_eq!(audit[4].refusal_code.as_deref(), Some("action_not_permitted"));
-        assert_eq!(audit[5].decision, "allowed");
-
-        // Pausing the agent also purges cached SIWA receipts from persisted state.
-        let state_after_pause = mgr.load_state().unwrap();
-        assert!(
-            state_after_pause
-                .receipts
-                .iter()
-                .all(|r| r.agent_id != agent.agent_id),
-            "cached receipts must be evicted when pausing an agent"
-        );
+        assert_eq!((audit.len(), audit[0].refusal_code.as_deref(), audit[1].action.as_str(), audit[2].action.as_str(), audit[3].refusal_code.as_deref(), audit[4].refusal_code.as_deref(), audit[5].decision.as_str()), (8, Some("agent_paused"), "regents_whoami", "regents_whoami", Some("caller_mismatch"), Some("action_not_permitted"), "allowed"));
+        assert!(mgr.load_state().unwrap().receipts.iter().all(|r| r.agent_id != agent.agent_id), "cached receipts must be evicted when pausing an agent");
     }
 
     #[tokio::test]
     async fn execute_typed_action_serializes_max_calls_and_audits_transport_errors() {
-        use axum::extract::State;
-        use axum::http::StatusCode;
-        use axum::routing::{get, post};
-        use axum::{Json, Router};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
-
         let me_hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = Arc::clone(&me_hits);
+        let base_url = spawn_axum(Router::new()
+            .route("/api/shared/siwa/wallet/nonce", post(|| async { Json(json!({"data": { "nonce": "race-nonce-1", "message": "Sign in to Regents\nNonce: race-nonce-1" }})) }))
+            .route("/api/shared/siwa/wallet/verify", post(|| async { Json(json!({"data": { "receipt": "race-receipt-tok", "keyId": "0xracekey", "receiptExpiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339() }})) }))
+            .route("/api/agents/v1/me", get(|State(hits): State<Arc<AtomicUsize>>| async move { tokio::time::sleep(Duration::from_millis(60)).await; hits.fetch_add(1, Ordering::SeqCst); (StatusCode::OK, Json(json!({ "ok": true }))) }))
+            .with_state(Arc::clone(&me_hits))
+        ).await;
 
-        async fn handle_nonce() -> Json<Value> {
-            Json(json!({
-                "data": { "nonce": "race-nonce-1", "message": "Sign in to Regents\nNonce: race-nonce-1" }
-            }))
-        }
-        async fn handle_verify() -> Json<Value> {
-            Json(json!({
-                "data": {
-                    "receipt": "race-receipt-tok",
-                    "keyId": "0xracekey",
-                    "receiptExpiresAt": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
-                }
-            }))
-        }
-        async fn handle_slow_me(State(hits): State<Arc<AtomicUsize>>) -> (StatusCode, Json<Value>) {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            hits.fetch_add(1, Ordering::SeqCst);
-            (StatusCode::OK, Json(json!({ "ok": true })))
-        }
-
-        let app = Router::new()
-            .route("/api/shared/siwa/wallet/nonce", post(handle_nonce))
-            .route("/api/shared/siwa/wallet/verify", post(handle_verify))
-            .route("/api/agents/v1/me", get(handle_slow_me))
-            .with_state(hits_clone);
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base_url = format!("http://{addr}");
         let dir = tempfile::tempdir().unwrap();
-        let mgr = Arc::new(SiwaIdentityManager::with_local_key_store(
-            dir.path(),
-            SiwaEndpointConfig {
-                broker_url: base_url.clone(),
-                regents_url: base_url.clone(),
-                allow_loopback_http: true,
-            },
-        ));
+        let mgr = Arc::new(loopback_mgr(dir.path(), &base_url));
         let agent = mgr.create_identity("Concurrent Tester", Some(8453)).unwrap();
         let caller = GrantCaller::App(Uuid::new_v4());
-        let grant = mgr
-            .create_action_grant(
-                agent.agent_id,
-                caller,
-                "regents",
-                vec![base_url.clone()],
-                vec![SiwaServiceAction::RegentsCheckIn],
-                1,
-                Some(30),
-                Some("single-shot".into()),
-            )
-            .unwrap();
+        let grant = check_in_grant(&mgr, agent.agent_id, caller, &base_url, 1, Some("single-shot"));
 
-        // Fire two concurrent executions against a max_calls=1 grant.
-        let m1 = Arc::clone(&mgr);
-        let m2 = Arc::clone(&mgr);
+        let (m1, m2) = (Arc::clone(&mgr), Arc::clone(&mgr));
         let (r1, r2) = tokio::join!(
-            m1.execute_typed_action(
-                agent.agent_id,
-                grant.grant_id,
-                caller,
-                SiwaServiceAction::RegentsCheckIn,
-                None,
-                SecurityProfile::PrivateCloud,
-            ),
-            m2.execute_typed_action(
-                agent.agent_id,
-                grant.grant_id,
-                caller,
-                SiwaServiceAction::RegentsCheckIn,
-                None,
-                SecurityProfile::PrivateCloud,
-            ),
+            m1.execute_typed_action(agent.agent_id, grant.grant_id, caller, SiwaServiceAction::RegentsCheckIn, None, SecurityProfile::PrivateCloud),
+            m2.execute_typed_action(agent.agent_id, grant.grant_id, caller, SiwaServiceAction::RegentsCheckIn, None, SecurityProfile::PrivateCloud),
         );
-
-        let oks = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
-        assert_eq!(oks, 1, "exactly one call may succeed on max_calls=1");
+        assert_eq!([r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count(), 1, "exactly one call may succeed on max_calls=1");
         let err = r1.err().or_else(|| r2.err()).unwrap();
-        assert!(
-            matches!(err, SiwaError::ActionRefused { ref code, .. } if code == "max_calls_exceeded"),
-            "second concurrent call must fail with max_calls_exceeded, got {err:?}"
-        );
+        assert!(matches!(err, SiwaError::ActionRefused { ref code, .. } if code == "max_calls_exceeded"), "second concurrent call must fail with max_calls_exceeded, got {err:?}");
         assert_eq!(me_hits.load(Ordering::SeqCst), 1);
 
-        // Transport error after call reservation still consumes the call slot AND writes an audit entry.
         let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = dead_listener.local_addr().unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
         drop(dead_listener);
-        let dead_url = format!("http://{dead_addr}");
         let dead_dir = tempfile::tempdir().unwrap();
-        let dead_mgr = SiwaIdentityManager::with_local_key_store(
-            dead_dir.path(),
-            SiwaEndpointConfig {
-                broker_url: dead_url.clone(),
-                regents_url: dead_url.clone(),
-                allow_loopback_http: true,
-            },
-        );
+        let dead_mgr = loopback_mgr(dead_dir.path(), &dead_url);
         let dead_agent = dead_mgr.create_identity("Timeout Tester", Some(8453)).unwrap();
-        let dead_grant = dead_mgr
-            .create_action_grant(
-                dead_agent.agent_id,
-                caller,
-                "regents",
-                vec![dead_url.clone()],
-                vec![SiwaServiceAction::RegentsCheckIn],
-                1,
-                Some(30),
-                None,
-            )
-            .unwrap();
-        let net_err = dead_mgr
-            .execute_typed_action(
-                dead_agent.agent_id,
-                dead_grant.grant_id,
-                caller,
-                SiwaServiceAction::RegentsCheckIn,
-                None,
-                SecurityProfile::PrivateCloud,
-            )
-            .await
-            .unwrap_err();
+        let dead_grant = check_in_grant(&dead_mgr, dead_agent.agent_id, caller, &dead_url, 1, None);
+        let net_err = dead_mgr.execute_typed_action(dead_agent.agent_id, dead_grant.grant_id, caller, SiwaServiceAction::RegentsCheckIn, None, SecurityProfile::PrivateCloud).await.unwrap_err();
         assert!(matches!(net_err, SiwaError::Network(_, _)));
-
-        // Call slot stayed consumed (cannot silently retry past max_calls=1).
-        let grants = dead_mgr.list_grants(Some(dead_agent.agent_id)).unwrap();
-        assert_eq!(grants[0].used_calls, 1);
-
-        // Audit log recorded the transport error.
+        assert_eq!(dead_mgr.list_grants(Some(dead_agent.agent_id)).unwrap()[0].used_calls, 1);
         let audit = dead_mgr.read_audit_log(10).unwrap();
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].decision, "error");
-        assert_eq!(audit[0].refusal_code.as_deref(), Some("transport_error"));
+        assert_eq!((audit.len(), audit[0].decision.as_str(), audit[0].refusal_code.as_deref()), (1, "error", Some("transport_error")));
     }
 }

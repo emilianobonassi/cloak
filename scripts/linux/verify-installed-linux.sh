@@ -65,6 +65,7 @@ HOST_BWRAP_CODE=$?
 set -e
 [[ "${HOST_BWRAP_CODE}" -eq 0 ]] && { HOST_BWRAP_OK="true"; HOST_BWRAP_DETAIL="passed"; } || { HOST_BWRAP_OK="false"; HOST_BWRAP_DETAIL="${HOST_BWRAP_OUT}"; }
 log "AppArmor loaded=${APPARMOR_PROFILE_LOADED}, host bwrap=${HOST_BWRAP_OK}"
+[[ "${HOST_BWRAP_OK}" == "true" ]] || fail "Host bubblewrap --unshare-net check failed: ${HOST_BWRAP_DETAIL}"
 
 WORK_ROOT="$(mktemp -d /tmp/cloak-linux-smoke.XXXXXX)"
 trap 'rm -rf "${WORK_ROOT}"' EXIT
@@ -88,10 +89,12 @@ log "Model sharing: helper found, confinement $(python3 -c 'import json,sys; pri
 if [[ -n "${APPIMAGE_PATH}" && -f "${APPIMAGE_PATH}" ]]; then
   APPIMAGE_PATH="$(realpath "${APPIMAGE_PATH}")"
   chmod +x "${APPIMAGE_PATH}"
-  (cd "${WORK_ROOT}" && "${APPIMAGE_PATH}" --appimage-extract usr/bin/cloak-share-worker >/dev/null)
+  (cd "${WORK_ROOT}" && "${APPIMAGE_PATH}" --appimage-extract usr/bin/cloak-share-worker >/dev/null && "${APPIMAGE_PATH}" --appimage-extract usr/bin/cloak >/dev/null)
   [[ -x "${WORK_ROOT}/squashfs-root/usr/bin/cloak-share-worker" ]] || fail "AppImage is missing usr/bin/cloak-share-worker"
   cmp -s /usr/bin/cloak-share-worker "${WORK_ROOT}/squashfs-root/usr/bin/cloak-share-worker" || fail "AppImage cloak-share-worker differs from the installed one"
-  log "AppImage carries the same cloak-share-worker as the installed package"
+  [[ -x "${WORK_ROOT}/squashfs-root/usr/bin/cloak" ]] || fail "AppImage is missing usr/bin/cloak"
+  cmp -s /usr/bin/cloak "${WORK_ROOT}/squashfs-root/usr/bin/cloak" || fail "AppImage cloak CLI differs from the installed one"
+  log "AppImage carries identical cloak and cloak-share-worker binaries"
 fi
 
 INNER_SCRIPT="${WORK_ROOT}/run-in-session.sh"
@@ -141,6 +144,13 @@ SECRET_SERVICE_OK=false
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
   eval "$(printf 'cloak-ci-keyring\n' | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null || gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)"
   if command -v gdbus >/dev/null 2>&1 && gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then SECRET_SERVICE_OK=true; fi
+  [[ "${SECRET_SERVICE_OK}" == "true" ]] || fail "gnome-keyring-daemon is installed but org.freedesktop.secrets D-Bus ping failed"
+  if command -v secret-tool >/dev/null 2>&1; then
+    printf 'cloak-smoke-probe-token' | secret-tool store --label='Cloak Smoke Probe' application sh.regents.cloak purpose smoke-probe || fail "secret-tool store failed"
+    PROBE_VAL="$(secret-tool lookup application sh.regents.cloak purpose smoke-probe || true)"
+    secret-tool clear application sh.regents.cloak purpose smoke-probe >/dev/null 2>&1 || true
+    [[ "${PROBE_VAL}" == "cloak-smoke-probe-token" ]] || fail "secret-tool round-trip failed (got '${PROBE_VAL}')"
+  fi
 fi
 
 set +e; PRE_STATUS="$(/usr/bin/cloak status --json 2>&1)"; PRE_CODE=$?; set -e
@@ -164,9 +174,23 @@ assert_doctor_json "${DOCTOR_JSON}"
 sleep 1
 kill -0 "${APP_PID}" 2>/dev/null || fail "regents-cloak died after serving status/doctor"
 
-# Hard kill (-9) + orphan check + stale-socket recovery
+# Hard kill (-9) + orphan check (via /proc/<pid>/cmdline to avoid Linux 15-char comm truncation) + stale-socket recovery
 kill -9 "${APP_PID}" 2>/dev/null || true; wait "${APP_PID}" 2>/dev/null || true; sleep 1
-LEFTOVER="$(pgrep -u "$(id -u)" -x 'regents-cloak|tor|cloak-near|cloak-sender|cloak-wallet|cloak-zcash-wallet|llama-server' || true)"
+LEFTOVER="$(python3 -c '
+import os, pathlib
+names = {"regents-cloak", "tor", "cloak-near", "cloak-sender", "cloak-wallet", "cloak-zcash-wallet", "cloak-share-worker", "cloak-handoff", "cloak-web", "cloak-workspace-agent", "llama-server", "firecracker"}
+uid, me, found = os.getuid(), os.getpid(), []
+for p in pathlib.Path("/proc").iterdir():
+    if not p.name.isdigit() or int(p.name) == me: continue
+    try:
+        if p.stat().st_uid != uid: continue
+        raw = (p / "cmdline").read_bytes().split(b"\0")
+        argv0 = raw[0].decode("utf-8", "ignore") if raw else ""
+        base = os.path.basename(argv0)
+        if base in names: found.append(f"{p.name}:{base}")
+    except OSError: continue
+print(" ".join(found))
+')"
 [[ -z "${LEFTOVER}" ]] || fail "Orphaned processes after kill -9: ${LEFTOVER}"
 
 /usr/bin/regents-cloak --background >"${TEST_LOG_DIR}/deb-app-relaunch.log" 2>&1 &

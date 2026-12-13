@@ -210,13 +210,16 @@ pub async fn check_broadcaster_fee_sanity(
         (gas_ceiling_wei.try_into().unwrap_or(u128::MAX), MIN_WETH_FEE_FLOOR, "native-weth-1:1")
     } else if fee_token == usdc {
         let (eth, usdc_r, _) = read_eth_usdc_feeds(rpc, feeds).await?;
+        if eth.decimals > 36 || usdc_r.decimals > 36 {
+            return Err(Failure::rejected("Chainlink feed returned unsupported decimals.", "chainlink decimals"));
+        }
         let num = gas_ceiling_wei
             .saturating_mul(eth.answer)
             .saturating_mul(U256::from(10u64).pow(U256::from(6u8 + usdc_r.decimals)));
         let den = U256::from(10u64)
             .pow(U256::from(18u8 + eth.decimals))
             .saturating_mul(usdc_r.answer);
-        let fair_u256 = if den.is_zero() { U256::ZERO } else { (num + den - U256::from(1)) / den };
+        let fair_u256 = if den.is_zero() { U256::ZERO } else { num.div_ceil(den) };
         (fair_u256.try_into().unwrap_or(u128::MAX), MIN_USDC_FEE_FLOOR, "chainlink-eth-usdc")
     } else {
         return Err(Failure::rejected("Gasless broadcaster fee verification currently supports USDC and WETH only.", "broadcaster fee token"));

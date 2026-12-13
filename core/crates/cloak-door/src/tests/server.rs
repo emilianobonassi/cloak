@@ -53,12 +53,48 @@ impl UpstreamAdapter for MockUpstream {
         })
     }
 }
+fn no_proxy_client() -> reqwest::Client { reqwest::Client::builder().no_proxy().build().unwrap() }
+async fn post_door(client: &reqwest::Client, server: &DoorServer, key: &str, path: &str, headers: &[(&str, &str)], body: impl Into<reqwest::Body>) -> reqwest::Response {
+    let mut req = client.post(format!("{}{path}", server.base_url()))
+        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json");
+    for &(k, v) in headers { req = req.header(k, v); }
+    req.body(body).send().await.unwrap()
+}
+async fn spawn_local_router(app: Router) -> (u16, tokio::task::JoinHandle<()>) {
+    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
+    let p = l.local_addr().unwrap().port();
+    let h = tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+    (p, h)
+}
+struct StubContextBackend { dir: PathBuf, allow_library: bool, leaked_snippet: Option<String> }
+impl ContextBackend for StubContextBackend {
+    fn check_permission(&self, _: Uuid, _: &str, _: ContextPermissionScope) -> cloak_core::PermissionCheckOutcome {
+        if self.allow_library {
+            cloak_core::PermissionCheckOutcome::Allowed { grant: cloak_core::PermissionGrant {
+                id: Uuid::new_v4(), app_id: Uuid::nil(), app_name: "remote".into(),
+                scope: ContextPermissionScope::ReadLibraryFiles, duration: cloak_core::PermissionDuration::Once,
+                granted_at: Utc::now(), expires_at: None, remaining_uses: Some(5), allowed_profile_categories: vec![],
+                allowed_output_folder: None, inference_budget_micro_usd: None, inference_spent_micro_usd: 0,
+            }}
+        } else { cloak_core::PermissionCheckOutcome::NeedsPrompt }
+    }
+    fn prompt_user<'a>(&'a self, _: Uuid, _: &'a str, _: ContextPermissionScope, _: &'a str) -> BoxFuture<'a, context_api::ContextPermissionDecision> {
+        Box::pin(async { context_api::ContextPermissionDecision { allowed: false, duration: None, allowed_profile_categories: vec![] } })
+    }
+    fn record_grant_and_consume(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &context_api::ContextPermissionDecision) -> Result<Vec<cloak_core::AiProfileCategory>, String> { Ok(vec![]) }
+    fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+    fn read_profile(&self, _: Option<&[cloak_core::AiProfileCategory]>) -> Vec<cloak_core::AiProfileEntry> { vec![] }
+    fn read_memory(&self) -> context_api::ContextMemorySnapshot {
+        context_api::ContextMemorySnapshot { user_md: if self.allow_library { "secret".into() } else { String::new() }, memory_md: String::new() }
+    }
+    fn read_projects(&self) -> Vec<cloak_core::ProjectProfile> { vec![] }
+    fn search_library(&self, _: &str, _: usize) -> Vec<context_api::ContextSearchHit> {
+        self.leaked_snippet.as_ref().map(|s| vec![context_api::ContextSearchHit { path: "notes.md".into(), title: "Notes".into(), snippet: s.clone() }]).unwrap_or_default()
+    }
+    fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
+}
 async fn ask_door(server: &DoorServer, key: &str, model: &str) -> (StatusCode, String) {
-    let r = reqwest::Client::builder().no_proxy().build().unwrap()
-        .post(format!("{}/v1/chat/completions", server.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"model": model, "messages": [{"role": "user", "content": "hello"}]})).unwrap())
-        .send().await.unwrap();
+    let r = post_door(&no_proxy_client(), server, key, "/v1/chat/completions", &[], serde_json::to_vec(&json!({"model": model, "messages": [{"role": "user", "content": "hello"}]})).unwrap()).await;
     (StatusCode::from_u16(r.status().as_u16()).unwrap(), r.text().await.unwrap())
 }
 async fn ask_guest_door(door: &GuestDoor, pass: &str) -> (StatusCode, String) {
@@ -244,9 +280,7 @@ async fn door_forwards_loopback_context_api_and_neural_pii() {
             assert!(!m.contains("dev@private.org"));
             axum::Json(json!({"id": "c1", "object": "chat.completion", "model": "qwen3-local", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": format!("Local reply for {m}")}}]}))
         }));
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
-    let lp = l.local_addr().unwrap().port();
-    let lh = tokio::spawn(async move { let _ = axum::serve(l, local_app).await; });
+    let (lp, lh) = spawn_local_router(local_app).await;
     assert!(LoopbackUpstreamAdapter::new(Some("http://10.0.0.5:11434".into())).is_err());
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = CloakConfig { neural_pii: true, default_route: DoorRoute::Local, ..Default::default() };
@@ -255,15 +289,15 @@ async fn door_forwards_loopback_context_api_and_neural_pii() {
     state.set_neural_pii(Arc::new(cloak_core::NeuralPiiManager::new(dir.path().join("newmean-pii"))));
     let key = state.create_app("Aider").one_time_api_key;
     let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = no_proxy_client();
     assert_eq!(client.get(format!("{}/v1/models", srv.base_url())).header("Authorization", format!("Bearer {key}")).header("Sec-Fetch-Site", "cross-site").send().await.unwrap().status(), 403);
-    assert_eq!(client.get(format!("{}/v1/context/financial", srv.base_url())).header("Authorization", format!("Bearer {key}")).send().await.unwrap().status(), 403);
-    assert_eq!(client.get(format!("{}/v1/context/publish", srv.base_url())).header("Authorization", format!("Bearer {key}")).send().await.unwrap().status(), 403);
+    for path in ["/v1/context/financial", "/v1/context/publish"] {
+        assert_eq!(client.get(format!("{}{path}", srv.base_url())).header("Authorization", format!("Bearer {key}")).send().await.unwrap().status(), 403);
+    }
     let req_body = r#"{"model":"qwen3-local","messages":[{"role":"user","content":"Email dev@private.org"}]}"#;
-    let blocked = client.post(format!("{}/v1/chat/completions", srv.base_url())).header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json").body(req_body).send().await.unwrap();
-    assert_eq!(blocked.status(), 503);
+    assert_eq!(post_door(&client, &srv, &key, "/v1/chat/completions", &[], req_body).await.status(), 503);
     state.update_config(|c| c.firewall_snapshot.neural_pii_failure_policy_is_block = false);
-    let ok = client.post(format!("{}/v1/chat/completions", srv.base_url())).header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json").body(req_body).send().await.unwrap();
+    let ok = post_door(&client, &srv, &key, "/v1/chat/completions", &[], req_body).await;
     assert_eq!(ok.status(), 200);
     assert_eq!(ok.headers().get("x-cloak-privacy-mode").and_then(|v| v.to_str().ok()), Some("degraded-regex-only"));
     let j: Value = ok.json().await.unwrap();
@@ -283,26 +317,18 @@ async fn responses_api_local_4xx_passthrough_and_guest_profile_gate() {
             }
             axum::Json(json!({"id": "c-resp", "object": "chat.completion", "model": "qwen3-local", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": format!("Resp for {m}")}}]})).into_response()
         }));
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
-    let lp = l.local_addr().unwrap().port();
-    let lh = tokio::spawn(async move { let _ = axum::serve(l, local_app).await; });
+    let (lp, lh) = spawn_local_router(local_app).await;
     let cfg = CloakConfig { default_route: DoorRoute::Local, ..CloakConfig::default() };
     let state = DoorState::new(cfg, SpendLedger::in_memory(), Arc::new(LoopbackUpstreamAdapter::new(Some(format!("http://127.0.0.1:{lp}"))).unwrap()));
     let key = state.create_app("Codex").one_time_api_key;
     let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let resp_ok = client.post(format!("{}/v1/responses", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .body(r#"{"model":"qwen3-local","input":"Hi Mira Vale at mira@example.com"}"#)
-        .send().await.unwrap();
+    let client = no_proxy_client();
+    let resp_ok = post_door(&client, &srv, &key, "/v1/responses", &[], r#"{"model":"qwen3-local","input":"Hi Mira Vale at mira@example.com"}"#).await;
     assert_eq!(resp_ok.status(), 200);
     let rj: Value = resp_ok.json().await.unwrap();
     assert_eq!(rj["object"], "response");
     assert!(rj["output"][0]["content"][0]["text"].as_str().unwrap().contains("Mira Vale"));
-    let resp_400 = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .body(r#"{"model":"qwen3-local","messages":[{"role":"user","content":"BAD_LOCAL_400"}]}"#)
-        .send().await.unwrap();
+    let resp_400 = post_door(&client, &srv, &key, "/v1/chat/completions", &[], r#"{"model":"qwen3-local","messages":[{"role":"user","content":"BAD_LOCAL_400"}]}"#).await;
     assert_eq!(resp_400.status(), 400);
     assert!(resp_400.text().await.unwrap().contains("context_length_exceeded"));
     // Guest agent attempting cloud route under LocalOnly must be refused (403) before upstream send.
@@ -321,22 +347,19 @@ async fn door_serves_decisions_systemone_and_local_embeddings_with_tripwire() {
             let p: Value = serde_json::from_slice(&b).unwrap();
             axum::Json(json!({"object": "list", "model": p["model"], "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}]}))
         }));
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.unwrap();
-    let lp = l.local_addr().unwrap().port();
-    let lh = tokio::spawn(async move { let _ = axum::serve(l, local_app).await; });
+    let (lp, lh) = spawn_local_router(local_app).await;
     let state = DoorState::new(CloakConfig::default(), SpendLedger::in_memory(), Arc::new(LoopbackUpstreamAdapter::new(Some(format!("http://127.0.0.1:{lp}"))).unwrap()));
     let key = state.create_app("Agent").one_time_api_key;
     let srv = DoorServer::bind(state, 0).await.unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let post_json = |path: &str, body: &'static str| client.post(format!("{}{path}", srv.base_url())).header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json").body(body).send();
-    let dec: Value = post_json("/v1/decisions", r#"{"input":"NDA trade secret roadmap","predicate":"contains_proprietary_secrets"}"#).await.unwrap().json().await.unwrap();
+    let client = no_proxy_client();
+    let dec: Value = post_door(&client, &srv, &key, "/v1/decisions", &[], r#"{"input":"NDA trade secret roadmap","predicate":"contains_proprietary_secrets"}"#).await.json().await.unwrap();
     assert_eq!((dec["kind"].as_str(), dec["result"].as_bool()), (Some("predicate"), Some(true)));
-    let sys1: Value = post_json("/v1/systemone", r#"{"input":"Summarize this note","choice":["local_fast","local_heavy","cloud_coding","cloud_reasoning"]}"#).await.unwrap().json().await.unwrap();
+    let sys1: Value = post_door(&client, &srv, &key, "/v1/systemone", &[], r#"{"input":"Summarize this note","choice":["local_fast","local_heavy","cloud_coding","cloud_reasoning"]}"#).await.json().await.unwrap();
     assert_eq!(sys1["choice"].as_str(), Some("local_fast"));
-    let emb = post_json("/v1/embeddings", r#"{"model":"nomic-embed","input":"hello local rag"}"#).await.unwrap();
+    let emb = post_door(&client, &srv, &key, "/v1/embeddings", &[], r#"{"model":"nomic-embed","input":"hello local rag"}"#).await;
     assert_eq!(emb.status(), 200);
     assert_eq!(emb.json::<Value>().await.unwrap()["data"][0]["embedding"].as_array().unwrap().len(), 3);
-    assert_eq!(post_json("/v1/embeddings", r#"{"model":"nomic-embed","input":"AKIAIOSFODNN7EXAMPLE"}"#).await.unwrap().status(), 400);
+    assert_eq!(post_door(&client, &srv, &key, "/v1/embeddings", &[], r#"{"model":"nomic-embed","input":"AKIAIOSFODNN7EXAMPLE"}"#).await.status(), 400);
     srv.shutdown().await;
     lh.abort();
 }
@@ -456,53 +479,18 @@ async fn hermes_session_affinity_preserves_cache_control_and_routes_local_aux() 
     state.set_reworder(Arc::new(|t| Box::pin(async move { Ok(t) })));
     let key = state.create_app("Hermes").one_time_api_key;
     let srv = DoorServer::bind(state, 0).await.unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-
-    let req_a = json!({
-        "model": "cloak",
-        "messages": [
-            {"role": "system", "content": [
-                {"type": "text", "text": "System scaffold for alice@acme.example", "cache_control": {"type": "ephemeral"}},
-                {"type": "text", "text": "Dynamic tail"}
-            ]},
-            {"role": "user", "content": "Reply to alice@acme.example"}
-        ]
-    });
-    let r_a1 = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}"))
-        .header("X-Cloak-Session-Id", "hermes-session-a")
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&req_a).unwrap()).send().await.unwrap();
+    let client = no_proxy_client();
+    let req_a = json!({"model": "cloak", "messages": [{"role": "system", "content": [{"type": "text", "text": "System scaffold for alice@acme.example", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "Dynamic tail"}]}, {"role": "user", "content": "Reply to alice@acme.example"}]});
+    let r_a1 = post_door(&client, &srv, &key, "/v1/chat/completions", &[("X-Cloak-Session-Id", "hermes-session-a")], serde_json::to_vec(&req_a).unwrap()).await;
     assert_eq!(r_a1.status(), 200);
     assert!(r_a1.text().await.unwrap().contains("Ack alice@acme.example."));
 
-    let req_b = json!({
-        "model": "cloak",
-        "messages": [{"role": "user", "content": "Ping bob@beta.example"}]
-    });
-    let r_b1 = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}"))
-        .header("X-Cloak-Session-Id", "hermes-session-b")
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&req_b).unwrap()).send().await.unwrap();
+    let r_b1 = post_door(&client, &srv, &key, "/v1/chat/completions", &[("X-Cloak-Session-Id", "hermes-session-b")], r#"{"model":"cloak","messages":[{"role":"user","content":"Ping bob@beta.example"}]}"#).await;
     assert_eq!(r_b1.status(), 200);
     assert!(r_b1.text().await.unwrap().contains("Ack bob@beta.example."));
 
-    let aux_req = json!({"model": "cloak-local-only", "messages": [{"role": "user", "content": "Compress context"}]});
-    let r_aux = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}"))
-        .header("X-Cloak-Session-Id", "hermes-session-a")
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&aux_req).unwrap()).send().await.unwrap();
-    assert_eq!(r_aux.status(), 200);
-
-    let hdr_local = json!({"model": "cloak", "messages": [{"role": "user", "content": "Search local"}]});
-    let r_hdr = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}"))
-        .header("X-Cloak-Route", "local")
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&hdr_local).unwrap()).send().await.unwrap();
-    assert_eq!(r_hdr.status(), 200);
+    assert_eq!(post_door(&client, &srv, &key, "/v1/chat/completions", &[("X-Cloak-Session-Id", "hermes-session-a")], r#"{"model":"cloak-local-only","messages":[{"role":"user","content":"Compress context"}]}"#).await.status(), 200);
+    assert_eq!(post_door(&client, &srv, &key, "/v1/chat/completions", &[("X-Cloak-Route", "local")], r#"{"model":"cloak","messages":[{"role":"user","content":"Search local"}]}"#).await.status(), 200);
 
     {
         let calls = up.calls.lock().unwrap();
@@ -595,29 +583,6 @@ async fn hermes_phase2_cached_tokens_and_remote_mcp_bridge_enforcement() {
             })
         }
     }
-    struct AllowSearchBackend { dir: PathBuf, fake_key: String }
-    impl ContextBackend for AllowSearchBackend {
-        fn check_permission(&self, _: Uuid, _: &str, _: ContextPermissionScope) -> cloak_core::PermissionCheckOutcome {
-            cloak_core::PermissionCheckOutcome::Allowed { grant: cloak_core::PermissionGrant {
-                id: Uuid::new_v4(), app_id: Uuid::nil(), app_name: "remote".into(),
-                scope: ContextPermissionScope::ReadLibraryFiles, duration: cloak_core::PermissionDuration::Once,
-                granted_at: Utc::now(), expires_at: None, remaining_uses: Some(5), allowed_profile_categories: vec![], allowed_output_folder: None,
-                inference_budget_micro_usd: None, inference_spent_micro_usd: 0,
-            }}
-        }
-        fn prompt_user<'a>(&'a self, _: Uuid, _: &'a str, _: ContextPermissionScope, _: &'a str) -> BoxFuture<'a, context_api::ContextPermissionDecision> {
-            Box::pin(async { context_api::ContextPermissionDecision { allowed: false, duration: None, allowed_profile_categories: vec![] } })
-        }
-        fn record_grant_and_consume(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &context_api::ContextPermissionDecision) -> Result<Vec<cloak_core::AiProfileCategory>, String> { Ok(vec![]) }
-        fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
-        fn read_profile(&self, _: Option<&[cloak_core::AiProfileCategory]>) -> Vec<cloak_core::AiProfileEntry> { vec![] }
-        fn read_memory(&self) -> context_api::ContextMemorySnapshot { context_api::ContextMemorySnapshot { user_md: "secret".into(), memory_md: String::new() } }
-        fn read_projects(&self) -> Vec<cloak_core::ProjectProfile> { vec![] }
-        fn search_library(&self, _: &str, _: usize) -> Vec<context_api::ContextSearchHit> {
-            vec![context_api::ContextSearchHit { path: "notes.md".into(), title: "Notes".into(), snippet: format!("Leaked {}", self.fake_key) }]
-        }
-        fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
-    }
     let tmp = tempfile::tempdir().unwrap();
     let fake_key = format!("sk-proj-{}", "c".repeat(32));
     let mut cfg = CloakConfig::default();
@@ -625,81 +590,52 @@ async fn hermes_phase2_cached_tokens_and_remote_mcp_bridge_enforcement() {
     cfg.default_route = DoorRoute::Venice;
     let state = DoorState::new(cfg, SpendLedger::in_memory(), Arc::new(CachedUpstream));
     state.set_reworder(Arc::new(|t| Box::pin(async move { Ok(t) })));
-    state.set_context_backend(Arc::new(AllowSearchBackend { dir: tmp.path().to_path_buf(), fake_key: fake_key.clone() }));
+    state.set_context_backend(Arc::new(StubContextBackend { dir: tmp.path().to_path_buf(), allow_library: true, leaked_snippet: Some(format!("Leaked {fake_key}")) }));
     let local_key = state.create_app("Hermes").one_time_api_key;
     let lease = cloak_core::create_hermes_remote_mcp_lease(tmp.path(), 8742, "Cloud Agent", 60, false, false, SecurityProfile::PrivateCloud, false).unwrap();
     let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = no_proxy_client();
+    let hi_body = r#"{"model":"cloak","messages":[{"role":"user","content":"hi"}]}"#;
 
     // 1. Cached-token receipt plumbing + header
-    let r = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {local_key}")).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"model": "cloak", "messages": [{"role": "user", "content": "hi"}]})).unwrap())
-        .send().await.unwrap();
+    let r = post_door(&client, &srv, &local_key, "/v1/chat/completions", &[], hi_body).await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers().get("x-cloak-prompt-cache-hit-pct").and_then(|v| v.to_str().ok()), Some("80"));
     let act = state.list_recent_activity();
     assert_eq!(act[0].cached_prompt_tokens, Some(800));
+    assert!(act[0].summary.contains("800 cached (80%)"));
     // 1b. Worker Margin Guard on X-Cloak-Task-Id blocks over-margin paid cloud calls with HTTP 402!
     cloak_core::register_task_margin_budget(tmp.path(), "t-door-cap", 1_000, 1_000, Some("Claude Code")).unwrap();
     cloak_core::record_task_cloud_spend(tmp.path(), "t-door-cap", 100, Some("Claude Code"));
-    let capped = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {local_key}")).header("Content-Type", "application/json")
-        .header("X-Cloak-Task-Id", "t-door-cap")
-        .body(serde_json::to_vec(&json!({"model": "cloak", "messages": [{"role": "user", "content": "hi"}]})).unwrap())
-        .send().await.unwrap();
+    let capped = post_door(&client, &srv, &local_key, "/v1/chat/completions", &[("X-Cloak-Task-Id", "t-door-cap")], hi_body).await;
     assert_eq!(capped.status(), 402);
     assert!(capped.text().await.unwrap().contains("task_margin_budget_exhausted"));
-    assert!(act[0].summary.contains("800 cached (80%)"));
 
     // 2. Remote MCP token MUST be 403-rejected on LLM endpoints
-    let llm_reject = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {}", lease.one_time_token)).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"model": "cloak", "messages": [{"role": "user", "content": "hi"}]})).unwrap())
-        .send().await.unwrap();
-    assert_eq!(llm_reject.status(), 403);
+    assert_eq!(post_door(&client, &srv, &lease.one_time_token, "/v1/chat/completions", &[], hi_body).await.status(), 403);
 
     // 3. Remote MCP token works on /v1/context/mcp, restricts tools, and scrubs outbound secrets!
-    let list: Value = client.post(format!("{}/v1/context/mcp", srv.base_url()))
-        .header("Authorization", format!("Bearer {}", lease.one_time_token)).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap())
-        .send().await.unwrap().json().await.unwrap();
+    let list: Value = post_door(&client, &srv, &lease.one_time_token, "/v1/context/mcp", &[], r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await.json().await.unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"cloak_search_library") && !names.contains(&"cloak_get_memory") && !names.contains(&"cloak_tm_list_tasks"));
 
-    let forbidden: Value = client.post(format!("{}/v1/context/mcp", srv.base_url()))
-        .header("Authorization", format!("Bearer {}", lease.one_time_token)).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "cloak_get_memory", "arguments": {}}})).unwrap())
-        .send().await.unwrap().json().await.unwrap();
+    let forbidden: Value = post_door(&client, &srv, &lease.one_time_token, "/v1/context/mcp", &[], r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cloak_get_memory","arguments":{}}}"#).await.json().await.unwrap();
     assert_eq!(forbidden["error"]["data"]["code"], "remote_mcp_tool_forbidden");
 
-    let search_txt = client.post(format!("{}/v1/context/mcp", srv.base_url()))
-        .header("Authorization", format!("Bearer {}", lease.one_time_token)).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "cloak_search_library", "arguments": {"query": "notes"}}})).unwrap())
-        .send().await.unwrap().text().await.unwrap();
+    let search_txt = post_door(&client, &srv, &lease.one_time_token, "/v1/context/mcp", &[], r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cloak_search_library","arguments":{"query":"notes"}}}"#).await.text().await.unwrap();
     assert!(!search_txt.contains(&fake_key) && search_txt.contains("[REDACTED"));
     srv.shutdown().await;
 }
 
 #[tokio::test]
 async fn health_check_models_skips_usage_counters_while_enforcing_auth_and_pause() {
-    struct ModelsUpstream;
-    impl UpstreamAdapter for ModelsUpstream {
-        fn list_models<'a>(&'a self, _: DoorRoute) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
-            Box::pin(async { Ok(serde_json::to_vec(&json!({"object": "list", "data": [{"id": "m1"}, {"id": "m2"}]})).unwrap()) })
-        }
-        fn complete<'a>(&'a self, _: DoorRoute, _: Vec<u8>, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
-            Box::pin(async { Err(DoorFailure::invalid_upstream()) })
-        }
-    }
-    let state = DoorState::new(CloakConfig::default(), SpendLedger::in_memory(), Arc::new(ModelsUpstream));
+    let state = DoorState::new(CloakConfig::default(), SpendLedger::in_memory(), Arc::new(MockUpstream::listing(&["m1", "m2"], &[])));
     let created = state.create_app("Claude Code");
     let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
     let ok = verify_door_connection(srv.port(), Some(&created.one_time_api_key)).await;
     assert!(ok.ok && ok.status_code == 200 && ok.model_count == 2);
     let app_after = state.list_apps().into_iter().find(|a| a.id == created.app.id).unwrap();
-    assert_eq!(app_after.requests, 0);
-    assert!(app_after.last_used.is_none());
+    assert!(app_after.requests == 0 && app_after.last_used.is_none());
     let bad = verify_door_connection(srv.port(), Some("cloak-invalid-key")).await;
     assert!(!bad.ok && bad.status_code == 401);
     let mut paused_policy = app_after.policy.clone();
@@ -712,73 +648,57 @@ async fn health_check_models_skips_usage_counters_while_enforcing_auth_and_pause
 
 #[tokio::test]
 async fn wave3_cloak_auto_economy_routes_routine_local_and_escalates_complex_with_margin_guard() {
-    struct DirOnlyBackend { dir: PathBuf }
-    impl ContextBackend for DirOnlyBackend {
-        fn check_permission(&self, _: Uuid, _: &str, _: ContextPermissionScope) -> cloak_core::PermissionCheckOutcome { cloak_core::PermissionCheckOutcome::NeedsPrompt }
-        fn prompt_user<'a>(&'a self, _: Uuid, _: &'a str, _: ContextPermissionScope, _: &'a str) -> BoxFuture<'a, context_api::ContextPermissionDecision> {
-            Box::pin(async { context_api::ContextPermissionDecision { allowed: false, duration: None, allowed_profile_categories: vec![] } })
-        }
-        fn record_grant_and_consume(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &context_api::ContextPermissionDecision) -> Result<Vec<cloak_core::AiProfileCategory>, String> { Ok(vec![]) }
-        fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
-        fn read_profile(&self, _: Option<&[cloak_core::AiProfileCategory]>) -> Vec<cloak_core::AiProfileEntry> { vec![] }
-        fn read_memory(&self) -> context_api::ContextMemorySnapshot { context_api::ContextMemorySnapshot { user_md: String::new(), memory_md: String::new() } }
-        fn read_projects(&self) -> Vec<cloak_core::ProjectProfile> { vec![] }
-        fn search_library(&self, _: &str, _: usize) -> Vec<context_api::ContextSearchHit> { vec![] }
-        fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
-    }
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = CloakConfig::default();
     cfg.set_security_profile(SecurityProfile::PrivateCloud);
     cfg.default_route = DoorRoute::Near;
     cfg.smart_auto_failover = true;
     let mock = Arc::new(MockUpstream::listing(&["qwen3-coder"], &[]));
-    let state = DoorState::new(cfg.clone(), SpendLedger::in_memory(), mock.clone());
-    state.set_context_backend(Arc::new(DirOnlyBackend { dir: tmp.path().to_path_buf() }));
+    let state = DoorState::new(cfg, SpendLedger::in_memory(), mock.clone());
+    state.set_context_backend(Arc::new(StubContextBackend { dir: tmp.path().to_path_buf(), allow_library: false, leaked_snippet: None }));
     let key = state.create_app("EconomyHarness").one_time_api_key;
     let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = no_proxy_client();
 
-    // 1. Routine turn with model="cloak-auto-economy" -> MUST run on $0 Local AI!
-    let r_local = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&json!({"model": "cloak-auto-economy", "messages": [{"role": "user", "content": "Format this JSON and fix typo"}]})).unwrap())
-        .send().await.unwrap();
-    assert_eq!(r_local.status(), 200);
-    assert_eq!(r_local.headers().get("x-cloak-economy-decision").and_then(|v| v.to_str().ok()), Some("local"));
-    assert_eq!(*mock.last_route.lock().unwrap(), Some(DoorRoute::Local));
+    let ask_eco = |hdrs: &'static [(&'static str, &'static str)], prompt: &str| {
+        let body = serde_json::to_vec(&json!({"model": "cloak-auto-economy", "messages": [{"role": "user", "content": prompt}]})).unwrap();
+        post_door(&client, &srv, &key, "/v1/chat/completions", hdrs, body)
+    };
+    let assert_eco = |r: reqwest::Response, dec: &str, route: DoorRoute| {
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("x-cloak-economy-decision").and_then(|v| v.to_str().ok()), Some(dec));
+        assert_eq!(*mock.last_route.lock().unwrap(), Some(route));
+    };
 
-    // 2. Complex architectural / retry turn -> escalates to Private Cloud (Near)!
-    let r_esc = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .header("X-Cloak-Local-Retry", "1")
-        .body(serde_json::to_vec(&json!({"model": "cloak-auto-economy", "messages": [{"role": "user", "content": "Architect multi-file distributed consensus formal proof and security audit for race condition"}]})).unwrap())
-        .send().await.unwrap();
-    assert_eq!(r_esc.status(), 200);
-    assert_eq!(r_esc.headers().get("x-cloak-economy-decision").and_then(|v| v.to_str().ok()), Some("escalated"));
-    assert_eq!(*mock.last_route.lock().unwrap(), Some(DoorRoute::Near));
+    // 1. Routine turn -> $0 Local AI; 2. Complex retry -> Private Cloud (Near)
+    assert_eco(ask_eco(&[], "Format this JSON and fix typo").await, "local", DoorRoute::Local);
+    assert_eco(ask_eco(&[("X-Cloak-Local-Retry", "1")], "Architect multi-file distributed consensus formal proof and security audit for race condition").await, "escalated", DoorRoute::Near);
 
-    // 3. Exhausted Taskmarket Margin Guard -> stays on $0 Local AI with local-fallback (no cloud overspend)!
+    // 3. Exhausted Taskmarket Margin Guard -> local-fallback; 4. LocalOnly -> local
     cloak_core::register_task_margin_budget(tmp.path(), "tm-eco-cap", 1_000, 1_000, Some("EconomyHarness")).unwrap();
     cloak_core::record_task_cloud_spend(tmp.path(), "tm-eco-cap", 100, Some("EconomyHarness"));
-    let r_cap = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .header("X-Cloak-Task-Id", "tm-eco-cap")
-        .header("X-Cloak-Local-Retry", "2")
-        .body(serde_json::to_vec(&json!({"model": "cloak-auto-economy", "messages": [{"role": "user", "content": "Architect multi-file security audit"}]})).unwrap())
-        .send().await.unwrap();
-    assert_eq!(r_cap.status(), 200);
-    assert_eq!(r_cap.headers().get("x-cloak-economy-decision").and_then(|v| v.to_str().ok()), Some("local-fallback"));
-    assert_eq!(*mock.last_route.lock().unwrap(), Some(DoorRoute::Local));
-
-    // 4. LocalOnly profile -> NEVER escalates even on retry #2!
+    assert_eco(ask_eco(&[("X-Cloak-Task-Id", "tm-eco-cap"), ("X-Cloak-Local-Retry", "2")], "Architect multi-file security audit").await, "local-fallback", DoorRoute::Local);
     state.update_config(|c| c.set_security_profile(SecurityProfile::LocalOnly));
-    let r_lo = client.post(format!("{}/v1/chat/completions", srv.base_url()))
-        .header("Authorization", format!("Bearer {key}")).header("Content-Type", "application/json")
-        .header("X-Cloak-Local-Retry", "2")
-        .body(serde_json::to_vec(&json!({"model": "cloak-auto-economy", "messages": [{"role": "user", "content": "Architect multi-file security audit"}]})).unwrap())
-        .send().await.unwrap();
-    assert_eq!(r_lo.status(), 200);
-    assert_eq!(r_lo.headers().get("x-cloak-economy-decision").and_then(|v| v.to_str().ok()), Some("local"));
-    assert_eq!(*mock.last_route.lock().unwrap(), Some(DoorRoute::Local));
+    assert_eco(ask_eco(&[("X-Cloak-Local-Retry", "2")], "Architect multi-file security audit").await, "local", DoorRoute::Local);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_session_enforced_blocks_cloud_door_routes() {
+    let mut cfg = CloakConfig::default();
+    cfg.set_security_profile(SecurityProfile::PrivateCloud);
+    cfg.default_route = DoorRoute::Near;
+    cfg.offline_session_enforced = true;
+    let mock = Arc::new(MockUpstream::new());
+    let state = DoorState::new(cfg, SpendLedger::in_memory(), mock.clone());
+    let key = state.create_app("OfflineCheck").one_time_api_key;
+    let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
+    let (st, body) = ask_door(&srv, &key, "cloak-local").await;
+    assert_ne!(st, StatusCode::OK, "offline_session_enforced must block cloud Door routes: {body}");
+    assert!(body.contains("Offline Session"), "expected offline refusal reason, got: {body}");
+    assert!(mock.last_route.lock().unwrap().is_none(), "cloud upstream must not be called while offline");
+    state.update_config(|c| c.offline_session_enforced = false);
+    let (st_ok, _) = ask_door(&srv, &key, "cloak-local").await;
+    assert_eq!(st_ok, StatusCode::OK);
     srv.shutdown().await;
 }

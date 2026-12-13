@@ -104,14 +104,16 @@ struct ShieldedWalletChaosTests {
     @Test("Vector 4A: Mid-handshake & mid-stream Tor socket drops fail closed with 0 clearnet bytes leaked")
     func vector4TorCircuitDropsFailClosedZeroClearnetLeak() async throws {
         let clearnetCanary = try LocalClearnetCanaryListener(); defer { clearnetCanary.stop() }
-        for mode: ChaosSocks5Mode in [.dropAfterGreeting, .dropAfterAuth, .connectRefusedReply, .dropMidStreamAfterConnect] {
-            let hostileTor = try ChaosUnixSocks5Server(mode: mode); defer { hostileTor.stop() }
+        for mode: TestSocks5Mode in [.dropAfterGreeting, .dropAfterAuth, .connectRefusedReply, .dropMidStreamAfterConnect] {
+            let hostileTor = try TestUnixSocks5Server(mode: mode); defer { hostileTor.stop() }
             let tunnel = try await ShieldedWalletTunnel.start(allowing: ["127.0.0.1", "ethereum-rpc.publicnode.com"], transport: .tor(socketPath: hostileTor.socketPath)); defer { tunnel.stop() }
             let auth = Data("chaos:\(mode.rawValue)".utf8).base64EncodedString()
-            let response = try sendConnectAndRead(port: tunnel.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\nProxy-Authorization: Basic \(auth)\r\n\r\n", payload: "probe-bytes")
+            let (hdr, body) = try testSendLoopbackConnect(port: tunnel.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\nProxy-Authorization: Basic \(auth)\r\n\r\n", payload: "probe-bytes")
+            let response = hdr + body
             switch mode {
             case .dropAfterGreeting, .dropAfterAuth, .connectRefusedReply: #expect(response.contains("502 Bad Gateway"), "Tor failure mode \(mode.rawValue) MUST fail closed with 502 Bad Gateway, got: \(response)")
             case .dropMidStreamAfterConnect: #expect(response.contains("200 Connection established")); #expect(!response.contains("CLEARNET"))
+            default: break
             }
         }
         #expect(clearnetCanary.acceptedCount == 0, "ZERO clearnet bytes may ever leak on Tor failure!")
@@ -175,7 +177,6 @@ struct ShieldedWalletChaosTests {
         #expect(!(try Self.makeAuditReport(stateFileEncryptedV2: false)).allCriticalChecksPassing, "RED-5B AUDIT GAP: unencrypted state file!")
     }
 }
-private enum ChaosSocks5Mode: String, Sendable { case dropAfterGreeting, dropAfterAuth, connectRefusedReply, dropMidStreamAfterConnect }
 private final class LocalClearnetCanaryListener: @unchecked Sendable {
     let port: UInt16; private let listenFD: Int32; private let lock = NSLock(); private var count = 0
     var acceptedCount: Int { lock.lock(); defer { lock.unlock() }; return count }
@@ -194,51 +195,4 @@ private final class LocalClearnetCanaryListener: @unchecked Sendable {
         }.start()
     }
     func stop() { Darwin.shutdown(listenFD, SHUT_RDWR); Darwin.close(listenFD) }
-}
-private final class ChaosUnixSocks5Server: @unchecked Sendable {
-    let socketPath: String; private let listenFD: Int32; private let mode: ChaosSocks5Mode
-    init(mode: ChaosSocks5Mode) throws {
-        self.mode = mode; self.socketPath = "/tmp/csw-chaos-\(UUID().uuidString.prefix(10)).sock"; _ = unlink(socketPath)
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0); guard fd >= 0 else { throw POSIXError(.EIO) }
-        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX); let pathBytes = Array(socketPath.utf8)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in for (i, b) in pathBytes.enumerated() where i < raw.count - 1 { raw[i] = b } }
-        let bindRes = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        guard bindRes == 0, Darwin.listen(fd, 16) == 0 else { Darwin.close(fd); throw POSIXError(.EADDRINUSE) }
-        self.listenFD = fd; Thread { [weak self] in self?.acceptLoop() }.start()
-    }
-    func stop() { Darwin.shutdown(listenFD, SHUT_RDWR); Darwin.close(listenFD); _ = unlink(socketPath) }
-    private func acceptLoop() { while true { let cfd = Darwin.accept(listenFD, nil, nil); if cfd < 0 { break }; handleClient(cfd); Darwin.close(cfd) } }
-    private func handleClient(_ fd: Int32) {
-        guard readExact(fd, count: 3) != nil else { return }; if mode == .dropAfterGreeting { return }; writeAll(fd, [0x05, 0x02])
-        guard let authHead = readExact(fd, count: 2), authHead[0] == 0x01, readExact(fd, count: Int(authHead[1])) != nil,
-              let passLen = readExact(fd, count: 1), readExact(fd, count: Int(passLen[0])) != nil else { return }
-        if mode == .dropAfterAuth { return }; writeAll(fd, [0x01, 0x00])
-        guard let reqHead = readExact(fd, count: 4), reqHead[3] == 0x03, let hostLen = readExact(fd, count: 1), readExact(fd, count: Int(hostLen[0]) + 2) != nil else { return }
-        if mode == .connectRefusedReply { writeAll(fd, [0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]); return }
-        writeAll(fd, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]); var scratch = [UInt8](repeating: 0, count: 64); _ = Darwin.read(fd, &scratch, scratch.count)
-    }
-    private func readExact(_ fd: Int32, count: Int) -> [UInt8]? {
-        var out = [UInt8](repeating: 0, count: count), offset = 0
-        while offset < count { let n = out.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!.advanced(by: offset), count - offset) }; if n <= 0 { return nil }; offset += n }
-        return out
-    }
-    private func writeAll(_ fd: Int32, _ bytes: [UInt8]) {
-        bytes.withUnsafeBytes { ptr in var sent = 0; while sent < bytes.count { let n = Darwin.write(fd, ptr.baseAddress!.advanced(by: sent), bytes.count - sent); if n <= 0 { break }; sent += n } }
-    }
-}
-private func sendConnectAndRead(port: UInt16, request: String, payload: String) throws -> String {
-    let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { throw POSIXError(.EIO) }; defer { Darwin.close(fd) }
-    var tv = timeval(tv_sec: 5, tv_usec: 0); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-    var addr = sockaddr_in(); addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian; addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    let res = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-    guard res == 0 else { throw POSIXError(.ECONNREFUSED) }
-    let reqBytes = Array(request.utf8); _ = reqBytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, reqBytes.count) }
-    var headerBuf = Data(), chunk = [UInt8](repeating: 0, count: 1024); let delim = Data("\r\n\r\n".utf8)
-    while headerBuf.range(of: delim) == nil { let n = Darwin.read(fd, &chunk, chunk.count); if n <= 0 { break }; headerBuf.append(contentsOf: chunk[0..<n]) }
-    let headerText = String(decoding: headerBuf, as: UTF8.self)
-    if headerText.contains("200 Connection established") {
-        let payBytes = Array(payload.utf8); _ = payBytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, payBytes.count) }
-        let n = Darwin.read(fd, &chunk, chunk.count); if n > 0 { return headerText + String(decoding: chunk[0..<n], as: UTF8.self) }
-    }
-    return headerText
 }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, ArrowLeftRight, ArrowUpRight, CheckCircle2, Cloud, Download, FolderOpen, KeyRound, Lock, Plus, QrCode, RefreshCw, ShieldCheck, Slash, Upload, Wallet, XCircle } from "lucide-react";
 import { PROOF_FRESHNESS_OPTS, SECURITY_PROFILE_META, VAULT_WALLET_KIND_META, dollarsToCents, firstStop, formatMicroUsd, formatRelativeTime, type AppStateSnapshot, type ChainBalanceSummaryDto, type CloudPrivacyTag, type EvaluatedPrivacyTaxonomyDto, type FirewallRulePatch, type MemoryDto, type NearAttestationResultDto, type PhalaCheckResultDto, type Phase3RuntimeStatusDto, type ProofFreshness, type ProviderCredentialsStatusDto, type ProviderDefinitionDto, type SecretsBrokerSnapshotDto, type SecurityProfile, type VaultExportResultDto, type VaultImportResultDto, type VaultInspectResultDto, type VaultWalletDto, type VaultWalletKind, type VeniceConnectionCheckDto, type VeniceCreditBalanceDto, type VenicePays } from "../types/cloak";
 import type { Chat } from "../lib/chatHistory";
@@ -157,17 +157,20 @@ export function PrivateCloudView({
 
   const readBalances = useCallback(async () => { try { const b = await cloakIpc.getWalletBalances(); setBalError(null); return b; } catch (err) { setBalError(errText(err)); return null; } }, []);
   const refreshBalAct = useAsyncAction(async (): Promise<VeniceCreditBalanceDto | null> => {
+    const canReadBalances = profile !== "localOnly" && termsAccepted;
     const canReadVenice = profile === "privateCloud" && (termsAccepted || Boolean(creds?.hasVeniceKey));
-    if (!termsAccepted && !canReadVenice) return null;
+    if (!canReadBalances && !canReadVenice) return null;
     const seq = ++balSeqRef.current;
-    const [next, vc] = await Promise.all([termsAccepted ? readBalances() : Promise.resolve(null), canReadVenice ? cloakIpc.getVeniceCreditBalance().catch(() => null) : Promise.resolve(null)]);
+    const [next, vc] = await Promise.all([canReadBalances ? readBalances() : Promise.resolve(null), canReadVenice ? cloakIpc.getVeniceCreditBalance().catch(() => null) : Promise.resolve(null)]);
     if (balSeqRef.current !== seq) return null;
     if (next) setBalances(next); if (vc) setVeniceCredit(vc); return vc;
   });
   const refreshBalances = useCallback(async () => (await refreshBalAct.run()) ?? null, [refreshBalAct.run]);
   const refreshCloudState = useCallback(async () => {
     const seq = ++cloudSeqRef.current, balSeq = ++balSeqRef.current;
-    const [status, list, bal, p3] = await Promise.all([cloakIpc.getProviderCredentialsStatus(), cloakIpc.listVaultWallets(), termsAccepted ? readBalances() : Promise.resolve(null), cloakIpc.getPhase3RuntimeStatus().catch(() => null)]);
+    const canReadBalances = profile !== "localOnly" && termsAccepted;
+    if (!canReadBalances) setBalError(null);
+    const [status, list, bal, p3] = await Promise.all([cloakIpc.getProviderCredentialsStatus(), cloakIpc.listVaultWallets(), canReadBalances ? readBalances() : Promise.resolve(null), cloakIpc.getPhase3RuntimeStatus().catch(() => null)]);
     if (cloudSeqRef.current !== seq) return;
     const vc = profile === "privateCloud" && (termsAccepted || status.hasVeniceKey) ? await cloakIpc.getVeniceCreditBalance().catch(() => null) : null;
     if (cloudSeqRef.current !== seq) return;
@@ -256,7 +259,7 @@ export function PrivateCloudView({
     venice: { title: "Venice", rail: state.venicePays === "key" ? "Venice account — DIEM / USD credits" : "Pays in USDC on Base (x402)", status: state.venicePays === "key" ? (creds?.hasVeniceKey ? <StatusPill tone="green">Key saved</StatusPill> : <StatusPill tone="amber">Key missing</StatusPill>) : <StatusPill tone={veniceCredit?.walletCreditUsd ? "green" : "neutral"}>{veniceCredit?.walletCreditUsd != null ? `${dollarsToCents(veniceCredit.walletCreditUsd)} credit` : "Base USDC"}</StatusPill> },
     near: { title: "NEAR AI", rail: "Hardware-verified TEE · API key", status: creds?.hasNearKey ? <StatusPill tone="green">Key saved</StatusPill> : <StatusPill tone="amber">Key missing</StatusPill> },
     phala: { title: "Phala", rail: "Verified TEE · API key", status: keyPill(creds?.configuredProviders?.includes("phala")) },
-    chutes: { title: "Chutes", rail: "Standard HTTPS · API key", status: compatPill("chutes") },
+    chutes: { title: "Chutes", rail: state.chutesE2eeEnabled ? "Attested E2EE required (blocked 501)" : "Standard HTTPS · API key", status: state.chutesE2eeEnabled ? <StatusPill tone="amber">E2EE blocked</StatusPill> : compatPill("chutes") },
     orbio: { title: "Orbio", rail: "Attested Incognito · 737-Model Gateway · Tools & Infra (OAuth)", status: <StatusPill tone="neutral">OAuth Suite</StatusPill> },
     opengradient: { title: "OpenGradient", rail: "OHTTP Relay & Base $OPG x402", status: creds?.configuredProviders?.includes("opengradient_private") || wallets.some((w) => w.kind === "opengradient") ? <StatusPill tone="green">Configured</StatusPill> : <StatusPill tone="neutral">Not set</StatusPill> },
     prime_inference: { title: "Prime", rail: "Prime Hosted & Gateway · API key", status: compatPill("prime_inference") },
@@ -266,15 +269,14 @@ export function PrivateCloudView({
     akashml: { title: "AkashML", rail: "Direct AkashML host · API key", status: compatPill("akashml") },
   };
   const modesFor = (id: Exclude<CloudProviderTab, "wallets">) => taxonomy?.providers.find((p) => p.providerId === id)?.modes ?? [];
-  const providerMatches = (id: Exclude<CloudProviderTab, "wallets">) => selectedTags.length === 0 || modesFor(id).some((m) => m.runnable && selectedTags.every((t) => m.enforcedTags.includes(t)));
   const displayModeFor = (id: Exclude<CloudProviderTab, "wallets">) => {
     const r = modesFor(id).filter((m) => m.runnable);
     return (selectedTags.length ? r.find((m) => selectedTags.every((t) => m.enforcedTags.includes(t))) : r[0]) ?? r[0] ?? null;
   };
   const toggleTagFilter = (t: CloudPrivacyTag) => setSelectedTags((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
-  const visibleProviderGroups = CLOUD_PROVIDER_GROUPS.map((g) => ({ ...g, providers: g.providers.filter((id) => allowedTabs.includes(id)) })).filter((g) => g.providers.length > 0);
-  const galleryProviders = visibleProviderGroups.flatMap((g) => g.providers);
-  const filteredGalleryProviders = galleryProviders.filter(providerMatches);
+  const visibleProviderGroups = useMemo(() => CLOUD_PROVIDER_GROUPS.map((g) => ({ ...g, providers: g.providers.filter((id) => allowedTabs.includes(id)) })).filter((g) => g.providers.length > 0), [allowedTabs]);
+  const galleryProviders = useMemo(() => visibleProviderGroups.flatMap((g) => g.providers), [visibleProviderGroups]);
+  const filteredGalleryProviders = useMemo(() => galleryProviders.filter((id) => selectedTags.length === 0 || (taxonomy?.providers.find((p) => p.providerId === id)?.modes ?? []).some((m) => m.runnable && selectedTags.every((t) => m.enforcedTags.includes(t)))), [galleryProviders, selectedTags, taxonomy]);
   const tabLabel = (id: CloudProviderTab) => CLOUD_PROVIDER_TABS.find((t) => t.id === id)?.label ?? id;
   const termsPrompt = <SubtlePanel className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-[12.5px]"><span className="text-sec">Accept the Beta Wallet Terms in Overview to pay from a wallet.</span><button type="button" className="cloak-btn-primary shrink-0" onClick={() => setSelectedTab("wallets")}>Review Terms…</button></SubtlePanel>;
   const tokenTorToggle = <ToggleRow title="Route through Tor" description="Hides your IP from the cloud provider, but causes slower requests." disabled={profile !== "privateCloud"} checked={fw.tokenTor} onChange={(tokenTor) => void onUpdateRule({ tokenTor })} />;
@@ -526,10 +528,11 @@ export function PrivateCloudView({
 
           {isCompatTab(activeTab) && (() => {
             const def = Array.isArray(providerDefs) ? providerDefs.find((d) => d.id === activeTab) : undefined, hasKey = Boolean(creds?.configuredProviders?.includes(activeTab));
+            const compatTor = activeTab === "prime_inference" ? Boolean(state.primeTor) : fw.tokenTor;
             const disclaimer = activeTab === "prime_inference" ? "This cap is enforced locally by Regents Cloak. Prime Inference API keys do not expose an automatic remote spend cap; review billing in your Prime Intellect account."
-              : activeTab === "chutes" ? `Standard HTTPS — selecting a TEE model here does NOT enable client-side encryption.${state.platform === "windows" ? " Chutes Attested E2EE is unavailable on Windows." : ""}` : null;
+              : activeTab === "chutes" ? (state.chutesE2eeEnabled ? "Attested E2EE is required: Chutes chat is fail-closed with HTTP 501 until live ML-KEM-768 negotiation ships." : `Standard HTTPS — selecting a TEE model here does NOT enable client-side encryption.${state.platform === "windows" ? " Chutes Attested E2EE is unavailable on Windows." : ""}`) : null;
             return (
-              <ProviderCard title={def?.displayName ?? activeTab} rail={def?.baseUrl ?? ""} summary={COMPAT_SUMMARIES[activeTab]} status={<div className="flex items-center gap-2">{keyPill(hasKey)}<button type="button" onClick={() => setPendingExternalUrl(CLOUD_PROVIDER_URLS[activeTab])} aria-label={`Open ${def?.displayName ?? activeTab} website`} title={`Open ${CLOUD_PROVIDER_URLS[activeTab]} in default browser…`} className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border border-hairline bg-card text-sec transition-colors hover:border-[var(--accent)] hover:text-ink cursor-pointer"><ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></button></div>}
+              <ProviderCard title={def?.displayName ?? activeTab} rail={def?.baseUrl ?? ""} summary={COMPAT_SUMMARIES[activeTab]} status={<div className="flex items-center gap-2">{activeTab === "chutes" && state.chutesE2eeEnabled && <StatusPill tone="amber">E2EE blocked (501)</StatusPill>}{keyPill(hasKey)}<button type="button" onClick={() => setPendingExternalUrl(CLOUD_PROVIDER_URLS[activeTab])} aria-label={`Open ${def?.displayName ?? activeTab} website`} title={`Open ${CLOUD_PROVIDER_URLS[activeTab]} in default browser…`} className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border border-hairline bg-card text-sec transition-colors hover:border-[var(--accent)] hover:text-ink cursor-pointer"><ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></button></div>}
                 advancedOpen={Boolean(openAdv[activeTab])} onToggleAdvanced={() => toggleAdv(activeTab)}
                 advancedContent={
                   <div className="space-y-3">
@@ -563,9 +566,9 @@ export function PrivateCloudView({
                   </div>
                 }>
                 {def && <PrivacyFactMatrix def={def} disclaimer={disclaimer} modes={modesFor(activeTab)} />}
-                {profile === "privateCloud" && activeTab === "prime_inference" && state.primeTor && <InlineTorBanner message="Tor routing is enabled for Prime, but Tor is currently stopped." running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
+                {profile === "privateCloud" && compatTor && <InlineTorBanner message={`Tor routing is enabled for ${def?.displayName ?? activeTab}, but Tor is currently stopped.`} running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
                 <ProviderApiKeyForm key={activeTab} id={`${activeTab}-api-key`} label={`${def?.displayName ?? activeTab} API key`} hasKey={hasKey} onSave={(k) => saveCompatKey(activeTab, k)} onClear={() => saveCompatKey(activeTab, null)}
-                  extra={hasKey ? <button type="button" disabled={compatSaving || compatTestAct.busy || profile !== "privateCloud" || (activeTab === "prime_inference" && Boolean(state.primeTor) && !torRunning)} title={profile !== "privateCloud" ? "Switch Connections to All modes to test this provider." : activeTab === "prime_inference" && state.primeTor && !torRunning ? "Start Tor or disable Prime Tor routing first." : "Check live API key, transport policy, and model catalog."} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void compatTestAct.run(activeTab)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${compatTestAct.busy ? "animate-spin" : ""}`} />{compatTestAct.busy ? "Testing…" : "Test"}</button> : undefined} />
+                  extra={hasKey ? <button type="button" disabled={compatSaving || compatTestAct.busy || profile !== "privateCloud" || (compatTor && !torRunning)} title={profile !== "privateCloud" ? "Switch Connections to All modes to test this provider." : compatTor && !torRunning ? "Start Tor or disable Tor routing first." : "Check live API key, transport policy, and model catalog."} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void compatTestAct.run(activeTab)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${compatTestAct.busy ? "animate-spin" : ""}`} />{compatTestAct.busy ? "Testing…" : "Test"}</button> : undefined} />
                 {compatTest && <p role={compatTest.ok ? undefined : "alert"} className={`flex items-start gap-1.5 text-[12px] [overflow-wrap:anywhere] ${compatTest.ok ? "text-ok" : "text-warn"}`}>{compatTest.ok ? <CheckCircle2 aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" /> : <AlertCircle aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" />}<span>{compatTest.text}</span></p>}
                 {compatNote && <p className="text-[12px] text-sec break-all">{compatNote}</p>}
               </ProviderCard>

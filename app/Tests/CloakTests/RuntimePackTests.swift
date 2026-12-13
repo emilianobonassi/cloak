@@ -19,25 +19,10 @@ struct RuntimePackTests {
         }
         override func stopLoading() {}
     }
-    private static func sha256Hex(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
-    private static func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "cloak-runtime-pack-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true); return dir
-    }
+    private static func sha256Hex(_ data: Data) -> String { cloakTestSHA256Hex(data) }
+    private static func makeTempDir() throws -> URL { try makeCloakTestTempDir("cloak-runtime-pack-test") }
     private static func makeTarGz(files: [(relPath: String, data: Data)], root: URL, tarArgs: [String]? = nil) throws -> Data {
-        let stage = root.appending(path: "stage-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
-        for (relPath, data) in files {
-            let url = stage.appending(path: relPath)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: url)
-        }
-        let archive = root.appending(path: "archive-\(UUID().uuidString).tar.gz"), proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        proc.arguments = ["-czf", archive.path, "-C", stage.path] + (tarArgs ?? files.map(\.relPath))
-        var env = ProcessInfo.processInfo.environment; env["COPYFILE_DISABLE"] = "1"; proc.environment = env
-        try proc.run(); proc.waitUntilExit(); #expect(proc.terminationStatus == 0)
-        return try Data(contentsOf: archive)
+        try cloakTestMakeTarGz(files: files, root: root, tarArgs: tarArgs)
     }
     private static func stubSession(returning data: Data) -> URLSession {
         StubURLProtocol.handler = { req in

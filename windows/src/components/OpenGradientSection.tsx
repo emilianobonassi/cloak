@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck, Wallet } from "lucide-react";
 import { cloakIpc } from "../lib/ipc";
 import { errText, formatCount, formatDecimalString, formatInt, shortMiddle } from "../lib/format";
@@ -64,6 +64,11 @@ function validateRelayUrl(raw: string): string | null {
   } catch { return "Enter a valid HTTPS OpenGradient relay URL."; }
 }
 
+function validatePcrHash(raw: string): string | null {
+  const t = raw.trim();
+  return !t || /^0x[0-9a-fA-F]{64}$/.test(t) ? null : "PCR pin must be empty or 0x followed by 64 hex characters.";
+}
+
 export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOverview, onAnnounce }: {
   canReachCloud: boolean; termsAccepted: boolean; onOpenOverview: () => void; onAnnounce: (msg: string) => void;
 }) {
@@ -75,6 +80,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [relayDraft, setRelayDraft] = useState("");
   const [pcrDraft, setPcrDraft] = useState("");
+  const dirtyRef = useRef({ relay: false, pcr: false });
   const [capDraft, setCapDraft] = useState("5.0");
   const [receiptsShown, setReceiptsShown] = useState(PAGE_SIZE);
   const [note, setNote] = useState<string | null>(null);
@@ -87,7 +93,9 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
         cloakIpc.opengradientAction<OgStatus>("status"),
         cloakIpc.opengradientAction<OgReceipt[]>("recent_receipts"),
       ]);
-      setStatus(st); setReceipts(r); setRelayDraft(st.relayUrl); setPcrDraft(st.expectedPcrHash ?? "");
+      setStatus(st); setReceipts(r);
+      if (!dirtyRef.current.relay) setRelayDraft(st.relayUrl);
+      if (!dirtyRef.current.pcr) setPcrDraft(st.expectedPcrHash ?? "");
     } catch (e) { setError(errText(e)); }
   }, [setError]);
 
@@ -95,6 +103,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
 
   const capError = useMemo(() => validateOpgCap(capDraft), [capDraft]);
   const relayError = useMemo(() => validateRelayUrl(relayDraft), [relayDraft]);
+  const pcrError = useMemo(() => validatePcrHash(pcrDraft), [pcrDraft]);
   const teesPage = useFilteredPage(tees, (t, q) =>
     t.endpoint.toLowerCase().includes(q) || t.teeId.toLowerCase().includes(q) || t.pcrHash.toLowerCase().includes(q) || t.paymentAddress.toLowerCase().includes(q), PAGE_SIZE);
 
@@ -111,7 +120,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
             {status?.walletAddress
               ? <StatusPill tone="green" icon={<Wallet aria-hidden="true" className="h-3 w-3 shrink-0" />}>Base $OPG Wallet Ready</StatusPill>
               : <StatusPill tone="neutral">No $OPG Wallet</StatusPill>}
-            <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3 shrink-0" />}>RSA-PSS Local Verify On</StatusPill>
+            <StatusPill tone={status?.verifyBeforeRelease === false ? "amber" : "green"} icon={<ShieldCheck aria-hidden="true" className="h-3 w-3 shrink-0" />}>{status?.verifyBeforeRelease === false ? "RSA-PSS Verify Off" : "RSA-PSS Local Verify On"}</StatusPill>
           </div>
           <div className="min-w-0 max-w-full">
             <SegmentedControl<"private" | "verified" | "receipts"> ariaLabel="OpenGradient track" value={tab} onChange={setTab} options={[
@@ -150,8 +159,8 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
             <SubtlePanel className="p-3.5 space-y-2">
               <p className="text-[12px] font-medium text-sec">OHTTP Relay URL (allowlisted OpenGradient hosts only)</p>
               <div className="flex flex-wrap gap-2">
-                <input type="text" value={relayDraft} onChange={(e) => setRelayDraft(e.target.value)} aria-invalid={relayError !== null} className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
-                <button type="button" disabled={busy || relayError !== null} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { await cloakIpc.opengradientAction("set_relay_url", { relayUrl: relayDraft.trim() }); setNote("Updated OHTTP relay URL."); })}>Save Relay</button>
+                <input type="text" value={relayDraft} onChange={(e) => { dirtyRef.current.relay = true; setRelayDraft(e.target.value); }} aria-invalid={relayError !== null} className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
+                <button type="button" disabled={busy || relayError !== null} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { await cloakIpc.opengradientAction("set_relay_url", { relayUrl: relayDraft.trim() }); dirtyRef.current.relay = false; setNote("Updated OHTTP relay URL."); })}>Save Relay</button>
               </div>
               {relayError && <p role="alert" className="text-[11px] text-err">{relayError}</p>}
             </SubtlePanel>
@@ -221,9 +230,10 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
                 <button type="button" disabled={busy || !canReachCloud} className="cloak-btn-secondary inline-flex items-center gap-1 shrink-0" onClick={() => void run(async () => { const list = await cloakIpc.opengradientAction<OgTee[]>("list_active_tees"); setTees(list); teesPage.resetPage(); setNote(`Loaded ${formatCount(list.length, "active enclave", "active enclaves")} from TEERegistry.`); })}><RefreshCw aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />Discover Enclaves</button>
               </div>
               <div className="flex flex-wrap gap-2">
-                <input type="text" value={pcrDraft} onChange={(e) => setPcrDraft(e.target.value)} placeholder="Optional 0x... 64-hex PCR hash" className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
-                <button type="button" disabled={busy} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { await cloakIpc.opengradientAction("set_pcr_pin", { pcrHash: pcrDraft.trim() || null }); setNote(pcrDraft.trim() ? "Saved enclave PCR pin." : "Cleared PCR pin."); })}>Save Pin</button>
+                <input type="text" value={pcrDraft} onChange={(e) => { dirtyRef.current.pcr = true; setPcrDraft(e.target.value); }} aria-invalid={pcrError !== null} placeholder="Optional 0x... 64-hex PCR hash" className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
+                <button type="button" disabled={busy || pcrError !== null} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { await cloakIpc.opengradientAction("set_pcr_pin", { pcrHash: pcrDraft.trim() || null }); dirtyRef.current.pcr = false; setNote(pcrDraft.trim() ? "Saved enclave PCR pin." : "Cleared PCR pin."); })}>Save Pin</button>
               </div>
+              {pcrError && <p role="alert" className="text-[11px] text-err">{pcrError}</p>}
               {tees.length > 0 && (
                 <div className="space-y-2 pt-1">
                   {tees.length > 5 && (

@@ -27,7 +27,7 @@ struct IMDClient: Sendable {
     private func get<T: Decodable & Sendable>(_ path: String) async throws -> T {
         try Task.checkCancellation()
         guard let url = URL(string: "https://api.imd.fun\(path)") else { throw IMDReadError.changed }
-        let (data, response) = try await session.data(from: url)
+        let (bytes, response) = try await session.bytes(from: url)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw IMDReadError.unreachable }
         switch http.statusCode {
@@ -36,13 +36,21 @@ struct IMDClient: Sendable {
         case 429, 503:
             if http.statusCode == 503, http.value(forHTTPHeaderField: "Retry-After") == nil { throw IMDReadError.http(503) }
             let value = http.value(forHTTPHeaderField: "Retry-After") ?? "60"
-            if let delay = UInt(value) { throw IMDReadError.limited(.now.addingTimeInterval(Double(delay))) }
+            if let delay = UInt(value) { throw IMDReadError.limited(.now.addingTimeInterval(Double(min(max(delay, 1), 900)))) }
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = .gmt
             formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-            throw IMDReadError.limited(formatter.date(from: value) ?? .now.addingTimeInterval(60))
+            let parsed = formatter.date(from: value) ?? .now.addingTimeInterval(60)
+            let clamped = min(max(parsed.timeIntervalSinceNow, 1), 900)
+            throw IMDReadError.limited(.now.addingTimeInterval(clamped))
         default: throw IMDReadError.http(http.statusCode)
+        }
+        if response.expectedContentLength > 4 << 20 { throw IMDReadError.changed }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < 4 << 20 else { throw IMDReadError.changed }
+            data.append(byte)
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -56,6 +64,7 @@ struct IMDClient: Sendable {
     // Partial reads may be absent even for a known job. A service-wide pause still applies.
     private func optional<T: Decodable & Sendable>(_ path: String) async throws -> T? {
         do { return try await get(path) }
+        catch is CancellationError { throw CancellationError() }
         catch IMDReadError.limited(let until) { throw IMDReadError.limited(until) }
         catch { return nil }
     }
@@ -67,7 +76,7 @@ struct IMDClient: Sendable {
         case .workers:
             let swarm: IMDSwarm = try await get("/swarm")
             guard swarm.health.reachable else { throw IMDReadError.unreachable }
-            guard swarm.seats.allSatisfy({ $0.key == String($0.value.tokenId) }) else { throw IMDReadError.changed }
+            guard swarm.at > 0, swarm.seats.allSatisfy({ $0.key == String($0.value.tokenId) }) else { throw IMDReadError.changed }
             let rows = swarm.seats.values.sorted {
                 if $0.working != $1.working { return $0.working }
                 if $0.last != $1.last { return ($0.last ?? "") > ($1.last ?? "") }

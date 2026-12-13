@@ -1,7 +1,7 @@
 //! Unified Cloud Usage Accounting, Venice DIEM & Rate Limits, Pre-Send Cloud Cost
 //! Estimates, Funds Activity Analytics/Exports, and Tray Credit Glance (macOS 0.7.0 parity).
 use std::collections::BTreeMap; use chrono::{DateTime, Duration, Utc}; use serde::{Deserialize, Serialize}; use serde_json::{Value, json}; use crate::security_profile::DoorRoute;
-use crate::spend_guard::{SpendReceipt, SpendReceiptStatus, format_micro_usd}; use crate::surplus::SurplusTurnReceipt;
+use crate::spend_guard::{SpendReceipt, SpendReceiptStatus, format_micro_usd};
 /// How a cloud turn was funded: directly from a self-custodial wallet or from a
 /// provider account/API-key credit bucket (e.g. Venice DIEM / USD / bundled credits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum CloudFundingKind { WalletPayment, AccountCredit, }
@@ -98,16 +98,6 @@ impl CloudUsageReceipt {
             usd_credits_micro_usd: (has_reported && paid_with_key).then_some(usd_micro).flatten(), eth_spent_gwei: None, rail_label: Some(rail.into()), note: if interrupted {
                 Some("Stopped early — provider cost unresolved.".into()) } else if !has_reported { Some("Provider omitted cost for this turn.".into()) } else { None },
             upstream_request_id: None, cancellation_confirmed: interrupted.then_some(false), metering_delay_warning: false, } }
-    /// Builds a normalized usage receipt from a Surplus Intelligence turn receipt.
-    pub fn from_surplus_turn(receipt: &SurplusTurnReceipt, prompt_tokens: Option<u64>, completion_tokens: Option<u64>, paid_with_key: bool,) -> Self {
-        let cost = receipt.settled_micro_usd.or(receipt.buyer_cost_micro_usd); let settled = cost.is_some(); let rail = match (paid_with_key, receipt.payment_scheme) {
-            (true, _) => "Surplus API Key", (false, Some(crate::surplus::SurplusPaymentScheme::Upto)) => "Surplus Permit2 Base USDC", (false, _) => "Surplus x402 Base USDC", };
-        Self { funding_kind: funding_for(paid_with_key), cost_source: if settled { CloudCostSource::Reported } else { CloudCostSource::Unknown },
-            status: if settled { CloudUsageStatus::Settled } else { CloudUsageStatus::Unresolved }, prompt_tokens, completion_tokens,
-            total_tokens: sum_opt_u64(prompt_tokens, completion_tokens), cached_input_tokens: None, reasoning_tokens: None, compute_value_micro_usd: cost,
-            diem_credits_micro_usd: None, usd_credits_micro_usd: paid_with_key.then_some(cost).flatten(), eth_spent_gwei: None, rail_label: Some(rail.into()),
-            note: receipt.savings_usd.as_ref().map(|s| format!("Saved {s} vs list price")), upstream_request_id: None, cancellation_confirmed: None, metering_delay_warning: false,
-        } }
     /// Builds an unresolved usage receipt when cost could not be observed (never fakes `$0`).
     pub fn unresolved(funding_kind: CloudFundingKind, rail_label: impl Into<String>, note: impl Into<String>, prompt_tokens: Option<u64>, completion_tokens: Option<u64>,) -> Self {
         Self { funding_kind, cost_source: CloudCostSource::Unknown, status: CloudUsageStatus::Unresolved, prompt_tokens, completion_tokens,

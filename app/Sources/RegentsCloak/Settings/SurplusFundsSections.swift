@@ -77,7 +77,7 @@ struct SurplusFundsSections: View {
             let probeBlocked: String? = !running ? "Start Tor (or switch off Tor) and accept wallet terms first."
                 : (settings.surplusRequireZDR && surplus.providerCatalog?.zdrRoutingAvailable == false ? "Surplus Zero Data Retention is currently unavailable upstream."
                     : (settings.surplusPays == .key ? (surplus.hasKey != true ? "Add your Surplus API key first." : nil)
-                        : (surplus.presence.address == nil ? "Create a Surplus Base USDC wallet first." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : nil))))
+                        : (surplus.isBaseNetworkBlocked ? "Base is disabled in Spend Guardrails." : (surplus.presence.address == nil ? "Create a Surplus Base USDC wallet first." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : nil)))))
             let probeBtn = Button(surplus.probing ? "Testing…" : "Run Check") { Task { await surplus.runRouteProbe() } }.controlSize(.small).fixedSize().disabled(probeBlocked != nil || surplus.probing).tip(probeBlocked ?? "Send a tiny zero-PII probe prompt (capped at $0.05).")
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { probeInfo.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); probeBtn }
@@ -167,13 +167,13 @@ struct SurplusFundsSections: View {
             else { Text("Optional one-time bounded Base USDC approval to Permit2 (`0x0000…8BA3`) so turns settle actual token cost instead of the quoted max. Requires ~$0.01 Base ETH for approval gas.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             TMFlowLayout(spacing: 8) {
                 Picker("Permit2 cap", selection: $permit2CapMicroUSD) { ForEach(Self.permit2CapPresets, id: \.microUSD) { Text($0.label).tag($0.microUSD) } }.labelsHidden().controlSize(.small).fixedSize()
-                let permit2DisabledTip: String? = !running ? "Start Tor (or turn off Tor) first." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : (!surplus.hasPermit2Gas ? "Add ~$0.01 of ETH on Base to this address for one-time Permit2 approval gas." : nil))
+                let permit2DisabledTip: String? = !running ? "Start Tor (or turn off Tor) first." : (surplus.isBaseNetworkBlocked ? "Base is disabled in Spend Guardrails." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : (!surplus.hasPermit2Gas ? "Add ~$0.01 of ETH on Base to this address for one-time Permit2 approval gas." : nil)))
                 Button(surplus.approvingPermit2 ? "Approving…" : (hasAllowance ? "Update Cap" : "Enable Exact-Usage")) { Task { await surplus.approvePermit2(capMicroUSD: permit2CapMicroUSD) } }
-                    .controlSize(.small).fixedSize().disabled(!running || surplus.approvingPermit2 || surplus.paymentUncertain || !surplus.hasPermit2Gas)
+                    .controlSize(.small).fixedSize().disabled(!running || surplus.isBaseNetworkBlocked || surplus.approvingPermit2 || surplus.paymentUncertain || !surplus.hasPermit2Gas)
                     .tip(permit2DisabledTip ?? "Approve a bounded Base USDC allowance to Permit2 for exact-usage billing.")
                 if hasAllowance {
                     Button("Revoke", role: .destructive) { Task { await surplus.approvePermit2(capMicroUSD: 0) } }
-                        .controlSize(.small).fixedSize().disabled(!running || surplus.approvingPermit2 || surplus.paymentUncertain || !surplus.hasPermit2Gas)
+                        .controlSize(.small).fixedSize().disabled(!running || surplus.isBaseNetworkBlocked || surplus.approvingPermit2 || surplus.paymentUncertain || !surplus.hasPermit2Gas)
                         .tip(permit2DisabledTip ?? "Set Permit2 allowance back to $0.")
                 }
             }

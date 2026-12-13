@@ -69,12 +69,16 @@ jobs:
           cache: pnpm
           cache-dependency-path: windows/pnpm-lock.yaml
 
-      - name: Build Windows Tauri frontend
+      - name: Build & test Windows Tauri frontend
         working-directory: windows
         run: |
-          pnpm install
+          pnpm install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test src/tests/stateMachines.test.mjs
 
       - name: Clippy & test Windows Tauri Rust shell
         run: |

@@ -29,6 +29,12 @@ struct OpenGradientPane: View {
         guard let v = Double(t), v.isFinite, v > 0, v <= 1_000_000 else { return "Cap must be a positive number up to 1,000,000 OPG." }
         return nil
     }
+    private var pcrPinError: String? {
+        let t = pcrPinDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        return t.wholeMatch(of: /^0[xX][0-9a-fA-F]{64}$/) == nil ? "PCR hash must be 0x followed by 64 hex characters." : nil
+    }
+    private var torBlocked: Bool { settings.tokenTor && Launch.supervisor.torSocket == nil }
     private var filteredTees: [OpenGradientTeeSummaryDTO] {
         let q = teeQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return q.isEmpty ? og.activeTees : og.activeTees.filter { $0.endpoint.lowercased().contains(q) || $0.teeId.lowercased().contains(q) || $0.pcrHash.lowercased().contains(q) || $0.paymentAddress.lowercased().contains(q) }
@@ -42,7 +48,7 @@ struct OpenGradientPane: View {
                     Text("OpenGradient").font(.headline)
                     Text("Confidential OHTTP (no wallet) & Direct Base $OPG x402 · Registry-attested AWS Nitro TEEs").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(); Button("Doctor") { og.runDoctor() }.controlSize(.small).disabled(og.busyMessage != nil)
+                Spacer(); Button("Doctor") { og.runDoctor() }.controlSize(.small).disabled(og.busyMessage != nil || torBlocked)
             }
             let shownTab = previewTab ?? tab
             let trackBinding = Binding(get: { shownTab }, set: { tab = $0 })
@@ -51,7 +57,8 @@ struct OpenGradientPane: View {
                 Picker("Track", selection: trackBinding) { trackItems }.pickerStyle(.segmented)
                 Picker("Track", selection: trackBinding) { trackItems }.pickerStyle(.menu)
             }
-        }.onChange(of: settings.securityProfile) { _, _ in og.refreshStatus() }
+        }.onAppear { if pcrPinDraft.isEmpty, let pin = og.status?.expectedPcrHash { pcrPinDraft = pin } }
+        .onChange(of: settings.securityProfile) { _, _ in og.refreshStatus() }
         .sheet(isPresented: $showWalletTerms) {
             WalletTermsGateView(settings: settings)
                 .frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
@@ -122,9 +129,7 @@ struct OpenGradientPane: View {
 
     @ViewBuilder private var verifiedX402Sections: some View {
         Section("Track 2 · OpenGradient Verified (Direct Base $OPG x402)") {
-            Text("Connects directly to an on-chain registered TEE with strict X.509 DER TLS certificate pinning, pays `$OPG` on Base via bounded Permit2 x402 from a dedicated isolated wallet, and verifies RSA-PSS locally.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("Connects directly to an on-chain registered TEE with strict X.509 DER TLS certificate pinning, pays `$OPG` on Base via bounded Permit2 x402 from a dedicated isolated wallet, and verifies RSA-PSS locally.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !settings.walletTermsAccepted {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Accept Beta Wallet Terms to create or spend from an isolated OpenGradient Base $OPG wallet.", systemImage: "exclamationmark.shield")
@@ -136,12 +141,8 @@ struct OpenGradientPane: View {
             } else {
                 if og.status?.paymentUncertainPending == true {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("Previous Base $OPG x402 payment status is pending reconciliation. Verify your Base $OPG balance before clearing this guard so Cloak never double-signs an ambiguous charge.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button("I Checked My Balance — Clear Guard") { og.clearPaymentGuard() }
-                            .controlSize(.small)
-                            .disabled(og.busyMessage != nil)
+                        Label("Previous Base $OPG x402 payment status is pending reconciliation. Verify your Base $OPG balance before clearing this guard so Cloak never double-signs an ambiguous charge.", systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        Button("I Checked My Balance — Clear Guard") { og.clearPaymentGuard() }.controlSize(.small).disabled(og.busyMessage != nil)
                     }
                 }
                 if let addr = og.walletAddress {
@@ -150,39 +151,32 @@ struct OpenGradientPane: View {
                     if let w = og.opgWallet {
                         LabeledContent("$OPG Balance", value: w.opgBalanceDisplay)
                         let allowance = formatPermit2Allowance(w.permit2AllowanceDisplay)
-                        if allowance.isUnlimited {
-                            CopyableMonoRow(label: "Permit2 Allowance", value: w.permit2AllowanceDisplay, display: "Unlimited", tooltip: "Raw allowance: \(w.permit2AllowanceDisplay) OPG")
-                        } else {
-                            LabeledContent("Permit2 Allowance", value: allowance.display)
-                        }
+                        if allowance.isUnlimited { CopyableMonoRow(label: "Permit2 Allowance", value: w.permit2AllowanceDisplay, display: "Unlimited", tooltip: "Raw allowance: \(w.permit2AllowanceDisplay) OPG") }
+                        else { LabeledContent("Permit2 Allowance", value: allowance.display) }
                         LabeledContent("Base ETH Gas", value: w.hasMinimumGas ? "Ready" : "Low ETH for Permit2 gas")
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Text("Bounded $OPG cap:").font(.caption).foregroundStyle(.secondary)
-                            TextField("2.0", text: $opgCapDraft, prompt: Text("2.0"))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                                .frame(minWidth: 90, maxWidth: 130)
+                            TextField("2.0", text: $opgCapDraft, prompt: Text("2.0")).labelsHidden().textFieldStyle(.roundedBorder).frame(minWidth: 90, maxWidth: 130)
                             Spacer(minLength: 0)
                         }
-                        if let capErr = opgCapError {
-                            Text(capErr).font(.caption).foregroundStyle(.red)
-                        }
+                        if let capErr = opgCapError { Text(capErr).font(.caption).foregroundStyle(.red) }
                         HStack(spacing: 8) {
+                            let baseBlocked = AppSettings.spendPolicy(in: .standard).enabled && !AppSettings.spendPolicy(in: .standard).allowedNetworks.contains(.base)
                             Button("Approve Permit2 Cap") { og.approvePermit2(opgCap: opgCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)) }
                                 .controlSize(.small)
-                                .disabled(og.busyMessage != nil || opgCapError != nil || og.status?.paymentUncertainPending == true || og.opgWallet?.hasMinimumGas == false)
-                                .tip(og.opgWallet?.hasMinimumGas == false ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 approval gas." : "Approve a bounded $OPG Permit2 cap.")
+                                .disabled(og.busyMessage != nil || torBlocked || baseBlocked || opgCapError != nil || og.status?.paymentUncertainPending == true || og.opgWallet?.hasMinimumGas == false)
+                                .tip(torBlocked ? "Start Tor or disable Tor routing first." : (baseBlocked ? "Base is disabled in Spend Guardrails." : (og.opgWallet?.hasMinimumGas == false ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 approval gas." : "Approve a bounded $OPG Permit2 cap.")))
                             if let w = og.opgWallet, w.permit2AllowanceWei != "0" {
                                 Button("Revoke", role: .destructive) { og.approvePermit2(opgCap: "0") }
                                     .controlSize(.small)
-                                    .disabled(og.busyMessage != nil || og.status?.paymentUncertainPending == true || !w.hasMinimumGas)
-                                    .tip(!w.hasMinimumGas ? "Add ~$0.01 Base ETH to revoke Permit2 allowance." : "Revoke $OPG Permit2 allowance (set to 0).")
+                                    .disabled(og.busyMessage != nil || torBlocked || baseBlocked || og.status?.paymentUncertainPending == true || !w.hasMinimumGas)
+                                    .tip(torBlocked ? "Start Tor or disable Tor routing first." : (baseBlocked ? "Base is disabled in Spend Guardrails." : (!w.hasMinimumGas ? "Add ~$0.01 Base ETH to revoke Permit2 allowance." : "Revoke $OPG Permit2 allowance (set to 0).")))
                             }
                             Button("Refresh Balances") { og.refreshOpgWalletStatus() }
                                 .controlSize(.small)
-                                .disabled(og.busyMessage != nil)
+                                .disabled(og.busyMessage != nil || torBlocked)
                         }
                     }
                 } else {
@@ -214,13 +208,14 @@ struct OpenGradientPane: View {
                 .fixedSize(horizontal: false, vertical: true)
             let pcrField = TextField("0x… 64-hex PCR hash (optional)", text: $pcrPinDraft, prompt: Text("0x… 64-hex PCR hash (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
             let pcrBtns = HStack(spacing: 6) {
-                Button("Save Pin") { og.savePcrPin(pcrPinDraft) }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil)
+                Button("Save Pin") { og.savePcrPin(pcrPinDraft) }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil || pcrPinError != nil)
                 if og.status?.expectedPcrHash != nil { Button("Clear") { pcrPinDraft = ""; og.savePcrPin("") }.controlSize(.small).fixedSize().disabled(og.busyMessage != nil) }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { pcrField.frame(minWidth: 180); pcrBtns }
                 VStack(alignment: .leading, spacing: 6) { pcrField; HStack { Spacer(minLength: 0); pcrBtns } }
             }
+            if let pcrPinError { Text(pcrPinError).font(.caption).foregroundStyle(.red) }
             if let activePin = og.status?.expectedPcrHash {
                 CopyableMonoRow(label: "Active PCR Pin", value: activePin)
             }
@@ -315,6 +310,7 @@ struct OpenGradientPane: View {
         .buttonStyle(.cloakProminent).controlSize(.small)
         .disabled(
             og.busyMessage != nil
+                || torBlocked
                 || og.models.isEmpty
                 || promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || promptDraft.count > Self.maxPromptChars

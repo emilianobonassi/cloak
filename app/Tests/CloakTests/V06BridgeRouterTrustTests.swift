@@ -27,154 +27,45 @@ struct V06BridgeRouterTrustTests {
         #expect(!BridgeAsset.arcUSDC.isValidAmount("5.1234567") && BridgeAsset.arcUSDC.isValidAmount("5.123456"))
     }
     @Test func crossRailBridgePolicyEnforcesProfileNetworksFeeCapsAndPermitIntegrity() {
-        let validArcToTempo = RelayBridgeQuote(
-            requestId: "0x17960969676800bf1123ebdffe17aae2f58c99cb6e2ddd6eaaa38e4112761581",
-            originChainId: 5042,
-            destinationChainId: 4217,
-            executionKind: .depositAddress,
-            depositAddress: "0x3fb0acab8a1599adfe38c678fab17dd64ec86931",
-            basePermit: nil,
-            amountInAtomic: "5000000000000000000",
-            amountInFormatted: "5",
-            amountInSymbol: "USDC",
-            amountInUsd: "5.00",
-            amountOutFormatted: "4.971455",
-            amountOutSymbol: "USDC",
-            amountOutUsd: "4.97",
-            relayerFeeUsd: "0.0285",
-            gasFeeUsd: "0.001",
-            timeEstimateSeconds: 1)
+        let reqID = "0x17960969676800bf1123ebdffe17aae2f58c99cb6e2ddd6eaaa38e4112761581"
+        func mkQuote(
+            originChainId: UInt64 = 5042, kind: RelayBridgeQuote.ExecutionKind = .depositAddress,
+            deposit: String? = "0x3fb0acab8a1599adfe38c678fab17dd64ec86931", permitValue: String? = nil,
+            inAtomic: String = "5000000000000000000", inFmt: String = "5", inUsd: String = "5.00",
+            outFmt: String = "4.971455", outUsd: String = "4.97", relayerFee: String = "0.0285", gasFee: String = "0.001"
+        ) -> RelayBridgeQuote {
+            RelayBridgeQuote(
+                requestId: reqID, originChainId: originChainId, destinationChainId: 4217, executionKind: kind,
+                depositAddress: deposit,
+                basePermit: permitValue.map {
+                    RelayBasePermitPayload(
+                        to: "0xccc88a9d1b4ed6b0eaba998850414b24f1c315be", value: $0, validAfter: 0, validBefore: 1_796_097_567,
+                        nonce: "0x3358cef1263c4363cefecc1a130d0677e81b42212fade35c1b43ad93208e8efb", api: "swap")
+                },
+                amountInAtomic: inAtomic, amountInFormatted: inFmt, amountInSymbol: "USDC", amountInUsd: inUsd,
+                amountOutFormatted: outFmt, amountOutSymbol: "USDC", amountOutUsd: outUsd,
+                relayerFeeUsd: relayerFee, gasFeeUsd: gasFee, timeEstimateSeconds: 1)
+        }
         func violation(_ result: Result<Void, CrossRailBridgePolicy.Violation>) -> CrossRailBridgePolicy.Violation? {
-            if case .failure(let v) = result { return v }
-            return nil
+            if case .failure(let v) = result { return v }; return nil
         }
-        // Valid under All modes + disabled/permissive SpendPolicy.
-        let ok = CrossRailBridgePolicy.validate(
-            quote: validArcToTempo,
-            origin: .arcUSDC,
-            destination: .tempoUSDCe,
-            profile: .privateCloud,
-            spendPolicy: .disabled)
-        #expect(violation(ok) == nil)
+        let validArcToTempo = mkQuote()
+        // Valid under All modes + disabled SpendPolicy; hard-blocked under Local only, Anon only, or disallowed network.
+        #expect(violation(CrossRailBridgePolicy.validate(quote: validArcToTempo, origin: .arcUSDC, destination: .tempoUSDCe, profile: .privateCloud, spendPolicy: .disabled)) == nil)
         #expect(validArcToTempo.feeDetailSummary == "Relayer $0.03 · Gas $0.0010")
-        // Hard-blocked under Local only and Anon only.
-        let blockedLocal = CrossRailBridgePolicy.validate(
-            quote: validArcToTempo,
-            origin: .arcUSDC,
-            destination: .tempoUSDCe,
-            profile: .localOnly,
-            spendPolicy: .disabled)
-        #expect(violation(blockedLocal) == .profileDisabled(.localOnly))
-        let blockedAnon = CrossRailBridgePolicy.validate(
-            quote: validArcToTempo,
-            origin: .arcUSDC,
-            destination: .tempoUSDCe,
-            profile: .anonCloud,
-            spendPolicy: .disabled)
-        #expect(violation(blockedAnon) == .profileDisabled(.anonCloud))
-        // Blocked when destination network is disabled in Spend Guardrails.
+        #expect(violation(CrossRailBridgePolicy.validate(quote: validArcToTempo, origin: .arcUSDC, destination: .tempoUSDCe, profile: .localOnly, spendPolicy: .disabled)) == .profileDisabled(.localOnly))
+        #expect(violation(CrossRailBridgePolicy.validate(quote: validArcToTempo, origin: .arcUSDC, destination: .tempoUSDCe, profile: .anonCloud, spendPolicy: .disabled)) == .profileDisabled(.anonCloud))
         let noTempoPolicy = SpendPolicy(enabled: true, allowedNetworks: [.arc, .base, .ethereum])
-        let blockedNet = CrossRailBridgePolicy.validate(
-            quote: validArcToTempo,
-            origin: .arcUSDC,
-            destination: .tempoUSDCe,
-            profile: .privateCloud,
-            spendPolicy: noTempoPolicy)
-        #expect(violation(blockedNet) == .networkDisallowed(.tempo))
+        #expect(violation(CrossRailBridgePolicy.validate(quote: validArcToTempo, origin: .arcUSDC, destination: .tempoUSDCe, profile: .privateCloud, spendPolicy: noTempoPolicy)) == .networkDisallowed(.tempo))
         // Blocked when fee ratio exceeds 15% on a $10 transfer.
-        let predatoryFeeQuote = RelayBridgeQuote(
-            requestId: validArcToTempo.requestId,
-            originChainId: 5042,
-            destinationChainId: 4217,
-            executionKind: .depositAddress,
-            depositAddress: "0x3fb0acab8a1599adfe38c678fab17dd64ec86931",
-            basePermit: nil,
-            amountInAtomic: "10000000000000000000",
-            amountInFormatted: "10",
-            amountInSymbol: "USDC",
-            amountInUsd: "10.00",
-            amountOutFormatted: "7.50",
-            amountOutSymbol: "USDC",
-            amountOutUsd: "7.50",
-            relayerFeeUsd: "2.40",
-            gasFeeUsd: "0.10",
-            timeEstimateSeconds: 1)
-        let blockedFee = CrossRailBridgePolicy.validate(
-            quote: predatoryFeeQuote,
-            origin: .arcUSDC,
-            destination: .tempoUSDCe,
-            profile: .privateCloud,
-            spendPolicy: .disabled)
-        if case .failure(.feeRatioTooHigh) = blockedFee {
-            // Expected fail-closed rejection.
-        } else {
-            Issue.record("Expected feeRatioTooHigh rejection, got \(blockedFee)")
-        }
+        let predatoryFeeQuote = mkQuote(inAtomic: "10000000000000000000", inFmt: "10", inUsd: "10.00", outFmt: "7.50", outUsd: "7.50", relayerFee: "2.40", gasFee: "0.10")
+        let blockedFee = CrossRailBridgePolicy.validate(quote: predatoryFeeQuote, origin: .arcUSDC, destination: .tempoUSDCe, profile: .privateCloud, spendPolicy: .disabled)
+        if case .failure(.feeRatioTooHigh) = blockedFee {} else { Issue.record("Expected feeRatioTooHigh rejection, got \(blockedFee)") }
         // Valid gasless Base USDC EIP-3009 permit passes; tampered value fails closed.
-        let validBasePermit = RelayBridgeQuote(
-            requestId: validArcToTempo.requestId,
-            originChainId: 8453,
-            destinationChainId: 4217,
-            executionKind: .baseEip3009Permit,
-            depositAddress: nil,
-            basePermit: RelayBasePermitPayload(
-                to: "0xccc88a9d1b4ed6b0eaba998850414b24f1c315be",
-                value: "5000000",
-                validAfter: 0,
-                validBefore: 1_796_097_567,
-                nonce: "0x3358cef1263c4363cefecc1a130d0677e81b42212fade35c1b43ad93208e8efb",
-                api: "swap"),
-            amountInAtomic: "5000000",
-            amountInFormatted: "5",
-            amountInSymbol: "USDC",
-            amountInUsd: "5.00",
-            amountOutFormatted: "4.975",
-            amountOutSymbol: "USDC",
-            amountOutUsd: "4.975",
-            relayerFeeUsd: "0.025",
-            gasFeeUsd: "0",
-            timeEstimateSeconds: 1)
-        #expect(
-            violation(CrossRailBridgePolicy.validate(
-                quote: validBasePermit,
-                origin: .baseUSDC,
-                destination: .tempoUSDCe,
-                profile: .privateCloud,
-                spendPolicy: .disabled
-            )) == nil
-        )
-        let tamperedBasePermit = RelayBridgeQuote(
-            requestId: validArcToTempo.requestId,
-            originChainId: 8453,
-            destinationChainId: 4217,
-            executionKind: .baseEip3009Permit,
-            depositAddress: nil,
-            basePermit: RelayBasePermitPayload(
-                to: "0xccc88a9d1b4ed6b0eaba998850414b24f1c315be",
-                value: "99000000",
-                validAfter: 0,
-                validBefore: 1_796_097_567,
-                nonce: "0x3358cef1263c4363cefecc1a130d0677e81b42212fade35c1b43ad93208e8efb",
-                api: "swap"),
-            amountInAtomic: "5000000",
-            amountInFormatted: "5",
-            amountInSymbol: "USDC",
-            amountInUsd: "5.00",
-            amountOutFormatted: "4.975",
-            amountOutSymbol: "USDC",
-            amountOutUsd: "4.975",
-            relayerFeeUsd: "0.025",
-            gasFeeUsd: "0",
-            timeEstimateSeconds: 1)
-        if case .failure(.malformedExecutionTarget) = CrossRailBridgePolicy.validate(
-            quote: tamperedBasePermit,
-            origin: .baseUSDC,
-            destination: .tempoUSDCe,
-            profile: .privateCloud,
-            spendPolicy: .disabled
-        ) {
-            // Expected fail-closed rejection.
-        } else {
+        let validBasePermit = mkQuote(originChainId: 8453, kind: .baseEip3009Permit, deposit: nil, permitValue: "5000000", inAtomic: "5000000", outFmt: "4.975", outUsd: "4.975", relayerFee: "0.025", gasFee: "0")
+        #expect(violation(CrossRailBridgePolicy.validate(quote: validBasePermit, origin: .baseUSDC, destination: .tempoUSDCe, profile: .privateCloud, spendPolicy: .disabled)) == nil)
+        let tamperedBasePermit = mkQuote(originChainId: 8453, kind: .baseEip3009Permit, deposit: nil, permitValue: "99000000", inAtomic: "5000000", outFmt: "4.975", outUsd: "4.975", relayerFee: "0.025", gasFee: "0")
+        if case .failure(.malformedExecutionTarget) = CrossRailBridgePolicy.validate(quote: tamperedBasePermit, origin: .baseUSDC, destination: .tempoUSDCe, profile: .privateCloud, spendPolicy: .disabled) {} else {
             Issue.record("Expected tampered permit value to be rejected")
         }
     }
@@ -243,65 +134,34 @@ struct V06BridgeRouterTrustTests {
     }
     // MARK: - 3. Monthly Global & Per-App Spend Caps
     @Test func spendLedgerEnforcesGlobalAndPerAppMonthlyCapsAcrossDaysAndHistoryClear() async throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "cloak-v06-spend-\(UUID().uuidString)")
+        let tmpDir = try makeCloakTestTempDir("cloak-v06-spend")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let file = tmpDir.appending(path: "spend-receipts.json")
-        let ledger = SpendLedger(file: file)
-        let appA = UUID()
-        let appB = UUID()
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .current
+        let file = tmpDir.appending(path: "spend-receipts.json"), ledger = SpendLedger(file: file)
+        let appA = UUID(), appB = UUID()
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = .current
         let day1 = cal.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 12))!
         let day2 = cal.date(from: DateComponents(year: 2026, month: 11, day: 2, hour: 12))!
         let nextMonth = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
-        // Global: $5/day, $6/month, $5/call -> day1 spends $4.00, day2 tries $2.50 (under $5 daily, over $6 monthly!)
-        let policy = SpendPolicy(
-            enabled: true,
-            dailyLimitMicroUSD: 5_000_000,
-            monthlyLimitMicroUSD: 6_000_000,
-            perCallLimitMicroUSD: 5_000_000)
-        let q1 = SpendQuote(
-            idempotencyKey: "m1", appID: appA, service: "App A", provider: "venice",
-            network: .base, expectedChainID: 8453, asset: "USDC", maxMicroUSD: 4_000_000, leavesThisMac: "test")
-        guard case .approved(let r1) = await ledger.authorize(q1, policy: policy, appMonthlyLimitMicroUSD: 4_500_000, now: day1) else {
-            Issue.record("Expected first spend to approve")
-            return
+        let policy = SpendPolicy(enabled: true, dailyLimitMicroUSD: 5_000_000, monthlyLimitMicroUSD: 6_000_000, perCallLimitMicroUSD: 5_000_000)
+        func mkSpend(_ key: String, app: UUID, svc: String, max: UInt64) -> SpendQuote {
+            SpendQuote(idempotencyKey: key, appID: app, service: svc, provider: "venice", network: .base, expectedChainID: 8453, asset: "USDC", maxMicroUSD: max, leavesThisMac: "test")
+        }
+        guard case .approved(let r1) = await ledger.authorize(mkSpend("m1", app: appA, svc: "App A", max: 4_000_000), policy: policy, appMonthlyLimitMicroUSD: 4_500_000, now: day1) else {
+            Issue.record("Expected first spend to approve"); return
         }
         await ledger.settle(reservationID: r1, actualMicroUSD: 4_000_000)
         await ledger.clearHistory()
-        // Day 2: App A tries $1.00 — under global $6 monthly ($2 left) and under $5 daily,
-        // but exceeds App A's $4.50 monthly cap ($0.50 left)!
-        let qAppOver = SpendQuote(
-            idempotencyKey: "m2", appID: appA, service: "App A", provider: "venice",
-            network: .base, expectedChainID: 8453, asset: "USDC", maxMicroUSD: 1_000_000, leavesThisMac: "test")
-        let dAppOver = await ledger.authorize(qAppOver, policy: policy, appMonthlyLimitMicroUSD: 4_500_000, now: day2)
-        if case .rejected(.exceedsMonthlyLimit(requested: 1_000_000, remaining: 500_000, limit: 4_500_000)) = dAppOver {
-            // Expected per-app monthly cap rejection.
-        } else {
+        let dAppOver = await ledger.authorize(mkSpend("m2", app: appA, svc: "App A", max: 1_000_000), policy: policy, appMonthlyLimitMicroUSD: 4_500_000, now: day2)
+        if case .rejected(.exceedsMonthlyLimit(requested: 1_000_000, remaining: 500_000, limit: 4_500_000)) = dAppOver {} else {
             Issue.record("Expected per-app monthly cap rejection, got \(dAppOver)")
         }
-        // Day 2: App B tries $2.50 — exceeds global $6 monthly cap ($2.00 left) even though daily is $5!
-        let qGlobalOver = SpendQuote(
-            idempotencyKey: "m3", appID: appB, service: "App B", provider: "venice",
-            network: .base, expectedChainID: 8453, asset: "USDC", maxMicroUSD: 2_500_000, leavesThisMac: "test")
-        let dGlobalOver = await ledger.authorize(qGlobalOver, policy: policy, now: day2)
-        if case .rejected(.exceedsMonthlyLimit(requested: 2_500_000, remaining: 2_000_000, limit: 6_000_000)) = dGlobalOver {
-            // Expected global monthly cap rejection.
-        } else {
+        let dGlobalOver = await ledger.authorize(mkSpend("m3", app: appB, svc: "App B", max: 2_500_000), policy: policy, now: day2)
+        if case .rejected(.exceedsMonthlyLimit(requested: 2_500_000, remaining: 2_000_000, limit: 6_000_000)) = dGlobalOver {} else {
             Issue.record("Expected global monthly cap rejection, got \(dGlobalOver)")
         }
-        // Reload from disk — monthly totals persist across restarts even after clearHistory()!
-        let reloaded = SpendLedger(file: file)
-        let snapNov = await reloaded.snapshot(now: day2)
-        #expect(snapNov.spentThisMonthMicroUSD == 4_000_000)
-        #expect(snapNov.spendSummary(for: appA).spentThisMonthMicroUSD == 4_000_000)
-        // Next calendar month resets monthly allowance cleanly.
-        let qNextMonth = SpendQuote(
-            idempotencyKey: "m4", appID: appA, service: "App A", provider: "venice",
-            network: .base, expectedChainID: 8453, asset: "USDC", maxMicroUSD: 3_000_000, leavesThisMac: "test")
-        if case .approved = await reloaded.authorize(qNextMonth, policy: policy, appMonthlyLimitMicroUSD: 4_500_000, now: nextMonth) {
-            // Expected approval in new calendar month.
-        } else {
+        let reloaded = SpendLedger(file: file), snapNov = await reloaded.snapshot(now: day2)
+        #expect(snapNov.spentThisMonthMicroUSD == 4_000_000 && snapNov.spendSummary(for: appA).spentThisMonthMicroUSD == 4_000_000)
+        if case .approved = await reloaded.authorize(mkSpend("m4", app: appA, svc: "App A", max: 3_000_000), policy: policy, appMonthlyLimitMicroUSD: 4_500_000, now: nextMonth) {} else {
             Issue.record("Expected approval in next calendar month")
         }
     }

@@ -100,8 +100,12 @@ private struct RemoteHostRow: View {
     }
 
     private func copyCommand() {
-        let cmd = "ssh -N -L 11434:127.0.0.1:11434 \(host.address.replacingOccurrences(of: "ssh://", with: ""))"
-        Clipboard.copy(cmd)
+        var target = host.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.lowercased().hasPrefix("ssh://") { target = String(target.dropFirst(6)) }
+        guard !target.isEmpty, !target.hasPrefix("-"), !target.contains(where: \.isWhitespace) else {
+            note = ("Enter a valid SSH target without leading '-' or spaces.", .orange); return
+        }
+        Clipboard.copy("ssh -N -L 11434:127.0.0.1:11434 -- \(target)")
         note = ("Command copied. After starting the tunnel, add http://127.0.0.1:11434 for Local Chat.", .secondary)
     }
 
@@ -117,12 +121,16 @@ private struct RemoteHostRow: View {
 
     private func probe() async {
         defer { if !Task.isCancelled { probing = false } }
-        guard let url = host.normalizedURL else { note = ("Enter a valid HTTP or HTTPS URL.", .orange); return }
-        guard LocalServerDiscovery.isLoopback(url) || settings.securityProfile == .privateCloud else {
-            note = ("Non-loopback hosts require All modes in Settings → General (or tunnel via 127.0.0.1).", .orange); return
+        guard let url = host.normalizedURL, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            note = ("Enter a valid HTTP or HTTPS URL.", .orange); return
+        }
+        let isLoopback = LocalServerDiscovery.isLoopback(url)
+        guard isLoopback || (settings.securityProfile == .privateCloud && !settings.offlineSessionEnforced) else {
+            note = (settings.offlineSessionEnforced ? "Strict Offline Session blocks non-loopback hosts (tunnel via 127.0.0.1)." : "Non-loopback hosts require All modes in Settings → General (or tunnel via 127.0.0.1).", .orange); return
         }
         var req = URLRequest(url: url.appending(path: "v1/models")); req.timeoutInterval = 4
-        let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 4, resourceTimeout: 6, bypassProxies: isLoopback)
+        defer { session.invalidateAndCancel() }
         do {
             let (data, resp) = try await session.data(for: req)
             try Task.checkCancellation()

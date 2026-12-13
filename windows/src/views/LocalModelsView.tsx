@@ -664,7 +664,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
   }, []);
   const live = (status?.liveTransfers ?? []).filter(t => !dismissed.includes(t.id));
   const inProgress = (hash: string) => checking.some(c => c.infohashV1 === hash)
-    || live.some(t => t.infohashV1 === hash && ["checking", "downloading", "verifying", "stopping"].includes(t.phase));
+    || live.some(t => t.infohashV1 === hash && ["checking", "starting", "downloading", "verifying", "stopping"].includes(t.phase));
   const canStop = (phase: string) => ["checking", "starting", "downloading", "seeding"].includes(phase);
   const transferInProgress = (phase: string) => canStop(phase) || phase === "verifying" || phase === "stopping";
   const ongoing = live.filter((t) => transferInProgress(t.phase));
@@ -798,8 +798,8 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
           )}
           <div className="space-y-2 border-t border-hairline pt-2.5">
             <form className="flex flex-wrap gap-1.5" onSubmit={(e) => { e.preventDefault(); if (httpsAllowed && !browsing) runBrowse(); }}>
-              <input value={query} onChange={(e) => { invalidateBrowse(); setQuery(e.target.value); }} maxLength={160} placeholder="Search OpenFace models (Qwen, Whisper, BGE)…" className="cloak-input min-w-0 flex-auto" />
-              <select value={health} onChange={(e) => { invalidateBrowse(); setHealth(e.target.value); }} className="cloak-input w-28 shrink-0">
+              <input aria-label="Search OpenFace models" value={query} onChange={(e) => { invalidateBrowse(); setQuery(e.target.value); }} maxLength={160} placeholder="Search OpenFace models (Qwen, Whisper, BGE)…" className="cloak-input min-w-0 flex-auto" />
+              <select aria-label="Filter OpenFace health" value={health} onChange={(e) => { invalidateBrowse(); setHealth(e.target.value); }} className="cloak-input w-28 shrink-0">
                 <option value="all">All health</option><option value="endangered">Endangered</option><option value="vulnerable">Vulnerable</option>
               </select>
               <label className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-sec"><input type="checkbox" checked={safeOnly} onChange={(e) => { invalidateBrowse(); setSafeOnly(e.target.checked); }} />Hide pickle files</label>
@@ -807,7 +807,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
             </form>
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="shrink-0 text-[11px] text-muted">Mirror:</span>
-              <input dir="ltr" value={mirrorUrl} onChange={(e) => { invalidateBrowse(); setMirrorUrl(e.target.value); }} maxLength={256} className="cloak-input font-mono-cloak text-[11px] min-w-0 flex-auto" />
+              <input aria-label="OpenFace mirror URL" dir="ltr" value={mirrorUrl} onChange={(e) => { invalidateBrowse(); setMirrorUrl(e.target.value); }} maxLength={256} className="cloak-input font-mono-cloak text-[11px] min-w-0 flex-auto" />
               {mirrorUrl.trim() !== "https://openface.co" && <button type="button" onClick={() => { invalidateBrowse(); setMirrorUrl("https://openface.co"); }} className="cloak-btn-secondary shrink-0 text-[11px]">Reset</button>}
             </div>
             {!httpsAllowed && <p>Browsing requires Local-only or All modes with Offline off.</p>}
@@ -893,7 +893,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
             </> : <>{downloadError.attempt} {downloadError.reason}</>}
           </div>}
           <form className="flex gap-1.5 border-t border-hairline pt-2.5" onSubmit={(e) => { e.preventDefault(); inspect(); }}>
-            <input value={input} onChange={(e) => setInput(e.target.value)} maxLength={2048} placeholder="Local .torrent (v1 or OpenFace hybrid v2) or magnet: URI (100% offline, zero sockets)…" className="cloak-input font-mono-cloak min-w-0 flex-1" />
+            <input aria-label="Torrent file path or magnet URI" value={input} onChange={(e) => setInput(e.target.value)} maxLength={2048} placeholder="Local .torrent (v1 or OpenFace hybrid v2) or magnet: URI (100% offline, zero sockets)…" className="cloak-input font-mono-cloak min-w-0 flex-1" />
             <button type="submit" disabled={!input.trim()} className="cloak-btn-secondary shrink-0">Inspect</button>
           </form>
           {result && (

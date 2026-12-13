@@ -43,9 +43,8 @@ fn with_tx<T>(root: &Path, err_msg: &'static str, f: impl FnOnce(&rusqlite::Tran
     Ok(out)
 }
 
-#[tauri::command]
-pub fn list_voice_notes(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Vec<VoiceNote>> {
-    let (store, db) = (SecretStore::new(&runtime.data_dir), database(&runtime.data_dir)?);
+blocking_rt_cmd!(pub list_voice_notes() -> Result<Vec<VoiceNote>, String>, |rt| {
+    let (store, db) = (SecretStore::new(&rt.data_dir), database(&rt.data_dir)?);
     let err = |e: rusqlite::Error| noted("voice", NOTES_UNREADABLE)(e);
     let mut q = db.prepare("SELECT id, sealed FROM voice_notes ORDER BY rowid DESC").map_err(err)?;
     let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(err)?;
@@ -53,15 +52,14 @@ pub fn list_voice_notes(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Vec<Voi
         let (id, sealed) = row.map_err(err)?;
         read_note(&store, Uuid::parse_str(&id).map_err(noted("voice", NOTES_UNREADABLE))?, &sealed)
     }).collect()
-}
+});
 
-#[tauri::command]
-pub fn save_voice_transcript(runtime: State<'_, Arc<CloakRuntime>>, id: Uuid, title: String, duration_seconds: f64, source: Source, transcript: String) -> Result<VoiceNote> {
+blocking_rt_cmd!(pub save_voice_transcript(id: Uuid, title: String, duration_seconds: f64, source: Source, transcript: String) -> Result<VoiceNote, String>, |rt| {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 256 { return Err("Give the voice note a title under 256 characters.".into()); }
     if !duration_seconds.is_finite() || duration_seconds < 0.0 { return Err("The recording length is unreadable.".into()); }
     if transcript.trim().is_empty() || transcript.len() > 128_000 { return Err("The transcript is empty or over 128 KB.".into()); }
-    let root = &runtime.data_dir;
+    let root = &rt.data_dir;
     let note = VoiceNote { id, title: title.to_owned(), created: chrono::Utc::now().to_rfc3339(), duration_seconds, source, transcript, local_summary: None, action_items: Vec::new(), model_used: None };
     with_tx(root, UNSAVED, |tx| {
         if let Some(bytes) = tx.query_row("SELECT sealed FROM voice_notes WHERE id=?1", [id.to_string()], |r| r.get::<_, Vec<u8>>(0)).optional().map_err(noted("voice", UNSAVED))? {
@@ -71,26 +69,27 @@ pub fn save_voice_transcript(runtime: State<'_, Arc<CloakRuntime>>, id: Uuid, ti
         tx.execute("INSERT INTO voice_notes (id,sealed) VALUES (?1,?2)", params![id.to_string(), seal_note(root, &note)?]).map_err(noted("voice", UNSAVED))?;
         Ok(note)
     })
-}
+});
 
 #[tauri::command]
 pub async fn summarize_voice_note(runtime: State<'_, Arc<CloakRuntime>>, id: Uuid) -> Result<VoiceNote> { summarize(&runtime, id).await }
 
 async fn summarize(runtime: &CloakRuntime, id: Uuid) -> Result<VoiceNote> {
-    let root = &runtime.data_dir;
-    let note = read_saved(&database(root)?, root, id)?;
+    let root = runtime.data_dir.clone();
+    let note = tokio::task::spawn_blocking(move || read_saved(&database(&root)?, &root, id)).await.map_err(|_| "Cloak was interrupted. Try again.".to_string())??;
     let mut cfg = runtime.door_state.config();
     if !cfg.local_server_url.as_deref().map_or_else(|| runtime.managed_llama.base_url().is_some(), is_loopback_url) { return Err(NO_LOCAL_MODEL.into()); }
     cfg.response_effort = ResponseEffort::Low;
     let answer = dispatch_local_loopback(runtime, &cfg, &cfg.default_model, &[json!({ "role": "user", "content": summary_prompt(&note.transcript, &note.title) })], 0, |_| {}).await;
     if answer.failure.is_some() { return Err(answer.reply); }
     let (summary, action_items) = parse_summary(&answer.reply);
-    with_tx(root, SUMMARY_UNSAVED, |tx| {
-        let mut note = read_saved(tx, root, id)?;
+    let root = runtime.data_dir.clone();
+    tokio::task::spawn_blocking(move || with_tx(&root, SUMMARY_UNSAVED, |tx| {
+        let mut note = read_saved(tx, &root, id)?;
         (note.local_summary, note.action_items, note.model_used) = (Some(summary), action_items, Some(answer.model));
-        tx.execute("UPDATE voice_notes SET sealed=?2 WHERE id=?1", params![id.to_string(), seal_note(root, &note)?]).map_err(noted("voice", SUMMARY_UNSAVED))?;
+        tx.execute("UPDATE voice_notes SET sealed=?2 WHERE id=?1", params![id.to_string(), seal_note(&root, &note)?]).map_err(noted("voice", SUMMARY_UNSAVED))?;
         Ok(note)
-    })
+    })).await.map_err(|_| "Cloak was interrupted. Try again.".to_string())?
 }
 
 fn summary_prompt(transcript: &str, title: &str) -> String {
@@ -120,10 +119,9 @@ fn parse_summary(response: &str) -> (String, Vec<String>) {
     (if joined.trim().is_empty() { trimmed } else { joined.trim() }.to_owned(), items)
 }
 
-#[tauri::command]
-pub fn delete_voice_note(runtime: State<'_, Arc<CloakRuntime>>, id: Uuid) -> Result<()> {
-    database(&runtime.data_dir)?.execute("DELETE FROM voice_notes WHERE id=?1", [id.to_string()]).map(drop).map_err(noted("voice", "Cloak couldn't delete this voice note. Try again."))
-}
+blocking_rt_cmd!(pub delete_voice_note(id: Uuid) -> Result<(), String>, |rt| {
+    database(&rt.data_dir)?.execute("DELETE FROM voice_notes WHERE id=?1", [id.to_string()]).map(drop).map_err(noted("voice", "Cloak couldn't delete this voice note. Try again."))
+});
 
 #[tauri::command]
 pub async fn transcribe_voice_wav(request: tauri::ipc::Request<'_>) -> Result<String> {
@@ -144,6 +142,7 @@ pub async fn transcribe_voice_wav(request: tauri::ipc::Request<'_>) -> Result<St
         crate::platform_io::configure_hidden_tokio(&mut cmd);
         let mut child = cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", include_str!("voice-transcribe.ps1")])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|_| "Windows Speech could not start.")?;
+        let _job = child.id().and_then(|pid| cloak_core::ProcessJobObject::attach_pid(pid).ok());
         let mut input = child.stdin.take().ok_or("Windows Speech did not accept audio.")?;
         let run = async {
             input.write_all(&data).await.map_err(|_| "Windows Speech did not accept this recording.")?; drop(input);

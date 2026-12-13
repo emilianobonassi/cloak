@@ -13,156 +13,57 @@ struct ShieldedWalletPqFramesTests {
         atomicBatch: Bool = true
     ) -> PqFramesIntentReviewModel {
         var frames: [PqFramesFrameSummary] = [
-            PqFramesFrameSummary(
-                index: 0,
-                mode: .proof,
-                flags: 0,
-                target: "0x6965C62Ad830067492f1b5528AAeF376a4AC4f76",
-                valueWei: "0",
-                calldataBytes: 7_804,
-                selectorHex: nil,
-                label: "LeanSPHINCS PROOF frame (7,740B signature)"
-            ),
+            PqFramesFrameSummary(index: 0, mode: .proof, flags: 0, target: "0x6965C62Ad830067492f1b5528AAeF376a4AC4f76", valueWei: "0", calldataBytes: 7_804, selectorHex: nil, label: "LeanSPHINCS PROOF frame (7,740B signature)"),
         ]
         if includesFirstUseDeployment {
-            frames.append(
-                PqFramesFrameSummary(
-                    index: frames.count,
-                    mode: .default,
-                    flags: 0,
-                    target: "0x605C0B9e96313679805deF28e5CBDf11Bc6d7579",
-                    valueWei: "0",
-                    calldataBytes: 68,
-                    selectorHex: "0x8c279299",
-                    label: "First-use smart-account CREATE2 deployment"
-                )
-            )
+            frames.append(PqFramesFrameSummary(index: frames.count, mode: .default, flags: 0, target: "0x605C0B9e96313679805deF28e5CBDf11Bc6d7579", valueWei: "0", calldataBytes: 68, selectorHex: "0x8c279299", label: "First-use smart-account CREATE2 deployment"))
         }
-        frames.append(
-            PqFramesFrameSummary(
-                index: frames.count,
-                mode: .verify,
-                flags: 3,
-                target: "0x1111111111111111111111111111111111111111",
-                valueWei: "0",
-                calldataBytes: 19,
-                selectorHex: nil,
-                label: "Verify LeanSPHINCS approval & self-paid fees"
-            )
-        )
-        frames.append(
-            PqFramesFrameSummary(
-                index: frames.count,
-                mode: .sender,
-                flags: atomicBatch ? 4 : 0,
-                target: "0x2222222222222222222222222222222222222222",
-                valueWei: "0",
-                calldataBytes: 68,
-                selectorHex: "0x095ea7b3",
-                label: "Approve token spend"
-            )
-        )
-        frames.append(
-            PqFramesFrameSummary(
-                index: frames.count,
-                mode: .sender,
-                flags: 0,
-                target: "0x3333333333333333333333333333333333333333",
-                valueWei: "100000",
-                calldataBytes: 4,
-                selectorHex: "0x38ed1739",
-                label: "Execute batched contract call"
-            )
-        )
+        frames.append(contentsOf: [
+            PqFramesFrameSummary(index: frames.count, mode: .verify, flags: 3, target: "0x1111111111111111111111111111111111111111", valueWei: "0", calldataBytes: 19, selectorHex: nil, label: "Verify LeanSPHINCS approval & self-paid fees"),
+            PqFramesFrameSummary(index: frames.count + 1, mode: .sender, flags: atomicBatch ? 4 : 0, target: "0x2222222222222222222222222222222222222222", valueWei: "0", calldataBytes: 68, selectorHex: "0x095ea7b3", label: "Approve token spend"),
+            PqFramesFrameSummary(index: frames.count + 2, mode: .sender, flags: 0, target: "0x3333333333333333333333333333333333333333", valueWei: "100000", calldataBytes: 4, selectorHex: "0x38ed1739", label: "Execute batched contract call"),
+        ])
         return PqFramesIntentReviewModel(
-            opId: "op_swift_review_1",
-            chainId: chainId,
-            framesProfile: profile,
-            protocolVersion: protocolVersion,
+            opId: "op_swift_review_1", chainId: chainId, framesProfile: profile, protocolVersion: protocolVersion,
             routingAddress: "0x1111111111111111111111111111111111111111",
             authorizedPqPubkeyHex: "0x" + String(repeating: "ab", count: 32),
             authorizedPqPubkeyFingerprint: String(repeating: "cd", count: 32),
-            accountDeployed: !includesFirstUseDeployment,
-            includesFirstUseDeployment: includesFirstUseDeployment,
-            nonce: 0,
-            atomicBatch: atomicBatch,
-            feePayer: "0x1111111111111111111111111111111111111111",
-            maxFeePerGasWei: 1_100_000_000,
-            maxPriorityFeePerGasWei: 100_000_000,
-            estimatedFeeCeilingWei: 1_815_000_000_000_000,
-            frameSummaries: frames,
+            accountDeployed: !includesFirstUseDeployment, includesFirstUseDeployment: includesFirstUseDeployment,
+            nonce: 0, atomicBatch: atomicBatch, feePayer: "0x1111111111111111111111111111111111111111",
+            maxFeePerGasWei: 1_100_000_000, maxPriorityFeePerGasWei: 100_000_000,
+            estimatedFeeCeilingWei: 1_815_000_000_000_000, frameSummaries: frames,
             sigHashHex: "0x" + String(repeating: "12", count: 32),
             approvedIntentSha256: String(repeating: "ef", count: 32),
-            honestLabel: PqFramesDisclosure.honestSecurityLabel
-        )
+            honestLabel: PqFramesDisclosure.honestSecurityLabel)
+    }
+
+    private func eval(_ plan: PqFramesIntentReviewModel, auth: Bool = true, sha: String? = nil, reviewed: Int? = nil) -> PqFramesPreflightDecision {
+        PqFramesClientPolicy.evaluatePlanForSigning(
+            plan: plan, ownerAuthenticated: auth,
+            reviewedIntentSha256: sha ?? plan.approvedIntentSha256,
+            reviewedSenderFrameCount: reviewed ?? plan.senderFrames.count)
     }
 
     @Test("Native Frames fails closed on Mainnet, Base, and Sepolia and mismatched PROTOCOL_VERSION")
     func capabilityAndVersionFailClosedGuards() {
         for blockedChain in [UInt64(1), 8_453, 11_155_111] {
-            let plan = samplePlan(chainId: blockedChain)
-            let decision = PqFramesClientPolicy.evaluatePlanForSigning(
-                plan: plan,
-                ownerAuthenticated: true,
-                reviewedIntentSha256: plan.approvedIntentSha256,
-                reviewedSenderFrameCount: plan.senderFrames.count
-            )
-            #expect(!decision.isAllowed)
-            #expect(decision.blockCode == "frames_profile_not_activated")
+            let decision = eval(samplePlan(chainId: blockedChain))
+            #expect(!decision.isAllowed && decision.blockCode == "frames_profile_not_activated")
         }
-
-        let wrongVer = samplePlan(protocolVersion: 4)
-        let verDecision = PqFramesClientPolicy.evaluatePlanForSigning(
-            plan: wrongVer,
-            ownerAuthenticated: true,
-            reviewedIntentSha256: wrongVer.approvedIntentSha256,
-            reviewedSenderFrameCount: wrongVer.senderFrames.count
-        )
-        #expect(!verDecision.isAllowed)
-        #expect(verDecision.blockCode == "pq_signer_protocol_mismatch")
+        let verDecision = eval(samplePlan(protocolVersion: 4))
+        #expect(!verDecision.isAllowed && verDecision.blockCode == "pq_signer_protocol_mismatch")
     }
 
     @Test("Complete-intent review blocks missing auth, partial sender review, and altered intent SHA-256")
     func completeIntentReviewAndHonestDisclosures() {
         let plan = samplePlan(includesFirstUseDeployment: true, atomicBatch: true)
-
-        // Missing owner authentication -> blocked.
-        let unauth = PqFramesClientPolicy.evaluatePlanForSigning(
-            plan: plan,
-            ownerAuthenticated: false,
-            reviewedIntentSha256: plan.approvedIntentSha256,
-            reviewedSenderFrameCount: plan.senderFrames.count
-        )
-        #expect(!unauth.isAllowed)
-        #expect(unauth.blockCode == "frames_owner_auth_required")
-
-        // Only 1 of 2 sender frames reviewed -> blocked.
-        let partialReview = PqFramesClientPolicy.evaluatePlanForSigning(
-            plan: plan,
-            ownerAuthenticated: true,
-            reviewedIntentSha256: plan.approvedIntentSha256,
-            reviewedSenderFrameCount: 1
-        )
-        #expect(!partialReview.isAllowed)
-        #expect(partialReview.blockCode == "frames_incomplete_intent_review")
-
-        // Altered intent digest -> blocked.
-        let drifted = PqFramesClientPolicy.evaluatePlanForSigning(
-            plan: plan,
-            ownerAuthenticated: true,
-            reviewedIntentSha256: String(repeating: "00", count: 32),
-            reviewedSenderFrameCount: plan.senderFrames.count
-        )
-        #expect(!drifted.isAllowed)
-        #expect(drifted.blockCode == "pq_intent_changed_review_required")
-
-        // Complete reviewed intent on Daisugi -> allowed with honest devnet, atomic, and deploy disclosures.
-        let ok = PqFramesClientPolicy.evaluatePlanForSigning(
-            plan: plan,
-            ownerAuthenticated: true,
-            reviewedIntentSha256: plan.approvedIntentSha256,
-            reviewedSenderFrameCount: plan.senderFrames.count
-        )
+        let unauth = eval(plan, auth: false)
+        #expect(!unauth.isAllowed && unauth.blockCode == "frames_owner_auth_required")
+        let partialReview = eval(plan, reviewed: 1)
+        #expect(!partialReview.isAllowed && partialReview.blockCode == "frames_incomplete_intent_review")
+        let drifted = eval(plan, sha: String(repeating: "00", count: 32))
+        #expect(!drifted.isAllowed && drifted.blockCode == "pq_intent_changed_review_required")
+        let ok = eval(plan)
         #expect(ok.isAllowed)
         #expect(ok.disclosures.contains(PqFramesDisclosure.honestSecurityLabel))
         #expect(ok.disclosures.contains(PqFramesDisclosure.atomicBatchNotice))
@@ -172,28 +73,12 @@ struct ShieldedWalletPqFramesTests {
     @Test("Per-frame receipt summary never reports partial revert as clean success")
     func perFrameReceiptSummaryDistinguishesPartialRevert() {
         let allOk = PqFramesClientPolicy.summarizeReceipts([.succeeded, .succeeded, .succeeded])
-        #expect(allOk == .allSucceeded(frameCount: 3))
-        #expect(allOk?.isCleanSuccess == true)
-
-        let partial = PqFramesClientPolicy.summarizeReceipts([
-            .succeeded,
-            .succeeded,
-            .reverted,
-            .skippedAtomicBatch,
-        ])
-        #expect(
-            partial == .partialRevert(
-                succeededIndices: [0, 1],
-                revertedIndices: [2],
-                skippedIndices: [3]
-            )
-        )
-        #expect(partial?.isCleanSuccess == false)
-        #expect(partial?.userFacingStatusLine.contains("PARTIAL REVERT") == true)
-
+        #expect(allOk == .allSucceeded(frameCount: 3) && allOk?.isCleanSuccess == true)
+        let partial = PqFramesClientPolicy.summarizeReceipts([.succeeded, .succeeded, .reverted, .skippedAtomicBatch])
+        #expect(partial == .partialRevert(succeededIndices: [0, 1], revertedIndices: [2], skippedIndices: [3]))
+        #expect(partial?.isCleanSuccess == false && partial?.userFacingStatusLine.contains("PARTIAL REVERT") == true)
         let allFail = PqFramesClientPolicy.summarizeReceipts([.reverted, .skippedAtomicBatch])
-        #expect(allFail == .allFailed(revertedIndices: [0], skippedIndices: [1]))
-        #expect(allFail?.isCleanSuccess == false)
+        #expect(allFail == .allFailed(revertedIndices: [0], skippedIndices: [1]) && allFail?.isCleanSuccess == false)
     }
 
     @Test("Wire model decodes cloak-wallet pqFramesCapabilities JSON")

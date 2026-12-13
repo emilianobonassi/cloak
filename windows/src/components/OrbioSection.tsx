@@ -130,9 +130,7 @@ export function OrbioSection({
   };
 
   const conn = suite?.connection;
-  const connected = conn?.state === "connected";
-  const uncertain = conn?.state === "refreshUncertain";
-  const revoked = conn?.state === "revoked";
+  const connected = conn?.state === "connected", uncertain = conn?.state === "refreshUncertain", revoked = conn?.state === "revoked", torBlocked = orbioTor && !torRunning;
   const providerMeta = SERVING_PROVIDERS.find((p) => p.id === provider) ?? SERVING_PROVIDERS[0];
 
   const providerPrivateModels = useMemo(() => privateModels.filter((m) => m.provider === provider), [privateModels, provider]);
@@ -189,14 +187,14 @@ export function OrbioSection({
           <div className="flex flex-wrap items-center gap-1.5">
             {connected ? (
               <>
-                <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0 inline-flex items-center gap-1" onClick={() => void runAction("Refreshing balance…", "refresh_key_info")}>
+                <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0 inline-flex items-center gap-1" onClick={() => void runAction("Refreshing balance…", "refresh_key_info")}>
                   <RefreshCw className={`h-3 w-3 shrink-0 ${busy ? "animate-spin" : ""}`} />Refresh
                 </button>
                 <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Disconnecting locally…", "disconnect_local").then(() => onAnnounce("Orbio disconnected on this device"))}>Disconnect Locally</button>
-                <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0 text-err" onClick={() => setConfirmRevoke(true)}>Revoke Upstream…</button>
+                <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0 text-err" onClick={() => setConfirmRevoke(true)}>Revoke Upstream…</button>
               </>
             ) : (
-              <button type="button" disabled={Boolean(busy) || profile !== "privateCloud"} className="cloak-btn-primary shrink-0" onClick={() => void runAction("Opening Orbio sign-in…", "start_oauth")}>
+              <button type="button" disabled={Boolean(busy) || profile !== "privateCloud" || torBlocked} className="cloak-btn-primary shrink-0" onClick={() => void runAction("Opening Orbio sign-in…", "start_oauth")}>
                 {uncertain || revoked ? "Reconnect Orbio…" : "Connect Orbio…"}
               </button>
             )}
@@ -212,9 +210,9 @@ export function OrbioSection({
                 : <CollapsiblePills items={conn?.grantedScopes ?? []} limit={6} pillClassName="max-w-[200px] truncate rounded-full border border-hairline bg-card px-2 py-0.5 font-mono-cloak text-[11px]" />}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {!(conn?.grantedScopes ?? []).includes("tools") && <button type="button" className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools"] })}>+ Tools</button>}
-              {!(conn?.grantedScopes ?? []).includes("social") && <button type="button" className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools", "social"] })}>+ Social</button>}
-              {!(conn?.grantedScopes ?? []).includes("infra") && <button type="button" className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools", "infra"] })}>+ Infra</button>}
+              {!(conn?.grantedScopes ?? []).includes("tools") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools"] })}>+ Tools</button>}
+              {!(conn?.grantedScopes ?? []).includes("social") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools", "social"] })}>+ Social</button>}
+              {!(conn?.grantedScopes ?? []).includes("infra") && <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary text-[11px] py-0.5 px-2 shrink-0" onClick={() => void runAction("Upgrading scopes…", "start_oauth", { extraScopes: ["tools", "infra"] })}>+ Infra</button>}
             </div>
           </div>
         )}
@@ -264,8 +262,8 @@ export function OrbioSection({
             </select>
             <div className="flex flex-wrap gap-1.5 min-w-0">
               <input value={model} onChange={(e) => setModel(e.target.value)} className="cloak-input min-w-0 flex-1 font-mono-cloak text-[12px]" placeholder="Model ID" />
-              <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioPrivateModelDto[]>("Fetching private models…", "list_private_models").then((m) => { if (m) setPrivateModels(m); })}>Models</button>
-              <button type="button" disabled={Boolean(busy) || !connected || !suite?.incognitoWorkerReady} title={!suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Verifying attestation…", "doctor", { provider, model }).then((r) => { if (r) onAnnounce(`Orbio doctor verified ${provider}`); })}>Doctor</button>
+              <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioPrivateModelDto[]>("Fetching private models…", "list_private_models").then((m) => { if (m) setPrivateModels(m); })}>Models</button>
+              <button type="button" disabled={Boolean(busy) || torBlocked || !connected || !suite?.incognitoWorkerReady} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Verifying attestation…", "doctor", { provider, model }).then((r) => { if (r) onAnnounce(`Orbio doctor verified ${provider}`); })}>Doctor</button>
             </div>
           </div>
           <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{providerMeta.note}</p>
@@ -287,7 +285,7 @@ export function OrbioSection({
             <span className="text-[11px] text-muted">Single text prompt · no streaming · no tools · zero silent fallback</span>
             <div className="flex flex-wrap items-center gap-2">
               <input value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} className="cloak-input min-w-[5.5rem] w-24 text-[12px] tabular-nums" aria-label="Max tokens" placeholder="1024" />
-              <button type="button" disabled={!connected || !suite?.incognitoWorkerReady || !prompt.trim() || maxTokensInvalid || Boolean(busy)} title={!suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-primary shrink-0" onClick={() => void runAction<OrbioPrivateTextResultDto>("Checking evidence → Encrypting → Enclave → Verifying…", "run_private_text", { provider, model, prompt, maxTokens: parsedMaxTokens }).then((r) => { if (r) setLastResult(r); })}>
+              <button type="button" disabled={!connected || !suite?.incognitoWorkerReady || !prompt.trim() || maxTokensInvalid || Boolean(busy) || torBlocked} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-primary shrink-0" onClick={() => void runAction<OrbioPrivateTextResultDto>("Checking evidence → Encrypting → Enclave → Verifying…", "run_private_text", { provider, model, prompt, maxTokens: parsedMaxTokens }).then((r) => { if (r) setLastResult(r); })}>
                 Send Private Text
               </button>
             </div>
@@ -315,7 +313,7 @@ export function OrbioSection({
           <p className="text-sec [overflow-wrap:anywhere]">Standard OpenAI (<code className="font-mono-cloak">/api/v1</code>) and Anthropic (<code className="font-mono-cloak">/api/v1/messages</code>) gateway billed to your Orbio balance. Plaintext is visible to Orbio and the serving host (<code className="font-mono-cloak">verificationStatus: none</code>).</p>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="tabular-nums">Loaded: {plural(gatewayModels.length, "model", "models")}</span>
-            <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioGatewayModelDto[]>("Loading gateway models…", "list_gateway_models").then((m) => { if (m) { setGatewayModels(m); gwPage.resetPage(); } })}>Refresh Gateway Catalog</button>
+            <button type="button" disabled={Boolean(busy) || torBlocked} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioGatewayModelDto[]>("Loading gateway models…", "list_gateway_models").then((m) => { if (m) { setGatewayModels(m); gwPage.resetPage(); } })}>Refresh Gateway Catalog</button>
           </div>
           {gatewayModels.length > 0 && (
             <div className="space-y-2">
@@ -342,14 +340,14 @@ export function OrbioSection({
       {tab === "tools" && (
         <OrbioCatalogRunner
           intro={<>External tools run outside the confidential enclave. Publishing tools (<code className="font-mono-cloak">social.post</code>) require the <code className="font-mono-cloak">social</code> scope and explicit confirmation.</>}
-          name={toolName} setName={setToolName} namePlaceholder="Tool name" loadLabel="Load Tools" loadDisabled={Boolean(busy)}
+          name={toolName} setName={setToolName} namePlaceholder="Tool name" loadLabel="Load Tools" loadDisabled={Boolean(busy) || torBlocked}
           onLoad={() => void runAction<OrbioToolSpecDto[]>("Loading hosted tools…", "list_tools").then((t) => { if (t) setTools(t); })}
           items={tools} filterPlaceholder="Filter hosted tools…" renderBadge={(t) => t.requiresPublishConsent && <StatusPill tone="amber">Publish</StatusPill>}
           args={toolArgs} setArgs={setToolArgs} output={toolOutput}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="inline-flex items-center gap-1.5 text-[11.5px]"><input type="checkbox" checked={toolPublishConfirmed} onChange={(e) => setToolPublishConfirmed(e.target.checked)} />Confirm public social publish</label>
-            <button type="button" disabled={!connected || Boolean(busy)} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(toolArgs); void runAction<{ result: unknown }>(`Running ${toolName}…`, "call_tool", { toolName, arguments: parsed, publishConfirmed: toolPublishConfirmed }).then((r) => { if (r) setToolOutput(JSON.stringify(r.result, null, 2)); }); } catch { setError("Tool arguments must be valid JSON."); } }}>Run Tool</button>
+            <button type="button" disabled={!connected || Boolean(busy) || torBlocked} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(toolArgs); void runAction<{ result: unknown }>(`Running ${toolName}…`, "call_tool", { toolName, arguments: parsed, publishConfirmed: toolPublishConfirmed }).then((r) => { if (r) setToolOutput(JSON.stringify(r.result, null, 2)); }); } catch { setError("Tool arguments must be valid JSON."); } }}>Run Tool</button>
           </div>
         </OrbioCatalogRunner>
       )}
@@ -357,7 +355,7 @@ export function OrbioSection({
       {tab === "infra" && (
         <OrbioCatalogRunner
           intro="Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key before dispatch and are never auto-replayed."
-          name={infraName} setName={setInfraName} namePlaceholder="Infra tool" loadLabel="Load Infra" loadDisabled={!connected || Boolean(busy)}
+          name={infraName} setName={setInfraName} namePlaceholder="Infra tool" loadLabel="Load Infra" loadDisabled={!connected || Boolean(busy) || torBlocked}
           onLoad={() => void runAction<OrbioInfraToolSpecDto[]>("Loading infra tools…", "list_infra_tools").then((t) => { if (t) setInfraTools(t); })}
           items={infraTools} filterPlaceholder="Filter infra operations…" renderBadge={(t) => <StatusPill tone={t.mutatesRemoteState ? "amber" : "neutral"}>{t.mutatesRemoteState ? "Funded" : "Read-only"}</StatusPill>}
           args={infraArgs} setArgs={setInfraArgs} output={infraOutput}
@@ -367,7 +365,7 @@ export function OrbioSection({
             <label className="flex items-start gap-1.5"><input type="checkbox" className="mt-0.5 shrink-0" checked={infraNonAbortableAccepted} onChange={(e) => setInfraNonAbortableAccepted(e.target.checked)} /><span>I accept local cancel does not stop remote resources.</span></label>
           </div>
           <div className="flex justify-end">
-            <button type="button" disabled={!connected || Boolean(busy) || ((selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted))} title={(selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : undefined} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Execute Infra</button>
+            <button type="button" disabled={!connected || Boolean(busy) || torBlocked || ((selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted))} title={torBlocked ? "Start Tor or disable Orbio Tor routing first." : (selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : undefined} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Execute Infra</button>
           </div>
         </OrbioCatalogRunner>
       )}

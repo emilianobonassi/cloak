@@ -142,14 +142,6 @@ fn default_params() -> Value {
     Value::Object(Default::default())
 }
 
-/// Rust-native convenience helper for tests and embedded callers.
-pub fn invoke_json(request_json: &str) -> String {
-    let res = serde_json::from_str::<InvokeRequest>(request_json)
-        .map_err(|e| FfiError::invalid(format!("invalid request JSON: {e}")))
-        .and_then(|req| dispatch::dispatch(&req.op, req.params));
-    response_json(res)
-}
-
 /// Free any UTF-8 C string returned by `cloak_ffi_*`. Safe to pass NULL.
 ///
 /// # Safety
@@ -259,8 +251,31 @@ mod tests {
 
     fn call(op: &str, params: Value) -> Value {
         let req = CString::new(json!({ "op": op, "params": params }).to_string()).unwrap();
-        let raw = take_c_str(unsafe { cloak_ffi_invoke(req.as_ptr()) });
-        serde_json::from_str(&raw).unwrap()
+        serde_json::from_str(&take_c_str(unsafe { cloak_ffi_invoke(req.as_ptr()) })).unwrap()
+    }
+    fn call_ok(op: &str, params: Value) -> Value {
+        let res = call(op, params);
+        assert_eq!(res["ok"], true, "{op} failed: {res}");
+        res["result"].clone()
+    }
+    fn call_err(op: &str, params: Value) -> Value {
+        let res = call(op, params);
+        assert_eq!(res["ok"], false, "{op} unexpectedly succeeded: {res}");
+        res["error"].clone()
+    }
+    fn prime_model(name: &str, ctx: u64, max_tokens: u64, reasoning_effort: bool) -> Value {
+        json!({
+            "name": name, "contextWindow": ctx, "maxTokens": max_tokens, "reasoning": true, "input": ["text", "image"],
+            "compat": { "supportsStore": false, "supportsDeveloperRole": false, "supportsReasoningEffort": reasoning_effort, "supportsUsageInStreaming": false, "maxTokensField": "max_tokens", "supportsStrictMode": false, "sendSessionAffinityHeaders": false, "supportsLongCacheRetention": false }
+        })
+    }
+    fn tcp_exchange(port: u16, req: &[u8]) -> String {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(req).unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 
     fn open_h(kind: &str, cfg: Value) -> u64 {
@@ -367,231 +382,118 @@ mod tests {
 
     #[test]
     fn v010_ffi_dispatch_exports_roundtrip() {
-        let rec = call("models.recommended", json!({ "ramBytes": 24u64 << 30, "engineBuild": 13000 }));
-        assert_eq!(rec["ok"], true);
-        assert!(!rec["result"].as_array().unwrap().is_empty());
+        assert!(!call_ok("models.recommended", json!({ "ramBytes": 24u64 << 30, "engineBuild": 13000 })).as_array().unwrap().is_empty());
+        call_ok("models.user_overrides", json!({ "path": "/nonexistent/models.user.toml" }));
+        assert_eq!(call_ok("failover.select_route", json!({ "preset": "fast", "profile": "localOnly", "prompt": "hi", "localReady": true }))["routes"][0], "local");
+        let out = call_ok("failover.classify_outcome", json!({ "route": "near", "errorCode": "user_cancelled", "acceptedPaidWork": false }));
+        assert_eq!((&out["kind"], &out["cooldownSecs"]), (&json!("userCancelled"), &json!(0)));
 
-        let ov = call("models.user_overrides", json!({ "path": "/nonexistent/models.user.toml" }));
-        assert_eq!(ov["ok"], true);
-
-        let route = call(
-            "failover.select_route",
-            json!({ "preset": "fast", "profile": "localOnly", "prompt": "hi", "localReady": true }),
-        );
-        assert_eq!(route["ok"], true);
-        assert_eq!(route["result"]["routes"][0], "local");
-
-        let out = call(
-            "failover.classify_outcome",
-            json!({ "route": "near", "errorCode": "user_cancelled", "acceptedPaidWork": false }),
-        );
-        assert_eq!(out["ok"], true);
-        assert_eq!(out["result"]["kind"], "userCancelled");
-        assert_eq!(out["result"]["cooldownSecs"], 0);
-
-        let eval = call(
-            "local_server.evaluate_targets",
-            json!({
-                "candidates": [{
-                    "providerId": "Ollama", "endpointId": "http://127.0.0.1:11434", "exactModelId": "m",
-                    "advertisedCapabilities": ["chat"], "servingContextLimit": 4096,
-                    "observedAtUnix": 100, "source": "providerDeclared"
-                }],
-                "requirements": {
-                    "operation": "/v1/chat/completions", "requiredInputModalities": ["text", "image"],
-                    "strictCapabilityMatching": true
-                },
-                "nowUnix": 110
-            }),
-        );
-        assert_eq!(eval["ok"], true);
-        assert!(eval["result"]["selected"].is_null());
-
-        let dec = call(
-            "decisions.evaluate",
-            json!({ "input": "NDA trade secret", "predicate": "contains_proprietary_secrets" }),
-        );
-        assert_eq!(dec["ok"], true);
-        assert_eq!(dec["result"]["result"], true);
+        let eval = call_ok("local_server.evaluate_targets", json!({
+            "candidates": [{ "providerId": "Ollama", "endpointId": "http://127.0.0.1:11434", "exactModelId": "m", "advertisedCapabilities": ["chat"], "servingContextLimit": 4096, "observedAtUnix": 100, "source": "providerDeclared" }],
+            "requirements": { "operation": "/v1/chat/completions", "requiredInputModalities": ["text", "image"], "strictCapabilityMatching": true },
+            "nowUnix": 110
+        }));
+        assert!(eval["selected"].is_null());
+        assert_eq!(call_ok("decisions.evaluate", json!({ "input": "NDA trade secret", "predicate": "contains_proprietary_secrets" }))["result"], true);
 
         let tmp = tempfile::tempdir().unwrap();
-        let st = call("kv_cache.status", json!({ "dir": tmp.path() }));
-        assert_eq!(st["ok"], true);
-        assert_eq!(st["result"]["mode"], "ephemeral");
-        let sh = call("kv_cache.shred_all", json!({ "dir": tmp.path() }));
-        assert_eq!(sh["ok"], true);
-
-        let upd = call(
-            "models.check_updates",
-            json!({ "profile": "localOnly", "modelsDir": tmp.path() }),
-        );
-        assert_eq!(upd["ok"], false);
+        assert_eq!(call_ok("kv_cache.status", json!({ "dir": tmp.path() }))["mode"], "ephemeral");
+        call_ok("kv_cache.shred_all", json!({ "dir": tmp.path() }));
+        call_err("models.check_updates", json!({ "profile": "localOnly", "modelsDir": tmp.path() }));
 
         // Taskmarket FFI actions roundtrip
         let tm_dir = tmp.path().join("tm-ffi");
-        let snap = call("taskmarket.snapshot", json!({ "dataDir": tm_dir }));
-        assert_eq!(snap["ok"], true);
-        assert_eq!(snap["result"]["capabilities"]["xmtpEnabled"], false);
-        assert_eq!(snap["result"]["networkGate"]["allowed"], false);
+        let dead = "0x000000000000000000000000000000000000dEaD";
+        let snap = call_ok("taskmarket.snapshot", json!({ "dataDir": tm_dir }));
+        assert_eq!((&snap["capabilities"]["xmtpEnabled"], &snap["networkGate"]["allowed"]), (&json!(false), &json!(false)));
+        assert_eq!(call_ok("taskmarket.update_config", json!({ "dataDir": tm_dir, "enabled": true, "securityProfile": "privateCloud", "requireTor": false, "walletAddress": dead }))["networkGate"]["allowed"], true);
+        call_ok("taskmarket.pin_withdrawal", json!({ "dataDir": tm_dir, "chainId": 84532, "address": dead }));
+        assert_eq!(call_ok("taskmarket.verify_withdrawal", json!({ "dataDir": tm_dir, "chainId": 84532, "serverReported": dead }))["verified"], true);
 
-        let upd_cfg = call("taskmarket.update_config", json!({
-            "dataDir": tm_dir, "enabled": true, "securityProfile": "privateCloud",
-            "requireTor": false, "walletAddress": "0x000000000000000000000000000000000000dEaD"
-        }));
-        assert_eq!(upd_cfg["ok"], true);
-        assert_eq!(upd_cfg["result"]["networkGate"]["allowed"], true);
-
-        let pin = call("taskmarket.pin_withdrawal", json!({
-            "dataDir": tm_dir, "chainId": 84532, "address": "0x000000000000000000000000000000000000dEaD"
-        }));
-        assert_eq!(pin["ok"], true);
-        let ver = call("taskmarket.verify_withdrawal", json!({
-            "dataDir": tm_dir, "chainId": 84532, "serverReported": "0x000000000000000000000000000000000000dEaD"
-        }));
-        assert_eq!(ver["result"]["verified"], true);
-
-        let prep = call("taskmarket.prepare_op", json!({
-            "dataDir": tm_dir, "kind": "acceptSubmission", "taskId": "task-9",
-            "workerAddress": "0x000000000000000000000000000000000000dEaD",
-            "body": { "worker": "0x000000000000000000000000000000000000dEaD" },
-            "escrowMicroUsd": 100000, "feeCeilingMicroUsd": 5000
-        }));
-        assert_eq!(prep["ok"], true);
-        assert_eq!(prep["result"]["exactEffect"], "Pay this worker for this task");
-        let op_id = prep["result"]["opId"].as_str().unwrap();
-        let appr = call("taskmarket.approve_op", json!({ "dataDir": tm_dir, "opId": op_id, "biometricVerified": true }));
-        assert_eq!((appr["ok"].clone(), appr["result"]["approvedByHuman"].clone(), appr["result"]["biometricVerified"].clone()), (json!(true), json!(true), json!(true)));
+        let prep = call_ok("taskmarket.prepare_op", json!({ "dataDir": tm_dir, "kind": "acceptSubmission", "taskId": "task-9", "workerAddress": dead, "body": { "worker": dead }, "escrowMicroUsd": 100000, "feeCeilingMicroUsd": 5000 }));
+        assert_eq!(prep["exactEffect"], "Pay this worker for this task");
+        let appr = call_ok("taskmarket.approve_op", json!({ "dataDir": tm_dir, "opId": prep["opId"], "biometricVerified": true }));
+        assert_eq!((&appr["approvedByHuman"], &appr["biometricVerified"]), (&json!(true), &json!(true)));
         let raw_t = json!({ "id": "tm-1", "title": "Code Rust", "description": "Fix parser", "tags": ["rust", "coding"], "rewardMicroUsd": "2000000" });
-        let ws = call("taskmarket.create_isolated_workspace", json!({ "dataDir": tm_dir, "rawTask": raw_t }));
-        assert_eq!(ws["ok"], true);
-        let rec_m = call("taskmarket.recommend_model", json!({ "dataDir": tm_dir, "rawTask": raw_t, "hostRamGib": 36 }));
-        assert_eq!(rec_m["result"]["adapterId"], "qwen3.8-27b-super-adapter");
-        let ro = call("taskmarket.record_outcome", json!({ "dataDir": tm_dir, "taskId": "tm-1", "category": "coding", "tags": ["rust"], "modelId": "qwen38-27b-vmlx", "accepted": true, "rating": 92, "netRewardMicroUsd": 2000000, "computeSecs": 600, "winningNotes": "Solid Rust fix" }));
-        assert_eq!(ro["result"]["playbookCount"], 1);
-        let mp = call("taskmarket.match_playbook", json!({ "dataDir": tm_dir, "category": "coding", "tags": ["rust"] }));
-        assert_eq!(mp["result"]["matches"].as_array().unwrap().len(), 1);
-        let ex = call("taskmarket.export_lora_jsonl", json!({ "dataDir": tm_dir, "outputPath": tmp.path().join("out.jsonl") }));
-        assert_eq!(ex["result"]["exportedCount"], 1);
+        call_ok("taskmarket.create_isolated_workspace", json!({ "dataDir": tm_dir, "rawTask": raw_t }));
+        assert_eq!(call_ok("taskmarket.recommend_model", json!({ "dataDir": tm_dir, "rawTask": raw_t, "hostRamGib": 36 }))["adapterId"], "qwen3.8-27b-super-adapter");
+        assert_eq!(call_ok("taskmarket.record_outcome", json!({ "dataDir": tm_dir, "taskId": "tm-1", "category": "coding", "tags": ["rust"], "modelId": "qwen38-27b-vmlx", "accepted": true, "rating": 92, "netRewardMicroUsd": 2000000, "computeSecs": 600, "winningNotes": "Solid Rust fix" }))["playbookCount"], 1);
+        assert_eq!(call_ok("taskmarket.match_playbook", json!({ "dataDir": tm_dir, "category": "coding", "tags": ["rust"] }))["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(call_ok("taskmarket.export_lora_jsonl", json!({ "dataDir": tm_dir, "outputPath": tmp.path().join("out.jsonl") }))["exportedCount"], 1);
     }
 
     #[test]
     fn provider_registry_prime_catalog_openrouter_and_grants_ffi_roundtrip() {
-        let defs = call("providers.list_definitions", json!({}));
-        assert_eq!(defs["ok"], true);
-        assert_eq!(defs["result"].as_array().unwrap().len(), 17);
-        let prime_m = call("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
-        assert!(prime_m["result"]["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally"));
-        assert!(!prime_m["result"]["modes"].as_array().unwrap().is_empty());
-        let tax = call("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }));
-        assert_eq!(tax["ok"], true);
-        assert_eq!(tax["result"]["tags"].as_array().unwrap().len(), 6);
-        let prep = call("providers.compat_prepare_request", json!({ "route": "openRouter", "suffix": "/chat/completions", "method": "POST", "body": { "model": "m", "messages": [] }, "openrouterRequireZdr": true }));
-        assert_eq!(prep["result"]["body"]["provider"]["allow_fallbacks"], false);
-        let bad_url = call("providers.validate_url", json!({ "providerId": "prime_inference", "url": "https://evil.example/api/v1/models" }));
-        assert_eq!(bad_url["result"]["allowed"], false);
-        let parsed = call("prime.parse_models", json!({ "body": r#"{"data":[{"id":"qwen/qwen3-235b-a22b","owned_by":"prime-intellect"},{"id":"openai/gpt-5","owned_by":"openai"}]}"# }));
-        assert_eq!(parsed["result"][0]["hostClass"], "primeHosted");
-        assert_eq!(parsed["result"][1]["hostClass"], "primeGateway");
-        let zdr = call("openrouter.zdr_status", json!({ "zdrRequested": true, "safetyRetentionDisabled": null }));
-        assert_eq!(zdr["result"]["status"], "safetyRetentionPossible");
-        let cat = call("catalog.load_verified", json!({}));
-        assert_eq!(cat["result"]["schemaVersion"], 1);
+        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 17);
+        let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
+        assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());
+        assert_eq!(call_ok("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }))["tags"].as_array().unwrap().len(), 6);
+        assert_eq!(call_ok("providers.compat_prepare_request", json!({ "route": "openRouter", "suffix": "/chat/completions", "method": "POST", "body": { "model": "m", "messages": [] }, "openrouterRequireZdr": true }))["body"]["provider"]["allow_fallbacks"], false);
+        assert_eq!(call_ok("providers.validate_url", json!({ "providerId": "prime_inference", "url": "https://evil.example/api/v1/models" }))["allowed"], false);
+        let parsed = call_ok("prime.parse_models", json!({ "body": r#"{"data":[{"id":"qwen/qwen3-235b-a22b","owned_by":"prime-intellect"},{"id":"openai/gpt-5","owned_by":"openai"}]}"# }));
+        assert_eq!((&parsed[0]["hostClass"], &parsed[1]["hostClass"]), (&json!("primeHosted"), &json!("primeGateway")));
+        assert_eq!(call_ok("openrouter.zdr_status", json!({ "zdrRequested": true, "safetyRetentionDisabled": null }))["status"], "safetyRetentionPossible");
+        assert_eq!(call_ok("catalog.load_verified", json!({}))["schemaVersion"], 1);
         // P0: openrouter.start_pkce retains verifier in bounded session map for consume_pkce (single-use).
-        let pkce = call("openrouter.start_pkce", json!({ "callbackPort": 45123 }));
-        assert_eq!(pkce["ok"], true);
-        let state = pkce["result"]["state"].as_str().unwrap().to_string();
-        let consumed = call("openrouter.consume_pkce", json!({ "state": state, "code": "auth-code-1" }));
-        assert_eq!(consumed["ok"], true);
-        assert!(!consumed["result"]["exchangeBody"]["code_verifier"].as_str().unwrap().is_empty());
-        let replay = call("openrouter.consume_pkce", json!({ "state": state, "code": "auth-code-1" }));
-        assert_eq!(replay["ok"], false);
+        let state = call_ok("openrouter.start_pkce", json!({ "callbackPort": 45123 }))["state"].as_str().unwrap().to_string();
+        assert!(!call_ok("openrouter.consume_pkce", json!({ "state": state, "code": "auth-code-1" }))["exchangeBody"]["code_verifier"].as_str().unwrap().is_empty());
+        call_err("openrouter.consume_pkce", json!({ "state": state, "code": "auth-code-1" }));
 
         // P0: failover.select_route uses shared persistent ProviderHealth across calls.
-        let rec = call("failover.record_outcome", json!({ "route": "near", "failure": "near_unavailable" }));
-        assert_eq!(rec["ok"], true);
-        let sel = call("failover.select_route", json!({
-            "preset": "fast", "profile": "privateCloud", "localReady": false,
-            "readyRoutes": ["near", "venice"]
-        }));
-        assert_eq!(sel["ok"], true);
-        assert_eq!(sel["result"]["routes"][0], "venice", "cooled-down near must sort behind healthy venice");
+        call_ok("failover.record_outcome", json!({ "route": "near", "failure": "near_unavailable" }));
+        let sel = call_ok("failover.select_route", json!({ "preset": "fast", "profile": "privateCloud", "localReady": false, "readyRoutes": ["near", "venice"] }));
+        assert_eq!(sel["routes"][0], "venice", "cooled-down near must sort behind healthy venice");
         let _ = call("failover.record_outcome", json!({ "route": "near" }));
 
         let prime_home = tempfile::tempdir().unwrap();
-        let w = call("agents.wire", json!({
+        call_ok("agents.wire", json!({
             "tool": { "id": "prime-agent", "name": "Prime Agent", "path": "/usr/local/bin/prime-agent", "wired": false, "wsl": false },
             "apiKey": "cloak-testkey", "baseUrl": "http://127.0.0.1:8742", "openaiBaseUrl": "http://127.0.0.1:8742/v1",
-            "home": prime_home.path(),
-            "primeModel": { "name": "Cloak (Local · Qwen 3.5 4B)", "contextWindow": 32768, "maxTokens": 8192, "reasoning": true, "input": ["text", "image"], "compat": { "supportsStore": false, "supportsDeveloperRole": false, "supportsReasoningEffort": true, "supportsUsageInStreaming": false, "maxTokensField": "max_tokens", "supportsStrictMode": false, "sendSessionAffinityHeaders": false, "supportsLongCacheRetention": false } }
+            "home": prime_home.path(), "primeModel": prime_model("Cloak (Local · Qwen 3.5 4B)", 32768, 8192, true)
         }));
-        assert_eq!(w["ok"], true);
-        let s = call("agents.sync_prime_profile", json!({
+        assert_eq!(call_ok("agents.sync_prime_profile", json!({
             "openaiBaseUrl": "http://127.0.0.1:8742/v1", "home": prime_home.path(),
-            "primeModel": { "name": "Cloak (NEAR · GLM 5.3 Flash)", "contextWindow": 1048576, "maxTokens": 16384, "reasoning": true, "input": ["text", "image"], "compat": { "supportsStore": false, "supportsDeveloperRole": false, "supportsReasoningEffort": false, "supportsUsageInStreaming": false, "maxTokensField": "max_tokens", "supportsStrictMode": false, "sendSessionAffinityHeaders": false, "supportsLongCacheRetention": false } }
-        }));
-        assert_eq!((s["ok"].clone(), s["result"]["changed"].clone()), (json!(true), json!(true)));
+            "primeModel": prime_model("Cloak (NEAR · GLM 5.3 Flash)", 1048576, 16384, false)
+        }))["changed"], true);
     }
 
     #[test]
     fn local_model_studio_and_network_policy_ffi_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         // 1. Network policy verdict distinguishes LocalOnly provisioning vs leak vs offline session
-        let prov = call("security_profile.evaluate_network_policy", json!({
+        let prov = call_ok("security_profile.evaluate_network_policy", json!({
             "profile": "localOnly", "torState": "off", "torBps": 0, "directBps": 4096,
-            "hasExternalSocket": true, "hasDirectSocket": true,
-            "firstSocketLabel": "cloak -> huggingface.co:443", "provisioningActive": true, "offlineSessionEnforced": false
+            "hasExternalSocket": true, "hasDirectSocket": true, "firstSocketLabel": "cloak -> huggingface.co:443",
+            "provisioningActive": true, "offlineSessionEnforced": false
         }));
-        assert_eq!(prov["ok"], true);
-        assert_eq!(prov["result"]["verdict"], "authorizedProvisioning");
-        assert_eq!(prov["result"]["isAnomaly"], false);
-
-        let off = call("security_profile.evaluate_network_policy", json!({
+        assert_eq!((&prov["verdict"], &prov["isAnomaly"]), (&json!("authorizedProvisioning"), &json!(false)));
+        let off = call_ok("security_profile.evaluate_network_policy", json!({
             "profile": "localOnly", "torState": "off", "torBps": 0, "directBps": 256,
-            "hasExternalSocket": true, "hasDirectSocket": true,
-            "provisioningActive": true, "offlineSessionEnforced": true
+            "hasExternalSocket": true, "hasDirectSocket": true, "provisioningActive": true, "offlineSessionEnforced": true
         }));
-        assert_eq!(off["result"]["verdict"], "offlineSessionLeak");
-        assert_eq!(off["result"]["isAnomaly"], true);
+        assert_eq!((&off["verdict"], &off["isAnomaly"]), (&json!("offlineSessionLeak"), &json!(true)));
 
         // Hermes 1.0.0 FFI status -> wire -> audit -> unwire roundtrip in temp home
         let h_home = tmp.path().join("hermes-home");
         std::fs::create_dir_all(h_home.join(".hermes/memories")).unwrap();
         std::fs::write(h_home.join(".hermes/memories/USER.md"), "Email dev@hermes.example\n").unwrap();
-        let st = call("agents.hermes_status", json!({
-            "home": h_home, "openaiBaseUrl": "http://127.0.0.1:8742/v1",
-            "contextMcpUrl": "http://127.0.0.1:8742/v1/context/mcp", "searchDirs": [], "checkAppBundles": false
-        }));
-        assert_eq!(st["ok"], true);
-        assert_eq!(st["result"]["detected"], true);
-        let wired = call("agents.wire_hermes", json!({
+        assert_eq!(call_ok("agents.hermes_status", json!({ "home": h_home, "openaiBaseUrl": "http://127.0.0.1:8742/v1", "contextMcpUrl": "http://127.0.0.1:8742/v1/context/mcp", "searchDirs": [], "checkAppBundles": false }))["detected"], true);
+        let wired = call_ok("agents.wire_hermes", json!({
             "home": h_home, "dataDir": tmp.path().join("data"), "apiKey": "cloak-test-key",
-            "baseUrl": "http://127.0.0.1:8742", "openaiBaseUrl": "http://127.0.0.1:8742/v1",
-            "contextMcpUrl": "http://127.0.0.1:8742/v1/context/mcp",
+            "baseUrl": "http://127.0.0.1:8742", "openaiBaseUrl": "http://127.0.0.1:8742/v1", "contextMcpUrl": "http://127.0.0.1:8742/v1/context/mcp",
             "options": { "switchActiveModel": true, "wireContextMcp": true, "localAuxEnabled": true, "installPlugin": true }
         }));
-        assert_eq!(wired["ok"], true);
-        assert_eq!(wired["result"]["activeModelSwitched"], true);
-        assert_eq!(wired["result"]["localAuxEnabled"], true);
-        let audit = call("agents.audit_hermes_cloud_migration", json!({ "home": h_home }));
-        assert_eq!(audit["ok"], true);
-        assert_eq!(audit["result"]["clean"], false);
-        assert!(audit["result"]["piiFindingCount"].as_u64().unwrap() >= 1);
-        let unwired = call("agents.unwire_hermes", json!({ "home": h_home }));
-        assert_eq!(unwired["ok"], true);
-        assert_eq!(unwired["result"]["changed"], true);
+        assert_eq!((&wired["activeModelSwitched"], &wired["localAuxEnabled"]), (&json!(true), &json!(true)));
+        let audit = call_ok("agents.audit_hermes_cloud_migration", json!({ "home": h_home }));
+        assert!(audit["clean"] == false && audit["piiFindingCount"].as_u64().unwrap() >= 1);
+        assert_eq!(call_ok("agents.unwire_hermes", json!({ "home": h_home }))["changed"], true);
 
         // Local AI Power FFI roundtrip: tool healing, lean mode, LoRA planner
-        let healed = call("local_ai.heal_tool_calls", json!({
+        assert_eq!(call_ok("local_ai.heal_tool_calls", json!({
             "completionJson": r#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>"}}]}"#,
             "declaredTools": ["read_file"], "scanSecrets": true
-        }));
-        assert_eq!(healed["ok"], true);
-        assert_eq!(healed["result"]["healedCount"], 1);
-        let plan = call("local_ai.estimate_lora_plan", json!({
-            "modelWeightBytes": 8589934592u64, "contextLength": 4096, "hostRamBytes": 51539607552u64
-        }));
-        assert_eq!(plan["ok"], true);
-        assert_eq!(plan["result"]["fits"], true);
+        }))["healedCount"], 1);
+        assert_eq!(call_ok("local_ai.estimate_lora_plan", json!({ "modelWeightBytes": 8589934592u64, "contextLength": 4096, "hostRamBytes": 51539607552u64 }))["fits"], true);
 
         // 2. Local GGUF offline inspection, side-by-side pinning, and Connected App spec export
         let mut raw = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &16u64.to_le_bytes(), &2u64.to_le_bytes()].concat();
@@ -601,239 +503,121 @@ mod tests {
         let gguf_path = tmp.path().join("local-qwen3-q4_k_m.gguf");
         std::fs::write(&gguf_path, &raw).unwrap();
 
-        let inspected = call("models.inspect_local_gguf", json!({ "path": gguf_path, "hostRamBytes": 34_359_738_368u64 }));
-        assert_eq!(inspected["ok"], true);
-        assert_eq!(inspected["result"]["compatibility"]["status"], "supported");
-        let artifact = inspected["result"].clone();
+        let artifact = call_ok("models.inspect_local_gguf", json!({ "path": gguf_path, "hostRamBytes": 34_359_738_368u64 }));
+        assert_eq!(artifact["compatibility"]["status"], "supported");
         let art_id = artifact["artifactId"].as_str().unwrap().to_string();
-
-        let pinned = call("models.pin_artifact", json!({ "dataDir": tmp.path(), "artifact": artifact }));
-        assert_eq!(pinned["ok"], true);
-        assert_eq!(pinned["result"]["addedSideBySide"], true);
-
-        let spec = call("models.connected_app_spec", json!({ "dataDir": tmp.path(), "artifactId": art_id }));
-        assert_eq!(spec["ok"], true);
-        assert_eq!(spec["result"]["contextWindow"], 16_384);
+        assert_eq!(call_ok("models.pin_artifact", json!({ "dataDir": tmp.path(), "artifact": artifact }))["addedSideBySide"], true);
+        assert_eq!(call_ok("models.connected_app_spec", json!({ "dataDir": tmp.path(), "artifactId": art_id }))["contextWindow"], 16_384);
 
         // 3. Offline session blocks online HF search cleanly via FFI
-        let blocked = call("models.search_hf_gguf", json!({ "query": "qwen3", "securityProfile": "localOnly", "offlineSessionEnforced": true }));
-        assert_eq!(blocked["ok"], false);
-        assert!(blocked["error"]["message"].as_str().unwrap().contains("Offline Session"));
+        assert!(call_err("models.search_hf_gguf", json!({ "query": "qwen3", "securityProfile": "localOnly", "offlineSessionEnforced": true }))["message"].as_str().unwrap().contains("Offline Session"));
 
         // 4. Mobile companion export + portable recipe roundtrip + offline readiness + cloud escalation bundle
-        let mob = call("models.export_mobile_mesh_models", json!({ "dataDir": tmp.path() }));
-        assert_eq!(mob["ok"], true);
-        assert_eq!(mob["result"].as_array().unwrap().len(), 1);
-
-        let recipe = call("models.export_recipe_bundle", json!({ "dataDir": tmp.path(), "artifactId": art_id, "sourceDeviceLabel": "M4 Max" }));
-        assert_eq!(recipe["ok"], true);
-        let recipe_str = serde_json::to_string(&recipe["result"]).unwrap();
+        assert_eq!(call_ok("models.export_mobile_mesh_models", json!({ "dataDir": tmp.path() })).as_array().unwrap().len(), 1);
+        let recipe_str = serde_json::to_string(&call_ok("models.export_recipe_bundle", json!({ "dataDir": tmp.path(), "artifactId": art_id, "sourceDeviceLabel": "M4 Max" }))).unwrap();
         let tmp2 = tempfile::tempdir().unwrap();
-        let imp = call("models.import_recipe_bundle", json!({ "dataDir": tmp2.path(), "recipeJson": recipe_str }));
-        assert_eq!(imp["ok"], true);
-        assert_eq!(imp["result"]["artifact"]["filesVerified"], false);
-
-        let ready = call("models.offline_readiness", json!({
+        assert_eq!(call_ok("models.import_recipe_bundle", json!({ "dataDir": tmp2.path(), "recipeJson": recipe_str }))["artifact"]["filesVerified"], false);
+        assert_eq!(call_ok("models.offline_readiness", json!({
             "workflowName": "Local Chat", "securityProfile": "localOnly", "offlineSessionEnforced": true,
             "hasVerifiedLocalModel": true, "activeModelLabel": "Qwen3", "localEngineAvailable": true,
             "ragFolderCount": 1, "requiresRagFolders": true, "offlineDatasetCount": 0, "requiresOfflineDataset": false
+        }))["readyOffline"], true);
+        let esc = call_ok("models.prepare_cloud_escalation", json!({
+            "securityProfile": "privateCloud", "offlineSessionEnforced": false, "destinationRoute": "near",
+            "targetModel": "deepseek", "selectedPrompt": "Compare those two options above", "earlierTurnsOmitted": 3
         }));
-        assert_eq!(ready["result"]["readyOffline"], true);
-
-        let esc = call("models.prepare_cloud_escalation", json!({
-            "securityProfile": "privateCloud", "offlineSessionEnforced": false,
-            "destinationRoute": "near", "targetModel": "deepseek",
-            "selectedPrompt": "Compare those two options above", "earlierTurnsOmitted": 3
-        }));
-        assert_eq!(esc["ok"], true);
-        assert_eq!(esc["result"]["singleTurnOnly"], true);
-        assert!(esc["result"]["completenessWarning"].is_string());
+        assert!(esc["singleTurnOnly"] == true && esc["completenessWarning"].is_string());
 
         // 5. Hermes Phase 2 FFI roundtrip (scrubbed cloud bundle + remote MCP lease lifecycle)
-        let h_home = tmp.path().join("hermes-home");
-        std::fs::create_dir_all(h_home.join(".hermes/memories")).unwrap();
         std::fs::write(h_home.join(".hermes/memories/USER.md"), "Email: dev@acme.example\n").unwrap();
-        let b_out = tmp.path().join("hermes-export");
-        let exp = call("agents.export_hermes_cloud_bundle", json!({ "home": h_home, "outputDir": b_out, "maskPii": true }));
-        assert_eq!(exp["ok"], true);
-        assert_eq!(exp["result"]["totalPiiMasked"], 1);
-        let mk = call("agents.hermes_remote_mcp_create", json!({ "dataDir": tmp.path(), "doorPort": 8742, "label": "VPS", "ttlMinutes": 30, "securityProfile": "privateCloud" }));
-        assert_eq!(mk["ok"], true);
-        let tok = mk["result"]["oneTimeToken"].as_str().unwrap();
-        let val_res = call("agents.hermes_remote_mcp_validate", json!({ "dataDir": tmp.path(), "token": tok, "securityProfile": "privateCloud" }));
-        assert_eq!(val_res["result"]["label"], "VPS");
-        let rev = call("agents.hermes_remote_mcp_revoke", json!({ "dataDir": tmp.path() }));
-        assert_eq!(rev["result"]["revoked"], 1);
+        assert_eq!(call_ok("agents.export_hermes_cloud_bundle", json!({ "home": h_home, "outputDir": tmp.path().join("hermes-export"), "maskPii": true }))["totalPiiMasked"], 1);
+        let tok = call_ok("agents.hermes_remote_mcp_create", json!({ "dataDir": tmp.path(), "doorPort": 8742, "label": "VPS", "ttlMinutes": 30, "securityProfile": "privateCloud" }))["oneTimeToken"].as_str().unwrap().to_string();
+        assert_eq!(call_ok("agents.hermes_remote_mcp_validate", json!({ "dataDir": tmp.path(), "token": tok, "securityProfile": "privateCloud" }))["label"], "VPS");
+        assert_eq!(call_ok("agents.hermes_remote_mcp_revoke", json!({ "dataDir": tmp.path() }))["revoked"], 1);
     }
 
     #[test]
     fn orbio_suite_ffi_roundtrip_and_profile_guards() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().to_path_buf();
-        let st = call("orbio.status", json!({ "dataDir": data_dir, "profile": "privateCloud" }));
-        assert_eq!(st["ok"], true);
-        assert_eq!(st["result"]["connection"]["state"], "disconnected");
-        assert_eq!(st["result"]["connection"]["clientId"], "orbio_app_5lT7ZcfV-CrUUIpb8hw2-w");
-
-        let blocked = call("orbio.start_oauth", json!({
-            "dataDir": data_dir, "profile": "localOnly", "redirectUri": "cloak://oauth/orbio/callback"
-        }));
-        assert_eq!(blocked["ok"], false);
-        assert_eq!(blocked["error"]["code"], "security_profile_blocked");
-
+        let st = call_ok("orbio.status", json!({ "dataDir": data_dir, "profile": "privateCloud" }));
+        assert_eq!((&st["connection"]["state"], &st["connection"]["clientId"]), (&json!("disconnected"), &json!("orbio_app_5lT7ZcfV-CrUUIpb8hw2-w")));
+        assert_eq!(call_err("orbio.start_oauth", json!({ "dataDir": data_dir, "profile": "localOnly", "redirectUri": "cloak://oauth/orbio/callback" }))["code"], "security_profile_blocked");
         // Omitted or malformed profile must fail closed to LocalOnly on all orbio.* ops.
         for bad_params in [
             json!({ "dataDir": data_dir, "method": "GET", "suffix": "models" }),
             json!({ "dataDir": data_dir, "profile": "notARealProfile", "method": "GET", "suffix": "models" }),
         ] {
-            let gw = call("orbio.gateway_http", bad_params);
-            assert_eq!(gw["ok"], false);
-            assert_eq!(gw["error"]["code"], "security_profile_blocked");
+            assert_eq!(call_err("orbio.gateway_http", bad_params)["code"], "security_profile_blocked");
         }
-        let default_st = call("orbio.status", json!({ "dataDir": data_dir }));
-        assert_eq!(default_st["ok"], true);
-        assert_eq!(default_st["result"]["connection"]["allowedInCurrentProfile"], false);
-
-        let started = call("orbio.start_oauth", json!({
-            "dataDir": data_dir, "profile": "privateCloud", "redirectUri": "cloak://oauth/orbio/callback",
-            "extraScopes": ["tools", "infra"]
-        }));
-        assert_eq!(started["ok"], true);
-        let auth_url = started["result"]["authUrl"].as_str().unwrap();
-        assert!(auth_url.contains("client_id=orbio_app_5lT7ZcfV-CrUUIpb8hw2-w"));
-        assert!(auth_url.contains("code_challenge_method=S256"));
-
-        let bad_inc = call("orbio.validate_incognito_request", json!({
-            "body": { "stream": true, "messages": [{ "role": "user", "content": "hello" }] }
-        }));
-        assert_eq!(bad_inc["ok"], false);
-        assert_eq!(bad_inc["error"]["code"], "capability_unsupported");
-
-        let good_inc = call("orbio.validate_incognito_request", json!({
-            "body": { "messages": [{ "role": "user", "content": "Analyze this text" }], "max_tokens": 512 }
-        }));
-        assert_eq!(good_inc["ok"], true);
-        assert_eq!(good_inc["result"]["prompt"], "Analyze this text");
+        assert_eq!(call_ok("orbio.status", json!({ "dataDir": data_dir }))["connection"]["allowedInCurrentProfile"], false);
+        let auth_url = call_ok("orbio.start_oauth", json!({ "dataDir": data_dir, "profile": "privateCloud", "redirectUri": "cloak://oauth/orbio/callback", "extraScopes": ["tools", "infra"] }))["authUrl"].as_str().unwrap().to_string();
+        assert!(auth_url.contains("client_id=orbio_app_5lT7ZcfV-CrUUIpb8hw2-w") && auth_url.contains("code_challenge_method=S256"));
+        assert_eq!(call_err("orbio.validate_incognito_request", json!({ "body": { "stream": true, "messages": [{ "role": "user", "content": "hello" }] } }))["code"], "capability_unsupported");
+        assert_eq!(call_ok("orbio.validate_incognito_request", json!({ "body": { "messages": [{ "role": "user", "content": "Analyze this text" }], "max_tokens": 512 } }))["prompt"], "Analyze this text");
     }
 
     #[test]
     fn opengradient_dual_track_ffi_roundtrip_and_profile_guards() {
         let dir = tempfile::tempdir().unwrap();
-        let blocked = call("opengradient.status", json!({ "dataDir": dir.path(), "profile": "localOnly" }));
-        assert_eq!(blocked["ok"], true);
-        assert_eq!(blocked["result"]["allowedInCurrentProfile"], false);
-        let ok = call("opengradient.status", json!({ "dataDir": dir.path(), "profile": "privateCloud" }));
-        assert_eq!(ok["ok"], true);
-        assert_eq!(ok["result"]["allowedInCurrentProfile"], true);
-        assert_eq!(ok["result"]["settlementMode"], "private");
-        let models = call("opengradient.list_models", json!({ "dataDir": dir.path() }));
-        assert!(models["result"].as_array().unwrap().len() >= 8);
-        let bad_pin = call("opengradient.set_pcr_pin", json!({ "dataDir": dir.path(), "pcrHash": "not-hex" }));
-        assert_eq!(bad_pin["ok"], false);
-        let good_pin = call("opengradient.set_pcr_pin", json!({ "dataDir": dir.path(), "pcrHash": "0x1111111111111111111111111111111111111111111111111111111111111111" }));
-        assert_eq!(good_pin["ok"], true);
+        assert_eq!(call_ok("opengradient.status", json!({ "dataDir": dir.path(), "profile": "localOnly" }))["allowedInCurrentProfile"], false);
+        let ok = call_ok("opengradient.status", json!({ "dataDir": dir.path(), "profile": "privateCloud" }));
+        assert_eq!((&ok["allowedInCurrentProfile"], &ok["settlementMode"]), (&json!(true), &json!("private")));
+        assert!(call_ok("opengradient.list_models", json!({ "dataDir": dir.path() })).as_array().unwrap().len() >= 8);
+        call_err("opengradient.set_pcr_pin", json!({ "dataDir": dir.path(), "pcrHash": "not-hex" }));
+        call_ok("opengradient.set_pcr_pin", json!({ "dataDir": dir.path(), "pcrHash": "0x1111111111111111111111111111111111111111111111111111111111111111" }));
+        assert_eq!(call_err("opengradient.start_cli_auth", json!({ "dataDir": dir.path(), "profile": "localOnly", "callbackPort": 0 }))["code"], "profile_blocked");
 
-        let blocked_auth = call("opengradient.start_cli_auth", json!({ "dataDir": dir.path(), "profile": "localOnly", "callbackPort": 0 }));
-        assert_eq!(blocked_auth["ok"], false);
-        assert_eq!(blocked_auth["error"]["code"], "profile_blocked");
-
-        let started = call("opengradient.start_cli_auth", json!({ "dataDir": dir.path(), "profile": "privateCloud", "callbackPort": 0 }));
-        assert_eq!(started["ok"], true, "start_cli_auth failed: {started}");
-        let port = started["result"]["callbackPort"].as_u64().unwrap() as u16;
-        assert!(port > 0);
-        assert!(started["result"]["authUrl"].as_str().unwrap().contains(&port.to_string()));
-
+        let started = call_ok("opengradient.start_cli_auth", json!({ "dataDir": dir.path(), "profile": "privateCloud", "callbackPort": 0 }));
+        let port = started["callbackPort"].as_u64().unwrap() as u16;
+        assert!(port > 0 && started["authUrl"].as_str().unwrap().contains(&port.to_string()));
         // M3 regression: missing profile fails closed to LocalOnly
-        let default_blocked = call("opengradient.status", json!({ "dataDir": dir.path() }));
-        assert_eq!(default_blocked["result"]["allowedInCurrentProfile"], false);
+        assert_eq!(call_ok("opengradient.status", json!({ "dataDir": dir.path() }))["allowedInCurrentProfile"], false);
 
         // Simulate cross-origin attack (must be rejected with 403) + legit browser CORS preflight + POST callback.
-        use std::io::{Read, Write};
-        let mut resp = [0u8; 512];
-        let mut evil = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        evil.write_all(b"POST /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}").unwrap();
-        let n = evil.read(&mut resp).unwrap();
-        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
-
-        let mut opt = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        opt.write_all(b"OPTIONS /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://chat.opengradient.ai\r\n\r\n").unwrap();
-        let n = opt.read(&mut resp).unwrap();
-        let opt_s = String::from_utf8_lossy(&resp[..n]);
+        assert!(tcp_exchange(port, b"POST /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}").starts_with("HTTP/1.1 403"));
+        let opt_s = tcp_exchange(port, b"OPTIONS /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://chat.opengradient.ai\r\n\r\n");
         assert!(opt_s.starts_with("HTTP/1.1 204") && opt_s.contains("Access-Control-Allow-Origin: https://chat.opengradient.ai"));
-
-        let bad_sb = call("opengradient.ingest_cli_auth", json!({
-            "dataDir": dir.path(),
-            "type": "opengradient-cli-auth",
-            "access_token": "tok_bad",
-            "config": { "supabase_url": "https://attacker.evil" }
-        }));
-        assert_eq!(bad_sb["ok"], false);
-
+        call_err("opengradient.ingest_cli_auth", json!({ "dataDir": dir.path(), "type": "opengradient-cli-auth", "access_token": "tok_bad", "config": { "supabase_url": "https://attacker.evil" } }));
         let body = json!({ "type": "opengradient-cli-auth", "access_token": "tok_test_123", "user": { "email": "alice@example.com" } }).to_string();
-        let mut post = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(post, "POST /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://chat.opengradient.ai\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-        let n = post.read(&mut resp).unwrap();
-        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+        assert!(tcp_exchange(port, format!("POST /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://chat.opengradient.ai\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).starts_with("HTTP/1.1 200"));
 
-        let after = call("opengradient.status", json!({ "dataDir": dir.path(), "profile": "privateCloud" }));
-        assert_eq!(after["result"]["authKind"], "chatSession");
-        assert_eq!(after["result"]["accountEmail"], "alice@example.com");
+        let after = call_ok("opengradient.status", json!({ "dataDir": dir.path(), "profile": "privateCloud" }));
+        assert_eq!((&after["authKind"], &after["accountEmail"]), (&json!("chatSession"), &json!("alice@example.com")));
     }
 
     #[test]
     fn model_share_ffi_status_offline_inspect_and_policy_sync_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let st = call("models.share_status", json!({ "dataDir": dir.path() }));
-        assert_eq!(st["ok"], true, "models.share_status failed: {st}");
-        assert_eq!(st["result"]["capabilities"]["disableUploadCompiled"], true);
-        assert_eq!(st["result"]["capabilities"]["engineVersion"], "9.1.0");
+        let st = call_ok("models.share_status", json!({ "dataDir": dir.path() }));
+        assert_eq!((&st["capabilities"]["disableUploadCompiled"], &st["capabilities"]["engineVersion"]), (&json!(true), &json!("9.1.0")));
 
         // Offline local .torrent and magnet inspection (zero sockets; unknown external = Inspect Only).
         let raw = cloak_model_share::build_v1_torrent_bytes("ffi-demo", &[("w.gguf", b"hello-weights")], 16_384, None).unwrap();
         let tpath = dir.path().join("demo.torrent");
         std::fs::write(&tpath, &raw).unwrap();
-        let insp = call("models.inspect_local_torrent", json!({ "input": tpath }));
-        assert_eq!(insp["ok"], true);
-        assert_eq!(insp["result"]["kind"], "torrent");
-        assert_eq!(insp["result"]["torrent"]["trustBadge"], "unknownExternalInspectOnly");
-        assert_eq!(insp["result"]["torrent"]["installPermitted"], false);
-        let ih = insp["result"]["torrent"]["infohashV1"].as_str().unwrap();
-        let mag = call("models.inspect_local_torrent", json!({ "input": format!("magnet:?xt=urn:btmh:1220f5bea8f2839d9aa03b69a31381e753f701db1ba854834591a6706717695c6f15&xt=urn:btih:{ih}&dn=demo") }));
-        assert_eq!(mag["ok"], true);
-        assert_eq!(mag["result"]["kind"], "magnet");
-        assert_eq!(mag["result"]["magnet"]["infohashV1"], ih);
-        assert_eq!(mag["result"]["magnet"]["isHybridV2"], true);
+        let insp = call_ok("models.inspect_local_torrent", json!({ "input": tpath }));
+        assert_eq!((&insp["kind"], &insp["torrent"]["trustBadge"], &insp["torrent"]["installPermitted"]), (&json!("torrent"), &json!("unknownExternalInspectOnly"), &json!(false)));
+        let ih = insp["torrent"]["infohashV1"].as_str().unwrap();
+        let mag = call_ok("models.inspect_local_torrent", json!({ "input": format!("magnet:?xt=urn:btmh:1220f5bea8f2839d9aa03b69a31381e753f701db1ba854834591a6706717695c6f15&xt=urn:btih:{ih}&dn=demo") }));
+        assert_eq!((&mag["kind"], &mag["magnet"]["infohashV1"], &mag["magnet"]["isHybridV2"]), (&json!("magnet"), &json!(ih), &json!(true)));
 
         // Local directory OpenFace hybrid v1+v2 + ModelTorrent pack commits cleanly and rejects `other` license.
         let src_dir = dir.path().join("src-model");
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::write(src_dir.join("weights.gguf"), b"synthetic-gguf-payload-for-openface-pack").unwrap();
         std::fs::write(src_dir.join("LICENSE"), b"Apache-2.0").unwrap();
-        let bad_lic = call("models.share_pack_local_dir", json!({
-            "dataDir": dir.path(), "sourceDir": &src_dir, "repoId": "org/demo",
-            "revisionSha": "3d03cee88c0acbe4e71b94b567ab14e6e55f40c9", "licenseSpdx": "other"
-        }));
-        assert_eq!(bad_lic["ok"], false);
-        let packed = call("models.share_pack_local_dir", json!({
-            "dataDir": dir.path(), "sourceDir": &src_dir, "repoId": "org/demo",
-            "revisionSha": "3d03cee88c0acbe4e71b94b567ab14e6e55f40c9", "licenseSpdx": "Apache-2.0"
-        }));
-        assert_eq!(packed["ok"], true, "share_pack_local_dir failed: {packed}");
-        let inst_id = packed["result"]["installId"].as_str().unwrap();
+        call_err("models.share_pack_local_dir", json!({ "dataDir": dir.path(), "sourceDir": &src_dir, "repoId": "org/demo", "revisionSha": "3d03cee88c0acbe4e71b94b567ab14e6e55f40c9", "licenseSpdx": "other" }));
+        let inst_id = call_ok("models.share_pack_local_dir", json!({ "dataDir": dir.path(), "sourceDir": &src_dir, "repoId": "org/demo", "revisionSha": "3d03cee88c0acbe4e71b94b567ab14e6e55f40c9", "licenseSpdx": "Apache-2.0" }))["installId"].as_str().unwrap().to_string();
         assert!(dir.path().join("model-share/metainfo").join(format!("{inst_id}.modeltorrent.json")).is_file());
 
         // OpenFace browse fails closed under OfflineSession and AnonCloud (zero network).
-        let off_browse = call("models.openface_browse", json!({ "securityProfile": "privateCloud", "offlineSessionEnforced": true }));
-        assert_eq!(off_browse["ok"], false);
-        let anon_browse = call("models.openface_browse", json!({ "securityProfile": "anonCloud", "offlineSessionEnforced": false }));
-        assert_eq!(anon_browse["ok"], false);
+        call_err("models.openface_browse", json!({ "securityProfile": "privateCloud", "offlineSessionEnforced": true }));
+        call_err("models.openface_browse", json!({ "securityProfile": "anonCloud", "offlineSessionEnforced": false }));
 
         // Policy sync enforces OfflineSession fail-closed on models.download_start.
-        let sync = call("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": true }));
-        assert_eq!(sync["ok"], true);
-        let blocked = call("models.download_start", json!({ "modelsDir": dir.path(), "modelId": "smollm2-360m-instruct", "securityProfile": "privateCloud", "offlineSessionEnforced": false }));
-        assert_eq!(blocked["ok"], false);
-        assert_eq!(blocked["error"]["code"], "policy_blocked");
+        call_ok("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": true }));
+        assert_eq!(call_err("models.download_start", json!({ "modelsDir": dir.path(), "modelId": "smollm2-360m-instruct", "securityProfile": "privateCloud", "offlineSessionEnforced": false }))["code"], "policy_blocked");
         // Restore online LocalOnly policy for any subsequent tests in the same process.
         let _ = call("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": false }));
     }

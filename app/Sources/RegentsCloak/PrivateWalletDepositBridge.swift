@@ -21,7 +21,6 @@ struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
         return clean.contains { $0 != "0" }
     }
     var hasNonZeroBalance: Bool { stableMicroUsd > 0 || hasNonZeroNativeWei }
-    var isUnavailable: Bool { if case .unavailable = readState { true } else { false } }
     var hasBaseEthGas: Bool { hasNonZeroNativeWei && (Double(nativeWei.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) >= 100_000_000_000_000 }
     var balanceSummary: String {
         if case .unchecked = readState { return "Not checked" }
@@ -103,6 +102,7 @@ struct SendToPrivateWalletSheet: View {
     @State private var rail: PrivateDepositRailChoice = PrivateDepositRailChoice.saved; @State private var selectedSourceID = ""; @State private var asset = "USDC"; @State private var amountText = ""; @State private var useGaslessEthPPv2 = false
     @State private var busy = false; @State private var statusMessage: String?; @State private var errorMessage: String?; @State private var step1TxRef: String?; @State private var completedShield: ShieldedWallet.PendingShieldDeposit?
     @State private var directShieldReceipt: (txHash: String, detail: String, tone: Tone)?; @State private var freshDarkbloomDest: String?; @State private var allocatingDarkbloom = false; @State private var sweepingVaultIndex: UInt32?; @State private var vaultsLimit = 4
+    @State private var openedShieldedPane = false; @State private var navigatingToPrivate = false
     private var isBusyAction: Bool { busy || allocatingDarkbloom || sweepingVaultIndex != nil }
 
     private var selectableSources: [CloakFundedSourceWallet] {
@@ -250,7 +250,17 @@ struct SendToPrivateWalletSheet: View {
         .onChange(of: asset) { _, _ in step1TxRef = nil; completedShield = nil; statusMessage = nil; errorMessage = nil }
         .modalEditingGuard(isBusyAction || !amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .onChange(of: needsGaslessFallback, initial: true) { _, need in if need { useGaslessEthPPv2 = true } }
-        .task { if settings.anonFundsTermsAccepted { shielded.setPaneVisible(true) }; await fundedStore.refresh(); if selectedSourceID.isEmpty, let match = selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first { selectedSourceID = match.id }; if needsGaslessFallback { useGaslessEthPPv2 = true }; if guardsReady { _ = try? await shielded.loadEphemeralVaults() } }
+        .task {
+            if settings.anonFundsTermsAccepted {
+                if case .closed = shielded.phase { openedShieldedPane = true }
+                shielded.setPaneVisible(true)
+            }
+            await fundedStore.refresh()
+            if selectedSourceID.isEmpty, let match = selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first { selectedSourceID = match.id }
+            if needsGaslessFallback { useGaslessEthPPv2 = true }
+            if guardsReady { _ = try? await shielded.loadEphemeralVaults() }
+        }
+        .onDisappear { if openedShieldedPane && !navigatingToPrivate { shielded.setPaneVisible(false); openedShieldedPane = false } }
     }
 
     private var darkbloomVaults: [EphemeralVaultStatus] { shielded.ephemeralVaults.filter { $0.target.lowercased().contains("darkbloom") && !$0.isSwept } }
@@ -362,16 +372,20 @@ struct SendToPrivateWalletSheet: View {
         return frac.isEmpty ? whole : "\(whole).\(frac)"
     }
     nonisolated private static func loadSourceKeyHex(_ kind: CloakFundedSourceWallet.SourceKind) throws -> String? {
-        let data: Data? = switch kind { case .taskmarket, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() }
-        return data.map { "0x" + $0.cloakHexString }
+        guard var data: Data = switch kind { case .taskmarket, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() } else { return nil }
+        defer { Places.zeroize(&data) }
+        return "0x" + data.cloakHexString
     }
     private func executeTransfer() async {
         guard !busy else { return }
         guard guardsReady, let src = activeSource, let dest = privateDest, let torSock = supervisor.torSocket else { errorMessage = "Tor and Private Funds prerequisites must all be green before depositing."; return }
         errorMessage = nil; statusMessage = nil; busy = true; defer { busy = false }
-        let useRelay = willUseRelayPermit
-        guard (try? await OwnerAuth.authenticateForSigning(reason: "Deposit \(amountText) \(useRelay ? "USDC" : asset) from \(src.label) to Cloak Private Funds staging address over Tor", bypassGrace: true)) != nil else { errorMessage = "Touch ID / password authentication cancelled."; return }
-        let dir = Launch.layout.support.path, profile = settings.securityProfile.rawValue, selAsset = asset
+        let useRelay = willUseRelayPermit, selAsset = asset, approvedAmount = amountText
+        guard (try? await OwnerAuth.authenticateForSigning(reason: "Deposit \(approvedAmount) \(useRelay ? "USDC" : selAsset) from \(src.label) to Cloak Private Funds staging address over Tor", bypassGrace: true)) != nil else { errorMessage = "Touch ID / password authentication cancelled."; return }
+        guard guardsReady, activeSource?.id == src.id, privateDest == dest, supervisor.torSocket == torSock, asset == selAsset, amountText == approvedAmount, willUseRelayPermit == useRelay else {
+            errorMessage = "Transfer parameters or Tor posture changed during authentication. Review and retry."; return
+        }
+        let dir = Launch.layout.support.path, profile = settings.securityProfile.rawValue
         let keyHex: String?; do { keyHex = try Self.loadSourceKeyHex(src.kind) } catch { errorMessage = "Could not read \(src.label) key from Keychain."; return }
         if !useRelay {
             guard let atomic = parseAtomic(amountText, decimals: selAsset == "ETH" ? 18 : 6) else { errorMessage = "Enter a valid positive \(selAsset) amount."; return }
@@ -406,8 +420,8 @@ struct SendToPrivateWalletSheet: View {
         let frac = parts.count == 2 ? String(parts[1]) : ""; guard frac.count <= decimals, frac.allSatisfy(\.isNumber) else { return nil }
         let stripped = String(((whole.isEmpty ? "0" : String(whole)) + frac.padding(toLength: decimals, withPad: "0", startingAt: 0)).drop { $0 == "0" }); return stripped.isEmpty ? nil : stripped
     }
-    private func closeAndOpenPrivate(prefill: ShieldedWallet.PendingShieldDeposit?) { if let prefill { PrivateDepositRailChoice.saved = prefill.rail; shielded.network = prefill.network; shielded.pendingShieldDeposit = prefill }; close(); AppDelegate.current?.showShieldedWallet() }
-    private func close() { onClose?(); dismiss() }
+    private func closeAndOpenPrivate(prefill: ShieldedWallet.PendingShieldDeposit?) { navigatingToPrivate = true; if let prefill { PrivateDepositRailChoice.saved = prefill.rail; shielded.network = prefill.network; shielded.pendingShieldDeposit = prefill }; close(); AppDelegate.current?.showShieldedWallet() }
+    private func close() { if openedShieldedPane && !navigatingToPrivate { shielded.setPaneVisible(false); openedShieldedPane = false }; onClose?(); dismiss() }
 }
 
 struct FundedWorkCloudWalletsSection: View {

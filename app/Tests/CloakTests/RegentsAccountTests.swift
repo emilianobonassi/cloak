@@ -27,8 +27,12 @@ private actor MockRegentsTransport: RegentsAccountTransport {
     var lastChallenge: String?
     var lastPubKey: String?
     var revoked = false
-    func setApproved(_ value: Bool) {
-        approved = value
+    var overrideQRUrl: String?
+    var pollHTTPStatusOverride: Int?
+    var onSummary: (@Sendable () -> Void)?
+    func setApproved(_ value: Bool) { approved = value }
+    func configure(qrUrl: String? = nil, pollStatus: Int? = nil, onSummary: (@Sendable () -> Void)? = nil) {
+        overrideQRUrl = qrUrl; pollHTTPStatusOverride = pollStatus; self.onSummary = onSummary
     }
     func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse {
         requestCount += 1
@@ -40,7 +44,7 @@ private actor MockRegentsTransport: RegentsAccountTransport {
             let payload: [String: Any] = [
                 "linkId": "lnk_swift_001",
                 "shortCode": "RGT-9021",
-                "qrUrl": "https://regents.sh/link?id=lnk_swift_001&c=RGT-9021",
+                "qrUrl": overrideQRUrl ?? "https://regents.sh/link?id=lnk_swift_001&c=RGT-9021",
                 "pollIntervalSeconds": 1,
                 "expiresAtUnix": 2_000_000_300,
             ]
@@ -104,7 +108,11 @@ private actor MockRegentsTransport: RegentsAccountTransport {
               }
             }
             """
-            return RegentsHTTPResponse(statusCode: 200, body: Data(body.utf8))
+            return RegentsHTTPResponse(statusCode: pollHTTPStatusOverride ?? 200, body: Data(body.utf8))
+        }
+        if path.hasSuffix("/account/summary") {
+            onSummary?()
+            return RegentsHTTPResponse(statusCode: 200, body: Data(#"{"privyUserId":"did:privy:swift001","handle":"cloak.regents","linkedWallets":[],"linkedDevices":[]}"#.utf8))
         }
         if path.hasSuffix("/device-link/revoke") {
             revoked = true
@@ -218,5 +226,43 @@ struct RegentsAccountTests {
         #expect(posted.suppressMobilePush && posted.item.id == "inb_1" && posted.item.kind == "cloak_approval" && posted.item.approvalKind == "secret_tripwire")
         let inbox = try await client.fetchInbox(profile: .privateCloud)
         #expect(inbox.desktopActiveAtKeyboard && inbox.items.count == 1)
+    }
+
+    @Test("Rejects cross-origin phishing qrUrl, non-2xx approved polls, expired sessions, and disconnect resurrection")
+    func adversarialSecurityInvariants() async throws {
+        let storage = InMemoryRegentsStorage(), transport = MockRegentsTransport()
+        let client = try RegentsAccountClient(storage: storage, transport: transport, nowUnix: { 2_000_000_000 })
+        // 1. Cross-origin phishing qrUrl rejected fail-closed.
+        await transport.configure(qrUrl: "https://evil.example/phish?id=1")
+        do { _ = try await client.startDeviceLink(profile: .privateCloud, deviceLabel: "Mac", cloakVersion: "0.9.0"); Issue.record("Expected invalidEndpoint") } catch RegentsAccountError.invalidEndpoint {}
+
+        // 2. Non-2xx HTTP 403 carrying status="approved" must never save a session.
+        await transport.configure(qrUrl: nil, pollStatus: 403)
+        await transport.setApproved(true)
+        let pending = try await client.startDeviceLink(profile: .privateCloud, deviceLabel: "Mac", cloakVersion: "0.9.0")
+        #expect(!pending.debugDescription.contains("signingPrivateKeyRaw: Data") && pending.debugDescription.contains("<redacted>"))
+        do { _ = try await client.pollDeviceLink(profile: .privateCloud, pending: pending); Issue.record("Expected protocolError") } catch RegentsAccountError.protocolError {}
+        #expect(try storage.load() == nil)
+
+        // 3. Expired session reports disconnected in status() and makes 0 network calls on authenticated endpoints.
+        func makeSession(id: String, token: String, expiresAt: Int64) throws -> SealedRegentsAccountSession {
+            let raw = #"{"version":1,"deviceId":"\#(id)","deviceSessionToken":"\#(token)","sessionExpiresAtUnix":\#(expiresAt),"deviceSigningPubKeyB64Url":"pub","deviceBoxPubKeyB64Url":"box","account":{"privyUserId":"did:privy:\#(id)","linkedWallets":[],"linkedDevices":[]}}"#
+            return try JSONDecoder().decode(SealedRegentsAccountSession.self, from: Data(raw.utf8))
+        }
+        let expired = try makeSession(id: "dev_exp", token: "clkdev_secret_tok", expiresAt: 1_999_999_999)
+        #expect(!expired.debugDescription.contains("clkdev_secret_tok") && expired.debugDescription.contains("<redacted>"))
+        try storage.save(expired)
+        let st = try client.status(in: .privateCloud)
+        #expect(!st.connected && st.profileNotice?.contains("expired") == true)
+        let reqsBefore = await transport.requestCount
+        do { _ = try await client.fetchDirectory(profile: .privateCloud); Issue.record("Expected challengeExpired") } catch RegentsAccountError.challengeExpired {}
+        #expect(await transport.requestCount == reqsBefore)
+        #expect(try storage.load() == nil)
+
+        // 4. Concurrent disconnect during refreshSummary must NOT resurrect deleted session.
+        try storage.save(try makeSession(id: "dev_live", token: "clkdev_live_tok", expiresAt: 2_000_086_400))
+        await transport.configure(onSummary: { try? storage.clear() })
+        do { _ = try await client.refreshSummary(profile: .privateCloud); Issue.record("Expected challengeRejected") } catch RegentsAccountError.challengeRejected {}
+        #expect(try storage.load() == nil)
     }
 }

@@ -30,13 +30,13 @@ export function ShieldedTxStepModal({ open, title, subtitle, busy, onClose, step
   open: boolean; title: string; subtitle: string; busy: boolean; onClose: () => void; step: "form" | "review" | "done";
   form: { slot: ReactNode; footerLeft?: ReactNode; error?: string | null; submitLabel: string; busyLabel: string; busy: boolean; onSubmit: (e: React.FormEvent) => void };
   review: { rows: ReviewRow[]; extra?: ReactNode; error?: string | null; status?: string | null; confirmLabel: string; busyLabel: string; icon?: ReactNode; disabled?: boolean; busy: boolean; onBack: () => void; onConfirm: () => void };
-  done: { title: string; body: ReactNode; hashes: string[]; hashLabel?: string; onCopyHash: (h: string) => void };
+  done: { title: string; tone?: "ok" | "warn" | "err"; body: ReactNode; hashes: string[]; hashLabel?: string; onCopyHash: (h: string) => void };
 }) {
   return (
     <Modal open={open} busy={busy} editing={step === "review"} onClose={() => { if (!busy) onClose(); }} title={title} subtitle={subtitle} maxWidth="max-w-lg">
       {step === "done" ? (
         <div className="space-y-4">
-          <AlertBanner tone="ok" icon={<CheckCircle2 aria-hidden="true" className="h-4 w-4" />} title={done.title}>{done.body}</AlertBanner>
+          <AlertBanner tone={done.tone ?? "ok"} icon={done.tone && done.tone !== "ok" ? undefined : <CheckCircle2 aria-hidden="true" className="h-4 w-4" />} title={done.title}>{done.body}</AlertBanner>
           <div className="space-y-2">
             {done.hashLabel && <p className="text-[12px] font-medium text-sec">{done.hashLabel}</p>}
             {done.hashes.map((hash) => <SubtlePanel key={hash} className="flex items-center justify-between gap-2 rounded-[6px] px-3 py-2"><code className="font-mono-cloak text-[12px] truncate" title={hash}>{shortShieldedAddress(hash)}</code><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => done.onCopyHash(hash)}><Copy aria-hidden="true" className="h-3 w-3" />Copy</button></SubtlePanel>)}

@@ -101,8 +101,9 @@ impl Control {
         }
     }
     fn send(self: &Arc<Self>, event: Event) -> Option<Refusal> {
-        if matches!(event, Event::Start | Event::Resume | Event::Verify) && !self.runtime.door_state.config().security_profile().allows_any_cloud() {
-            session_log::note("control", format!("refused {event:?}: the security profile is Local PC only"));
+        let cfg = self.runtime.door_state.config();
+        if matches!(event, Event::Start | Event::Resume | Event::Verify) && (!cfg.security_profile().allows_any_cloud() || cfg.offline_session_enforced) {
+            session_log::note("control", format!("refused {event:?}: network access disabled by security profile or offline session"));
             return Some(Refusal::LocalOnly);
         }
         self.apply(event, None)
@@ -166,6 +167,7 @@ impl Control {
     pub async fn mark_stopped_for_update(self: &Arc<Self>) {
         self.abort_watches();
         let _ = self.apply(Event::NotBothUp, None).or_else(|| self.apply(Event::Pause, None));
+        self.settled().await;
         self.runtime.door_nudge.notify_one(); crate::emit_snapshot(&self.app, &self.runtime); let _ = self.app.emit(crate::EVENT_TOR_CHANGED, ());
     }
     pub async fn force_local_only(self: &Arc<Self>) {
@@ -191,12 +193,16 @@ impl Control {
         let _ = self.runtime.shred_kv_cache_internal();
         self.runtime.phone_companion.lock_mesh_on_emergency();
         self.runtime.phone_companion.shutdown();
+        self.runtime.regents_account.clear_pending();
         crate::stop_all_wallet_sessions(&self.app).await;
         self.runtime.door_nudge.notify_one();
         crate::emit_snapshot(&self.app, &self.runtime);
         let _ = self.app.emit(crate::EVENT_TOR_CHANGED, ());
     }
     pub async fn press(self: &Arc<Self>, part: Part, start: bool) -> Result<Phase3RuntimeStatusDto, AppError> {
+        if start && self.runtime.door_state.config().offline_session_enforced {
+            return Err(AppError::SecurityProfileBlocked("Starting Tor or the Sealed VM is disabled while Offline Session is enabled.".into()));
+        }
         let busy = || AppError::InvalidInput(Refusal::Busy.title().to_string());
         let Ok(_parts) = self.parts.try_read() else { return Err(busy()); };
         let Some(_part_guard) = self.part_locks.try_lock(part) else { return Err(busy()); };
@@ -289,7 +295,15 @@ fn checks(runtime: &CloakRuntime) -> Vec<(Finding, Option<Failure>)> {
     };
     #[cfg(target_os = "linux")] let pc = {
         let os_label = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string())).unwrap_or_else(|| format!("Linux ({})", std::env::consts::ARCH));
-        let kvm = if std::path::Path::new("/dev/kvm").exists() { "/dev/kvm present" } else { "/dev/kvm unavailable (Firecracker Sealed VM requires KVM)" };
+        let kvm = if !std::path::Path::new("/dev/kvm").exists() {
+            "/dev/kvm unavailable (Firecracker Sealed VM requires KVM)"
+        } else {
+            match std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+                Ok(_) => "/dev/kvm accessible (read/write)",
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "/dev/kvm present but inaccessible (run: sudo usermod -aG kvm \"$USER\" and re-login)",
+                Err(_) => "/dev/kvm present (probe error)",
+            }
+        };
         (Finding { detail: format!("{os_label} ({}): {kvm}; {}", std::env::consts::ARCH, cloak_core::linux_sandbox::probe_linux_sandbox_capabilities().summary), name: "PC".into(), passed: true }, None)
     };
     #[cfg(not(any(windows, target_os = "linux")))]

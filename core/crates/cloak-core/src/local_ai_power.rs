@@ -10,11 +10,10 @@
 //!    scrubbing + dedup + token stats) + Unsloth Dynamic Quant (`UD-*`) Pareto ranking + Apple Silicon
 //!    MLX LoRA/QLoRA unified-memory planner.
 use std::collections::{BTreeMap, BTreeSet}; use std::fs; use std::path::{Path, PathBuf}; use std::sync::OnceLock; use regex::Regex; use serde::{Deserialize, Serialize};
-use serde_json::{Value, json}; use sha2::{Digest, Sha256}; use crate::attachments::{extract_docx_text, extract_odt_text, extract_rtf_text};
-use crate::local_models_studio::HfGgufCandidate; use crate::privacy_shield::PrivacyShield; use crate::scrub_engine::ScrubEngine; use crate::storage;
+use serde_json::{Value, json}; use crate::attachments::{extract_docx_text, extract_odt_text, extract_rtf_text};
+use crate::local_models_studio::HfGgufCandidate; use crate::privacy_shield::PrivacyShield; use crate::scrub_engine::ScrubEngine; use crate::storage; use crate::trust_bundle::sha256_hex;
 pub const MAX_AGENTS_MD_BYTES: usize = 32 * 1024; pub const MAX_SKILL_THREAD_BYTES: usize = 32 * 1024; const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024;
 const GIB: u64 = 1_073_741_824;
-fn sha256_hex(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
 fn approx_tokens(text: &str) -> usize { text.chars().count().div_ceil(4) }
 fn read_confined_utf8(path: &Path, root: &Path, max_bytes: u64) -> Option<String> { let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes { return None; } let canon_root = fs::canonicalize(root).ok()?;

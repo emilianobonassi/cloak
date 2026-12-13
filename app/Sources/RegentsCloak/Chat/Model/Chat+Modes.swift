@@ -4,6 +4,7 @@ import Foundation
 /// Modes, providers and the switches between them.
 extension Chat {
     func isModeAllowed(_ mode: Kind) -> Bool {
+        if mode != .llama, settings.offlineSessionEnforced { return false }
         let profile = settings.securityProfile
         return switch mode {
         case .llama: true
@@ -14,7 +15,10 @@ extension Chat {
     }
 
     func modeRefusal(_ mode: Kind) -> String? {
-        isModeAllowed(mode) ? nil : settings.securityProfile.refusalMessage(for: mode.name)
+        if mode != .llama, settings.offlineSessionEnforced {
+            return "Strict Offline Session is active — \(mode.name) is blocked until you end the offline session."
+        }
+        return isModeAllowed(mode) ? nil : settings.securityProfile.refusalMessage(for: mode.name)
     }
 
     var rewordsElsewhere: Bool {
@@ -52,7 +56,7 @@ extension Chat {
     }
 
     var privateCloudAvailability: PrivateCloudAvailability {
-        let profile = settings.securityProfile
+        let profile: SecurityProfile = settings.offlineSessionEnforced ? .localOnly : settings.securityProfile
         let veniceFunded = settings.venicePays == .key ? veniceMode.isKeyRouteAvailable() : (veniceMode.credit?.canSpend == true)
         return PrivateCloudAvailability(
             nearReady: profile.allowsNear && nearMode.hasKey == true && nearMode.keyVerification != .rejected,
@@ -186,6 +190,7 @@ extension Chat {
 
     func tokenUsesTor(for conversation: Conversation? = nil) -> Bool {
         let p = activePayProvider(for: conversation)
+        if p == .primeInference { return settings.primeTor }
         if p.usesOrbioTor { return settings.orbioTor }
         return p.usesTokenTor ? settings.tokenTor : false
     }
@@ -258,6 +263,7 @@ extension Chat {
             }
             agentOn = false; kind = .token; newConversation()
             guard var fresh = selected else { return }
+            if let tmTitle = oldConversation.taskmarketTitle { fresh.taskmarketTitle = tmTitle }
             mark(&fresh, as: .token); fresh.turns.append(newTurn); opened = newTurn.id; update(fresh)
             send(newTurn.id, in: fresh.id)
         }

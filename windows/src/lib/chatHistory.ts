@@ -212,7 +212,7 @@ export function useChatHistory() {
     });
     try {
       await write(() => cloakIpc.setChatSaving(saving, turnIds));
-      if (!saving) forgetAttachments(stored);
+      if (!saving) { forgetAttachments(stored); stored.forEach((c) => drafts.clear(c.id)); }
       commit((s) => (saving ? { ...s, saving } : keepOnly({ ...s, saving }, drafts.get, (c) => !c.stored)));
       setError(""); return true;
     } catch { setError("Cloak couldn’t change chat history. Try again."); return false; }

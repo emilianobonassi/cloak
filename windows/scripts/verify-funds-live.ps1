@@ -150,7 +150,7 @@ if ($Mode -eq "live_micro") {
         throw "Refusing live_micro mode without exact -ConfirmMainnetMicroSpend 'I_CONFIRM_WINDOWS_MAINNET_MICRO_SPEND'."
     }
     if ($MaxMicroUsdPerRail -le 0 -or $MaxMicroUsdPerRail -gt 5.00) {
-        throw "Safety cap violation: -MaxMicroUsdPerRail must be between $0.01 and $5.00 (got $MaxMicroUsdPerRail)."
+        throw "Safety cap violation: -MaxMicroUsdPerRail must be between `$0.01 and `$5.00 (got $MaxMicroUsdPerRail)."
     }
 
     Write-Host "[3/3] Guided live micro-spend verification (cap: `$$MaxMicroUsdPerRail / rail)" -ForegroundColor Magenta

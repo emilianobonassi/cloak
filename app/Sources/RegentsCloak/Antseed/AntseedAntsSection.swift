@@ -37,14 +37,14 @@ struct AntseedAntsSection: View {
             } else if mode.canUseWallet && mode.antsFailure == nil {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity).accessibilityLabel("Loading ANTS")
             }
-            let hasRewards = (mode.ants?.rewards?.total.flatMap(Double.init) ?? 0) > 0
+            let knownNoRewards = mode.ants?.rewards?.total.flatMap(Double.init).map { $0 <= 0 } ?? false
             HStack(spacing: 8) {
-                if mode.ants != nil && !hasRewards { Text("No pending rewards to claim.").font(.caption).foregroundStyle(.secondary) }
+                if knownNoRewards { Text("No pending rewards to claim.").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 AntseedPressPill(mode: mode) { $0 == .claimRewards }
                 Button("Claim Rewards") {
                     confirm(AntseedConfirm(title: "Claim rewards?", message: "Your pending ANTS rewards move to your wallet. The transaction needs a little ETH on Base.", button: "Claim Rewards", action: .claimRewards, reason: "Authenticate to claim ANTS rewards."))
-                }.controlSize(.small).disabled(!mode.canUseWallet || mode.ants == nil || !hasRewards)
+                }.controlSize(.small).disabled(!mode.canUseWallet || mode.ants == nil || knownNoRewards)
             }
             AntseedProcessRow(mode: mode, role: .dashboard, start: mode.openDashboard)
         } header: {
@@ -64,7 +64,7 @@ struct AntseedAntsSection: View {
             if let error = mode.pools?.sourceError { AntseedFailureRow(failure: AntseedFailure("Some pools missing", detail: error)) { Task { await mode.refreshAnts() } } }
             let pools = mode.pools?.pools ?? []
             if pools.isEmpty, mode.pools != nil { Text("No seller pools yet.").font(.callout).foregroundStyle(.secondary) }
-            let hasAnts = (mode.ants?.wallet?.ants.flatMap(Double.init) ?? 0) > 0
+            let knownNoAnts = mode.ants?.wallet?.ants.flatMap(Double.init).map { $0 <= 0 } ?? false
             ForEach(pools.prefix(poolLimit)) { pool in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pool.profile?.name ?? "Seller \(pool.agentId)").fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
@@ -72,9 +72,9 @@ struct AntseedAntsSection: View {
                         Text(poolLine(pool)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         Spacer()
                         if pool.stakeable == false { Text("Not open for stake").font(.caption).foregroundStyle(.secondary) }
-                        else if mode.ants != nil && !hasAnts { Text("No ANTS balance").font(.caption).foregroundStyle(.secondary) }
+                        else if knownNoAnts { Text("No ANTS balance").font(.caption).foregroundStyle(.secondary) }
                         AntseedPressPill(mode: mode) { if case .stake(_, pool.agentId, _) = $0 { true } else { false } }
-                        Button("Stake") { lock = .stake(pool) }.controlSize(.small).disabled(pool.stakeable == false || (mode.ants != nil && !hasAnts))
+                        Button("Stake") { lock = .stake(pool) }.controlSize(.small).disabled(pool.stakeable == false || knownNoAnts)
                     }
                 }
             }

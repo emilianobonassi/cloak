@@ -349,7 +349,7 @@ final class QuickPrompt {
     private func startResizeObserver() {
         resizeTask?.cancel()
         resizeTask = Task { [weak self, state, voice] in
-            for await _ in Observations({ (state.attachedClipboard != nil, state.answerText.count, state.isAnswering, state.notice, state.errorText, state.route, state.capabilities, voice.state) }) {
+            for await _ in Observations({ (state.attachedClipboard != nil, state.answerText.utf8.count, state.isAnswering, state.notice, state.errorText, state.route, state.capabilities, voice.state) }) {
                 guard let self, self.panel.isVisible else { break }; await Task.yield(); guard self.panel.isVisible else { break }
                 let next = self.measuredSize(), current = self.panel.frame
                 guard abs(current.height - next.height) > 1 else { continue }
@@ -377,7 +377,8 @@ private final class QuickBarState {
 final class CarbonHotKey {
     let signature: OSType; let keyID: UInt32
     var pressed: () -> Void = {}; var released: () -> Void = {}
-    private var registered: EventHotKeyRef?
+    private var registered: EventHotKeyRef?; private var handler: EventHandlerRef?
+    isolated deinit { clear(); if let handler { RemoveEventHandler(handler) } }
     init(signature: OSType, keyID: UInt32, trackRelease: Bool = false, requireInstall: Bool = false) {
         self.signature = signature; self.keyID = keyID
         var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))]
@@ -394,7 +395,7 @@ final class CarbonHotKey {
                 if kind == UInt32(kEventHotKeyPressed) { owner.pressed() } else if kind == UInt32(kEventHotKeyReleased) { owner.released() }
                 return noErr
             }
-        }, specs.count, &specs, Unmanaged.passUnretained(self).toOpaque(), nil)
+        }, specs.count, &specs, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if requireInstall { precondition(installed == noErr, "the quick prompt's key handler was not installed") }
     }
     var holds: Bool { registered != nil }

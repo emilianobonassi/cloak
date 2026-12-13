@@ -190,6 +190,7 @@ final class ModalOutsideClickMonitor: NSObject {
     private var state = CloakModalDismissGuardState()
     private var installed = false
     private var mouseMonitor: Any?
+    private var activeNudges: [Int: (origin: NSPoint, task: Task<Void, Never>)] = [:]
 
     func install() {
         guard !installed else { return }
@@ -213,10 +214,10 @@ final class ModalOutsideClickMonitor: NSObject {
         if let win = note.object as? NSWindow { snapshotBaselinesIfSheet(win) }
     }
     @objc private func onWindowWillClose(_ note: Notification) {
-        if let win = note.object as? NSWindow { state.clearSheet(win.windowNumber) }
+        if let win = note.object as? NSWindow { state.clearSheet(win.windowNumber); activeNudges.removeValue(forKey: win.windowNumber)?.task.cancel() }
     }
     @objc private func onWindowDidEndSheet(_ note: Notification) {
-        if let ended = note.userInfo?["NSWindow"] as? NSWindow { state.clearSheet(ended.windowNumber) }
+        if let ended = note.userInfo?["NSWindow"] as? NSWindow { state.clearSheet(ended.windowNumber); activeNudges.removeValue(forKey: ended.windowNumber)?.task.cancel() }
     }
     @objc private func onControlBeginEditing(_ note: Notification) {
         if let control = note.object as? NSControl, let win = control.window { recordControlBaseline(control, in: win) }
@@ -262,14 +263,20 @@ final class ModalOutsideClickMonitor: NSObject {
 
     func nudgeBlockedSheet(_ sheet: NSWindow) {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { NSSound.beep(); return }
-        let origin = sheet.frame.origin
+        let id = sheet.windowNumber
+        let origin = activeNudges[id]?.origin ?? sheet.frame.origin
+        activeNudges[id]?.task.cancel()
         let offsets: [CGFloat] = [-6, 6, -4, 4, -2, 0]
-        for (idx, dx) in offsets.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(idx * 32)) {
-                guard sheet.isVisible else { return }
+        let task = Task { @MainActor [weak self, weak sheet] in
+            for (idx, dx) in offsets.enumerated() {
+                if idx > 0 { do { try await Task.sleep(for: .milliseconds(32)) } catch { return } }
+                guard !Task.isCancelled, let sheet, sheet.isVisible else { break }
                 sheet.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y))
             }
+            if let sheet, sheet.isVisible { sheet.setFrameOrigin(origin) }
+            self?.activeNudges.removeValue(forKey: id)
         }
+        activeNudges[id] = (origin, task)
     }
 
     private func handleMouseDown(_ event: NSEvent) -> NSEvent? {
@@ -284,15 +291,14 @@ final class ModalOutsideClickMonitor: NSObject {
         let isEligible = topSheet.isVisible && topSheet.sheetParent != nil && !(topSheet is NSSavePanel) && topSheet.contentViewController != nil
         let hasPopover = (topSheet.childWindows?.contains(where: { $0.isVisible && !$0.isSheet && !$0.ignoresMouseEvents }) ?? false)
             || (NSApp.modalWindow != nil && NSApp.modalWindow !== topSheet)
-        let backdropWindow = topSheet.sheetParent ?? clicked
         let localPt = event.locationInWindow
-        let isTrafficLight = clicked === backdropWindow && clicked.styleMask.contains(.closable) && localPt.x < 78 && localPt.y > clicked.frame.height - 34
+        let isTrafficLight = clicked.sheetParent == nil && clicked.styleMask.contains(.closable) && localPt.x < 78 && localPt.y > clicked.frame.height - 34
         let isAncestor = Self.isAncestor(clicked, of: topSheet) || (clicked.parent.map { Self.isAncestor($0, of: topSheet) } ?? false)
 
         let decision = CloakModalDismissGuardState.evaluateOutsideClick(
             clickX: pt.x, clickY: pt.y,
             topSheetFrame: Self.rect(topSheet.frame),
-            clickedWindowFrame: Self.rect(backdropWindow.frame),
+            clickedWindowFrame: Self.rect(clicked.frame),
             isAncestorOfTopSheet: isAncestor,
             isEligibleSwiftUISheet: isEligible,
             hasInteractiveChildPopover: hasPopover,

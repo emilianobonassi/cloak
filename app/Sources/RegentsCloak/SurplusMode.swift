@@ -1,4 +1,5 @@
 import CloakChat
+import CloakControl
 import CloakDoor
 import CloakSupervisor
 import Foundation
@@ -96,6 +97,9 @@ final class SurplusMode: EVMWalletMode {
     func approvePermit2(capMicroUSD: UInt64) async {
         guard running, !approvingPermit2, !paymentUncertain, presence.address != nil else { return }
         if isBaseNetworkBlocked { permit2Stop = RemoteStop(code: .walletRefused, detail: Self.baseBlockedMessage); return }
+        let authReason = capMicroUSD == 0 ? "Authenticate to revoke Surplus Base USDC Permit2 allowance." : "Authenticate to approve a \(UnifiedBalanceSummary.formatUSD(capMicroUSD)) Base USDC Permit2 cap for Surplus."
+        do throws(OwnerAuth.Failure) { try await OwnerAuth.authenticateForSigning(reason: authReason) }
+        catch { if error != .cancelled { permit2Stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
         approvingPermit2 = true; permit2Stop = nil; permit2ApprovalTx = nil; defer { approvingPermit2 = false }
         do throws(RemoteStop) {
             let r = try await Remote.surplusPermit2Approve(amount: Amount(units: capMicroUSD), key: { try SurplusWalletKeychain.key() }, exchange: exchange)
@@ -247,6 +251,7 @@ final class SurplusMode: EVMWalletMode {
             guard let key = try? ProviderKeychain.surplus.key(), !key.isEmpty else { throw SurplusStop(.badKey, sent: false, missingKeyDetail) }
             return (.key(key), false, allowance, nil)
         case .wallet:
+            guard settings.walletTermsAccepted else { throw SurplusStop(.failed, sent: false, "Accept wallet terms in Settings → Cloud to use Surplus.") }
             if isBaseNetworkBlocked { throw SurplusStop(.networkNotAllowed, sent: false, Self.baseBlockedMessage) }
             guard !walletSendInFlight else { throw SurplusStop(.uncertainPaymentPending, sent: false, "another Surplus wallet payment is already in progress") }
             if let existing = uncertainPayment {

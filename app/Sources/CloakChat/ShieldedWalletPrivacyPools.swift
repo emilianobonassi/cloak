@@ -62,8 +62,6 @@ public enum PrivacyPoolsDisclosure {
     public static let ragequitPrivacyWarning = "PUBLIC EXIT WARNING: Ragequit publicly links this exit directly to your original deposit address on-chain. Cloak never triggers Ragequit automatically; proceed only if you explicitly choose public recovery."
     public static let basePpUsdcWithdrawSelector = "0x23b370bb"
     public static let basePpUsdcDepositSelector = "0xc63148e8"
-    public static let basePpUsdcRouterAddress = "0xaaE55aFcF94c1604C5713CD19510c5140e8Afa0e"
-    public static let basePpUsdcShareAddress = "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094"
 }
 
 public enum PrivacyPoolsAssetRoute: Codable, Equatable, Sendable, Identifiable {

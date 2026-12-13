@@ -70,7 +70,6 @@ public struct PaymentNetwork: Codable, Equatable, Hashable, Identifiable, Sendab
 public struct ArcUSDC: Codable, Equatable, Hashable, Comparable, Sendable {
     public let microUnits: UInt64
     public static let zero = ArcUSDC(microUnits: 0)
-    public static let oneDollar = ArcUSDC(microUnits: 1_000_000)
 
     public init(microUnits: UInt64) { self.microUnits = microUnits }
     public var erc20Units: UInt64 { microUnits }

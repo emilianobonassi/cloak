@@ -13,7 +13,6 @@ public enum ZcashNetwork: String, CaseIterable, Identifiable, Codable, Sendable 
         false
         #endif
     }
-    public static var availableNetworks: [Self] { isMainnetEnabled ? [.testnet, .mainnet] : [.testnet] }
     public var title: String { self == .testnet ? "Testnet Beta" : "Mainnet" }
     public var defaultEndpoint: ShieldedWalletEndpoint { ShieldedWalletEndpoint(host: self == .testnet ? "testnet.zec.rocks" : "zec.rocks", port: 443) }
     public var fallbackEndpoint: ShieldedWalletEndpoint { ShieldedWalletEndpoint(host: self == .testnet ? "lightwalletd.testnet.electriccoin.co" : "mainnet.lightwalletd.com", port: 9067) }

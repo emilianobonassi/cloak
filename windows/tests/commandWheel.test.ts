@@ -42,6 +42,11 @@ test("multi-monitor clamping, posture gating, and SVG annular paths work cleanly
   assert.equal(getCommandWheelItem(allSnap, "west", 1)?.title, "Cloud AI");
   assert.match(allSnap.hubSubtitle, /\$3\.72/);
 
+  const offlineSnap = buildCommandWheelSnapshot({ profile: "privateCloud", localReady: true, connectedAppsCount: 2, appsPaused: false, balanceSummary: "$3.72", offline: true });
+  assert.equal(getCommandWheelItem(offlineSnap, "north", 2)?.isEnabled, false);
+  assert.match(getCommandWheelItem(offlineSnap, "north", 2)?.disabledReason ?? "", /Offline/);
+  assert.doesNotMatch(offlineSnap.hubSubtitle, /\$3\.72/);
+
   for (const s of ring2SliceAngles("north")) {
     const d = annularWedgePath(232, 232, 136, 216, s.start, s.end, 1.2);
     assert.ok(d.startsWith("M ") && d.includes(" A ") && d.endsWith(" Z"));

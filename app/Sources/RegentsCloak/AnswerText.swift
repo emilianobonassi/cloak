@@ -82,33 +82,47 @@ struct AnswerText: View {
         static func put(_ text: String, segments: [Segment]) { if store.count >= 256 { store.removeAll(keepingCapacity: true) }; store[text] = segments }
     }
     @MainActor private final class Memo {
-        private var text: String?; private var cached: [Segment] = []; private var frozenPrefix = ""; private var frozenSegments: [Segment] = []
+        private var text: String?; private var cached: [Segment] = []; private var frozenPrefix = ""; private var frozenUTF8Count = 0; private var frozenSegments: [Segment] = []
         func segments(_ text: String) -> [Segment] {
             if text == self.text { return cached }
-            if let hit = GlobalCache.get(text) { self.text = text; self.cached = hit; self.frozenPrefix = ""; self.frozenSegments = []; return hit }
-            if let prev = self.text, text.hasPrefix(prev), text.count > prev.count {
-                if !frozenPrefix.isEmpty, text.hasPrefix(frozenPrefix) {
-                    let tail = String(text.dropFirst(frozenPrefix.count))
+            if let hit = GlobalCache.get(text) { self.text = text; self.cached = hit; self.frozenPrefix = ""; self.frozenUTF8Count = 0; self.frozenSegments = []; return hit }
+            if let prev = self.text, text.utf8.count > prev.utf8.count, text.utf8.starts(with: prev.utf8) {
+                if frozenUTF8Count > 0, text.utf8.starts(with: frozenPrefix.utf8), let start = text.utf8.index(text.utf8.startIndex, offsetBy: frozenUTF8Count, limitedBy: text.utf8.endIndex) {
+                    let tail = String(text[start...])
                     if let split = Self.safeParagraphSplit(in: tail) {
-                        let newlyFrozen = String(tail[..<split]); frozenSegments.append(contentsOf: Self.parse(newlyFrozen)); frozenPrefix.append(newlyFrozen)
+                        let newlyFrozen = String(tail[..<split]); frozenSegments.append(contentsOf: Self.parse(newlyFrozen)); frozenPrefix.append(newlyFrozen); frozenUTF8Count += newlyFrozen.utf8.count
                         cached = frozenSegments + Self.parse(String(tail[split...]))
                     } else { cached = frozenSegments + Self.parse(tail) }
                     self.text = text; return cached
                 } else if let split = Self.safeParagraphSplit(in: text) {
-                    frozenPrefix = String(text[..<split]); frozenSegments = Self.parse(frozenPrefix); cached = frozenSegments + Self.parse(String(text[split...]))
+                    frozenPrefix = String(text[..<split]); frozenUTF8Count = frozenPrefix.utf8.count; frozenSegments = Self.parse(frozenPrefix); cached = frozenSegments + Self.parse(String(text[split...]))
                     self.text = text; return cached
                 }
             }
-            let parsed = Self.parse(text); self.text = text; self.cached = parsed; self.frozenPrefix = ""; self.frozenSegments = []
+            let parsed = Self.parse(text); self.text = text; self.cached = parsed; self.frozenPrefix = ""; self.frozenUTF8Count = 0; self.frozenSegments = []
             GlobalCache.put(text, segments: parsed); return parsed
         }
         private static func parse(_ raw: String) -> [Segment] { guard !raw.isEmpty else { return [] }; return AnswerText.buildSegments(Markdown.blocks(raw).map { $0.map(AnswerText.spans) }) }
         private static func safeParagraphSplit(in text: String) -> String.Index? {
-            var inFence = false, inDisplayMath = false, lastSafeSplit: String.Index? = nil, lineStart = text.startIndex
+            var fenceChar: Character? = nil, fenceLen = 0, inDollarMath = false, inBracketMath = false, mathEnvDepth = 0
+            var lastSafeSplit: String.Index? = nil, lineStart = text.startIndex
             while lineStart < text.endIndex {
                 let lineEnd = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex, line = text[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
-                if line.hasPrefix("```") { inFence.toggle() } else if !inFence, line == "$$" { inDisplayMath.toggle() }
-                else if !inFence, !inDisplayMath, line.isEmpty, lineEnd < text.endIndex { let nextStart = text.index(after: lineEnd); if nextStart < text.endIndex { lastSafeSplit = nextStart } }
+                if let fc = fenceChar {
+                    if line.allSatisfy({ $0 == fc }), line.count >= fenceLen { fenceChar = nil; fenceLen = 0 }
+                } else if let first = line.first, first == "`" || first == "~", line.prefix(while: { $0 == first }).count >= 3 {
+                    let run = line.prefix(while: { $0 == first }).count
+                    if first == "~" || !line.dropFirst(run).contains("`") { fenceChar = first; fenceLen = run }
+                } else if line == "$$" { inDollarMath.toggle() }
+                else if !inDollarMath, line == "\\[" { inBracketMath = true }
+                else if !inDollarMath, inBracketMath, line == "\\]" { inBracketMath = false }
+                else if !inDollarMath, !inBracketMath {
+                    if line.hasPrefix("\\begin{"), !line.contains("\\end{") { mathEnvDepth += 1 }
+                    else if mathEnvDepth > 0, line.hasPrefix("\\end{") { mathEnvDepth -= 1 }
+                    else if mathEnvDepth == 0, line.isEmpty, lineEnd < text.endIndex {
+                        let nextStart = text.index(after: lineEnd); if nextStart < text.endIndex { lastSafeSplit = nextStart }
+                    }
+                }
                 if lineEnd == text.endIndex { break }; lineStart = text.index(after: lineEnd)
             }
             return lastSafeSplit

@@ -449,9 +449,10 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
 
     private struct Candidate {
         let id: Int64, path: String, relativePath: String, citation: String, content: String; var similarity: Float, bm25: Double
+        private static func str(_ s: OpaquePointer?, _ i: Int32) -> String { sqlite3_column_text(s, i).map { String(cString: $0) } ?? "" }
         init(_ s: OpaquePointer?, similarity: Float = 0, bm25: Double = 0) {
-            id = sqlite3_column_int64(s, 0); path = String(cString: sqlite3_column_text(s, 1)); relativePath = String(cString: sqlite3_column_text(s, 2))
-            citation = String(cString: sqlite3_column_text(s, 3)); content = String(cString: sqlite3_column_text(s, 4))
+            id = sqlite3_column_int64(s, 0); path = Self.str(s, 1); relativePath = Self.str(s, 2)
+            citation = Self.str(s, 3); content = Self.str(s, 4)
             self.similarity = similarity; self.bm25 = bm25
         }
     }
@@ -463,12 +464,15 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
     }
 
     private func queryVectorsLocked(_ query: [Float], roots: [String], limit: Int) -> [Candidate] {
+        guard !query.isEmpty else { return [] }
         let sql = "SELECT id, path, relative_path, citation, content, embedding FROM chunks WHERE \(Self.scope("path", roots)) AND embedding IS NOT NULL"
+        let byteCount = query.count * MemoryLayout<Float>.stride
         return withStmt(sql) { stmt in
-            bindTexts(stmt, roots); var best: [Candidate] = []
+            bindTexts(stmt, roots); var best: [Candidate] = []; var aligned = [Float](repeating: 0, count: query.count)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                guard sqlite3_column_bytes(stmt, 5) == query.count * MemoryLayout<Float>.stride, let blob = sqlite3_column_blob(stmt, 5) else { continue }
-                var sim: Float = 0; vDSP_dotpr(query, 1, blob.assumingMemoryBound(to: Float.self), 1, &sim, vDSP_Length(query.count))
+                guard sqlite3_column_bytes(stmt, 5) == byteCount, let blob = sqlite3_column_blob(stmt, 5) else { continue }
+                aligned.withUnsafeMutableBytes { _ = memcpy($0.baseAddress!, blob, byteCount) }
+                var sim: Float = 0; vDSP_dotpr(query, 1, aligned, 1, &sim, vDSP_Length(query.count))
                 guard sim >= 0.50, best.count < limit || sim > best[best.count - 1].similarity else { continue }
                 best.insert(Candidate(stmt, similarity: sim), at: best.firstIndex { $0.similarity < sim } ?? best.endIndex)
                 if best.count > limit { best.removeLast() }
@@ -538,7 +542,7 @@ public final class LocalFolderRAGWatcher: @unchecked Sendable {
     }
 
     private let index: LocalFolderRAGIndex, debounceSeconds: Double
-    private let queue = DispatchQueue(label: "sh.regents.cloak.rag-watcher", qos: .utility), lock = NSLock()
+    private let queue = DispatchQueue(label: "sh.regents.cloak.rag-watcher", qos: .utility), lock = NSLock(), lifecycleLock = NSLock()
     private var stream: FSEventStreamRef?, watchedFolders: [String] = [], pendingWorkItem: DispatchWorkItem?, onReindexed: (@Sendable (LocalFolderRAGStats) -> Void)?
     private var watchGeneration: UInt64 = 0
 
@@ -553,53 +557,57 @@ public final class LocalFolderRAGWatcher: @unchecked Sendable {
     }
 
     public func watch(folders: [String], onReindexed: (@Sendable (LocalFolderRAGStats) -> Void)? = nil) {
-        let normalized = Array(Set(folders.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map { URL(filePath: $0).standardizedFileURL.path })).sorted()
-        let transition: (oldStream: FSEventStreamRef?, generation: UInt64, shouldCreate: Bool) = lock.withLock {
-            self.onReindexed = onReindexed
-            if normalized == watchedFolders && (stream != nil || normalized.isEmpty) { return (nil, watchGeneration, false) }
-            pendingWorkItem?.cancel(); pendingWorkItem = nil
-            let old = stream; stream = nil
-            watchedFolders = normalized
-            watchGeneration &+= 1
-            return (old, watchGeneration, !normalized.isEmpty)
-        }
-        Self.releaseStreamOutsideLock(transition.oldStream)
-        guard transition.shouldCreate else { return }
+        lifecycleLock.withLock {
+            let normalized = Array(Set(folders.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map { URL(filePath: $0).standardizedFileURL.path })).sorted()
+            let transition: (oldStream: FSEventStreamRef?, generation: UInt64, shouldCreate: Bool) = lock.withLock {
+                self.onReindexed = onReindexed
+                if normalized == watchedFolders && (stream != nil || normalized.isEmpty) { return (nil, watchGeneration, false) }
+                pendingWorkItem?.cancel(); pendingWorkItem = nil
+                let old = stream; stream = nil
+                watchedFolders = normalized
+                watchGeneration &+= 1
+                return (old, watchGeneration, !normalized.isEmpty)
+            }
+            Self.releaseStreamOutsideLock(transition.oldStream)
+            guard transition.shouldCreate else { return }
 
-        let box = CallbackBox(self)
-        var ctx = FSEventStreamContext(
-            version: 0,
-            info: Unmanaged.passUnretained(box).toOpaque(),
-            retain: { info in info.map { UnsafeRawPointer(Unmanaged<CallbackBox>.fromOpaque($0).retain().toOpaque()) } },
-            release: { info in if let info { Unmanaged<CallbackBox>.fromOpaque(info).release() } },
-            copyDescription: nil)
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
-        guard let created = FSEventStreamCreate(
-            kCFAllocatorDefault, { _, info, _, _, _, _ in info.map { Unmanaged<CallbackBox>.fromOpaque($0).takeUnretainedValue().watcher?.scheduleIncrementalReindex() } },
-            &ctx, normalized as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else { return }
-        FSEventStreamSetDispatchQueue(created, queue)
-        let installed: Bool = lock.withLock {
-            guard watchGeneration == transition.generation, watchedFolders == normalized else { return false }
-            stream = created
-            return true
-        }
-        if installed {
-            FSEventStreamStart(created)
-        } else {
-            FSEventStreamInvalidate(created)
-            FSEventStreamRelease(created)
+            let box = CallbackBox(self)
+            var ctx = FSEventStreamContext(
+                version: 0,
+                info: Unmanaged.passUnretained(box).toOpaque(),
+                retain: { info in info.map { UnsafeRawPointer(Unmanaged<CallbackBox>.fromOpaque($0).retain().toOpaque()) } },
+                release: { info in if let info { Unmanaged<CallbackBox>.fromOpaque(info).release() } },
+                copyDescription: nil)
+            let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
+            guard let created = FSEventStreamCreate(
+                kCFAllocatorDefault, { _, info, _, _, _, _ in info.map { Unmanaged<CallbackBox>.fromOpaque($0).takeUnretainedValue().watcher?.scheduleIncrementalReindex() } },
+                &ctx, normalized as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else { return }
+            FSEventStreamSetDispatchQueue(created, queue)
+            let installed: Bool = lock.withLock {
+                guard watchGeneration == transition.generation, watchedFolders == normalized else { return false }
+                stream = created
+                return true
+            }
+            if installed {
+                FSEventStreamStart(created)
+            } else {
+                FSEventStreamInvalidate(created)
+                FSEventStreamRelease(created)
+            }
         }
     }
 
     public func stop() {
-        let old: FSEventStreamRef? = lock.withLock {
-            pendingWorkItem?.cancel(); pendingWorkItem = nil
-            let prev = stream; stream = nil
-            watchedFolders = []; onReindexed = nil
-            watchGeneration &+= 1
-            return prev
+        lifecycleLock.withLock {
+            let old: FSEventStreamRef? = lock.withLock {
+                pendingWorkItem?.cancel(); pendingWorkItem = nil
+                let prev = stream; stream = nil
+                watchedFolders = []; onReindexed = nil
+                watchGeneration &+= 1
+                return prev
+            }
+            Self.releaseStreamOutsideLock(old)
         }
-        Self.releaseStreamOutsideLock(old)
     }
 
     private func scheduleIncrementalReindex() {

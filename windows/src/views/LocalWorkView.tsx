@@ -157,22 +157,30 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [postMode, setPostMode] = useState<"claim" | "bounty">("claim"), [postTermsPreset, setPostTermsPreset] = useState<(typeof TERMS_PRESETS)[number]>("standard");
   const [grantPreset, setGrantPreset] = useState<GrantExpiryPreset>("24h"), [maxCommitDraft, setMaxCommitDraft] = useState(1);
   const [artRole, setArtRole] = useState<(typeof ARTIFACT_ROLES)[number]>("final");
-  const [antscan, setAntscan] = useState<{ fetchedAt: number; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> } | null>(null);
+  const [antscan, setAntscan] = useState<{ fetchedAt: number; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; cachedInputUsdPerMillion?: number | null; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> } | null>(null);
   const [antscanBusy, setAntscanBusy] = useState(false), [antscanErr, setAntscanErr] = useState<string | null>(null);
   const [antscanQuery, setAntscanQuery] = useState(""), [antscanFreeOnly, setAntscanFreeOnly] = useState(false), [antscanTick, setAntscanTick] = useState(() => Date.now());
+  const antscanAllowed = !state.offlineSessionEnforced && state.securityProfile === "privateCloud";
   const loadAntscan = useCallback(async () => {
     setAntscanBusy(true); setAntscanErr(null);
     try {
       const r = await cloakIpc.fetchAntscanMarketplace();
-      setAntscan({ fetchedAt: Date.now(), updatedAt: r.updatedAt, totals: r.totals, offerings: Array.isArray(r.offerings) ? r.offerings : [] });
+      const next = { fetchedAt: Date.now(), updatedAt: r.updatedAt, totals: r.totals, offerings: Array.isArray(r.offerings) ? r.offerings : [] };
+      let err: string | null = null;
+      setAntscan((prev) => {
+        if (prev?.updatedAt != null && next.updatedAt != null && next.updatedAt < prev.updatedAt) { err = "Antscan returned an older snapshot."; return prev; }
+        if ((r.status && r.status !== "live") || (next.updatedAt != null && next.updatedAt <= 0)) { err = "Antscan could not confirm current offers."; return prev ?? next; }
+        return next;
+      });
+      if (err) setAntscanErr(err);
     } catch (e) { setAntscanErr(errText(e)); } finally { setAntscanBusy(false); }
   }, []);
   useEffect(() => {
     if (tab !== "antseed") return;
-    if (!antscan && !antscanBusy && state.securityProfile === "privateCloud") void loadAntscan();
+    if (!antscan && !antscanBusy && antscanAllowed) void loadAntscan();
     const id = window.setInterval(() => setAntscanTick(Date.now()), 60_000);
     return () => window.clearInterval(id);
-  }, [tab, antscan, antscanBusy, state.securityProfile, loadAntscan]);
+  }, [tab, antscan, antscanBusy, antscanAllowed, loadAntscan]);
   const [showImport, setShowImport] = useState(false), [pinStatus, setPinStatus] = useState<string | null>(null), [pbAccepted, setPbAccepted] = useState(true);
   const [artChecks, setArtChecks] = useState<Record<string, boolean>>({ nonEmptyText: true, csvNormalized: true, jsonValid: false, fileSizeBounds: true });
   const [scrubMetadata, setScrubMetadata] = useState(true);
@@ -666,7 +674,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     const drawer = location === "drawer", sameNetwork = t.chainId != null && t.chainId === chainId;
     const workTask = drawer && sameNetwork ? brief?.task : null;
     const network = t.chainId == null ? undefined : CHAIN_NAME[t.chainId];
-    const claimable = t.mode === "claim" && t.status === "open" && (t.expiryRemainingSecs == null || t.expiryRemainingSecs > 0);
+    const claimable = t.mode === "claim" && t.status === "open" && !(t as { claimedBy?: string | null }).claimedBy && (t.expiryRemainingSecs == null || t.expiryRemainingSecs > 0);
     const webHref = safeHttpsUrl(t.settlement.webUrl);
     const id = (action: string) => drawer ? `cloak-tm-drawer-${action}` : `cloak-tm-${location === "highlight" ? "highlight-" : ""}${action}-${t.id}`;
     return (
@@ -734,37 +742,38 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
 
       {tab === "antseed" && (() => {
         const q = antscanQuery.trim().toLowerCase();
-        const filtered = (antscan?.offerings ?? []).filter((o) => {
-          const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
-          if (antscanFreeOnly && !isFree) return false;
+        const isFreeOffer = (o: NonNullable<typeof antscan>["offerings"][number]) => (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && (o.cachedInputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
+        const allFiltered = (antscan?.offerings ?? []).filter((o) => {
+          if (antscanFreeOnly && !isFreeOffer(o)) return false;
           if (!q) return true;
           return [o.service ?? "", o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? "", o.peerId ?? ""].some((s) => s.toLowerCase().includes(q));
-        }).slice(0, 60);
+        });
+        const filtered = allFiltered.slice(0, 60);
         const ageMins = antscan ? Math.max(0, Math.floor((antscanTick - antscan.fetchedAt) / 60_000)) : 0;
         const stale = Boolean(antscan && (antscanErr || ageMins >= 10));
         return (
           <div className="space-y-4">
             <SectionCard title="Antscan Network (Read-Only)" subtitle="Live Antseed provider & model offer index. Use, Serve, and Colony worker runs remain macOS-only."
               badge={<div className="flex flex-wrap items-center gap-1.5"><StatusPill tone="blue">Read-only on {platformLabel(state.platform)}</StatusPill>{stale && <StatusPill tone="amber">Last known · {ageMins}m old</StatusPill>}</div>}
-              actions={<Btn sm disabled={antscanBusy || state.securityProfile !== "privateCloud"} onClick={() => void loadAntscan()}><RefreshCw aria-hidden="true" className={`mr-1 inline h-3.5 w-3.5 ${antscanBusy ? "animate-spin" : ""}`} />Refresh</Btn>}>
-              {state.securityProfile !== "privateCloud" && <AlertBanner tone="warn" title="Cloud connections disabled" actions={<Btn primary sm onClick={onOpenGeneral}>Open Settings…</Btn>}><p>Switch Allowed connections to <strong>Cloud allowed</strong> to browse live Antscan offers.</p></AlertBanner>}
-              {antscanErr && <AlertBanner tone="err" title="Couldn't refresh Antscan" actions={<Btn sm onClick={() => void loadAntscan()}>Retry</Btn>}><p>{antscanErr}</p></AlertBanner>}
+              actions={<Btn sm disabled={antscanBusy || !antscanAllowed} onClick={() => void loadAntscan()}><RefreshCw aria-hidden="true" className={`mr-1 inline h-3.5 w-3.5 ${antscanBusy ? "animate-spin" : ""}`} />Refresh</Btn>}>
+              {!antscanAllowed && <AlertBanner tone="warn" title={state.offlineSessionEnforced ? "Offline Session is on" : "Cloud connections disabled"} actions={<Btn primary sm onClick={onOpenGeneral}>Open Settings…</Btn>}><p>{state.offlineSessionEnforced ? "Turn off Offline Session to browse live Antscan offers." : <>Switch Allowed connections to <strong>Cloud allowed</strong> to browse live Antscan offers.</>}</p></AlertBanner>}
+              {antscanErr && <AlertBanner tone="err" title="Couldn't refresh Antscan" actions={<Btn sm disabled={!antscanAllowed} onClick={() => void loadAntscan()}>Retry</Btn>}><p>{antscanErr}</p></AlertBanner>}
               <div className="flex flex-wrap items-center gap-2">
                 <input type="search" value={antscanQuery} onChange={(e) => setAntscanQuery(e.target.value)} placeholder="Filter by model, provider, seller, or peer ID…" aria-label="Filter Antscan offers" className="cloak-input min-w-[180px] flex-1" />
                 <label className="inline-flex items-center gap-1.5 text-[12px] cursor-pointer"><input type="checkbox" checked={antscanFreeOnly} onChange={(e) => setAntscanFreeOnly(e.target.checked)} />Free offers only</label>
                 <a href="https://antscan.co/api/marketplace?limit=5000" target="_blank" rel="noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11.5px]">antscan.co <ExternalLink aria-hidden="true" className="h-3 w-3" /></a>
               </div>
-              {antscan?.totals && <p className="text-[11.5px] text-sec tabular-nums">{formatCount(antscan.totals.activeOfferings ?? filtered.length)} offerings · {formatCount(antscan.totals.uniqueServices ?? 0)} models · {formatCount(antscan.totals.sellerCount ?? 0)} sellers{antscan ? ` · ${stale ? "Last known" : "Updated"} ${ageMins === 0 ? "just now" : `${ageMins}m ago`}` : ""}</p>}
+              {antscan?.totals && <p className="text-[11.5px] text-sec tabular-nums">{formatCount(antscan.totals.activeOfferings ?? allFiltered.length)} offerings · {formatCount(antscan.totals.uniqueServices ?? 0)} models · {formatCount(antscan.totals.sellerCount ?? 0)} sellers{allFiltered.length > filtered.length ? ` · Showing ${filtered.length} of ${formatCount(allFiltered.length)} matches` : ""}{antscan ? ` · ${stale ? "Last known" : "Updated"} ${ageMins === 0 ? "just now" : `${ageMins}m ago`}` : ""}</p>}
               {antscanBusy && !antscan ? <p role="status" className="text-[12px] text-sec">Loading Antscan offers…</p>
                 : filtered.length === 0 ? <p className="text-[12px] text-sec">{antscan ? "No offers match your filter." : "Click Refresh to fetch live Antscan offers."}</p>
                 : <div className="divide-y divide-hairline max-h-[26rem] overflow-y-auto pr-1">{filtered.map((o) => {
-                    const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
+                    const isFree = isFreeOffer(o);
                     const peerId = o.peerId?.trim() ?? "", service = o.service?.trim() ?? "";
                     return (
                       <div key={o.id} className="space-y-1.5 py-2 text-[12px]">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-semibold">{o.serviceDisplayName || o.service || "Unknown service"}</p><p className="text-[11px] text-sec">{o.sellerName || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{o.maxConcurrency ? ` · Load ${o.currentLoad ?? 0}/${o.maxConcurrency}` : ""}</p></div>
-                          <StatusPill tone={isFree ? "green" : "neutral"}>{isFree ? "Free" : `$${(o.inputUsdPerMillion ?? 0).toFixed(2)} / $${(o.outputUsdPerMillion ?? 0).toFixed(2)} per 1M`}</StatusPill>
+                          <StatusPill tone={isFree ? "green" : "neutral"}>{isFree ? "Free" : o.hasPricedUnits ? "Per item" : `$${(o.inputUsdPerMillion ?? 0).toFixed(2)} / $${(o.outputUsdPerMillion ?? 0).toFixed(2)} per 1M`}</StatusPill>
                         </div>
                         {peerId && service ? (
                           <div className="[&_code]:[direction:ltr]"><CopySnippet label="route" value={`${peerId}@${service}`} onCopied={onAnnounce} /></div>
@@ -893,7 +902,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 <SectionCard title="My Active Commitments" subtitle="Pre-fills Task ID and opens the file picker for one-click deliverable staging.">
                   <div className="space-y-1.5">{activeCommitments.slice(0, 5).map((op) => {
                     const b = op.taskId ? snap?.taskBudgets?.[op.taskId] : undefined;
-                    const art = op.taskId ? [...(snap?.artifacts ?? [])].reverse().find((a) => a.taskId === op.taskId) : undefined;
+                    const art = op.taskId ? snap?.artifacts?.find((a) => a.taskId === op.taskId) : undefined;
                     const harness = b?.harnessId ?? op.proposedBy;
                     const hot = Boolean(b && b.maxCloudSpendMicroUsd > 0 && b.spentCloudMicroUsd * 5 >= b.maxCloudSpendMicroUsd * 4);
                     const okN = art ? art.checkReport.results.filter((r) => r.status === "passed").length : 0;

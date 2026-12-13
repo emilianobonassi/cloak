@@ -190,10 +190,7 @@ struct UpgradeSuiteTests {
         let start = ContinuousClock.now; let findings = PrivacyShield.detectSecrets(in: payload); let elapsed = start.duration(to: .now)
         #expect(findings.isEmpty); #expect(elapsed < .milliseconds(50), "Expected fast bounded scan on 128 KB payload, took \(elapsed)")
     }
-    private static func tempDir(_ prefix: String) throws -> URL {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "\(prefix)-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); return folder
-    }
+    private static func tempDir(_ prefix: String) throws -> URL { try makeCloakTestTempDir(prefix) }
     private static func makeDoor(
         in folder: URL, reword: @escaping @Sendable ([String]) async throws(RewriteStop) -> [String] = { texts throws(RewriteStop) in texts },
         queue: PayQueue = PayQueue { _, _ in throw POSIXError(.EIO) }, macRoute: (@Sendable () -> Door.MacRoute)? = nil,
@@ -210,12 +207,6 @@ struct UpgradeSuiteTests {
         return Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(reword: reword, queue: queue, exchange: { _, _ in throw POSIXError(.EIO) }, wallet: { nil }, key: { Data() }, sealing: { key }, macRoute: macRoute, routeAllowed: routeAllowed, localModels: localModels, localComplete: localComplete, nearModels: nearModels, nearComplete: nearComplete, veniceModels: veniceModels, veniceComplete: veniceComplete, preferredVeniceModel: preferredVeniceModel, spendLedger: spendLedger, spendPolicy: spendPolicy, requestMaxMicroUSD: requestMaxMicroUSD, privacyPolicy: privacyPolicy), port: { 0 })
     }
     private static func httpPost(port: UInt16, path: String, auth: String, useAnthropicHeader: Bool = false, body: String) async throws -> (status: Int, body: String) {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
-        req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(auth, forHTTPHeaderField: useAnthropicHeader ? "x-api-key" : "Authorization"); req.httpBody = Data(body.utf8)
-        let config = URLSessionConfiguration.ephemeral; config.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: req)
-        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+        try await cloakTestHTTPPostAuth(port: port, path: path, auth: auth, useAnthropicHeader: useAnthropicHeader, body: body)
     }
 }

@@ -134,7 +134,7 @@ const localModelSupportsVision = (name: string, builtIns: GgufModelStatusDto[], 
   return b ? b.hasVisionMmproj : managed?.running && managed.modelName === name ? managed.hasVisionMmproj : VISION_HINTS.some((h) => name.toLowerCase().includes(h));
 };
 
-const DismissX = ({ onClick }: { onClick: () => void }) => <button type="button" aria-label="Dismiss" title="Dismiss" onClick={onClick} className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted cursor-pointer hover:bg-active"><X aria-hidden="true" className="h-3.5 w-3.5" /></button>;
+const DismissX = ({ onClick }: { onClick: () => void }) => <button type="button" aria-label="Dismiss" title="Dismiss" onClick={onClick} className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-muted cursor-pointer hover:bg-active"><X aria-hidden="true" className="h-3.5 w-3.5" /></button>;
 const TokenMark = ({ tokens }: { tokens: TokenCounts }) => { const w = `${plural(tokens.input, "token", "tokens")} in, ${formatInt(tokens.output)} out`; return <span role="img" aria-label={`Tokens: ${w}`} title={w} className="inline-flex h-6 w-6 shrink-0 items-center justify-center text-muted"><Hash aria-hidden="true" className="h-3.5 w-3.5" /></span>; };
 const ReadAloudButton = ({ reading, onClick }: { reading: boolean; onClick: () => void }) => { const l = reading ? "Stop reading" : "Read aloud", Icon = reading ? CircleStop : Volume2; return <button type="button" aria-label={l} title={l} onClick={onClick} className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] cursor-pointer transition-colors hover:bg-active ${reading ? "text-info" : "text-muted"}`}><Icon aria-hidden="true" className="h-3.5 w-3.5" /></button>; };
 const AttachmentChips = ({ files, resolveHeld, onRemove }: { files: Array<{ id?: string; name: string; truncated: boolean; kind?: ChatAttachment["kind"]; detail?: string | null; file?: ChatAttachment }>; resolveHeld?: boolean; onRemove?: (name: string) => void }) =>
@@ -259,7 +259,7 @@ export function ChatView({
   const maskInput = useMemo(() => ({ text: prompt.trim(), mask: state.firewallSnapshot.maskEntities }), [chat.id, prompt, state.firewallSnapshot.maskEntities, state.privateWords, state.activeProjectId, activeProject?.privateTerms]);
   const [continuing, setContinuing] = useState<ContinueSource | null>(null), reviewChat = useRef<string | null>(null), reviewSeqRef = useRef(0), activeChatIdRef = useRef(chat.id), [modelFocus, setModelFocus] = useState(0), [masked, setPreview] = useState<{ input: typeof maskInput; result: ScrubPreviewResult } | null>(null), [error, setError] = useState<{ chat: string; text: string } | null>(null);
   activeChatIdRef.current = chat.id;
-  const endRef = useRef<HTMLDivElement | null>(null), modelSelectRef = useRef<HTMLSelectElement | null>(null), composerRef = useRef<HTMLTextAreaElement | null>(null), composerFormRef = useRef<HTMLFormElement | null>(null), wasAnswering = useRef(false), onScreen = useRef(false), readingId = useReading();
+  const endRef = useRef<HTMLDivElement | null>(null), transcriptRef = useRef<HTMLDivElement | null>(null), nearBottomRef = useRef(true), prevChatIdRef = useRef(chat.id), modelSelectRef = useRef<HTMLSelectElement | null>(null), composerRef = useRef<HTMLTextAreaElement | null>(null), composerFormRef = useRef<HTMLFormElement | null>(null), wasAnswering = useRef(false), onScreen = useRef(false), readingId = useReading();
   const setPrompt = (text: string, target = route, id = activeChatIdRef.current) => history.updateDraft(id, (d) => ({ ...d, text, route: target }));
   const attachmentSession = useRef(0);
   useEffect(() => { setReview((r) => (r && r.chatId !== chat.id ? null : r)); }, [chat.id]);
@@ -307,7 +307,7 @@ export function ChatView({
     if (!underWay) readRewordingModel();
     if (ev.phase === "complete" || ev.phase === "paused" || ev.phase === "cancelled" || ev.phase === "failed") { cloakIpc.listGgufCatalog().then((c) => { setBuiltIns(c.models); setCatalogMemGb(c.memoryGb); }).catch(() => undefined); cloakIpc.getManagedLlamaStatus().then(setManaged).catch(() => undefined); }
   });
-  const onModelsShown = useEffectEvent(() => { if (route === "local") void lookForLocalModels(); else if (routeAllowedInProfile(route, state.securityProfile) && !(route === "zkapi" && !zkapiReady) && lists[route] === null) loadModels(route).catch(() => undefined); });
+  const onModelsShown = useEffectEvent(() => { if (route === "local") void lookForLocalModels(); else if (routeAllowedInProfile(route, state.securityProfile) && !state.offlineSessionEnforced && !(route === "zkapi" && !zkapiReady) && lists[route] === null) loadModels(route).catch(() => undefined); });
   useEffect(() => { onModelsShown(); }, [route]);
   const saveChatModel = async (r: CloudRoute, model: string) => { try { await cloakIpc.setChatModel(r, model); } catch (err) { fail(err); } };
   const onVeniceListed = useEffectEvent((list: VeniceModel[]) => { const pick = veniceDefault(list, state.chatModels.venice, state.veniceAllTiers); if (pick !== undefined && pick !== state.chatModels.venice) void saveChatModel("venice", pick); });
@@ -455,7 +455,13 @@ export function ChatView({
     return () => { active = false; window.clearTimeout(t); };
   }, [maskInput]);
   const preview = masked?.input === maskInput && (masked.result.secretCount > 0 || masked.result.entityCount > 0) ? masked.result : null;
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [chat.id, messages.length, sending, livePendingText, chat.pending?.steps?.length, chat.rewording !== null, chat.unsent !== null]);
+  useEffect(() => {
+    const switched = prevChatIdRef.current !== chat.id; prevChatIdRef.current = chat.id;
+    if (switched) nearBottomRef.current = true;
+    if (!nearBottomRef.current) return;
+    const instant = switched || Boolean(livePendingText) || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    endRef.current?.scrollIntoView({ behavior: instant ? "auto" : "smooth", block: "nearest" });
+  }, [chat.id, messages.length, sending, livePendingText, chat.pending?.steps?.length, chat.rewording !== null, chat.unsent !== null]);
 
   const guarantees = useMemo(() => {
     const fw = state.firewallSnapshot, proj = !taskmarket && activeProject ? [{ label: "Project", ok: true, value: [activeProject.name, activeProject.approvedFolders.length ? plural(activeProject.approvedFolders.length, "folder", "folders") : null, activeProject.privateTerms ? "extra private words" : null].filter(Boolean).join(" · ") }] : [];
@@ -730,7 +736,7 @@ export function ChatView({
 
         <div className="grid min-h-0 flex-1 grid-rows-[1fr_auto] gap-4 overflow-y-auto overscroll-contain @3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1">
           <div className="flex min-w-0 flex-col gap-3 @3xl:min-h-0">
-            <div className={`cloak-card flex-1 overflow-y-auto overscroll-contain p-4 @max-3xl:[contain:size] ${preview ? "@max-3xl:min-h-16" : "@max-3xl:min-h-32"}`} aria-label="Conversation transcript">
+            <div ref={transcriptRef} onScroll={(e) => { const el = e.currentTarget; nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64; }} className={`cloak-card flex-1 overflow-y-auto overscroll-contain p-4 @max-3xl:[contain:size] ${preview ? "@max-3xl:min-h-16" : "@max-3xl:min-h-32"}`} aria-label="Conversation transcript">
               <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3">
               {chat.continuedFrom && <AlertBanner tone="info" icon={<GitBranch aria-hidden="true" className="h-3.5 w-3.5" />} title={<span className="[overflow-wrap:anywhere]">Continued from local chat “{chat.continuedFrom.title}”</span>} actions={history.chats.some((c) => c.id === chat.continuedFrom?.id) ? <button type="button" className="cloak-btn-secondary shrink-0 text-[11.5px]" onClick={() => chat.continuedFrom && history.select(chat.continuedFrom.id)}>Open Local Chat</button> : undefined}><p dir="auto" className="text-sec">Local files, local notes and earlier local turns were not copied.</p></AlertBanner>}
               {!chatStarted ? (

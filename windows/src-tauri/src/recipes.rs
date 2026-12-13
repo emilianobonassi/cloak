@@ -42,6 +42,7 @@ struct BriefReview { id: Uuid, brief: String, config: CloakConfig, model: String
 camel_struct!(@ser pub struct Preview { id: Uuid, message: String, model: String, tor: bool, require_signature: bool });
 
 fn cloud_route(config: &CloakConfig) -> Result<(), String> {
+    if config.offline_session_enforced { return Err("Cloud recipe drafting is disabled while Offline Session is enabled.".into()); }
     if !config.security_profile().allows_near() { return Err(format!("{} blocks cloud recipe drafting through NEAR.", config.security_profile().title())); }
     if config.default_route != cloak_core::DoorRoute::Near { return Err("Select NEAR as the default route to draft a recipe.".into()); }
     if config.door_paused { return Err("Resume Cloak before sending a brief.".into()); }
@@ -125,12 +126,12 @@ fn insert_recipe(dir: &Path, recipe: Recipe, reject_conflict: bool) -> Result<bo
     Ok(inserted)
 }
 
-#[tauri::command] pub fn recipe_list(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Vec<Recipe>, String> { list_all(&runtime.data_dir) }
+blocking_rt_cmd!(pub recipe_list() -> Result<Vec<Recipe>, String>, |rt| list_all(&rt.data_dir));
 pub fn list_all(dir: &Path) -> Result<Vec<Recipe>, String> {
     let db = shelf(dir)?;
     let mut rows = db.prepare("SELECT document FROM recipes ORDER BY name").map_err(shelf_err)?;
     rows.query_map([], |row| row.get::<_, String>(0)).map_err(shelf_err)?.map(|r| serde_json::from_str(&r.map_err(shelf_err)?).map_err(shelf_err)).collect()
 }
 pub fn merge_if_absent(dir: &Path, recipe: Recipe) -> Result<bool, String> { insert_recipe(dir, recipe, false) }
-#[tauri::command] pub fn recipe_save(runtime: State<'_, Arc<CloakRuntime>>, recipe: Recipe) -> Result<(), String> { insert_recipe(&runtime.data_dir, recipe, true).map(drop) }
+blocking_rt_cmd!(pub recipe_save(recipe: Recipe) -> Result<(), String>, |rt| insert_recipe(&rt.data_dir, recipe, true).map(drop));
 pub fn phrases(dir: &Path, name: &str) -> Result<Vec<String>, String> { Ok(load_recipe(&shelf(dir)?, &name.to_lowercase())?.phrases) }

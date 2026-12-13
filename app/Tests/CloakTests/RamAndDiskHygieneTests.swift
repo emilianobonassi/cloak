@@ -6,16 +6,8 @@ import Testing
 
 @Suite("RAM & Disk Hygiene (#5)")
 struct RamAndDiskHygieneTests {
-    private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appending(path: "cloak-hygiene-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private static func sha256Hex(_ data: Data) -> String { cloakTestSHA256Hex(data) }
+    private static func makeTempDir() throws -> URL { try makeCloakTestTempDir("cloak-hygiene-test") }
 
     @Test("LocalWeightCacheReuse imports verified HF/Ollama/LM Studio blobs via zero-copy clonefile")
     func zeroCopyCloneFromLocalCaches() async throws {

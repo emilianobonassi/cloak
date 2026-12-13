@@ -34,6 +34,7 @@ struct AgentsView: View {
     @State private var toolTestResults: [String: Door.ConnectionCheck] = [:]; @State private var lastWireOutcome: AgentAutoWirer.WireOutcome?
     @State private var wireError: String?; @State var showYukonOptions = false; @State var yukonSkillInstalled = false
     @State var yukonInstallingSkill = false; @State var yukonTools = YukonToolStatus(yukonPath: nil, regentsPath: nil); @State var yukonNote: String?
+    @State var yukonWiredKeys: [String: String] = [:]
     @State var hermesStatus: HermesInstallationStatusDTO?; @State var hermesSelectedProfile = "default"
     @State var hermesLocalAux = false; @State var hermesWireMCP = true; @State var hermesBusy = false; @State var showHermesOptions = false
     @State var hermesAuditing = false; @State var hermesAuditReport: HermesCloudAuditReportDTO?
@@ -77,7 +78,7 @@ struct AgentsView: View {
         }
         .onChange(of: settings.doorPaused) { _, paused in if !paused { Task { await probeConnectedApps() } } }
         .onChange(of: door.state) { _, next in if next == .open { Task { await probeConnectedApps() } } }
-        .onChange(of: door.apps.map { "\($0.id.uuidString):\($0.policy.isPaused)" }) { _, _ in Task { await refreshDetectedTools(); await probeConnectedApps() } }
+        .onChange(of: door.apps.map { "\($0.id.uuidString):\($0.policy.isPaused)" }) { _, _ in Task { await refreshDetectedTools(); await refreshYukonState(); await probeConnectedApps() } }
         .onChange(of: pendingInspectRequestID) { openPendingRequestIfNeeded() }
         .textSelection(.enabled)
         .sheet(item: $activeSheet) { sheet in

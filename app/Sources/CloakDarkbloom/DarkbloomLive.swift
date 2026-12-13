@@ -3,7 +3,6 @@ import Security
 
 public enum Darkbloom {
     public static let cli = URL.homeDirectory.appending(path: ".darkbloom/bin/darkbloom")
-    public static let downloadPage = URL(string: "https://darkbloom.dev")!
     public static let oldest = [0, 10, 16]
     public static let requirement = #"anchor apple generic and identifier "io.darkbloom.provider" and certificate leaf[subject.OU] = "SLDQ2GJ6TL" and certificate leaf = H"95b67556e04653f56ba5411d20d33dd263ef6e2a""#
     public static var systemFits: Bool { ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)) }
@@ -259,11 +258,7 @@ public struct DarkbloomControl: Sendable {
 
     public func state() async throws(DarkbloomError) -> DarkbloomSnapshot { try await send(request("state")) }
     public func cloud() async throws(DarkbloomError) -> DarkbloomCloudEarnings { try await send(request("cloud")) }
-    public func endpointKey() async throws(DarkbloomError) -> String? {
-        struct Key: Decodable { let key: String? }
-        let k: Key = try await send(request("endpoint-key"))
-        return k.key
-    }
+    public func endpointKey() async throws(DarkbloomError) -> String? { struct Key: Decodable { let key: String? }; let k: Key = try await send(request("endpoint-key")); return k.key }
 
     public func act(_ action: DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation {
         var req = request("actions"); req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = action.body

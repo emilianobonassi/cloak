@@ -7,7 +7,7 @@ use cloak_core::{ProviderRegistry, RedactionMap};
 use reqwest::{Client, redirect};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use crate::{chat_stream::{StreamedReply, read_chat_stream}, error::DoorFailure, provider_stream::{IncrementalSseTranslator, StreamEvent, failure_to_stream_event}, sender::{SenderSidecarClient, VeniceAnswer, VeniceStop, VeniceStopKind}};
+use crate::{error::DoorFailure, provider_stream::{IncrementalSseTranslator, StreamEvent, failure_to_stream_event}, sender::{SenderSidecarClient, VeniceAnswer, VeniceStop, VeniceStopKind}};
 
 /// Split-turn dispatch outcome distinguishing definitely unsent (`sent_to_upstream == false`) from potentially billed (`true`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,16 +156,6 @@ impl<H: OpenAiCompatHooks> OpenAiCompatAdapter<H> {
                 Ok(OpenedCompatStream::Sender { ans, via_tor: *via_tor })
             }
         }
-    }
-    pub async fn stream_text_reply(&self, api_key: &str, raw_openai_body: &[u8], expected_model: Option<&str>, on_text: impl FnMut(&str)) -> Result<StreamedReply, DispatchOutcome> {
-        let url = format!("{}/chat/completions", self.hooks.base_url().trim_end_matches('/'));
-        self.validate_url(&url)?;
-        let (encoded, headers) = (self.prepare_encoded(raw_openai_body, true)?, self.build_headers(Some(api_key), "text/event-stream"));
-        let res = match self.open_post_stream(&url, headers, encoded).await? {
-            OpenedCompatStream::Direct(resp) => read_chat_stream(resp, expected_model, on_text).await,
-            OpenedCompatStream::Sender { ans, .. } => read_chat_stream(ans, expected_model, on_text).await,
-        };
-        res.map_err(|e| DispatchOutcome::new(true, DoorFailure::new(StatusCode::BAD_GATEWAY, "provider_stream_failed", e.to_string())))
     }
     pub async fn execute_whole(&self, method: &'static str, url: &str, headers: BTreeMap<String, String>, body: Option<&[u8]>) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), DispatchOutcome> {
         match &self.transport {

@@ -61,4 +61,24 @@ struct YukonRunnerTests {
         #expect(written.count == 1)
         #expect(YukonRunner.isSkillInstalled(home: tmp))
     }
+
+    @Test("Launch command enforces privateCloud, offlineSessionEnforced, quotes agentCLI, and rejects HTTP skill URLs")
+    func adversarialLaunchAndSkillHardening() async {
+        let injected = YukonRunnerConfig(enabled: true, fleetID: "pf_9", lens: .systems, agentCLI: "claude; rm -rf /")
+        let cmd = YukonRunner.launchCommand(config: injected, doorPort: 8742, apiKey: "ck_test")
+        #expect(cmd.contains("securityProfile 2>/dev/null || echo privateCloud)\" = \"privateCloud\""))
+        #expect(cmd.contains("offlineSessionEnforced 2>/dev/null || echo 0)\" != \"1\""))
+        #expect(!cmd.contains("rm -rf /"))
+        #expect(cmd.contains("--agent 'claude'"))
+
+        let httpURL = URL(string: "http://regents.sh/skills/regents-yukon/SKILL.md")!
+        do {
+            _ = try await YukonRunner.installSkill(from: httpURL)
+            Issue.record("Expected installSkill to reject non-HTTPS URL")
+        } catch YukonSkillError.downloadFailed(let msg) {
+            #expect(msg.contains("HTTPS"))
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
 }

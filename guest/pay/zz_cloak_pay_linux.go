@@ -178,9 +178,12 @@ func (v payVsock) Accept() (io.ReadWriteCloser, error) {
 		)
 		if waitErr := v.raw.Read(func(listener uintptr) bool {
 			fd, peer, err = unix.Accept4(int(listener), unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
-			return err != unix.EAGAIN
+			return err != unix.EAGAIN && err != unix.EINTR
 		}); waitErr != nil {
 			return nil, waitErr
+		}
+		if err == unix.ECONNABORTED || err == unix.EINTR {
+			continue
 		}
 		if err != nil {
 			return nil, err

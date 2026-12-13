@@ -151,7 +151,6 @@ public enum NearKeychain {
 public actor Near {
     public static let model = "Qwen/Qwen3.8-27B", encryptionVersion = 4
     public static var encryptionLabel: String { "E2EE v\(encryptionVersion)" }
-    public static var displayModel: String { model.split(separator: "/").last.map(String.init) ?? model }
     public typealias Key = @Sendable () throws -> String
 
     private let helper: URL, sha256: String, queue = DispatchSerialQueue(label: "sh.regents.cloak.near"), current = Mutex<Process?>(nil)

@@ -10,7 +10,7 @@ pub const EVENT_COVER_LOG_CHANGED: &str = "cloak://cover-log-changed";
 
 fn cover_tor(runtime: &CloakRuntime) -> Option<SocketAddr> {
     let cfg = runtime.door_state.config();
-    (cfg.security_profile().allows_any_cloud() && cfg.firewall_snapshot.cover).then(|| runtime.tor_manager.socks_addr()).flatten()
+    (!cfg.offline_session_enforced && cfg.security_profile().allows_any_cloud() && cfg.firewall_snapshot.cover).then(|| runtime.tor_manager.socks_addr()).flatten()
 }
 
 pub fn spawn_cover_traffic(app: AppHandle, runtime: Arc<CloakRuntime>) {

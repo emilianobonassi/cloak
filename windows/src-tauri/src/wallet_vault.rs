@@ -118,8 +118,12 @@ impl ShieldedWalletVault {
         match fs::remove_file(self.vault_path()) { Ok(()) => {} Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(WalletVaultError::NotFound), Err(_) => return Err(WalletVaultError::CleanupFailed) }
         for entry in fs::read_dir(&folder).map_err(|_| WalletVaultError::CleanupFailed)? {
             let p = entry.map_err(|_| WalletVaultError::CleanupFailed)?.path();
-            if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("state") || e.eq_ignore_ascii_case("state2")) {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let is_state = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("state") || e.eq_ignore_ascii_case("state2"));
+            if is_state || name.starts_with("pq-key-") || name.starts_with("pq-journal-") {
                 fs::remove_file(&p).map_err(|_| WalletVaultError::CleanupFailed)?;
+            } else if matches!(name, "privacy-pools-v2" | "sync-cache-v2") && p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|_| WalletVaultError::CleanupFailed)?;
             }
         }
         Ok(())
@@ -160,10 +164,13 @@ mod tests {
 
         let vf = xor_vault(dir_f.path(), 0x5A);
         vf.add_unique(&ShieldedSecret::normalized_viewing_key("vk_12345").unwrap()).unwrap();
-        let files: Vec<_> = ["wallet1-1.state", "wallet1-11155111.state", "wallet1-1.state2", "notes.txt"].into_iter().map(|n| vf.folder().join(n)).collect();
+        let files: Vec<_> = ["wallet1-1.state", "wallet1-11155111.state", "wallet1-1.state2", "pq-key-1.csw2", "notes.txt"].into_iter().map(|n| vf.folder().join(n)).collect();
         for f in &files { fs::write(f, b"data").unwrap(); }
+        let pp_dir = vf.folder().join("privacy-pools-v2");
+        fs::create_dir_all(&pp_dir).unwrap();
+        fs::write(pp_dir.join("vault.csw2"), b"secret").unwrap();
         vf.forget_all().unwrap();
-        assert!(files[..3].iter().all(|f| !f.exists()) && !vf.exists().unwrap() && files[3].exists());
+        assert!(files[..4].iter().all(|f| !f.exists()) && !pp_dir.exists() && !vf.exists().unwrap() && files[4].exists());
 
         let (va, vb) = (xor_vault(dir_a.path(), 0x33), xor_vault(dir_b.path(), 0x33));
         va.add_unique(&ShieldedSecret::normalized_viewing_key("vk_bound_to_a").unwrap()).unwrap();

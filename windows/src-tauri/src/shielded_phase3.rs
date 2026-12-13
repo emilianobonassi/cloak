@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 const CANONICAL_FIELD_SEPARATOR: &str = "\u{1F}";
 const MAX_ORACLE_FUTURE_SKEW_SECS: i64 = 60;
+const MAX_ORACLE_HEARTBEAT_SECS: i64 = 86_700;
+const MAX_QUOTE_LIFETIME_SECS: i64 = 1_800;
 const DECIMAL_SCALE: usize = 18;
 const DECIMAL_UNIT: u128 = 1_000_000_000_000_000_000;
 
@@ -48,12 +50,14 @@ fn mul_div_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
     }
     Some(q)
 }
-fn shortfall_bps_ceil(fair: u128, actual: u128) -> Option<i32> {
+fn deviation_bps_ceil(fair: u128, actual: u128) -> Option<i32> {
     if fair == 0 { return None; }
-    if actual >= fair { return Some(0); }
-    let sf = fair - actual;
-    let (floor, exact) = (mul_div_u128(sf, 10_000, fair)?, mul_div_u128(sf, 10_000, 1)?);
-    Some(i32::try_from(if floor.checked_mul(fair).is_none_or(|c| c < exact) { floor.saturating_add(1) } else { floor }).unwrap_or(i32::MAX))
+    let diff = fair.abs_diff(actual);
+    if diff == 0 { return Some(0); }
+    let floor = mul_div_u128(diff, 10_000, fair)?;
+    let exact = diff.checked_mul(10_000);
+    let ceil = if exact.is_none_or(|e| floor.checked_mul(fair).is_none_or(|c| c < e)) { floor.saturating_add(1) } else { floor };
+    Some(i32::try_from(ceil).unwrap_or(i32::MAX))
 }
 fn format_e18_compact(val: u128) -> String {
     let (w, frac) = (val / DECIMAL_UNIT, val % DECIMAL_UNIT);
@@ -247,12 +251,20 @@ impl QuoteVerifier {
     }
     fn check_oracle(&mut self, o: &ChainlinkOracleReferenceDto, now: i64) {
         self.check_eip55(&[("chainlinkOracle.feedAddress", Some(&o.feed_address))]);
-        if o.updated_at_unix > now + MAX_ORACLE_FUTURE_SKEW_SECS { self.reject("oracle_future_skew", format!("Chainlink oracle timestamp is {}s in the future and cannot be trusted.", (o.updated_at_unix - now).max(0))); }
-        else if o.heartbeat_seconds <= 0 || (now - o.updated_at_unix).max(0) > o.heartbeat_seconds { self.reject("oracle_stale", format!("Chainlink oracle is stale ({}s old; max heartbeat {}s).", (now - o.updated_at_unix).max(0), o.heartbeat_seconds)); }
+        let future_skew = o.updated_at_unix.saturating_sub(now);
+        let age = now.saturating_sub(o.updated_at_unix).max(0);
+        if o.updated_at_unix <= 0 || o.heartbeat_seconds <= 0 || o.heartbeat_seconds > MAX_ORACLE_HEARTBEAT_SECS {
+            self.reject("oracle_stale", format!("Chainlink oracle metadata invalid (updatedAt={}, heartbeat={}s).", o.updated_at_unix, o.heartbeat_seconds));
+        } else if future_skew > MAX_ORACLE_FUTURE_SKEW_SECS {
+            self.reject("oracle_future_skew", format!("Chainlink oracle timestamp is {}s in the future and cannot be trusted.", future_skew));
+        } else if age > o.heartbeat_seconds {
+            self.reject("oracle_stale", format!("Chainlink oracle is stale ({}s old; max heartbeat {}s).", age, o.heartbeat_seconds));
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn check_expiry_and_hash(&mut self, now: i64, exp: i64, exp_msg: &str, expected: &str, provided: &str, consumed: &HashSet<String>, replay_msg: &str) {
-        self.require(now < exp, "quote_expired", exp_msg);
+        if now >= exp { self.reject("quote_expired", exp_msg); }
+        else if exp.saturating_sub(now) > MAX_QUOTE_LIFETIME_SECS { self.reject("quote_lifetime_exceeds_ceiling", "Quote lifetime exceeds the 30-minute safety ceiling."); }
         if provided.trim().to_ascii_lowercase() != expected { self.reject("quote_hash_mismatch", "Quote integrity digest (exactQuoteSha256) does not match the quoted terms."); }
         else if consumed.contains(expected) { self.reject("quote_already_consumed", replay_msg); }
     }
@@ -280,8 +292,13 @@ pub fn verify_private_swap_quote(quote: &PrivateSwapQuoteDto, req: &PrivateSwapQ
     if let (Some(exp), Some(min_b)) = (expected_buy, min_buy) { v.check_floor(min_b, &quote.min_buy_amount_decimal, exp, 10_000 - ceiling, "min_buy_below_slippage_floor", "slippage floor"); }
     v.check_oracle(&quote.chainlink_oracle, now_unix);
     let oracle_deviation_bps = v.check_pos(&quote.chainlink_oracle.reference_rate_decimal, "Chainlink reference rate must be a positive decimal number.")
-        .and_then(|rate| quote_sell.zip(expected_buy).and_then(|(qs, exp)| shortfall_bps_ceil(mul_div_u128(qs, rate, DECIMAL_UNIT)?, exp)))
-        .inspect(|&dev| v.require(dev <= policy.max_oracle_deviation_bps, "oracle_rate_divergence", format!("Quoted output diverges {:.2}% below Chainlink reference rate (max {:.2}%).", f64::from(dev) / 100.0, f64::from(policy.max_oracle_deviation_bps) / 100.0)));
+        .and_then(|rate| quote_sell.zip(expected_buy).map(|(qs, exp)| {
+            match mul_div_u128(qs, rate, DECIMAL_UNIT).and_then(|fair| deviation_bps_ceil(fair, exp)) {
+                Some(dev) => { v.require(dev <= policy.max_oracle_deviation_bps, "oracle_rate_divergence", format!("Quoted output diverges {:.2}% from Chainlink reference rate (max {:.2}%).", f64::from(dev) / 100.0, f64::from(policy.max_oracle_deviation_bps) / 100.0)); Some(dev) }
+                None => { v.reject("oracle_rate_divergence", "Quoted output could not be verified against Chainlink reference rate."); None }
+            }
+        }))
+        .flatten();
     v.check_tor(profile.enforces_tor_and_cover() || token_tor || policy.require_isolated_tor_circuit, tor_active, quote.isolated_tor_circuit_id.as_deref(), "An isolated Tor circuit is required before executing a private swap.");
     let expected_hash = quote.compute_canonical_sha256();
     v.check_expiry_and_hash(now_unix, quote.expires_at_unix, "This swap quote has expired. Request a fresh quote before confirming.", &expected_hash, &quote.exact_quote_sha256, consumed, "This quote hash was already submitted. Request a fresh quote.");
@@ -424,6 +441,9 @@ mod tests {
             ("oracle_stale", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.chainlink_oracle.updated_at_unix = t - 7200),
             ("oracle_future_skew", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.chainlink_oracle.updated_at_unix = t + 300),
             ("oracle_rate_divergence", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| { q.expected_buy_amount_decimal = "0.90".into(); q.min_buy_amount_decimal = "0.896".into(); }),
+            ("oracle_rate_divergence", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| { q.expected_buy_amount_decimal = "5.00".into(); q.min_buy_amount_decimal = "4.98".into(); }),
+            ("oracle_stale", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, _| q.chainlink_oracle.heartbeat_seconds = i64::MAX),
+            ("quote_lifetime_exceeds_ceiling", CoreSecurityProfile::PrivateCloud, true, 0, false, |q, t| q.expires_at_unix = t + 7_200),
             ("missing_isolated_tor_circuit", CoreSecurityProfile::AnonCloud, true, 0, false, |q, _| q.isolated_tor_circuit_id = None),
             ("quote_hash_mismatch", CoreSecurityProfile::PrivateCloud, false, 0, false, |q, _| q.exact_quote_sha256 = "0".repeat(64)),
             ("quote_expired", CoreSecurityProfile::PrivateCloud, false, 121, false, |_, _| {}),

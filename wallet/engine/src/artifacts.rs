@@ -10,7 +10,8 @@
 //! re-verifying SHA-256 on every read.
 
 use std::{
-    fs,
+    fs::{self, File},
+    io::Read,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -139,17 +140,6 @@ impl ArtifactStore {
         })
     }
 
-    #[cfg(test)]
-    pub fn with_upstream(
-        state_directory: &Path,
-        upstream_base_url: String,
-        require_prewarmed: bool,
-    ) -> Result<Self, Failure> {
-        let mut store = Self::new(state_directory, require_prewarmed)?;
-        store.upstream_base_url = upstream_base_url.trim_end_matches('/').to_owned();
-        Ok(store)
-    }
-
     pub fn local_path(&self, rel_path: &str) -> Option<PathBuf> {
         // Only serve paths that exist verbatim in our pinned manifest (zero path traversal).
         let pin = find_pin(rel_path)?;
@@ -181,19 +171,18 @@ impl ArtifactStore {
     }
 
     /// Actively re-hashes every cached pinned `.br` circuit file on disk against
-    /// `PINNED_ARTIFACTS`, returning `(verified_files, total_pinned_files, tampered_paths)`.
+    /// `PINNED_ARTIFACTS` via streaming 64 KiB reads (zero multi-MB heap allocation),
+    /// returning `(verified_files, total_pinned_files, tampered_paths)`.
     pub fn verify_all_cached(&self) -> (usize, usize, Vec<String>) {
         let mut verified = 0usize;
         let mut tampered = Vec::new();
         for pin in PINNED_ARTIFACTS {
             let path = self.root.join(pin.path);
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            if bytes.len() == pin.size && sha256_hex(&bytes) == pin.sha256 {
-                verified += 1;
-            } else {
-                tampered.push(pin.path.to_owned());
+            match verify_file_sha256_streaming(&path, Some(pin.size as u64), pin.sha256) {
+                Ok(true) => verified += 1,
+                Ok(false) => tampered.push(pin.path.to_owned()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => tampered.push(pin.path.to_owned()),
             }
         }
         (verified, PINNED_ARTIFACTS.len(), tampered)
@@ -290,9 +279,12 @@ impl ArtifactStore {
                 .filter(|entry| entry.path.starts_with(&prefix))
                 .collect();
             let all_ok = !entries.is_empty()
-                && entries
-                    .iter()
-                    .all(|entry| matches!(self.read_verified(entry.path), Ok(Some(_))));
+                && entries.iter().all(|entry| {
+                    matches!(
+                        verify_file_sha256_streaming(&self.root.join(entry.path), Some(entry.size as u64), entry.sha256),
+                        Ok(true)
+                    )
+                });
             if all_ok {
                 cached.push(circuit.to_owned());
             } else {
@@ -307,6 +299,19 @@ impl ArtifactStore {
             pinned_commit: "98e6a5255ae4a12bcc1fdaa8ba3bfcf2e805166d".to_owned(),
         }
     }
+}
+
+/// Verifies a file's optional byte length and SHA-256 digest using a fixed 64 KiB stack buffer.
+pub fn verify_file_sha256_streaming(path: &Path, expected_size: Option<u64>, expected_sha256: &str) -> Result<bool, std::io::Error> {
+    let mut file = File::open(path)?;
+    if let Some(sz) = expected_size && file.metadata()?.len() != sz { return Ok(false); }
+    let (mut hasher, mut buf) = (Sha256::new(), [0u8; 64 * 1024]);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_sha256))
 }
 
 /// Maximum request body accepted by the authenticated Kohaku loopback relay (4 MiB).

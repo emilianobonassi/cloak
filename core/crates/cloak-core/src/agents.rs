@@ -81,11 +81,7 @@ fn find_executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
 impl TargetShell {
     pub const fn current() -> Self {
         #[cfg(windows)] { Self::Windows }
-        #[cfg(not(windows))] { Self::Unix } }
-    pub fn detect_for_env() -> Self {
-        #[cfg(windows)] { Self::Windows }
-        #[cfg(not(windows))] { if let Ok(shell) = std::env::var("SHELL") && Path::new(&shell).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("fish"))
-            { return Self::Fish; } Self::Unix } } }
+        #[cfg(not(windows))] { Self::Unix } } }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct WireOutcome { pub tool_id: String, pub tool_name: String,
     pub mode: WiringMode, pub config_path: String, pub summary: String, pub launch_hint: Option<String>, }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]

@@ -57,7 +57,7 @@ struct PrivateCloudPane: View {
                         case .engy: compatSections(providerID: "engy", keychain: .engy, running: running, note: "Independent Certified ZDR, region, and TOPLOC proof toggles. Fails closed on 503; TOPLOC checks model math, not TEE privacy.")
                         case .deepInfra: compatSections(providerID: "deepinfra", keychain: .deepinfra, running: running, note: "Direct OpenAI-compatible serving host. Direct-host ZDR excludes third-party models.")
                         case .akashMl: compatSections(providerID: "akashml", keychain: .akashml, running: running, note: "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none.")
-                        case .chutes: compatSections(providerID: "chutes", keychain: .chutes, running: running, note: "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback.")
+                        case .chutes: compatSections(providerID: "chutes", keychain: .chutes, running: running, note: settings.chutesE2EEEnabled ? "Attested ML-KEM-768 E2EE is required — Standard HTTPS fallback is blocked (HTTP 501) until live E2EE session negotiation ships." : "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback.")
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .orbio: if let orb = BreakUIStore.shared.cloudOrbioMode ?? AppDelegate.current?.orbioMode { OrbioPane(orbio: orb, settings: settings, supervisor: supervisor) }
                         case .openGradient: if let og = BreakUIStore.shared.cloudOpenGradientMode ?? AppDelegate.current?.openGradientMode { OpenGradientPane(og: og, settings: settings) }
@@ -223,12 +223,12 @@ struct PrivateCloudPane: View {
         switch activeProvider {
         case .wallets, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
-        case .near: nearMode.traces.refresh(); Task { await nearMode.refreshModels() }
+        case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }
         case .phala: if let phala = AppDelegate.current?.phalaMode { Task { await phala.refreshModels() } }
         case .surplus: if settings.walletTermsAccepted && tokenReady { Task { await surplusMode.refresh() } }
         case .venice: if settings.walletTermsAccepted && tokenReady { Task { await veniceMode.refresh() } }
         case .zkapi: if settings.walletTermsAccepted && running { payer.follow() }
-        case .orbio: AppDelegate.current?.orbioMode.refreshStatus()
+        case .orbio: AppDelegate.current?.orbioMode.refreshStatusAsync()
         case .openGradient: AppDelegate.current?.openGradientMode.refreshAll()
         }
     }
@@ -345,7 +345,7 @@ private struct CompatKeyRow: View {
             if hasKey && draft.isEmpty {
                 HStack(spacing: 8) {
                     Text("\(providerLabel) API Key").lineLimit(1); Spacer(minLength: 8)
-                    StatusPill("Saved", .ready).fixedSize()
+                    StatusPill(chutesE2EE ? "E2EE blocked (501)" : "Saved", chutesE2EE ? .attention : .ready).fixedSize()
                     if doorRoute != nil {
                         Button(testing ? "Testing…" : "Test", action: testConnection)
                             .controlSize(.small).fixedSize().disabled(busy || testing || !allowNetwork || torBlocked)

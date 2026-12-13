@@ -16,7 +16,6 @@ public enum PrivateAIFundingTarget: String, Codable, Hashable, Sendable, CaseIte
     public var systemImage: String { switch self { case .zkapiEth: "theatermasks"; case .veniceBaseUsdc: "sparkles"; case .boundlessTempoUsdce: "bolt.shield" } }
     public var destinationChainId: ShieldedChainId { switch self { case .zkapiEth: .ethereum; case .veniceBaseUsdc: .base; case .boundlessTempoUsdce: .tempo } }
     public var destinationTokenSymbol: String { switch self { case .zkapiEth: "ETH"; case .veniceBaseUsdc: "USDC"; case .boundlessTempoUsdce: "USDC.e" } }
-    public var defaultRail: ShieldedBridgeRail { self == .zkapiEth ? .direct : .across }
     public var presetSourceAmounts: [String] { self == .zkapiEth ? ["0.01", "0.025", "0.05"] : ["10", "25", "50"] }
     public func isAllowed(under profile: SecurityProfile) -> Bool { self == .zkapiEth ? profile.allowsZkAPI : profile.allowsTokenInference }
 
@@ -240,7 +239,8 @@ public enum PrivateAIFundingVerifier {
         if let tr = topRate, let or = oRate, tr != or { reasons.append(.oracleRateMismatch) }
         if request.maxSlippageBps < 0 || request.maxSlippageBps > policy.hardMaxSlippageBps { reasons.append(.slippageExceedsCeiling(actualBps: request.maxSlippageBps, ceilingBps: policy.hardMaxSlippageBps)) }
         if let qa = qAmt, qa > 0, let f = fee, f >= 0 {
-            let feeBps = Int(NSDecimalNumber(decimal: (f / qa) * Decimal(10_000)).doubleValue.rounded(.up))
+            let rawFeeBps = NSDecimalNumber(decimal: (f / qa) * Decimal(10_000)).doubleValue.rounded(.up)
+            let feeBps = (rawFeeBps.isFinite && rawFeeBps >= 0 && rawFeeBps < Double(Int.max)) ? Int(rawFeeBps) : Int.max
             if feeBps > policy.maxFeeRatioBps { reasons.append(.feeExceedsCeiling(feeRatioBps: feeBps, maxFeeRatioBps: policy.maxFeeRatioBps)) }
         }
         let oracle = quote.chainlinkOracle
@@ -253,7 +253,11 @@ public enum PrivateAIFundingVerifier {
             if mr < floor { reasons.append(.minReceivedBelowOracleFloor(minReceived: ShieldedDecimalParser.formattedDisplay(quote.minReceivedDecimal), floor: ShieldedDecimalParser.formattedDisplay(NSDecimalNumber(decimal: floor).stringValue))) }
         }
         if nowUnix >= quote.expiresAtUnix { reasons.append(.quoteExpired(expiresAtUnix: quote.expiresAtUnix, nowUnix: nowUnix)) }
-        else if quote.expiresAtUnix - nowUnix > policy.maxQuoteLifetimeSeconds { reasons.append(.quoteLifetimeExceedsCeiling(lifetimeSeconds: quote.expiresAtUnix - nowUnix, maxLifetimeSeconds: policy.maxQuoteLifetimeSeconds)) }
+        else {
+            let (life, ov) = quote.expiresAtUnix.subtractingReportingOverflow(nowUnix)
+            let safeLife = ov ? Int64.max : life
+            if safeLife > policy.maxQuoteLifetimeSeconds { reasons.append(.quoteLifetimeExceedsCeiling(lifetimeSeconds: safeLife, maxLifetimeSeconds: policy.maxQuoteLifetimeSeconds)) }
+        }
         let expectedHash = quote.computeCanonicalSha256()
         if quote.exactQuoteSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedHash { reasons.append(.quoteHashMismatch) }
         else if Set(consumedQuoteHashes.map { $0.lowercased() }).contains(expectedHash) { reasons.append(.quoteAlreadyConsumed(exactQuoteSha256: expectedHash)) }

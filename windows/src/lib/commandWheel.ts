@@ -52,15 +52,15 @@ export const clampedPanelOrigin = (cursor: { x: number; y: number }, panel: { wi
   x: clamp(cursor.x - panel.width / 2, frame.x + margin, Math.max(frame.x + margin, frame.x + frame.width - panel.width - margin)),
   y: clamp(cursor.y - panel.height / 2, frame.y + margin, Math.max(frame.y + margin, frame.y + frame.height - panel.height - margin)),
 });
-export function buildCommandWheelSnapshot({ profile, localReady, connectedAppsCount: count, appsPaused, balanceSummary }: { profile: SecurityProfile; localReady: boolean; connectedAppsCount: number; appsPaused: boolean; balanceSummary?: string | null }): CommandWheelSnapshot {
-  const cloudAllowed = profile !== "localOnly", appPart = appsPaused ? "Apps paused" : count > 0 ? formatCount(count, "app", "apps") : localReady ? "Local ready" : "Ready";
+export function buildCommandWheelSnapshot({ profile, localReady, connectedAppsCount: count, appsPaused, balanceSummary, offline = false }: { profile: SecurityProfile; localReady: boolean; connectedAppsCount: number; appsPaused: boolean; balanceSummary?: string | null; offline?: boolean }): CommandWheelSnapshot {
+  const cloudAllowed = profile !== "localOnly" && !offline, appPart = appsPaused ? "Apps paused" : count > 0 ? formatCount(count, "app", "apps") : localReady ? "Local ready" : "Ready";
   const row = (q: CommandWheelQuadrant, defs: Array<[CommandWheelActionId, string, boolean?, boolean?, (string | null)?]>): CommandWheelItem[] =>
     defs.map(([id, title, isActive = false, isEnabled = true, disabledReason = null]) => ({ id, quadrant: q, title, isActive, isEnabled, disabledReason }));
   return {
     hubTitle: profile === "localOnly" ? "Local only" : profile === "anonCloud" ? "Anon only" : "All modes",
     hubSubtitle: balanceSummary && cloudAllowed ? `${appPart} · ${balanceSummary}` : localReady && count > 0 && !appsPaused ? `Local ready · ${appPart}` : appPart,
     items: {
-      north: row("north", [["quickBar", "Quick Bar"], ["newLocalChat", "Local Chat"], ["newCloudChat", "Cloud Chat", false, cloudAllowed, cloudAllowed ? null : "Disabled in Local only"], ["voiceNote", "Voice Note"]]),
+      north: row("north", [["quickBar", "Quick Bar"], ["newLocalChat", "Local Chat"], ["newCloudChat", "Cloud Chat", false, cloudAllowed, cloudAllowed ? null : offline ? "Disabled while Offline" : "Disabled in Local only"], ["voiceNote", "Voice Note"]]),
       east: row("east", [["profileLocalOnly", "Local Only", profile === "localOnly"], ["profileAnonOnly", "Anon Only", profile === "anonCloud"], ["profileAllModes", "All Modes", profile === "privateCloud"], ["togglePauseApps", appsPaused ? "Resume Apps" : "Pause Apps", appsPaused]]),
       south: row("south", [["scrubClipboard", "Scrub Clipboard"], ["testSecretBlock", "Test Secret Block"], ["liveActivity", "Activity"], ["trustProofs", "Trust & Proofs"]]),
       west: row("west", [["connectedApps", "Connected Apps"], ["cloudAndFunds", "Cloud AI"], ["library", "Local"], ["settings", "Settings"]]),

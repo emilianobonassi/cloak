@@ -44,6 +44,7 @@ async fn read_picture_text(powershell: Option<&Path>, file: &[u8], pages: Option
     cmd.stdin(Stdio::piped());
     match pages { Some(p) => { cmd.env("CLOAK_PDF_PAGES", p.iter().map(usize::to_string).collect::<Vec<_>>().join(",")); } None => { cmd.env_remove("CLOAK_PDF_PAGES"); } }
     let mut child = cmd.spawn().map_err(|_| Unread::Failed(START))?;
+    #[cfg(windows)] let _job = child.id().and_then(|pid| ProcessJobObject::attach_pid(pid).ok());
     let mut input = child.stdin.take().ok_or(Unread::Failed(STOPPED))?;
     let run = async {
         input.write_all(file).await.map_err(|_| Unread::Failed(STOPPED))?;

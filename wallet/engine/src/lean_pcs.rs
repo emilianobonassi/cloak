@@ -40,26 +40,6 @@ impl CryptoPostureDto {
             "bip39-babyjubjub + eip712-secret-derivation + usb-hardware-derived-eip191 (no hardware PQ)",
         )
     }
-
-    pub fn privacy_pools_v2_baseline() -> Self {
-        Self::new(
-            "ecdsa-secp256k1 (EIP-1559 Entrypoint/PPRouter + relayer)",
-            "privacy-pools-v2-sdk@1.1.0-groth16-bn254 (classical, 0o400 verified cache)",
-            "privacy-pools-v2-poseidon-leanimt + bulk-asp-screening (classical)",
-            "privacy-pools-v2-x25519 + 0o600-csw2-host-vault (classical)",
-            "eip712-standardized-secret-derivation (volatile Seatbelt worker RAM)",
-        )
-    }
-
-    pub fn pq_frames_daisugi_experimental() -> Self {
-        Self::new(
-            "experimental-leansphincs-keccak256-v5 (7740B sig, disposable software devnet keys)",
-            "eip-8141/8250/8288-frames (Daisugi devnet-0 only; mainnet/base/sepolia blocked)",
-            "none (Layer 1 account auth only; classical pools separate)",
-            "none (Layer 1 account auth only; no PQ pool privacy claim)",
-            "0o600-csw2-disposable-devnet-keystore (no Ledger/Trezor PQ hardware support)",
-        )
-    }
 }
 
 /// Complete 11-class Tor network-privacy request inventory reported in `PrivacyAuditReport`.

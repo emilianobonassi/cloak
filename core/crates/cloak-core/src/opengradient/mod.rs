@@ -19,11 +19,9 @@ use uuid::Uuid;
 
 use crate::{storage::StorageError, surplus::SurplusError, task_grant::CostStatus};
 
-pub const OG_DEFAULT_DEVELOPER_RELAY_ORIGIN: &str = "https://chat-api.memchat.io";
 pub const OG_DEVELOPER_OHTTP_PATH: &str = "/api/v1/developer/ohttp";
 pub const OG_CHAT_OHTTP_PATH: &str = "/api/v1/chat/ohttp";
 pub const OG_DEFAULT_DEVELOPER_RELAY_URL: &str = "https://chat-api.memchat.io/api/v1/developer/ohttp";
-pub const OG_ALIAS_RELAY_ORIGIN: &str = "https://chat-api.opengradient.ai";
 pub const OG_CLI_AUTH_URL: &str = "https://chat.opengradient.ai/cli-auth";
 pub const OG_REGISTRY_RPC_URL: &str = "https://ogevmdevnet.opengradient.ai";
 pub const OG_REGISTRY_CHAIN_ID: u64 = 10740;

@@ -99,15 +99,10 @@ public final class DarkbloomMode {
     @ObservationIgnored private var qosBoundaryTask: Task<Void, Never>?; @ObservationIgnored private var qosReconcileTask: Task<Void, Never>?
     @ObservationIgnored private var following: Task<Void, Never>?; @ObservationIgnored private var pricingTask: Task<Void, Never>?
     @ObservationIgnored private var capabilitiesTask: Task<Void, Never>?; @ObservationIgnored private var modelRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var earningsTask: Task<Void, Never>?
-    @ObservationIgnored private var startTask: Task<Void, Never>?
-    @ObservationIgnored private var diagnosticTask: Task<Void, Never>?
-    @ObservationIgnored private var qosReconcilePending = false
-    @ObservationIgnored private var isMonitoringQoS = false
-    @ObservationIgnored private var isWindowOpen = false
-    @ObservationIgnored private var isFollowing = false
-    @ObservationIgnored private var networkServingAllowed = true
-    @ObservationIgnored private var diagnosticGeneration: UInt64 = 0
+    @ObservationIgnored private var earningsTask: Task<Void, Never>?; @ObservationIgnored private var startTask: Task<Void, Never>?
+    @ObservationIgnored private var diagnosticTask: Task<Void, Never>?; @ObservationIgnored private var diagnosticGeneration: UInt64 = 0
+    @ObservationIgnored private var qosReconcilePending = false; @ObservationIgnored private var isMonitoringQoS = false
+    @ObservationIgnored private var isWindowOpen = false; @ObservationIgnored private var isFollowing = false; @ObservationIgnored private var networkServingAllowed = true
     @ObservationIgnored private var qosNow: @Sendable () -> Date = { .now }
     @ObservationIgnored private var lastSetupState: String?; @ObservationIgnored private var observedServingSignature: String?; @ObservationIgnored private var lastEarningsKey: String?
     @ObservationIgnored private var lastSetupReadAt: Date?; @ObservationIgnored private var lastCloakActionAt: Date?; @ObservationIgnored private var lastEarningsAt: Date?
@@ -172,8 +167,6 @@ public final class DarkbloomMode {
         }
     }
 
-    public var hasDownloadedModel: Bool { eligibleModels.contains(where: \.downloaded) }
-    public var isServingNetwork: Bool { alsoServe && (isOn || linking != nil) }
     public var servingMode: ServingMode { linking != nil ? .network : (isOn ? (alsoServe ? .network : .localOnly) : .off) }
     public var topEarnerID: String? { eligibleModels.first?.id }
     public func price(for model: DarkbloomSnapshot.Model) -> DarkbloomPricing.Price? { pricing?.price(for: model.id) }
@@ -184,7 +177,6 @@ public final class DarkbloomMode {
         return chosenModelID.flatMap { id in f.first { $0.id == id } } ?? f.first { isModelServing($0) || $0.loaded } ?? f.first(where: \.downloaded) ?? f.first
     }
 
-    public var needsSwitch: Bool { isOn && recommended?.downloaded == true && !isModelServing(recommended!) }
     public func selectModel(_ id: String) { chosenModelID = id; needsModelNotice = false; parts.saveChosenModel(id) }
     public func activeDownload(for modelID: String) -> DarkbloomSnapshot.Operation? {
         snapshot?.operations.first { $0.state == "running" && $0.action == "download" && $0.model == modelID }
@@ -475,9 +467,7 @@ public final class DarkbloomMode {
 
     public func evaluateQoS() {
         let (shouldPause, deferred) = applyQoSDecision()
-        if shouldPause {
-            if found?.control == nil { pausedByQoS = false } else { stop() }
-        }
+        if shouldPause { if found?.control == nil { pausedByQoS = false } else { stop() } }
         if !deferred, isMonitoringQoS { rescheduleQoSBoundaryTimer() }
     }
 
@@ -514,13 +504,8 @@ public final class DarkbloomMode {
         await refreshSnapshotOnce(); guard !Task.isCancelled else { return }
         let (shouldPause, deferred) = applyQoSDecision()
         var retryPause = false
-        if shouldPause, !(await stopForQoS()) {
-            pausedByQoS = false
-            retryPause = true
-        }
-        if !deferred, isMonitoringQoS {
-            rescheduleQoSBoundaryTimer(overrideDelay: retryPause ? parts.reconnectDelay : nil)
-        }
+        if shouldPause, !(await stopForQoS()) { pausedByQoS = false; retryPause = true }
+        if !deferred, isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: retryPause ? parts.reconnectDelay : nil) }
     }
 
     private func probeControl(version: String?) async -> (DarkbloomControlClient, DarkbloomSnapshot)? {
@@ -557,16 +542,9 @@ public final class DarkbloomMode {
     }
 
     private func stopForQoS() async -> Bool {
-        resetStartState()
-        guard let control = found?.control else { return false }
-        failure = nil
-        do throws(DarkbloomError) {
-            asked[try await control.act(.stop).id] = "Couldn't stop"
-            return true
-        } catch {
-            failure = DarkbloomFailure("Couldn't stop", detail: error.reason)
-            return false
-        }
+        resetStartState(); guard let control = found?.control else { return false }; failure = nil
+        do throws(DarkbloomError) { asked[try await control.act(.stop).id] = "Couldn't stop"; return true }
+        catch { failure = DarkbloomFailure("Couldn't stop", detail: error.reason); return false }
     }
 
     private func rescheduleQoSBoundaryTimer(overrideDelay: Duration? = nil) {
@@ -684,10 +662,7 @@ public final class DarkbloomMode {
                 }
                 failure = DarkbloomFailure(failingWords, detail: op.message)
                 if op.action == "link" { alsoServe = false }
-                if op.action == "stop", pausedByQoS, isOn {
-                    pausedByQoS = false
-                    if isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: parts.reconnectDelay) }
-                }
+                if op.action == "stop", pausedByQoS, isOn { pausedByQoS = false; if isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: parts.reconnectDelay) } }
             } else if op.action == "download", op.state == "succeeded" { needsModelNotice = false }
             else if op.action == "link", op.state == "succeeded" { refreshEarnings(force: true); if alsoServe && startBlock == nil { start() } }
             else if op.action == "account-signin", op.state == "succeeded" { cloudEarningsError = nil; refreshEarnings(force: true) }
@@ -701,10 +676,7 @@ public final class DarkbloomMode {
             catch {
                 failure = DarkbloomFailure(words, detail: error.reason)
                 if case .link = action { alsoServe = false }
-                if case .stop = action, pausedByQoS {
-                    pausedByQoS = false
-                    if isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: parts.reconnectDelay) }
-                }
+                if case .stop = action, pausedByQoS { pausedByQoS = false; if isMonitoringQoS { rescheduleQoSBoundaryTimer(overrideDelay: parts.reconnectDelay) } }
             }
         }
     }

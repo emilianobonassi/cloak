@@ -270,7 +270,7 @@ export interface ContextPermissionPrompt { promptId: string; appId: string; appN
 export interface ContextPermissionDecision { allowed: boolean; duration: PermissionDuration | null; allowedProfileCategories: AiProfileCategory[]; }
 export interface RegentsItem { title: string; detail: string; kind: string; url: string; op: string; input: string; }
 export interface RegentsReply { items: RegentsItem[]; updated: string; }
-export interface RegentsAccountStatusDto { connected: boolean; suspendedByProfile: boolean; profileNotice: string | null; deviceId: string | null; account: RegentsAccountSummary | null; }
+export interface RegentsAccountStatusDto { connected: boolean; suspendedByProfile: boolean; allowedInCurrentProfile?: boolean; profileNotice: string | null; deviceId: string | null; account: RegentsAccountSummary | null; }
 export interface PendingDeviceLinkDto { shortCode: string; qrUrl: string; pollIntervalSeconds: number; expiresAtUnix: number; }
 export interface PhoneCompanionStatusDto { available: boolean; detectedLanOrigin: string | null; savedTailscaleOrigin: string | null; fingerprint: string; pairedDeviceName: string | null; pendingDeviceName: string | null; requestId: string | null; inviting: boolean; hasGuardianBundle: boolean; inbox: Array<{ id: string; title: string; messageCount: number; preview: string }>; approvals: Array<{ id: string; kind: string; title: string; summary: string; amountMicroUsd: number; formattedAmount: string; reason: string; status: "pending" | "approved" | "rejected" | "expired" | "cancelled" | string; createdAt: string; expiresAt: string }>; devices?: Array<{ name: string; id: string; capabilities: string[] }>; problem: string | null; }
 export interface PhonePairingInviteDto { url: string; invite: string; tailscaleOrigin: string | null; fingerprint: string; expiresAt: string; }
@@ -294,7 +294,7 @@ export interface TaskmarketOperationDto {
 }
 export interface TaskmarketRichTaskSummaryDto {
   id: string; referenceCode: string | null; title: string; descriptionPreview: string; chainId: number | null; category: string | null; tags: string[];
-  rewardMicroUsd: number; netRewardMicroUsd: number; netRewardUnknown?: boolean; estimatedWorkerUsdBonus: number; estimatedWorkerDreamsBonus?: number; hasSponsoredRewards: boolean; mode: string | null; status: string | null; phase: string | null;
+  rewardMicroUsd: number; netRewardMicroUsd: number; netRewardUnknown?: boolean; estimatedWorkerUsdBonus: number; estimatedWorkerDreamsBonus?: number; hasSponsoredRewards: boolean; mode: string | null; status: string | null; phase: string | null; claimedBy?: string | null;
   submissionCount: number; pitchCount: number; auctionBidCount: number; expiryRemainingSecs: number | null;
   eligibility: { eligible: boolean; reasons: string[] }; briefSafety: { flagged: boolean; riskLevel: string; reasons: string[] };
   settlement: { requester: string | null; requesterDisplayName: string | null; reviewWindowSecs: number | null; maxRevisions: number | null; releaseAllowed: boolean | null; escrowTxHash: string | null; webUrl: string; evaluator?: string | null; reviewDeadline?: string | null; decisionDeadline?: string | null };

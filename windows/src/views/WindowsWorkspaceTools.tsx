@@ -15,7 +15,7 @@ const LANGUAGES = ["English", "French", "Spanish", "German", "Italian", "Portugu
 const NO_LOCAL_MODEL = "Download a local model in Local Models to summarize offline.";
 const shortDate = (iso: string) => formatDateTime(iso, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const formatDuration = (s: number) => { const t = Math.max(0, Math.round(s)), p = (n: number) => String(n).padStart(2, "0"), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60); return h > 0 ? `${h}:${p(m)}:${p(t % 60)}` : `${m}:${p(t % 60)}`; };
-const wavSeconds = (wav: Uint8Array) => Math.max(0, wav.byteLength - 44) / new DataView(wav.buffer, wav.byteOffset, wav.byteLength).getUint32(28, true);
+const wavSeconds = (wav: Uint8Array) => { if (wav.byteLength < 44) return 0; const rate = new DataView(wav.buffer, wav.byteOffset, wav.byteLength).getUint32(28, true); return rate > 0 ? (wav.byteLength - 44) / rate : 0; };
 const formatNoteMd = (n: VoiceNoteDto) => [`# ${n.title}`, ...(n.localSummary ? [`## Summary\n${n.localSummary}`] : []), ...(n.actionItems.length ? [`## Action Items\n${n.actionItems.map((i) => `- ${i}`).join("\n")}`] : []), `## Transcript\n${n.transcript}`].join("\n\n");
 
 function VoiceInbox({ onOpenInChat }: { onOpenInChat?: (text: string) => void }) {

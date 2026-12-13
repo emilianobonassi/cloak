@@ -110,6 +110,10 @@ final class OfflineDataManager {
     func download(_ dataset: OfflineDataset, upTo level: Int) {
         guard tasks[dataset.id] == nil else { return }
         let profile = AppSettings.securityProfile(in: defaults)
+        if AppSettings.offlineSessionEnforced(in: defaults) {
+            errors[dataset.id] = "Offline data downloads use direct HTTPS and are paused during Strict Offline Session."
+            return
+        }
         guard profile == .privateCloud else {
             errors[dataset.id] = "Offline data downloads use direct HTTPS and are paused under \(profile.title). Switch Connections to All modes to download."
             return
@@ -285,6 +289,14 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
     }
     private func fail(_ code: Int, _ msg: String, _ handler: (URLSession.ResponseDisposition) -> Void) {
         handler(.cancel); finish(.failure(NSError(domain: "sh.regents.cloak.offline", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        if task.originalRequest?.url?.scheme?.lowercased() == "https", request.url?.scheme?.lowercased() != "https" {
+            let err = NSError(domain: "sh.regents.cloak.offline", code: -2, userInfo: [NSLocalizedDescriptionKey: "Blocked an insecure HTTP redirect during download."])
+            lock.withLock { failed = true; writeError = err }; completionHandler(nil); finish(.failure(err)); return
+        }
+        completionHandler(request)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {

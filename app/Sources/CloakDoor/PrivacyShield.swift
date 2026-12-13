@@ -243,8 +243,18 @@ public enum PrivacyShield {
         guard text.utf8.contains(where: { $0 >= 0xC2 }) else { return text }
         return (try? CloakFFI.invoke("privacy_shield.strip_invisible", params: TextReq(text: text)) as TextRes)?.text ?? text
     }
-    public static func detectSecrets(in text: String) -> [SecretFinding] { text.utf8.count >= 12 ? ((try? CloakFFI.invoke("privacy_shield.detect_secrets", params: TextReq(text: text))) ?? []) : [] }
-    public static func scanRequestJSONForSecrets(_ body: Data) -> [SecretFinding] { body.count >= 12 ? ((try? CloakFFI.invoke("privacy_shield.scan_request_json", params: BodyReq(bodyBase64: body.base64EncodedString()))) ?? []) : [] }
+    public static func detectSecrets(in text: String) -> [SecretFinding] { (try? detectSecretsStrict(in: text)) ?? [] }
+    public static func scanRequestJSONForSecrets(_ body: Data) -> [SecretFinding] { (try? scanRequestJSONForSecretsStrict(body)) ?? [] }
+    private static func detectSecretsStrict(in text: String) throws(Failure) -> [SecretFinding] {
+        guard text.utf8.count >= 12 else { return [] }
+        do { return try CloakFFI.invoke("privacy_shield.detect_secrets", params: TextReq(text: text)) }
+        catch { throw Failure(503, "secret_scan_unavailable", "Blocked before sending: secret scanner failed closed.") }
+    }
+    private static func scanRequestJSONForSecretsStrict(_ body: Data) throws(Failure) -> [SecretFinding] {
+        guard body.count >= 12 else { return [] }
+        do { return try CloakFFI.invoke("privacy_shield.scan_request_json", params: BodyReq(bodyBase64: body.base64EncodedString())) }
+        catch { throw Failure(503, "secret_scan_unavailable", "Blocked before sending: secret scanner failed closed.") }
+    }
     public static func scrubSecrets(in text: String) -> (scrubbed: String, count: Int) {
         guard text.utf8.count >= 12, let r: ScrubRes = try? CloakFFI.invoke("privacy_shield.scrub_secrets", params: TextReq(text: text)), r.count > 0 else { return (text, 0) }
         return (r.text, r.count)
@@ -263,10 +273,10 @@ public enum PrivacyShield {
     static func protectRequestJSONWithPolicy(_ body: Data, map: inout RedactionMap, policy: PrivacyShieldPolicy, neuralDetector: NeuralSpanDetector? = nil) throws(Failure) -> RequestProtection {
         guard policy.isActive else { return RequestProtection(data: body, maskedCount: 0, degradedNeuralReason: nil) }
         guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
-            if policy.blockSecrets { let hits = detectSecrets(in: String(decoding: body, as: UTF8.self)); if !hits.isEmpty { throw secretFailure(hits) } }
+            if policy.blockSecrets { let hits = try detectSecretsStrict(in: String(decoding: body, as: UTF8.self)); if !hits.isEmpty { throw secretFailure(hits) } }
             throw Failure(400, "invalid_json", "Blocked before sending: the Firewall could not read this request safely.")
         }
-        if policy.blockSecrets { let f = scanRequestJSONForSecrets(body); if !f.isEmpty { throw secretFailure(f) } }
+        if policy.blockSecrets { let f = try scanRequestJSONForSecretsStrict(body); if !f.isEmpty { throw secretFailure(f) } }
         guard policy.maskEntities else {
             return RequestProtection(data: (try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])) ?? body, maskedCount: 0, degradedNeuralReason: nil)
         }

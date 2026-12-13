@@ -26,18 +26,19 @@ extension AgentsView {
 
             let wiredKey = yukonWiredKey(cfg)
             let canCopyCmd = decision == .allow && yukonTools.yukonPath != nil
+            let cloudAllowed = yukonCloudAllowed
             HStack(spacing: 8) {
                 Button(yukonInstallingSkill ? "Installing…" : (yukonSkillInstalled ? "Update regents-yukon Skill" : "Install regents-yukon Skill")) {
                     installYukonSkill()
-                }.controlSize(.small).disabled(yukonInstallingSkill || !settings.securityProfile.allowsAnyCloud)
-                    .tip(settings.securityProfile.allowsAnyCloud ? "Download and install the regents-yukon SKILL.md locally." : "Switch Connections off Local only to download regents-yukon.")
+                }.controlSize(.small).disabled(yukonInstallingSkill || !cloudAllowed)
+                    .tip(cloudAllowed ? "Download and install the regents-yukon SKILL.md locally." : "Switch Connections to All modes with Offline Session off to download regents-yukon.")
                 if yukonSkillInstalled { StatusPill("Skill installed", .ready) }
                 Spacer(minLength: 4)
                 CopyButton("Copy Guarded Command", side: 22, concealed: true, text: yukonCommandText(cfg)).disabled(!canCopyCmd)
                     .tip(yukonTools.yukonPath == nil ? "Install the yukon CLI and click Refresh Tools before copying." : (decision != .allow ? "Guardrails must be clear to copy the launch command." : "Copy the guarded launch command to clipboard."))
                 Button("Personal Fleets") {
                     if let url = URL(string: "https://regents.sh/keyfleet/personal") { NSWorkspace.shared.open(url) }
-                }.controlSize(.small).buttonStyle(.borderless)
+                }.controlSize(.small).buttonStyle(.borderless).disabled(!cloudAllowed)
             }
             if yukonTools.yukonPath == nil {
                 Text("`yukon` CLI not found in PATH. Install it and click Refresh Tools below.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -87,11 +88,21 @@ extension AgentsView {
         }
     }
 
+    private var yukonCloudAllowed: Bool {
+        settings.securityProfile == .privateCloud && !settings.offlineSessionEnforced
+    }
+
     func refreshYukonState() async {
-        let (tools, installed) = await Task.detached(priority: .utility) {
-            (YukonRunner.detectTools(), YukonRunner.isSkillInstalled())
+        let supported = YukonRunnerConfig.supportedAgents
+        let (tools, installed, keysByTool) = await Task.detached(priority: .utility) {
+            var keys: [String: String] = [:]
+            for agent in supported {
+                let toolID = agent == "claude" ? "claude-code" : agent
+                if let k = AgentAutoWirer.wiredAPIKey(toolID: toolID) { keys[toolID] = k }
+            }
+            return (YukonRunner.detectTools(), YukonRunner.isSkillInstalled(), keys)
         }.value
-        yukonTools = tools; yukonSkillInstalled = installed
+        yukonTools = tools; yukonSkillInstalled = installed; yukonWiredKeys = keysByTool
     }
 
     private func yukonBinding<T>(_ kp: WritableKeyPath<YukonRunnerConfig, T>) -> Binding<T> {
@@ -106,7 +117,7 @@ extension AgentsView {
             thermalState: ProcessInfo.processInfo.thermalState, hour: hour,
             cloakDoorOpen: !settings.doorPaused && line == .open,
             spendGuardEnabled: settings.spendGuardEnabled, secretTripwireEnabled: settings.doorBlockSecrets,
-            securityProfileAllowsCloud: settings.securityProfile.allowsAnyCloud
+            securityProfileAllowsCloud: yukonCloudAllowed
         )
     }
 
@@ -128,7 +139,7 @@ extension AgentsView {
 
     private func yukonWiredKey(_ cfg: YukonRunnerConfig) -> String? {
         let toolID = cfg.agentCLI == "claude" ? "claude-code" : cfg.agentCLI
-        return AgentAutoWirer.wiredAPIKey(toolID: toolID).flatMap { k in door.apps.contains { $0.matches(apiKey: k) } ? k : nil }
+        return yukonWiredKeys[toolID].flatMap { k in door.apps.contains { $0.matches(apiKey: k) } ? k : nil }
     }
 
     private func yukonCommandText(_ cfg: YukonRunnerConfig) -> String {
@@ -136,6 +147,10 @@ extension AgentsView {
     }
 
     private func installYukonSkill() {
+        guard yukonCloudAllowed else {
+            yukonNote = "Switch Connections to All modes with Offline Session off to download regents-yukon."
+            return
+        }
         yukonInstallingSkill = true; yukonNote = nil
         Task { @MainActor in
             defer { yukonInstallingSkill = false }

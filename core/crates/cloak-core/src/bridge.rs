@@ -31,7 +31,6 @@ impl BridgeAsset { pub const ALL: [Self; 4] = [Self::ArcUsdc, Self::BaseUsdc, Se
             "tempoUSDCe" | "tempo" | "tempo-usdce" => Some(Self::TempoUsdce), "ethereumETH" | "ethereum" | "eth" | "ethereum-eth" => Some(Self::EthereumEth), _ => None, } }
     pub const fn from_chain_id(chain_id: u64) -> Option<Self> { match chain_id { 5042 => Some(Self::ArcUsdc), 8453 => Some(Self::BaseUsdc), 4217 => Some(Self::TempoUsdce),
             1 => Some(Self::EthereumEth), _ => None, } }
-    pub fn valid_destinations(self) -> Vec<Self> { Self::ALL.into_iter().filter(|&a| a != self).collect() }
     pub fn parse_atomic_amount(self, input: &str) -> Option<String> { let (whole_raw, frac_raw) = split_decimal_input(input, self.is_stablecoin())?;
         let max_frac = if self.is_stablecoin() { 6 } else { self.relay_decimals() }; if frac_raw.len() > max_frac { return None; }
         let pad_len = self.relay_decimals().checked_sub(frac_raw.len())?; let mut combined = String::with_capacity(whole_raw.len() + self.relay_decimals());
@@ -50,12 +49,9 @@ impl BridgeAsset { pub const ALL: [Self; 4] = [Self::ArcUsdc, Self::BaseUsdc, Se
     pub amount_out_formatted: String, pub amount_out_symbol: String, pub amount_out_usd: String, pub relayer_fee_usd: String, pub gas_fee_usd: String,
     pub time_estimate_seconds: u64, }
 impl RelayBridgeQuote {
-    pub fn origin_asset(&self) -> Option<BridgeAsset> { BridgeAsset::from_chain_id(self.origin_chain_id) }
     pub fn destination_asset(&self) -> Option<BridgeAsset> { BridgeAsset::from_chain_id(self.destination_chain_id) }
     pub fn total_fee_usd(&self) -> f64 { parse_non_negative_f64(&self.relayer_fee_usd) + parse_non_negative_f64(&self.gas_fee_usd) }
-    pub fn input_usd(&self) -> f64 { parse_non_negative_f64(&self.amount_in_usd) }
-    pub fn output_usd(&self) -> f64 { parse_non_negative_f64(&self.amount_out_usd) }
-    pub fn fee_ratio(&self) -> f64 { let input = self.input_usd(); if input <= 0.0 { 1.0 } else { self.total_fee_usd() / input } } }
+    pub fn input_usd(&self) -> f64 { parse_non_negative_f64(&self.amount_in_usd) } }
 fn split_decimal_input(input: &str, allow_dollar: bool) -> Option<(String, String)> { let mut s = input.trim().to_string(); if s.starts_with('$') {
         if !allow_dollar { return None; } s.remove(0); } s = s.replace(',', ""); if s.is_empty() || s.starts_with(['-', '+']) { return None; } let mut parts = s.split('.');
     let whole = match parts.next()? { "" => "0", w => w }; let frac = parts.next().unwrap_or("");

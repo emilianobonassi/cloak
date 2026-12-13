@@ -29,7 +29,6 @@ impl WalletRecoveryVault {
     pub const MIN_ROUNDS: u32 = 100_000;
     pub const MAX_ROUNDS: u32 = 5_000_000;
     pub const MINIMUM_PASSPHRASE_LENGTH: usize = 12;
-    pub const FILE_EXTENSION: &'static str = "cloakvault";
 
     /// Encrypts `entries` into a versioned `.cloakvault` JSON envelope.
     pub fn seal(entries: &[VaultEntry], passphrase: &str, rounds: u32, exported_at: DateTime<Utc>) -> Result<Vec<u8>, VaultError> {
@@ -139,17 +138,6 @@ impl WalletKind {
             Self::Surplus => "Surplus Base Wallet",
             Self::OpenGradient => "OpenGradient Base Wallet",
             Self::Taskmarket => "Taskmarket Wallet",
-        }
-    }
-
-    pub const fn network_label(self) -> &'static str {
-        match self {
-            Self::Venice => "Base (chainID 8453 · USDC)",
-            Self::Tempo => "Tempo (chainID 4217 · USDC.e)",
-            Self::Arc => "Arc Mainnet (chainID 5042 · USDC)",
-            Self::Surplus => "Base (chainID 8453 · USDC · Isolated)",
-            Self::OpenGradient => "Base (chainID 8453 · $OPG · Isolated)",
-            Self::Taskmarket => "Base / Tempo (USDC / OUSD)",
         }
     }
 

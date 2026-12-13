@@ -50,7 +50,7 @@ extension AgentsView {
                     Spacer(minLength: 4)
                     Button("Get Hermes…") {
                         if let url = URL(string: "https://hermesagent.com") { NSWorkspace.shared.open(url) }
-                    }.controlSize(.small).buttonStyle(.borderless)
+                    }.controlSize(.small).buttonStyle(.borderless).disabled(!settings.regentsOnline)
                 }
             }
 
@@ -174,8 +174,8 @@ extension AgentsView {
                                         Spacer()
                                         CopyButton("Copy SSH Tunnel", side: 20, text: created.sshTunnelCommand)
                                         CopyButton("Copy Tailscale", side: 20, text: created.tailscaleServeCommand)
-                                        if let mcpJson = created.remoteMcpJsonSnippet, !mcpJson.isEmpty { CopyButton("Copy MCP JSON", side: 20, text: mcpJson) }
-                                        CopyButton("Copy YAML", side: 20, text: created.remoteHermesYamlSnippet)
+                                        if let mcpJson = created.remoteMcpJsonSnippet, !mcpJson.isEmpty { CopyButton("Copy MCP JSON", side: 20, concealed: true, text: mcpJson) }
+                                        CopyButton("Copy YAML", side: 20, concealed: true, text: created.remoteHermesYamlSnippet)
                                     }
                                     Text(created.sshTunnelCommand).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                                     Text(created.remoteMcpJsonSnippet ?? created.remoteHermesYamlSnippet).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
@@ -285,7 +285,8 @@ extension AgentsView {
             do {
                 if enabled {
                     let apiKey: String
-                    if let existingKey = AgentAutoWirer.wiredAPIKey(toolID: "hermes"),
+                    let existingKey = await Task.detached(priority: .userInitiated) { AgentAutoWirer.wiredAPIKey(toolID: "hermes") }.value
+                    if let existingKey,
                        door.apps.contains(where: { $0.matches(apiKey: existingKey) }) {
                         apiKey = existingKey
                     } else {
@@ -311,7 +312,11 @@ extension AgentsView {
                     _ = try await Task.detached(priority: .userInitiated) {
                         try CloakFFI.unwireHermes(profileName: targetProfile, home: homePath)
                     }.value
-                    if let existing = door.apps.first(where: { $0.name == "Hermes" }) { door.remove(existing.id) }
+                    let remainingWired = await Task.detached(priority: .userInitiated) {
+                        (try? CloakFFI.hermesStatus(home: homePath, openAIBaseURL: openAIBase, contextMCPURL: mcpURL))?
+                            .profiles.contains(where: \.providerWired) ?? false
+                    }.value
+                    if !remainingWired, let existing = door.apps.first(where: { $0.name == "Hermes" }) { door.remove(existing.id) }
                     hermesNote = "Restored previous Hermes config for profile \(targetProfile)."
                 }
                 await refreshHermesState()

@@ -9,6 +9,8 @@ use crate::security_profile::SecurityProfile; use crate::state::{constant_time_e
 pub const CLOAK_SESSION_AFFINITY_HEADER: &str = "X-Cloak-Session-Id";
 pub const CLOAK_TASK_ID_HEADER: &str = "X-Cloak-Task-Id";
 pub const REMOTE_MCP_TOKEN_PREFIX: &str = "cloak-rmcp-";
+const MAX_ACTIVE_REMOTE_MCP_LEASES: usize = 32;
+const MAX_MCP_BRIDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &["cloak_get_profile", "cloak_search_library", "cloak_get_projects", "cloak_get_memory", "cloak_write_draft"];
 pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &["cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_search_playbooks", "cloak_tm_notify_match"];
 pub const REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS: &[&str] = &["cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_stage_and_check", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_propose_action", "cloak_tm_reconcile_op", "cloak_tm_record_dead_end"];
@@ -112,8 +114,15 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
         id: Uuid::new_v4(), label: clean_label, token_sha256_hex: hex::encode(hash_api_key(&one_time_token)),
         token_prefix: one_time_token.chars().take(18).collect(), created_at: now, expires_at, revoked: false, allowed_tools, call_count: 0, secrets_redacted_count: 0,
     };
-    let mut leases: Vec<StoredRemoteMcpLease> = load_remote_mcp_leases(data_dir).into_iter().filter(|l| !l.revoked && l.expires_at > now).collect();
-    leases.push(stored.clone()); save_remote_mcp_leases(data_dir, &leases)?;
+    let store_path = remote_mcp_store_path(data_dir);
+    storage::with_file_lock::<(), AgentError>(&store_path, || {
+        let mut leases: Vec<StoredRemoteMcpLease> = load_remote_mcp_leases(data_dir).into_iter().filter(|l| !l.revoked && l.expires_at > now).collect();
+        if leases.len() >= MAX_ACTIVE_REMOTE_MCP_LEASES {
+            return Err(AgentError::Policy(format!("Active Remote MCP lease limit ({MAX_ACTIVE_REMOTE_MCP_LEASES}) reached. Revoke an unused lease first.")));
+        }
+        leases.push(stored.clone());
+        save_remote_mcp_leases(data_dir, &leases)
+    })?;
     let remote_port = door_port.saturating_add(1); let remote_url = format!("http://127.0.0.1:{remote_port}/v1/context/mcp");
     let ssh_tunnel_command = format!("ssh -N -o ExitOnForwardFailure=yes -R 127.0.0.1:{remote_port}:127.0.0.1:{door_port} <user>@<remote-host>");
     let tailscale_serve_command = format!("tailscale serve --https={remote_port} http://127.0.0.1:{door_port}/v1/context/mcp");
@@ -122,9 +131,13 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
     Ok(RemoteMcpCreateOutcome { lease: summarize_lease(&stored, now), one_time_token, ssh_tunnel_command, tailscale_serve_command, remote_mcp_json_snippet, remote_hermes_yaml_snippet })
 }
 pub fn revoke_remote_mcp_lease(data_dir: &Path, lease_id: Option<&str>) -> Result<usize, AgentError> {
-    let mut leases = load_remote_mcp_leases(data_dir); let mut revoked = 0usize;
-    for l in &mut leases { if !l.revoked && (lease_id.is_none() || lease_id == Some(l.id.to_string().as_str())) { l.revoked = true; revoked += 1; } }
-    if revoked > 0 { save_remote_mcp_leases(data_dir, &leases)?; } Ok(revoked)
+    let store_path = remote_mcp_store_path(data_dir);
+    storage::with_file_lock::<usize, AgentError>(&store_path, || {
+        let mut leases = load_remote_mcp_leases(data_dir); let mut revoked = 0usize;
+        for l in &mut leases { if !l.revoked && (lease_id.is_none() || lease_id == Some(l.id.to_string().as_str())) { l.revoked = true; revoked += 1; } }
+        if revoked > 0 { save_remote_mcp_leases(data_dir, &leases)?; }
+        Ok(revoked)
+    })
 }
 pub fn validate_remote_mcp_token(data_dir: &Path, presented: &str, profile: SecurityProfile, offline_enforced: bool) -> Option<RemoteMcpValidated> {
     if !presented.starts_with(REMOTE_MCP_TOKEN_PREFIX) || remote_mcp_profile_block_reason(profile, offline_enforced).is_some() { return None; }
@@ -139,11 +152,15 @@ pub fn validate_remote_mcp_token(data_dir: &Path, presented: &str, profile: Secu
     None
 }
 pub fn record_remote_mcp_call(data_dir: &Path, lease_id: Uuid, secrets_redacted: usize) {
-    let mut leases = load_remote_mcp_leases(data_dir);
-    if let Some(l) = leases.iter_mut().find(|x| x.id == lease_id) {
-        l.call_count = l.call_count.saturating_add(1); l.secrets_redacted_count = l.secrets_redacted_count.saturating_add(secrets_redacted as u64);
-        let _ = save_remote_mcp_leases(data_dir, &leases);
-    }
+    let store_path = remote_mcp_store_path(data_dir);
+    let _ = storage::with_file_lock::<(), AgentError>(&store_path, || {
+        let mut leases = load_remote_mcp_leases(data_dir);
+        if let Some(l) = leases.iter_mut().find(|x| x.id == lease_id && !x.revoked) {
+            l.call_count = l.call_count.saturating_add(1); l.secrets_redacted_count = l.secrets_redacted_count.saturating_add(secrets_redacted as u64);
+            save_remote_mcp_leases(data_dir, &leases)?;
+        }
+        Ok(())
+    });
 }
 pub fn redact_remote_mcp_json_secrets(raw_json: &[u8]) -> (Vec<u8>, usize) {
     fn walk(v: &mut serde_json::Value, total: &mut usize) { match v {
@@ -163,15 +180,28 @@ pub async fn forward_mcp_jsonrpc_http(url: &str, bearer_token: &str, line: &[u8]
     let trimmed = url.trim();
     if !allow_remote_url && !is_loopback_http_url(trimmed) { return Err(format!("Refusing non-loopback MCP bridge URL '{trimmed}' without --allow-remote-url.")); }
     let is_notif = serde_json::from_slice::<serde_json::Value>(line).ok().is_some_and(|v| v.get("id").is_none());
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).no_proxy().build().map_err(|e| format!("http client: {e}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
     let mut req = client.post(trimmed).header(reqwest::header::CONTENT_TYPE, "application/json").header(reqwest::header::AUTHORIZATION, format!("Bearer {}", bearer_token.trim()));
     if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) { req = req.header(CLOAK_TASK_ID_HEADER, tid); }
     if let Some(gid) = grant_id.map(str::trim).filter(|s| !s.is_empty()) { req = req.header("X-Cloak-Grant-Id", gid); }
-    let resp = req.body(line.to_vec()).send().await.map_err(|e| format!("bridge POST failed: {e}"))?;
-    let status = resp.status(); let body = resp.bytes().await.map_err(|e| format!("bridge read failed: {e}"))?;
+    let mut resp = req.body(line.to_vec()).send().await.map_err(|e| format!("bridge POST failed: {e}"))?;
+    let status = resp.status();
+    if status.is_redirection() { return Err(format!("Refusing HTTP redirect ({}) from MCP bridge endpoint.", status.as_u16())); }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("bridge read failed: {e}"))? {
+        if body.len().saturating_add(chunk.len()) > MAX_MCP_BRIDGE_RESPONSE_BYTES {
+            return Err("MCP bridge response exceeded 4 MiB limit.".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
     if is_notif && (status == reqwest::StatusCode::ACCEPTED || body.is_empty()) { return Ok(None); }
     if !status.is_success() && body.is_empty() { return Err(format!("Cloak Incognito MCP endpoint returned HTTP {}", status.as_u16())); }
-    Ok(Some(body.to_vec()))
+    Ok(Some(body))
 }
 #[cfg(test)]
 mod tests {

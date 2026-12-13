@@ -18,7 +18,6 @@ enum ShieldedWalletNetwork: String, CaseIterable, Identifiable {
     var chainId: UInt64 { switch self { case .base: 8_453; case .ethereum: 1; case .arbitrum: 42_161; case .polygon: 137; case .sepolia: 11_155_111; case .testChain: 31_337 } }
     var shieldedChainId: ShieldedChainId { switch self { case .base: .base; case .ethereum: .ethereum; case .arbitrum: .arbitrum; case .polygon: .polygon; case .sepolia: .sepolia; case .testChain: .localTestchain } }
     var hasRailgunPool: Bool { self != .base }
-    var hasPrivacyPoolsV2: Bool { self == .base || self == .ethereum || self == .sepolia }
     var defaultRPCURL: String {
         switch self {
         case .base: "https://base-rpc.publicnode.com"
@@ -664,8 +663,11 @@ final class ShieldedWallet {
         do { try ShieldedWalletVault.delete() } catch { show(error, at: .forget); return }
         Task { await phase3Ledger.reset() }
         do {
-            for f in try FileManager.default.contentsOfDirectory(at: preparedFolder(), includingPropertiesForKeys: nil) where f.pathExtension == "state" || f.pathExtension == "state2" {
-                try FileManager.default.removeItem(at: f)
+            for f in try FileManager.default.contentsOfDirectory(at: preparedFolder(), includingPropertiesForKeys: nil) {
+                let name = f.lastPathComponent
+                if f.pathExtension == "state" || f.pathExtension == "state2" || name.hasPrefix("pq-key-") || name.hasPrefix("pq-journal-") || name == "privacy-pools-v2" || name == "sync-cache-v2" {
+                    try FileManager.default.removeItem(at: f)
+                }
             }
         } catch { show(ShieldedWalletProblem.cleanup, at: .forget); return }
         reopen()

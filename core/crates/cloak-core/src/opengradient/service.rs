@@ -492,6 +492,9 @@ impl OpenGradientService {
         };
         let valid_sb = validate_supabase_url(sb_url)?;
         let client = self.build_standard_http_client(via_tor)?;
+        let mut inflight = auth.clone();
+        inflight.refresh_uncertain_reason = Some("refresh in flight (interrupted before response)".into());
+        self.save_auth(&inflight)?;
         let endpoint = format!("{}/auth/v1/token?grant_type=refresh_token", valid_sb.as_str().trim_end_matches('/'));
         let resp = client
             .post(&endpoint)
@@ -551,8 +554,12 @@ impl OpenGradientService {
         wallet_address: &str,
         opg_cap_decimal: &str,
         via_tor: bool,
+        spend_policy: &SpendPolicy,
     ) -> Result<Value, OpenGradientError> {
         Self::require_private_cloud(profile, "OpenGradient")?;
+        if spend_policy.enabled && !spend_policy.allowed_networks.contains(&PaymentNetworkId::Base) {
+            return Err(OpenGradientError::BudgetRejected("Base network is disabled in Spend Policy.".into()));
+        }
         let _x402_lock = self.x402_gate.lock().await;
         if self.has_pending_payment_guard() {
             return Err(OpenGradientError::PaymentUncertainPending(
@@ -1115,7 +1122,8 @@ impl OpenGradientService {
             "opg_approve_permit2" => {
                 let (addr, key) = resolve_wallet_pair("address")?;
                 let cap = str_opt("opgCap").unwrap_or("5.0");
-                self.approve_opg_permit2(ctx.profile, &key, &addr, cap, via_tor).await?
+                let pol = eff_policy();
+                self.approve_opg_permit2(ctx.profile, &key, &addr, cap, via_tor, &pol).await?
             }
             "doctor" => {
                 let addr = resolve_wallet_addr("walletAddress");

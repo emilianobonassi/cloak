@@ -17,8 +17,7 @@ impl PaymentNetworkId { pub const ALL: [Self; 4] = [Self::Ethereum, Self::Base, 
     pub const fn name(self) -> &'static str { match self { Self::Ethereum => "Ethereum", Self::Base => "Base", Self::Tempo => "Tempo", Self::Arc => "Arc" } }
     pub const fn chain_id(self) -> u64 { match self { Self::Ethereum => 1, Self::Base => 8453, Self::Tempo => 4217, Self::Arc => 5042 } }
     pub const fn accepts_chain_id(self, chain_id: u64) -> bool { match self { Self::Ethereum => chain_id == 1, Self::Base => matches!(chain_id, 8453 | 84532),
-            Self::Tempo => matches!(chain_id, 4217 | 42431), Self::Arc => chain_id == 5042, } }
-    pub const fn stable_asset(self) -> &'static str { match self { Self::Tempo => "USDC.e", Self::Ethereum | Self::Base | Self::Arc => "USDC" } } }
+            Self::Tempo => matches!(chain_id, 4217 | 42431), Self::Arc => chain_id == 5042, } } }
 fn format_micro_units(micro: u64, prefix: &str) -> String { let (whole, rem) = (micro / 1_000_000, micro % 1_000_000); if rem % 10_000 == 0 {
         return format!("{prefix}{whole}.{:02}", rem / 10_000); } let mut frac = format!("{rem:06}"); while frac.len() > 2 && frac.ends_with('0') { frac.pop(); }
     format!("{prefix}{whole}.{frac}") }

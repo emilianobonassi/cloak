@@ -94,7 +94,7 @@ extension Chat {
             let builtContext = await LocalContextBuilder.build(
                 query: promptText, options: contextOptions, attachments: attachments, visionIncluded: supportsImages)
             guard !Task.isCancelled, self.answering[id]?.requestID == requestID else {
-                if self.answering[id]?.requestID == requestID { self.answering[id] = nil }
+                if self.answering[id]?.requestID == requestID { self.answered(turn, in: id, .failure(.stopped), model: modelName) }
                 return
             }
             let groundingBlock = grounding?.injectedSystemBlock.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,7 +246,7 @@ extension Chat {
         let answerText: String
         if let external {
             let raw = try await Self.completeExternal(
-                external, messages: messages, reasoningEffort: reasoningEffort, includeRich: false, maxTokens: request.maxTokens)
+                external, messages: messages, reasoningEffort: reasoningEffort, includeRich: false, maxTokens: request.maxTokens, onPartial: onPartial)
             guard let content = Self.parseExternalCompletion(raw)?.content,
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw PhoneHandoff.Failure("Local model server returned an empty response.")

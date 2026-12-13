@@ -229,3 +229,34 @@ test("LocalWorkView W3 encodes ::wsl vs ::host tool choices distinctly and valid
   assert.equal(formatMicroFloor(Math.floor(1_239_999 / 2)), "0.619999");
   assert.equal(formatMicroFloor(5_000_000), "5.00");
 });
+
+test("Windows audit hardening regressions stay enforced across CSS, installer, PS1, offline UI, and WAV duration", () => {
+  const css = readSrc("../styles/app.css");
+  assert.match(css, /:dir\(rtl\)\s+\.answer-code pre\b/);
+  assert.doesNotMatch(css, /\.answer-code pre:dir\(rtl\)/);
+
+  const nsh = readSrc("../../src-tauri/installer/path.nsh");
+  assert.match(nsh, /Delete "\$0\\chat-history\.sqlite3"/);
+  assert.doesNotMatch(nsh, /Delete.*credentials\.enc|Delete.*spend-ledger\.json/i);
+
+  const ps1 = readSrc("../../scripts/verify-funds-live.ps1");
+  assert.match(ps1, /`\$0\.01.*`\$5\.00/);
+
+  const modelsView = readSrc("../views/LocalModelsView.tsx");
+  assert.match(modelsView, /\["checking",\s*"starting",\s*"downloading",\s*"verifying",\s*"stopping"\]/);
+
+  const updates = readSrc("../components/WindowsUpdates.tsx");
+  assert.match(updates, /offlineSessionEnforced/);
+  const feedback = readSrc("../components/FeedbackBugReportModal.tsx");
+  assert.doesNotMatch(feedback, /window\.open\(/);
+
+  const toolsSrc = readSrc("../views/WindowsWorkspaceTools.tsx");
+  const wavLine = toolsSrc.split("\n").find((l) => l.startsWith("const wavSeconds ="));
+  const wavSeconds = new Function(`${stripBlock(wavLine)}\nreturn wavSeconds;`)();
+  assert.equal(wavSeconds(new Uint8Array(0)), 0);
+  assert.equal(wavSeconds(new Uint8Array(20)), 0);
+  assert.equal(wavSeconds(new Uint8Array(64)), 0);
+  const validWav = new Uint8Array(44 + 32000);
+  new DataView(validWav.buffer).setUint32(28, 32000, true);
+  assert.equal(wavSeconds(validWav), 1);
+});

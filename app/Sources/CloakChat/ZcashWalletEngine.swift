@@ -197,7 +197,6 @@ public actor ZcashWalletEngine {
         self.transport = transport; self.network = network; self.walletId = walletId; self.sessionGeneration = sessionGeneration; self.beforeProving = beforeProving
     }
     public func setWalletId(_ id: String) { walletId = id }
-    public func bumpSessionGeneration() -> UInt64 { sessionGeneration += 1; return sessionGeneration }
     public func stop() async { await transport.stop() }
     public var isRunning: Bool { get async { await transport.isRunning } }
     private struct RPCRequest<P: Encodable>: Encodable { let schemaVersion: Int; let opId, walletId, network: String; let sessionGeneration: UInt64; let op: String; let params: P }
@@ -233,9 +232,6 @@ public actor ZcashWalletEngine {
     public func broadcast(transactionIds: [String]) async throws -> ZcashBroadcastResult { struct P: Encodable { let transactionIds: [String] }; return try await call(.Broadcast, params: P(transactionIds: transactionIds)) }
     public func reconcile(transactionIds: [String]) async throws -> ZcashReconcileResult { struct P: Encodable { let transactionIds: [String] }; return try await call(.Reconcile, params: P(transactionIds: transactionIds)) }
     public func getHistory(limit: Int = 50) async throws -> ZcashHistoryResult { struct P: Encodable { let limit: Int }; return try await call(.GetHistory, params: P(limit: limit)) }
-    public func prepareMigration() async throws -> ZcashAck { try await call(.PrepareMigration, params: EmptyParams()) }
-    public func approveMigration(migrationId: String) async throws -> ZcashAck { struct P: Encodable { let migrationId: String }; return try await call(.ApproveMigration, params: P(migrationId: migrationId)) }
-    public func resumeMigration(migrationId: String) async throws -> ZcashAck { struct P: Encodable { let migrationId: String }; return try await call(.ResumeMigration, params: P(migrationId: migrationId)) }
     public func exportRecovery(passphrase: String) async throws -> ZcashRecoveryExport { struct P: Encodable { let passphrase: String }; return try await call(.ExportRecovery, params: P(passphrase: passphrase)) }
     public func disconnect() async throws -> ZcashAck { try await call(.Disconnect, params: EmptyParams()) }
 }

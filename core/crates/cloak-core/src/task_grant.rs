@@ -94,9 +94,6 @@ impl OperationJournal {
         if changed { let _ = j.persist(); }
         j
     }
-    pub fn active_count_for_grant(&self, grant_id: Uuid) -> u32 {
-        self.records.iter().filter(|r| r.grant_id == Some(grant_id) && matches!(r.state, OperationState::NotSent | OperationState::Accepted | OperationState::Streaming | OperationState::CancellationRequested)).count() as u32
-    }
     pub fn begin(&mut self, grant_id: Option<Uuid>, provider: ProviderId, reservation_id: Option<Uuid>, prompt_sha256: String, now: DateTime<Utc>) -> Result<OperationRecord, String> {
         let rec = OperationRecord { operation_id: Uuid::new_v4(), grant_id, provider, state: OperationState::NotSent, cost_status: CostStatus::CostPending, reservation_id, prompt_sha256, created_at: now, updated_at: now };
         self.records.insert(0, rec.clone()); self.records.truncate(500); self.persist()?; Ok(rec)

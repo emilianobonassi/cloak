@@ -42,13 +42,13 @@ struct ShieldedWalletPhase1Tests {
     }
     @Test("Tor tunnel sends RFC 1928+1929 IsolateSOCKSAuth with unique per-op creds, ATYP=0x03 remote DNS, and relays bytes")
     func torTunnelPerformsSocks5IsolateAuthRemoteDNSAndRelaysBytes() async throws {
-        let mock = try MockUnixSocks5Server(rejectAuth: false); defer { mock.stop() }
+        let mock = try TestUnixSocks5Server(mode: .echo); defer { mock.stop() }
         let tunnel = try await ShieldedWalletTunnel.start(allowing: ["ethereum-rpc.publicnode.com"], transport: .tor(socketPath: mock.socketPath)); defer { tunnel.stop() }
         let auth1 = Data("sync:1".utf8).base64EncodedString()
-        let resp1 = try sendConnectAndPayload(port: tunnel.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\nProxy-Authorization: Basic \(auth1)\r\n\r\n", payload: "ping-1")
+        let resp1 = try testSendLoopbackConnect(port: tunnel.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\nProxy-Authorization: Basic \(auth1)\r\n\r\n", payload: "ping-1")
         #expect(resp1.header.contains("200 Connection established")); #expect(resp1.body == "echo:ping-1")
         let auth2 = Data("broadcast:2".utf8).base64EncodedString()
-        let resp2 = try sendConnectAndPayload(port: tunnel.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\nProxy-Authorization: Basic \(auth2)\r\n\r\n", payload: "ping-2")
+        let resp2 = try testSendLoopbackConnect(port: tunnel.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\nProxy-Authorization: Basic \(auth2)\r\n\r\n", payload: "ping-2")
         #expect(resp2.header.contains("200 Connection established")); #expect(resp2.body == "echo:ping-2")
         let records = mock.snapshotRecords(); #expect(records.count == 2)
         for rec in records {
@@ -60,19 +60,19 @@ struct ShieldedWalletPhase1Tests {
     }
     @Test("Tor tunnel rejects non-allowlisted host with 403 Forbidden without dialing Tor")
     func torTunnelBlocksNonAllowlistedHostWith403WithoutTouchingTor() async throws {
-        let mock = try MockUnixSocks5Server(rejectAuth: false); defer { mock.stop() }
+        let mock = try TestUnixSocks5Server(mode: .echo); defer { mock.stop() }
         let tunnel = try await ShieldedWalletTunnel.start(allowing: ["ethereum-rpc.publicnode.com"], transport: .tor(socketPath: mock.socketPath)); defer { tunnel.stop() }
-        let resp = try sendConnectOnly(port: tunnel.port, request: "CONNECT evil.example.com:443 HTTP/1.1\r\n\r\n")
+        let resp = try testSendLoopbackConnect(port: tunnel.port, request: "CONNECT evil.example.com:443 HTTP/1.1\r\n\r\n").header
         #expect(resp.contains("403 Forbidden")); #expect(mock.snapshotRecords().isEmpty)
     }
     @Test("Tor tunnel fails closed with 502 Bad Gateway when Tor socket is missing or rejects auth — zero clearnet fallback")
     func torTunnelFailsClosedWith502WhenTorUnavailable() async throws {
         let missingPath = "/tmp/cloak-sw-missing-tor-\(UUID().uuidString).sock"
         let tunnelMissing = try await ShieldedWalletTunnel.start(allowing: ["ethereum-rpc.publicnode.com"], transport: .tor(socketPath: missingPath)); defer { tunnelMissing.stop() }
-        #expect(try sendConnectOnly(port: tunnelMissing.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\n\r\n").contains("502 Bad Gateway"))
-        let brokenTor = try MockUnixSocks5Server(rejectAuth: true); defer { brokenTor.stop() }
+        #expect(try testSendLoopbackConnect(port: tunnelMissing.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\n\r\n").header.contains("502 Bad Gateway"))
+        let brokenTor = try TestUnixSocks5Server(mode: .rejectAuth); defer { brokenTor.stop() }
         let tunnelBroken = try await ShieldedWalletTunnel.start(allowing: ["ethereum-rpc.publicnode.com"], transport: .tor(socketPath: brokenTor.socketPath)); defer { tunnelBroken.stop() }
-        #expect(try sendConnectOnly(port: tunnelBroken.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\n\r\n").contains("502 Bad Gateway"))
+        #expect(try testSendLoopbackConnect(port: tunnelBroken.port, request: "CONNECT ethereum-rpc.publicnode.com:443 HTTP/1.1\r\n\r\n").header.contains("502 Bad Gateway"))
     }
     @Test("Clipboard auto-clears secrets after delay, preserves unrelated user copies, and wipes immediately on lock")
     @MainActor
@@ -98,73 +98,4 @@ private final class MockPasteboardBacking: ShieldedPasteboardBacking {
     func write(_ text: String, concealed: Bool) -> Int { changeCount += 1; currentText = text; lastConcealed = concealed; return changeCount }
     func simulateExternalUserCopy(_ text: String) { changeCount += 1; currentText = text }
     func clear() { changeCount += 1; currentText = nil; clearCalls += 1 }
-}
-private struct Socks5Record: Sendable { let greeting: [UInt8]; let username, password, host: String; let atyp: UInt8; let port: UInt16 }
-private final class MockUnixSocks5Server: @unchecked Sendable {
-    let socketPath: String; private let listenFD: Int32; private let rejectAuth: Bool
-    private let lock = NSLock(); private var records: [Socks5Record] = []; private var stopped = false
-    init(rejectAuth: Bool) throws {
-        self.rejectAuth = rejectAuth; self.socketPath = "/tmp/csw-\(UUID().uuidString.prefix(12)).sock"; _ = unlink(socketPath)
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0); guard fd >= 0 else { throw POSIXError(.EIO) }
-        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in for (i, b) in pathBytes.enumerated() where i < raw.count - 1 { raw[i] = b } }
-        let bindRes = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        guard bindRes == 0, Darwin.listen(fd, 16) == 0 else { Darwin.close(fd); throw POSIXError(.EADDRINUSE) }
-        self.listenFD = fd
-        Thread { [weak self] in self?.acceptLoop() }.start()
-    }
-    func snapshotRecords() -> [Socks5Record] { lock.lock(); defer { lock.unlock() }; return records }
-    func stop() { lock.lock(); stopped = true; lock.unlock(); Darwin.shutdown(listenFD, SHUT_RDWR); Darwin.close(listenFD); _ = unlink(socketPath) }
-    private func acceptLoop() { while true { let cfd = Darwin.accept(listenFD, nil, nil); if cfd < 0 { break }; handleClient(cfd); Darwin.close(cfd) } }
-    private func handleClient(_ fd: Int32) {
-        guard let greeting = readExact(fd, count: 3) else { return }
-        writeAll(fd, [0x05, 0x02])
-        guard let authHead = readExact(fd, count: 2), authHead[0] == 0x01, let userBytes = readExact(fd, count: Int(authHead[1])),
-              let passLen = readExact(fd, count: 1), let passBytes = readExact(fd, count: Int(passLen[0])) else { return }
-        if rejectAuth { writeAll(fd, [0x01, 0xFF]); return }
-        writeAll(fd, [0x01, 0x00])
-        guard let reqHead = readExact(fd, count: 4) else { return }
-        let atyp = reqHead[3]
-        guard atyp == 0x03, let hostLen = readExact(fd, count: 1), let hostBytes = readExact(fd, count: Int(hostLen[0])), let portBytes = readExact(fd, count: 2) else { return }
-        let rec = Socks5Record(greeting: greeting, username: String(decoding: userBytes, as: UTF8.self), password: String(decoding: passBytes, as: UTF8.self), host: String(decoding: hostBytes, as: UTF8.self), atyp: atyp, port: (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1]))
-        lock.lock(); records.append(rec); lock.unlock()
-        writeAll(fd, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        var buf = [UInt8](repeating: 0, count: 1024); let n = Darwin.read(fd, &buf, buf.count)
-        if n > 0 { writeAll(fd, Array("echo:".utf8) + buf[0..<n]) }
-    }
-    private func readExact(_ fd: Int32, count: Int) -> [UInt8]? {
-        var out = [UInt8](repeating: 0, count: count), offset = 0
-        while offset < count { let n = out.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!.advanced(by: offset), count - offset) }; if n <= 0 { return nil }; offset += n }
-        return out
-    }
-    private func writeAll(_ fd: Int32, _ bytes: [UInt8]) {
-        var offset = 0
-        while offset < bytes.count { let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), bytes.count - offset) }; if n <= 0 { break }; offset += n }
-    }
-}
-private func connectLoopback(port: UInt16) throws -> Int32 {
-    let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { throw POSIXError(.EIO) }
-    var tv = timeval(tv_sec: 5, tv_usec: 0)
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-    var addr = sockaddr_in(); addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET); addr.sin_port = port.bigEndian; addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-    guard rc == 0 else { Darwin.close(fd); throw POSIXError(.ECONNREFUSED) }
-    return fd
-}
-private func sendConnectOnly(port: UInt16, request: String) throws -> String {
-    let fd = try connectLoopback(port: port); defer { Darwin.close(fd) }
-    let reqBytes = Array(request.utf8); _ = reqBytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, reqBytes.count) }
-    var buf = [UInt8](repeating: 0, count: 1024); let n = Darwin.read(fd, &buf, buf.count)
-    return n > 0 ? String(decoding: buf[0..<n], as: UTF8.self) : ""
-}
-private func sendConnectAndPayload(port: UInt16, request: String, payload: String) throws -> (header: String, body: String) {
-    let fd = try connectLoopback(port: port); defer { Darwin.close(fd) }
-    let reqBytes = Array(request.utf8); _ = reqBytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, reqBytes.count) }
-    var headBuf = Data(), byte = [UInt8](repeating: 0, count: 1); let sep = Data("\r\n\r\n".utf8)
-    while headBuf.range(of: sep) == nil { let n = Darwin.read(fd, &byte, 1); if n <= 0 { break }; headBuf.append(byte[0]) }
-    let payloadBytes = Array(payload.utf8); _ = payloadBytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, payloadBytes.count) }
-    var bodyBuf = [UInt8](repeating: 0, count: 1024); let n = Darwin.read(fd, &bodyBuf, bodyBuf.count)
-    return (String(decoding: headBuf, as: UTF8.self), n > 0 ? String(decoding: bodyBuf[0..<n], as: UTF8.self) : "")
 }

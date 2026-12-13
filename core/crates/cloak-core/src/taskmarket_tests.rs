@@ -718,28 +718,20 @@ async fn wave2_clean_room_compiler_drift_guarded_reintegration_and_private_holdo
     let solver_path = repo_dir.path().join("solver.py");
     std::fs::write(&solver_path, "def run_helios(x):\n    return ProjectHeliosCore(x)\n").unwrap();
     let worker_code = "def run_kernel(x):\n    return KernelAlpha(x) * 2\n";
-    let deabs = ctrl.deabstract_submission(CleanRoomDeabstractInput {
-        clean_room_or_task_id: "task-live-99".into(),
-        task_id: Some("task-live-99".into()),
-        submission_id: None,
+    let mk_deabs = |tid: Option<String>| CleanRoomDeabstractInput {
+        clean_room_or_task_id: "task-live-99".into(), task_id: tid, submission_id: None,
         files: vec![CleanRoomFileSlice { file_name: "solver.py".into(), content: worker_code.into() }],
-        project_root: Some(repo_dir.path().to_string_lossy().into_owned()),
-        target_file_map: BTreeMap::new(),
-    }, false).unwrap();
-    assert!(deabs.files[0].deabstracted_content.contains("def run_helios(x):"));
-    assert!(deabs.files[0].deabstracted_content.contains("ProjectHeliosCore(x) * 2"));
-    assert!(deabs.total_restored >= 2);
+        project_root: Some(repo_dir.path().to_string_lossy().into_owned()), target_file_map: BTreeMap::new(),
+    };
+    let deabs = ctrl.deabstract_submission(mk_deabs(Some("task-live-99".into())), false).unwrap();
+    assert!(deabs.files[0].deabstracted_content.contains("def run_helios(x):") && deabs.files[0].deabstracted_content.contains("ProjectHeliosCore(x) * 2") && deabs.total_restored >= 2);
     // Original file MUST still be untouched before owner apply!
     assert_eq!(std::fs::read_to_string(&solver_path).unwrap(), "def run_helios(x):\n    return ProjectHeliosCore(x)\n");
     let sess_id = deabs.staged_session_id.clone().expect("staging session");
     let manifest_sha = deabs.staged_diff_manifest.as_ref().expect("manifest").manifest_sha256.clone();
 
     // Remote cloud caller MUST be rejected from projectRoot!
-    assert!(matches!(ctrl.deabstract_submission(CleanRoomDeabstractInput {
-        clean_room_or_task_id: "task-live-99".into(), task_id: None, submission_id: None,
-        files: vec![CleanRoomFileSlice { file_name: "solver.py".into(), content: worker_code.into() }],
-        project_root: Some(repo_dir.path().to_string_lossy().into_owned()), target_file_map: BTreeMap::new(),
-    }, true), Err(TaskmarketError::AuthorizationDenied(_))));
+    assert!(matches!(ctrl.deabstract_submission(mk_deabs(None), true), Err(TaskmarketError::AuthorizationDenied(_))));
 
     // Drift detection: modifying original file outside Cloak MUST abort apply with zero overwrite!
     std::fs::write(&solver_path, "# edited concurrently by developer\n").unwrap();
@@ -747,11 +739,7 @@ async fn wave2_clean_room_compiler_drift_guarded_reintegration_and_private_holdo
     assert_eq!(std::fs::read_to_string(&solver_path).unwrap(), "# edited concurrently by developer\n");
 
     // Re-stage cleanly and apply -> original file updated!
-    let deabs2 = ctrl.deabstract_submission(CleanRoomDeabstractInput {
-        clean_room_or_task_id: "task-live-99".into(), task_id: None, submission_id: None,
-        files: vec![CleanRoomFileSlice { file_name: "solver.py".into(), content: worker_code.into() }],
-        project_root: Some(repo_dir.path().to_string_lossy().into_owned()), target_file_map: BTreeMap::new(),
-    }, false).unwrap();
+    let deabs2 = ctrl.deabstract_submission(mk_deabs(None), false).unwrap();
     let outcome = ctrl.apply_clean_room_reintegration(
         deabs2.staged_session_id.as_deref().unwrap(),
         &deabs2.staged_diff_manifest.as_ref().unwrap().manifest_sha256,
@@ -770,160 +758,91 @@ fn wave3_lora_flywheel_compute_arbiter_economy_router_dead_ends_and_scout_alerts
     let fake_secret = format!("{}_{}", "sk_live", "0123456789abcdefghijklmno");
     for i in 1..=5 {
         ctrl.record_task_outcome(RecordOutcomeRequest {
-            task_id: format!("tm-sol-{i}"),
-            category: "solidity-audit".into(),
-            tags: vec!["solidity".into(), "reentrancy".into()],
-            model_id: "qwen3-14b-q4".into(),
-            adapter_id: None,
-            harness_id: Some("codex".into()),
-            accepted: true,
-            rating: 94,
-            net_reward_micro_usd: 15_000_000,
-            bonus_micro_usd: 0,
-            cloud_spend_micro_usd: 0,
-            fees_micro_usd: 50_000,
-            compute_secs: 240,
+            task_id: format!("tm-sol-{i}"), category: "solidity-audit".into(), tags: vec!["solidity".into(), "reentrancy".into()],
+            model_id: "qwen3-14b-q4".into(), adapter_id: None, harness_id: Some("codex".into()), accepted: true, rating: 94,
+            net_reward_micro_usd: 15_000_000, bonus_micro_usd: 0, cloud_spend_micro_usd: 0, fees_micro_usd: 50_000, compute_secs: 240,
             winning_notes: format!("Found reentrancy guard missing in withdraw #{i}; avoid key {fake_secret}"),
         }).unwrap();
     }
     let snap = ctrl.snapshot();
-    assert_eq!(snap.lora_candidates.len(), 1);
-    assert!(snap.lora_candidates[0].ready_to_train);
-    assert_eq!(snap.lora_candidates[0].accepted_count, 5);
+    assert!(snap.lora_candidates.len() == 1 && snap.lora_candidates[0].ready_to_train && snap.lora_candidates[0].accepted_count == 5);
 
     let prep = ctrl.prepare_lora_flywheel(tmp.path(), "solidity-audit", None, 4 * 1_073_741_824, 48 * 1_073_741_824, 0).unwrap();
-    assert_eq!(prep.dataset.row_count, 5);
-    let ds_path = prep.dataset.output_path.as_deref().expect("dataset path written");
-    let ds_text = std::fs::read_to_string(ds_path).unwrap();
+    assert!(prep.dataset.row_count == 5 && prep.ram_plan.fits);
+    let ds_text = std::fs::read_to_string(prep.dataset.output_path.as_deref().expect("dataset path written")).unwrap();
     assert!(!ds_text.contains(&fake_secret), "LoRA flywheel dataset MUST scrub secrets");
-    assert!(prep.ram_plan.fits);
 
+    let mk_promote = |adapter_id: &str, base_pass_pct, adapter_pass_pct, adapter_tps| PromoteAdapterRequest {
+        category: "solidity-audit".into(), base_model_id: "qwen3-14b-q4".into(), adapter_id: adapter_id.into(),
+        adapter_path: None, dataset_sha256: Some(prep.dataset.dataset_sha256.clone()),
+        base_pass_pct, adapter_pass_pct, base_tps: 30.0, adapter_tps,
+    };
     // Fail-closed regression gate: lower pass % MUST NOT promote!
-    let (bad_dec, bad_adp) = ctrl.promote_specialist_adapter(PromoteAdapterRequest {
-        category: "solidity-audit".into(),
-        base_model_id: "qwen3-14b-q4".into(),
-        adapter_id: "sol-lora-regressed".into(),
-        adapter_path: None,
-        dataset_sha256: Some(prep.dataset.dataset_sha256.clone()),
-        base_pass_pct: 80.0,
-        adapter_pass_pct: 72.0,
-        base_tps: 30.0,
-        adapter_tps: 29.0,
-    }).unwrap();
+    let (bad_dec, bad_adp) = ctrl.promote_specialist_adapter(mk_promote("sol-lora-regressed", 80.0, 72.0, 29.0)).unwrap();
     assert!(!bad_dec.promote_recommended && bad_adp.is_none());
-
     // Strong gain (+18%, 0.95x speed) promotes cleanly and overrides model recommendation!
-    let (good_dec, good_adp) = ctrl.promote_specialist_adapter(PromoteAdapterRequest {
-        category: "solidity-audit".into(),
-        base_model_id: "qwen3-14b-q4".into(),
-        adapter_id: "sol-lora-v1".into(),
-        adapter_path: None,
-        dataset_sha256: Some(prep.dataset.dataset_sha256.clone()),
-        base_pass_pct: 70.0,
-        adapter_pass_pct: 88.0,
-        base_tps: 30.0,
-        adapter_tps: 28.5,
-    }).unwrap();
+    let (good_dec, good_adp) = ctrl.promote_specialist_adapter(mk_promote("sol-lora-v1", 70.0, 88.0, 28.5)).unwrap();
     assert!(good_dec.promote_recommended && good_adp.is_some());
 
     let detail = parse_rich_task_detail(&json!({
         "id": "tm-sol-next", "title": "Audit ERC-4626 Vault", "category": "solidity-audit",
         "tags": ["solidity", "audit"], "description": "Check vault reentrancy and rounding."
     }), Utc::now());
-    let pin_store = crate::local_models_studio::PinnedArtifactStore::open(tmp.path());
-    let tm_dir = tmp.path().join("taskmarket");
+    let (pin_store, tm_dir) = (crate::local_models_studio::PinnedArtifactStore::open(tmp.path()), tmp.path().join("taskmarket"));
     let rec_pro = recommend_model_for_task_with_flywheel(&detail, 48, &["qwen3-14b-q4".into()], &pin_store, &tm_dir);
-    assert_eq!(rec_pro.model_id, "qwen3-14b-q4");
-    assert_eq!(rec_pro.adapter_id.as_deref(), Some("sol-lora-v1"));
-    assert!(rec_pro.rationale.contains("Promoted specialist LoRA"));
-
+    assert!(rec_pro.model_id == "qwen3-14b-q4" && rec_pro.adapter_id.as_deref() == Some("sol-lora-v1") && rec_pro.rationale.contains("Promoted specialist LoRA"));
     // Instant 1-click rollback restores non-adapter recommendation!
     assert!(ctrl.rollback_specialist_adapter("solidity-audit").unwrap());
-    let rec_after = recommend_model_for_task_with_flywheel(&detail, 48, &["qwen3-14b-q4".into()], &pin_store, &tm_dir);
-    assert!(rec_after.adapter_id.is_none());
+    assert!(recommend_model_for_task_with_flywheel(&detail, 48, &["qwen3-14b-q4".into()], &pin_store, &tm_dir).adapter_id.is_none());
 
     // 2. Pillar 3B — Unified 4-Tier Local Compute Arbiter
     let gib = 1_073_741_824u64;
     let base_arb = ComputeArbiterInput {
-        host_ram_bytes: 48 * gib,
-        free_ram_bytes: 24 * gib,
-        memory_pressure: crate::memory_governor::MemoryPressureLevel::Normal,
-        foreground_human_active: false,
-        active_coding_turns: 0,
-        active_paid_commitments: 0,
-        nearest_commitment_deadline_secs: None,
-        darkbloom_serving_active: true,
-        yukon_sprint_active: true,
-        on_ac_power: true,
-        thermal_nominal: true,
-        user_idle_secs: 300,
-        min_idle_secs_for_yield: 180,
-        metered_or_unknown_network: false,
-        disk_pressure_high: false,
-        requested_upload_cap_bps: None,
-        active_model_install: false,
+        host_ram_bytes: 48 * gib, free_ram_bytes: 24 * gib, memory_pressure: crate::memory_governor::MemoryPressureLevel::Normal,
+        foreground_human_active: false, active_coding_turns: 0, active_paid_commitments: 0, nearest_commitment_deadline_secs: None,
+        darkbloom_serving_active: true, yukon_sprint_active: true, on_ac_power: true, thermal_nominal: true,
+        user_idle_secs: 300, min_idle_secs_for_yield: 180, metered_or_unknown_network: false, disk_pressure_high: false,
+        requested_upload_cap_bps: None, active_model_install: false,
     };
     let fg = evaluate_compute_arbitration(&ComputeArbiterInput { foreground_human_active: true, user_idle_secs: 0, ..base_arb.clone() });
-    assert_eq!(fg.winning_tier, ComputeWorkloadTier::Tier0ForegroundHuman);
-    assert!(fg.pause_darkbloom && fg.pause_yukon && fg.allow_foreground_chat && !fg.allow_model_seeding && fg.recommended_upload_bps == 0);
-
+    assert!(fg.winning_tier == ComputeWorkloadTier::Tier0ForegroundHuman && fg.pause_darkbloom && fg.pause_yukon && fg.allow_foreground_chat && !fg.allow_model_seeding && fg.recommended_upload_bps == 0);
     let paid_urgent = evaluate_compute_arbitration(&ComputeArbiterInput { active_paid_commitments: 1, nearest_commitment_deadline_secs: Some(600), ..base_arb.clone() });
-    assert_eq!(paid_urgent.winning_tier, ComputeWorkloadTier::Tier1ActivePaidCommitment);
-    assert!(paid_urgent.pause_darkbloom && paid_urgent.pause_yukon && paid_urgent.allow_taskmarket_worker && !paid_urgent.allow_model_seeding);
-
+    assert!(paid_urgent.winning_tier == ComputeWorkloadTier::Tier1ActivePaidCommitment && paid_urgent.pause_darkbloom && paid_urgent.pause_yukon && paid_urgent.allow_taskmarket_worker && !paid_urgent.allow_model_seeding);
     let idle_ok = evaluate_compute_arbitration(&base_arb);
-    assert_eq!(idle_ok.winning_tier, ComputeWorkloadTier::Tier2IdleYield);
-    assert!(!idle_ok.pause_darkbloom && !idle_ok.pause_yukon && idle_ok.allow_model_seeding && idle_ok.recommended_upload_bps == DEFAULT_MODEL_SEEDING_UPLOAD_BPS);
-
-    // Tier 3 winning on battery MUST pause seeding (never infer seeding from Tier 3!).
+    assert!(idle_ok.winning_tier == ComputeWorkloadTier::Tier2IdleYield && !idle_ok.pause_darkbloom && !idle_ok.pause_yukon && idle_ok.allow_model_seeding && idle_ok.recommended_upload_bps == DEFAULT_MODEL_SEEDING_UPLOAD_BPS);
     let battery_t3 = evaluate_compute_arbitration(&ComputeArbiterInput { on_ac_power: false, ..base_arb.clone() });
-    assert_eq!(battery_t3.winning_tier, ComputeWorkloadTier::Tier3BackgroundMaintenance);
-    assert!(!battery_t3.allow_model_seeding && battery_t3.recommended_upload_bps == 0 && battery_t3.seeding_pause_reasons.iter().any(|r| r.contains("battery")));
-
+    assert!(battery_t3.winning_tier == ComputeWorkloadTier::Tier3BackgroundMaintenance && !battery_t3.allow_model_seeding && battery_t3.recommended_upload_bps == 0 && battery_t3.seeding_pause_reasons.iter().any(|r| r.contains("battery")));
     let metered = evaluate_compute_arbitration(&ComputeArbiterInput { metered_or_unknown_network: true, ..base_arb.clone() });
     assert!(!metered.allow_model_seeding && metered.seeding_pause_reasons.iter().any(|r| r.contains("metered")));
-
     let crit = evaluate_compute_arbitration(&ComputeArbiterInput { memory_pressure: crate::memory_governor::MemoryPressureLevel::Critical, ..base_arb });
     assert!(crit.pause_darkbloom && crit.pause_yukon && crit.evict_idle_heavy_models && crit.evict_idle_auxiliaries && !crit.allow_taskmarket_worker && !crit.allow_model_seeding && !crit.allow_model_transfer);
 
     // 3. Pillar 3B — `cloak-auto-economy` Difficulty-Aware Local-First Escalation
     assert!(is_economy_auto_model("cloak-auto-economy") && !is_economy_auto_model("gpt-4o"));
     let routine_body = br#"{"model":"cloak-auto-economy","messages":[{"role":"user","content":"Format this CSV header and fix typo"}]}"#;
-    let d_local = classify_economy_turn(&extract_economy_route_input(routine_body, SecurityProfile::PrivateCloud, false, false, true, true, Some(16_384), true, true, 0, true));
-    assert_eq!(d_local.decision, EconomyDecisionKind::LocalZeroCost);
-    assert!(d_local.prefer_local_first);
-
-    // Complex turn escalates to Private Cloud
     let hard_body = br#"{"model":"cloak-auto-economy","messages":[{"role":"user","content":"Design a multi-file distributed consensus formal proof and security audit for race condition"}]}"#;
-    let d_hard = classify_economy_turn(&extract_economy_route_input(hard_body, SecurityProfile::PrivateCloud, false, false, true, true, Some(16_384), true, true, 1, true));
-    assert_eq!(d_hard.decision, EconomyDecisionKind::EscalatePrivateCloud);
-    assert!(!d_hard.prefer_local_first);
-
-    // Hard privacy & Margin Guard fail-closed checks: NEVER escalate under LocalOnly, offline_enforced, or exhausted Margin Guard!
-    let d_local_only = classify_economy_turn(&extract_economy_route_input(hard_body, SecurityProfile::LocalOnly, false, false, true, true, Some(16_384), true, true, 2, true));
-    assert_eq!(d_local_only.decision, EconomyDecisionKind::LocalZeroCost);
-    let d_margin = classify_economy_turn(&extract_economy_route_input(hard_body, SecurityProfile::PrivateCloud, false, false, true, true, Some(16_384), true, true, 2, false));
-    assert_eq!(d_margin.decision, EconomyDecisionKind::LocalFallbackCloudBlocked);
+    let eco = |body: &[u8], prof, retries, margin| classify_economy_turn(&extract_economy_route_input(body, prof, false, false, true, true, Some(16_384), true, true, retries, margin));
+    let d_local = eco(routine_body, SecurityProfile::PrivateCloud, 0, true);
+    assert!(d_local.decision == EconomyDecisionKind::LocalZeroCost && d_local.prefer_local_first);
+    let d_hard = eco(hard_body, SecurityProfile::PrivateCloud, 1, true);
+    assert!(d_hard.decision == EconomyDecisionKind::EscalatePrivateCloud && !d_hard.prefer_local_first);
+    assert_eq!(eco(hard_body, SecurityProfile::LocalOnly, 2, true).decision, EconomyDecisionKind::LocalZeroCost);
+    assert_eq!(eco(hard_body, SecurityProfile::PrivateCloud, 2, false).decision, EconomyDecisionKind::LocalFallbackCloudBlocked);
 
     // 4. Pillar 3C — Cross-Harness Anti-Basin Dead-End Memory Bus + PLAYBOOK_HINTS.md auto-injection
     let de = ctrl.record_dead_end(RecordDeadEndInput {
-        scope: "solidity-audit".into(),
-        title: "Avoid unchecked abi.decode on dynamic arrays".into(),
+        scope: "solidity-audit".into(), title: "Avoid unchecked abi.decode on dynamic arrays".into(),
         attempted_approach: format!("Used unchecked abi.decode with {fake_secret}"),
         failure_symptom: "Reverts with Panic(0x41) on malformed calldata".into(),
         avoidance_rule: "Validate calldata bounds before decoding dynamic tuples.".into(),
-        tags: vec!["solidity".into(), "calldata".into()],
-        harness_id: Some("claude-code".into()),
-        model_id: Some("qwen3-14b-q4".into()),
+        tags: vec!["solidity".into(), "calldata".into()], harness_id: Some("claude-code".into()), model_id: Some("qwen3-14b-q4".into()),
     }, None).unwrap();
     assert!(!de.attempted_approach.contains(&fake_secret), "dead-end MUST scrub secrets");
     let mem = ctrl.search_playbooks_and_dead_ends(Some("solidity-audit"), Some("calldata"), &[], 5);
     assert!(!mem.winning_hints.is_empty() && mem.known_dead_ends.len() == 1);
-
     let ws = ctrl.create_isolated_workspace(&detail).unwrap();
     let hints_md = std::fs::read_to_string(ws.playbook_hints_path.expect("PLAYBOOK_HINTS.md written")).unwrap();
-    assert!(hints_md.contains("Known Dead-Ends to Avoid"));
-    assert!(hints_md.contains("Validate calldata bounds before decoding dynamic tuples."));
+    assert!(hints_md.contains("Known Dead-Ends to Avoid") && hints_md.contains("Validate calldata bounds before decoding dynamic tuples."));
 
     // 5. Pillar 3C — Zero-Trust Cloud Scout Alert verification & 15-minute dedupe + dismiss
     let (a1, fresh1) = record_verified_scout_alert(&tm_dir, &detail, "Cloud Hermes", "Matches promoted solidity LoRA", Some("qwen3-14b-q4 + sol-lora-v1")).unwrap();

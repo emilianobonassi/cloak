@@ -30,6 +30,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "${TARGET_TRIPLE}" in
+  x86_64-*)  ARCH="x64";   GO_ARCH="amd64" ;;
+  aarch64-*) ARCH="arm64"; GO_ARCH="arm64" ;;
+  *) echo "Unsupported target triple: ${TARGET_TRIPLE}" >&2; exit 1 ;;
+esac
+
 mkdir -p "${BIN_DIR}" "${TARGET_DIR}" "${CLOUD_BIN_DIR}"
 
 stage_bin() {
@@ -40,11 +46,23 @@ stage_bin() {
 }
 
 build_and_stage_rust() {
-  local manifest="$1" src="$2" dst="$3"; shift 3
+  local manifest="$1" rel_src="$2" dst="$3"; shift 3
+  local crate_dir bin_name src_path target_args=()
+  crate_dir="$(dirname -- "${REPO_ROOT}/${manifest}")"
+  bin_name="$(basename -- "${rel_src}")"
+  if [[ "${TARGET_TRIPLE}" != "${DEFAULT_TRIPLE}" ]]; then target_args=(--target "${TARGET_TRIPLE}"); fi
   if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    (cd "$(dirname -- "${REPO_ROOT}/${manifest}")" && cargo build --release "$@")
+    (cd "${crate_dir}" && cargo build --release "${target_args[@]}" "$@")
   fi
-  stage_bin "${REPO_ROOT}/${src}" "${dst}"
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    src_path="${CARGO_TARGET_DIR}/${TARGET_TRIPLE:+${TARGET_TRIPLE}/}release/${bin_name}"
+    [[ "${TARGET_TRIPLE}" == "${DEFAULT_TRIPLE}" ]] && src_path="${CARGO_TARGET_DIR}/release/${bin_name}"
+  elif [[ "${TARGET_TRIPLE}" != "${DEFAULT_TRIPLE}" ]]; then
+    src_path="${crate_dir}/target/${TARGET_TRIPLE}/release/${bin_name}"
+  else
+    src_path="${REPO_ROOT}/${rel_src}"
+  fi
+  stage_bin "${src_path}" "${dst}"
 }
 
 echo "Staging Regents Cloak Linux binaries (${TARGET_TRIPLE})..."
@@ -86,7 +104,9 @@ fi
 
 # Optional Firecracker VMM + guest kernel/initrd
 FIRECRACKER_PATH="${FIRECRACKER_PATH:-$(command -v firecracker 2>/dev/null || true)}"
-[[ -n "${FIRECRACKER_PATH}" && -f "${FIRECRACKER_PATH}" ]] && stage_bin "${FIRECRACKER_PATH}" "${CLOUD_BIN_DIR}/firecracker" || true
+if [[ -n "${FIRECRACKER_PATH}" && -f "${FIRECRACKER_PATH}" ]]; then
+  stage_bin "${FIRECRACKER_PATH}" "${CLOUD_BIN_DIR}/firecracker"
+fi
 GUEST_SRC="${REPO_ROOT}/guest/build/${GO_ARCH}"
 if [[ -f "${GUEST_SRC}/Image" && -f "${GUEST_SRC}/initrd.gz" ]]; then
   mkdir -p "${TARGET_DIR}/installer-guest"

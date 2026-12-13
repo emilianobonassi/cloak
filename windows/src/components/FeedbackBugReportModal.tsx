@@ -8,7 +8,6 @@ import { useKeyedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
 
 const MAX_IMAGES = 4, MAX_IMAGE_BYTES = 4 * 1024 * 1024, MAX_TOTAL_BYTES = 10 * 1024 * 1024, MAX_MESSAGE_CHARS = 8000, ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
-const openExt = (url: string) => { window.open(url, "_blank", "noopener,noreferrer"); };
 interface AttachedImage { id: string; name: string; size: number; dataUrl: string; isCurrentScreen?: boolean }
 const blobToDataUrl = (blob: Blob) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => (typeof r.result === "string" ? res(r.result) : rej(new Error("Could not encode image."))); r.onerror = () => rej(new Error("Could not read image.")); r.readAsDataURL(blob); });
 const XMark = () => <svg aria-hidden="true" viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-current"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg>;
@@ -109,7 +108,7 @@ export default function FeedbackBugReportModal({ open, version, currentScreenLab
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2 text-[12px] text-sec">
           <span className="inline-flex items-center gap-1.5"><Bug aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" />Cloak v{version} · Nothing leaves your device without your action.</span>
-          <a href={SUPPORT_URLS.x} onClick={(e) => { e.preventDefault(); openExt(SUPPORT_URLS.x); }} aria-label="Follow Regents on X (x.com/regents_sh)" title="Open x.com/regents_sh" className="inline-flex items-center gap-1.5 rounded-full border border-hairline px-2.5 py-1 text-[11.5px] font-medium text-ink hover:bg-hover transition-colors"><XMark /><span>@regents_sh</span></a>
+          <a href={SUPPORT_URLS.x} target="_blank" rel="noopener noreferrer" aria-label="Follow Regents on X (x.com/regents_sh)" title="Open x.com/regents_sh" className="inline-flex items-center gap-1.5 rounded-full border border-hairline px-2.5 py-1 text-[11.5px] font-medium text-ink hover:bg-hover transition-colors no-underline"><XMark /><span>@regents_sh</span></a>
         </div>
         <SubtlePanel className="rounded-[10px] p-3.5 space-y-2.5">
           <div className="flex items-center justify-between gap-2"><h3 className="text-[13px] font-semibold text-ink">Feedback</h3><span className={`text-[11px] tabular-nums ${totalBytes > MAX_TOTAL_BYTES ? "text-err" : "text-muted"}`}>{formatBytes(totalBytes)} / 10 MB ({attachments.length}/{MAX_IMAGES})</span></div>
@@ -121,7 +120,7 @@ export default function FeedbackBugReportModal({ open, version, currentScreenLab
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px]" disabled={busy || full} onClick={() => fileRef.current?.click()}><ImagePlus aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("files") ? "Reading…" : "Attach Images…"}</button>
             {trimmed && <CopyButton value={trimmed} label="Copy Text" onAnnounce={onAnnounce} announceMsg="Copied feedback text" className="cloak-btn-secondary text-[12px]" />}
-            <a href={mailtoUrl} onClick={(e) => { e.preventDefault(); openExt(mailtoUrl); }} className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px]"><Mail aria-hidden="true" className="h-3.5 w-3.5" />Email…</a>
+            <a href={mailtoUrl} target="_blank" rel="noopener noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px] no-underline"><Mail aria-hidden="true" className="h-3.5 w-3.5" />Email…</a>
             <button type="button" disabled={busy || (!trimmed && !attachments.length)} onClick={() => void send("feedback")} className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5 text-[12px] disabled:opacity-50"><Send aria-hidden="true" className="h-3.5 w-3.5" />{action.isBusy("feedback") ? "Sending…" : "Send"}</button>
           </div>
           {error && <AlertBanner tone="warn" role="alert" icon={<ShieldAlert aria-hidden="true" className="h-3.5 w-3.5" />} actions={error.toLowerCase().includes("detected possible secrets") ? <button type="button" disabled={busy} onClick={() => void scrub()} className="cloak-btn-secondary text-[11px] px-2 py-0.5">Scrub Secrets</button> : undefined}><p className="text-[11.5px] [overflow-wrap:anywhere]">{error}</p></AlertBanner>}
@@ -157,11 +156,11 @@ export default function FeedbackBugReportModal({ open, version, currentScreenLab
               <div className="flex flex-wrap items-center gap-1.5">
                 <CopyButton value={SUPPORT_URLS.patchbay} label="Copy URL" ariaLabel="Copy Patchbay board URL" onAnnounce={onAnnounce} announceMsg="Copied Patchbay board URL" className="cloak-btn-secondary text-[12px]" />
                 <CopyButton value={agentPrompt} label="Agent copy" onAnnounce={onAnnounce} announceMsg="Copied agent prompt for Patchbay" className="cloak-btn-secondary text-[12px]" />
-                <button type="button" onClick={() => openExt(SUPPORT_URLS.patchbay)} className="cloak-btn-primary inline-flex items-center gap-1 text-[12px]"><span>Open</span><ExternalLink aria-hidden="true" className="h-3 w-3" /></button>
+                <a href={SUPPORT_URLS.patchbay} target="_blank" rel="noopener noreferrer" className="cloak-btn-primary inline-flex items-center gap-1 text-[12px] no-underline"><span>Open</span><ExternalLink aria-hidden="true" className="h-3 w-3" /></a>
               </div>
           </div>
         </SubtlePanel>
-        <div className="flex items-center justify-between gap-2 pt-1 text-[11.5px] text-muted"><a href={SUPPORT_URLS.x} onClick={(e) => { e.preventDefault(); openExt(SUPPORT_URLS.x); }} className="inline-flex items-center gap-1.5 text-sec hover:text-ink transition-colors" aria-label="Open x.com/regents_sh"><XMark /><span>x.com/regents_sh</span></a><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={busy} onClick={onClose}><X aria-hidden="true" className="h-3.5 w-3.5" />Done</button></div>
+        <div className="flex items-center justify-between gap-2 pt-1 text-[11.5px] text-muted"><a href={SUPPORT_URLS.x} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sec hover:text-ink transition-colors no-underline" aria-label="Open x.com/regents_sh"><XMark /><span>x.com/regents_sh</span></a><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={busy} onClick={onClose}><X aria-hidden="true" className="h-3.5 w-3.5" />Done</button></div>
       </div>
     </Modal>
   );

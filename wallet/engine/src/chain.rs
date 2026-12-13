@@ -88,50 +88,46 @@ impl QuorumRpc {
     }
 
     pub async fn check_chain(&self, expected_chain_id: u64) -> Result<(), Failure> {
+        let mut set = tokio::task::JoinSet::new();
+        for p in &self.providers {
+            let p = p.clone();
+            set.spawn(async move { p.get_chain_id().await });
+        }
         let mut agreed = 0usize;
-        for provider in &self.providers {
-            match provider.get_chain_id().await {
-                Ok(actual) if actual == expected_chain_id => agreed += 1,
-                Ok(_) => {
-                    return Err(Failure::new(
-                        Code::WrongChain,
-                        "The network address belongs to a different chain.",
-                        "eth_chainId",
-                    ));
-                }
-                Err(_) if self.providers.len() == 1 => return Err(Failure::network("eth_chainId")),
-                Err(_) => {}
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(actual)) if actual == expected_chain_id => agreed += 1,
+                Ok(Ok(_)) => return Err(Failure::new(Code::WrongChain, "The network address belongs to a different chain.", "eth_chainId")),
+                _ if self.providers.len() == 1 => return Err(Failure::network("eth_chainId")),
+                _ => {}
             }
         }
         if agreed < if self.quorum_active() { 2 } else { 1 } {
-            return Err(Failure::new(
-                Code::Network,
-                "Could not reach enough RPC endpoints to agree on the network.",
-                "eth_chainId quorum",
-            ));
+            return Err(Failure::new(Code::Network, "Could not reach enough RPC endpoints to agree on the network.", "eth_chainId quorum"));
         }
         Ok(())
     }
 
     async fn collect_quorum<T, F, Fut>(&self, mut query: F) -> Vec<T>
     where
+        T: Send + 'static,
         F: FnMut(DynProvider) -> Fut,
-        Fut: std::future::Future<Output = Option<T>>,
+        Fut: std::future::Future<Output = Option<T>> + Send + 'static,
     {
+        let mut set = tokio::task::JoinSet::new();
+        for p in &self.providers { set.spawn(query(p.clone())); }
         let mut answers = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Some(val) = query(p.clone()).await {
-                answers.push(val);
-            }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(val)) = joined { answers.push(val); }
         }
         answers
     }
 
     async fn quorum_exact<T, F, Fut>(&self, single_place: &'static str, quorum_place: &'static str, mut query: F) -> Result<T, Failure>
     where
-        T: PartialEq + Clone,
+        T: PartialEq + Clone + Send + 'static,
         F: FnMut(DynProvider) -> Fut,
-        Fut: std::future::Future<Output = Option<T>>,
+        Fut: std::future::Future<Output = Option<T>> + Send + 'static,
     {
         if !self.quorum_active() {
             return query(self.primary().clone()).await.ok_or_else(|| Failure::network(single_place));

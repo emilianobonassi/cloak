@@ -6,8 +6,8 @@ mod support;
 
 use std::{
     fs,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    io::Write,
+    net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -33,8 +33,9 @@ use cloak_wallet::{
 };
 use serde_json::{Value, json};
 use support::{
-    Chain, ChmodGuard, Engine, Folder, THIRD, TestChain, amount, find_state2_file, private,
-    read_http_request, seed_zero_eth_shielded_wallet, spawn_canary_listener, write_http_json,
+    Chain, ChmodGuard, Engine, Folder, THIRD, TestChain, amount, find_state2_file,
+    forward_http_raw, private, read_http_request, seed_zero_eth_shielded_wallet,
+    spawn_canary_listener, write_http_json,
 };
 
 sol! {
@@ -54,15 +55,7 @@ struct ChaosRpcPolicy {
 }
 
 fn forward_json_rpc(target_port: u16, body: &[u8]) -> Option<Value> {
-    let mut upstream = TcpStream::connect(("127.0.0.1", target_port)).ok()?;
-    let forward = format!(
-        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    upstream.write_all(forward.as_bytes()).ok()?;
-    upstream.write_all(body).ok()?;
-    let mut reply = Vec::new();
-    upstream.read_to_end(&mut reply).ok()?;
+    let reply = forward_http_raw(target_port, "POST", "/", body)?;
     let pos = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
     serde_json::from_slice(&reply[pos + 4..]).ok()
 }
@@ -188,15 +181,7 @@ fn spawn_dropping_credit_proxy(real_ai_url: &str) -> String {
                 }
                 let mut parts = first_line.split_whitespace();
                 let (method, path) = (parts.next().unwrap_or("POST"), parts.next().unwrap_or("/"));
-                if let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port)) {
-                    let forward = format!(
-                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = upstream.write_all(forward.as_bytes());
-                    let _ = upstream.write_all(&body);
-                    let mut reply = Vec::new();
-                    let _ = upstream.read_to_end(&mut reply);
+                if let Some(reply) = forward_http_raw(target_port, method, path, &body) {
                     let _ = client.write_all(&reply);
                 }
             });

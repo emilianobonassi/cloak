@@ -108,48 +108,18 @@ struct WindowNavigationTests {
     }
     @Test("Window clamping prevents sidebars from squishing below legible floors")
     func windowMinSizeClampsSquishedFrames() {
-        let squishedMain = CloakWindowMinSize.clamp(
-            width: 180, height: 400,
-            minWidth: CloakWindowMinSize.mainWindowWidth,
-            minHeight: CloakWindowMinSize.mainWindowHeight
-        )
-        #expect(squishedMain.width == 860)
-        #expect(squishedMain.height == 540)
-        let normalMain = CloakWindowMinSize.clamp(
-            width: 1200, height: 780,
-            minWidth: CloakWindowMinSize.mainWindowWidth,
-            minHeight: CloakWindowMinSize.mainWindowHeight
-        )
-        #expect(normalMain.width == 1200)
-        #expect(normalMain.height == 780)
-        let squishedSettings = CloakWindowMinSize.clamp(
-            width: 240, height: 300,
-            minWidth: CloakWindowMinSize.settingsWidth,
-            minHeight: CloakWindowMinSize.settingsHeight
-        )
-        #expect(squishedSettings.width == 700)
-        #expect(squishedSettings.height == 480)
-        let squishedPopout = CloakWindowMinSize.clamp(
-            width: 200, height: 220,
-            minWidth: CloakWindowMinSize.popoutChatWidth,
-            minHeight: CloakWindowMinSize.popoutChatHeight
-        )
-        #expect(squishedPopout.width == 480)
-        #expect(squishedPopout.height == 460)
-        let squishedCredits = CloakWindowMinSize.clamp(
-            width: 120, height: 200,
-            minWidth: CloakWindowMinSize.creditsWidth,
-            minHeight: CloakWindowMinSize.creditsHeight
-        )
-        #expect(squishedCredits.width == 600)
-        #expect(squishedCredits.height == 520)
-        let squishedDarkbloom = CloakWindowMinSize.clamp(
-            width: 140, height: 180,
-            minWidth: CloakWindowMinSize.darkbloomWidth,
-            minHeight: CloakWindowMinSize.darkbloomHeight
-        )
-        #expect(squishedDarkbloom.width == 520)
-        #expect(squishedDarkbloom.height == 560)
+        let cases: [(Double, Double, Double, Double, Double, Double)] = [
+            (180, 400, CloakWindowMinSize.mainWindowWidth, CloakWindowMinSize.mainWindowHeight, 860, 540),
+            (1200, 780, CloakWindowMinSize.mainWindowWidth, CloakWindowMinSize.mainWindowHeight, 1200, 780),
+            (240, 300, CloakWindowMinSize.settingsWidth, CloakWindowMinSize.settingsHeight, 700, 480),
+            (200, 220, CloakWindowMinSize.popoutChatWidth, CloakWindowMinSize.popoutChatHeight, 480, 460),
+            (120, 200, CloakWindowMinSize.creditsWidth, CloakWindowMinSize.creditsHeight, 600, 520),
+            (140, 180, CloakWindowMinSize.darkbloomWidth, CloakWindowMinSize.darkbloomHeight, 520, 560),
+        ]
+        for (w, h, mw, mh, ew, eh) in cases {
+            let clamped = CloakWindowMinSize.clamp(width: w, height: h, minWidth: mw, minHeight: mh)
+            #expect(clamped.width == ew && clamped.height == eh)
+        }
     }
     @Test("Navigation return link, collapsible chat drawer, and single-conversation pop-out transitions")
     func navigationLifecycleTransitions() {
@@ -276,43 +246,23 @@ struct WindowNavigationTests {
         let sheetID = 42
         let parent = CloakModalDismissGuardState.Rect(x: 0, y: 0, width: 1080, height: 680)
         let sheet = CloakModalDismissGuardState.Rect(x: 160, y: 80, width: 760, height: 520)
-
-        // Idle outside click on parent backdrop dismisses the top sheet.
-        #expect(CloakModalDismissGuardState.evaluateOutsideClick(
-            clickX: 40, clickY: 300, topSheetFrame: sheet, clickedWindowFrame: parent,
-            isAncestorOfTopSheet: true, isEligibleSwiftUISheet: true,
-            hasInteractiveChildPopover: false, isTopLeftTrafficLight: false,
-            isEditingOrBusy: guardState.isEditingOrBusy(sheetID: sheetID)
-        ) == .dismissTopSheet)
-
-        // Clicking inside the sheet, on a child popover, on traffic lights, or on a non-ancestor is ignored.
-        #expect(CloakModalDismissGuardState.evaluateOutsideClick(
-            clickX: 400, clickY: 300, topSheetFrame: sheet, clickedWindowFrame: parent,
-            isAncestorOfTopSheet: true, isEligibleSwiftUISheet: true,
-            hasInteractiveChildPopover: false, isTopLeftTrafficLight: false, isEditingOrBusy: false
-        ) == .ignore)
-        #expect(CloakModalDismissGuardState.evaluateOutsideClick(
-            clickX: 40, clickY: 300, topSheetFrame: sheet, clickedWindowFrame: parent,
-            isAncestorOfTopSheet: true, isEligibleSwiftUISheet: true,
-            hasInteractiveChildPopover: true, isTopLeftTrafficLight: false, isEditingOrBusy: false
-        ) == .ignore)
-        #expect(CloakModalDismissGuardState.evaluateOutsideClick(
-            clickX: 20, clickY: 660, topSheetFrame: sheet, clickedWindowFrame: parent,
-            isAncestorOfTopSheet: true, isEligibleSwiftUISheet: true,
-            hasInteractiveChildPopover: false, isTopLeftTrafficLight: true, isEditingOrBusy: false
-        ) == .ignore)
-
+        func evalClick(_ x: Double, _ y: Double, popover: Bool = false, traffic: Bool = false, editing: Bool = false) -> ModalOutsideClickDecision {
+            CloakModalDismissGuardState.evaluateOutsideClick(
+                clickX: x, clickY: y, topSheetFrame: sheet, clickedWindowFrame: parent,
+                isAncestorOfTopSheet: true, isEligibleSwiftUISheet: true,
+                hasInteractiveChildPopover: popover, isTopLeftTrafficLight: traffic, isEditingOrBusy: editing)
+        }
+        // Idle outside click dismisses; inside sheet, child popover, or traffic lights are ignored.
+        #expect(evalClick(40, 300, editing: guardState.isEditingOrBusy(sheetID: sheetID)) == .dismissTopSheet)
+        #expect(evalClick(400, 300) == .ignore)
+        #expect(evalClick(40, 300, popover: true) == .ignore)
+        #expect(evalClick(20, 660, traffic: true) == .ignore)
         // Pre-filled baseline text does NOT block until actually edited; typing blocks; reverting unblocks.
         guardState.recordBaselineIfNeeded(sheetID: sheetID, controlID: 101, value: "https://openface.co")
         #expect(!guardState.isEditingOrBusy(sheetID: sheetID))
         guardState.updateTextValue(sheetID: sheetID, controlID: 101, value: "https://custom.mirror")
         #expect(guardState.isEditingOrBusy(sheetID: sheetID))
-        #expect(CloakModalDismissGuardState.evaluateOutsideClick(
-            clickX: 40, clickY: 300, topSheetFrame: sheet, clickedWindowFrame: parent,
-            isAncestorOfTopSheet: true, isEligibleSwiftUISheet: true,
-            hasInteractiveChildPopover: false, isTopLeftTrafficLight: false,
-            isEditingOrBusy: guardState.isEditingOrBusy(sheetID: sheetID)
-        ) == .blockedByEditing)
+        #expect(evalClick(40, 300, editing: guardState.isEditingOrBusy(sheetID: sheetID)) == .blockedByEditing)
         guardState.updateTextValue(sheetID: sheetID, controlID: 101, value: "https://openface.co")
         #expect(!guardState.isEditingOrBusy(sheetID: sheetID))
 

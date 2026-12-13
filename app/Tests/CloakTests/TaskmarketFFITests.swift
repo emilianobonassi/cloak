@@ -13,11 +13,7 @@ struct TaskmarketFFITests {
     private struct ArtifactDTO: Decodable { let artifactId, taskId, role, frozenSha256: String; let frozenKeccak256: String?; let checkReport: CheckReportDTO; let leakScan: LeakScanDTO }
     private struct OpDTO: Decodable { let opId, kind, phase: String; let approvedMaxMicroUsd, escrowMicroUsd, feeCeilingMicroUsd: UInt64 }
     private struct SnapshotDTO: Decodable { let config: ConfigDTO; let networkGate: GateDTO; let walletStatus: WalletStatusDTO?; let operations: [OpDTO]; let artifacts: [ArtifactDTO]; let hasLegalReceipt: Bool? }
-    private func makeTempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloak-tm-swift-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    private func makeTempDir() throws -> URL { try makeCloakTestTempDir("cloak-tm-swift") }
     @Test("Default Base mainnet URL alignment, Base Sepolia toggle (84532), Tempo Moderato (42431), and Unix Tor socket sync")
     func networkAlignmentAndUnixTorSocket() throws {
         let dir = try makeTempDir()

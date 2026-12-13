@@ -373,7 +373,11 @@ impl TorSocksResolver {
 }
 
 pub(crate) fn isolate_socks5_url(raw: &str) -> Result<String, String> {
-    let rest = raw.strip_prefix("socks5h://").or_else(|| raw.strip_prefix("socks5://")).ok_or_else(|| "Tor proxy URL must use socks5h://".to_string())?;
+    let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid Tor proxy URL: {e}"))?;
+    if !matches!(parsed.scheme(), "socks5h" | "socks5") { return Err("Tor proxy URL must use socks5h://".to_string()); }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "::1" | "[::1]" | "localhost") { return Err("Tor SOCKS5 proxy must be loopback-only".to_string()); }
+    let rest = raw.strip_prefix("socks5h://").or_else(|| raw.strip_prefix("socks5://")).unwrap();
     if rest.contains('@') { return Ok(format!("socks5h://{rest}")); }
     let mut cred = [0u8; 24];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut cred);

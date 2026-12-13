@@ -78,6 +78,7 @@ jobs:
             APPDIR="src-tauri/target/release/bundle/appimage/Regents Cloak.AppDir"
             cp -af src-tauri/target/cloud-binaries/. "${APPDIR}/usr/lib/Regents Cloak/binaries/"
             cp -af src-tauri/target/llama-runtime/. "${APPDIR}/usr/lib/Regents Cloak/llama-runtime/"
+            cp -af src-tauri/binaries/cloak-x86_64-unknown-linux-gnu "${APPDIR}/usr/bin/cloak"
             cp -af src-tauri/binaries/cloak-share-worker-x86_64-unknown-linux-gnu "${APPDIR}/usr/bin/cloak-share-worker"
             if [[ -f src-tauri/target/cloud-binaries/cloak-zcash-wallet ]]; then
               cmp -s src-tauri/target/cloud-binaries/cloak-zcash-wallet "${APPDIR}/usr/lib/Regents Cloak/binaries/cloak-zcash-wallet"

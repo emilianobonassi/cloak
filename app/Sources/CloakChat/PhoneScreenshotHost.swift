@@ -107,8 +107,6 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
         _ = try await command(GuardianSetCommand(guardianBundle: bundle))
     }
 
-    public func clearGuardianBundle() async throws { _ = try await command(["command": "vault-guardian-clear"]) }
-
     private static let concurrentCompanionOps: Set<String> = [
         "chat-turn", "chat-stream", "mesh-embeddings", "mesh-decisions", "mesh-systemone",
     ]

@@ -22,7 +22,7 @@ use cloak_lean_interop::{
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     lean_sphincs::{self, LeanSphincsPublicKey, LeanSphincsSignature, PUB_KEY_SIZE, SIG_SIZE},
@@ -88,13 +88,6 @@ impl SignatureScheme {
         Self::LeanSphincs {
             protocol_version: PINNED_LEAN_VM_PROTOCOL_VERSION,
             param_profile: LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10,
-        }
-    }
-
-    pub fn expected_signature_len(self) -> usize {
-        match self {
-            SignatureScheme::Secp256k1Ecdsa => 65,
-            SignatureScheme::LeanSphincs { .. } => LEAN_SPHINCS_SIGNATURE_LEN,
         }
     }
 }
@@ -468,7 +461,7 @@ impl AccountSigner for LeanSphincsAccountSigner {
 
 // MARK: - Encrypted CSW2 Disposable LeanSPHINCS Software Keystore (0o600, Zero Plaintext)
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SealedLeanSphincsRecord {
     pub protocol_version: u32,
@@ -478,6 +471,17 @@ pub struct SealedLeanSphincsRecord {
     pub authorized_pq_pubkey: PqPublicKey32,
     pub created_at_unix: i64,
 }
+
+impl std::fmt::Debug for SealedLeanSphincsRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedLeanSphincsRecord")
+            .field("protocol_version", &self.protocol_version).field("param_profile", &self.param_profile)
+            .field("sk_seed", &"[REDACTED]").field("predicted_routing_address", &self.predicted_routing_address)
+            .field("authorized_pq_pubkey", &self.authorized_pq_pubkey).field("created_at_unix", &self.created_at_unix)
+            .finish()
+    }
+}
+impl Drop for SealedLeanSphincsRecord { fn drop(&mut self) { self.sk_seed.zeroize(); } }
 
 pub struct LeanSphincsKeystore(csw2::SealedVaultFile);
 
@@ -1112,99 +1116,47 @@ mod tests {
     use super::*;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "cloak-pq-frames-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("cloak-pq-frames-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn capability_registry_blocks_native_frames_on_mainnet_base_sepolia_and_checks_protocol_version()
-    {
+    fn capability_registry_blocks_native_frames_on_mainnet_base_sepolia_and_checks_protocol_version() {
         let pq_scheme = SignatureScheme::pinned_lean_sphincs();
         for chain_id in [1u64, 8_453, 11_155_111] {
             for profile in [FramesProfile::DaisugiDemo, FramesProfile::Eip8141ProofFrame] {
-                let err = AccountCapabilityRegistry::validate_frames_activation(
-                    chain_id, profile, pq_scheme,
-                )
-                .unwrap_err();
-                assert_eq!(err.place, "frames profile_not_activated");
+                assert_eq!(AccountCapabilityRegistry::validate_frames_activation(chain_id, profile, pq_scheme).unwrap_err().place, "frames profile_not_activated");
             }
         }
-        assert!(
-            AccountCapabilityRegistry::validate_frames_activation(
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                pq_scheme
-            )
-            .is_ok()
-        );
-        let mismatch = AccountCapabilityRegistry::validate_frames_activation(
-            DAISUGI_DEVNET_CHAIN_ID,
-            FramesProfile::Eip8141ProofFrame,
-            pq_scheme,
-        )
-        .unwrap_err();
-        assert_eq!(mismatch.place, "frames profile_chain_mismatch");
-
-        let wrong_ver = AccountCapabilityRegistry::validate_frames_activation(
-            DAISUGI_DEVNET_CHAIN_ID,
-            FramesProfile::DaisugiDemo,
-            SignatureScheme::LeanSphincs {
-                protocol_version: PINNED_LEAN_VM_PROTOCOL_VERSION + 1,
-                param_profile: LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(wrong_ver.place, "pq signer protocol_mismatch");
+        assert!(AccountCapabilityRegistry::validate_frames_activation(DAISUGI_DEVNET_CHAIN_ID, FramesProfile::DaisugiDemo, pq_scheme).is_ok());
+        assert_eq!(AccountCapabilityRegistry::validate_frames_activation(DAISUGI_DEVNET_CHAIN_ID, FramesProfile::Eip8141ProofFrame, pq_scheme).unwrap_err().place, "frames profile_chain_mismatch");
+        let bad_ver = SignatureScheme::LeanSphincs { protocol_version: PINNED_LEAN_VM_PROTOCOL_VERSION + 1, param_profile: LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10 };
+        assert_eq!(AccountCapabilityRegistry::validate_frames_activation(DAISUGI_DEVNET_CHAIN_ID, FramesProfile::DaisugiDemo, bad_ver).unwrap_err().place, "pq signer protocol_mismatch");
     }
 
     #[test]
     fn eip8141_proof_frame_sighash_elides_proof_bytes_and_validates_constraints() {
-        let sender: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
-        let verifier: Address = DAISUGI_NATIVE_VERIFIER.parse().unwrap();
-        let recipient: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
-
+        let (sender, verifier, recipient): (Address, Address, Address) = (
+            "0x1111111111111111111111111111111111111111".parse().unwrap(),
+            DAISUGI_NATIVE_VERIFIER.parse().unwrap(),
+            "0x2222222222222222222222222222222222222222".parse().unwrap(),
+        );
         let mut proof_data_a = vec![0u8; 64 + LEAN_SPHINCS_SIGNATURE_LEN];
         proof_data_a[..32].fill(0xaa);
         proof_data_a[64..].fill(0x11);
         let mut proof_data_b = proof_data_a.clone();
         proof_data_b[64..].fill(0x22);
 
-        let make_tx = |proof_data: Vec<u8>, proof_flags: u8| Eip8141FrameTx {
-            chain_id: DAISUGI_DEVNET_CHAIN_ID,
-            nonce: 0,
-            sender,
+        let make_tx = |proof_data: Vec<u8>| Eip8141FrameTx {
+            chain_id: DAISUGI_DEVNET_CHAIN_ID, nonce: 0, sender, max_fee_per_gas: 2_000_000_000, max_priority_fee_per_gas: 100_000_000, blob_versioned_hashes: Vec::new(),
             frames: vec![
-                Eip8141Frame {
-                    mode: FrameMode::Proof,
-                    flags: proof_flags,
-                    target: verifier,
-                    limits: FrameGasLimits { execution: 500_000, state: 0 },
-                    value: U256::ZERO,
-                    data: proof_data,
-                },
-                Eip8141Frame {
-                    mode: FrameMode::Sender,
-                    flags: EIP8141_ATOMIC_BATCH_FLAG,
-                    target: recipient,
-                    limits: FrameGasLimits { execution: 21_000, state: 0 },
-                    value: U256::from(1_000_000u64),
-                    data: Vec::new(),
-                },
+                Eip8141Frame { mode: FrameMode::Proof, flags: 0, target: verifier, limits: FrameGasLimits { execution: 500_000, state: 0 }, value: U256::ZERO, data: proof_data },
+                Eip8141Frame { mode: FrameMode::Sender, flags: EIP8141_ATOMIC_BATCH_FLAG, target: recipient, limits: FrameGasLimits { execution: 21_000, state: 0 }, value: U256::from(1_000_000u64), data: Vec::new() },
             ],
-            max_fee_per_gas: 2_000_000_000,
-            max_priority_fee_per_gas: 100_000_000,
-            blob_versioned_hashes: Vec::new(),
         };
-
-        let tx_a = make_tx(proof_data_a, 0);
-        let tx_b = make_tx(proof_data_b, 0);
+        let (tx_a, tx_b) = (make_tx(proof_data_a), make_tx(proof_data_b));
         assert_eq!(tx_a.compute_sig_hash().unwrap(), tx_b.compute_sig_hash().unwrap());
         assert_ne!(tx_a.compute_tx_hash().unwrap(), tx_b.compute_tx_hash().unwrap());
         assert_eq!(tx_a.encode_eip2718().unwrap()[0], EIP8141_FRAME_TX_TYPE);
@@ -1213,30 +1165,17 @@ mod tests {
         bad_order.frames.swap(0, 1);
         assert_eq!(bad_order.validate_static().unwrap_err().place, "frames proof_not_leading");
 
-        let mut bad_commit = tx_a.clone();
+        let mut bad_commit = tx_a;
         bad_commit.frames[0].flags = EIP8141_PROOF_COMMIT_FLAG;
         assert_eq!(bad_commit.validate_static().unwrap_err().place, "frames proof_commit_zero_msg");
     }
 
     #[test]
     fn frame_receipt_interpreter_distinguishes_full_success_from_partial_revert() {
+        assert_eq!(interpret_frame_receipts(&[FrameReceiptStatus::Succeeded, FrameReceiptStatus::Succeeded]).unwrap(), FramesExecutionOutcome::AllSucceeded { frame_count: 2 });
         assert_eq!(
-            interpret_frame_receipts(&[FrameReceiptStatus::Succeeded, FrameReceiptStatus::Succeeded])
-                .unwrap(),
-            FramesExecutionOutcome::AllSucceeded { frame_count: 2 }
-        );
-        assert_eq!(
-            interpret_frame_receipts(&[
-                FrameReceiptStatus::Succeeded,
-                FrameReceiptStatus::Reverted,
-                FrameReceiptStatus::SkippedAtomicBatch,
-            ])
-            .unwrap(),
-            FramesExecutionOutcome::PartialRevert {
-                succeeded_indices: vec![0],
-                reverted_indices: vec![1],
-                skipped_indices: vec![2],
-            }
+            interpret_frame_receipts(&[FrameReceiptStatus::Succeeded, FrameReceiptStatus::Reverted, FrameReceiptStatus::SkippedAtomicBatch]).unwrap(),
+            FramesExecutionOutcome::PartialRevert { succeeded_indices: vec![0], reverted_indices: vec![1], skipped_indices: vec![2] },
         );
     }
 
@@ -1261,20 +1200,13 @@ mod tests {
     }
 
     #[test]
-    fn csw2_keystore_and_pq_journal_enforce_nonce_reservation_intent_pinning_and_tamper_detection()
-    {
-        let dir = temp_test_dir("csw2-journal");
-        let secret_key = [0x42u8; 32];
-
+    fn csw2_keystore_and_pq_journal_enforce_nonce_reservation_intent_pinning_and_tamper_detection() {
+        let (dir, secret_key) = (temp_test_dir("csw2-journal"), [0x42u8; 32]);
         let ks = LeanSphincsKeystore::new(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
-        let sk_seed = LeanSphincsKeystore::generate_sk_seed().unwrap();
         let rec = SealedLeanSphincsRecord {
-            protocol_version: PINNED_LEAN_VM_PROTOCOL_VERSION,
-            param_profile: LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10,
-            sk_seed: *sk_seed,
-            predicted_routing_address: "0x1111111111111111111111111111111111111111".to_owned(),
-            authorized_pq_pubkey: PqPublicKey32([0x77u8; 32]),
-            created_at_unix: 1_765_000_000,
+            protocol_version: PINNED_LEAN_VM_PROTOCOL_VERSION, param_profile: LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10,
+            sk_seed: *LeanSphincsKeystore::generate_sk_seed().unwrap(), predicted_routing_address: "0x1111111111111111111111111111111111111111".to_owned(),
+            authorized_pq_pubkey: PqPublicKey32([0x77u8; 32]), created_at_unix: 1_765_000_000,
         };
         ks.save(&rec).unwrap();
         assert_eq!(ks.load().unwrap().unwrap(), rec);
@@ -1284,145 +1216,64 @@ mod tests {
         assert_eq!(ks.save(&bad_rec).unwrap_err().place, "pq signer protocol_mismatch");
 
         let mut journal = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
-        reserve_daisugi(
-            &mut journal,
-            "pq-op-1",
-            &rec.predicted_routing_address,
-            0,
-            "intent-sha-aaa",
-            1_765_000_000,
-        )
-        .unwrap();
-
-        let dup_err = reserve_daisugi(
-            &mut journal,
-            "pq-op-2",
-            &rec.predicted_routing_address,
-            0,
-            "intent-sha-bbb",
-            1_765_000_001,
-        )
-        .unwrap_err();
-        assert_eq!(dup_err.place, "pq journal nonce_reserved");
-
-        let drift_err = journal
-            .record_attempt("pq-op-1", "intent-sha-TAMPERED", "0xdead")
-            .unwrap_err();
-        assert_eq!(drift_err.place, "pq journal intent_changed_review_required");
-
+        reserve_daisugi(&mut journal, "pq-op-1", &rec.predicted_routing_address, 0, "intent-sha-aaa", 1_765_000_000).unwrap();
+        assert_eq!(reserve_daisugi(&mut journal, "pq-op-2", &rec.predicted_routing_address, 0, "intent-sha-bbb", 1_765_000_001).unwrap_err().place, "pq journal nonce_reserved");
+        assert_eq!(journal.record_attempt("pq-op-1", "intent-sha-TAMPERED", "0xdead").unwrap_err().place, "pq journal intent_changed_review_required");
         journal.record_attempt("pq-op-1", "intent-sha-aaa", "0xabc123").unwrap();
         drop(journal);
 
         let mut journal2 = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
         let recovered = journal2.get("pq-op-1").unwrap();
-        assert_eq!(recovered.status, PqJournalEntryStatus::Submitted);
-        assert_eq!(recovered.tx_hash.as_deref(), Some("0xabc123"));
-
-        let final_status = journal2
-            .reconcile_outcome(
-                "pq-op-1",
-                &FramesExecutionOutcome::PartialRevert {
-                    succeeded_indices: vec![0],
-                    reverted_indices: vec![1],
-                    skipped_indices: vec![],
-                },
-            )
-            .unwrap();
-        assert_eq!(final_status, PqJournalEntryStatus::ConfirmedPartialRevert);
+        assert_eq!((recovered.status, recovered.tx_hash.as_deref()), (PqJournalEntryStatus::Submitted, Some("0xabc123")));
+        let partial = FramesExecutionOutcome::PartialRevert { succeeded_indices: vec![0], reverted_indices: vec![1], skipped_indices: vec![] };
+        assert_eq!(journal2.reconcile_outcome("pq-op-1", &partial).unwrap(), PqJournalEntryStatus::ConfirmedPartialRevert);
 
         let jpath = journal2.path().to_path_buf();
         let mut raw = fs::read(&jpath).unwrap();
         *raw.last_mut().unwrap() ^= 0xff;
         fs::write(&jpath, raw).unwrap();
-        let tamper_err = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key)
-            .err()
-            .expect("tampered CSW2 journal must fail closed");
+        let tamper_err = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).err().expect("tampered CSW2 journal must fail closed");
         assert!(matches!(tamper_err.code, Code::StateUnreadable));
-
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn account_signer_ecdsa_roundtrip_and_scheme_mismatch_fail_closed() {
-        let pk: PrivateKeySigner =
-            "0x6677889900112233445566778899001122334455667788990011223344556677"
-                .parse()
-                .unwrap();
-        let signer = EcdsaAccountSigner::new(pk);
-        let digest = [0xab_u8; 32];
+        let pk: PrivateKeySigner = "0x6677889900112233445566778899001122334455667788990011223344556677".parse().unwrap();
+        let (signer, digest) = (EcdsaAccountSigner::new(pk), [0xab_u8; 32]);
         let tagged = signer.sign_digest(&digest, &SignatureScheme::Secp256k1Ecdsa).unwrap();
-        assert_eq!(tagged.signature_bytes.len(), 65);
-        assert!(signer.verify_digest(&digest, &tagged).unwrap());
-
+        assert!(tagged.signature_bytes.len() == 65 && signer.verify_digest(&digest, &tagged).unwrap());
         let mut wrong_digest = digest;
         wrong_digest[0] ^= 0xff;
         assert!(!signer.verify_digest(&wrong_digest, &tagged).unwrap());
-
-        let mismatch = signer
-            .sign_digest(&digest, &SignatureScheme::pinned_lean_sphincs())
-            .unwrap_err();
-        assert_eq!(mismatch.place, "pq signer protocol_mismatch");
+        assert_eq!(signer.sign_digest(&digest, &SignatureScheme::pinned_lean_sphincs()).unwrap_err().place, "pq signer protocol_mismatch");
     }
 
     #[test]
     fn csw2_pq_journal_abort_rejected_releases_reserved_nonce_and_survives_restart() {
-        let dir = temp_test_dir("csw2-abort");
-        let secret_key = [0x99u8; 32];
-        let routing = "0x3333333333333333333333333333333333333333";
-
+        let (dir, secret_key, routing) = (temp_test_dir("csw2-abort"), [0x99u8; 32], "0x3333333333333333333333333333333333333333");
         let mut journal = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
-        reserve_daisugi(&mut journal, "pq-abort-1", routing, 7, "intent-sha-1", 1_765_000_100)
-            .unwrap();
+        reserve_daisugi(&mut journal, "pq-abort-1", routing, 7, "intent-sha-1", 1_765_000_100).unwrap();
         journal.abort_rejected("pq-abort-1").unwrap();
         assert_eq!(journal.get("pq-abort-1").unwrap().status, PqJournalEntryStatus::Aborted);
         drop(journal);
 
         let mut reopened = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
         assert_eq!(reopened.get("pq-abort-1").unwrap().status, PqJournalEntryStatus::Aborted);
-        reserve_daisugi(&mut reopened, "pq-abort-2", routing, 7, "intent-sha-2", 1_765_000_101)
-            .unwrap();
+        reserve_daisugi(&mut reopened, "pq-abort-2", routing, 7, "intent-sha-2", 1_765_000_101).unwrap();
         assert_eq!(reopened.get("pq-abort-2").unwrap().status, PqJournalEntryStatus::Reserved);
+        assert_eq!(reserve_daisugi(&mut reopened, "pq-abort-2", routing, 8, "intent-sha-3", 1_765_000_102).unwrap_err().place, "pq journal duplicate_op_id");
 
-        // Strict state-machine transition guards:
-        // 1) Duplicate active op_id cannot overwrite an existing entry.
-        let dup_id_err =
-            reserve_daisugi(&mut reopened, "pq-abort-2", routing, 8, "intent-sha-3", 1_765_000_102)
-                .unwrap_err();
-        assert_eq!(dup_id_err.place, "pq journal duplicate_op_id");
+        let ok1 = FramesExecutionOutcome::AllSucceeded { frame_count: 1 };
+        assert_eq!(reopened.reconcile_outcome("pq-abort-2", &ok1).unwrap_err().place, "pq journal invalid_transition");
+        assert_eq!(reopened.record_attempt("pq-abort-1", "intent-sha-1", "0x1").unwrap_err().place, "pq journal invalid_transition");
+        assert_eq!(reopened.reconcile_outcome("pq-abort-1", &ok1).unwrap_err().place, "pq journal invalid_transition");
 
-        // 2) Cannot reconcile a Reserved entry before submission.
-        let rec_reserved = reopened
-            .reconcile_outcome("pq-abort-2", &FramesExecutionOutcome::AllSucceeded { frame_count: 1 })
-            .unwrap_err();
-        assert_eq!(rec_reserved.place, "pq journal invalid_transition");
-
-        // 3) Cannot record_attempt or reconcile an Aborted entry.
-        let att_aborted = reopened.record_attempt("pq-abort-1", "intent-sha-1", "0x1").unwrap_err();
-        assert_eq!(att_aborted.place, "pq journal invalid_transition");
-        let rec_aborted = reopened
-            .reconcile_outcome("pq-abort-1", &FramesExecutionOutcome::AllSucceeded { frame_count: 1 })
-            .unwrap_err();
-        assert_eq!(rec_aborted.place, "pq journal invalid_transition");
-
-        // 4) Cannot overwrite a Confirmed entry via record_attempt or reconcile_outcome.
         reopened.record_attempt("pq-abort-2", "intent-sha-2", "0x2").unwrap();
-        reopened
-            .reconcile_outcome("pq-abort-2", &FramesExecutionOutcome::AllSucceeded { frame_count: 1 })
-            .unwrap();
-        assert_eq!(
-            reopened.record_attempt("pq-abort-2", "intent-sha-2", "0x3").unwrap_err().place,
-            "pq journal invalid_transition"
-        );
-        assert_eq!(
-            reopened
-                .reconcile_outcome(
-                    "pq-abort-2",
-                    &FramesExecutionOutcome::AllFailed { reverted_indices: vec![0], skipped_indices: vec![] },
-                )
-                .unwrap_err()
-                .place,
-            "pq journal invalid_transition"
-        );
+        reopened.reconcile_outcome("pq-abort-2", &ok1).unwrap();
+        assert_eq!(reopened.record_attempt("pq-abort-2", "intent-sha-2", "0x3").unwrap_err().place, "pq journal invalid_transition");
+        let fail = FramesExecutionOutcome::AllFailed { reverted_indices: vec![0], skipped_indices: vec![] };
+        assert_eq!(reopened.reconcile_outcome("pq-abort-2", &fail).unwrap_err().place, "pq journal invalid_transition");
         let _ = fs::remove_dir_all(dir);
     }
 }

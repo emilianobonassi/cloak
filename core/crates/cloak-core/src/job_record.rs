@@ -318,13 +318,10 @@ fn load_or_make_key(data_dir: &Path) -> Result<Ed25519KeyPair, JobRecordError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust_bundle::sha256_hex;
     use serde_json::json;
 
     const MANIFEST: &[u8] = br#"{"release":"0.0.0","pins":[{"part":"kernel","path":"vm/kernel","sha256":"aa11"},{"part":"initrd","path":"vm/initrd","sha256":"bb22"}]}"#;
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        hex::encode(Sha256::digest(bytes))
-    }
 
     fn record(environment: &[(&str, &str)]) -> JobRecord {
         JobRecord {

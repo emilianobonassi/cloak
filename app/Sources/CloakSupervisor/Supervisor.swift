@@ -52,10 +52,6 @@ public final class Supervisor {
         return env
     }
 
-    private nonisolated static func applyLlamaMetalEnvironment() {
-        for (k, v) in llamaMetalEnvironment() { setenv(k, v, 1) }
-    }
-
     @discardableResult
     public func shredEncryptedKVCache(force: Bool = false) -> Int {
         guard force || !persistEncryptedKVCache() else { return 0 }
@@ -98,7 +94,7 @@ public final class Supervisor {
         var environment: [String: String] = [:]
     }
     private struct Local { let model: String; let lora: String?; let relay: Relay; let ending: Ending; let follower: Task<Void, Never> }
-    private final class Ending: Sendable {
+    internal final class Ending: Sendable {
         private let reason = Mutex<AnswerStop?>(nil)
         func record(_ stop: AnswerStop) { reason.withLock { $0 = $0 ?? stop } }
         var recorded: AnswerStop? { reason.withLock { $0 } }
@@ -176,7 +172,6 @@ public final class Supervisor {
 
     public func quit(then done: @escaping () -> Void) { quitting = done; send(.quit) }
     public func settled() async -> Phase { for await phase in Observations({ self.phase }) where phase.isSettled { return phase }; return phase }
-    public var coverChanged: Bool { phase == .running && cover.map { $0 != wantsCover() } == true }
 
     public func syncCover() {
         guard phase == .running, let socket = torSocket else { coverTraffic.stop(); cover = nil; return }
@@ -265,11 +260,11 @@ public final class Supervisor {
         }
     }
 
-    private static func reply(of answer: Data?, cancelled: Bool, ending: Ending?) throws(AnswerStop) -> LocalAnswer {
+    internal static func reply(of answer: Data?, cancelled: Bool, ending: Ending?) throws(AnswerStop) -> LocalAnswer {
         if let answer, answer.prefix(2) == Data([0, 200]), let reply = LocalLlama.answer(answer.dropFirst(2)) { return reply }
         if cancelled { throw .stopped }
         if let stop = ending?.recorded { throw stop }
-        guard let answer else { throw ending == nil ? .interrupted : .failed(.workerStopped) }
+        guard let answer, answer.count >= 2 else { throw ending == nil ? .interrupted : .failed(.workerStopped) }
         switch UInt16(answer[answer.startIndex]) << 8 | UInt16(answer[answer.startIndex + 1]) {
         case LocalLlama.tooLongStatus: throw .tooLong
         case LocalLlama.thinkingLimitStatus: throw .thinkingLimit
@@ -290,11 +285,11 @@ public final class Supervisor {
                     checks.append((Finding(name: "adapter", passed: ok, detail: d), ok ? nil : Failure(.modelMissing, d)))
                 }
                 for case (_, let failure?) in checks { throw failure }
-                let executable: URL; var args = ["--name", model.name, "--dir", layout.model(model).path]
+                let executable: URL; var args = ["--name", model.name, "--dir", layout.model(model).path]; var env: [String: String]?
                 switch model.engine {
                 case .llama:
                     try await Self.placePins([(.worker, layout.worker, 0o755)], missingMessage: "worker: not pinned in manifest", manifest: manifest, layout: layout)
-                    Self.applyLlamaMetalEnvironment()
+                    env = Self.llamaMetalEnvironment()
                     executable = layout.worker; if let lora { args += ["--lora", layout.adapterFile(lora).path] }
                 case .vmlx:
                     try await runtimePacks.ensureInstalled(.vmlx)
@@ -305,7 +300,7 @@ public final class Supervisor {
                     executable = layout.nanoWorker
                 }
                 try Task.checkCancellation()
-                do { return try await WorkerChannel.start(executable: executable, arguments: args) }
+                do { return try await WorkerChannel.start(executable: executable, arguments: args, environment: env) }
                 catch is CancellationError { throw CancellationError() } catch { throw Self.cannotStart(error) }
             } catch let failure as Failure {
                 logger.error("Local Llama: \(failure.reason.rawValue, privacy: .public): \(failure.detail, privacy: .public)")
@@ -429,8 +424,7 @@ public final class Supervisor {
 
             startStep = .rewriter
             let start: @Sendable () async throws -> WorkerChannel = { [executable = layout.worker, args = ["--name", manifest.model, "--dir", layout.model(manifest.rewordingModel).path]] in
-                Self.applyLlamaMetalEnvironment()
-                return try await WorkerChannel.start(executable: executable, arguments: args)
+                return try await WorkerChannel.start(executable: executable, arguments: args, environment: Self.llamaMetalEnvironment())
             }
             let worker: WorkerChannel
             do { worker = try await start() } catch { throw Self.cannotStart(error) }

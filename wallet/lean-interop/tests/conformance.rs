@@ -10,7 +10,9 @@ use cloak_lean_interop::{
     traits::{ProofProvider, WitnessClassification},
 };
 #[cfg(any(feature = "leanvm-native", feature = "leanpcs-whir"))]
-use cloak_lean_interop::{EvidenceLevel, spec_profile::HidingMode};
+use cloak_lean_interop::EvidenceLevel;
+#[cfg(feature = "leanpcs-whir")]
+use cloak_lean_interop::spec_profile::HidingMode;
 #[cfg(feature = "leanvm-native")]
 use cloak_lean_interop::{
     CryptoPosture,
@@ -132,138 +134,48 @@ fn hostile_single_field_mutations_all_fail_closed() {
         .verify_envelope(&base_env, Some(&clear_sign), &[&witness])
         .expect("baseline valid envelope must pass");
 
-    // 1. Mutated chain_id
-    let mut e = base_env.clone();
-    e.tx.chain_id += 1;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
+    let mutate_env = |mutate: fn(&mut DependencyEnvelope)| {
+        let mut e = base_env.clone();
+        mutate(&mut e);
+        verifier.verify_envelope(&e, Some(&clear_sign), &[])
+    };
 
-    // 2. Mutated nonce_seq
-    let mut e = base_env.clone();
-    e.tx.nonce_seq += 1;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
+    // 1-8, 11-14: Single-field & dependency mutations all fail closed.
+    type EnvMut = (&'static str, fn(&mut DependencyEnvelope));
+    let generic_mutations: [EnvMut; 12] = [
+        ("chain_id", |e| e.tx.chain_id += 1),
+        ("nonce_seq", |e| e.tx.nonce_seq += 1),
+        ("nonce_key", |e| e.tx.nonce_key[0] ^= 0xff),
+        ("recipient", |e| e.tx.recipient[19] ^= 0x01),
+        ("value_wei", |e| e.tx.value_wei = "2000000000000000".to_string()),
+        ("calldata", |e| e.tx.calldata[0] ^= 0x80),
+        ("max_fee_per_gas", |e| e.tx.max_fee_per_gas += 1),
+        ("frame_order", |e| e.tx.frame_order.swap(0, 1)),
+        ("pcs_eval_point", |e| e.lean_pcs_frames[0].pcs_claims[0].eval_point[0][0] ^= 0x01),
+        ("pcs_claimed_value", |e| e.lean_pcs_frames[0].pcs_claims[0].claimed_value[0] ^= 0x01),
+        ("vk_hash", |e| e.dependencies[0].verification_key_hash[0] ^= 0x01),
+        ("dup_dep", |e| e.dependencies.push(e.dependencies[0].clone())),
+    ];
+    for (name, m) in generic_mutations {
+        assert!(mutate_env(m).is_err(), "mutation {name} must fail closed");
+    }
 
-    // 3. Mutated EIP-8250 nonce_key
-    let mut e = base_env.clone();
-    e.tx.nonce_key[0] ^= 0xff;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 4. Mutated recipient
-    let mut e = base_env.clone();
-    e.tx.recipient[19] ^= 0x01;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 5. Mutated value_wei (amount)
-    let mut e = base_env.clone();
-    e.tx.value_wei = "2000000000000000".to_string();
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 6. Mutated calldata
-    let mut e = base_env.clone();
-    e.tx.calldata[0] ^= 0x80;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 7. Mutated max_fee_per_gas
-    let mut e = base_env.clone();
-    e.tx.max_fee_per_gas += 1;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 8. Reordered EIP-8141 frames
-    let mut e = base_env.clone();
-    e.tx.frame_order.swap(0, 1);
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 9. Mutated verifier_id in spec
-    let mut e = base_env.clone();
-    e.spec.verifier_id_hex = Some("0x0000000000000000000000000000000000009999".to_string());
+    // 9, 10, 15, 18: Typed error-variant mutations.
     assert!(matches!(
-        verifier.verify_envelope(&e, Some(&clear_sign), &[]),
+        mutate_env(|e| e.spec.verifier_id_hex = Some("0x0000000000000000000000000000000000009999".to_string())),
         Err(InteropError::SpecMismatch { .. })
     ));
-
-    // 10. Truncated PCS commitment (commitment malleability attack)
-    let mut e = base_env.clone();
-    e.lean_pcs_frames[0].pcs_claims[0].commitment.truncate(16);
     assert!(matches!(
-        verifier.verify_envelope(&e, Some(&clear_sign), &[]),
+        mutate_env(|e| e.lean_pcs_frames[0].pcs_claims[0].commitment.truncate(16)),
         Err(InteropError::CommitmentMalleability(_))
     ));
-
-    // 11. Perturbed PCS evaluation point
-    let mut e = base_env.clone();
-    e.lean_pcs_frames[0].pcs_claims[0].eval_point[0][0] ^= 0x01;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 12. Perturbed PCS claimed value
-    let mut e = base_env.clone();
-    e.lean_pcs_frames[0].pcs_claims[0].claimed_value[0] ^= 0x01;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 13. Mismatched vk_hash in EIP-8288 dependencies
-    let mut e = base_env.clone();
-    e.dependencies[0].verification_key_hash[0] ^= 0x01;
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 14. Duplicate dependency triple
-    let mut e = base_env.clone();
-    e.dependencies.push(e.dependencies[0].clone());
-    assert!(
-        verifier
-            .verify_envelope(&e, Some(&clear_sign), &[])
-            .is_err()
-    );
-
-    // 15. Statement limit overflow (> 4 in mode 0 wrapper)
-    let mut e = base_env.clone();
-    for _ in 0..4 {
-        e.lean_pcs_frames.push(base_env.lean_pcs_frames[0].clone());
-    }
     assert!(matches!(
-        verifier.verify_envelope(&e, Some(&clear_sign), &[]),
+        mutate_env(|e| { let f = e.lean_pcs_frames[0].clone(); for _ in 0..4 { e.lean_pcs_frames.push(f.clone()); } }),
         Err(InteropError::InvalidEnvelope(_))
+    ));
+    assert!(matches!(
+        mutate_env(|e| e.authorization_signature.clear()),
+        Err(InteropError::InvalidSignature(_))
     ));
 
     // 16. Unsalted witness hash leaked inside transcript/calldata
@@ -283,27 +195,13 @@ fn hostile_single_field_mutations_all_fail_closed() {
         Err(InteropError::ReviewMutationDetected(_))
     ));
 
-    // 18. Empty authorization_signature must fail closed (never skipped)
-    let mut e = base_env.clone();
-    e.authorization_signature.clear();
-    assert!(matches!(
-        verifier.verify_envelope(&e, Some(&clear_sign), &[]),
-        Err(InteropError::InvalidSignature(_))
-    ));
-
     // 19. ClearSigningRecord::bind must reject spoofed recipient_display or amount_decimal
     let mut spoofed_recipient = clear_sign.intent.clone();
     spoofed_recipient.recipient_display = "0x3333333333333333333333333333333333333333".to_string();
-    assert!(matches!(
-        ClearSigningRecord::bind(spoofed_recipient, &base_env),
-        Err(InteropError::ReviewMutationDetected(_))
-    ));
+    assert!(matches!(ClearSigningRecord::bind(spoofed_recipient, &base_env), Err(InteropError::ReviewMutationDetected(_))));
     let mut spoofed_amount = clear_sign.intent.clone();
     spoofed_amount.amount_decimal = "9.999".to_string();
-    assert!(matches!(
-        ClearSigningRecord::bind(spoofed_amount, &base_env),
-        Err(InteropError::ReviewMutationDetected(_))
-    ));
+    assert!(matches!(ClearSigningRecord::bind(spoofed_amount, &base_env), Err(InteropError::ReviewMutationDetected(_))));
 }
 
 #[cfg(feature = "leanvm-native")]
@@ -421,30 +319,23 @@ fn five_stage_aggregation_lifecycle_distinguishes_ack_verified_included_finalize
     assert_eq!(draft_ev.level(), EvidenceLevel::StructurallyValid);
     assert!(draft_ev.require(EvidenceLevel::SignatureVerified).is_err());
 
-    // Case A: Ack-only (builder aggregates later at block build time) -> SubmittedToAggregator
-    let ack_only = MockTransport {
-        ack: AggregatorAck {
-            receipt_id: "rcpt-001".to_string(),
-            profile_id: spec.profile_id.clone(),
-            spec_digest_hex: spec_hex.clone(),
-            deps_hash_hex: deps_hex.clone(),
-            returned_aggregate_hex: None,
-            covered_deps_hashes_hex: vec![],
-        },
+    let submit_ack = |receipt_id: &str, agg: Option<String>, covered: Vec<String>| {
+        let transport = MockTransport {
+            ack: AggregatorAck {
+                receipt_id: receipt_id.to_string(),
+                profile_id: spec.profile_id.clone(),
+                spec_digest_hex: spec_hex.clone(),
+                deps_hash_hex: deps_hex.clone(),
+                returned_aggregate_hex: agg,
+                covered_deps_hashes_hex: covered,
+            },
+        };
+        submit_with_sync_transport(&verifier, &env, Some(&clear_sign), &[&witness], "https://builder.local", &transport)
     };
-    let mut lc = submit_with_sync_transport(
-        &verifier,
-        &env,
-        Some(&clear_sign),
-        &[&witness],
-        "https://builder.local",
-        &ack_only,
-    )
-    .unwrap();
-    assert!(matches!(
-        lc.stage,
-        AggregationStage::SubmittedToAggregator { .. }
-    ));
+
+    // Case A: Ack-only (builder aggregates later at block build time) -> SubmittedToAggregator
+    let mut lc = submit_ack("rcpt-001", None, vec![]).unwrap();
+    assert!(matches!(lc.stage, AggregationStage::SubmittedToAggregator { .. }));
     assert_eq!(lc.evidence_level, EvidenceLevel::SignatureVerified);
     // Cannot jump straight to finalized before inclusion or include block 0 / empty tx hash
     assert!(lc.mark_finalized(12, 2).is_err());
@@ -455,40 +346,16 @@ fn five_stage_aggregation_lifecycle_distinguishes_ack_verified_included_finalize
     assert!(lc.mark_finalized(0, 0).is_err());
     assert!(lc.mark_finalized(1, 2).is_err());
     lc.mark_finalized(2, 2).unwrap();
-    assert!(matches!(
-        lc.stage,
-        AggregationStage::FinalizedUnderChainPolicy { .. }
-    ));
+    assert!(matches!(lc.stage, AggregationStage::FinalizedUnderChainPolicy { .. }));
     assert_eq!(lc.evidence_level, EvidenceLevel::Finalized);
     // Orthogonal property check: Inclusion/Finality MUST NOT imply ApplicationRelationVerified or AggregateVerified!
-    assert!(lc.satisfies(EvidenceLevel::SignatureVerified));
-    assert!(lc.satisfies(EvidenceLevel::Included));
-    assert!(lc.satisfies(EvidenceLevel::Finalized));
-    assert!(!lc.satisfies(EvidenceLevel::ApplicationRelationVerified));
-    assert!(!lc.satisfies(EvidenceLevel::AggregateVerified));
+    assert!(lc.satisfies(EvidenceLevel::SignatureVerified) && lc.satisfies(EvidenceLevel::Included) && lc.satisfies(EvidenceLevel::Finalized));
+    assert!(!lc.satisfies(EvidenceLevel::ApplicationRelationVerified) && !lc.satisfies(EvidenceLevel::AggregateVerified));
 
     // Case B: Legacy header-only fake aggregate MUST ALWAYS fail closed!
-    let fake_header_agg =
-        build_mock_aggregate_proof_hex(&spec, std::slice::from_ref(&deps_hex), b"header-only-fake");
-    let with_fake_agg = MockTransport {
-        ack: AggregatorAck {
-            receipt_id: "rcpt-fake-header".to_string(),
-            profile_id: spec.profile_id.clone(),
-            spec_digest_hex: spec_hex.clone(),
-            deps_hash_hex: deps_hex.clone(),
-            returned_aggregate_hex: Some(fake_header_agg),
-            covered_deps_hashes_hex: vec![deps_hex.clone()],
-        },
-    };
+    let fake_header_agg = build_mock_aggregate_proof_hex(&spec, std::slice::from_ref(&deps_hex), b"header-only-fake");
     assert!(matches!(
-        submit_with_sync_transport(
-            &verifier,
-            &env,
-            Some(&clear_sign),
-            &[&witness],
-            "https://builder.local",
-            &with_fake_agg,
-        ),
+        submit_ack("rcpt-fake-header", Some(fake_header_agg), vec![deps_hex.clone()]),
         Err(InteropError::AggregateVerificationFailed(_))
     ));
 
@@ -496,62 +363,17 @@ fn five_stage_aggregation_lifecycle_distinguishes_ack_verified_included_finalize
     // (NEVER promotes to ApplicationRelationVerified or AggregateVerified!).
     #[cfg(feature = "leanpcs-whir")]
     {
-        let valid_agg = cloak_lean_interop::aggregator::build_whir_aggregate_proof_hex(
-            &spec,
-            std::slice::from_ref(&deps_hex),
-            b"valid-whir-proof",
-        );
-        let with_agg = MockTransport {
-            ack: AggregatorAck {
-                receipt_id: "rcpt-002".to_string(),
-                profile_id: spec.profile_id.clone(),
-                spec_digest_hex: spec_hex.clone(),
-                deps_hash_hex: deps_hex.clone(),
-                returned_aggregate_hex: Some(valid_agg),
-                covered_deps_hashes_hex: vec![deps_hex.clone()],
-            },
-        };
-        let lc2 = submit_with_sync_transport(
-            &verifier,
-            &env,
-            Some(&clear_sign),
-            &[&witness],
-            "https://builder.local",
-            &with_agg,
-        )
-        .unwrap();
-        assert!(matches!(
-            lc2.stage,
-            AggregationStage::ReturnedMetadataOpeningVerified { .. }
-        ));
+        let valid_agg = cloak_lean_interop::aggregator::build_whir_aggregate_proof_hex(&spec, std::slice::from_ref(&deps_hex), b"valid-whir-proof");
+        let lc2 = submit_ack("rcpt-002", Some(valid_agg), vec![deps_hex.clone()]).unwrap();
+        assert!(matches!(lc2.stage, AggregationStage::ReturnedMetadataOpeningVerified { .. }));
         assert_eq!(lc2.evidence_level, EvidenceLevel::PcsOpeningVerified);
-        assert!(lc2.satisfies(EvidenceLevel::SignatureVerified));
-        assert!(lc2.satisfies(EvidenceLevel::PcsOpeningVerified));
-        assert!(!lc2.satisfies(EvidenceLevel::ApplicationRelationVerified));
-        assert!(!lc2.satisfies(EvidenceLevel::AggregateVerified));
+        assert!(lc2.satisfies(EvidenceLevel::SignatureVerified) && lc2.satisfies(EvidenceLevel::PcsOpeningVerified));
+        assert!(!lc2.satisfies(EvidenceLevel::ApplicationRelationVerified) && !lc2.satisfies(EvidenceLevel::AggregateVerified));
     }
 
     // Case D: Corrupt aggregate returned -> rejected fail-closed!
-    let corrupt_agg = MockTransport {
-        ack: AggregatorAck {
-            receipt_id: "rcpt-bad".to_string(),
-            profile_id: spec.profile_id.clone(),
-            spec_digest_hex: spec_hex,
-            deps_hash_hex: deps_hex.clone(),
-            returned_aggregate_hex: Some(format!("0x{}", hex::encode([0x11u8; 64]))),
-            covered_deps_hashes_hex: vec![deps_hex],
-        },
-    };
-    let err = submit_with_sync_transport(
-        &verifier,
-        &env,
-        Some(&clear_sign),
-        &[&witness],
-        "https://builder.local",
-        &corrupt_agg,
-    );
     assert!(matches!(
-        err,
+        submit_ack("rcpt-bad", Some(format!("0x{}", hex::encode([0x11u8; 64]))), vec![deps_hex.clone()]),
         Err(InteropError::AggregateVerificationFailed(_))
     ));
 }

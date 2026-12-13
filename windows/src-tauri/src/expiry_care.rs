@@ -275,11 +275,18 @@ async fn run_schedule_script(_script: &'static str, group: &'static str, _input:
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] fn systemd_escape_arg(raw: &str) -> String {
     raw.chars().fold(String::with_capacity(raw.len()), |mut out, ch| { match ch { '\r' | '\n' | '\0' => out.push(' '), '\\' => out.push_str("\\\\"), '"' => out.push_str("\\\""), '%' => out.push_str("%%"), _ => out.push(ch) } out })
 }
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] fn gvariant_escape_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() { match ch { '\r' | '\n' | '\0' => out.push(' '), '\\' => out.push_str("\\\\"), '\'' => out.push_str("\\'"), _ => out.push(ch) } }
+    out.push('\'');
+    out
+}
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] fn render_linux_systemd_units(group: &str, r: &Reminder, notify_bin: &str) -> Option<(String, String, String)> {
     let dt = DateTime::from_timestamp(i64::try_from(r.at).ok()?, 0)?;
     let (g, tag) = (sanitize_systemd_token(group), sanitize_systemd_token(r.tag));
     let stem = format!("cloak-expiry-{g}-{tag}");
-    let service = format!("[Unit]\nDescription=Regents Cloak expiry reminder ({g}/{tag})\n\n[Service]\nType=oneshot\nExecStart=\"{}\" --app-name=\"Regents Cloak\" --urgency=critical --icon=dialog-warning \"{}\" \"{}\"\n", systemd_escape_arg(notify_bin), systemd_escape_arg(r.title), systemd_escape_arg(&r.body));
+    let service = format!("[Unit]\nDescription=Regents Cloak expiry reminder ({g}/{tag})\n\n[Service]\nType=oneshot\nExecStart=\"{}\" --app-name=\"Regents Cloak\" --urgency=critical --icon=dialog-warning -- \"{}\" \"{}\"\n", systemd_escape_arg(notify_bin), systemd_escape_arg(r.title), systemd_escape_arg(&r.body));
     let timer = format!("[Unit]\nDescription=Regents Cloak expiry timer ({g}/{tag})\n\n[Timer]\nOnCalendar={} UTC\nPersistent=true\nUnit={stem}.service\n\n[Install]\nWantedBy=timers.target\n", dt.format("%Y-%m-%d %H:%M:%S"));
     Some((stem, service, timer))
 }
@@ -325,11 +332,12 @@ async fn schedule_linux_reminders(group: &'static str, reminders: &[Reminder]) -
 pub(crate) async fn send_linux_notice(title: &str, body: &str) -> Result<(), String> {
     if let Some(bin) = linux_notify_send_path() {
         let mut cmd = tokio::process::Command::new(bin);
-        cmd.args(["--app-name=Regents Cloak", "--urgency=critical", "--icon=dialog-warning", title, body]);
+        cmd.args(["--app-name=Regents Cloak", "--urgency=critical", "--icon=dialog-warning", "--", title, body]);
         if crate::platform_io::run_bounded(cmd, Duration::from_secs(10)).await.is_ok_and(|o| o.status.success()) { return Ok(()); }
     }
+    let (gt, gb) = (gvariant_escape_string(title), gvariant_escape_string(body));
     let mut gdbus = tokio::process::Command::new("gdbus");
-    gdbus.args(["call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "Regents Cloak", "0", "dialog-warning", title, body, "[]", "{}", "8000"]);
+    gdbus.args(["call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "'Regents Cloak'", "0", "'dialog-warning'", &gt, &gb, "[]", "{}", "8000"]);
     if crate::platform_io::run_bounded(gdbus, Duration::from_secs(10)).await.is_ok_and(|o| o.status.success()) { Ok(()) }
     else { Err("Install libnotify (notify-send) or ensure your desktop notification daemon is running.".into()) }
 }
@@ -417,7 +425,8 @@ mod tests {
         let r = Reminder { tag: "10d", at: EXPIRY, title: "Deposit 100% \"urgent\"", body: "Line1\nLine2 \\path".into() };
         let (stem, svc, timer) = render_linux_systemd_units("expiry/../bad", &r, "/usr/bin/notify-send").unwrap();
         assert_eq!(stem, "cloak-expiry-expirybad-10d");
-        assert!(svc.contains("ExecStart=\"/usr/bin/notify-send\"") && svc.contains("100%% \\\"urgent\\\"") && svc.contains("Line1 Line2 \\\\path"));
+        assert!(svc.contains("ExecStart=\"/usr/bin/notify-send\"") && svc.contains(" -- ") && svc.contains("100%% \\\"urgent\\\"") && svc.contains("Line1 Line2 \\\\path"));
+        assert_eq!(gvariant_escape_string("Cloak couldn't send\n\\now"), "'Cloak couldn\\'t send \\\\now'");
         assert!(timer.contains("OnCalendar=2027-01-15 08:00:00 UTC") && timer.contains("Persistent=true") && timer.contains("Unit=cloak-expiry-expirybad-10d.service"));
     }
 

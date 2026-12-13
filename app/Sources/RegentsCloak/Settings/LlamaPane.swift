@@ -490,7 +490,7 @@ struct LlamaPane: View {
     }
 
     private func vmlxRuntimeBanner(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState, hasModel: Bool) -> some View {
-        let offline = settings.securityProfile == .localOnly
+        let offline = settings.securityProfile == .localOnly || settings.offlineSessionEnforced
         let sizeText = CloakByteFormat.string(pack.archiveSize)
         let isStale: Bool = if case .stalePin = state { true } else { false }
         return Section {
@@ -507,7 +507,7 @@ struct LlamaPane: View {
                                 .font(.callout.weight(.medium)).foregroundStyle(state.isBusy ? Color.primary : .orange)
                             Text(isStale ? "Update the MLX engine to match this Cloak release." : "MLX models need the signed vMLX engine (\(sizeText)) to chat.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            if offline && !state.isBusy { Text("Local only blocks engine downloads.").font(.caption) }
+                            if offline && !state.isBusy { Text(settings.offlineSessionEnforced ? "Strict Offline Session blocks engine downloads." : "Local only blocks engine downloads.").font(.caption) }
                         }
                         DownloadSourceLink(url: pack.archiveURL)
                     }

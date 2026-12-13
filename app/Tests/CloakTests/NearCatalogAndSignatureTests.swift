@@ -79,7 +79,7 @@ struct NearCatalogAndSignatureTests {
             do {
                 _ = try await near.ask(model: "z-ai/glm-5.3-flash", route: .direct, proofAge: .tenMinutes, key: { "sk-test" }, turn: turn.id, in: Conversation(turns: [turn]), requireSignature: true)
                 Issue.record("Expected Near.ask to throw NearStop for wire text: \(entry.wireText)")
-            } catch let stop as NearStop {
+            } catch let stop {
                 #expect(stop.kind == .reply && stop.sent && stop.text == entry.wireText && stop.signatureFailure == entry.expected)
             }
         }

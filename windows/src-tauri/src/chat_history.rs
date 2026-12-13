@@ -1,7 +1,7 @@
 //! Encrypted per-chat SQLite history (`chat-history.sqlite3`) with opt-in `chat_saving`
 //! and sealed `continued_from` link metadata.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path, time::Duration};
 use cloak_core::SecretStore;
 use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -18,6 +18,7 @@ fn opened<T: DeserializeOwned>(plain: Option<Vec<u8>>) -> Option<T> { serde_json
 
 fn open_db(dir: &Path) -> Result<Connection, String> {
     let mut db = err_s(Connection::open(dir.join("chat-history.sqlite3")))?;
+    err_s(db.busy_timeout(Duration::from_secs(5)))?;
     err_s(prepare(&mut db))?;
     Ok(db)
 }
@@ -34,6 +35,7 @@ fn prepare(db: &mut Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 1;",
         )?;
     }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_chat_messages_chat ON chat_messages(chat);")?;
     tx.commit()
 }
 
@@ -47,16 +49,22 @@ fn read(db: &mut Connection, unseal: impl Fn(&str, &str, &[u8]) -> Option<Vec<u8
     let saving = tx.query_row("SELECT EXISTS (SELECT 1 FROM chat_saving)", [], |r| r.get(0))?;
     let chats: Vec<(String, i64, Option<Vec<u8>>)> = tx.prepare("SELECT id, created, continued_from FROM chats ORDER BY created DESC, rowid DESC")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    let mut sealed = tx.prepare("SELECT id, sealed FROM chat_messages WHERE chat = ? ORDER BY rowid")?;
+    let mut by_chat: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
+    for row in tx.prepare("SELECT chat, id, sealed FROM chat_messages ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+    {
+        let (chat, id, blob) = row?;
+        by_chat.entry(chat).or_default().push((id, blob));
+    }
     let chats = chats.into_iter().map(|(id, created, link)| {
-        let messages: Option<Vec<Value>> = sealed.query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-            .map(|row| row.map(|(m, b)| opened(unseal(&id, &m, &b)))).collect::<rusqlite::Result<_>>()?;
+        let messages: Option<Vec<Value>> = by_chat.remove(&id).unwrap_or_default().into_iter()
+            .map(|(m, b)| opened(unseal(&id, &m, &b))).collect();
         let continued_from = link.map_or(Some(None), |b| opened(unseal(&id, LINK, &b)).map(Some));
-        Ok(match messages.zip(continued_from) {
+        match messages.zip(continued_from) {
             Some((messages, continued_from)) => SavedChat { id, created, messages, continued_from, unreadable: false },
             None => SavedChat { id, created, messages: Vec::new(), continued_from: None, unreadable: true },
-        })
-    }).collect::<rusqlite::Result<_>>()?;
+        }
+    }).collect();
     Ok(SavedChats { saving, chats })
 }
 
@@ -77,15 +85,15 @@ fn query_ids(db: &Connection, sql: &str, chat_id: Option<&str>) -> Vec<String> {
     db.prepare(sql).and_then(|mut s| s.query_map(params_from_iter(chat_id), |r| r.get(0))?.collect()).unwrap_or_default()
 }
 
-tauri_rt_cmd!(pub read_chats() -> Result<SavedChats, String>, |rt| {
+blocking_rt_cmd!(pub read_chats() -> Result<SavedChats, String>, |rt| {
     let (store, mut db) = (SecretStore::new(&rt.data_dir), open_db(&rt.data_dir)?);
     err_s(read(&mut db, |chat, id, sealed| store.unprotect(sealed, &entropy(chat, id)).ok()))
 });
-tauri_rt_cmd!(pub create_chat(id: String, created: i64, continued_from: Option<ChatLink>) -> Result<bool, String>, |rt| {
+blocking_rt_cmd!(pub create_chat(id: String, created: i64, continued_from: Option<ChatLink>) -> Result<bool, String>, |rt| {
     let sealed_link = continued_from.as_ref().map(|link| seal_json(&rt.data_dir, &id, LINK, link)).transpose()?;
     err_s(create(&open_db(&rt.data_dir)?, &id, created, sealed_link.as_deref()))
 });
-tauri_rt_cmd!(pub delete_chat(id: String, turn_ids: Option<Vec<String>>) -> Result<(), String>, |rt| {
+blocking_rt_cmd!(pub delete_chat(id: String, turn_ids: Option<Vec<String>>) -> Result<(), String>, |rt| {
     rt.forget_chat_identity(&id);
     let db = open_db(&rt.data_dir)?;
     let mut ids = query_ids(&db, "SELECT id FROM chat_messages WHERE chat = ?1", Some(&id));
@@ -95,7 +103,7 @@ tauri_rt_cmd!(pub delete_chat(id: String, turn_ids: Option<Vec<String>>) -> Resu
     let _ = rt.shred_kv_cache_internal();
     Ok(())
 });
-tauri_rt_cmd!(pub set_chat_saving(saving: bool, turn_ids: Option<Vec<String>>) -> Result<(), String>, |rt| {
+blocking_rt_cmd!(pub set_chat_saving(saving: bool, turn_ids: Option<Vec<String>>) -> Result<(), String>, |rt| {
     let mut db = open_db(&rt.data_dir)?;
     let mut saved_ids = if !saving { query_ids(&db, "SELECT id FROM chat_messages", None) } else { Vec::new() };
     if !saving && let Some(extra) = turn_ids { saved_ids.extend(extra); }
@@ -103,7 +111,7 @@ tauri_rt_cmd!(pub set_chat_saving(saving: bool, turn_ids: Option<Vec<String>>) -
     if !saving { rt.trust_state.remove_receipts_by_str(&saved_ids); let _ = rt.shred_kv_cache_internal(); }
     Ok(())
 });
-tauri_rt_cmd!(pub save_chat_message(chat: String, message: Value) -> Result<(), String>, |rt| {
+blocking_rt_cmd!(pub save_chat_message(chat: String, message: Value) -> Result<(), String>, |rt| {
     let id = message["id"].as_str().ok_or("Missing message ID")?;
     let sealed = seal_json(&rt.data_dir, &chat, id, &message)?;
     err_s(insert_message(&open_db(&rt.data_dir)?, &chat, id, &sealed))
@@ -124,10 +132,14 @@ mod tests {
         insert_message(&db, "a", "late reply", b"sealed").unwrap();
         assert!(rows(&db, "chats").is_empty() && rows(&db, "chat_messages").is_empty());
 
-        let db2 = saving_db();
-        for (c, m) in [("a", "a1"), ("b", "b1"), ("c", "c1")] { assert!(create(&db2, c, 1, None).unwrap()); insert_message(&db2, c, m, b"sealed").unwrap(); }
+        let mut db2 = saving_db();
+        let idx: String = db2.query_row("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_chat_messages_chat'", [], |r| r.get(0)).unwrap();
+        assert_eq!(idx, "idx_chat_messages_chat");
+        for (c, m) in [("a", "a1"), ("b", "b1"), ("c", "c1")] { assert!(create(&db2, c, 1, None).unwrap()); insert_message(&db2, c, m, b"{\"id\":1}").unwrap(); }
         delete(&db2, "b").unwrap();
         assert_eq!((rows(&db2, "chats"), rows(&db2, "chat_messages")), (vec!["a".into(), "c".into()], vec!["a1".into(), "c1".into()]));
+        let loaded = read(&mut db2, |_, _, b| Some(b.to_vec())).unwrap();
+        assert_eq!(loaded.chats.iter().map(|c| (c.id.as_str(), c.messages.len())).collect::<Vec<_>>(), vec![("c", 1), ("a", 1)]);
 
         let mut db3 = saving_db();
         assert!(create(&db3, "a", 1, None).unwrap());

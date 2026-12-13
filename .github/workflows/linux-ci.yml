@@ -49,21 +49,22 @@ jobs:
           cargo test --manifest-path core/Cargo.toml -p cloak-core --features linux-keyring
           cargo clippy --manifest-path core/Cargo.toml --workspace --all-targets -- -D warnings
           cargo clippy --manifest-path core/Cargo.toml -p cloak-core --features linux-keyring --all-targets -- -D warnings
-      - name: Test guest/near, guest/sender, and cloak-wallet on Linux
+      - name: Test guest/near, guest/sender, cloak-wallet, and Linux staging scripts
         run: |
-          cargo test --manifest-path guest/near/Cargo.toml
-          cargo check --manifest-path guest/sender/Cargo.toml
-          cargo test --manifest-path guest/sender/Cargo.toml --lib
+          (cd guest/near && cargo test)
+          (cd guest/sender && cargo check && cargo test --lib)
           (cd wallet && cargo test --locked -p cloak-wallet --lib)
+          python3 -m unittest discover -s scripts/linux/tests -v
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with: { version: 10 }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22, cache: pnpm, cache-dependency-path: windows/pnpm-lock.yaml }
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with: { go-version-file: handoff/go.mod, cache: false }
-      - name: Test cloak-handoff companion server on Linux
-        working-directory: handoff
-        run: go test ./...
+      - name: Test cloak-handoff and guest/runner on Linux
+        run: |
+          (cd handoff && go test ./...)
+          (cd guest/runner && go test -race ./...)
       - name: Build Tauri frontend
         working-directory: windows
         run: pnpm install --frozen-lockfile && pnpm build

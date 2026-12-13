@@ -169,9 +169,8 @@ impl TokenAcc {
 
 fn quantize_units(units: u128, decimals: u8) -> u128 {
     let trim = decimals.saturating_sub(6);
-    if trim == 0 {
-        return units;
-    }
+    if trim == 0 { return units; }
+    if trim > 38 { return 0; }
     let step = 10u128.pow(u32::from(trim));
     units.saturating_add(step / 2) / step * step
 }
@@ -295,8 +294,10 @@ pub async fn scan_onchain_pool_stats(
     local_activity: &[ActivityEntry],
 ) -> PoolStatsSnapshot {
     let at = BlockId::number(head_block);
-    let weth_tvl = read_erc20_u128(provider, weth, pool, at).await;
-    let usdc_tvl = read_erc20_u128(provider, usdc, pool, at).await;
+    let (weth_tvl, usdc_tvl) = tokio::join!(
+        read_erc20_u128(provider, weth, pool, at),
+        read_erc20_u128(provider, usdc, pool, at),
+    );
     let mut eth_acc = TokenAcc::new("ETH", 18, format_units_decimal(weth_tvl, 18));
     let mut usdc_acc = TokenAcc::new("USDC", 6, format_units_decimal(usdc_tvl, 6));
 
@@ -308,19 +309,22 @@ pub async fn scan_onchain_pool_stats(
         RailgunSmartWallet::Unshield::SIGNATURE_HASH,
     ];
     let mut scan_succeeded = false;
+    let mut set = tokio::task::JoinSet::new();
     let mut cursor = start_block;
-
     while cursor <= head_block {
         let to_block = head_block.min(cursor.saturating_add(LOG_CHUNK_BLOCKS.saturating_sub(1)));
-        let filter = Filter::new()
-            .address(pool)
-            .event_signature(event_sigs.clone())
-            .from_block(cursor)
-            .to_block(to_block);
-        let Ok(logs) = provider.get_logs(&filter).await else {
-            break;
-        };
-        scan_succeeded = true;
+        let filter = Filter::new().address(pool).event_signature(event_sigs.clone()).from_block(cursor).to_block(to_block);
+        let p = provider.clone();
+        set.spawn(async move { (cursor, p.get_logs(&filter).await) });
+        if to_block == head_block { break; }
+        cursor = to_block.saturating_add(1);
+    }
+    let mut chunks = Vec::new();
+    while let Some(Ok((from, res))) = set.join_next().await {
+        if let Ok(logs) = res { scan_succeeded = true; chunks.push((from, logs)); }
+    }
+    chunks.sort_by_key(|(from, _)| *from);
+    for (_, logs) in chunks {
         for log in logs {
             let blk = log.block_number.unwrap_or(head_block);
             let age_blks = head_block.saturating_sub(blk);
@@ -339,9 +343,7 @@ pub async fn scan_onchain_pool_stats(
                 let start_pos: u64 = decoded.data.startPosition.try_into().unwrap_or(0);
                 let leaf_end = Some(start_pos.saturating_add(decoded.data.commitments.len() as u64));
                 for (idx, c) in decoded.data.commitments.iter().enumerate() {
-                    if c.token.tokenType != TokenType::ERC20 {
-                        continue;
-                    }
+                    if c.token.tokenType != TokenType::ERC20 { continue; }
                     let fee = decoded.data.fees.get(idx).copied().unwrap_or_default().try_into().unwrap_or(0u128);
                     let gross = c.value.try_into().unwrap_or(0u128).saturating_add(fee);
                     record_flow(c.token.tokenAddress, gross, tree, leaf_end, true);
@@ -354,10 +356,6 @@ pub async fn scan_onchain_pool_stats(
                 record_flow(decoded.data.token.tokenAddress, gross, None, None, false);
             }
         }
-        if to_block == head_block {
-            break;
-        }
-        cursor = to_block.saturating_add(1);
     }
 
     if !scan_succeeded {
@@ -425,42 +423,32 @@ pub async fn scan_privacy_pools_v2_stats(
     let day_blocks = blocks_per_day(manifest.chain_id);
     let _ = local_notes;
 
-    for (sym, (acc, addrs)) in &mut token_accs {
-        if addrs.is_empty() {
-            continue;
-        }
+    let mut set = tokio::task::JoinSet::new();
+    for (sym, (_, addrs)) in &token_accs {
+        if addrs.is_empty() { continue; }
         let mut cursor = start_block;
         while cursor <= head_block {
             let to_block = head_block.min(cursor.saturating_add(LOG_CHUNK_BLOCKS.saturating_sub(1)));
             for is_deposit in [true, false] {
-                let mut filter = Filter::new()
-                    .address(addrs.clone())
-                    .event_signature(ERC20_TRANSFER_TOPIC)
-                    .from_block(cursor)
-                    .to_block(to_block);
+                let mut filter = Filter::new().address(addrs.clone()).event_signature(ERC20_TRANSFER_TOPIC).from_block(cursor).to_block(to_block);
                 filter = if is_deposit { filter.topic2(vault_topic) } else { filter.topic1(vault_topic) };
-                let Ok(logs) = provider.get_logs(&filter).await else {
-                    continue;
-                };
-                for log in logs {
-                    if log.data().data.len() < 32 {
-                        continue;
-                    }
-                    let amount: u128 = U256::from_be_slice(&log.data().data[..32]).try_into().unwrap_or(0);
-                    if amount == 0 {
-                        continue;
-                    }
-                    let blk = log.block_number.unwrap_or(head_block);
-                    let age = head_block.saturating_sub(blk);
-                    acc.record(amount, None, None, is_deposit, age <= day_blocks, age <= day_blocks.saturating_mul(30));
-                    let normalized_for_bucket = if sym == "USDC" && acc.decimals == 18 { amount / 1_000_000_000_000 } else { amount };
-                    tally_bucket(&mut buckets, sym, normalized_for_bucket, is_deposit);
-                }
+                let (p, sym_owned) = (provider.clone(), sym.clone());
+                set.spawn(async move { (sym_owned, is_deposit, p.get_logs(&filter).await) });
             }
-            if to_block == head_block {
-                break;
-            }
+            if to_block == head_block { break; }
             cursor = to_block.saturating_add(1);
+        }
+    }
+    while let Some(Ok((sym, is_deposit, Ok(logs)))) = set.join_next().await {
+        let Some((acc, _)) = token_accs.get_mut(&sym) else { continue };
+        for log in logs {
+            if log.data().data.len() < 32 { continue; }
+            let amount: u128 = U256::from_be_slice(&log.data().data[..32]).try_into().unwrap_or(0);
+            if amount == 0 { continue; }
+            let age = head_block.saturating_sub(log.block_number.unwrap_or(head_block));
+            acc.record(amount, None, None, is_deposit, age <= day_blocks, age <= day_blocks.saturating_mul(30));
+            let normalized_for_bucket = if sym == "USDC" && acc.decimals == 18 { amount / 1_000_000_000_000 } else { amount };
+            tally_bucket(&mut buckets, &sym, normalized_for_bucket, is_deposit);
         }
     }
 

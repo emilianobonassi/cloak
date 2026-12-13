@@ -194,8 +194,11 @@ extension Chat {
                         }
                         self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens)
                     } catch {
-                        let msg = (error as? CloakDoor.Failure)?.message ?? error.localizedDescription
-                        self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: msg, sent: false)))
+                        let doorErr = error as? CloakDoor.Failure
+                        let msg = doorErr?.message ?? error.localizedDescription
+                        let localPreSendCodes: Set<String> = ["security_profile_blocked", "offline_session_enforced", "chutes_e2ee_not_configured", "tor_required", "invalid_request", "disallowed_url", "opengradient_wallet_missing", "wallet_terms_required", "budget_limit_exceeded"]
+                        let sent = doorErr.map { !(localPreSendCodes.contains($0.code) || $0.status == 400 || $0.status == 403 || $0.status == 501) } ?? false
+                        self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: msg, sent: sent)))
                     }
                 }
                 return
