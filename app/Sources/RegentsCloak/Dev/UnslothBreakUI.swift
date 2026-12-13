@@ -6,6 +6,10 @@ enum BreakUIDatasetMode: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 enum BreakUIDirection: String, CaseIterable, Identifiable { case ltr = "LTR", rtl = "RTL"; var id: Self { self } }
+struct BreakUIArkhaiOverride {
+    var storage: ArkhaiDraft.StorageState
+    var pasteRejected = false
+}
 
 @MainActor @Observable
 final class BreakUIStore {
@@ -353,7 +357,6 @@ final class BreakUIStore {
             }
         }
     }
-
     var taskmarketOverlay: (balance: TMWalletBalance?, queue: [TMActionQueueItem], err: String?, desc: String, tags: String)? {
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
@@ -365,6 +368,25 @@ final class BreakUIStore {
             stableSymbol: "USDC", stableMicroUsd: isW ? 12_345_678_900_000 : 42_500_000, rpcError: nil)
         let aq = (0..<n).map { TMActionQueueItem(taskId: String(format: "0xfea6%08x", $0), command: $0 % 2 == 0 ? "settle" : "refund", action: nil, priority: "high", reason: nil, safeKind: nil) }
         return (bal, aq, isW ? "403 LEGAL_ACCEPTANCE_REQUIRED: \(worst)" : nil, isW ? worst : "", isW ? "a,b,c,d,e,f,g,h,i,j,k,l,m" : "data-cleaning")
+    }
+
+    private static func arkhai(
+        _ count: String, _ hours: String, _ ceiling: String, _ quotes: String,
+        review: Int? = nil, floor: String = "", sellHours: String = "", pasteRejected: Bool = false
+    ) -> BreakUIArkhaiOverride {
+        let draft = ArkhaiDraft(count: count, hours: hours, ceiling: ceiling, quotes: quotes, review: review, floor: floor, sellHours: sellHours)
+        return BreakUIArkhaiOverride(storage: .loaded(draft), pasteRejected: pasteRejected)
+    }
+
+    var arkhaiOverride: BreakUIArkhaiOverride? {
+        switch mode {
+        case .off: nil
+        case .empty: BreakUIArkhaiOverride(storage: .empty)
+        case .one: Self.arkhai("1", "1", "1.00", "Jo | H200 | 1 | 1 | USD | 1.00 | 0 | 2028-01-01T00:00Z", review: 1, floor: "1.00", sellHours: "1")
+        case .demo: Self.arkhai("1", "2", "8.00", "gpu-west-1 | H200 | 1 | 2 | USD | 3.00 | 1.00 | 2028-01-01T00:00Z\nrack-east-2 | H200 | 1 | 2 | USD | 3.50 | 0.50 | 2028-01-01T00:00Z", review: 1, floor: "4.25", sellHours: "24")
+        case .worst: Self.arkhai("999", "9999", "99999999.99", "bartholomew.fitzgerald@northwind-industries-holdings.example.com | H200 | 999 | 9999 | USD | 9999.99 | 10000.00 | 2028-02-29T23:59Z\nنور الهدى · 👩🏽‍💻 Priya · Đặng Thị Ngọc Hân <script>alert(1)</script> | H200 | 999 | 9999 | USD | 99999999.99 | 99999999.99 | 2028-12-31T23:59Z\nJ | H200 | 999 | 9999 | USD | 1.00 | 0 | 2025-12-31T23:59Z", review: 1, floor: "99999999.99", sellHours: "9999", pasteRejected: true)
+        case .huge: Self.arkhai("8", "24", "100.00", String((1...60).map { "seller-\($0)-northwind.example.com | H200 | 8 | 24 | USD | 3.50 | 2.00 | 2028-01-01T00:00Z" }.joined(separator: "\n").prefix(3950)), pasteRejected: true)
+        }
     }
 }
 

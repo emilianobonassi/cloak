@@ -41,6 +41,9 @@ extension Chat {
                 logger.error("the conversations' key is missing; none is made over their files")
                 unreadable = try ConversationStore.ids(in: folder)
                 access = .missingKey
+                let fail = pendingIsolatedDraft?.onFailure
+                pendingIsolatedDraft = nil
+                fail?()
                 return
             }
             let store = ConversationStore(folder: folder, key: key)
@@ -63,6 +66,10 @@ extension Chat {
             let shown = showWhenOpened.flatMap { id in conversations.first { $0.id == id } }; showWhenOpened = nil
             newConversation(choosingModel: chooseModel)
             if let shown { selection = shown.id } else if !chooseModel { selection = conversations.first?.id }
+            if let queued = pendingIsolatedDraft {
+                pendingIsolatedDraft = nil
+                composeIsolated(queued.text)
+            }
             wallet.deposits = DepositStore(folder: wallet.folder, key: key)
             await wallet.find()
         } catch {
@@ -78,6 +85,9 @@ extension Chat {
             }
             logger.error("cannot open the conversations: \(String(describing: error), privacy: .public)")
             access = .failed(again: again)
+            let fail = pendingIsolatedDraft?.onFailure
+            pendingIsolatedDraft = nil
+            fail?()
         }
     }
 
@@ -93,6 +103,10 @@ extension Chat {
             selection = fresh.id
         } else if selection == nil {
             selection = conversations.first?.id
+        }
+        if let queued = pendingIsolatedDraft {
+            pendingIsolatedDraft = nil
+            composeIsolated(queued.text)
         }
         let chooseModel = chooseModelWhenOpened; chooseModelWhenOpened = false
         if chooseModel { showingModelPicker = true }
@@ -137,12 +151,20 @@ extension Chat {
     /// preserving any existing unsent draft without appending or overwriting it.
     func composeIsolated(_ text: String) {
         guard !Self.isBlank(text) else { return }
-        agentOn = false
-        if selection == nil && (!Self.isBlank(draft) || !localAttachments.isEmpty) { newConversation() }
-        let conv = Conversation()
+        if selection == nil && (!Self.isBlank(draft) || !localAttachments.isEmpty) {
+            var kept = Conversation()
+            kept.draft = Self.isBlank(draft) ? nil : draft
+            suspendedDrafts[kept.id] = (kind, agentOn, localAttachments)
+            conversations.insert(kept, at: 0)
+            draft = ""
+            localAttachments = []
+        }
+        var conv = Conversation()
+        conv.llama = true
         conversations.insert(conv, at: 0)
         selection = conv.id
         kind = .llama
+        agentOn = false
         draft = text
         localAttachments = []
     }

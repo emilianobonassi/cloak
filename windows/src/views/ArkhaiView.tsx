@@ -63,7 +63,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
       return true;
     } catch {
       if (clear) setSaved({ ...saved, error: "Couldn’t clear this draft. Check your storage and try again." });
-      else setSaved({ draft: next, unreadable: false, error: "Cloak couldn’t save this change. It may be lost when you leave." });
+      else setSaved({ ...saved, error: "Cloak couldn’t save this change. The previous draft is unchanged." });
       return false;
     }
   }
@@ -176,7 +176,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
             <ul className="divide-y divide-hairline" aria-live="polite">
               {quotes.map((quote) => <li key={quote.id} className={row + " py-3"}>
                 <QuoteSummary quote={quote} />
-                {!quote.reason && <button className="cloak-btn-secondary" aria-label={"Review quote " + quote.id} onClick={() => {
+                {!quote.reason && <button className="cloak-btn-secondary" aria-label={(draft.review === quote.id ? "Open review " : "Review quote ") + quote.id} onClick={() => {
                   if (quote.expiry! <= Date.now()) setNotice("Quote expired. Get a fresh quote.");
                   else show("My deals", quote.id);
                 }}>{draft.review === quote.id ? "Open review" : "Review quote"}</button>}

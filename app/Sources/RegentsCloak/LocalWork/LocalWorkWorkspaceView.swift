@@ -87,8 +87,8 @@ struct LocalWorkWorkspaceView: View {
                         openDraft(draft, from: LocalWorkTab.imd.rawValue)
                     }
                 case .arkhai:
-                    ArkhaiView(settings: settings, chatAvailable: chatAvailable) { brief in
-                        openDraft(brief, from: LocalWorkTab.arkhai.rawValue)
+                    ArkhaiView(settings: settings, chatAvailable: chatAvailable, isVisible: isVisible) { brief, onFailure in
+                        openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -97,9 +97,9 @@ struct LocalWorkWorkspaceView: View {
 
     private var chatAvailable: Bool { AppDelegate.current?.conversations.isOpen == true }
 
-    private func openDraft(_ text: String, from label: String) {
-        AppDelegate.current?.openLocalChatWithDraft(text)
-        selection.returnLink = .init(sphere: .localWork, label: label)
+    private func openDraft(_ text: String, from label: String, tab: LocalWorkTab? = nil, onFailure: (() -> Void)? = nil) {
+        AppDelegate.current?.openLocalChatWithDraft(text, onFailure: onFailure)
+        selection.returnLink = .init(sphere: .localWork, localWorkTabRaw: (tab ?? selection.localWorkTab).rawValue, label: label)
     }
 }
 private struct LocalWorkTabBar: View {

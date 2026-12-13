@@ -100,11 +100,13 @@ public enum CloakWindowMinSize {
 public struct CloakReturnLink: Equatable, Sendable {
     public let sphere: CloakSphere
     public let localPageRaw: String?
+    public let localWorkTabRaw: String?
     public let label: String
 
-    public init(sphere: CloakSphere, localPageRaw: String? = nil, label: String) {
+    public init(sphere: CloakSphere, localPageRaw: String? = nil, localWorkTabRaw: String? = nil, label: String) {
         self.sphere = sphere
         self.localPageRaw = localPageRaw
+        self.localWorkTabRaw = localWorkTabRaw
         self.label = label
     }
 }

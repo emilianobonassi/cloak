@@ -24,7 +24,7 @@ extension Chat {
     }
 
     func kind(of conversation: Conversation) -> Kind {
-        if conversation.isLocalTask { return .llama }
+        if conversation.isLocalTask || conversation.isLlama { return .llama }
         guard !conversation.turns.isEmpty else { return firstMode(of: conversation.id) ?? suspendedDrafts[conversation.id]?.mode ?? kind }
         if conversation.isNear { return .near }
         if conversation.isLlama { return .llama }

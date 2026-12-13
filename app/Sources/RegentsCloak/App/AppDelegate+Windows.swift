@@ -63,17 +63,16 @@ extension AppDelegate {
         }
     }
     func inspectDoorRequest(_ id: UUID) { settingsSelection.pendingInspectRequestID = id; showAgents() }
-    func openLocalChatWithDraft(_ draft: String) {
+    func openLocalChatWithDraft(_ draft: String, onFailure: (() -> Void)? = nil) {
         let chat = conversations
         if chat.isOpen {
+            chat.pendingIsolatedDraft = nil
             chat.composeIsolated(draft)
             showMain(sphere: .chat)
         } else {
+            chat.pendingIsolatedDraft = (draft, onFailure)
             showMain(sphere: .chat)
-            Task { @MainActor in
-                await chat.open()
-                if chat.isOpen { chat.composeIsolated(draft) }
-            }
+            Task { @MainActor in await chat.open() }
         }
     }
     func openTaskmarketDraft(_ conversation: Conversation) {

@@ -183,6 +183,7 @@ struct MainWorkspaceView: View {
     private func followReturn() {
         guard let link = selection.followReturnLink() else { return }
         if link.sphere == .local, let raw = link.localPageRaw, let page = LocalWorkspaceView.Page(rawValue: raw) { localSelection.page = page }
+        if link.sphere == .localWork, let raw = link.localWorkTabRaw, let tab = LocalWorkTab(rawValue: raw) { selection.localWorkTab = tab }
     }
 
     @ViewBuilder private func sphereContent(for sphere: CloakSphere) -> some View {

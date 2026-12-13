@@ -52,7 +52,11 @@ struct RegentsCloakApp: App {
                     Button("Regents") { app.showMain(sphere: .regents) }.keyboardShortcut("7", modifiers: [.command, .option])
                     Divider()
                     Button("Back") {
-                        if app.mainSelection.followReturnLink() != nil { return }
+                        if let link = app.mainSelection.followReturnLink() {
+                            if link.sphere == .local, let raw = link.localPageRaw, let page = LocalWorkspaceView.Page(rawValue: raw) { app.localWorkspaceSelection.page = page }
+                            if link.sphere == .localWork, let raw = link.localWorkTabRaw, let tab = LocalWorkTab(rawValue: raw) { app.mainSelection.localWorkTab = tab }
+                            return
+                        }
                         if app.mainSelection.sphere == .cloudAndCredits, app.settingsSelection.cloudProvider != .wallets {
                             app.settingsSelection.cloudProvider = .wallets
                         }
