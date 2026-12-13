@@ -294,9 +294,55 @@ impl Default for CoordinatorJournal {
     }
 }
 
+/// Detected filesystem capabilities of the coordinator data directory (non-sparse / external-drive guard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDirFsProbe {
+    pub probed: bool,
+    pub supports_sparse_files: bool,
+    pub supports_hard_links: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Probes `dir` once for sparse-file and hard-link support (e.g. macOS HFS+/exFAT, FAT32, SMB/FUSE).
+/// Fails open on transient probe I/O errors so startup is never blocked.
+pub fn probe_data_dir_fs(dir: &Path) -> DataDirFsProbe {
+    let fallback = DataDirFsProbe { probed: false, supports_sparse_files: true, supports_hard_links: true, warning: None };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        const PROBE_OFFSET: u64 = 1 << 20;
+        let nonce = Uuid::new_v4().simple();
+        let p1 = dir.join(format!(".cloak-fsprobe-{nonce}"));
+        let p2 = dir.join(format!(".cloak-fsprobe-{nonce}.lnk"));
+        let Ok(f) = fs::OpenOptions::new().create_new(true).write(true).open(&p1) else { return fallback; };
+        let write_ok = f.write_all_at(&[1u8], PROBE_OFFSET).is_ok();
+        let _ = f.sync_data();
+        let supports_sparse_files = if write_ok {
+            f.metadata().map(|m| m.blocks() == 0 || m.blocks().saturating_mul(512) < PROBE_OFFSET).unwrap_or(true)
+        } else {
+            true
+        };
+        drop(f);
+        let supports_hard_links = fs::hard_link(&p1, &p2).is_ok();
+        let _ = fs::remove_file(&p2);
+        let _ = fs::remove_file(&p1);
+        let warning = (!supports_sparse_files).then(|| if cfg!(target_os = "macos") {
+            "Storage volume does not support sparse files (e.g. HFS+ or exFAT); large downloads allocate zeroed blocks upfront. Use APFS or an APFS .sparsebundle on external macOS drives.".into()
+        } else {
+            "Storage volume does not support sparse files (e.g. exFAT/FAT32/SMB); large downloads allocate zeroed blocks upfront. Use ext4, XFS, Btrfs, or ZFS when available.".into()
+        });
+        DataDirFsProbe { probed: true, supports_sparse_files, supports_hard_links, warning }
+    }
+    #[cfg(not(unix))]
+    { let _ = dir; fallback }
+}
+
 pub struct ModelDistributionCoordinator {
     root: PathBuf,
     boot_session_id: String,
+    fs_probe: DataDirFsProbe,
     pub journal: CoordinatorJournal,
     /// Exclusive lock on `state/owner.lock`, held for the coordinator's lifetime: one owner per data directory.
     _owner_lock: fs::File,
@@ -391,10 +437,13 @@ impl ModelDistributionCoordinator {
         }
         let owner_lock = lock_owner_file(&root.join("state/owner.lock"))?;
         let journal = load_journal(&root.join("state/journal.json"))?;
-        let mut coord = Self { root, boot_session_id: format!("boot-{}", Uuid::new_v4()), journal, _owner_lock: owner_lock };
+        let fs_probe = probe_data_dir_fs(&root);
+        let mut coord = Self { root, boot_session_id: format!("boot-{}", Uuid::new_v4()), fs_probe, journal, _owner_lock: owner_lock };
         coord.recover_after_restart()?;
         Ok(coord)
     }
+
+    pub fn fs_probe(&self) -> &DataDirFsProbe { &self.fs_probe }
 
     /// Reads the journal without taking ownership: no lock, no directory creation, no writes.
     pub fn read_journal(data_dir: &Path) -> Result<CoordinatorJournal, CoordinatorError> {
@@ -548,15 +597,24 @@ impl ModelDistributionCoordinator {
             let sz = parse_uint64_decimal(&m.length_decimal).map_err(|e| CoordinatorError::HashMismatch(e.to_string()))?;
             total_payload = total_payload.checked_add(sz).ok_or_else(|| CoordinatorError::HashMismatch("size overflow".into()))?;
         }
-        // Reserve payload + 256 MiB headroom (or 10% for small test fixtures) for staging/copy safety (`STORE-03`).
+        // Reserve payload + headroom; double payload when the volume lacks hard-links (e.g. exFAT/SMB)
+        // because runtime-view materialization must copy instead of hard-linking (`STORE-03`).
         let overhead = (total_payload / 10).clamp(1024 * 1024, 256 * 1024 * 1024);
-        let required_reservation = total_payload.saturating_add(overhead);
+        let base_space = if self.fs_probe.supports_hard_links { total_payload } else { total_payload.saturating_mul(2) };
+        let required_reservation = base_space.saturating_add(overhead);
         let https_allowed = check_model_transfer_allowed(self.journal.security_profile, self.journal.offline_session_enforced, ModelTransferSource::HttpsProvisioning, "HTTPS").is_ok();
         let p2p_allowed = sandbox_enforced
             && trust_badge != TrustBadge::UnknownExternalInspectOnly
             && check_model_transfer_allowed(self.journal.security_profile, self.journal.offline_session_enforced, ModelTransferSource::P2pDownload, "P2P").is_ok();
         let sharing_eligible = rights.is_some_and(|r| r.allows_curated_sharing(artifact).unwrap_or(false))
             && !revocations.is_some_and(|rev| rev.is_redistribution_prohibited(&art_id));
+
+        let mut disclosures = vec![
+            "Public P2P download exposes your IP address to peers and configured trackers.".into(),
+            "Verified-first download prohibits model-payload upload during the download session.".into(),
+            "Sharing after installation is disabled by default and requires a separate user grant.".into(),
+        ];
+        if let Some(w) = &self.fs_probe.warning { disclosures.push(w.clone()); }
 
         Ok(InstallPlan {
             artifact_id: art_id,
@@ -569,11 +627,7 @@ impl ModelDistributionCoordinator {
             p2p_allowed,
             sharing_eligible,
             policy_epoch: self.journal.policy_epoch,
-            disclosures: vec![
-                "Public P2P download exposes your IP address to peers and configured trackers.".into(),
-                "Verified-first download prohibits model-payload upload during the download session.".into(),
-                "Sharing after installation is disabled by default and requires a separate user grant.".into(),
-            ],
+            disclosures,
         })
     }
 
@@ -785,11 +839,15 @@ impl ModelDistributionCoordinator {
             let src = job.staging_dir.join(&m.torrent_path);
             let dst = payload_dir.join(&m.torrent_path);
             if let Some(p) = dst.parent() { make_owner_only_dir(p).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?; }
-            let tmp_dst = dst.with_extension("cloak.tmp");
-            fs::copy(&src, &tmp_dst).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
-            set_owner_only_file_permissions(&tmp_dst).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
+            set_owner_only_file_permissions(&src).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
             if dst.exists() { let _ = fs::remove_file(&dst); }
-            fs::rename(&tmp_dst, &dst).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
+            // Same-volume atomic rename avoids duplicating multi-GB weights; fall back to copy on EXDEV.
+            if fs::rename(&src, &dst).is_err() {
+                let tmp_dst = dst.with_extension("cloak.tmp");
+                fs::copy(&src, &tmp_dst).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
+                set_owner_only_file_permissions(&tmp_dst).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
+                fs::rename(&tmp_dst, &dst).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?;
+            }
         }
         if let Some(tx) = self.journal.pending_txs.get_mut(&tx_id) { tx.stage = TxStage::PayloadPromoted; }
         self.persist()?;

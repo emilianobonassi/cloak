@@ -237,7 +237,13 @@ impl WorkerClientHandle {
         self.stdin.write_all(&line).await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
         self.stdin.flush().await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
         let mut resp_line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(5), self.stdout.read_line(&mut resp_line))
+        // `StartSession` opens/allocates files on slow external HFS+/exFAT/SMB volumes; allow 30s
+        // while `unless_stopped` still abandons immediately on Stop or SecurityProfile revocation.
+        let timeout_dur = match req {
+            WorkerIpcRequest::StartSession { .. } => Duration::from_secs(30),
+            _ => Duration::from_secs(10),
+        };
+        let n = tokio::time::timeout(timeout_dur, self.stdout.read_line(&mut resp_line))
             .await
             .map_err(|_| WorkerIpcError::Protocol("IPC response timeout".into()))?
             .map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;

@@ -17,7 +17,7 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
-use crate::bencode::{ParsedTorrentV1, parse_v1_torrent_bytes, sha1_hex, validate_safe_relative_path};
+use crate::bencode::{ParsedTorrentV1, compare_canonical_paths, parse_v1_torrent_bytes, sha1_hex, validate_safe_relative_path};
 use crate::contracts::{
     ArtifactContentV1, ArtifactFilePin, ArtifactSourcePin, DiscoveryPolicy, ModelTorrentCompatFile,
     ModelTorrentCompatManifest, OriginPolicy, RedistributionRightsDecision, RedistributionScope,
@@ -28,11 +28,13 @@ use crate::contracts::{
 pub const DEFAULT_OPENFACE_MIRROR: &str = "https://openface.co";
 pub const OPENFACE_SCHEMA_VERSION: &str = "openface.manifest.v1";
 pub const OPENFACE_DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.openface.co:6969/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://exodus.desync.com:6969/announce",
 ];
+pub const MAX_OPENFACE_ATTESTATIONS: usize = 32;
 const BEP52_BLOCK_SIZE: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -135,6 +137,8 @@ pub struct OpenFaceAttestation {
     pub witness_id: String,
     pub public_key_hex: String,
     pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_v2_hex: Option<String>,
     pub signed_at: DateTime<Utc>,
 }
 
@@ -278,6 +282,12 @@ pub struct OpenFaceAuditedItem {
     pub valid_signature_count: usize,
     pub trust_badge: TrustBadge,
     pub pickle_warning_files: Vec<String>,
+    #[serde(default)]
+    pub has_python_code: bool,
+    #[serde(default)]
+    pub python_warning_files: Vec<String>,
+    #[serde(default)]
+    pub verified_witness_labels: Vec<String>,
     pub seeding_eligible: bool,
     pub seeding_denial_reason: Option<String>,
     pub summary: String,
@@ -435,25 +445,98 @@ pub fn canonical_openface_manifest_digest(manifest: &OpenFaceManifest) -> Result
     Ok(out)
 }
 
-/// Cryptographically verifies a single Ed25519 OpenFace witness attestation.
-pub fn verify_openface_attestation(manifest: &OpenFaceManifest, att: &OpenFaceAttestation) -> bool {
-    let Ok(pub_bytes) = hex::decode(att.public_key_hex.trim()) else { return false; };
-    let Ok(sig_bytes) = hex::decode(att.signature_hex.trim()) else { return false; };
-    if pub_bytes.len() != 32 || sig_bytes.len() != 64 { return false; }
-    // Reject the retired all-zero-seed public key unconditionally (`TR-01`).
-    if pub_bytes.as_slice() == cloak_core::RETIRED_ZERO_SEED_PUBKEY_ED25519.as_slice() { return false; }
-    let Ok(digest) = canonical_openface_manifest_digest(manifest) else { return false; };
-    UnparsedPublicKey::new(&ED25519, &pub_bytes).verify(&digest, &sig_bytes).is_ok()
+/// Exact 8 Edwards25519 torsion points in `E[8]` plus the 2 non-canonical `x = 0` sign-bit
+/// encodings (`GHSA-fcjf-85w2-g7qf`, upstream `pkg/manifest/manifest.go`).
+const SMALL_ORDER_ED25519_POINTS: [[u8; 32]; 10] = [
+    [0x01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x00],
+    [0x01,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x80],
+    [0xec,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x7f],
+    [0xec,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff],
+    [0x00,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x00],
+    [0x00,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x80],
+    [0xc7,0x17,0x6a,0x70,0x3d,0x4d,0xd8,0x4f,0xba,0x3c,0x0b,0x76,0x0d,0x10,0x67,0x0f,0x2a,0x20,0x53,0xfa,0x2c,0x39,0xcc,0xc6,0x4e,0xc7,0xfd,0x77,0x92,0xac,0x03,0x7a],
+    [0xc7,0x17,0x6a,0x70,0x3d,0x4d,0xd8,0x4f,0xba,0x3c,0x0b,0x76,0x0d,0x10,0x67,0x0f,0x2a,0x20,0x53,0xfa,0x2c,0x39,0xcc,0xc6,0x4e,0xc7,0xfd,0x77,0x92,0xac,0x03,0xfa],
+    [0x26,0xe8,0x95,0x8f,0xc2,0xb2,0x27,0xb0,0x45,0xc3,0xf4,0x89,0xf2,0xef,0x98,0xf0,0xd5,0xdf,0xac,0x05,0xd3,0xc6,0x33,0x39,0xb1,0x38,0x02,0x88,0x6d,0x53,0xfc,0x05],
+    [0x26,0xe8,0x95,0x8f,0xc2,0xb2,0x27,0xb0,0x45,0xc3,0xf4,0x89,0xf2,0xef,0x98,0xf0,0xd5,0xdf,0xac,0x05,0xd3,0xc6,0x33,0x39,0xb1,0x38,0x02,0x88,0x6d,0x53,0xfc,0x85],
+];
+
+/// Checks canonical Edwards25519 encoding (`y < 2^255 - 19`) and rejects all 8 small-order points.
+pub fn is_canonical_ed25519_point(pt: &[u8]) -> bool {
+    if pt.len() != 32 { return false; }
+    let y_ge_p = (pt[31] & 0x7f) == 0x7f && pt[1..31].iter().all(|&b| b == 0xff) && pt[0] >= 0xed;
+    !y_ge_p && !SMALL_ORDER_ED25519_POINTS.iter().any(|bad| bad.as_slice() == pt)
 }
 
-/// Upstream `DefaultTrustedWitnessKeys` (`pkg/manifest/witness.go`, openface-ai/openface @
-/// 288572384da83aba39640b539aba6b6def189008), trusted only for the official gateway.
+/// Decodes a 64-char hex Ed25519 public key rejecting non-canonical, torsion, and retired zero-seed keys.
+pub fn parse_canonical_ed25519_pubkey(hex_str: &str) -> Option<[u8; 32]> {
+    let s = hex_str.trim();
+    if s.len() != 64 { return None; }
+    let raw = hex::decode(s).ok()?;
+    let pt: [u8; 32] = raw.try_into().ok()?;
+    if !is_canonical_ed25519_point(&pt) || pt == cloak_core::RETIRED_ZERO_SEED_PUBKEY_ED25519 { return None; }
+    Some(pt)
+}
+
+fn verify_openface_attestation_with_digest(att: &OpenFaceAttestation, digest: &[u8; 32]) -> bool {
+    let Some(pub_bytes) = parse_canonical_ed25519_pubkey(&att.public_key_hex) else { return false; };
+    let Ok(sig_bytes) = hex::decode(att.signature_hex.trim()) else { return false; };
+    if sig_bytes.len() != 64 || !is_canonical_ed25519_point(&sig_bytes[..32]) { return false; }
+    let verifier = UnparsedPublicKey::new(&ED25519, &pub_bytes);
+    if verifier.verify(digest, &sig_bytes).is_err() { return false; }
+    if let Some(v2_hex) = att.signature_v2_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(sig_v2) = hex::decode(v2_hex) else { return false; };
+        if sig_v2.len() != 64 || !is_canonical_ed25519_point(&sig_v2[..32]) { return false; }
+        if att.witness_id.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) || att.signed_at.timestamp() <= 0 { return false; }
+        let ts = DateTime::<Utc>::from_timestamp(att.signed_at.timestamp(), 0)
+            .unwrap_or(att.signed_at)
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        let msg_v2 = format!("openface-witness-v2\n{}\n{ts}\n{}", att.witness_id, hex::encode(digest));
+        if verifier.verify(msg_v2.as_bytes(), &sig_v2).is_err() { return false; }
+    }
+    true
+}
+
+/// Cryptographically verifies a single Ed25519 OpenFace witness attestation (v1 + optional v2 label binding).
+pub fn verify_openface_attestation(manifest: &OpenFaceManifest, att: &OpenFaceAttestation) -> bool {
+    canonical_openface_manifest_digest(manifest).is_ok_and(|digest| verify_openface_attestation_with_digest(att, &digest))
+}
+
+/// Upstream `DefaultTrustedWitnessKeys` (`pkg/manifest/witness.go`, openface-ai/openface @ v0.3.7).
 const OFFICIAL_OPENFACE_WITNESS_KEYS: &[&str] = &[
-    // openface-epyc-datasets (primary witness)
-    "1040fc46439a75614f4efeda20008ee3774a859080b1646e64fa0580fd636e71",
-    // openface-witness-1 (Helsinki witness)
-    "61c4c7ba48d414f6a3b191271d2e08e8ab2bfb9a7b22bc3e12c047838c0c0837",
+    "1040fc46439a75614f4efeda20008ee3774a859080b1646e64fa0580fd636e71", // openface-epyc-datasets
+    "61c4c7ba48d414f6a3b191271d2e08e8ab2bfb9a7b22bc3e12c047838c0c0837", // openface-witness-1
 ];
+
+fn pinned_witness_name(pk_hex: &str) -> Option<&'static str> {
+    match pk_hex {
+        "1040fc46439a75614f4efeda20008ee3774a859080b1646e64fa0580fd636e71" => Some("openface-epyc-datasets"),
+        "61c4c7ba48d414f6a3b191271d2e08e8ab2bfb9a7b22bc3e12c047838c0c0837" => Some("openface-witness-1"),
+        _ => None,
+    }
+}
+
+/// Spoof-resistant human label matching upstream `DisplayWitnessLabel` (`pkg/manifest/witness.go:37-56`).
+pub fn display_witness_label(att: &OpenFaceAttestation) -> String {
+    let Some(pk) = parse_canonical_ed25519_pubkey(&att.public_key_hex) else { return "invalid-key".into(); };
+    let pk_hex = hex::encode(pk);
+    let has_v2 = att.signature_v2_hex.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if has_v2 {
+        let id = att.witness_id.trim();
+        if !id.is_empty() { return id.to_string(); }
+        if let Some(pinned) = pinned_witness_name(&pk_hex) { return pinned.into(); }
+        return format!("key:{}", &pk_hex[..12]);
+    }
+    if let Some(pinned) = pinned_witness_name(&pk_hex) { return pinned.into(); }
+    format!("key:{} (unverified v1 label)", &pk_hex[..12])
+}
+
+/// Returns true if `manifest` exceeds `MAX_OPENFACE_ATTESTATIONS` or carries any invalid attestation.
+pub fn has_invalid_attestation(manifest: &OpenFaceManifest) -> bool {
+    if manifest.attestations.is_empty() { return false; }
+    if manifest.attestations.len() > MAX_OPENFACE_ATTESTATIONS { return true; }
+    let Ok(digest) = canonical_openface_manifest_digest(manifest) else { return true; };
+    manifest.attestations.iter().any(|att| !verify_openface_attestation_with_digest(att, &digest))
+}
 
 /// Witness keys approved for `mirror_url`: the pinned upstream keys when it is the official
 /// `https://` gateway (`openface.co` or a subdomain, upstream `IsOfficialGatewayURL`), else none.
@@ -469,33 +552,47 @@ pub fn approved_openface_witness_keys(mirror_url: &str) -> &'static [&'static st
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OpenFaceWitnessCounts {
-    /// Unique keys whose Ed25519 signature over the canonical digest verified.
+    /// Unique canonical keys whose Ed25519 signature over the canonical digest verified.
     pub valid_signatures: usize,
     /// Those of `valid_signatures` whose key is an approved witness.
     pub trusted_witnesses: usize,
 }
 
-/// Counts unique valid signers over `manifest` and how many are in `approved_keys`. A manifest of
-/// any other schema version never verifies.
+/// Counts unique canonical valid signers over `manifest` and how many are in `approved_keys`.
+/// Fails closed on unknown schema versions, >32 attestations, or any invalid attestation.
 pub fn count_openface_witnesses(manifest: &OpenFaceManifest, approved_keys: &[&str]) -> OpenFaceWitnessCounts {
-    if manifest.schema_version != OPENFACE_SCHEMA_VERSION { return OpenFaceWitnessCounts::default(); }
-    let mut valid = std::collections::BTreeSet::new();
-    for att in &manifest.attestations {
-        let key = att.public_key_hex.trim().to_ascii_lowercase();
-        if !valid.contains(&key) && verify_openface_attestation(manifest, att) {
-            valid.insert(key);
+    if manifest.schema_version != OPENFACE_SCHEMA_VERSION || manifest.attestations.is_empty() || has_invalid_attestation(manifest) {
+        return OpenFaceWitnessCounts::default();
+    }
+    let approved: BTreeSet<[u8; 32]> = approved_keys.iter().filter_map(|k| parse_canonical_ed25519_pubkey(k)).collect();
+    let mut valid = BTreeSet::new();
+    for att in manifest.attestations.iter().take(MAX_OPENFACE_ATTESTATIONS) {
+        if let Some(pk) = parse_canonical_ed25519_pubkey(&att.public_key_hex) {
+            valid.insert(pk);
         }
     }
-    let trusted_witnesses = valid.iter()
-        .filter(|key| approved_keys.iter().any(|approved| approved.trim().eq_ignore_ascii_case(key)))
-        .count();
+    let trusted_witnesses = valid.iter().filter(|pk| approved.contains(*pk)).count();
     OpenFaceWitnessCounts { valid_signatures: valid.len(), trusted_witnesses }
 }
 
 pub fn audit_openface_entry(mirror_url: &str, entry: &OpenFaceCatalogEntry) -> OpenFaceAuditedItem {
     let m = &entry.manifest;
-    let witnesses = count_openface_witnesses(m, approved_openface_witness_keys(mirror_url));
-    let pickle_warning_files = audit_pickle_paths(m.files.iter().map(|f| f.path.as_str()));
+    let approved = approved_openface_witness_keys(mirror_url);
+    let witnesses = count_openface_witnesses(m, approved);
+    let approved_set: BTreeSet<[u8; 32]> = approved.iter().filter_map(|k| parse_canonical_ed25519_pubkey(k)).collect();
+    let mut seen_labels = BTreeSet::new();
+    let verified_witness_labels: Vec<String> = if witnesses.trusted_witnesses > 0 {
+        m.attestations.iter().filter_map(|att| {
+            let pk = parse_canonical_ed25519_pubkey(&att.public_key_hex)?;
+            (approved_set.contains(&pk) && seen_labels.insert(pk)).then(|| display_witness_label(att))
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let scanned = OpenFaceSecurityAudit::for_local_paths(m.files.iter().map(|f| f.path.as_str()));
+    let pickle_warning_files = scanned.pickle_files;
+    let python_warning_files = if !scanned.python_files.is_empty() { scanned.python_files } else { m.security.python_files.clone() };
+    let has_python_code = scanned.has_python_code || m.security.has_python_code || !python_warning_files.is_empty();
     let raw_lic = m.license.trim();
     let license = (!raw_lic.is_empty()).then(|| raw_lic.to_string());
     let (seeding_eligible, seeding_denial_reason) = if !entry.has_torrent_blob {
@@ -541,6 +638,9 @@ pub fn audit_openface_entry(mirror_url: &str, entry: &OpenFaceCatalogEntry) -> O
         valid_signature_count: witnesses.valid_signatures,
         trust_badge,
         pickle_warning_files,
+        has_python_code,
+        python_warning_files,
+        verified_witness_labels,
         seeding_eligible,
         seeding_denial_reason,
         summary: m.summary.clone(),
@@ -664,7 +764,7 @@ fn read_listing<'a>(mirror: &str, raw: &'a [u8]) -> Result<Listing<'a>, OpenFace
         infohash_v1: m.infohash_v1.clone(), infohash_v2: m.infohash_v2.clone(),
         manifest_sha256: hex::encode(Sha256::digest(envelope.manifest.get().as_bytes())),
         signed_payload_sha256: hex::encode(canonical_openface_manifest_digest(m)?),
-        archive_only: true, trust_policy_version: "openface-witness-v1".into(),
+        archive_only: true, trust_policy_version: "openface-witness-v2".into(),
     };
     selection.id = selection.fingerprint();
     let issue = download_issue(&entry, &selection, envelope.file_count);
@@ -742,7 +842,7 @@ pub async fn fetch_openface_browse(
         let Listing { entry, selection, download_issue, .. } = read_listing(&mirror, raw.get().as_bytes())?;
         if !seen.insert(selection.id.clone()) || query.max_size_bytes.is_some_and(|limit| entry.manifest.total_size_bytes > limit) { continue; }
         let item = audit_openface_entry(&mirror, &entry);
-        if query.safe_only && (!item.pickle_warning_files.is_empty() || entry.manifest.security.has_pickle_files) { continue; }
+        if query.safe_only && (!item.pickle_warning_files.is_empty() || entry.manifest.security.has_pickle_files || item.has_python_code) { continue; }
         let files = if download_issue.is_some() { Vec::new() } else {
             entry.manifest.files.iter().map(|f| {
                 let spec = entry.manifest.file_spec(f);
@@ -1174,7 +1274,7 @@ fn pack_openface_hybrid<'a>(
     if sorted.is_empty() {
         return Err(OpenFaceError::InvalidPayload("cannot pack empty file set".into()));
     }
-    sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    sorted.sort_by(|a, b| compare_canonical_paths(a.0, b.0));
 
     // Supplied sizes choose the piece length. Fresh sizes determine alignment and detect changes.
     let mut sizes: Vec<u64> = sorted.iter()
@@ -1245,7 +1345,8 @@ fn pack_openface_hybrid<'a>(
             v1_files_enc.push(b'e'); v1_files_enc.push(b'e');
         }
 
-        let fmt = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("raw").to_ascii_lowercase();
+        let fmt = rel.rsplit('/').next().and_then(|b| b.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty()).unwrap_or_else(|| "raw".into());
         out_files.push(OpenFaceFileEntry {
             path: rel.to_string(),
             size_bytes: len,
@@ -1300,9 +1401,10 @@ fn pack_openface_hybrid<'a>(
     for (k, v) in root_map { benc_bytes(&mut torrent_bytes, &k); torrent_bytes.extend_from_slice(&v); }
     torrent_bytes.push(b'e');
 
-    let mut magnet = format!("magnet:?xt=urn:btmh:1220{infohash_v2}&xt=urn:btih:{infohash_v1}&dn={name}");
-    for t in trackers { magnet.push_str("&tr="); magnet.push_str(t); }
-    for w in webseeds { magnet.push_str("&ws="); magnet.push_str(w); }
+    let qesc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let mut magnet = format!("magnet:?xt=urn:btmh:1220{infohash_v2}&xt=urn:btih:{infohash_v1}&dn={}", qesc(name));
+    for t in trackers { magnet.push_str("&tr="); magnet.push_str(&qesc(t)); }
+    for w in webseeds { magnet.push_str("&ws="); magnet.push_str(&qesc(w)); }
 
     Ok(PackedOpenFaceHybrid {
         name: name.to_string(),
@@ -1356,7 +1458,7 @@ pub fn collect_local_dir_for_packing(dir: &Path) -> Result<Vec<(String, PathBuf,
         Ok(())
     }
     walk(dir, dir, &mut visited, &mut out)?;
-    out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    out.sort_by(|a, b| compare_canonical_paths(&a.0, &b.0));
     Ok(out)
 }
 
@@ -1453,6 +1555,7 @@ mod tests {
                 witness_id: "openface-epyc-datasets".into(),
                 public_key_hex: hex::encode(key.public_key().as_ref()),
                 signature_hex: hex::encode(key.sign(&digest).as_ref()),
+                signature_v2_hex: None,
                 signed_at: manifest.created_at,
             }];
             manifest

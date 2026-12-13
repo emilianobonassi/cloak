@@ -110,6 +110,12 @@ pub fn sha1_hex(data: &[u8]) -> String {
     hex::encode(digest)
 }
 
+/// Compares two `/`-separated relative paths component-by-component in raw UTF-8 byte order,
+/// matching BEP-52 `info["file tree"]` traversal and upstream `torrentpack.CompareCanonicalPaths`.
+pub fn compare_canonical_paths(a: &str, b: &str) -> std::cmp::Ordering {
+    a.split('/').map(str::as_bytes).cmp(b.split('/').map(str::as_bytes))
+}
+
 /// Validates a relative path against traversal, absolute paths, Windows reserved names,
 /// control characters, trailing dots/spaces, and length/depth ceilings (`ART-04`).
 pub fn validate_safe_relative_path(rel: &str) -> Result<Vec<String>, BencodeError> {
@@ -142,12 +148,14 @@ pub fn validate_safe_relative_path(rel: &str) -> Result<Vec<String>, BencodeErro
     Ok(parts)
 }
 
+type BDictEntry<'a> = (&'a [u8], BVal<'a>, (usize, usize));
+
 #[derive(Debug)]
 enum BVal<'a> {
     Int(i64),
     Bytes(&'a [u8]),
     List(Vec<BVal<'a>>),
-    Dict(Vec<(&'a [u8], BVal<'a>, (usize, usize))>),
+    Dict(Vec<BDictEntry<'a>>),
 }
 
 struct BDecoder<'a> { raw: &'a [u8], pos: usize }
@@ -215,7 +223,7 @@ impl<'a> BDecoder<'a> {
     }
 }
 
-fn dict_get<'a, 'b>(entries: &'b [(&'a [u8], BVal<'a>, (usize, usize))], key: &[u8]) -> Option<(&'b BVal<'a>, (usize, usize))> {
+fn dict_get<'a, 'b>(entries: &'b [BDictEntry<'a>], key: &[u8]) -> Option<(&'b BVal<'a>, (usize, usize))> {
     entries.iter().find(|(k, _, _)| *k == key).map(|(_, v, span)| (v, *span))
 }
 fn as_utf8(v: &BVal<'_>) -> Result<String, BencodeError> {
@@ -324,6 +332,10 @@ pub fn parse_v1_torrent_bytes(raw: &[u8]) -> Result<ParsedTorrentV1, BencodeErro
     if expected_pieces != piece_count {
         return Err(BencodeError::Malformed(format!("piece count {piece_count} != expected {expected_pieces}")));
     }
+    if is_hybrid_v2 {
+        let piece_layers = dict_get(&root_entries, b"piece layers").and_then(|(v, _)| match v { BVal::Dict(d) => Some(d.as_slice()), _ => None });
+        validate_hybrid_file_tree(info_entries, piece_layers, piece_length, &files)?;
+    }
 
     let raw_info_sha256 = hex::encode(Sha256::digest(raw_info_slice));
     Ok(ParsedTorrentV1 {
@@ -345,6 +357,65 @@ pub fn parse_v1_torrent_bytes(raw: &[u8]) -> Result<ParsedTorrentV1, BencodeErro
         padding_file_count,
         files,
     })
+}
+
+fn validate_hybrid_file_tree(
+    info_entries: &[BDictEntry<'_>],
+    piece_layers: Option<&[BDictEntry<'_>]>,
+    piece_length: u64,
+    v1_files: &[TorrentFileInfo],
+) -> Result<(), BencodeError> {
+    let Some((BVal::Dict(tree), _)) = dict_get(info_entries, b"file tree") else {
+        return Err(BencodeError::MissingField("info.file tree"));
+    };
+    fn walk(
+        entries: &[BDictEntry<'_>],
+        prefix: &mut Vec<String>,
+        piece_layers: Option<&[BDictEntry<'_>]>,
+        piece_length: u64,
+        out: &mut Vec<(String, u64)>,
+    ) -> Result<(), BencodeError> {
+        if entries.is_empty() { return Err(BencodeError::Malformed("empty file tree node".into())); }
+        for (key, val, _) in entries {
+            let BVal::Dict(sub) = val else { return Err(BencodeError::Malformed("file tree entry is not a dict".into())); };
+            if key.is_empty() {
+                if prefix.is_empty() { return Err(BencodeError::Malformed("file leaf at file tree root".into())); }
+                let len = as_u64(dict_get(sub, b"length").ok_or(BencodeError::MissingField("file tree.length"))?.0)?;
+                let root_opt = dict_get(sub, b"pieces root").map(|(v, _)| v);
+                if len == 0 {
+                    if root_opt.is_some() { return Err(BencodeError::Malformed("zero-length file must omit pieces root".into())); }
+                } else {
+                    let Some(BVal::Bytes(root)) = root_opt else { return Err(BencodeError::MissingField("file tree.pieces root")); };
+                    if root.len() != 32 { return Err(BencodeError::Malformed("pieces root must be 32 bytes".into())); }
+                    if len > piece_length {
+                        let expected_len = (len.div_ceil(piece_length) as usize).saturating_mul(32);
+                        let layer_ok = piece_layers.and_then(|pl| dict_get(pl, root))
+                            .is_some_and(|(v, _)| matches!(v, BVal::Bytes(b) if b.len() == expected_len));
+                        if !layer_ok { return Err(BencodeError::Malformed("missing or invalid piece layers entry".into())); }
+                    }
+                }
+                let rel = prefix.join("/");
+                validate_safe_relative_path(&rel)?;
+                out.push((rel, len));
+            } else {
+                let seg = std::str::from_utf8(key).map_err(|_| BencodeError::Malformed("non-utf8 file tree key".into()))?;
+                if seg.contains('/') || seg.contains('\\') || prefix.len() >= MAX_PATH_COMPONENTS {
+                    return Err(BencodeError::UnsafePath(seg.into(), "invalid file tree segment"));
+                }
+                prefix.push(seg.to_string());
+                walk(sub, prefix, piece_layers, piece_length, out)?;
+                prefix.pop();
+            }
+        }
+        Ok(())
+    }
+    let mut v2_files = Vec::new();
+    walk(tree, &mut Vec::new(), piece_layers, piece_length, &mut v2_files)?;
+    let v1_real: Vec<(&str, u64)> = v1_files.iter().filter(|f| !f.is_padding).map(|f| (f.relative_path.as_str(), f.length)).collect();
+    if v2_files.len() != v1_real.len() || v2_files.iter().zip(&v1_real).any(|((p2, l2), (p1, l1))| p2 != p1 || l2 != l1) {
+        return Err(BencodeError::Malformed("hybrid v1 files order/lengths disagree with BEP-52 file tree".into()));
+    }
+    Ok(())
 }
 
 fn enc_bytes(out: &mut Vec<u8>, b: &[u8]) {

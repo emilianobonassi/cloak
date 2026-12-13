@@ -56,7 +56,8 @@ fn main() -> ExitCode {
     serve()
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+// 4 workers keep Stats/Stop IPC responsive if `librqbit` blocks on non-sparse `set_len` (HFS+/exFAT/SMB).
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn serve() -> ExitCode {
     let args = match Args::parse() {
         Ok(a) => a,

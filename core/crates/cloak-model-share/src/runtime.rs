@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::bencode::ParsedTorrentV1;
 use crate::coordinator::{
-    ActiveShareRecord, CommittedInstallRecord, CoordinatorError, CoordinatorJournal,
+    ActiveShareRecord, CommittedInstallRecord, CoordinatorError, CoordinatorJournal, DataDirFsProbe,
     ModelDistributionCoordinator, REVOKED_BY_POLICY, SharingState,
 };
 use crate::openface::{
@@ -135,6 +135,8 @@ pub struct ShareRuntimeSnapshot {
     pub live_transfers: Vec<LiveTransferStatus>,
     pub worker_binary_available: bool,
     pub seed_blocks: BTreeMap<String, &'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_probe: Option<DataDirFsProbe>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -367,6 +369,7 @@ impl ShareRuntimeManager {
                 }
             }
         }
+        let fs_probe = self.coordinators.try_lock().ok().and_then(|o| o.get(data_dir).map(|c| c.fs_probe().clone()));
         let worker_binary_available = resolve_share_worker_binary(std::env::current_exe().ok().as_deref()).is_some();
         Ok(ShareRuntimeSnapshot {
             posture: probe_worker_sandbox_posture(),
@@ -375,6 +378,7 @@ impl ShareRuntimeManager {
             live_transfers,
             worker_binary_available,
             seed_blocks,
+            fs_probe,
         })
     }
 
