@@ -288,6 +288,10 @@ enum LocalContextAPI {
                 outcome = await writeDraftData(title: (args["title"] as? String) ?? "", content: (args["content"] as? String) ?? "", folderName: args["folder_name"] as? String, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_"):
+                outcome = await domainToolData(op: "science.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let nb where nb.hasPrefix("cloak_notebook_"):
+                outcome = await domainToolData(op: "notebooks.mcp_call", name: nb, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case "cloak_regents_describe", "cloak_regents_prepare",
                  "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
@@ -415,15 +419,59 @@ enum LocalContextAPI {
         }.value
     }
 
+    private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
+        let scope: AgentPermissionScope = switch name {
+        case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
+        case "cloak_notebook_attach_file": .readLibraryFiles
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change": .writeDrafts
+        case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
+        default: .readProjects
+        }
+        switch await pc.authorize(appID: app.id, appName: app.name, scope: scope, endpoint: endpoint, purpose: purpose ?? "Cloak MCP tool \(name)") {
+        case .denied(let c, let m): return .failure(APIError(status: 403, code: c, message: m))
+        case .allowed:
+            var payload: [String: Any] = ["name": name, "arguments": args, "callerLabel": app.name, "isRemote": isRemote]
+            if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
+            if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
+            if op == "science.mcp_call" {
+                if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksUnixPath"] = sock }
+                if name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
+                    let probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
+                }
+            }
+            guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else {
+                return .failure(APIError(status: 400, code: "invalid_request", message: "Could not encode MCP arguments for \(name)."))
+            }
+            let rawResult: Result<Data, CloakFFIError> = await Task.detached(priority: .userInitiated) {
+                do { return .success(try CloakFFI.invokeRawJSONData(op, rawParamsJSON: reqJSON)) }
+                catch let e as CloakFFIError { return .failure(e) }
+                catch { return .failure(CloakFFIError(code: "mcp_error", message: error.localizedDescription)) }
+            }.value
+            switch rawResult {
+            case .success(let data):
+                let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["ok": true]
+                pc.appendOutcomeAudit(appID: app.id, appName: app.name, endpoint: endpoint, scope: scope, purpose: purpose, detail: "Invoked \(name).")
+                return .success(obj)
+            case .failure(let err):
+                let forbidden = ["scientific_safety_boundary_violation", "network_gate_blocked", "tor_required", "unverified_contract", "legal_non_delegable", "approval_required", "remote_host_path_forbidden", "unsafe_path", "disclosure_blocked"].contains(err.code)
+                return .failure(APIError(status: forbidden ? 403 : 400, code: err.code, message: err.message))
+            }
+        }
+    }
+
     private static func allMcpToolDefinitions() -> [[String: Any]] {
         var list = mcpToolDefinitions
         if let localAI = (try? CloakFFI.localAIMcpToolDefsJSON()).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) {
             list.append(contentsOf: localAI)
         }
-        if let data = try? CloakFFI.invokeRawJSONData("taskmarket.mcp_tools"),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let tmTools = obj["tools"] as? [[String: Any]] {
-            list.append(contentsOf: tmTools)
+        for op in ["taskmarket.mcp_tools", "science.mcp_tools", "notebooks.mcp_tools"] {
+            if let data = try? CloakFFI.invokeRawJSONData(op),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let tools = obj["tools"] as? [[String: Any]] {
+                list.append(contentsOf: tools)
+            }
         }
         return list
     }

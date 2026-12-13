@@ -7,7 +7,7 @@ import Observation
 import SwiftUI
 
 struct LocalWorkspaceView: View {
-    @MainActor @Observable final class Selection { var page: Page? = .models }
+    @MainActor @Observable final class Selection { var page: Page? = .models; var selectedNotebookID: String? }
     let chat: Chat; let supervisor: Supervisor; let downloads: [ModelDownload]; let adapterDownloads: [String: ModelDownload]
     let door: Door; let showChat: @MainActor () -> Void; @Bindable var selection: Selection
 
@@ -18,19 +18,19 @@ struct LocalWorkspaceView: View {
         var defaultPage: Page { switch self { case .models: .models; case .files: .library; case .voiceMedia: .voiceNotes; case .inboxProfile: .inbox; case .secretsBroker: .secretsBroker; case .offlinePacks: .datasets } }
         var subPages: [Page] {
             switch self {
-            case .models: [.models]; case .files: [.library, .recipes]; case .voiceMedia: Places.isDev ? [.voiceNotes, .media] : [.voiceNotes]
+            case .models: [.models]; case .files: [.library, .notebooks, .recipes]; case .voiceMedia: Places.isDev ? [.voiceNotes, .media] : [.voiceNotes]
             case .inboxProfile: [.inbox, .aiProfile, .memoryProjects]; case .secretsBroker: [.secretsBroker]; case .offlinePacks: [.datasets, .archive, .localAccess, .overview]
             }
         }
     }
     enum Page: String, CaseIterable, Identifiable {
-        case models = "Models", overview = "Summary", library = "Files & Search", inbox = "Private Inbox", aiProfile = "AI Profile"
+        case models = "Models", overview = "Summary", library = "Files & Search", notebooks = "Notebooks", inbox = "Private Inbox", aiProfile = "AI Profile"
         case memoryProjects = "Memory & Projects", recipes = "Recipes", voiceNotes = "Voice Notes", media = "Media"
         case secretsBroker = "Secrets & SSH", localAccess = "Local Access", datasets = "Offline Packs", archive = "Backup & Restore"
         var id: Self { self }
         var pillar: Pillar {
             switch self {
-            case .models: .models; case .library, .recipes: .files; case .voiceNotes, .media: .voiceMedia
+            case .models: .models; case .library, .notebooks, .recipes: .files; case .voiceNotes, .media: .voiceMedia
             case .inbox, .aiProfile, .memoryProjects: .inboxProfile; case .secretsBroker: .secretsBroker; case .datasets, .archive, .localAccess, .overview: .offlinePacks
             }
         }
@@ -79,6 +79,7 @@ struct LocalWorkspaceView: View {
         case .models: LlamaPane(settings: chat.settings, downloads: downloads, adapterDownloads: adapterDownloads, rewording: supervisor.manifest.rewordingModel).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
         case .overview: overview
         case .library: LibraryAnswersView(chat: chat) { openModelsFromCurrentPage() }
+        case .notebooks: NotebookLibraryView(settings: chat.settings, selection: selection)
         case .inbox: PrivateInboxView(chat: chat, openInChat: { AppDelegate.current?.openLocalChatWithDraft($0) }, openAIProfile: { selection.page = .aiProfile }, openModels: { openModelsFromCurrentPage() })
         case .aiProfile: AIProfileView(chat: chat) { openModelsFromCurrentPage() }
         case .memoryProjects: MemoryProjectsView(settings: chat.settings)

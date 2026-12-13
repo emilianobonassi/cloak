@@ -488,6 +488,39 @@ No single competitor combines all five layers Cloak occupies. Today, users eithe
 | **Tier 3** | `offline-meeting-notes` *(Watch)* | **100% Offline Private Meeting Recorder** *(ScreenCaptureKit + `SpeechAnalyzer`)* | Expands Cloak's addressable audience 5× beyond coders: private local Zoom/Meet/in-person transcription & action items (like Granola/MacWhisper) with zero cloud bot joining the call, reusing Cloak's 0 MB `SpeechAnalyzer`, encrypted store, and Projects. | Strictly Local (`0700`, `.metadata_never_index`); zero network traffic. | Medium |
 | **Tier 3** | `lan-cluster` *(Watch)* | **Multi-Mac LAN Private Inference** *(Exo / `mlx.distributed` opt-in)* | Lets users with a Mac Studio + MacBook Pro shard 70B–600B models privately across their own desk instead of paying cloud APIs. | Opt-in mTLS-authenticated private LAN only; hard-blocked under single-device **Local only** unless explicitly allowed. | High |
 
+### Bio Protocol, Molecule Labs & marimo Notebooks *(Release Cut 1 — macOS-First)*
+
+#### Bio Protocol (`bio-protocol`)
+- **ID:** `bio-protocol`
+- **Status:** Planned *(Release Cut 1 implemented on feature branch `feat/bio-molecule-phase1`; live BIOS API/x402 & Release Cut 2 Launchpad/Tokenization handoffs gated on upstream verification)*
+- **User benefit:** Private, local-first literature/evidence synthesis, OpenLabs/OpenLabs Index research discovery, and local Metal scientific model workflows inside `Work → Bio` with strict scientific safety boundaries and zero clearnet leakage.
+- **Cloak baseline:** Shared Rust core (`core/crates/cloak-core/src/science.rs`), FFI (`science.*`/`bio.*`), dual CloakDoor MCP registration (12 core `cloak_bio_*`/`cloak_mol_*`/`cloak_science_*` tools), and macOS SwiftUI `Work → Bio` (`Explore`, `Research`, `Labs`) consuming Cloak's shared Notebook Service via `"Analyze in Notebook"`.
+- **Evidence grade:** `implemented` & `fixture/unit-tested` (Release Cut 1 read-only, disclosure preview, safety boundary, Tor fail-closed gate, crash-safe journal); `documented` (OpenLabs / BIOS docs); `source-observed` (Nov 12, 2026 Base x402 payee); `unavailable` (live BIOS x402/API-key dispatch, OpenLabs write API, Bio Launchpad ABI).
+- **Boundary:** Strictly literature, patents, clinical trials, public databases, and evidence synthesis ONLY — BIOS binder design, protein/sequence optimization, wet-lab planning/execution, synthesis, and pathogen engineering are permanently excluded.
+
+#### Molecule Labs (`molecule`)
+- **ID:** `molecule`
+- **Status:** Planned *(Release Cut 1 implemented on feature branch `feat/bio-molecule-phase1`; private envelope crypto & Base Labs onchain writes fail closed pending upstream verification)*
+- **User benefit:** Local-first research data-room inspection, honest non-zero-knowledge encryption labeling, separate `Agent Contributor` attribution, and read-only contract/legal separation inside `Work → Bio → Labs`.
+- **Cloak baseline:** Shared Rust core (`core/crates/cloak-core/src/science.rs`), `MoleculeEnvelope` trait (`UnverifiedProtocolEnvelope` fail-closed default), compiled 10-entry contract manifest (5 legacy Ethereum IP-NFT `Documented`, 3 third-party observed Base Labs `SourceObserved` read-only), `cloak_mol_*` MCP tools, and macOS SwiftUI `Labs` tab.
+- **Evidence grade:** `implemented` & `fixture/unit-tested` (Release Cut 1 read-only, non-ZK labeling, symlink/remote staging defense, legal separation); `documented` (legacy Ethereum IP-NFT contracts); `source-observed` (Nov 12, 2026 Base Labs contracts); `unavailable` (upstream `MoleculeEnvelope` cipher/key-service spec & official Molecule Base deployment registry).
+- **Boundary:** Never equate token balance with legal patent ownership (`"Rights interpretation: Not computed by Cloak"`). Never describe Molecule private files as zero-knowledge (`"Private · Encrypted locally · Key access: Contributors + Owner · Molecule key service involved"`; unknown defaults to Local confidential).
+
+#### marimo Notebooks (`marimo`)
+- **ID:** `marimo`
+- **Status:** Planned *(Release Cut 1 local-first substrate implemented on feature branch `feat/bio-molecule-phase1`; signed macOS arm64 Notebook Runtime Pack & self-hosted `marimoHub` remote sync/conflict UI planned for Release Cut 2)*
+- **User benefit:** Treat `.py` marimo notebooks as a first-class Cloak document type and execution service across `Local → Files → Notebooks` and `Work → Bio`, keeping execution local-first, offline-capable, untrusted-by-default (`SourceOnly`), and independently permissioned for humans and agents.
+- **Cloak baseline:** Shared Rust substrate (`core/crates/cloak-core/src/notebooks/{mod.rs,runtime.rs}`, `MemoryGovernor` `NotebookPython`/`NotebookWasm`), 12 typed `cloak_notebook_*` MCP tools in Rust & macOS CloakDoor, macOS SwiftUI `Local → Files → Notebooks` with loopback-pinned token-authenticated `MarimoWebView` (`WKWebView`, zero native JS bridges), `.ipynb` importer, 7 export formats, WASM `MW` compatibility check, and runtime-pack SHA-256 tamper verification.
+- **Evidence grade:** `implemented` & `fixture/unit-tested` (document service, `SourceOnly` default, isolated loopback launch spec, independent `Inspect`/`Suggest`/`Drive` permissions, crash recovery, WASM `MW` check, BioEmu2-MLX starter notebook); `documented` (`marimo 0.26.1` Apache-2.0 CLI/PEP 723/export); `unavailable` (signed/notarized arm64 Python Runtime Pack & Release Cut 2 live Hub REST client).
+- **Boundary:** Never treat `marimo edit --sandbox` / `uv` as host filesystem or network isolation. Never auto-execute imported notebooks (`SourceOnly` default). Never expose wallet keys to Python (proposals only).
+
+#### BioEmu2-MLX (`bioemu2-mlx`)
+- **ID:** `bioemu2-mlx`
+- **Status:** Planned *(Cataloged as **Recommended for Science** in `reference/tested-local-models.json`, `LocalModelRole.science`, `LlamaPane`, and `Work → Bio → Explore` with one-click `"Open BioEmu2-MLX Notebook in marimo"` on `feat/bio-molecule-phase1`)*
+- **User benefit:** Metal-accelerated local biomolecular equilibrium conformational sampling and molecular dynamics analysis on Apple Silicon Macs (`bios-labs/BioEmu2-MLX`, MIT, ~2 GB weights; reported `9.9–14.5×` faster than PyTorch-MPS, 20 ubiquitin structures in 12.7s, 50 µs adenylate kinase trajectory in 64 min), keeping unpublished sequences on-device via local alignments.
+- **Evidence grade:** `documented` / `source-observed` (`huggingface.co/bios-labs/BioEmu2-MLX` model card & MIT license); `unavailable` (pinned commit SHA-256 weight receipts & bundled MLX runtime pack).
+- **Boundary:** Benign conformational sampling & trajectory analysis only; runs in a local Python/MLX / marimo environment (not Cloak's GGUF chat server). Local alignments stay strictly on-device (`LocalOnly`, network Off).
+
 ### Product ideation: 6 structural levers to make Cloak 10x better
 
 1. **Collapse First-Run Complexity ("Two Clear Doors + Invisible Rails"):** Lead first launch with two obvious choices — **Local (`$0`)** (auto-selecting the single best model/engine for the Mac's RAM) and **Protect My Coding Agents (Cloak Incognito)** (listing detected agents with 1-click **Connect**). Abstract cloud funding behind one unified balance in **Funds** with production Card / Apple Pay top-up (`OnRamp.swift`), keeping `Arc` / `Base` / `Tempo` / `Relay.link` mechanics tucked behind an optional *Manage Wallets & Chains* disclosure.

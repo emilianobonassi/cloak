@@ -438,5 +438,25 @@
     "recommendedMinChipTier": 2,
     "capabilities": {"images": false, "tools": false, "streaming": true, "reasoningEffort": false},
     "evidence": "40.2 GB IQ4_XS / 45.5 GB Q4_K_M weights before KV cache & buffers — starts at 64 GB tier once mainstream llama.cpp integration lands."
+  },
+  {
+    "id": "bioemu2-mlx",
+    "builtInModelName": null,
+    "name": "BioEmu2-MLX (Protein Ensembles & MD)",
+    "role": "science",
+    "usedFor": "Apple Silicon Metal equilibrium conformational sampling & local molecular dynamics (supply a local alignment to keep unpublished sequences on your Mac)",
+    "repo": "bios-labs/BioEmu2-MLX",
+    "revision": "pending-pin-mlx",
+    "license": "MIT",
+    "engine": "MLX + Metal (Python / marimo)",
+    "status": "evaluationCandidate",
+    "downloadGB": 2.0,
+    "workingMemoryGB": 10.7,
+    "testedContextTokens": 0,
+    "minMacRAMGiB": 16,
+    "recommendedMinChipTier": 0,
+    "capabilities": {"images": false, "tools": false, "streaming": false, "reasoningEffort": false},
+    "highlightBadge": "Recommended for Science",
+    "evidence": "Published Apple Silicon MLX port by @biosdiscovery (MIT, ~2 GB weights; 9.9–14.5x faster than PyTorch-MPS, 20 ubiquitin structures in 12.7 s, 50 us adenylate kinase trajectory in 64 min). Runs locally in Python/MLX or a Cloak marimo notebook; supply a local alignment so unpublished sequences never leave your Mac. Documented/source-observed; not a chat GGUF model."
   }
 ]

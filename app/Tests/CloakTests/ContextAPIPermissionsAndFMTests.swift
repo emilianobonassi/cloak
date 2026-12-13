@@ -134,6 +134,14 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_tm_stage_and_check", "cloak_tm_propose_action", "cloak_tm_list_ops", "cloak_tm_get_op",
             "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_reconcile_op",
             "cloak_tm_search_playbooks", "cloak_tm_record_dead_end", "cloak_tm_notify_match",
+            "cloak_bio_search_research", "cloak_bio_get_project", "cloak_bio_research", "cloak_bio_get_research_result",
+            "cloak_mol_list_labs", "cloak_mol_get_lab", "cloak_mol_list_files",
+            "cloak_mol_stage_upload", "cloak_mol_propose_upload", "cloak_mol_propose_role_change",
+            "cloak_science_list_ops", "cloak_science_reconcile_op",
+            "cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_create", "cloak_notebook_get_cells",
+            "cloak_notebook_propose_cell_edit", "cloak_notebook_commit_cell_edits", "cloak_notebook_run_cells",
+            "cloak_notebook_interrupt", "cloak_notebook_get_outputs", "cloak_notebook_add_dependency",
+            "cloak_notebook_attach_file", "cloak_notebook_export",
         ]
         #expect(toolNames == expectedTools)
         // Verify macOS Door exposes Taskmarket MCP tools under PermissionCenter enforcement!

@@ -45,7 +45,7 @@ struct LlamaPane: View {
             switch s { case .verifiedDefault: 0; case .verifiedAlternative: 1; case .evaluationCandidate: 2; case .experimentalEngine: 3; case nil: 4 }
         }
         func roleRank(_ r: LocalModelRole?) -> Int {
-            switch r { case .everyday: 0; case .fastSmall: 1; case .codingTools: 2; case .specialist: 3; case nil: 4 }
+            switch r { case .everyday: 0; case .fastSmall: 1; case .codingTools: 2; case .science: 3; case .specialist: 4; case nil: 5 }
         }
         return models.sorted { l, r in
             if l.fits != r.fits { return l.fits }
@@ -265,7 +265,7 @@ struct LlamaPane: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.padding(.vertical, 2)
 
-            ForEach([LocalModelRole.everyday, .fastSmall, .codingTools]) { role in
+            ForEach([LocalModelRole.everyday, .fastSmall, .codingTools, .science]) { role in
                 ForEach(LocalModelCatalog.recommendedList(for: role, memoryGiB: hardware.memoryGiB, chipTier: chipTier, chipGeneration: hardware.generation)) { rec in
                     let matching = rec.builtInModelName.flatMap { name in chatDownloads.first { $0.model.name == name } }
                     let isSelected = externalSelection == nil && matching?.model.name == chosenBuiltIn
@@ -273,15 +273,18 @@ struct LlamaPane: View {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: role.symbol).foregroundStyle(.tint).frame(width: roleSymbolWidth).padding(.top, 2).accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(role.title).font(.callout.weight(.semibold))
-                                Text("· \(rec.name)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                            TMFlowLayout(spacing: 6) {
+                                Text(verbatim: role.title).font(.callout.weight(.semibold))
+                                Text(verbatim: "· \(rec.name)").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                                 if let highlight = rec.highlightBadge {
-                                    Text(highlight).font(.caption2.weight(.semibold)).foregroundStyle(.tint)
+                                    Text(verbatim: highlight).font(.caption2.weight(.semibold)).foregroundStyle(.tint)
                                         .padding(.horizontal, 6).padding(.vertical, 1).background(.tint.opacity(0.14), in: Capsule()).fixedSize()
                                 } else { Self.statusPill(rec.status) }
                             }
-                            Text(rec.resourceSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            Text(verbatim: rec.resourceSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            if role == .science {
+                                Text(verbatim: rec.usedFor).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                             if let requirement {
                                 Text(requirement).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             } else if let matching, matching.fits, case .stopped = matching.state,

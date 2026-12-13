@@ -55,6 +55,7 @@ pub mod memory_governor;
 pub mod model_matrix;
 pub mod models;
 pub mod neural_pii;
+pub mod notebooks;
 pub mod opengradient;
 pub mod orbio;
 pub mod permissions;
@@ -70,6 +71,7 @@ pub mod regents_account;
 pub mod regents_work;
 pub mod remote_mcp;
 pub mod library_archive;
+pub mod science;
 pub mod scrub_engine;
 pub mod secrets_broker;
 pub mod security_profile;
@@ -98,10 +100,40 @@ pub use agents::{
 };
 pub use remote_mcp::{
     CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_CONTEXT_TOOLS,
+    REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS, REMOTE_MCP_NOTEBOOK_READ_TOOLS,
+    REMOTE_MCP_SCIENCE_PROPOSE_TOOLS, REMOTE_MCP_SCIENCE_READ_TOOLS,
     REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS, REMOTE_MCP_TASKMARKET_READ_TOOLS, REMOTE_MCP_TOKEN_PREFIX,
     RemoteMcpCreateOutcome, RemoteMcpLeaseOptions, RemoteMcpLeaseSummary, RemoteMcpStatus,
     RemoteMcpValidated, create_remote_mcp_lease, forward_mcp_jsonrpc_http, is_remote_mcp_safe_tool,
     record_remote_mcp_call, remote_mcp_status, revoke_remote_mcp_lease, validate_remote_mcp_token,
+};
+pub use notebooks::{
+    MARIMO_SANDBOX_HONESTY_NOTICE, MarimoExportFormat, MarimoServerLaunchSpec,
+    NotebookAgentPolicyPreset, NotebookCell, NotebookCellType, NotebookConsumerOrigin,
+    NotebookDocument, NotebookExecutionRecord, NotebookExportOutcome, NotebookFileGrant,
+    NotebookFormat, NotebookLibrarySnapshot, NotebookMcpContext, NotebookNetworkPolicy,
+    NotebookPermission, NotebookProvenance, NotebookRuntimeKind, NotebookRuntimePackManifest,
+    NotebookService, NotebookTrustLevel, PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION,
+    ProposedCellEdit, WasmCompatibilityReport, build_pep723_header, check_wasm_compatibility,
+    compute_capability_fingerprint, dispatch_notebook_mcp_tool_with_context, import_ipynb_bytes,
+    notebook_mcp_tool_definitions, render_marimo_source, trust_allows_runtime,
+};
+pub use science::{
+    BioAdapter, BioResearchRequest, BiosResearchMode, BiosResearchResult,
+    COMPILED_SCIENCE_CONTRACTS, CachedReadOnlyBioAdapter, ContractManifestEntry, DisclosurePreview,
+    EvidenceState, FileVisibility, LabFileEntry, LiteratureQueryKind,
+    MAX_REMOTE_SCIENCE_INLINE_BYTES, MOLECULE_LOCAL_CONFIDENTIAL_LABEL,
+    MOLECULE_PRIVATE_ENCRYPTED_LABEL, MOLECULE_PRIVATE_UNENCRYPTED_LABEL, MOLECULE_PUBLIC_LABEL,
+    MoleculeEnvelope, MoleculeLab, MoleculeRole, OpenLabsProject,
+    RIGHTS_INTERPRETATION_NOT_COMPUTED, ScienceController, ScienceError, ScienceIdentityKind,
+    ScienceIdentityStatus, ScienceMcpContext, ScienceNetworkGate, ScienceOpJournal, ScienceOpKind,
+    ScienceOpPhase, ScienceOperation, ScienceOutcomeTrack, SciencePaymentBinding,
+    SciencePrivacyProfile, ScienceRuntimeConfig, ScienceWorkspaceSnapshot, StagedSciencePayload,
+    UnverifiedProtocolEnvelope, baseline_lab_files, baseline_molecule_labs,
+    baseline_openlabs_catalog, build_research_disclosure_preview,
+    dispatch_science_mcp_tool_with_context, reject_any_symlink_in_path, sanitize_mcp_json,
+    science_mcp_tool_definitions, stage_science_payload, to_eip55_checksum as science_eip55_checksum,
+    validate_scientific_safety_request, verify_manifest_contract,
 };
 pub use hermes::{
     HERMES_REMOTE_MCP_SAFE_TOOLS, HERMES_REMOTE_MCP_TOKEN_PREFIX, HERMES_SESSION_AFFINITY_HEADER,

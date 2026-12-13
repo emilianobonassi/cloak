@@ -2,7 +2,7 @@ import CloakFFI
 import Foundation
 
 public enum LocalModelRole: String, CaseIterable, Identifiable, Codable, Sendable {
-    case everyday, fastSmall, codingTools, specialist
+    case everyday, fastSmall, codingTools, science, specialist
     public var id: Self { self }
     public var title: String { meta.0 }
     public var subtitle: String { meta.1 }
@@ -13,6 +13,7 @@ public enum LocalModelRole: String, CaseIterable, Identifiable, Codable, Sendabl
         case .everyday: ("Everyday", "Daily chat, writing, summaries, and local document assistance", "sparkles")
         case .fastSmall: ("Fast & small", "Quick replies, extraction, and tight-memory Macs (8–16 GB)", "bolt")
         case .codingTools: ("Coding & tools", "Multi-step coding, debugging, and Connected Apps (Cloak Incognito)", "chevron.left.forwardslash.chevron.right")
+        case .science: ("Science", "Metal-accelerated local scientific inference keeping sequences & data on your Mac", "atom")
         case .specialist: ("More models…", "Community variants, high-RAM specialists, and experimental engines", "flask")
         }
     }
@@ -57,8 +58,11 @@ public struct TestedModelRecord: Identifiable, Equatable, Codable, Sendable {
     public var resourceSummary: String {
         let dl = downloadGB < 1.0 ? String(format: "%.0f MB", downloadGB * 1000) : String(format: "%.1f GB", downloadGB)
         let ram = workingMemoryGB < downloadGB ? String(format: "%.1f GB RAM (SSD n-gram)", workingMemoryGB) : String(format: "%.1f GB RAM", workingMemoryGB)
-        let ctx = testedContextTokens >= 1000 ? "\(testedContextTokens / 1000)K ctx" : "\(testedContextTokens) ctx"
-        return "\(dl) download · ~\(ram) · \(ctx)"
+        if testedContextTokens > 0 {
+            let ctx = testedContextTokens >= 1000 ? "\(testedContextTokens / 1000)K ctx" : "\(testedContextTokens) ctx"
+            return "\(dl) download · ~\(ram) · \(ctx)"
+        }
+        return "\(dl) download · ~\(ram) · \(engine)"
     }
     public func fits(memoryGiB: Int) -> Bool { memoryGiB >= minMacRAMGiB }
     public func runsComfortably(memoryGiB: Int, chipTier: LocalChipTier) -> Bool { fits(memoryGiB: memoryGiB) && chipTier >= recommendedMinChipTier }
@@ -100,7 +104,7 @@ public enum LocalModelCatalog {
             let ev = records(for: .everyday, memoryGiB: memoryGiB, chipTier: chipTier).filter { $0.builtInModelName != nil }
             return ev.first(where: { $0.runsComfortably(memoryGiB: memoryGiB, chipTier: chipTier) })
                 ?? fast.first(where: { $0.fits(memoryGiB: memoryGiB) }) ?? c.first
-        case .fastSmall, .specialist: return c.first
+        case .fastSmall, .science, .specialist: return c.first
         }
     }
 

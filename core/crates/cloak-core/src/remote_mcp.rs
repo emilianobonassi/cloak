@@ -12,9 +12,19 @@ pub const REMOTE_MCP_TOKEN_PREFIX: &str = "cloak-rmcp-";
 pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &["cloak_get_profile", "cloak_search_library", "cloak_get_projects", "cloak_get_memory", "cloak_write_draft"];
 pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &["cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_search_playbooks", "cloak_tm_notify_match"];
 pub const REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS: &[&str] = &["cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_stage_and_check", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_propose_action", "cloak_tm_reconcile_op", "cloak_tm_record_dead_end"];
+pub const REMOTE_MCP_SCIENCE_READ_TOOLS: &[&str] = &["cloak_bio_search_research", "cloak_bio_get_project", "cloak_bio_get_research_result", "cloak_mol_list_labs", "cloak_mol_get_lab", "cloak_mol_list_files", "cloak_science_list_ops"];
+pub const REMOTE_MCP_SCIENCE_PROPOSE_TOOLS: &[&str] = &["cloak_bio_research", "cloak_mol_stage_upload", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_science_reconcile_op"];
+pub const REMOTE_MCP_NOTEBOOK_READ_TOOLS: &[&str] = &["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"];
+pub const REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS: &[&str] = &["cloak_notebook_create", "cloak_notebook_propose_cell_edit", "cloak_notebook_export"];
 
 pub fn is_remote_mcp_safe_tool(name: &str) -> bool {
-    REMOTE_MCP_CONTEXT_TOOLS.contains(&name) || REMOTE_MCP_TASKMARKET_READ_TOOLS.contains(&name) || REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS.contains(&name)
+    REMOTE_MCP_CONTEXT_TOOLS.contains(&name)
+        || REMOTE_MCP_TASKMARKET_READ_TOOLS.contains(&name)
+        || REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS.contains(&name)
+        || REMOTE_MCP_SCIENCE_READ_TOOLS.contains(&name)
+        || REMOTE_MCP_SCIENCE_PROPOSE_TOOLS.contains(&name)
+        || REMOTE_MCP_NOTEBOOK_READ_TOOLS.contains(&name)
+        || REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS.contains(&name)
 }
 fn default_ttl_minutes() -> u32 { 60 }
 fn default_true() -> bool { true }
@@ -23,9 +33,11 @@ pub struct RemoteMcpLeaseOptions {
     pub label: String, #[serde(default = "default_ttl_minutes")] pub ttl_minutes: u32,
     #[serde(default = "default_true")] pub allow_context_read: bool, #[serde(default)] pub allow_memory: bool, #[serde(default)] pub allow_write_draft: bool,
     #[serde(default)] pub allow_taskmarket_read: bool, #[serde(default)] pub allow_taskmarket_propose: bool,
+    #[serde(default)] pub allow_bio_read: bool, #[serde(default)] pub allow_bio_propose: bool,
+    #[serde(default)] pub allow_notebook_read: bool, #[serde(default)] pub allow_notebook_propose: bool,
 }
 impl Default for RemoteMcpLeaseOptions {
-    fn default() -> Self { Self { label: "Remote Agent".into(), ttl_minutes: 60, allow_context_read: true, allow_memory: false, allow_write_draft: false, allow_taskmarket_read: false, allow_taskmarket_propose: false } }
+    fn default() -> Self { Self { label: "Remote Agent".into(), ttl_minutes: 60, allow_context_read: true, allow_memory: false, allow_write_draft: false, allow_taskmarket_read: false, allow_taskmarket_propose: false, allow_bio_read: false, allow_bio_propose: false, allow_notebook_read: false, allow_notebook_propose: false } }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 struct StoredRemoteMcpLease {
@@ -88,7 +100,11 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
     if opts.allow_write_draft { allowed_tools.push("cloak_write_draft".into()); }
     if opts.allow_taskmarket_read || opts.allow_taskmarket_propose { allowed_tools.extend(REMOTE_MCP_TASKMARKET_READ_TOOLS.iter().map(|s| (*s).to_string())); }
     if opts.allow_taskmarket_propose { allowed_tools.extend(REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS.iter().map(|s| (*s).to_string())); }
-    if allowed_tools.is_empty() { return Err(AgentError::Policy("Remote MCP lease must enable at least one safe capability (context read or Taskmarket).".into())); }
+    if opts.allow_bio_read || opts.allow_bio_propose { allowed_tools.extend(REMOTE_MCP_SCIENCE_READ_TOOLS.iter().map(|s| (*s).to_string())); }
+    if opts.allow_bio_propose { allowed_tools.extend(REMOTE_MCP_SCIENCE_PROPOSE_TOOLS.iter().map(|s| (*s).to_string())); }
+    if opts.allow_notebook_read || opts.allow_notebook_propose { allowed_tools.extend(REMOTE_MCP_NOTEBOOK_READ_TOOLS.iter().map(|s| (*s).to_string())); }
+    if opts.allow_notebook_propose { allowed_tools.extend(REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS.iter().map(|s| (*s).to_string())); }
+    if allowed_tools.is_empty() { return Err(AgentError::Policy("Remote MCP lease must enable at least one safe capability (context read, Taskmarket, Bio, or Notebooks).".into())); }
     let mut raw = [0u8; 32]; rand::thread_rng().fill_bytes(&mut raw);
     let one_time_token = format!("{REMOTE_MCP_TOKEN_PREFIX}{}", hex::encode(raw));
     let now = Utc::now(); let expires_at = now + Duration::minutes(clamped_ttl);

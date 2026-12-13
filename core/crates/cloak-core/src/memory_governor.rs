@@ -52,6 +52,8 @@ pub enum AuxiliaryRuntimeKind {
     RagEmbedder,
     DecisionModel,
     SidecarProverWorker,
+    NotebookPython,
+    NotebookWasm,
 }
 
 impl AuxiliaryRuntimeKind {
@@ -60,7 +62,8 @@ impl AuxiliaryRuntimeKind {
             Self::VisionProjector => Duration::from_secs(0),
             Self::SidecarProverWorker => DEFAULT_SIDECAR_PROVER_IDLE_TIMEOUT,
             Self::DecisionModel => DEFAULT_DECISION_IDLE_TIMEOUT,
-            Self::SupertonicVoice | Self::NeuralPii | Self::RagEmbedder => {
+            Self::NotebookPython => DEFAULT_HEAVY_IDLE_TIMEOUT,
+            Self::SupertonicVoice | Self::NeuralPii | Self::RagEmbedder | Self::NotebookWasm => {
                 DEFAULT_AUXILIARY_IDLE_TIMEOUT
             }
         }

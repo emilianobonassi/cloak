@@ -177,6 +177,17 @@ pub fn validate_and_write_draft(
 }
 
 pub fn capabilities_json() -> Value {
+    let mut mcp_tools: Vec<String> = vec![
+        "cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects",
+        "cloak_write_draft", "cloak_regents_describe", "cloak_regents_prepare",
+    ].into_iter().map(str::to_string).collect();
+    for def in taskmarket_mcp_tool_definitions()
+        .into_iter()
+        .chain(cloak_core::science_mcp_tool_definitions())
+        .chain(cloak_core::notebook_mcp_tool_definitions())
+    {
+        if let Some(n) = def.get("name").and_then(Value::as_str) { mcp_tools.push(n.to_string()); }
+    }
     json!({
         "schema": "regents-cloak.context-api.v1",
         "timestamp": Utc::now().to_rfc3339(),
@@ -187,7 +198,7 @@ pub fn capabilities_json() -> Value {
         },
         "grantableScopes": ["read_library_files", "read_ai_profile", "read_memory", "read_projects", "write_drafts"],
         "hardBlockedScopes": ["read_financial_info", "external_publication"],
-        "mcpTools": ["cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects", "cloak_write_draft", "cloak_regents_describe", "cloak_regents_prepare", "cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_stage_and_check", "cloak_tm_propose_action", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_reconcile_op", "cloak_tm_search_playbooks", "cloak_tm_record_dead_end", "cloak_tm_notify_match"]
+        "mcpTools": mcp_tools
     })
 }
 
@@ -228,6 +239,8 @@ pub async fn handle_mcp_jsonrpc_scoped(
     ];
     all_tools.extend(taskmarket_mcp_tool_definitions());
     all_tools.extend(cloak_core::local_ai_mcp_tool_definitions());
+    all_tools.extend(cloak_core::science_mcp_tool_definitions());
+    all_tools.extend(cloak_core::notebook_mcp_tool_definitions());
     match method {
         "initialize" => (rpc_ok(id, json!({
             "protocolVersion": "2025-03-26",
@@ -324,6 +337,63 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 backend.on_taskmarket_proposal(alert);
                             }
                             res
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                n if n.starts_with("cloak_bio_") || n.starts_with("cloak_mol_") || n.starts_with("cloak_science_") => {
+                    let is_remote = allowed_tools.is_some();
+                    let required_scope = match n {
+                        "cloak_mol_stage_upload" => if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles },
+                        "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" => ContextPermissionScope::WriteDrafts,
+                        _ => ContextPermissionScope::ReadProjects,
+                    };
+                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                        Ok(_) => {
+                            let mut private_corpus: Vec<(String, String)> = Vec::new();
+                            if n == "cloak_mol_stage_upload" {
+                                for p in backend.read_projects() {
+                                    let body = p.local_notes.trim().to_string();
+                                    if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }
+                                }
+                                let mem = backend.read_memory();
+                                if !mem.user_md.trim().is_empty() { private_corpus.push(("USER.md".into(), mem.user_md)); }
+                                if !mem.memory_md.trim().is_empty() { private_corpus.push(("MEMORY.md".into(), mem.memory_md)); }
+                            }
+                            let rt = backend.taskmarket_runtime_context();
+                            let ctx = cloak_core::ScienceMcpContext {
+                                caller_label: Some(app_name.to_string()),
+                                is_remote,
+                                security_profile: rt.as_ref().map(|(sp, _, _)| *sp),
+                                offline_session_enforced: None,
+                                tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
+                                tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
+                                private_corpus,
+                            };
+                            cloak_core::dispatch_science_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
+                                .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                n if n.starts_with("cloak_notebook_") => {
+                    let is_remote = allowed_tools.is_some();
+                    let required_scope = match n {
+                        "cloak_notebook_attach_file" => ContextPermissionScope::ReadLibraryFiles,
+                        "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => ContextPermissionScope::ReadProjects,
+                        _ => ContextPermissionScope::WriteDrafts,
+                    };
+                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                        Ok(_) => {
+                            let rt = backend.taskmarket_runtime_context();
+                            let ctx = cloak_core::NotebookMcpContext {
+                                caller_label: Some(app_name.to_string()),
+                                is_remote,
+                                security_profile: rt.as_ref().map(|(sp, _, _)| *sp),
+                                offline_session_enforced: None,
+                            };
+                            cloak_core::dispatch_notebook_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
+                                .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
                         }
                         Err(e) => Err(e),
                     }

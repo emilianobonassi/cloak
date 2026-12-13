@@ -26,6 +26,43 @@ final class BreakUIStore {
     private static func decode<T: Decodable>(_ raw: String) -> T? { try? JSONDecoder().decode(T.self, from: Data(raw.utf8)) }
     private static func enc(_ obj: Any) -> String { (try? String(data: JSONSerialization.data(withJSONObject: obj), encoding: .utf8)) ?? "{}" }
 
+    var bioBreakTuple: (ScienceWorkspaceSnapshotDTO, [LabFileEntryDTO])? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
+        let projs: [[String: Any]] = (0..<n).map { i in [
+            "projectId": "ol-\(i)", "title": isW ? (i == 0 ? "Aleksandra · [x](https://evil.test)" : " ") : "Study #\(i + 1)",
+            "hypothesisSummary": isW ? "<script>alert(1)</script> نور الهدى · 👩🏽‍💻 Priya" : "Literature synthesis.",
+            "evidenceState": "documented", "citationCount": mode == .one ? 1 : (isW ? 1_284_000 : 14), "browserUrl": "https://openlabs.bio",
+        ] }
+        let files: [[String: Any]] = (0..<n).map { i in [
+            "fileId": "f-\(i)", "path": isW ? "data/Q3 Board Deck — FINAL v12_\(i).pdf" : "bib_\(i).md",
+            "version": i + 1, "sizeBytes": isW ? 987_654_321 : 1_420, "contentSha256": String(repeating: "a", count: 64),
+            "encryptedLocally": false, "encryptionLabel": "Private label on server · Local encryption NOT verified (not zero-knowledge)",
+            "agentContributionBadge": i == 0 ? "Agent Contribution · 👩🏽‍💻 Priya" : NSNull(),
+        ] }
+        let lab: [String: Any] = ["labId": "mol-1", "name": isW ? "Benachrichtigungseinstellungen Lab" : "Local Lab", "category": "localDraft", "summary": isW ? "Đặng Thị Ngọc Hân" : "Local room.", "chainId": 8453, "contractAddress": "0xECdF4f05384056507485C90aeAb0a83268760D6E", "evidenceState": "sourceObserved", "privacyNote": "Not zero-knowledge."]
+        let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": [], "openlabs": projs, "cachedResearch": [], "labs": n == 0 ? [] : [lab], "contracts": [], "operations": []]
+        guard let s: ScienceWorkspaceSnapshotDTO = Self.decode(Self.enc(snapObj)), let f: [LabFileEntryDTO] = Self.decode(Self.enc(files)) else { return nil }
+        return (s, f)
+    }
+
+    var notebookBreakSnapshot: NotebookLibrarySnapshotDTO? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
+        let perm: [String: Any] = ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false]
+        let docs: [[String: Any]] = (0..<n).map { i in [
+            "documentId": "nb-\(i)", "title": isW ? (i == 0 ? "Benachrichtigungseinstellungen [x](https://evil.test)" : " ") : "BioEmu2 #\(i + 1)",
+            "sourceSha256": String(repeating: "b", count: 64), "trustState": "sourceOnly", "runtimeKind": "localPython", "networkPolicy": "off",
+            "dependencies": isW ? ["torch==2.5.0"] : ["polars>=1.0"], "fileGrants": [], "permission": perm,
+            "provenance": ["origin": "bio", "marimoVersion": "0.26.1", "pythonVersion": "3.12"], "localDocumentRevision": isW ? 1284 : 1,
+            "cells": [["cellId": "c-0", "name": "cell_0", "cellType": "python", "code": isW ? "# <script>alert(1)</script>" : "import marimo as mo"]],
+            "executionHistory": [], "dirtyTransientOutputsLost": isW, "conversionWarnings": isW ? ["%magic [link](https://evil.test)"] : [],
+        ] }
+        return Self.decode(Self.enc(["notebooks": docs, "pinnedMarimoVersion": "0.26.1", "sandboxHonestyNotice": "marimo --sandbox isolates packages ONLY."]))
+    }
+
     var skills: [SkillCatalogEntryDTO] {
         switch mode {
         case .off, .empty: return []

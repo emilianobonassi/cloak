@@ -18,6 +18,7 @@ struct LocalWorkWorkspaceView: View {
     @State private var sidebarOpen = true
     @State private var confirmExternalURL: URL?
     let antseed: @MainActor () -> AntseedMode
+    let openNotebook: @MainActor (String) -> Void
     #if DARKBLOOM
     let darkbloom: @MainActor () -> DarkbloomMode
     init(
@@ -25,13 +26,15 @@ struct LocalWorkWorkspaceView: View {
         supervisor: Supervisor,
         selection: MainWindowSelection,
         antseed: @escaping @MainActor () -> AntseedMode,
-        darkbloom: @escaping @MainActor () -> DarkbloomMode
+        darkbloom: @escaping @MainActor () -> DarkbloomMode,
+        openNotebook: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.settings = settings
         self.supervisor = supervisor
         self.selection = selection
         self.antseed = antseed
         self.darkbloom = darkbloom
+        self.openNotebook = openNotebook
         _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
     }
     #else
@@ -39,12 +42,14 @@ struct LocalWorkWorkspaceView: View {
         settings: AppSettings,
         supervisor: Supervisor,
         selection: MainWindowSelection,
-        antseed: @escaping @MainActor () -> AntseedMode
+        antseed: @escaping @MainActor () -> AntseedMode,
+        openNotebook: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.settings = settings
         self.supervisor = supervisor
         self.selection = selection
         self.antseed = antseed
+        self.openNotebook = openNotebook
         _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
     }
     #endif
@@ -162,6 +167,8 @@ struct LocalWorkWorkspaceView: View {
             ArkhaiView(settings: settings, chatAvailable: chatAvailable, isVisible: isVisible) { brief, onFailure in
                 openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
             }
+        case .bio:
+            BioWorkspaceView(settings: settings, supervisor: supervisor, openNotebook: openNotebook)
         }
     }
 

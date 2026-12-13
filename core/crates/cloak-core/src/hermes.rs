@@ -356,7 +356,7 @@ pub fn create_hermes_remote_mcp_lease(
     let clean_label = if label.trim().is_empty() { "Remote Agent".to_string() } else { label.to_string() };
     create_remote_mcp_lease(data_dir, door_port, &RemoteMcpLeaseOptions {
         label: clean_label, ttl_minutes, allow_context_read: true, allow_memory, allow_write_draft,
-        allow_taskmarket_read: false, allow_taskmarket_propose: false,
+        allow_taskmarket_read: false, allow_taskmarket_propose: false, ..Default::default()
     }, profile, offline_enforced)
 }
 pub fn revoke_hermes_remote_mcp_lease(data_dir: &Path, lease_id: Option<&str>) -> Result<usize, AgentError> {
