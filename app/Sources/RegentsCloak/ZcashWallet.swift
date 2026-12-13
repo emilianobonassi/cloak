@@ -4,7 +4,14 @@ import CloakSupervisor
 import Foundation
 @MainActor @Observable
 final class ZcashWallet {
-    static let shared = ZcashWallet()
+    private static var _shared: ZcashWallet?
+    static var ifInitialized: ZcashWallet? { _shared }
+    static var shared: ZcashWallet {
+        if let existing = _shared { return existing }
+        let created = ZcashWallet()
+        _shared = created
+        return created
+    }
     enum State: Equatable {
         case locked, offline, synchronizing(height: UInt64, tip: UInt64), ready, pendingIncoming, pendingOutgoing, migrationRequired(String), networkDisagreement(String), outcomeUnknown(txids: [String])
         var label: String {

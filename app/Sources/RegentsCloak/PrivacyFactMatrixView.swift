@@ -36,10 +36,32 @@ struct PrivacyFactMatrixView: View {
         }
     }
 
-    let providerID: String; var context: SettingsView.CloudPrivacyTaxonomy.Context? = nil
+    private struct CacheKey: Hashable {
+        let providerID: String
+        let context: SettingsView.CloudPrivacyTaxonomy.Context?
+    }
+    @MainActor private static var payloadCache: [CacheKey: Payload] = [:]
+
+    let providerID: String
+    var context: SettingsView.CloudPrivacyTaxonomy.Context? = nil
+
     private var info: Payload? {
-        struct Req: Encodable { let providerId: String; let context: SettingsView.CloudPrivacyTaxonomy.Context? }
-        return try? CloakFFI.invoke("providers.privacy_matrix", params: Req(providerId: providerID, context: context))
+        let key = CacheKey(providerID: providerID, context: context)
+        if let cached = Self.payloadCache[key] {
+            return cached
+        }
+        struct Req: Encodable {
+            let providerId: String
+            let context: SettingsView.CloudPrivacyTaxonomy.Context?
+        }
+        guard let fetched: Payload = try? CloakFFI.invoke("providers.privacy_matrix", params: Req(providerId: providerID, context: context)) else {
+            return nil
+        }
+        if Self.payloadCache.count >= 64 {
+            Self.payloadCache.removeAll(keepingCapacity: true)
+        }
+        Self.payloadCache[key] = fetched
+        return fetched
     }
 
     var body: some View {

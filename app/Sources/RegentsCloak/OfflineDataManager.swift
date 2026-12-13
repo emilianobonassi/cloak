@@ -8,7 +8,14 @@ import os
 /// Manages progressive, resumable direct HTTPS downloads for `OfflineDataset` collections.
 @MainActor @Observable
 final class OfflineDataManager {
-    static let shared = OfflineDataManager()
+    private static var _shared: OfflineDataManager?
+    static var ifInitialized: OfflineDataManager? { _shared }
+    static var shared: OfflineDataManager {
+        if let existing = _shared { return existing }
+        let created = OfflineDataManager()
+        _shared = created
+        return created
+    }
 
     struct ProgressState: Equatable {
         var currentFileName: String; var completedBytes: Int64; var totalBytes: Int64; var completedFiles: Int; var totalFiles: Int

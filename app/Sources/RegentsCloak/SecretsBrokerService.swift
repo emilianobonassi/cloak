@@ -11,7 +11,14 @@ import Observation
 
 @MainActor @Observable
 final class SecretsBrokerService {
-    static let shared = SecretsBrokerService()
+    private static var _shared: SecretsBrokerService?
+    static var ifInitialized: SecretsBrokerService? { _shared }
+    static var shared: SecretsBrokerService {
+        if let existing = _shared { return existing }
+        let created = SecretsBrokerService()
+        _shared = created
+        return created
+    }
 
     enum TunnelState: Equatable {
         case stopped, connecting(String), running(host: String, id: String), retrying(host: String, detail: String), error(String)
@@ -33,9 +40,9 @@ final class SecretsBrokerService {
 
     private init() {
         self.remoteHost = UserDefaults.standard.string(forKey: Self.remoteHostKey) ?? ""
-        self.broker = SecretsBroker(approver: Self.nativeBiometricApprove, onStateChange: { Task { @MainActor in SecretsBrokerService.shared.refresh() } })
-        refresh()
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { SecretsBrokerService.shared.shutdownAll() } }
+        self.broker = SecretsBroker(approver: Self.nativeBiometricApprove, onStateChange: { Task { @MainActor in SecretsBrokerService.ifInitialized?.refresh() } })
+        Task { @MainActor [weak self] in self?.refresh() }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { SecretsBrokerService.ifInitialized?.shutdownAll() } }
         profileWatcherTask = Task { [weak self] in
             for await allowsCloud in Observations({ AppSettings.standard.securityProfile.allowsAnyCloud }) {
                 if !allowsCloud, let self, self.tunnelState.isActive {

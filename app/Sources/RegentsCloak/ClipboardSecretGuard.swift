@@ -8,7 +8,22 @@ import SwiftUI
 /// and never logs, stores, or displays the actual secret value.
 @MainActor
 final class ClipboardSecretGuard {
-    static let shared = ClipboardSecretGuard()
+    private static var _shared: ClipboardSecretGuard?
+    static var ifInitialized: ClipboardSecretGuard? { _shared }
+    static var shared: ClipboardSecretGuard {
+        if let existing = _shared { return existing }
+        let created = ClipboardSecretGuard()
+        _shared = created
+        return created
+    }
+
+    static func setEnabledIfNeeded(_ enabled: Bool) {
+        if enabled {
+            shared.setEnabled(true)
+        } else {
+            _shared?.setEnabled(false)
+        }
+    }
 
     private static let ignoredPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
         .init("org.nspasteboard.ConcealedType"),

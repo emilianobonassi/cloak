@@ -132,19 +132,74 @@ struct RexEmptyStateCard: View {
     }
 }
 
-/// Search index across all Cloak Settings panes for instant sidebar search.
+/// Search index across Settings panes and Cloud, Work, and Private Funds integrations.
 struct SettingsSearchEntry: Identifiable, Hashable {
-    let id: String; let title: String; let subtitle: String; let tab: SettingsView.GeneralSubTab; let keywords: [String]
+    enum Destination: Hashable {
+        case general(SettingsView.GeneralSubTab)
+        case cloud(SettingsView.CloudProviderTab)
+        case work(LocalWorkTab)
+        case privateFunds
+
+        var sectionTitle: String {
+            switch self {
+            case .general(let tab): tab.title
+            case .cloud: "Cloud AI"
+            case .work: "Work"
+            case .privateFunds: "Private Funds"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .general(let tab): tab.symbol
+            case .cloud(let provider): provider.symbol
+            case .work(let tab): tab.button.symbol
+            case .privateFunds: "lock.shield.fill"
+            }
+        }
+        var iconColors: (Color, Color) {
+            switch self {
+            case .general(let tab): tab.iconColors
+            case .cloud: (.blue, .indigo)
+            case .work: (.orange, .pink)
+            case .privateFunds: (.purple, .indigo)
+            }
+        }
+    }
+
+    let id: String
+    let title: String
+    let subtitle: String
+    let destination: Destination
+    let keywords: [String]
+
+    init(id: String, title: String, subtitle: String, tab: SettingsView.GeneralSubTab, keywords: [String]) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.destination = .general(tab)
+        self.keywords = keywords
+    }
+
+    init(id: String, title: String, subtitle: String, destination: Destination, keywords: [String]) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.destination = destination
+        self.keywords = keywords
+    }
+
     func matches(_ query: String) -> Bool {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return true }
-        return title.lowercased().contains(q) || subtitle.lowercased().contains(q)
-            || tab.title.lowercased().contains(q) || keywords.contains { $0.contains(q) }
+        return title.lowercased().contains(q)
+            || subtitle.lowercased().contains(q)
+            || destination.sectionTitle.lowercased().contains(q)
+            || keywords.contains { $0.contains(q) }
     }
 }
 
 enum SettingsSearchIndex {
-    static let all: [SettingsSearchEntry] = [
+    private static let settingsEntries: [SettingsSearchEntry] = [
         .init(id: "upd", title: "Software Updates & Channel", subtitle: "Check for signed updates, auto-check, and Stable/Beta channel", tab: .preferences, keywords: ["sparkle", "beta", "stable", "version", "update"]),
         .init(id: "conn", title: "Connections (Security Profile) & Tor", subtitle: "Switch between Local only, Anon only, and All modes or start/stop Tor", tab: .preferences, keywords: ["tor", "onion", "start tor", "stop tor", "local", "anon", "cloud", "profile", "security"]),
         .init(id: "fw", title: "Firewall Preset", subtitle: "Standard, Strict, or Custom disclosure rules for connected apps", tab: .preferences, keywords: ["secrets", "pii", "mask", "rules", "tripwire"]),
@@ -171,5 +226,35 @@ enum SettingsSearchIndex {
         .init(id: "logs", title: "Launch Commands & Session Log", subtitle: "Inspect spawned subprocess commands and redacted OSLog output", tab: .developer, keywords: ["oslog", "debug", "diagnostics", "commands", "log"]),
         .init(id: "fb", title: "Send Feedback & Bug Report", subtitle: "Share diagnostics or report an issue", tab: .feedback, keywords: ["bug", "report", "support"]),
     ]
+
+    private static let integrationEntries: [SettingsSearchEntry] = {
+        let cloud = SettingsView.CloudProviderTab.allProviders.map { provider in
+            SettingsSearchEntry(
+                id: "cloud.\(provider.rawValue)",
+                title: provider.title,
+                subtitle: "Configure \(provider.title) credentials, models, and privacy settings in Cloud AI",
+                destination: .cloud(provider),
+                keywords: ["cloud", "provider", "api", "key", provider.taxonomyID, provider.title.lowercased()]
+            )
+        }
+        let work = LocalWorkTab.integrations.map { tab in
+            SettingsSearchEntry(
+                id: "work.\(tab.rawValue)",
+                title: tab.rawValue,
+                subtitle: tab.subtitle,
+                destination: .work(tab),
+                keywords: tab.searchKeywords + ["work", tab.category.rawValue.lowercased()]
+            )
+        }
+        let privateFunds: [SettingsSearchEntry] = [
+            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
+            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet", subtitle: "Private ERC-20 and ETH balances with local ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "0zk", "erc20", "private", "shield"]),
+            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds, keywords: ["zcash", "zec", "orchard", "shielded"]),
+            .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
+        ]
+        return cloud + work + privateFunds
+    }()
+
+    static let all: [SettingsSearchEntry] = settingsEntries + integrationEntries
     static func search(_ query: String) -> [SettingsSearchEntry] { all.filter { $0.matches(query) } }
 }

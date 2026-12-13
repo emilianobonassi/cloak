@@ -80,8 +80,8 @@ struct PrivateCloudPane: View {
                 }
             }
         }
-        .onAppear { if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first }; refreshActiveProvider() }
-        .onChange(of: selectedProvider) { _, _ in showProviderAdvanced = false; refreshActiveProvider() }
+        .onAppear { if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
+        .onChange(of: selectedProvider) { _, _ in showProviderAdvanced = false }
         .onChange(of: settings.securityProfile) { _, _ in if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
         .task(id: "\(activeProvider.rawValue)-\(settings.walletTermsAccepted)-\(running)-\(tokenReady)") { refreshActiveProvider() }
         .alert("Remove \(traces.exportedCount) exported \(traces.exportedCount == 1 ? "trace" : "traces")", isPresented: $confirmingDisableTraces) {

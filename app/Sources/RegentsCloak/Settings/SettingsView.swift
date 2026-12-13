@@ -72,7 +72,7 @@ struct SettingsView: View {
         }
     }
     struct CloudPrivacyTaxonomy {
-        struct Context: Encodable {
+        struct Context: Encodable, Hashable {
             let torRunning, tokenTor, nearTor, orbioTor, primeTor, surplusRequireZdr, veniceAllTiers, openrouterRequireZdr, engyRequireZdr, primeShowGateway, chutesE2eeEnabled: Bool
             @MainActor init(settings: AppSettings, torRunning: Bool) {
                 self.torRunning = torRunning; self.tokenTor = settings.tokenTor; self.nearTor = settings.nearTor; self.orbioTor = settings.orbioTor; self.primeTor = settings.primeTor
@@ -91,7 +91,20 @@ struct SettingsView: View {
                 return (!selected.isEmpty ? r.first(where: { selected.isSubset(of: $0.enforcedSet) }) : nil) ?? r.first
             }
         }
-        @MainActor static func evaluate(settings: AppSettings, torRunning: Bool) -> Snapshot { (try? CloakFFI.invoke("providers.privacy_taxonomy", params: Context(settings: settings, torRunning: torRunning))) ?? Snapshot(providers: []) }
+        @MainActor private static var cachedContext: Context?
+        @MainActor private static var cachedSnapshot: Snapshot?
+        @MainActor static func evaluate(settings: AppSettings, torRunning: Bool) -> Snapshot {
+            let ctx = Context(settings: settings, torRunning: torRunning)
+            if cachedContext == ctx, let cachedSnapshot {
+                return cachedSnapshot
+            }
+            let fresh: Snapshot = (try? CloakFFI.invoke("providers.privacy_taxonomy", params: ctx)) ?? Snapshot(providers: [])
+            if !fresh.providers.isEmpty {
+                cachedContext = ctx
+                cachedSnapshot = fresh
+            }
+            return fresh
+        }
     }
     enum CloudProviderGroup: String, CaseIterable, Identifiable {
         case anonymous = "Anonymous & Unlinkable", attested = "Encrypted & Attested", zdrAndOblivious = "Zero-Retention & Oblivious", directAndGateway = "Direct & Gateway"
@@ -257,23 +270,37 @@ struct SettingsView: View {
         let hits = SettingsSearchIndex.search(query)
         Form {
             if hits.isEmpty {
-                Section { RexEmptyStateCard(symbol: "magnifyingglass", title: "No Matching Settings", message: "No settings matched “\(query)”. Try searching for Tor, updates, icon, shortcuts, or notifications.") }
+                Section { RexEmptyStateCard(symbol: "magnifyingglass", title: "No Matching Settings", message: "No settings or integrations matched “\(query)”. Try searching for Tor, Venice, Taskmarket, Privacy Pools, or shortcuts.") }
             } else {
                 Section("Matches (\(hits.count))") {
                     ForEach(hits) { hit in
-                        Button { selection.generalTab = hit.tab } label: {
+                        Button { navigateSearchHit(hit) } label: {
                             HStack(spacing: 10) {
-                                RexSquircleIcon(hit.tab.symbol, hit.tab.iconColors.0, hit.tab.iconColors.1, size: 24)
+                                RexSquircleIcon(hit.destination.symbol, hit.destination.iconColors.0, hit.destination.iconColors.1, size: 24)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(hit.title).font(.callout.weight(.medium)).foregroundStyle(.primary)
                                     Text(hit.subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                }; Spacer(); Text(hit.tab.title).font(.caption).foregroundStyle(.secondary).fixedSize()
+                                }; Spacer(); Text(hit.destination.sectionTitle).font(.caption).foregroundStyle(.secondary).fixedSize()
                                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
                 }
             }
+        }
+    }
+
+    private func navigateSearchHit(_ hit: SettingsSearchEntry) {
+        selection.searchQuery = ""
+        switch hit.destination {
+        case .general(let tab):
+            selection.generalTab = tab
+        case .cloud(let provider):
+            AppDelegate.current?.showPrivateCloudSettings(provider)
+        case .work(let tab):
+            AppDelegate.current?.showLocalWork(tab: tab)
+        case .privateFunds:
+            AppDelegate.current?.showShieldedWallet()
         }
     }
 
@@ -284,7 +311,7 @@ struct SettingsView: View {
             case .remoteHosts: RemoteHostsPane(settings: settings); case .interface: InterfacePane(settings: settings)
             case .themes: ThemesPane(settings: settings); case .shortcuts: ShortcutsPane(settings: settings, prompt: prompt)
             case .notifications: NotificationsPane(settings: settings)
-            case .status: DetailsView(supervisor: supervisor, download: download, near: near, door: door, payer: payer, settings: settings, showTour: showTour)
+            case .status: DetailsView(supervisor: supervisor, download: download, near: near, door: door, payer: payer, settings: settings, isVisible: selection.generalTab == .status, showTour: showTour)
             case .advanced: AdvancedPane(settings: settings, prompt: prompt, supervisor: supervisor, door: door, updates: updates)
             case .developer: DeveloperPane(settings: settings, supervisor: supervisor, door: door, openFeedback: { selection.generalTab = .feedback })
             case .feedback: FeedbackPane(supervisor: supervisor, near: near)

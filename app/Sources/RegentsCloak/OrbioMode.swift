@@ -75,19 +75,39 @@ final class OrbioMode {
     private func torProxyURL() -> String? { Launch.supervisor.torProxyURL(enabled: AppSettings.standard.orbioTor) }
 
     func refreshStatus() {
-        struct Req: Encodable { let dataDir, profile: String; let torSocksProxy: String? }
-        do { status = try CloakFFI.invoke("orbio.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL())) }
-        catch { errorMessage = error.localizedDescription }
+        struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy: String? }
+        let req = Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL())
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let next: OrbioSuiteStatusDTO = try await CloakFFI.invokeDetached("orbio.status", params: req)
+                self.status = next
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     func startOAuth(extraScopes: [String] = []) {
         errorMessage = nil
-        struct Req: Encodable { let dataDir, profile, redirectUri: String; let extraScopes: [String] }
-        do {
-            let pending: OrbioPendingOAuthDTO = try CloakFFI.invoke("orbio.start_oauth", params: Req(dataDir: dataDirPath, profile: profileRaw(), redirectUri: redirectURI, extraScopes: extraScopes))
-            if wantsTor(), Launch.supervisor.torSocket == nil, Launch.supervisor.phase.state != .preparing { _ = Launch.supervisor.send(.start) }
-            if let url = URL(string: pending.authUrl) { pendingRedirectURL = url; NSWorkspace.shared.open(url) }
-        } catch { errorMessage = error.localizedDescription }
+        struct Req: Encodable, Sendable { let dataDir, profile, redirectUri: String; let extraScopes: [String] }
+        let req = Req(dataDir: dataDirPath, profile: profileRaw(), redirectUri: redirectURI, extraScopes: extraScopes)
+        let shouldStartTor = wantsTor()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let pending: OrbioPendingOAuthDTO = try await CloakFFI.invokeDetached("orbio.start_oauth", params: req)
+                if shouldStartTor, Launch.supervisor.torSocket == nil, Launch.supervisor.phase.state != .preparing {
+                    _ = Launch.supervisor.send(.start)
+                }
+                if let url = URL(string: pending.authUrl) {
+                    self.pendingRedirectURL = url
+                    NSWorkspace.shared.open(url)
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     func handleOAuthCallback(url: URL) {
@@ -146,9 +166,19 @@ final class OrbioMode {
 
     func refreshBalance() { runOrbio("orbio.refresh_key_info", busy: "Refreshing Orbio balance…") { (_: OrbioAccountKeyInfoDTO) in self.refreshStatus() } }
     func disconnectLocal() {
-        errorMessage = nil; struct Res: Decodable { let disconnected: Bool }
-        do { let _: Res = try CloakFFI.invoke("orbio.disconnect_local", params: CloakFFIDataDirParams(dataDir: dataDirPath)); lastPrivateResult = nil; refreshStatus() }
-        catch { errorMessage = error.localizedDescription }
+        errorMessage = nil
+        struct Res: Decodable, Sendable { let disconnected: Bool }
+        let params = CloakFFIDataDirParams(dataDir: dataDirPath)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let _: Res = try await CloakFFI.invokeDetached("orbio.disconnect_local", params: params)
+                self.lastPrivateResult = nil
+                self.refreshStatus()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
     }
     func revokeUpstream() {
         struct Res: Decodable, Sendable { let revoked: Bool }

@@ -97,7 +97,14 @@ struct ShieldedWalletNetworkConfig {
 @MainActor
 @Observable
 final class ShieldedWallet {
-    static let shared = ShieldedWallet()
+    private static var _shared: ShieldedWallet?
+    static var ifInitialized: ShieldedWallet? { _shared }
+    static var shared: ShieldedWallet {
+        if let existing = _shared { return existing }
+        let created = ShieldedWallet()
+        _shared = created
+        return created
+    }
     enum Phase {
         case closed, noWallet, needsTestChain, opening, locked(String), ready(ShieldedWalletOpened), failed(String)
         var gateKind: ShieldedWalletSessionGate.PhaseKind {

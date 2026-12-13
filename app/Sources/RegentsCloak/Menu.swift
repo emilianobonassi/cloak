@@ -114,13 +114,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             while !Task.isCancelled {
                 guard let self else { break }
                 if let dm = AppDelegate.current?.madeDarkbloomMode {
-                    let serving = dm.state == .serving; if self.indicator.isDarkbloomServing != serving { self.indicator.isDarkbloomServing = serving }
+                    let serving = dm.state == .serving
+                    if self.indicator.isDarkbloomServing != serving { self.indicator.isDarkbloomServing = serving }
+                    try? await Task.sleep(for: .seconds(8))
                 } else {
                     let serving = self.settings.securityProfile.allowsNetworkServing ? await Self.probeDarkbloomServing() : false
-                    guard AppDelegate.current?.madeDarkbloomMode == nil else { try? await Task.sleep(for: .seconds(8)); continue }
-                    if self.indicator.isDarkbloomServing != serving { self.indicator.isDarkbloomServing = serving }
+                    if AppDelegate.current?.madeDarkbloomMode == nil, self.indicator.isDarkbloomServing != serving {
+                        self.indicator.isDarkbloomServing = serving
+                    }
+                    try? await Task.sleep(for: .seconds(self.settings.securityProfile.allowsNetworkServing ? 30 : 60))
                 }
-                try? await Task.sleep(for: .seconds(8))
             }
         }
         #endif
@@ -329,13 +332,33 @@ enum MenuBarIcon {
     static let bloomFrameCount = 12
     private static let crownBlocks: [(x: CGFloat, y: CGFloat)] = [(31, 46), (103, 46), (175, 46), (31, 82), (67, 82), (103, 82), (139, 82), (175, 82), (31, 118), (67, 118), (103, 118), (139, 118), (175, 118)]
 
+    private struct CacheKey: Hashable {
+        let phaseTitle: String
+        let unread: Bool
+        let darkbloomServing: Bool
+        let bloomFrame: Int
+        let appearanceName: String
+    }
+
+    @MainActor private static var iconCache: [CacheKey: NSImage] = [:]
+
+    @MainActor
     static func image(_ phase: Phase, unread: Bool = false, darkbloomServing: Bool = false, bloomFrame: Int = 0, appearance: NSAppearance? = nil) -> NSImage {
+        let drawAppearance = appearance ?? NSApp.effectiveAppearance
+        let frame = darkbloomServing ? (bloomFrame % bloomFrameCount) : 0
+        let key = CacheKey(
+            phaseTitle: phase.title,
+            unread: unread,
+            darkbloomServing: darkbloomServing,
+            bloomFrame: frame,
+            appearanceName: unread ? drawAppearance.name.rawValue : ""
+        )
+        if let cached = iconCache[key] { return cached }
         let badge = NSRect(x: 12, y: 6, width: 12, height: 12)
         let glyph: (name: String, size: CGFloat, knockedOut: Bool) = switch phase {
         case .running: ("play.fill", 8, true); case .paused, .ready: ("pause.fill", 8, true); case .preparing: ("circle.dotted", 12, false)
         case .stopping: ("stop.fill", 6, true); case .needsAttention: ("exclamationmark", 8, true)
         }
-        let drawAppearance = appearance ?? NSApp.effectiveAppearance
         let image = NSImage(size: NSSize(width: 26, height: 20), flipped: true) { _ in
             let render: () -> Bool = {
                 guard let context = NSGraphicsContext.current else { return false }
@@ -344,7 +367,7 @@ enum MenuBarIcon {
                 for b in crownBlocks { crown.appendRect(NSRect(x: (b.x - 31) / 9, y: (b.y - 46) / 9 + 0.5, width: 34 / 9, height: 34 / 9)) }
                 crown.fill(); context.compositingOperation = .destinationOut
                 NSBezierPath(ovalIn: badge.insetBy(dx: unread ? -1.8 : -1.0, dy: unread ? -1.8 : -1.0)).fill(); context.compositingOperation = .sourceOver
-                if darkbloomServing { Self.drawBloom(in: badge, frame: bloomFrame, color: foreground) } else {
+                if darkbloomServing { Self.drawBloom(in: badge, frame: frame, color: foreground) } else {
                     if glyph.knockedOut { foreground.setFill(); NSBezierPath(ovalIn: badge).fill() }
                     let base = NSImage(systemSymbolName: glyph.name, accessibilityDescription: nil)!.withSymbolConfiguration(.init(pointSize: glyph.size, weight: .heavy))!
                     let symbol = (!glyph.knockedOut && unread) ? (base.withSymbolConfiguration(.init(hierarchicalColor: foreground)) ?? base) : base, s = symbol.size
@@ -358,6 +381,8 @@ enum MenuBarIcon {
         }
         image.isTemplate = !unread
         image.accessibilityDescription = (["Cloak", phase.title] + (darkbloomServing ? ["Darkbloom Earn on"] : []) + (unread ? ["Unread reply"] : [])).joined(separator: ", ")
+        if iconCache.count > 96 { iconCache.removeAll(keepingCapacity: true) }
+        iconCache[key] = image
         return image
     }
 

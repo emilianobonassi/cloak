@@ -63,6 +63,7 @@ final class AppSettings {
     private static let veniceUncertainTopUpKey = "veniceUncertainTopUp"
     private static let surplusUncertainPaymentKey = "surplusUncertainPayment"
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var decodedCache: [String: Any?] = [:]
     init(_ defaults: UserDefaults) { self.defaults = defaults }
     // MARK: - Typed UserDefaults Helpers
     private func read<T>(_ kp: KeyPath<AppSettings, T>, _ load: (UserDefaults) -> T) -> T { access(keyPath: kp); return load(defaults) }
@@ -80,15 +81,25 @@ final class AppSettings {
         }
     }
     private func codable<T: Decodable>(_ kp: KeyPath<AppSettings, T?>, key: String) -> T? {
-        access(keyPath: kp); return defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+        access(keyPath: kp)
+        if let entry = decodedCache[key] {
+            return entry as? T
+        }
+        let decoded = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+        decodedCache[key] = decoded
+        return decoded
     }
     private func writeCodable<T: Encodable>(_ kp: KeyPath<AppSettings, T?>, key: String, _ value: T?) {
         withMutation(keyPath: kp) {
+            decodedCache[key] = value
             if let value, let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) } else { defaults.removeObject(forKey: key) }
         }
     }
     private func reset<T>(_ key: Key, _ kp: KeyPath<AppSettings, T>) {
-        withMutation(keyPath: kp) { defaults.removeObject(forKey: key.rawValue) }
+        withMutation(keyPath: kp) {
+            decodedCache.removeValue(forKey: key.rawValue)
+            defaults.removeObject(forKey: key.rawValue)
+        }
     }
     // MARK: - Core & Security Profile
     var freeMemory: FreeMemory { get { read(\.freeMemory, Self.freeMemory(in:)) } set { write(\.freeMemory, .freeMemory, newValue.rawValue) } }
@@ -96,8 +107,20 @@ final class AppSettings {
         defaults.string(forKey: Key.freeMemory.rawValue).flatMap(FreeMemory.init) ?? defaultFreeMemory
     }
     var shortcut: Shortcut? {
-        get { access(keyPath: \.shortcut); return defaults.data(forKey: Key.shortcut.rawValue).flatMap { try? PropertyListDecoder().decode(Shortcut.self, from: $0) } }
-        set { withMutation(keyPath: \.shortcut) { defaults.set(try! newValue.map(PropertyListEncoder().encode), forKey: Key.shortcut.rawValue) } }
+        get {
+            access(keyPath: \.shortcut)
+            let k = Key.shortcut.rawValue
+            if let entry = decodedCache[k] { return entry as? Shortcut }
+            let decoded = defaults.data(forKey: k).flatMap { try? PropertyListDecoder().decode(Shortcut.self, from: $0) }
+            decodedCache[k] = decoded
+            return decoded
+        }
+        set {
+            withMutation(keyPath: \.shortcut) {
+                decodedCache[Key.shortcut.rawValue] = newValue
+                defaults.set(try! newValue.map(PropertyListEncoder().encode), forKey: Key.shortcut.rawValue)
+            }
+        }
     }
     var doorPort: UInt16 {
         access(keyPath: \.doorPort)
@@ -119,8 +142,8 @@ final class AppSettings {
         get { read(\.securityProfile, Self.securityProfile(in:)) }
         set {
             write(\.securityProfile, .securityProfile, newValue.rawValue)
-            ShieldedWallet.shared.securityProfileChanged()
-            ZcashWallet.shared.securityProfileChanged()
+            ShieldedWallet.ifInitialized?.securityProfileChanged()
+            ZcashWallet.ifInitialized?.securityProfileChanged()
             switch newValue {
             case .localOnly:
                 doorPayment = .local; boundlessAttribution = false
@@ -606,7 +629,7 @@ final class AppSettings {
             case .servingPauseOnHighThermal: reset(key, \.servingPauseOnHighThermal); case .servingQuietHoursEnabled: reset(key, \.servingQuietHoursEnabled); case .servingQuietStartHour: reset(key, \.servingQuietStartHour)
             case .servingQuietEndHour: reset(key, \.servingQuietEndHour); case .servingInUseComputePercent: reset(key, \.servingInUseComputePercent); case .servingInUseMaxRAMGB: reset(key, \.servingInUseMaxRAMGB)
             case .servingIdleComputePercent: reset(key, \.servingIdleComputePercent); case .servingIdleMaxRAMGB: reset(key, \.servingIdleMaxRAMGB); case .servingIdleAfterMinutes: reset(key, \.servingIdleAfterMinutes)
-            case .darkbloomLocalHandoff: reset(key, \.darkbloomLocalHandoff); case .activeProjectProfileID: reset(key, \.activeProjectProfileID); case .securityProfile: reset(key, \.securityProfile); ShieldedWallet.shared.securityProfileChanged(); ZcashWallet.shared.securityProfileChanged(); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
+            case .darkbloomLocalHandoff: reset(key, \.darkbloomLocalHandoff); case .activeProjectProfileID: reset(key, \.activeProjectProfileID); case .securityProfile: reset(key, \.securityProfile); ShieldedWallet.ifInitialized?.securityProfileChanged(); ZcashWallet.ifInitialized?.securityProfileChanged(); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
             case .doorPaused: reset(key, \.doorPaused); case .notifyWhenReady: reset(key, \.notifyWhenReady); case .persistEncryptedKVCache: reset(key, \.persistEncryptedKVCache); case .yukonRunnerConfig: reset(key, \.yukonRunnerConfig); case .offlineSessionEnforced: reset(key, \.offlineSessionEnforced)
             case .updateChannel: reset(key, \.updateChannel); case .deviceLabel: reset(key, \.deviceLabel); case .remoteControlEnabled: reset(key, \.remoteControlEnabled)
             case .appIconStyle: reset(key, \.appIconStyle); CloakAppIconRenderer.apply(style: .dynamic)

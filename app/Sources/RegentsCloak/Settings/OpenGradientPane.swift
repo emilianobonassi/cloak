@@ -19,6 +19,7 @@ struct OpenGradientPane: View {
     @State private var shownTees = 20
     @State private var shownReceipts = 20
     @State private var showExistingWallet = false
+    @State private var showWalletTerms = false
 
     private static let maxPromptChars = 32_000
 
@@ -51,6 +52,10 @@ struct OpenGradientPane: View {
                 Picker("Track", selection: trackBinding) { trackItems }.pickerStyle(.menu)
             }
         }.onChange(of: settings.securityProfile) { _, _ in og.refreshStatus() }
+        .sheet(isPresented: $showWalletTerms) {
+            WalletTermsGateView(settings: settings)
+                .frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
+        }
 
         if let notice = og.status?.profileNotice { Section { Label(notice, systemImage: "lock.shield").foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true) } }
         if settings.tokenTor && Launch.supervisor.torSocket == nil { Section { InlineStartTorBanner(message: "OpenGradient requires Tor while Tor routing is enabled.", settings: settings) } }
@@ -125,7 +130,7 @@ struct OpenGradientPane: View {
                     Label("Accept Beta Wallet Terms to create or spend from an isolated OpenGradient Base $OPG wallet.", systemImage: "exclamationmark.shield")
                         .font(.callout).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Accept Beta Wallet Terms") { settings.acceptWalletTerms() }
+                    Button("Review Beta Wallet Terms…") { showWalletTerms = true }
                         .buttonStyle(.cloakProminent).controlSize(.small)
                 }
             } else {

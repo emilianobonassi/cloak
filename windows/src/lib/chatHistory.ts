@@ -24,6 +24,28 @@ export interface ChatDraft { route?: DoorRoute; text: string; files: ChatAttachm
 export const EMPTY_DRAFT: ChatDraft = { text: "", files: [], notice: null };
 export const hasDraftContent = (d: ChatDraft) => d.text.trim().length > 0 || d.files.length > 0 || d.notice !== null;
 
+function createStreamMap() {
+  let texts: Readonly<Record<string, string>> = {};
+  const listeners = new Set<() => void>();
+  const emit = () => listeners.forEach((fn) => fn());
+  return {
+    get: (turnId: string | undefined) => (turnId ? texts[turnId] ?? "" : ""),
+    subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    append(turnId: string, piece: string) {
+      if (!piece) return;
+      texts = { ...texts, [turnId]: (texts[turnId] ?? "") + piece };
+      emit();
+    },
+    clear(turnId: string) {
+      if (!(turnId in texts)) return;
+      const copy = { ...texts };
+      delete copy[turnId];
+      texts = copy;
+      emit();
+    },
+  };
+}
+
 function createDraftMap() {
   let drafts: Readonly<Record<string, ChatDraft>> = {};
   const listeners = new Set<() => void>();
@@ -103,6 +125,8 @@ const receiptTurnIds = (c: Chat): string[] => [...c.messages.flatMap((m) => (m.s
 export function useChatHistory() {
   const draftsRef = useRef<ReturnType<typeof createDraftMap> | null>(null);
   const drafts = (draftsRef.current ??= createDraftMap());
+  const streamsRef = useRef<ReturnType<typeof createStreamMap> | null>(null);
+  const streams = (streamsRef.current ??= createStreamMap());
   const [chats, setChats] = useState(() => openDraft({ list: [], nextDraft: 1, openId: "", saving: false, busy: true }, drafts.get));
   const [error, setError] = useState(""), [agentOn, setAgentOn] = useState(false), [includeNotes, setIncludeNotes] = useState(true);
   const latest = useRef(chats), writes = useRef<Promise<unknown>>(Promise.resolve());
@@ -139,17 +163,23 @@ export function useChatHistory() {
     const patch = (fn: (p: PendingTurn) => PendingTurn) => updateChat(chatId, (c) => (c.pending?.turnId === turnId ? { ...c, pending: fn(c.pending) } : c));
     return {
       show: (m: ChatMessage) => updateChat(chatId, (c) => ({ ...c, messages: [...c.messages, m] })),
-      write: (piece: string) => patch((p) => ({ ...p, text: p.text + piece })),
+      write: (piece: string) => streams.append(turnId, piece),
       step: (step: AgentStep) => patch((p) => (p.steps ? { ...p, steps: [...p.steps, step] } : p)),
       reworded: (text: string) => patch((p) => ({ ...p, reworded: text })),
-      answer: (m: ChatMessage) => updateChat(chatId, (c) => ({ ...c, messages: [...c.messages, m], pending: c.pending?.turnId === turnId ? { ...c.pending, text: "" } : c.pending })),
+      answer: (m: ChatMessage) => {
+        streams.clear(turnId);
+        updateChat(chatId, (c) => ({ ...c, messages: [...c.messages, m], pending: c.pending?.turnId === turnId ? { ...c.pending, text: "" } : c.pending }));
+      },
       async save(m: ChatMessage) {
         if (!saving) return;
         const { photoServer: _, ...persisted } = m;
         try { if (await keep(chatId)) await write(() => cloakIpc.saveChatMessage(chatId, source ? { ...persisted, source } : persisted)); }
         catch { if (find(chatId)) setError("Cloak couldn’t save this message. It will stay in memory."); }
       },
-      end: () => updateChat(chatId, (c) => (c.pending?.turnId === turnId ? { ...c, pending: null } : c)),
+      end: () => {
+        streams.clear(turnId);
+        updateChat(chatId, (c) => (c.pending?.turnId === turnId ? { ...c, pending: null } : c));
+      },
     };
   }
 
@@ -193,6 +223,7 @@ export function useChatHistory() {
     chats: chats.list, openChat: chats.list.find((c) => c.id === chats.openId) as Chat,
     saving: chats.saving, busy: chats.busy, error, agentOn, setAgentOn, includeNotes, setIncludeNotes, beginTurn, current: find, remove, change,
     subscribeDrafts: drafts.subscribe, readDrafts: drafts.read, readDraft: drafts.get, updateDraft: drafts.update,
+    subscribeStreams: streams.subscribe, readStream: streams.get,
     newChat: (source?: Chat["source"], from?: ChatLink): string | null => (latest.current.busy ? null : (commit((s) => openDraft(s, drafts.get, source, from)), latest.current.openId)),
     select: (id: string) => commit((s) => ({ ...s, openId: id })),
     dismiss: (chatId: string, msgId: string) => updateChat(chatId, (c) => ({ ...c, messages: c.messages.filter((m) => m.id !== msgId) })),

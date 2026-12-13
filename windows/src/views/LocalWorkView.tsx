@@ -317,11 +317,18 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       const rows = result.tasks.filter((t) => (t.chainId == null || t.chainId === chainId)
         && (t.status == null || t.status === "open") && (!filter?.mode || t.mode === filter.mode));
       setLive({ tasks: rows, error: result.error });
-      const recs = await Promise.all(rows.slice(0, 12).map(async (t) => {
-        try { return [t.id, await cloakIpc.taskmarketAction<TaskmarketModelRecommendationDto>("recommend_model", { rawTask: { ...t, description: t.descriptionPreview } })] as const; }
-        catch { return null; }
-      }));
-      if (current) setTaskRecs(Object.fromEntries(recs.filter((x) => x !== null)));
+      const topTasks = rows.slice(0, 12).map((t) => ({ ...t, description: t.descriptionPreview }));
+      if (topTasks.length > 0) {
+        try {
+          const batched = await cloakIpc.taskmarketAction<Record<string, TaskmarketModelRecommendationDto>>(
+            "recommend_models_batch",
+            { tasks: topTasks },
+          );
+          if (current && batched) setTaskRecs(batched);
+        } catch {
+          // Recommendations are advisory; leave empty on failure.
+        }
+      }
     }, (e) => { if (current) setLive({ tasks: [], error: errText(e) }); });
     return () => { current = false; };
   }, [browseEnabled, chainId, walletAddr, filter, earnRefresh]);

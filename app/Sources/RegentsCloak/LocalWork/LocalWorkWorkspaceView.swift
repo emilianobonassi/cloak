@@ -8,13 +8,15 @@ import CloakDarkbloom
 import CloakFFI
 import CloakSupervisor
 import SwiftUI
-/// Top-level Work providers.
+/// Top-level Work sphere: collapsible enabled-integrations sidebar + Catalog Gallery overview.
 struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor; @Bindable var selection: MainWindowSelection
     @State private var imd = IMDStore()
     @State private var poidh = PoidhStore()
     @State private var antseedNavigation = AntseedView.Navigation()
     @State private var taskmarket: TaskmarketStore
+    @State private var sidebarOpen = true
+    @State private var confirmExternalURL: URL?
     let antseed: @MainActor () -> AntseedMode
     #if DARKBLOOM
     let darkbloom: @MainActor () -> DarkbloomMode
@@ -46,53 +48,120 @@ struct LocalWorkWorkspaceView: View {
         _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
     }
     #endif
+
+    private var activeAntseed: AntseedMode? { AppDelegate.current?.madeAntseedMode }
+    private var antseedRunning: Bool {
+        guard let seed = activeAntseed else { return false }
+        return seed.servingActive || seed.colony.active
+    }
+    #if DARKBLOOM
+    private var activeDarkbloom: DarkbloomMode? { AppDelegate.current?.madeDarkbloomMode }
+    private var darkbloomRunning: Bool {
+        guard let db = activeDarkbloom else { return false }
+        return db.state == .serving || db.state == .loading || db.state == .connecting
+    }
+    #else
+    private var darkbloomRunning: Bool { false }
+    #endif
+
     var body: some View {
-        VStack(spacing: 0) {
-            // The pane deck keeps this view alive when Work is hidden.
-            let isVisible = selection.sphere == .localWork
-            let seed = antseed()
-            let stopAntseed: (() -> Void)? = (seed.servingActive || seed.colony.active) ? { Task { await seed.stopServing() } } : nil
-            #if DARKBLOOM
-            let db = darkbloom()
-            let dbActive = db.state == .serving || db.state == .loading || db.state == .connecting
-            LocalWorkTabBar(selection: $selection.localWorkTab, stopDarkbloom: dbActive ? { db.stop() } : nil, stopAntseed: stopAntseed)
-            #else
-            LocalWorkTabBar(selection: $selection.localWorkTab, stopDarkbloom: nil, stopAntseed: stopAntseed)
-            #endif
-            Group {
-                switch selection.localWorkTab {
-                case .antseed: if isVisible { AntseedView(mode: seed, settings: settings, navigation: $antseedNavigation) }
-                case .darkbloom:
-                    #if DARKBLOOM
-                    // The pane deck opens and closes Darkbloom on sphere changes.
-                    DarkbloomView(mode: db, settings: settings, embedded: true)
-                    #else
-                    ContentUnavailableView("Darkbloom Unavailable", systemImage: "bolt.slash", description: Text("This build does not include the Darkbloom Earn runtime."))
-                    #endif
-                case .taskmarket: TaskmarketView(settings: settings, supervisor: supervisor, store: taskmarket)
-                case .poidh:
-                    let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
-                        allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
-                    PoidhWorkspaceView(store: poidh, connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
-                        let label = "POIDH \(id.label)"
-                        if let brief, selection.sphere == .localWork {
-                            openDraft(brief, from: label, tab: .poidh)
-                        } else {
-                            selection.openChat(returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label))
-                        }
-                    }
-                case .imd:
-                    let route = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
-                        allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket)
-                    IMDWorkspaceView(store: imd, connection: route, chatAvailable: chatAvailable) { draft in
-                        openDraft(draft, from: LocalWorkTab.imd.rawValue)
-                    }
-                case .arkhai:
-                    ArkhaiView(settings: settings, chatAvailable: chatAvailable, isVisible: isVisible) { brief, onFailure in
-                        openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
-                    }
+        let isVisible = selection.sphere == .localWork
+        let stopAntseed: (() -> Void)? = antseedRunning ? {
+            if let seed = activeAntseed { Task { await seed.stopServing() } }
+        } : nil
+        #if DARKBLOOM
+        let stopDarkbloom: (() -> Void)? = darkbloomRunning ? { activeDarkbloom?.stop() } : nil
+        #else
+        let stopDarkbloom: (() -> Void)? = nil
+        #endif
+
+        GeometryReader { geo in
+            let showSidebar = sidebarOpen && geo.size.width >= 900
+            HStack(spacing: 0) {
+                if showSidebar {
+                    LocalWorkSidebar(
+                        selection: $selection.localWorkTab,
+                        darkbloomRunning: darkbloomRunning,
+                        antseedRunning: antseedRunning
+                    )
+                    .frame(width: 196)
+                    .background(.bar)
+                    Divider()
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    LocalWorkHeaderBar(
+                        selection: $selection.localWorkTab,
+                        sidebarOpen: $sidebarOpen,
+                        showCompactPicker: !showSidebar,
+                        stopDarkbloom: stopDarkbloom,
+                        stopAntseed: stopAntseed
+                    )
+                    workContent(isVisible: isVisible)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .onChange(of: selection.localWorkTab) { _, next in
+            #if DARKBLOOM
+            if selection.sphere == .localWork {
+                if next == .darkbloom { darkbloom().open() } else { activeDarkbloom?.close() }
+            }
+            #endif
+        }
+        .sheet(item: Binding<IdentifiableURL?>(
+            get: { confirmExternalURL.map(IdentifiableURL.init) },
+            set: { confirmExternalURL = $0?.url }
+        )) { item in
+            ExternalBrowserConfirmSheet(
+                url: item.url,
+                onConfirm: { NSWorkspace.shared.open(item.url) },
+                onClose: { confirmExternalURL = nil }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func workContent(isVisible: Bool) -> some View {
+        switch selection.localWorkTab {
+        case .overview:
+            WorkCatalogGalleryView(
+                settings: settings,
+                darkbloomRunning: darkbloomRunning,
+                antseedRunning: antseedRunning,
+                onOpen: { selection.localWorkTab = $0 },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
+        case .antseed:
+            if isVisible { AntseedView(mode: antseed(), settings: settings, navigation: $antseedNavigation) }
+        case .darkbloom:
+            #if DARKBLOOM
+            DarkbloomView(mode: darkbloom(), settings: settings, embedded: true)
+            #else
+            ContentUnavailableView("Darkbloom Unavailable", systemImage: "bolt.slash", description: Text("This build does not include the Darkbloom Earn runtime."))
+            #endif
+        case .taskmarket:
+            TaskmarketView(settings: settings, supervisor: supervisor, store: taskmarket)
+        case .poidh:
+            let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
+                allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
+            PoidhWorkspaceView(store: poidh, connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
+                let label = "POIDH \(id.label)"
+                if let brief, selection.sphere == .localWork {
+                    openDraft(brief, from: label, tab: .poidh)
+                } else {
+                    selection.openChat(returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label))
+                }
+            }
+        case .imd:
+            let route = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
+                allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket)
+            IMDWorkspaceView(store: imd, connection: route, chatAvailable: chatAvailable) { draft in
+                openDraft(draft, from: LocalWorkTab.imd.rawValue)
+            }
+        case .arkhai:
+            ArkhaiView(settings: settings, chatAvailable: chatAvailable, isVisible: isVisible) { brief, onFailure in
+                openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
+            }
         }
     }
 
@@ -103,22 +172,121 @@ struct LocalWorkWorkspaceView: View {
         selection.returnLink = .init(sphere: .localWork, localWorkTabRaw: (tab ?? selection.localWorkTab).rawValue, label: label)
     }
 }
-private struct LocalWorkTabBar: View {
-    @Binding var selection: LocalWorkTab; let stopDarkbloom: (() -> Void)?; let stopAntseed: (() -> Void)?
-    @Namespace private var tabNS; @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+private struct IdentifiableURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+private struct LocalWorkSidebar: View {
+    @Binding var selection: LocalWorkTab
+    let darkbloomRunning: Bool
+    let antseedRunning: Bool
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 3) {
+                sidebarButton(.overview, isLive: false)
+                ForEach(LocalWorkCategory.allCases) { category in
+                    let group = LocalWorkTab.integrations.filter { $0.category == category }
+                    if !group.isEmpty {
+                        Text(category.rawValue)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 10)
+                            .padding(.top, 12)
+                        ForEach(group) { tab in
+                            let live = (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
+                            sidebarButton(tab, isLive: live)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+        }
+    }
+
+    private func sidebarButton(_ tab: LocalWorkTab, isLive: Bool) -> some View {
+        let (symbol, axID) = tab.button
+        let active = selection == tab
+        return Button { selection = tab } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .frame(width: 16)
+                Text(tab.rawValue)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isLive {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                        .accessibilityLabel("Running")
+                }
+            }
+            .font(.callout.weight(active ? .semibold : .regular))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .foregroundStyle(active ? Color.accentColor : .primary)
+            .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.tactile(cornerRadius: 7))
+        .accessibilityIdentifier(axID)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct LocalWorkHeaderBar: View {
+    @Binding var selection: LocalWorkTab
+    @Binding var sidebarOpen: Bool
+    let showCompactPicker: Bool
+    let stopDarkbloom: (() -> Void)?
+    let stopAntseed: (() -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                let tabs = HStack(spacing: 3) {
-                    ForEach(LocalWorkTab.allCases, content: tabButton)
+                Button {
+                    withAnimation(reduceMotion ? nil : Motion.quick) { sidebarOpen.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.callout)
+                        .padding(5)
                 }
-                ViewThatFits(in: .horizontal) {
-                    tabs.fixedSize()
-                    tabs.labelStyle(.titleOnly).fixedSize()
+                .buttonStyle(.tactile(cornerRadius: 6))
+                .help(sidebarOpen ? "Hide Work sidebar" : "Show Work sidebar")
+                .accessibilityLabel(sidebarOpen ? "Hide Work sidebar" : "Show Work sidebar")
+
+                if showCompactPicker {
                     Picker("Work", selection: $selection) {
                         ForEach(LocalWorkTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
-                    }.pickerStyle(.menu).labelsHidden().fixedSize().accessibilityIdentifier("cloak.localWork.provider")
-                }.padding(3).background(Color.primary.opacity(0.055), in: Capsule()).overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityIdentifier("cloak.localWork.provider")
+                } else if selection != .overview {
+                    Button {
+                        withAnimation(reduceMotion ? nil : Motion.quick) { selection = .overview }
+                    } label: {
+                        Label("Overview", systemImage: "chevron.left")
+                            .font(.callout.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.tactile(cornerRadius: 6))
+                    .help("Return to Work Overview (⌘[)")
+                    Text(selection.rawValue)
+                        .font(.headline)
+                        .lineLimit(1)
+                } else {
+                    Text("Work Overview")
+                        .font(.headline)
+                        .lineLimit(1)
+                }
+
                 Spacer(minLength: 8)
                 TMFlowLayout(spacing: 8) {
                     if let stopDarkbloom {
@@ -131,18 +299,177 @@ private struct LocalWorkTabBar: View {
                     }
                     RegentsAgentsButton(); NetworkTrafficSigil()
                 }.layoutPriority(1)
-            }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity).background(.bar)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(.bar)
             Divider()
         }
     }
-    private func tabButton(_ tab: LocalWorkTab) -> some View {
-        let (symbol, axID) = tab.button
-        let active = selection == tab
-        return Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = tab } } label: {
-            Label(tab.rawValue, systemImage: symbol).font(.callout.weight(active ? .semibold : .medium)).padding(.horizontal, 12).padding(.vertical, 4.5)
-                .background { if active { Capsule().fill(Color.accentColor).shadow(color: Color.accentColor.opacity(0.28), radius: 3, y: 1).matchedGeometryEffect(id: "localWorkActiveTab", in: tabNS) } }
+}
+
+private struct WorkCatalogGalleryView: View {
+    let settings: AppSettings
+    let darkbloomRunning: Bool
+    let antseedRunning: Bool
+    let onOpen: (LocalWorkTab) -> Void
+    let onExternalURL: (URL) -> Void
+    @State private var selectedCategory: LocalWorkCategory?
+    @State private var query = ""
+
+    private var filteredIntegrations: [LocalWorkTab] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return LocalWorkTab.integrations.filter { tab in
+            if let selectedCategory, tab.category != selectedCategory { return false }
+            guard !q.isEmpty else { return true }
+            return tab.rawValue.lowercased().contains(q)
+                || tab.subtitle.lowercased().contains(q)
+                || tab.category.rawValue.lowercased().contains(q)
+                || tab.searchKeywords.contains { $0.contains(q) }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Work & Earn Integrations")
+                        .font(.title2.bold())
+                    Text("Serve idle compute, claim verifiable agent bounties, or monitor decentralized inference markets.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    TMFlowLayout(spacing: 6) {
+                        filterPill("All", active: selectedCategory == nil) { selectedCategory = nil }
+                        ForEach(LocalWorkCategory.allCases) { category in
+                            filterPill(category.rawValue, active: selectedCategory == category) {
+                                selectedCategory = selectedCategory == category ? nil : category
+                            }
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
+                        TextField("Filter Work", text: $query).textFieldStyle(.plain).font(.callout).frame(width: 150)
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+
+                if filteredIntegrations.isEmpty {
+                    RexEmptyStateCard(
+                        symbol: "magnifyingglass",
+                        title: "No Matching Integrations",
+                        message: "No Work integrations matched “\(query)”. Clear the filter to browse all Work modules."
+                    )
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 420), spacing: 12)], spacing: 12) {
+                        ForEach(filteredIntegrations) { tab in
+                            let live = (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
+                            WorkIntegrationCard(
+                                tab: tab,
+                                isLive: live,
+                                requiresAllModesNotice: settings.securityProfile != .privateCloud,
+                                onOpen: { onOpen(tab) },
+                                onExternalURL: onExternalURL
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 960, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func filterPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(active ? .semibold : .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(active ? Color.accentColor : Color.primary.opacity(0.07), in: Capsule())
                 .foregroundStyle(active ? Color.white : Color.primary)
-        }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: active)).accessibilityIdentifier(axID).accessibilityAddTraits(active ? .isSelected : [])
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct WorkIntegrationCard: View {
+    let tab: LocalWorkTab
+    let isLive: Bool
+    let requiresAllModesNotice: Bool
+    let onOpen: () -> Void
+    let onExternalURL: (URL) -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: tab.button.symbol)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isLive ? Color.green : Color.accentColor)
+                    .frame(width: 30, height: 30)
+                    .background((isLive ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tab.rawValue).font(.headline).lineLimit(1)
+                    Text(tab.category.rawValue).font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if isLive {
+                    StatusPill("Running", .ready)
+                } else if requiresAllModesNotice {
+                    StatusPill("All modes", .attention)
+                }
+                if let url = tab.websiteURL {
+                    Button { onExternalURL(url) } label: {
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(5)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open \(url.host ?? url.absoluteString) in your default browser")
+                    .accessibilityLabel("Open \(tab.rawValue) website")
+                }
+            }
+            Text(tab.subtitle)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Open", action: onOpen)
+                    .buttonStyle(.cloakPush)
+                    .controlSize(.small)
+                    .opacity(isHovered ? 1 : 0.82)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(isHovered ? 0.065 : 0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture(perform: onOpen)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("cloak.localWork.card.\(tab.id)")
     }
 }
 // MARK: - Native Taskmarket Workspace (4 Task-Oriented Sub-Tabs + Readiness Strip)

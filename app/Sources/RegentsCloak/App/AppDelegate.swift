@@ -114,8 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.onWillClose = { [weak self] in
             guard let self else { return }
             if !self.popoutChat.isVisible { self.madeChat?.voice.stopAll() }
-            ShieldedWallet.shared.setPaneVisible(false)
-            ZcashWallet.shared.lock()
+            ShieldedWallet.ifInitialized?.setPaneVisible(false)
+            ZcashWallet.ifInitialized?.lock()
             #if DARKBLOOM
             self.madeDarkbloomMode?.close()
             #endif
@@ -236,9 +236,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     var menu: StatusMenu?
-    lazy var orbioMode = OrbioMode()
+    var madeOrbioMode: OrbioMode?
+    var orbioMode: OrbioMode {
+        if let madeOrbioMode { return madeOrbioMode }
+        let mode = OrbioMode()
+        madeOrbioMode = mode
+        return mode
+    }
     lazy var updates = Updates()
-    lazy var openGradientMode = OpenGradientMode()
+    var madeOpenGradientMode: OpenGradientMode?
+    var openGradientMode: OpenGradientMode {
+        if let madeOpenGradientMode { return madeOpenGradientMode }
+        let mode = OpenGradientMode()
+        madeOpenGradientMode = mode
+        return mode
+    }
     let spendLedger = SpendLedger(file: Launch.layout.wallet.appending(path: "spend-receipts.json"))
     lazy var door: Door = makeDoor()
     var doorTurn: Task<Void, Never>?
@@ -759,16 +771,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return CompatCfg(primeTeamId: team.isEmpty ? nil : team, primeTor: s.primeTor, primeShowGatewayModels: s.primeShowGatewayModels, openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution, engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC, chutesE2eeEnabled: s.chutesE2EEEnabled, openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions, torSocket: Launch.supervisor.torSocket)
         }
         let cfg = compatState.dict
-        let config = URLSessionConfiguration.ephemeral
-        if route == .primeInference && compatState.primeTor {
+        let useTor = route == .primeInference && compatState.primeTor
+        let session: URLSession
+        if useTor {
             guard let sock = compatState.torSocket, !sock.isEmpty else {
                 throw CloakDoor.Failure(503, "tor_required", "Prime Tor routing is enabled, but Tor is not running. Start Tor or disable Prime Tor routing.")
             }
+            let config = URLSessionConfiguration.ephemeral
             var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: sock))
             proxy.allowFailover = false
             proxy.applyCredential(username: UUID().uuidString, password: "cloak")
             config.proxyConfigurations = [proxy]
+            session = URLSession(configuration: config, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
+        } else {
+            session = Self.directCompatSession
         }
+        defer { if useTor { session.finishTasksAndInvalidate() } }
         var prepParams = cfg; prepParams["route"] = spec.doorRoute; prepParams["suffix"] = suffix; prepParams["method"] = method
         if let body, let parsed = try? JSONSerialization.jsonObject(with: body) { prepParams["body"] = parsed }
         let prepRes: [String: Any]
@@ -784,7 +802,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
         if let key = try? spec.kc.key(), !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         else if method == "POST" { throw LocalServerDiscovery.DiscoveryError.unreachable("Save a \(route.providerName) API key in Settings → Cloud first.") }
-        let session = URLSession(configuration: config, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil); defer { session.finishTasksAndInvalidate() }
         let (data, resp) = try await session.data(for: req); let code = (resp as? HTTPURLResponse)?.statusCode ?? 502
         var postParams = cfg; postParams["route"] = spec.doorRoute; postParams["status"] = code; postParams["isModels"] = (suffix == "/models"); postParams["bodyBase64"] = data.base64EncodedString()
         do {
@@ -793,4 +810,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Data(base64Encoded: try JSONDecoder().decode(PostRes.self, from: out).bodyBase64) ?? data
         } catch let err as CloakFFIError { throw CloakDoor.Failure(code, err.code, err.message) }
     }
+
+    private nonisolated static let directCompatSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
+    }()
 }

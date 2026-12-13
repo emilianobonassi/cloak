@@ -52,10 +52,18 @@ final class OpenGradientMode: EVMWalletMode {
     func didProvisionWallet() async { refreshStatus(); refreshOpgWalletStatus() }
     func didFailProvisionWallet(_ error: RemoteStop) { errorMessage = error.localizedDescription }
 
-    private func runSync<P: Encodable, R: Decodable>(_ op: String, params: P, onSuccess: ((R) -> Void)? = nil) {
+    private func runSync<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P, onSuccess: (@MainActor (R) -> Void)? = nil) {
         errorMessage = nil
-        do { let res: R = try CloakFFI.invoke(op, params: params); onSuccess?(res); refreshStatus() }
-        catch { errorMessage = error.localizedDescription }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res: R = try await CloakFFI.invokeDetached(op, params: params)
+                onSuccess?(res)
+                self.refreshStatus()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
     }
     private func runDetached<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P, busy: String, onSuccess: @escaping @MainActor (R) -> Void) {
         busyMessage = busy; errorMessage = nil
@@ -69,58 +77,84 @@ final class OpenGradientMode: EVMWalletMode {
     func refreshAll() { Task { await findWallet(); refreshStatus(); loadModels() } }
 
     func refreshStatus() {
-        struct Req: Encodable { let dataDir, profile: String; let torSocksProxy, walletAddress: String? }
-        do { status = try CloakFFI.invoke("opengradient.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress)) }
-        catch { errorMessage = error.localizedDescription }
+        struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy, walletAddress: String? }
+        let req = Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                self.status = try await CloakFFI.invokeDetached("opengradient.status", params: req)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     func loadModels() {
-        if let list: [OpenGradientModelInfoDTO] = try? CloakFFI.invoke("opengradient.list_models", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { models = list }
+        let params = CloakFFIDataDirParams(dataDir: dataDirPath)
+        Task { [weak self] in
+            guard let self else { return }
+            if let list: [OpenGradientModelInfoDTO] = try? await CloakFFI.invokeDetached("opengradient.list_models", params: params) {
+                self.models = list
+            }
+        }
     }
 
     func saveApiKey(_ key: String) {
-        struct Req: Encodable { let dataDir, profile: String; let apiKey: String? }
+        struct Req: Encodable, Sendable { let dataDir, profile: String; let apiKey: String? }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         runSync("opengradient.set_api_key", params: Req(dataDir: dataDirPath, profile: profileRaw(), apiKey: trimmed.isEmpty ? nil : trimmed)) { (_: OpenGradientSuiteStatusDTO) in }
     }
 
     func disconnectPrivate() {
-        struct Res: Decodable { let disconnected: Bool }
+        struct Res: Decodable, Sendable { let disconnected: Bool }
         runSync("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { (_: Res) in }
     }
 
     func openBrowserCliAuth() {
         errorMessage = nil; cliAuthPollTask?.cancel()
-        struct Req: Encodable { let dataDir, profile: String; let callbackPort: UInt16 }; struct Res: Decodable { let authUrl: String; let callbackPort: UInt16 }
-        do {
-            let res: Res = try CloakFFI.invoke("opengradient.start_cli_auth", params: Req(dataDir: dataDirPath, profile: profileRaw(), callbackPort: 17661))
-            guard let url = URL(string: res.authUrl) else { errorMessage = "Invalid OpenGradient sign-in URL returned."; return }
-            NSWorkspace.shared.open(url)
-            doctorSummary = "Browser sign-in opened (listening on 127.0.0.1:\(res.callbackPort) for callback)…"
-            cliAuthPollTask = Task { [weak self] in
+        struct Req: Encodable, Sendable { let dataDir, profile: String; let callbackPort: UInt16 }
+        struct Res: Decodable, Sendable { let authUrl: String; let callbackPort: UInt16 }
+        let req = Req(dataDir: dataDirPath, profile: profileRaw(), callbackPort: 17661)
+        cliAuthPollTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res: Res = try await CloakFFI.invokeDetached("opengradient.start_cli_auth", params: req)
+                guard let url = URL(string: res.authUrl) else {
+                    self.errorMessage = "Invalid OpenGradient sign-in URL returned."
+                    return
+                }
+                NSWorkspace.shared.open(url)
+                self.doctorSummary = "Browser sign-in opened (listening on 127.0.0.1:\(res.callbackPort) for callback)…"
                 for _ in 0..<80 {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled else { return }
                     self.refreshStatus()
-                    if self.status?.authKind == "chatSession" { self.doctorSummary = "OpenGradient CLI-Auth connected."; return }
+                    if self.status?.authKind == "chatSession" {
+                        self.doctorSummary = "OpenGradient CLI-Auth connected."
+                        return
+                    }
                 }
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
-        } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     func savePcrPin(_ pin: String) {
-        struct Req: Encodable { let dataDir: String; let pcrHash: String? }; struct Res: Decodable { let expectedPcrHash: String? }
+        struct Req: Encodable, Sendable { let dataDir: String; let pcrHash: String? }
+        struct Res: Decodable, Sendable { let expectedPcrHash: String? }
         let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
         runSync("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed)) { (_: Res) in }
     }
 
     func setSettlementMode(_ mode: String) {
-        struct Req: Encodable { let dataDir, settlementMode: String }; struct Res: Decodable { let settlementMode: String }
+        struct Req: Encodable, Sendable { let dataDir, settlementMode: String }
+        struct Res: Decodable, Sendable { let settlementMode: String }
         runSync("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode)) { (_: Res) in }
     }
 
     func clearPaymentGuard() {
-        struct Res: Decodable { let cleared: Bool }
+        struct Res: Decodable, Sendable { let cleared: Bool }
         runSync("opengradient.clear_payment_guard", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { (_: Res) in
             self.doctorSummary = "Cleared pending Base $OPG payment guard after verification."
         }

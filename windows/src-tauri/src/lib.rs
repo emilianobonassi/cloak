@@ -277,6 +277,7 @@ pub struct CloakRuntime {
     pub(crate) tempo_gate: Arc<tokio::sync::Mutex<()>>, pub(crate) surplus_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) venice_top_up_gate: Arc<tokio::sync::Mutex<()>>, pub(crate) cctp_mint_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) taskmarket_gate: Arc<tokio::sync::Mutex<()>>, app_handle: Arc<std::sync::OnceLock<AppHandle>>, vm_memory_reclaimed: AtomicBool,
+    hyperv_ready_cache: Mutex<Option<(Instant, bool)>>,
 }
 
 struct AutoReloadNeuralPii(Arc<cloak_core::NeuralPiiManager>);
@@ -475,12 +476,28 @@ impl CloakRuntime {
             model_stop: Default::default(), quick_bar_refusal: Default::default(), update_found: Default::default(), trust_state: Default::default(),
             expiry_nudge: Default::default(), parity, neural_pii, memory_governor, expiry_schedule: Default::default(), tempo_gate, surplus_gate,
             venice_top_up_gate, cctp_mint_gate: Arc::new(tokio::sync::Mutex::new(())), taskmarket_gate, app_handle, vm_memory_reclaimed: AtomicBool::new(false),
+            hyperv_ready_cache: Mutex::new(None),
         }
     }
 
     pub(crate) fn attach_app_handle(&self, app: AppHandle) { let _ = self.app_handle.set(app); }
     pub(crate) fn emit_apps_changed(&self) { if let Some(app) = self.app_handle.get() { let _ = app.emit(EVENT_APPS_CHANGED, ()); } }
     pub(crate) fn emit_activity_changed(&self) { if let Some(app) = self.app_handle.get() { let _ = app.emit(EVENT_ACTIVITY_CHANGED, ()); } }
+
+    fn cached_hyperv_ready_to_boot(&self) -> bool {
+        const TTL: Duration = Duration::from_secs(15);
+        if let Ok(guard) = self.hyperv_ready_cache.lock()
+            && let Some((checked_at, ready)) = *guard
+            && checked_at.elapsed() < TTL
+        {
+            return ready;
+        }
+        let ready = self.hyperv_supervisor.preflight().ready_to_boot;
+        if let Ok(mut guard) = self.hyperv_ready_cache.lock() {
+            *guard = Some((Instant::now(), ready));
+        }
+        ready
+    }
 
     pub(crate) fn restore_vm_memory_if_reclaimed(&self) {
         if self.vm_memory_reclaimed.swap(false, Ordering::SeqCst) {
@@ -723,7 +740,11 @@ impl CloakRuntime {
             configured_providers.push("opengradient_verified".into());
         }
         let (near_path, tor_addr, cfg) = (locate_near_sidecar(), self.tor_manager.socks_addr(), self.door_state.config());
-        let sender_sidecar_available = if cfg.firewall_snapshot.token_tor { self.hyperv_supervisor.preflight().ready_to_boot } else { locate_sender_sidecar().is_some() };
+        let sender_sidecar_available = if cfg.firewall_snapshot.token_tor {
+            self.cached_hyperv_ready_to_boot()
+        } else {
+            locate_sender_sidecar().is_some()
+        };
         Ok(ProviderCredentialsStatusDto {
             has_near_key, has_venice_key, has_surplus_key, configured_providers, provider_key_meta,
             near_sidecar_available: near_path.is_some(), near_sidecar_path: near_path.map(|p| p.to_string_lossy().into_owned()),
@@ -2933,7 +2954,7 @@ async fn regents_companion(window: WebviewWindow, runtime: State<'_, Arc<CloakRu
     })
 }
 #[tauri::command]
-fn open_regents_url(url: String, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), String> {
+async fn open_regents_url(url: String, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), String> {
     let cfg = runtime.door_state.config();
     if window.label() != "main" || cfg.security_profile() != SecurityProfile::PrivateCloud || cfg.offline_session_enforced || !cloak_core::regents_work::valid_url(&url) {
         return Err("This link is unavailable in the current session.".into());
@@ -2976,7 +2997,7 @@ async fn compare_local_model_profiles(
 }
 tauri_sync_cmd!(list_provider_definitions() -> Value => serde_json::to_value(cloak_core::ProviderRegistry::bundled().list()).unwrap_or_else(|_| json!([])));
 #[tauri::command]
-fn get_provider_privacy_taxonomy(runtime: State<'_, Arc<CloakRuntime>>) -> Value {
+async fn get_provider_privacy_taxonomy(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     let cfg = runtime.door_state.config();
     let tor_running = runtime.tor_manager.socks_addr().is_some();
     let ctx = cloak_core::RuntimePrivacyContext {
@@ -2985,7 +3006,7 @@ fn get_provider_privacy_taxonomy(runtime: State<'_, Arc<CloakRuntime>>) -> Value
         openrouter_require_zdr: cfg.openrouter_require_zdr, engy_require_zdr: cfg.engy_require_zdr,
         prime_show_gateway: cfg.prime_show_gateway_models, chutes_e2ee_enabled: cfg.chutes_e2ee_enabled,
     };
-    serde_json::to_value(cloak_core::ProviderRegistry::bundled().evaluate_taxonomy(&ctx)).unwrap_or_else(|_| json!({}))
+    Ok(serde_json::to_value(cloak_core::ProviderRegistry::bundled().evaluate_taxonomy(&ctx)).unwrap_or_else(|_| json!({})))
 }
 tauri_sync_cmd!(start_openrouter_pkce(callback_port: u16) -> Result<Value, AppError> => {
     let s = cloak_door::OpenRouterPkceSession::start(callback_port, Utc::now()).map_err(AppError::Runtime)?;
@@ -3312,8 +3333,25 @@ pub(crate) async fn run_taskmarket_action(rt: &CloakRuntime, action: &str, param
 }
 
 pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Option<&AppHandle>, action: &str, params: Value) -> Result<Value, AppError> {
+    if matches!(action, "recommend_model" | "recommend_models_batch") {
+        let data_dir = rt.data_dir.clone();
+        let action_owned = action.to_string();
+        return tokio::task::spawn_blocking(move || {
+            cloak_core::taskmarket::dispatch_stateless_taskmarket_action(&data_dir, &action_owned, params)
+                .map_err(|e| match e {
+                    cloak_core::taskmarket::TaskmarketDispatchError::InvalidParams(m) => AppError::InvalidInput(m),
+                    cloak_core::taskmarket::TaskmarketDispatchError::Core(e) => AppError::from(e),
+                })?
+                .ok_or_else(|| AppError::InvalidInput(format!("unsupported taskmarket action ({action_owned})")))
+        })
+        .await
+        .map_err(|e| AppError::Runtime(format!("taskmarket worker join error: {e}")))?;
+    }
     let _tm_lock = rt.taskmarket_gate.lock().await;
-    let mut c = cloak_core::TaskmarketController::open(rt.data_dir.clone())?;
+    let data_dir = rt.data_dir.clone();
+    let mut c = tokio::task::spawn_blocking(move || cloak_core::TaskmarketController::open(data_dir))
+        .await
+        .map_err(|e| AppError::Runtime(format!("taskmarket open join error: {e}")))??;
     let cfg = rt.door_state.config();
     let (profile, tor_port, tor_unix) = (cfg.security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
     let effective_port = c.config.tor_socks_port.or(tor_port);

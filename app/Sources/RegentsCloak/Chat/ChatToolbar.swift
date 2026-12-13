@@ -56,9 +56,31 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
         var section: String? = nil
     }
 
+    private static let usdPerMillionFormat = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
+
     static func priceText(_ input: Decimal, _ output: Decimal) -> String {
-        let fmt = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
-        return "\(input.formatted(fmt)) / \(output.formatted(fmt)) per 1M"
+        "\(input.formatted(usdPerMillionFormat)) / \(output.formatted(usdPerMillionFormat)) per 1M"
+    }
+
+    @MainActor
+    func filteredModelEntries(chat: Chat, conversation: Conversation?, isActive: Bool, query q: String, limit: Int) -> (total: Int, items: [ModelEntry]) {
+        if self == .surplus {
+            let all = chat.surplusMode.offered
+            let sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
+            let matched = q.isEmpty ? all : all.filter {
+                $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.provider.lowercased().contains(q)
+            }
+            let items = matched.prefix(limit).map { m in
+                let disc = m.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
+                return ModelEntry(id: m.id, name: m.name, detail: "\(disc)\(m.provider) · \(Self.priceText(m.inputPerMillion, m.outputPerMillion))", selected: isActive && m.id == sel)
+            }
+            return (all.count, items)
+        }
+        let entries = modelEntries(chat: chat, conversation: conversation, isActive: isActive)
+        let matched = q.isEmpty ? entries : entries.filter {
+            $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.detail.lowercased().contains(q)
+        }
+        return (entries.count, Array(matched.prefix(limit)))
     }
 
     @MainActor
@@ -176,6 +198,7 @@ struct TitlebarModePill: View {
     @State private var inspectedCloud: CloudPickerProvider?
     @State private var modelFilter = ""
     @State private var availDiskText = ""
+    @State private var showUnconfiguredCloud = false
     @AppStorage("sh.regents.cloak.pickerShowCredits") private var showCredits = false
     @Environment(\.colorSchemeContrast) private var contrast
     @ScaledMetric(relativeTo: .body) private var chevronSize: CGFloat = 9
@@ -245,7 +268,7 @@ struct TitlebarModePill: View {
             }
             .frame(maxHeight: 620)
             .task {
-                availDiskText = Self.availableDiskLabel()
+                availDiskText = await Task.detached(priority: .utility) { Self.availableDiskLabel() }.value
                 inspectedCloud = activeCloudProvider
                 modelFilter = ""
                 chat.refreshCompatKeyStatuses()
@@ -262,7 +285,7 @@ struct TitlebarModePill: View {
         .tip("Run on \(primaryPlaceLabel) · \(chat.activeModelFullName(for: kind, conversation: target)). Click to choose where this chat runs.")
     }
 
-    private static func availableDiskLabel() -> String {
+    private nonisolated static func availableDiskLabel() -> String {
         let vals = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         let bytes = vals?.volumeAvailableCapacityForImportantUsage ?? vals?.volumeAvailableCapacity.map(Int64.init) ?? 0
         guard bytes > 0 else { return "" }
@@ -284,8 +307,9 @@ struct TitlebarModePill: View {
 
     private var localSection: some View {
         let pinnedSet = Set(chat.settings.pinnedLocalModels)
-        let pinnedDls = pickerDownloads.filter { pinnedSet.contains($0.model.name) }
-        let otherDls = pickerDownloads.filter { !pinnedSet.contains($0.model.name) }
+        let availableDls = pickerDownloads
+        let pinnedDls = availableDls.filter { pinnedSet.contains($0.model.name) }
+        let otherDls = availableDls.filter { !pinnedSet.contains($0.model.name) }
         return VStack(alignment: .leading, spacing: 4) {
             Text(Chat.Kind.llama.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 6)
             ForEach(pinnedDls, id: \.model.name) { localRow(for: $0, pinned: true) }
@@ -325,20 +349,37 @@ struct TitlebarModePill: View {
 
     private var cloudSection: some View {
         let profile = chat.settings.securityProfile
-        let priv = CloudPickerProvider.privateGroup.filter { $0.isAllowed(in: profile) }
-        let other = CloudPickerProvider.otherGroup.filter { $0.isAllowed(in: profile) }
+        let allAllowed = (CloudPickerProvider.privateGroup + CloudPickerProvider.otherGroup).filter { $0.isAllowed(in: profile) }
+        let ready = allAllowed.filter { providerState(for: $0).isReady || activeCloudProvider == $0 }
+        let unconfigured = allAllowed.filter { !providerState(for: $0).isReady && activeCloudProvider != $0 }
         return VStack(alignment: .leading, spacing: 4) {
-            Text("Private Cloud & zkAPI").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 6)
+            Text("Cloud Providers").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 6)
             if !profile.allowsAnyCloud {
                 HStack(spacing: 6) {
                     Image(systemName: "lock.laptopcomputer").foregroundStyle(.secondary)
                     Text("Cloud routes are off with the Local only profile.").font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 6).padding(.vertical, 4)
             } else {
-                ForEach(priv) { cloudProviderRow($0) }
-                if !other.isEmpty {
-                    Text("Other Cloud Providers").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.top, 6)
-                    ForEach(other) { cloudProviderRow($0) }
+                if !ready.isEmpty {
+                    ForEach(ready) { cloudProviderRow($0) }
+                }
+                if !unconfigured.isEmpty {
+                    if ready.isEmpty {
+                        ForEach(unconfigured) { cloudProviderRow($0) }
+                    } else {
+                        DisclosureGroup(isExpanded: $showUnconfiguredCloud) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(unconfigured) { cloudProviderRow($0) }
+                            }
+                            .padding(.top, 3)
+                        } label: {
+                            Text("More Providers (\(unconfigured.count))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.top, 4)
+                    }
                 }
             }
         }
@@ -403,9 +444,8 @@ struct TitlebarModePill: View {
     }
 
     @ViewBuilder private func cloudModelSublist(for p: CloudPickerProvider) -> some View {
-        let entries = modelEntries(for: p)
         let q = modelFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = Array((q.isEmpty ? entries : entries.filter { $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.detail.lowercased().contains(q) }).prefix(80))
+        let (totalCount, filtered) = filteredModelEntries(for: p, query: q, limit: 80)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 CloudProviderLogo(provider: p.logo, size: 16).frame(width: 22, height: 22)
@@ -417,12 +457,12 @@ struct TitlebarModePill: View {
                 Spacer(minLength: 4)
                 Button("Configure…") { openConfigure(for: p) }.controlSize(.mini)
             }
-            if entries.count > 6 {
-                TextField("Filter \(entries.count) models…", text: $modelFilter).textFieldStyle(.roundedBorder).controlSize(.small)
+            if totalCount > 6 {
+                TextField("Filter \(totalCount) models…", text: $modelFilter).textFieldStyle(.roundedBorder).controlSize(.small)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
-                    if entries.isEmpty, p.isLoadingModels(chat: chat) {
+                    if totalCount == 0, p.isLoadingModels(chat: chat) {
                         HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading \(p.title) models…").font(.caption).foregroundStyle(.secondary) }.padding(8)
                     } else if filtered.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -455,8 +495,8 @@ struct TitlebarModePill: View {
         }.padding(12)
     }
 
-    private func modelEntries(for p: CloudPickerProvider) -> [CloudPickerProvider.ModelEntry] {
-        p.modelEntries(chat: chat, conversation: target, isActive: activeCloudProvider == p)
+    private func filteredModelEntries(for p: CloudPickerProvider, query q: String, limit: Int) -> (total: Int, items: [CloudPickerProvider.ModelEntry]) {
+        p.filteredModelEntries(chat: chat, conversation: target, isActive: activeCloudProvider == p, query: q, limit: limit)
     }
 
     private func selectModel(_ modelID: String, displayName: String, on p: CloudPickerProvider) {
@@ -607,7 +647,7 @@ struct TitlebarModePill: View {
             }
             return .init(isReady: false, actionLabel: "Deposit", creditsText: ethText, detail: "Deposit ETH in Cloud AI to use Anon Inference")
         case .orbioIncognito, .orbioGateway:
-            let orbio = AppDelegate.current?.orbioMode
+            let orbio = AppDelegate.current?.madeOrbioMode
             let conn = orbio?.status?.connection
             let bal = conn?.keyInfo?.balanceUsd
             if orbio?.isConnected == true {
@@ -623,14 +663,14 @@ struct TitlebarModePill: View {
             }
             return .init(isReady: false, actionLabel: "Sign in", creditsText: "Not signed in", detail: "Sign in to Orbio in Cloud AI")
         case .openGradientPrivate:
-            let og = AppDelegate.current?.openGradientMode
+            let og = AppDelegate.current?.madeOpenGradientMode
             if og?.isPrivateConfigured == true {
                 let kindLabel = og?.status?.authKind == "chatSession" ? "Signed in" : "API key"
                 return .init(isReady: true, actionLabel: "Configure", creditsText: kindLabel, detail: "OpenGradient Private ready (\(kindLabel))")
             }
             return .init(isReady: false, actionLabel: "Sign in", creditsText: "Not signed in", detail: "Sign in or add an OpenGradient key in Cloud AI")
         case .openGradientVerified:
-            let og = AppDelegate.current?.openGradientMode
+            let og = AppDelegate.current?.madeOpenGradientMode
             guard og?.walletAddress != nil else {
                 return .init(isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create an OpenGradient Base $OPG wallet in Cloud AI")
             }

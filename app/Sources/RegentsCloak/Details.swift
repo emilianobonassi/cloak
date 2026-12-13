@@ -7,7 +7,7 @@ import SwiftUI
 /// Cloak's runtime status pane inside Settings (`Settings → General → Status & Proofs`).
 struct DetailsView: View {
     let supervisor: Supervisor; let download: ModelDownload; let near: NearMode
-    let door: Door; let payer: Payer; let settings: AppSettings; let showTour: () -> Void
+    let door: Door; let payer: Payer; let settings: AppSettings; var isVisible: Bool = true; let showTour: () -> Void
     @State private var memory: Memory?
     @State private var verification: ReleaseVerification?
     @State private var recentCrash: DiagnosticReport.CrashInfo?
@@ -70,7 +70,8 @@ struct DetailsView: View {
             verification = await ReleaseVerification.inspectCurrentBundle()
             recentCrash = await Task.detached(priority: .utility) { DiagnosticReport.latestCrash() }.value
         }
-        .task {
+        .task(id: isVisible) {
+            guard isVisible else { return }
             repeat {
                 let sample = await supervisor.readMemory()
                 guard !Task.isCancelled else { break }

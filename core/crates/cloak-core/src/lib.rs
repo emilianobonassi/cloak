@@ -373,6 +373,7 @@ pub use provider_registry::{
     AccountLinkage, BUNDLED_PROVIDER_CATALOG_JSON, BundledPrivacyTaxonomy, COMPILED_ALLOWED_ORIGINS,
     CancellationSemantics, CloudPrivacyTag, DiscoveryMode, EndpointCapabilities,
     EvaluatedPrivacyTaxonomy, EvaluatedProviderMode, EvaluatedProviderTaxonomy, ExecutionLocation,
+    IntegrationDescriptor, IntegrationSphere,
     PaymentVisibility, PlaintextAccess, PlatformSupport, PrivacyFactMatrix, PrivacyTagMeta,
     ProtocolFamily, ProviderAuthType, ProviderDefinition, ProviderId, ProviderOverlayEntry,
     ProviderPrivacyModeSpec, ProviderRegistry, ProviderTaxonomySpec, RegistryError,

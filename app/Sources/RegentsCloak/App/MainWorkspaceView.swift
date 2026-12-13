@@ -14,11 +14,20 @@ enum ConnectedAppsTab: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-enum LocalWorkTab: String, CaseIterable, Identifiable {
-    case darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM"
+enum LocalWorkCategory: String, CaseIterable, Identifiable {
+    case earnCompute = "Earn & Compute"
+    case marketsBounties = "Markets & Bounties"
+    case monitoring = "Monitoring & Quotes"
     var id: Self { self }
+}
+
+enum LocalWorkTab: String, CaseIterable, Identifiable {
+    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM"
+    var id: Self { self }
+    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .taskmarket, .poidh, .arkhai, .imd]
     var button: (symbol: String, accessibilityID: String) {
         switch self {
+        case .overview: ("square.grid.2x2", "cloak.localWork.tab.overview")
         case .darkbloom: ("bolt.fill", "cloak.localWork.tab.darkbloom")
         case .antseed: ("leaf.fill", "cloak.localWork.tab.antseed")
         case .taskmarket: ("briefcase.fill", "cloak.localWork.tab.taskmarket")
@@ -27,13 +36,52 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: ("server.rack", "cloak.localWork.tab.arkhai")
         }
     }
+    var category: LocalWorkCategory {
+        switch self {
+        case .overview, .darkbloom, .antseed: .earnCompute
+        case .taskmarket, .poidh, .arkhai: .marketsBounties
+        case .imd: .monitoring
+        }
+    }
+    var subtitle: String {
+        switch self {
+        case .overview: "Browse earning runtimes, agent bounties, and decentralized inference markets."
+        case .darkbloom: "Serve idle Apple Silicon compute privately and earn rewards."
+        case .antseed: "Peer-to-peer Colony inference marketplace for buying and selling compute."
+        case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
+        case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
+        case .imd: "Live decentralized inference market quotes, routing, and latency monitor."
+        case .arkhai: "Escrowed software and task verification contracts with local review."
+        }
+    }
+    var websiteURL: URL? {
+        switch self {
+        case .overview, .imd: nil
+        case .darkbloom: URL(string: "https://darkbloom.ai")
+        case .antseed: URL(string: "https://antseed.ai")
+        case .taskmarket: URL(string: "https://daydreams.systems")
+        case .poidh: URL(string: "https://poidh.xyz")
+        case .arkhai: URL(string: "https://arkhai.io")
+        }
+    }
+    var searchKeywords: [String] {
+        switch self {
+        case .overview: ["work", "earn", "catalog", "overview"]
+        case .darkbloom: ["darkbloom", "earn", "idle", "compute", "gpu"]
+        case .antseed: ["antseed", "colony", "p2p", "seller", "compute"]
+        case .taskmarket: ["taskmarket", "daydreams", "bounties", "usdc", "agents"]
+        case .poidh: ["poidh", "bounty", "bounties", "proof"]
+        case .imd: ["imd", "quotes", "market", "routing", "monitor"]
+        case .arkhai: ["arkhai", "scm", "escrow", "contracts"]
+        }
+    }
 }
 
 @MainActor @Observable
 final class MainWindowSelection {
     var nav: CloakNavigationState
     var connectedAppsTab: ConnectedAppsTab = .apps { didSet { if connectedAppsTab != oldValue { Speed.untilDrawn("connected apps tab") } } }
-    var localWorkTab: LocalWorkTab = .darkbloom {
+    var localWorkTab: LocalWorkTab = .overview {
         didSet {
             if localWorkTab != oldValue { Speed.untilDrawn("local work tab") }
         }
@@ -114,6 +162,7 @@ struct MainWorkspaceView: View {
             if flags == .command, key == "[" {
                 if selection.followReturnLink() != nil { return true }
                 if selection.sphere == .cloudAndCredits, AppDelegate.current?.settingsSelection.cloudProvider != .wallets { AppDelegate.current?.settingsSelection.cloudProvider = .wallets; return true }
+                if selection.sphere == .localWork, selection.localWorkTab != .overview { selection.localWorkTab = .overview; return true }
             }
             if flags == [.command, .shift], key == "p", selection.sphere == .chat, let id = chat.selection {
                 if selection.poppedOutConversationID == id { AppDelegate.current?.dockPoppedOutConversation() } else { AppDelegate.current?.popOutConversation(id) }; return true
@@ -144,7 +193,13 @@ struct MainWorkspaceView: View {
                         Divider()
                     }
                     AppKitPaneDeck(selection: selection.sphere, onVisibilityChange: { sphere, visible in
-                        if sphere == .privateFunds { ShieldedWallet.shared.setPaneVisible(visible && settings.anonFundsTermsAccepted) }
+                        if sphere == .privateFunds {
+                            if visible && settings.anonFundsTermsAccepted {
+                                ShieldedWallet.shared.setPaneVisible(true)
+                            } else {
+                                ShieldedWallet.ifInitialized?.setPaneVisible(false)
+                            }
+                        }
                         if sphere == .localWork, !visible { AppDelegate.current?.madeAntseedMode?.close() }
                         #if DARKBLOOM
                         if sphere == .localWork { if visible && selection.localWorkTab == .darkbloom { darkbloom().open() } else { AppDelegate.current?.madeDarkbloomMode?.close() } }

@@ -3342,7 +3342,7 @@ pub fn is_shared_taskmarket_action(action: &str) -> bool {
         "pin_withdrawal" | "create_wallet" | "import_wallet" | "verify_withdrawal" | "browse_tasks"
             | "get_task" | "get_task_link" | "highlighted_tasks" | "list_submissions"
             | "get_submission_manifest" | "wallet_balance" | "create_isolated_workspace"
-            | "recommend_model" | "record_outcome" | "match_playbook" | "export_lora_jsonl"
+            | "recommend_model" | "recommend_models_batch" | "record_outcome" | "match_playbook" | "export_lora_jsonl"
             | "prepare_op" | "execute_op" | "retry_op" | "cancel_op" | "legal_status"
             | "legal_documents" | "legal_challenge" | "legal_accept" | "action_queue"
             | "terms_bounds" | "stage_and_check_artifact" | "register_margin_budget"
@@ -3369,6 +3369,7 @@ enum SharedTaskmarketAction {
     WalletBalance { chain_id: Option<u64>, wallet_address: Option<String>, rpc_url: Option<String> },
     CreateIsolatedWorkspace { task: Option<RichTaskDetail>, raw_task: Option<Value>, task_id: Option<String>, caller_auth: Option<CallerAuth> },
     RecommendModel { task: Option<RichTaskDetail>, raw_task: Option<Value>, host_ram_gib: Option<u64>, installed_models: Option<Vec<String>> },
+    RecommendModelsBatch { tasks: Vec<Value>, host_ram_gib: Option<u64>, installed_models: Option<Vec<String>> },
     RecordOutcome(RecordOutcomeRequest),
     MatchPlaybook { category: String, #[serde(default)] tags: Vec<String>, limit: Option<usize> },
     ExportLoraJsonl { output_path: Option<PathBuf> },
@@ -3399,6 +3400,63 @@ enum SharedTaskmarketAction {
     DismissScoutAlert { alert_id: String },
     EvaluateComputeArbitration(ComputeArbiterInput),
 }
+/// Dispatches stateless read-only Taskmarket actions (`recommend_model`, `recommend_models_batch`)
+/// without acquiring `with_taskmarket_lock` or re-parsing the 7-file controller state and spend ledger.
+pub fn dispatch_stateless_taskmarket_action(
+    data_dir: &Path,
+    action: &str,
+    params: Value,
+) -> Result<Option<Value>, TaskmarketDispatchError> {
+    if !matches!(action, "recommend_model" | "recommend_models_batch") {
+        return Ok(None);
+    }
+    let parsed: SharedTaskmarketAction = serde_json::from_value(json!({
+        "action": action,
+        "params": if params.is_null() { json!({}) } else { params },
+    }))
+    .map_err(|e| TaskmarketDispatchError::InvalidParams(format!("invalid taskmarket action/params ({action}): {e}")))?;
+    let resolve_context = |host_ram_gib: Option<u64>, installed_models: Option<Vec<String>>| {
+        let inst = installed_models.unwrap_or_else(|| {
+            crate::models::scan_installed_models(&crate::models::default_models_dir(data_dir), None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.installed)
+                .map(|m| m.spec.id)
+                .collect()
+        });
+        let ram = host_ram_gib.or_else(crate::models::detect_system_memory_gib).unwrap_or(16);
+        let pin_store = crate::local_models_studio::PinnedArtifactStore::open(data_dir);
+        let tm_dir = data_dir.join("taskmarket");
+        (inst, ram, pin_store, tm_dir)
+    };
+    match parsed {
+        SharedTaskmarketAction::RecommendModel { task, raw_task, host_ram_gib, installed_models } => {
+            let detail = match (task, raw_task) {
+                (Some(t), _) => t,
+                (None, Some(r)) => parse_rich_task_detail(&r, Utc::now()),
+                _ => return Err(TaskmarketDispatchError::InvalidParams("provide task or rawTask".into())),
+            };
+            let (inst, ram, pin_store, tm_dir) = resolve_context(host_ram_gib, installed_models);
+            Ok(Some(to_dispatch_val(recommend_model_for_task_with_flywheel(&detail, ram, &inst, &pin_store, &tm_dir))?))
+        }
+        SharedTaskmarketAction::RecommendModelsBatch { tasks, host_ram_gib, installed_models } => {
+            let (inst, ram, pin_store, tm_dir) = resolve_context(host_ram_gib, installed_models);
+            let now = Utc::now();
+            let mut out = serde_json::Map::with_capacity(tasks.len().min(64));
+            for raw in tasks.into_iter().take(64) {
+                let detail = parse_rich_task_detail(&raw, now);
+                if detail.summary.id.is_empty() {
+                    continue;
+                }
+                let rec = recommend_model_for_task_with_flywheel(&detail, ram, &inst, &pin_store, &tm_dir);
+                out.insert(detail.summary.id, to_dispatch_val(rec)?);
+            }
+            Ok(Some(Value::Object(out)))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn to_dispatch_val<T: Serialize>(v: T) -> Result<Value, TaskmarketDispatchError> {
     serde_json::to_value(v).map_err(|e| TaskmarketDispatchError::Core(TaskmarketError::InvalidState(e.to_string())))
 }
@@ -3418,6 +3476,9 @@ fn resolve_dispatch_corpus(
 pub async fn dispatch_taskmarket_action(
     c: &mut TaskmarketController, data_dir: &Path, action: &str, params: Value, ctx: &TaskmarketDispatchCtx<'_>,
 ) -> Result<Option<Value>, TaskmarketDispatchError> {
+    if matches!(action, "recommend_model" | "recommend_models_batch") {
+        return dispatch_stateless_taskmarket_action(data_dir, action, params);
+    }
     if !is_shared_taskmarket_action(action) { return Ok(None); }
     let norm = if params.is_null() { json!({}) } else { params };
     let cmd: SharedTaskmarketAction = serde_json::from_value(json!({ "action": action, "params": norm }))
@@ -3479,11 +3540,8 @@ pub async fn dispatch_taskmarket_action(
                 else { return Err(TaskmarketDispatchError::InvalidParams("provide task, rawTask, or taskId".into())); };
             to_dispatch_val(c.create_isolated_workspace(&detail)?)?
         }
-        SharedTaskmarketAction::RecommendModel { task, raw_task, host_ram_gib, installed_models } => {
-            let detail = match (task, raw_task) { (Some(t), _) => t, (None, Some(r)) => parse_rich_task_detail(&r, Utc::now()), _ => return Err(TaskmarketDispatchError::InvalidParams("provide task or rawTask".into())) };
-            let inst = installed_models.unwrap_or_else(|| crate::models::scan_installed_models(&crate::models::default_models_dir(data_dir), None).unwrap_or_default().into_iter().filter(|m| m.installed).map(|m| m.spec.id).collect());
-            let pin_store = crate::local_models_studio::PinnedArtifactStore::open(data_dir);
-            to_dispatch_val(recommend_model_for_task_with_flywheel(&detail, host_ram_gib.or_else(crate::models::detect_system_memory_gib).unwrap_or(16), &inst, &pin_store, &data_dir.join("taskmarket")))?
+        SharedTaskmarketAction::RecommendModel { .. } | SharedTaskmarketAction::RecommendModelsBatch { .. } => {
+            unreachable!("handled before SharedTaskmarketAction parse")
         }
         SharedTaskmarketAction::RecordOutcome(req) => json!({ "entry": c.record_task_outcome(req)?, "leaderboard": c.model_leaderboard(), "playbookCount": c.playbook.len() }),
         SharedTaskmarketAction::MatchPlaybook { category, tags, limit } => json!({ "matches": c.match_playbook_examples(&category, &tags, limit.unwrap_or(5)), "leaderboard": c.model_leaderboard() }),

@@ -1079,14 +1079,46 @@ struct CodeButton: View {
 
 enum QRCode {
     static let point: CGFloat = 5
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private nonisolated(unsafe) static let cache: NSCache<NSString, CGImage> = {
+        let store = NSCache<NSString, CGImage>()
+        store.countLimit = 32
+        return store
+    }()
+
     static func image(for text: String) -> CGImage? {
-        let f = CIFilter.qrCodeGenerator(); f.message = Data(text.utf8); f.correctionLevel = "M"
-        guard let out = f.outputImage, let code = CIContext().createCGImage(out, from: out.extent) else { return nil }
-        let quiet = 4, side = code.width + 2 * quiet
-        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-        ctx.setFillColor(gray: 1, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
-        ctx.interpolationQuality = .none; ctx.draw(code, in: CGRect(x: quiet, y: quiet, width: code.width, height: code.height))
-        return ctx.makeImage()
+        let key = text as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let f = CIFilter.qrCodeGenerator()
+        f.message = Data(text.utf8)
+        f.correctionLevel = "M"
+        guard let out = f.outputImage, let code = ciContext.createCGImage(out, from: out.extent) else {
+            return nil
+        }
+        let quiet = 4
+        let side = code.width + 2 * quiet
+        guard let ctx = CGContext(
+            data: nil,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        ctx.interpolationQuality = .none
+        ctx.draw(code, in: CGRect(x: quiet, y: quiet, width: code.width, height: code.height))
+        guard let rendered = ctx.makeImage() else {
+            return nil
+        }
+        cache.setObject(rendered, forKey: key)
+        return rendered
     }
 }
 

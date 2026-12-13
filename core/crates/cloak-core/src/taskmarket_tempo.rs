@@ -332,6 +332,30 @@ impl TorSocksResolver {
         map_tor_err: impl Fn(String) -> E,
         map_build_err: impl Fn(String) -> E,
     ) -> Result<reqwest::Client, E> {
+        if !via_tor {
+            type DirectClientPool = Mutex<HashMap<(u64, Option<String>), reqwest::Client>>;
+            static DIRECT_POOL: std::sync::OnceLock<DirectClientPool> = std::sync::OnceLock::new();
+            let key = (timeout.as_secs(), user_agent.map(str::to_string));
+            let pool = DIRECT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(guard) = pool.lock() && let Some(cached) = guard.get(&key) {
+                return Ok(cached.clone());
+            }
+            let mut builder = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout);
+            if let Some(ua) = user_agent {
+                builder = builder.user_agent(ua);
+            }
+            let client = builder.build().map_err(|e| map_build_err(e.to_string()))?;
+            if let Ok(mut guard) = pool.lock() {
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(key, client.clone());
+            }
+            return Ok(client);
+        }
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -339,13 +363,11 @@ impl TorSocksResolver {
         if let Some(ua) = user_agent {
             builder = builder.user_agent(ua);
         }
-        if via_tor {
-            let proxy_url = self.resolve_proxy_url(missing_tor_msg).map_err(&map_tor_err)?;
-            let isolated = isolate_socks5_url(&proxy_url).map_err(&map_tor_err)?;
-            let proxy = reqwest::Proxy::all(&isolated)
-                .map_err(|e| map_tor_err(format!("invalid Tor proxy URL: {e}")))?;
-            builder = builder.proxy(proxy);
-        }
+        let proxy_url = self.resolve_proxy_url(missing_tor_msg).map_err(&map_tor_err)?;
+        let isolated = isolate_socks5_url(&proxy_url).map_err(&map_tor_err)?;
+        let proxy = reqwest::Proxy::all(&isolated)
+            .map_err(|e| map_tor_err(format!("invalid Tor proxy URL: {e}")))?;
+        builder = builder.proxy(proxy);
         builder.build().map_err(|e| map_build_err(e.to_string()))
     }
 }

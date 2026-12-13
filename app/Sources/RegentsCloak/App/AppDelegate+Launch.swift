@@ -98,23 +98,36 @@ extension AppDelegate {
             Launch.stop("Cloak can't open.", "Quit Cloak, then open it again.")
         }
         startLaunchObservers()
-        Launch.networkMonitor.start { [weak self] in
-            let sup = Launch.supervisor, wallet = ShieldedWallet.shared
+        struct ShareFlags: Decodable, Sendable { let httpsActive, p2pDownloadActive, p2pSeedActive: Bool }
+        var cachedShareFlags: (fetchedAt: ContinuousClock.Instant, value: ShareFlags)? = nil
+        Launch.networkMonitor.start(isVisible: {
+            NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized }
+        }) { [weak self] in
+            let sup = Launch.supervisor
+            let wallet = ShieldedWallet.ifInitialized
             var torPIDs: Set<pid_t> = []
             if let p = sup.torPID { torPIDs.insert(p) }
-            if let p = wallet.torPID { torPIDs.insert(p) }
+            if let p = wallet?.torPID { torPIDs.insert(p) }
             let cloudTorStarting: Bool = if case .preparing = sup.phase { sup.startStep == .tor } else { false }
             let modelDownloading = (self?.downloads.contains(where: \.isUnderWay) ?? false)
                 || (self?.adapterDownloads.values.contains(where: \.isUnderWay) ?? false)
-                || !OfflineDataManager.shared.activeDownloads.isEmpty
-            struct ShareFlags: Decodable { let httpsActive, p2pDownloadActive, p2pSeedActive: Bool }
-            let sf: ShareFlags? = try? CloakFFI.invoke("models.share_telemetry_flags")
+                || !(OfflineDataManager.ifInitialized?.activeDownloads.isEmpty ?? true)
+            let now = ContinuousClock.now
+            let sf: ShareFlags?
+            if let cached = cachedShareFlags, cached.fetchedAt.duration(to: now) < .seconds(5) {
+                sf = cached.value
+            } else if let fresh: ShareFlags = try? CloakFFI.invoke("models.share_telemetry_flags") {
+                cachedShareFlags = (now, fresh)
+                sf = fresh
+            } else {
+                sf = cachedShareFlags?.value
+            }
             return NetworkTrafficMonitor.PolicyInput(
                 profileRaw: AppSettings.standard.securityProfile.rawValue,
                 cloudTorRunning: sup.torSocket != nil,
                 cloudTorStarting: cloudTorStarting,
-                walletTorRunning: wallet.torPosture == .connected,
-                walletTorStarting: wallet.torPosture == .bootstrapping,
+                walletTorRunning: wallet?.torPosture == .connected,
+                walletTorStarting: wallet?.torPosture == .bootstrapping,
                 knownTorPIDs: torPIDs,
                 provisioningActive: modelDownloading || (sf?.httpsActive ?? false),
                 offlineSessionEnforced: AppSettings.standard.offlineSessionEnforced,
@@ -227,7 +240,7 @@ extension AppDelegate {
         }
         Task {
             for await enabled in Observations({ AppSettings.standard.clipboardSecretGuard }) {
-                ClipboardSecretGuard.shared.setEnabled(enabled)
+                ClipboardSecretGuard.setEnabledIfNeeded(enabled)
             }
         }
         Task { [folderRAGWatcher] in
@@ -346,8 +359,8 @@ extension AppDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Launch.networkMonitor.stop()
-        ShieldedWallet.shared.stopForQuit()
-        ZcashWallet.shared.stopForQuit()
+        ShieldedWallet.ifInitialized?.stopForQuit()
+        ZcashWallet.ifInitialized?.stopForQuit()
         madeChat?.keepDraft()
         let antseedToStop = madeAntseedMode
         #if DARKBLOOM

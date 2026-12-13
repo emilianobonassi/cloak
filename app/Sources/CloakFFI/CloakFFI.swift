@@ -30,19 +30,22 @@ private struct AnyEncodableJSON: Encodable {
 }
 public struct CloakFFIDataDirParams: Encodable, Sendable { public let dataDir: String; public init(dataDir: String) { self.dataDir = dataDir } }
 public enum CloakFFI {
-    private final class CodecBox: @unchecked Sendable {
-        let encoder: JSONEncoder, decoder: JSONDecoder
-        init() {
-            let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; encoder = e; let d = JSONDecoder()
-            d.dateDecodingStrategy = .custom { dec in
-                let s = try dec.singleValueContainer().decode(String.self)
-                if let dt = try? Date(s, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return dt }
-                if let dt = try? Date(s, strategy: Date.ISO8601FormatStyle()) { return dt }
-                throw DecodingError.dataCorrupted(.init(codingPath: dec.codingPath, debugDescription: "Invalid ISO8601 date: \(s)"))
-            }; decoder = d
-        }
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
     }
-    private static let codec = Mutex(CodecBox())
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { dec in
+            let s = try dec.singleValueContainer().decode(String.self)
+            if let dt = try? Date(s, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return dt }
+            if let dt = try? Date(s, strategy: Date.ISO8601FormatStyle()) { return dt }
+            throw DecodingError.dataCorrupted(.init(codingPath: dec.codingPath, debugDescription: "Invalid ISO8601 date: \(s)"))
+        }
+        return decoder
+    }
     public static var abiVersion: String { takeString(cloak_ffi_version()) ?? "unknown" }
     public static func invoke<P: Encodable, R: Decodable>(_ op: String, params: P) throws -> R { let reqStr = try encodeJSON(InvokeEnvelope(op: op, params: params)); return try decodeResponse(reqStr.withCString { takeString(cloak_ffi_invoke($0)) }) }
     public static func invoke<R: Decodable>(_ op: String) throws -> R { try invoke(op, params: EmptyParams()) }
@@ -64,10 +67,16 @@ public enum CloakFFI {
         throw CloakFFIError(code: "decode", message: "Missing result in cloak-ffi response")
     }
     fileprivate static func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? { guard let ptr else { return nil }; defer { cloak_ffi_free_string(ptr) }; return String(cString: ptr) }
-    fileprivate static func encodeJSON<T: Encodable>(_ value: T) throws -> String { let data = try codec.withLock { try $0.encoder.encode(value) }; guard let s = String(data: data, encoding: .utf8) else { throw CloakFFIError(code: "encode", message: "JSON not UTF-8") }; return s }
+    fileprivate static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
+        let data = try makeEncoder().encode(value)
+        guard let s = String(data: data, encoding: .utf8) else {
+            throw CloakFFIError(code: "encode", message: "JSON not UTF-8")
+        }
+        return s
+    }
     fileprivate static func decodeResponse<R: Decodable>(_ raw: String?) throws -> R {
         guard let raw, let data = raw.data(using: .utf8) else { throw CloakFFIError(code: "null_response", message: "cloak-ffi returned null response") }
-        let env = try codec.withLock { try $0.decoder.decode(ResponseEnvelope<R>.self, from: data) }
+        let env = try makeDecoder().decode(ResponseEnvelope<R>.self, from: data)
         if env.ok, let result = env.result { return result }
         if env.ok, R.self == AnyCodableNull?.self, let nilVal = (nil as AnyCodableNull?) as? R { return nilVal }
         if let err = env.error { throw CloakFFIError(code: err.code, message: err.message) }

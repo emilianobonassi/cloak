@@ -15,7 +15,7 @@ struct WalletsPane: View {
     @State private var activeSheet: ActiveSheet?; @State private var showInspectBridgeAndBackup = false
     @State private var refreshingAll = false; @State private var lastRefreshedAt: Date?
     @State private var compatKeys: [SettingsView.CloudProviderTab: Bool] = [:]
-    @State private var hoveredProvider: SettingsView.CloudProviderTab?; @State private var selectedTypes: Set<SettingsView.CloudPrivacyTag> = []
+    @State private var selectedTypes: Set<SettingsView.CloudPrivacyTag> = []
     var previewHoveredProvider: SettingsView.CloudProviderTab? = nil; var previewSelectedTypes: Set<SettingsView.CloudPrivacyTag>? = nil; var previewBypassTerms = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
     private enum OverviewStatus { case amount(String), state(String, Tone) }
@@ -67,7 +67,7 @@ struct WalletsPane: View {
         return supervisor.phase == .running ? .state("No deposit", .off) : .state("Stopped", .off)
     }
     private var orbioStatus: OverviewStatus {
-        let st = AppDelegate.current?.orbioMode.status?.connection
+        let st = AppDelegate.current?.madeOrbioMode?.status?.connection
         switch st?.state {
         case "connected": return st?.keyInfo?.balanceUsd.map { .amount("\($0.formatted(.currency(code: "USD"))) Orbio") } ?? .state("Connected", .ready)
         case "refreshUncertain": return .state("Reconnect", .attention); case "suspendedByProfile": return .state("Paused", .off)
@@ -116,7 +116,6 @@ struct WalletsPane: View {
                         }
                     }.frame(maxWidth: 960).padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity)
                 }
-                .onHover { inside in if !inside { hoveredProvider = nil } }.onDisappear { hoveredProvider = nil }
             }
         }
         .sheet(item: $activeSheet) { sheet in
@@ -200,10 +199,13 @@ struct WalletsPane: View {
     }
 
     private var secretsBrokerCard: some View {
-        let sb = SecretsBrokerService.shared
+        let sb = SecretsBrokerService.ifInitialized
+        let tunnelActive = sb?.tunnelState.isActive ?? false
+        let remoteHost = sb?.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let brokerRunning = sb?.isRunning ?? false
         let actions = HStack(spacing: 8) {
-            if sb.tunnelState.isActive { Button("Stop Tunnel") { sb.stopTunnel() }.controlSize(.small).fixedSize() }
-            else if !sb.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { Button("Start Tunnel") { sb.startTunnel() }.controlSize(.small).fixedSize() }
+            if let sb, tunnelActive { Button("Stop Tunnel") { sb.stopTunnel() }.controlSize(.small).fixedSize() }
+            else if let sb, !remoteHost.isEmpty { Button("Start Tunnel") { sb.startTunnel() }.controlSize(.small).fixedSize() }
             Button("Manage…") { AppDelegate.current?.showLocalWorkspace(page: .secretsBroker, returnTo: CloakReturnLink(sphere: .cloudAndCredits, label: "Cloud AI")) }.controlSize(.small).fixedSize()
         }
         let header = HStack(alignment: .top, spacing: 10) {
@@ -212,7 +214,7 @@ struct WalletsPane: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text("Secrets & SSH Broker").fontWeight(.medium)
-                    StatusPill(sb.tunnelState.isActive ? sb.tunnelState.badgeTitle : (sb.isRunning ? "Local Ready" : "Stopped"), sb.tunnelState.isActive ? sb.tunnelState.badgeTone : (sb.isRunning ? .ready : .off)).fixedSize()
+                    StatusPill(tunnelActive ? (sb?.tunnelState.badgeTitle ?? "SSH running") : (brokerRunning ? "Local Ready" : "Stopped"), tunnelActive ? (sb?.tunnelState.badgeTone ?? .working) : (brokerRunning ? .ready : .off)).fixedSize()
                 }
                 Text("Touch ID approval for 1Password secrets & hostbound SSH keys on remote Linux cloud VMs or local agents (credited to nearai/op-broker, MIT).")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -285,10 +287,17 @@ struct WalletsPane: View {
 
     private func providerStatus(for provider: SettingsView.CloudProviderTab) -> OverviewStatus {
         switch provider {
-        case .wallets: .state("", .off); case .zkapi: zkAPIStatus; case .near: nearStatus; case .boundless: boundlessStatus
-        case .venice: veniceStatus; case .surplus: surplusStatus; case .orbio: orbioStatus
-        case .openGradient: (AppDelegate.current?.openGradientMode.isPrivateConfigured == true || AppDelegate.current?.openGradientMode.walletAddress != nil) ? .state("Configured", .ready) : .state("Not set up", .off)
-        case .chutes, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .phala: compatStatus(provider)
+        case .wallets: return .state("", .off)
+        case .zkapi: return zkAPIStatus
+        case .near: return nearStatus
+        case .boundless: return boundlessStatus
+        case .venice: return veniceStatus
+        case .surplus: return surplusStatus
+        case .orbio: return orbioStatus
+        case .openGradient:
+            let og = AppDelegate.current?.madeOpenGradientMode
+            return (og?.isPrivateConfigured == true || og?.walletAddress != nil) ? .state("Configured", .ready) : .state("Not set up", .off)
+        case .chutes, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .phala: return compatStatus(provider)
         }
     }
 
@@ -312,8 +321,7 @@ struct WalletsPane: View {
         return CloudProviderGalleryCard(
             provider: provider, rail: rail, displayMode: mode, showModeLabel: multiMode && !activeFilter.isEmpty,
             statusAmount: amount, statusPill: pill, activeFilter: activeFilter,
-            isHovered: (previewHoveredProvider ?? hoveredProvider) == provider,
-            onHoverChange: { if $0 { hoveredProvider = provider } else if hoveredProvider == provider { hoveredProvider = nil } },
+            previewHovered: previewHoveredProvider == provider,
             onConfigure: { openCloudProvider(provider) },
             onOpenWebsite: { if let url = provider.websiteURL { activeSheet = .externalURL(url) } })
     }
@@ -335,12 +343,13 @@ struct WalletsPane: View {
 private struct CloudProviderGalleryCard: View {
     let provider: SettingsView.CloudProviderTab; let rail: String; let displayMode: SettingsView.CloudPrivacyTaxonomy.Mode?; let showModeLabel: Bool
     let statusAmount: String?; let statusPill: (String, Tone)?
-    let activeFilter: Set<SettingsView.CloudPrivacyTag>; let isHovered: Bool
-    let onHoverChange: (Bool) -> Void; let onConfigure: () -> Void; let onOpenWebsite: () -> Void
+    let activeFilter: Set<SettingsView.CloudPrivacyTag>; let previewHovered: Bool
+    let onConfigure: () -> Void; let onOpenWebsite: () -> Void
+    @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme; @FocusState private var isFocused: Bool
 
     var body: some View {
-        let active = isHovered || isFocused, tags = displayMode?.enforcedTags ?? [.standard]
+        let active = previewHovered || isHovered || isFocused, tags = displayMode?.enforcedTags ?? [.standard]
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 6) {
                 CloudProviderLogo(provider: provider, size: 19).frame(width: 32, height: 32).background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -377,7 +386,7 @@ private struct CloudProviderGalleryCard: View {
         .background(Color.primary.opacity(active ? 0.075 : 0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(active ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.085), lineWidth: active ? 1 : 0.75))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .focusable().focused($isFocused).onKeyPress(.return) { onConfigure(); return .handled }.onTapGesture { onConfigure() }.onHover(perform: onHoverChange)
+        .focusable().focused($isFocused).onKeyPress(.return) { onConfigure(); return .handled }.onTapGesture { onConfigure() }.onHover { isHovered = $0 }.onDisappear { isHovered = false }
         .accessibilityElement(children: .contain).accessibilityAction(named: "Configure") { onConfigure() }.animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
     }
 }

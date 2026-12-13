@@ -14,7 +14,16 @@ final class SurplusMode: EVMWalletMode {
 
     var presence = WalletPresence.looking
     private(set) var hasKey: Bool?
-    private(set) var models: [SurplusModel]?
+    private(set) var models: [SurplusModel]? {
+        didSet {
+            offered = (models ?? []).sorted { l, r in
+                let ld = l.bestDiscountPct ?? -1
+                let rd = r.bestDiscountPct ?? -1
+                return abs(ld - rd) > 0.5 ? ld > rd : l.name.localizedCaseInsensitiveCompare(r.name) == .orderedAscending
+            }
+        }
+    }
+    private(set) var offered: [SurplusModel] = []
     @ObservationIgnored private var modelsFetchedAt: Date?
     private(set) var providerCatalog: SurplusProviderCatalog?
     private(set) var listStop: SurplusStop?
@@ -92,13 +101,6 @@ final class SurplusMode: EVMWalletMode {
             let r = try await Remote.surplusPermit2Approve(amount: Amount(units: capMicroUSD), key: { try SurplusWalletKeychain.key() }, exchange: exchange)
             permit2ApprovalTx = r.txHash; permit2Allowance = r.approvedAmount; await refreshBalances()
         } catch { permit2Stop = error }
-    }
-
-    var offered: [SurplusModel] {
-        (models ?? []).sorted { l, r in
-            let ld = l.bestDiscountPct ?? -1, rd = r.bestDiscountPct ?? -1
-            return abs(ld - rd) > 0.5 ? ld > rd : l.name.localizedCaseInsensitiveCompare(r.name) == .orderedAscending
-        }
     }
 
     var effectiveChoice: SurplusChoice? {

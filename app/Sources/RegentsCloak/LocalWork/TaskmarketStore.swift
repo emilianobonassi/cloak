@@ -356,6 +356,21 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let request = Request(dataDir: dir, rawTask: CloakFFIRawValue(json), hostRamGib: ram, installedModels: installed)
         return try? CloakFFI.invoke("taskmarket.recommend_model", params: request)
     }
+    nonisolated private static func recommendationsBatch(for tasks: [TMTaskListing], in dir: String, ram: UInt64, installed: [String]) -> [String: TMModelRec] {
+        guard !tasks.isEmpty else { return [:] }
+        struct BatchRequest: Encodable {
+            let dataDir: String
+            let tasks: [CloakFFIRawValue]
+            let hostRamGib: UInt64
+            let installedModels: [String]
+        }
+        let rawTasks: [CloakFFIRawValue] = tasks.map { task in
+            let json = task.rawJSON ?? (try? String(decoding: JSONEncoder().encode(task.summary), as: UTF8.self)) ?? "{}"
+            return CloakFFIRawValue(json)
+        }
+        let req = BatchRequest(dataDir: dir, tasks: rawTasks, hostRamGib: ram, installedModels: installed)
+        return (try? CloakFFI.invoke("taskmarket.recommend_models_batch", params: req)) ?? [:]
+    }
     func browsePublicTasks() async {
         let request = beginRead("browse"); defer { endRead("browse", request) }
         browseResult = nil; browseError = nil
@@ -367,12 +382,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             let result = try await ffi.run {
                 let data = try CloakFFI.invokeRawJSONData("taskmarket.browse_tasks", rawParamsJSON: raw)
                 let tasks = try TMTaskListing.decode(data)
-                var recs: [String: TMModelRec] = [:]
-                for task in tasks.prefix(12) {
-                    if Task.isCancelled { break }
-                    let json = task.rawJSON ?? (try? String(decoding: JSONEncoder().encode(task.summary), as: UTF8.self)) ?? "{}"
-                    if let rec = Self.recommendation(for: json, in: dir, ram: ram, installed: installed) { recs[task.id] = rec }
-                }
+                let recs = Task.isCancelled ? [:] : Self.recommendationsBatch(for: Array(tasks.prefix(12)), in: dir, ram: ram, installed: installed)
                 return TMBrowseResult(mode: mode, query: query, tasks: tasks, recommendations: recs)
             }
             if isCurrentRead("browse", request) && mode == browseModeFilter { browseResult = result }

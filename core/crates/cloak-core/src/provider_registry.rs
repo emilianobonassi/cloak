@@ -217,6 +217,45 @@ pub fn provider_matches_tags(modes: &[EvaluatedProviderMode], selected: &[CloudP
     selected.is_empty() || modes.iter().any(|m| m.runnable && selected.iter().all(|t| m.enforced_tags.contains(t)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationSphere {
+    Local,
+    Cloud,
+    Private,
+    Work,
+}
+
+/// Canonical cross-sphere descriptor exposed via FFI so macOS, Windows, Linux, and CLI
+/// share one catalog without duplicating metadata across per-screen enums.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationDescriptor {
+    pub id: String,
+    pub sphere: IntegrationSphere,
+    pub category: String,
+    pub display_name: String,
+    pub subtitle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub website_url: Option<String>,
+    pub requires_cloud_profile: bool,
+    pub supports_tor: bool,
+    pub supported_platforms: PlatformSupport,
+    pub keywords: Vec<String>,
+}
+
+const ALL_PLATFORMS: PlatformSupport = PlatformSupport {
+    macos: true,
+    linux: true,
+    windows: true,
+};
+
+const MACOS_ONLY: PlatformSupport = PlatformSupport {
+    macos: true,
+    linux: false,
+    windows: false,
+};
+
 #[derive(Debug, Clone)]
 pub struct ProviderRegistry { providers: BTreeMap<String, ProviderDefinition>, taxonomy: BundledPrivacyTaxonomy }
 
@@ -276,6 +315,67 @@ impl ProviderRegistry {
         target.and_then(|t| self.evaluate_taxonomy(ctx).providers.into_iter().find(|p| p.provider_id == t).map(|p| p.modes)).unwrap_or_default()
     }
     pub fn list(&self) -> Vec<&ProviderDefinition> { self.providers.values().collect() }
+    pub fn integration_catalog(&self, sphere_filter: Option<IntegrationSphere>) -> Vec<IntegrationDescriptor> {
+        let mut items = Vec::with_capacity(self.providers.len() + 14);
+        let entry = |id: &str, sphere: IntegrationSphere, category: &str, name: &str, sub: &str, url: Option<&str>, cloud: bool, tor: bool, plat: PlatformSupport, kw: &[&str]| {
+            IntegrationDescriptor {
+                id: id.into(),
+                sphere,
+                category: category.into(),
+                display_name: name.into(),
+                subtitle: sub.into(),
+                website_url: url.map(str::to_string),
+                requires_cloud_profile: cloud,
+                supports_tor: tor,
+                supported_platforms: plat,
+                keywords: kw.iter().map(|s| (*s).to_string()).collect(),
+            }
+        };
+
+        items.push(entry("local_models", IntegrationSphere::Local, "Inference", "Local Models", "Offline GGUF and Apple Silicon MLX inference on device.", None, false, false, ALL_PLATFORMS, &["llama", "mlx", "gguf", "offline"]));
+        items.push(entry("local_library", IntegrationSphere::Local, "Knowledge", "Local Library & RAG", "Private local folder indexing and retrieval without cloud upload.", None, false, false, ALL_PLATFORMS, &["rag", "folders", "notes", "documents"]));
+        items.push(entry("local_voice", IntegrationSphere::Local, "Audio", "Voice & Transcription", "Offline Whisper speech-to-text and Kokoro/Supertonic voice synthesis.", None, false, false, ALL_PLATFORMS, &["whisper", "kokoro", "tts", "voice"]));
+
+        for def in self.providers.values().filter(|d| d.id != "local") {
+            let category = match def.protocol {
+                ProtocolFamily::ZkapiUnlinkable => "Anonymous & Unlinkable",
+                ProtocolFamily::NearTeeE2ee | ProtocolFamily::PhalaAciAttested | ProtocolFamily::OrbioIncognitoV1 | ProtocolFamily::ChutesAttestedE2ee => "Encrypted & Attested",
+                ProtocolFamily::OpenGradientOhttp | ProtocolFamily::VeniceX402 | ProtocolFamily::SurplusX402 => "Zero-Retention & Oblivious",
+                _ => "Direct & Gateway",
+            };
+            let supports_tor = !matches!(def.tor_support, TorSupportPolicy::NotApplicable | TorSupportPolicy::BlockedByProvider);
+            let url = def.allowed_origins.first().cloned();
+            items.push(IntegrationDescriptor {
+                id: def.id.clone(),
+                sphere: IntegrationSphere::Cloud,
+                category: category.into(),
+                display_name: def.display_name.clone(),
+                subtitle: format!("{category} cloud inference provider."),
+                website_url: url,
+                requires_cloud_profile: def.required_profile == SecurityProfile::PrivateCloud,
+                supports_tor,
+                supported_platforms: def.supported_platforms,
+                keywords: vec![def.id.clone(), def.display_name.to_ascii_lowercase(), category.to_ascii_lowercase()],
+            });
+        }
+
+        items.push(entry("privacy_pools_v2", IntegrationSphere::Private, "Shielded Pools", "Privacy Pools v2", "Association-set zero-knowledge ETH and ERC-20 shielding over Tor.", Some("https://privacypools.com"), true, true, ALL_PLATFORMS, &["ppv2", "0xbow", "eth", "asp", "shield"]));
+        items.push(entry("railgun", IntegrationSphere::Private, "Shielded Pools", "RAILGUN", "Private ERC-20 and ETH balances with local ZK proof generation.", Some("https://railgun.org"), true, true, ALL_PLATFORMS, &["railgun", "0zk", "erc20", "zk"]));
+        items.push(entry("zcash_orchard", IntegrationSphere::Private, "Shielded Chains", "Zcash Shielded", "Orchard shielded ZEC wallet with lightwalletd sync over Tor.", Some("https://z.cash"), true, true, MACOS_ONLY, &["zcash", "zec", "orchard", "shielded"]));
+        items.push(entry("stealth_erc5564", IntegrationSphere::Private, "Stealth Transfers", "ERC-5564 Stealth", "One-time stealth addresses for unlinkable EVM payouts.", None, true, true, ALL_PLATFORMS, &["stealth", "erc5564", "fluidkey", "receive"]));
+
+        items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.ai"), true, true, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
+        items.push(entry("antseed", IntegrationSphere::Work, "Earn & Compute", "Antseed", "Peer-to-peer Colony inference marketplace for buying and selling compute.", Some("https://antseed.ai"), true, true, ALL_PLATFORMS, &["colony", "p2p", "seller", "compute"]));
+        items.push(entry("taskmarket", IntegrationSphere::Work, "Markets & Bounties", "Taskmarket", "Claim, execute, and post verifiable USDC agent tasks via Daydreams.", Some("https://daydreams.systems"), true, true, ALL_PLATFORMS, &["daydreams", "bounties", "usdc", "agents"]));
+        items.push(entry("poidh", IntegrationSphere::Work, "Markets & Bounties", "POIDH", "Pics or it didn't happen on-chain bounties with isolated chat drafting.", Some("https://poidh.xyz"), true, true, MACOS_ONLY, &["bounty", "bounties", "proof", "poidh"]));
+        items.push(entry("arkhai", IntegrationSphere::Work, "Markets & Bounties", "Arkhai SCM", "Escrowed software and task verification contracts with local review.", Some("https://arkhai.io"), true, true, ALL_PLATFORMS, &["escrow", "contracts", "scm", "arkhai"]));
+        items.push(entry("imd", IntegrationSphere::Work, "Monitoring & Quotes", "IMD", "Live decentralized inference market quotes, routing, and latency monitor.", None, true, true, MACOS_ONLY, &["quotes", "market", "routing", "imd"]));
+
+        match sphere_filter {
+            Some(sphere) => items.into_iter().filter(|d| d.sphere == sphere).collect(),
+            None => items,
+        }
+    }
     pub fn get(&self, id: &str) -> Option<&ProviderDefinition> { self.providers.get(ProviderId::parse(id).as_str()) }
     pub fn for_route(&self, route: DoorRoute) -> Option<&ProviderDefinition> { self.providers.get(ProviderId::from_route(route).as_str()) }
     pub fn compiled_origins_for(provider_id: &str) -> Option<&'static [&'static str]> {

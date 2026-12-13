@@ -112,12 +112,22 @@ public enum Antseed {
     }
 
     private static func drain(_ pipe: Pipe) async throws -> [UInt8] {
-        var bytes: [UInt8] = []
-        for try await byte in pipe.fileHandleForReading.bytes {
-            guard bytes.count < 8 << 20 else { throw AntseedFailure("Too much output", detail: "Antseed printed more than 8 MiB.") }
-            bytes.append(byte)
-        }
-        return bytes
+        try await Task.detached(priority: .utility) {
+            let handle = pipe.fileHandleForReading
+            let limit = 8 << 20
+            var collected = Data()
+            while true {
+                try Task.checkCancellation()
+                guard let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty else {
+                    break
+                }
+                guard collected.count + chunk.count <= limit else {
+                    throw AntseedFailure("Too much output", detail: "Antseed printed more than 8 MiB.")
+                }
+                collected.append(chunk)
+            }
+            return Array(collected)
+        }.value
     }
 
     public static func decode<Answer: Decodable>(_ out: Output, as _: Answer.Type = Answer.self, anyStatus: Bool = false) throws(AntseedFailure) -> Answer {
@@ -178,16 +188,31 @@ public enum Antseed {
     public static func start(_ tool: Tool, _ arguments: [String], extraEnvironment: [String: String] = [:], onLine: @escaping @Sendable (String) -> Void, onExit: @escaping @Sendable (Int32) -> Void) throws(AntseedFailure) -> AntseedProcess {
         let pipe = Pipe(), (process, exit) = try spawn(tool.binary, path: tool.path, arguments, extra: extraEnvironment, output: pipe, errors: pipe)
         guard let started = identity(of: process.processIdentifier) else { throw AntseedFailure("Antseed didn't start", detail: "It stopped at once.") }
-        // A quiet, long-lived worker must not hold up FileHandle.bytes reads from --stats.
-        let (bytes, sink) = AsyncStream.makeStream(of: UInt8.self)
+        // A quiet, long-lived worker must not hold up FileHandle reads from --stats.
+        let (chunks, sink) = AsyncStream.makeStream(of: Data.self)
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; sink.finish() }
-            else { for byte in data { sink.yield(byte) } }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                sink.finish()
+            } else {
+                sink.yield(data)
+            }
         }
         Task {
-            for await line in bytes.lines {
-                let text = plain(line)
+            var buffer = Data()
+            for await chunk in chunks {
+                buffer.append(chunk)
+                while let newline = buffer.firstIndex(of: 0x0A) {
+                    var lineData = buffer[..<newline]
+                    if lineData.last == 0x0D { lineData = lineData.dropLast() }
+                    buffer.removeSubrange(...newline)
+                    let text = plain(String(decoding: lineData, as: UTF8.self))
+                    if !text.allSatisfy(\.isWhitespace) { onLine(text) }
+                }
+            }
+            if !buffer.isEmpty {
+                let text = plain(String(decoding: buffer, as: UTF8.self))
                 if !text.allSatisfy(\.isWhitespace) { onLine(text) }
             }
             withExtendedLifetime(pipe) {}

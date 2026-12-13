@@ -55,7 +55,16 @@ use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_params, parse_tim
 
 fn ffi_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("cloak-ffi tokio runtime"))
+    RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .expect("cloak-ffi tokio runtime")
+    })
 }
 const MAX_FINISHED_DOWNLOAD_TASKS: usize = 32;
 const MAX_OPENROUTER_PKCE_SESSIONS: usize = 32;
@@ -905,6 +914,14 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
     match op {
         // ---- Cloud Provider Registry, Signed Catalog, Prime, OpenRouter & Task Grants ----
         "providers.list_definitions" => val(ProviderRegistry::bundled().list()),
+        "providers.integration_catalog" => {
+            let sphere = if params.is_null() {
+                None
+            } else {
+                ffi_params!(params; #[serde(default)] sphere: Option<cloak_core::IntegrationSphere>).sphere
+            };
+            val(ProviderRegistry::bundled().integration_catalog(sphere))
+        }
         "providers.privacy_taxonomy" => val(ProviderRegistry::bundled().evaluate_taxonomy(&if params.is_null() { RuntimePrivacyContext::default() } else { parse_params(params)? })),
         "providers.privacy_matrix" => {
             let p = ffi_params!(params; provider_id: String, #[serde(default)] context: Option<RuntimePrivacyContext>);
@@ -1041,6 +1058,11 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
     }
     if is_shared_taskmarket_action(action) {
         let dir = params.get("dataDir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+        if let Some(res) = cloak_core::taskmarket::dispatch_stateless_taskmarket_action(&dir, action, params.clone())
+            .map_err(|e| match e { TaskmarketDispatchError::InvalidParams(m) => FfiError::invalid(m), TaskmarketDispatchError::Core(e) => tm_err(e) })?
+        {
+            return Ok(res);
+        }
         let lp = params.get("spendLedgerPath").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let mut c = open_tm_with_ledger(Some(dir.clone()), lp)?;
         let ctx = TaskmarketDispatchCtx {

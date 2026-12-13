@@ -21,7 +21,7 @@ final class MenuPanelController: NSObject {
         private(set) var showDarkbloom: @MainActor () -> Void = { AppDelegate.current.showDarkbloom() }
         #endif
     }
-    @MainActor @Observable final class PanelState { var selectedMode: Chat.Kind = .llama; var choosingCloudFor: UUID?; var lastChat: Date?; var showEndpoints = false }
+    @MainActor @Observable final class PanelState { var selectedMode: Chat.Kind = .llama; var choosingCloudFor: UUID?; var lastChat: Date?; var showEndpoints = false; var isVisible = false }
 
     private let supervisor: Supervisor; private let download: ModelDownload; private let settings: AppSettings
     private let door: Door; private let indicator: MenuBarIndicator; private let updateAvailability: UpdateAvailability; private let actions: Actions
@@ -50,7 +50,7 @@ final class MenuPanelController: NSObject {
     func show(below statusItem: NSStatusItem, cancelSession: @escaping () -> Void) {
         if let modal = NSApp.modalWindow { cancelSession(); NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); modal.makeKeyAndOrderFront(nil); return }
         Speed.untilDrawn("menu panel"); hideGeneration &+= 1
-        state.choosingCloudFor = nil; state.showEndpoints = false; state.selectedMode = actions.activeMode(); state.lastChat = actions.lastChat()
+        state.choosingCloudFor = nil; state.showEndpoints = false; state.isVisible = true; state.selectedMode = actions.activeMode(); state.lastChat = actions.lastChat()
         anchorButtonWindow = statusItem.button?.window; self.cancelSession = cancelSession; isShowing = true
         NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0; panel.animator().alphaValue = 1 }; panel.alphaValue = 1
         let size = measuredSize(); panel.setContentSize(size); position(below: statusItem, size: size)
@@ -58,7 +58,7 @@ final class MenuPanelController: NSObject {
     }
     func hide(animated: Bool) {
         guard isShowing || madePanel?.isVisible == true else { return }
-        hideGeneration &+= 1; let gen = hideGeneration; isShowing = false; cancelSession = nil; anchorButtonWindow = nil
+        hideGeneration &+= 1; let gen = hideGeneration; isShowing = false; state.isVisible = false; cancelSession = nil; anchorButtonWindow = nil
         resizeTask?.cancel(); resizeTask = nil; removeMonitors()
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.12; panel.animator().alphaValue = 0 } completionHandler: { [weak self] in
@@ -227,7 +227,7 @@ struct MenuPanelView: View {
             }
             primaryActionsSection
             if supervisor.loadingLocalModel == nil, let loaded = supervisor.loadedLocalModel { Divider().opacity(0.45); localMemoryRow(loaded: loaded) }
-            if settings.securityProfile.allowsAnyCloud { TimelineView(.everyMinute) { _ in if let glance = actions.cloudCreditGlance() { Divider().opacity(0.45); cloudCreditGlanceRow(glance) } } }
+            if settings.securityProfile.allowsAnyCloud && state.isVisible { TimelineView(.everyMinute) { _ in if let glance = actions.cloudCreditGlance() { Divider().opacity(0.45); cloudCreditGlanceRow(glance) } } }
             if let spendLine = connectedAppsSpendLine { Text(spendLine).font(.caption.monospacedDigit()).foregroundStyle(.secondary).padding(.horizontal, 8) }
             #if DARKBLOOM
             if indicator.isDarkbloomServing { Divider().opacity(0.45); MenuActionRow(title: "Darkbloom Earn", symbol: "bolt.fill", symbolTint: .green, pill: ("Earning", .ready)) { dismiss(); actions.showDarkbloom() } }

@@ -431,7 +431,11 @@ export function ChatView({
 
   const canUseNotes = !taskmarket && chat.continuedFrom === null && ragFolders.length > 0;
   const useRag = canUseNotes && history.includeNotes;
-  const deferredPendingText = useDeferredValue(chat.pending && !chat.pending.steps ? chat.pending.text : "");
+  const livePendingText = useSyncExternalStore(
+    history.subscribeStreams,
+    () => history.readStream(chat.pending?.turnId),
+  );
+  const deferredPendingText = useDeferredValue(chat.pending && !chat.pending.steps ? livePendingText : "");
   const nearTraceTurns = useMemo(() => (route === "near" ? extractNearTraceTurns(chat) : []), [route, chat]), chatTraceExported = exportedTraceIds.has(chat.id.toLowerCase());
   const handleToggleChatTrace = async () => {
     setTraceBusy(true);
@@ -451,7 +455,7 @@ export function ChatView({
     return () => { active = false; window.clearTimeout(t); };
   }, [maskInput]);
   const preview = masked?.input === maskInput && (masked.result.secretCount > 0 || masked.result.entityCount > 0) ? masked.result : null;
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [chat.id, messages.length, sending, chat.pending?.text, chat.pending?.steps?.length, chat.rewording !== null, chat.unsent !== null]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [chat.id, messages.length, sending, livePendingText, chat.pending?.steps?.length, chat.rewording !== null, chat.unsent !== null]);
 
   const guarantees = useMemo(() => {
     const fw = state.firewallSnapshot, proj = !taskmarket && activeProject ? [{ label: "Project", ok: true, value: [activeProject.name, activeProject.approvedFolders.length ? plural(activeProject.approvedFolders.length, "folder", "folders") : null, activeProject.privateTerms ? "extra private words" : null].filter(Boolean).join(" · ") }] : [];

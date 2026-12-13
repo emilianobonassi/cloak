@@ -305,13 +305,28 @@ struct RegentsWorkspaceView: View {
     }
 
     private func catalog() {
-        do { session.catalog = try RegentsWorkCall(settings, "catalog").run().items; problem = nil }
-        catch { problem = "Couldn’t load the product list." }
+        let call = RegentsWorkCall(settings, "catalog")
+        Task {
+            do {
+                let page = try await call.read()
+                session.catalog = page.items
+                problem = nil
+            } catch {
+                problem = "Couldn’t load the product list."
+            }
+        }
     }
 
     private func cancel() {
         problem = nil; loadSeq &+= 1; let cancelID = activeRequestID; activeRequestID = nil
-        if let loading { loading.cancel(); self.loading = nil; if let cancelID { _ = try? RegentsWorkCall(settings, "cancel", cancelID, requestID: cancelID).run() } }
+        if let loading {
+            loading.cancel()
+            self.loading = nil
+            if let cancelID {
+                let cancelCall = RegentsWorkCall(settings, "cancel", cancelID, requestID: cancelID)
+                Task.detached(priority: .utility) { _ = try? cancelCall.run() }
+            }
+        }
     }
     private func leave() { cancel(); session.pages["siwa"] = nil; session.detail["siwa"] = nil }
     private func clearResults() { cancel(); session.detail[slug] = nil; session.pages[slug] = nil }

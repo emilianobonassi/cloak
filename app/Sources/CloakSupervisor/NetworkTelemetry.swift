@@ -57,12 +57,28 @@ public final class NetworkTrafficMonitor {
             verdict: .quiet, anomalyMessage: nil, processes: [], externalSockets: [], watcherActive: false, backend: "NetworkStatistics (in-process) + Darwin sockets",
             provisioningActive: false, offlineSessionEnforced: false
         )
+
+        public func semanticallyEquals(_ other: Snapshot) -> Bool {
+            uploadBps == other.uploadBps && downloadBps == other.downloadBps
+                && torUploadBps == other.torUploadBps && torDownloadBps == other.torDownloadBps
+                && directUploadBps == other.directUploadBps && directDownloadBps == other.directDownloadBps
+                && totalUploadBytes == other.totalUploadBytes && totalDownloadBytes == other.totalDownloadBytes
+                && torTotalUploadBytes == other.torTotalUploadBytes && torTotalDownloadBytes == other.torTotalDownloadBytes
+                && directTotalUploadBytes == other.directTotalUploadBytes && directTotalDownloadBytes == other.directTotalDownloadBytes
+                && txHistory == other.txHistory && rxHistory == other.rxHistory
+                && torState == other.torState && cloudTorRunning == other.cloudTorRunning && walletTorRunning == other.walletTorRunning
+                && policyRaw == other.policyRaw && verdict == other.verdict && anomalyMessage == other.anomalyMessage
+                && processes == other.processes && externalSockets == other.externalSockets
+                && watcherActive == other.watcherActive && backend == other.backend
+                && provisioningActive == other.provisioningActive && offlineSessionEnforced == other.offlineSessionEnforced
+        }
     }
     public struct NettopRow: Sendable, Equatable { public let name: String; public let pid: pid_t; public let bytesIn, bytesOut: UInt64 }
 
     public private(set) var snapshot: Snapshot = .idle
     @ObservationIgnored private var running = false
     @ObservationIgnored private var policyProvider: (@MainActor () -> PolicyInput)?
+    @ObservationIgnored private var visibilityProvider: (@MainActor () -> Bool)?
     @ObservationIgnored private var nstatWatcher: InProcessNStatWatcher?
     @ObservationIgnored private var pollTick: Int = 0
     @ObservationIgnored private var cachedVMPIDs: Set<pid_t> = []
@@ -81,15 +97,20 @@ public final class NetworkTrafficMonitor {
 
     public init() {}
 
-    public func start(policyProvider: @escaping @MainActor () -> PolicyInput) {
+    public func start(
+        isVisible: (@MainActor () -> Bool)? = nil,
+        policyProvider: @escaping @MainActor () -> PolicyInput
+    ) {
         self.policyProvider = policyProvider
+        self.visibilityProvider = isVisible
         guard !running else { return }
         running = true
         let watcher = InProcessNStatWatcher()
         if watcher.start() { nstatWatcher = watcher }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                let uiVisible = self?.visibilityProvider?() ?? true
+                try? await Task.sleep(for: .seconds(uiVisible ? 1 : 5))
                 guard !Task.isCancelled, let self, self.running else { break }
                 await self.sampleOnce()
             }
@@ -155,7 +176,7 @@ public final class NetworkTrafficMonitor {
         }
         procSamples.sort { ($0.uploadBps + $0.downloadBps, $0.externalSocketCount, $0.totalUpload + $0.totalDownload) > ($1.uploadBps + $1.downloadBps, $1.externalSocketCount, $1.totalUpload + $1.totalDownload) }
         let backendLabel = nstatActive ? "NetworkStatistics (in-process) + Darwin proc_pidfdinfo" : "Darwin proc_pidfdinfo (sockets)"
-        snapshot = Snapshot(
+        let nextSnapshot = Snapshot(
             timestamp: .now, uploadBps: txStep, downloadBps: rxStep, torUploadBps: torTxStep, torDownloadBps: torRxStep, directUploadBps: dirTxStep, directDownloadBps: dirRxStep,
             totalUploadBytes: torTxTotal &+ directTxTotal, totalDownloadBytes: torRxTotal &+ directRxTotal,
             torTotalUploadBytes: torTxTotal, torTotalDownloadBytes: torRxTotal, directTotalUploadBytes: directTxTotal, directTotalDownloadBytes: directRxTotal,
@@ -164,6 +185,9 @@ public final class NetworkTrafficMonitor {
             watcherActive: true, backend: backendLabel,
             provisioningActive: effProvisioning, offlineSessionEnforced: policy.offlineSessionEnforced
         )
+        if !snapshot.semanticallyEquals(nextSnapshot) {
+            snapshot = nextSnapshot
+        }
     }
 
     public nonisolated static func parseNettopLine(_ raw: String) -> NettopRow? {
