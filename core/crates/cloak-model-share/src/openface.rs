@@ -325,6 +325,10 @@ pub struct OpenFaceBrowseResponse {
     pub mirror_url: String,
     pub stats: Option<OpenFaceStats>,
     pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    #[serde(default)]
+    pub has_more: bool,
     pub items: Vec<OpenFaceBrowseRow>,
     pub note: String,
 }
@@ -1172,8 +1176,38 @@ fn is_required_companion_or_notice(path: &str) -> bool {
         || base.starts_with("mmproj") && base.ends_with(".gguf")
 }
 
+/// Parses a split GGUF shard path (`<prefix>-NNNNN-of-MMMMM.gguf`, case-insensitive) into
+/// `(canonical_family_prefix_lower, shard_index, shard_total)`.
+/// Returns `None` for non-GGUF files, `mmproj`/`imatrix` companions, single-file GGUFs,
+/// or out-of-range shard indices (`total < 2`, `index == 0`, or `index > total`).
+pub fn parse_gguf_shard_family(path: &str) -> Option<(String, usize, usize)> {
+    let lower = path.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".gguf")?;
+    let base = stem.rsplit('/').next().unwrap_or(stem);
+    if base.starts_with("mmproj") || base.contains("imatrix") {
+        return None;
+    }
+    let (left, total_str) = stem.rsplit_once("-of-")?;
+    if total_str.is_empty() || total_str.len() > 6 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, index_str) = left.rsplit_once('-')?;
+    let prefix_base = prefix.rsplit('/').next().unwrap_or(prefix);
+    if prefix_base.is_empty() || index_str.is_empty() || index_str.len() > 6 || !index_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index: usize = index_str.parse().ok()?;
+    let total: usize = total_str.parse().ok()?;
+    if total < 2 || !(1..=total).contains(&index) {
+        return None;
+    }
+    Some((prefix.to_string(), index, total))
+}
+
 /// Selects a complete runnable file subset for selective quant `--include` patterns, always
-/// retaining companion config/tokenizer/mmproj and required `LICENSE`/`NOTICE` files.
+/// expanding split GGUF shard families (`*-NNNNN-of-MMMMM.gguf`) to all required sibling shards
+/// (failing closed if any shard is missing) and retaining companion config/tokenizer/mmproj and
+/// required `LICENSE`/`NOTICE` files.
 pub fn select_files_for_include_patterns(
     paths: &[String],
     include_patterns: &[String],
@@ -1198,6 +1232,29 @@ pub fn select_files_for_include_patterns(
             "No files matched selective quant filter ({})",
             patterns.join(", ")
         )));
+    }
+    let shard_families: BTreeSet<(String, usize)> = matched
+        .iter()
+        .filter_map(|p| parse_gguf_shard_family(p).map(|(prefix, _, total)| (prefix, total)))
+        .collect();
+    for (family_prefix, expected_total) in shard_families {
+        let mut seen_indices = BTreeSet::new();
+        for path in paths {
+            if let Some((prefix, idx, total)) = parse_gguf_shard_family(path)
+                && prefix == family_prefix
+                && total == expected_total
+            {
+                seen_indices.insert(idx);
+                matched.insert(path.clone());
+            }
+        }
+        for required_idx in 1..=expected_total {
+            if !seen_indices.contains(&required_idx) {
+                return Err(OpenFaceError::VerificationFailed(format!(
+                    "Split GGUF quant '{family_prefix}' is incomplete in manifest (missing shard {required_idx} of {expected_total})."
+                )));
+            }
+        }
     }
     for path in paths {
         if is_required_companion_or_notice(path) {
@@ -1261,6 +1318,10 @@ pub async fn fetch_openface_browse_with_options(
     }
     let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
     let page: OpenFaceSearchPage = serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
+    let raw_count = page.items.len() as u64;
+    let current_offset = query.offset.unwrap_or(0) as u64;
+    let next_offset = current_offset.saturating_add(raw_count);
+    let has_more = raw_count > 0 && next_offset < page.total;
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in page.items {
@@ -1280,6 +1341,8 @@ pub async fn fetch_openface_browse_with_options(
         mirror_url: winner,
         stats,
         total: page.total,
+        next_offset: Some(next_offset),
+        has_more,
         items,
         note: if tor_routed {
             "Catalog fetched via Cloak Tor (socks5h://). Weight downloads still require explicit mode allowance and SHA-256 verification.".into()

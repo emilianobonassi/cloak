@@ -672,35 +672,52 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] offline_session_enforced: bool
             );
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let openface_hits = cloak_model_share::snapshot::find_in_local_snapshot_by_sha256(&dir, &p.sha256)
-                .map_err(|e| FfiError::failed("openface_find_error", e))?;
-            let mut pirateface_hits = Vec::new();
-            if p.include_pirateface {
-                let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Ok((prof, off)) = resolve_control_plane_policy(
-                    &synced,
-                    p.security_profile,
-                    p.offline_session_enforced,
-                    p.via_tor,
-                    "Pirate Face SHA-256 lookup",
-                    "openface_find_error",
-                ) {
+            if !p.include_pirateface {
+                let ctx = cloak_model_share::openface::ControlPlaneContext {
+                    tor_socks_proxy: None,
+                    via_tor: false,
+                    profile: SecurityProfile::LocalOnly,
+                    offline_session_enforced: true,
+                };
+                return val(ffi_runtime().block_on(cloak_model_share::pirateface::find_sha256_provenance(
+                    &dir, &p.sha256, false, None, ctx,
+                )).map_err(|e| FfiError::failed("openface_find_error", e))?);
+            }
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match resolve_control_plane_policy(
+                &synced,
+                p.security_profile,
+                p.offline_session_enforced,
+                p.via_tor,
+                "Pirate Face SHA-256 lookup",
+                "openface_find_error",
+            ) {
+                Ok((prof, off)) => {
                     let ctx = cloak_model_share::openface::ControlPlaneContext {
                         tor_socks_proxy: p.tor_socks_proxy.as_deref(),
                         via_tor: p.via_tor,
                         profile: prof,
                         offline_session_enforced: off,
                     };
-                    if let Ok(found) = ffi_runtime().block_on(cloak_model_share::pirateface::lookup_pirateface_by_sha256(
+                    val(ffi_runtime().block_on(cloak_model_share::pirateface::find_sha256_provenance(
+                        &dir,
+                        &p.sha256,
+                        true,
                         p.pirateface_api_base.as_deref(),
-                        &[p.sha256],
                         ctx,
-                    )) {
-                        pirateface_hits = found;
-                    }
+                    )).map_err(|e| FfiError::failed("openface_find_error", e))?)
+                }
+                Err(policy_err) => {
+                    let openface_hits = cloak_model_share::snapshot::find_in_local_snapshot_by_sha256(&dir, &p.sha256)
+                        .map_err(|e| FfiError::failed("openface_find_error", e))?;
+                    val(cloak_model_share::pirateface::Sha256ProvenanceResponse {
+                        openface_hits,
+                        pirateface_hits: Vec::new(),
+                        pirateface_status: cloak_model_share::pirateface::RemoteLookupStatus::PolicyDenied,
+                        pirateface_error: Some(policy_err.message),
+                    })
                 }
             }
-            Ok(json!({ "openfaceHits": openface_hits, "piratefaceHits": pirateface_hits }))
         }
         "models.pirateface_home" => {
             let p = ffi_params!(default params;
@@ -770,6 +787,9 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 quant: Option<String>,
                 #[serde(default)] include_patterns: Vec<String>,
                 license_hint: Option<String>,
+                expected_revision: Option<String>,
+                expected_infohash: Option<String>,
+                expected_manifest_fingerprint: Option<String>,
                 #[serde(default)] use_p2p: bool,
                 #[serde(default)] allow_dht: bool,
                 tor_socks_proxy: Option<String>,
@@ -797,6 +817,9 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     quant: p.quant,
                     include_patterns: p.include_patterns,
                     license_hint: p.license_hint,
+                    expected_revision: p.expected_revision,
+                    expected_infohash: p.expected_infohash,
+                    expected_manifest_fingerprint: p.expected_manifest_fingerprint,
                     use_p2p: p.use_p2p,
                     allow_dht: p.allow_dht,
                     tor_socks_proxy: p.tor_socks_proxy,
@@ -805,7 +828,15 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     offline_session_enforced: eff_offline,
                     explicit_p2p_consent: p.explicit_p2p_consent,
                 },
-            )).map_err(|e| FfiError::failed("pirateface_download_error", e))?;
+            )).map_err(|e| {
+                use cloak_model_share::openface::OpenFaceError;
+                let code = match e {
+                    OpenFaceError::CatalogChanged => "pirateface_catalog_changed",
+                    OpenFaceError::Stopped => "pirateface_stopped",
+                    _ => "pirateface_download_error",
+                };
+                FfiError::failed(code, e)
+            })?;
             val(res)
         }
         "models.openface_download" => {

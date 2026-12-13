@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::openface::{
-    ControlPlaneContext, DEFAULT_OPENFACE_MIRROR, OpenFaceBrowseQuery, OpenFaceBrowseResponse,
-    OpenFaceBrowseRow, OpenFaceDownloadFile, OpenFaceError, OpenFaceStats,
+    ControlPlaneContext, DEFAULT_OPENFACE_MIRROR, OPENFACE_TOR_ONION_HOST, OpenFaceBrowseQuery,
+    OpenFaceBrowseResponse, OpenFaceBrowseRow, OpenFaceDownloadFile, OpenFaceError, OpenFaceStats,
     approved_openface_witness_keys_for_transport, audit_openface_entry_for_transport,
     build_control_plane_client, check_control_plane_policy, count_openface_witnesses,
     get_with_mirror_failover, has_invalid_attestation, is_valid_tor_v3_onion_host,
@@ -27,6 +27,26 @@ use crate::openface::{
 pub const MAX_SNAPSHOT_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_SNAPSHOT_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const SNAPSHOT_MAX_AGE_SECS: i64 = 6 * 3600;
+pub const OFFICIAL_OPENFACE_CATALOG_ID: &str = "openface-official";
+
+/// Canonical logical catalog identity for snapshot cache matching and ETag reuse.
+/// All official OpenFace mirrors (`https://openface.co`, `https://*.openface.co`, and the official
+/// Tor v3 `.onion` host) resolve to `"openface-official"` so automatic mirror failover never
+/// prevents offline snapshot opens. Custom third-party mirrors retain their normalized origin URL.
+pub fn logical_catalog_id(mirror_url: &str, tor_routed: bool) -> String {
+    if let Ok(u) = Url::parse(mirror_url.trim())
+        && let Some(host) = u.host_str()
+    {
+        let host = host.to_ascii_lowercase();
+        let https_official = u.scheme() == "https" && (host == "openface.co" || host.ends_with(".openface.co"));
+        let onion_official = tor_routed && u.scheme() == "http" && host == OPENFACE_TOR_ONION_HOST;
+        if https_official || onion_official {
+            return OFFICIAL_OPENFACE_CATALOG_ID.into();
+        }
+        return u.as_str().trim_end_matches('/').to_ascii_lowercase();
+    }
+    mirror_url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +54,10 @@ pub struct SnapshotMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     pub fetched_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_mirror_url: Option<String>,
     pub source_url: String,
     #[serde(default)]
     pub via_tor: bool,
@@ -42,12 +66,26 @@ pub struct SnapshotMeta {
     pub rejected_entries: usize,
 }
 
+impl SnapshotMeta {
+    /// Returns the logical catalog identity for this cached snapshot, deriving it cleanly from
+    /// `source_url` for older metadata files written prior to explicit `catalog_id` persistence.
+    pub fn effective_catalog_id(&self) -> String {
+        self.catalog_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| logical_catalog_id(&self.source_url, self.via_tor))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotSyncResult {
     pub from_cache: bool,
     pub not_modified: bool,
     pub stale_fallback: bool,
+    pub catalog_id: String,
     pub source_url: String,
     pub via_tor: bool,
     pub cache_path: String,
@@ -203,6 +241,7 @@ pub async fn sync_openface_snapshot(
         .unwrap_or(false);
     let tor_routed = ctx.via_tor || requested_onion;
     let mirror = validate_openface_mirror_url_with_tor(mirror_url, tor_routed)?;
+    let requested_catalog = logical_catalog_id(&mirror, tor_routed);
     let (cache_dir, snap_path, meta_path) = cache_paths(data_dir);
     let existing_meta: Option<SnapshotMeta> = fs::read(&meta_path)
         .ok()
@@ -211,7 +250,7 @@ pub async fn sync_openface_snapshot(
 
     if let Some(meta) = existing_meta.as_ref()
         && has_local
-        && meta.source_url.eq_ignore_ascii_case(&mirror)
+        && meta.effective_catalog_id() == requested_catalog
     {
         let age_secs = Utc::now().signed_duration_since(meta.fetched_at).num_seconds();
         if offline_only || ctx.offline_session_enforced || (!force_refresh && age_secs < SNAPSHOT_MAX_AGE_SECS) {
@@ -221,6 +260,7 @@ pub async fn sync_openface_snapshot(
                 from_cache: true,
                 not_modified: false,
                 stale_fallback: false,
+                catalog_id: meta.effective_catalog_id(),
                 source_url: meta.source_url.clone(),
                 via_tor: meta.via_tor,
                 cache_path: snap_path.to_string_lossy().into_owned(),
@@ -252,7 +292,7 @@ pub async fn sync_openface_snapshot(
     let mut headers: Vec<(&str, &str)> = vec![("Accept-Encoding", "gzip")];
     let etag_owned = existing_meta
         .as_ref()
-        .filter(|m| has_local && !force_refresh && m.source_url.eq_ignore_ascii_case(&mirror))
+        .filter(|m| has_local && !force_refresh && m.effective_catalog_id() == requested_catalog)
         .and_then(|m| m.etag.clone());
     if let Some(et) = etag_owned.as_deref() {
         headers.push(("If-None-Match", et));
@@ -264,13 +304,16 @@ pub async fn sync_openface_snapshot(
         Err(err) => {
             if let Some(meta) = existing_meta
                 && has_local
+                && meta.effective_catalog_id() == requested_catalog
                 && let Ok(raw) = fs::read(&snap_path)
                 && let Ok((_, total, verified, rejected)) = parse_and_verify_snapshot(&raw, &meta.source_url, meta.via_tor)
             {
+                let catalog_id = meta.effective_catalog_id();
                 return Ok(SnapshotSyncResult {
                     from_cache: true,
                     not_modified: false,
                     stale_fallback: true,
+                    catalog_id,
                     source_url: meta.source_url,
                     via_tor: meta.via_tor,
                     cache_path: snap_path.to_string_lossy().into_owned(),
@@ -287,11 +330,14 @@ pub async fn sync_openface_snapshot(
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED
         && has_local
         && let Some(mut meta) = existing_meta
+        && meta.effective_catalog_id() == requested_catalog
     {
         if let Some(et) = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) {
             meta.etag = Some(et.trim().to_string());
         }
         meta.fetched_at = Utc::now();
+        meta.catalog_id = Some(requested_catalog.clone());
+        meta.configured_mirror_url = Some(mirror.clone());
         let raw = fs::read(&snap_path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
         let (_, total, verified, rejected) = parse_and_verify_snapshot(&raw, &meta.source_url, meta.via_tor)?;
         meta.total_entries = total;
@@ -304,6 +350,7 @@ pub async fn sync_openface_snapshot(
             from_cache: true,
             not_modified: true,
             stale_fallback: false,
+            catalog_id: requested_catalog,
             source_url: winner,
             via_tor: tor_routed,
             cache_path: snap_path.to_string_lossy().into_owned(),
@@ -335,6 +382,8 @@ pub async fn sync_openface_snapshot(
     let meta = SnapshotMeta {
         etag,
         fetched_at: now,
+        catalog_id: Some(requested_catalog.clone()),
+        configured_mirror_url: Some(mirror),
         source_url: winner.clone(),
         via_tor: tor_routed,
         total_entries: total,
@@ -349,6 +398,7 @@ pub async fn sync_openface_snapshot(
         from_cache: false,
         not_modified: false,
         stale_fallback: false,
+        catalog_id: requested_catalog,
         source_url: winner,
         via_tor: tor_routed,
         cache_path: snap_path.to_string_lossy().into_owned(),
@@ -424,6 +474,8 @@ pub fn search_local_snapshot(
     let offset = query.offset.unwrap_or(0) as usize;
     let limit = query.limit.unwrap_or(25).clamp(1, 100) as usize;
     let items: Vec<OpenFaceBrowseRow> = filtered.into_iter().skip(offset).take(limit).collect();
+    let next_offset = (offset as u64).saturating_add(items.len() as u64);
+    let has_more = !items.is_empty() && next_offset < total;
 
     Ok(OpenFaceBrowseResponse {
         mirror_url: source_url.to_string(),
@@ -443,6 +495,8 @@ pub fn search_local_snapshot(
             active_swarm_leechers: 0,
         }),
         total,
+        next_offset: Some(next_offset),
+        has_more,
         items,
         note: "Offline local search over Ed25519-verified OpenFace snapshot (zero search query egress).".into(),
     })

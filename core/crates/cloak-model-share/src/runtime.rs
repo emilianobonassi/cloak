@@ -64,6 +64,8 @@ pub struct LiveTransferStatus {
     pub repo_id: String,
     pub install_id: Option<String>,
     pub selection: Option<OpenFaceSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_patterns: Vec<String>,
     pub infohash_v1: String,
     pub infohash_v2: Option<String>,
     pub phase: String,
@@ -82,6 +84,7 @@ impl LiveTransferStatus {
     fn new(id: String, kind: &str, repo_id: String, phase: &str) -> Self {
         Self {
             id, kind: kind.into(), repo_id, install_id: None, selection: None,
+            include_patterns: Vec::new(),
             infohash_v1: String::new(), infohash_v2: None, phase: phase.into(),
             downloaded_bytes: 0, uploaded_bytes: 0, total_bytes: 0, live_peers: 0,
             download_speed_bps: 0, upload_speed_bps: 0, upload_cap_bps: None,
@@ -175,6 +178,9 @@ pub struct PirateFaceDownloadRequest {
     pub quant: Option<String>,
     pub include_patterns: Vec<String>,
     pub license_hint: Option<String>,
+    pub expected_revision: Option<String>,
+    pub expected_infohash: Option<String>,
+    pub expected_manifest_fingerprint: Option<String>,
     pub use_p2p: bool,
     pub allow_dht: bool,
     pub tor_socks_proxy: Option<String>,
@@ -541,6 +547,7 @@ impl ShareRuntimeManager {
         status.infohash_v1 = req.selection.infohash_v1.clone();
         status.infohash_v2 = Some(req.selection.infohash_v2.clone());
         status.selection = Some(req.selection.clone());
+        status.include_patterns = req.include_patterns.clone();
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
@@ -606,12 +613,16 @@ impl ShareRuntimeManager {
         }
 
         let id = Uuid::new_v4();
-        let status = LiveTransferStatus::new(
+        let mut status = LiveTransferStatus::new(
             format!("job-{id}"),
             if req.use_p2p { "download-p2p" } else { "download-https" },
             req.repo_id.clone(),
             "checking",
         );
+        status.include_patterns = req.include_patterns.clone();
+        if let Some(ih) = req.expected_infohash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            status.infohash_v1 = ih.to_string();
+        }
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
@@ -629,6 +640,9 @@ impl ShareRuntimeManager {
                 quant: req.quant.as_deref(),
                 include_patterns: &req.include_patterns,
                 license_hint: req.license_hint.as_deref(),
+                expected_revision: req.expected_revision.as_deref(),
+                expected_infohash: req.expected_infohash.as_deref(),
+                expected_manifest_fingerprint: req.expected_manifest_fingerprint.as_deref(),
             },
             ControlPlaneContext {
                 tor_socks_proxy: req.tor_socks_proxy.as_deref(),
@@ -1318,6 +1332,7 @@ mod tests {
     fn live_status(id: &str, kind: &str) -> LiveTransferStatus {
         LiveTransferStatus {
             id: id.into(), kind: kind.into(), repo_id: "org/live".into(), selection: None, install_id: None,
+            include_patterns: Vec::new(),
             infohash_v1: "d".repeat(40), infohash_v2: None,
             phase: if kind == "seed" { "seeding" } else { "downloading" }.into(),
             downloaded_bytes: 0, uploaded_bytes: 0, total_bytes: 1000, live_peers: 2,
@@ -1332,19 +1347,19 @@ mod tests {
 
         mgr.upsert_status(LiveTransferStatus {
             id: "job-https".into(), kind: "download-https".into(), repo_id: "Qwen/Qwen3-0.6B".into(),
-            selection: None, install_id: None, infohash_v1: "a".repeat(40), infohash_v2: None, phase: "downloading".into(),
+            selection: None, install_id: None, include_patterns: Vec::new(), infohash_v1: "a".repeat(40), infohash_v2: None, phase: "downloading".into(),
             downloaded_bytes: 100, uploaded_bytes: 0, total_bytes: 1000, live_peers: 0,
             download_speed_bps: 50, upload_speed_bps: 0, upload_cap_bps: None, error: None, updated_at: Utc::now(),
         });
         mgr.upsert_status(LiveTransferStatus {
             id: "job-p2p".into(), kind: "download-p2p".into(), repo_id: "org/p2p".into(),
-            selection: None, install_id: None, infohash_v1: "b".repeat(40), infohash_v2: None, phase: "downloading".into(),
+            selection: None, install_id: None, include_patterns: Vec::new(), infohash_v1: "b".repeat(40), infohash_v2: None, phase: "downloading".into(),
             downloaded_bytes: 200, uploaded_bytes: 0, total_bytes: 2000, live_peers: 3,
             download_speed_bps: 100, upload_speed_bps: 0, upload_cap_bps: None, error: None, updated_at: Utc::now(),
         });
         mgr.upsert_status(LiveTransferStatus {
             id: "job-done".into(), kind: "download-https".into(), repo_id: "org/done".into(),
-            selection: None, install_id: Some("inst-done".into()), infohash_v1: "c".repeat(40), infohash_v2: None, phase: "completed".into(),
+            selection: None, install_id: Some("inst-done".into()), include_patterns: Vec::new(), infohash_v1: "c".repeat(40), infohash_v2: None, phase: "completed".into(),
             downloaded_bytes: 500, uploaded_bytes: 0, total_bytes: 500, live_peers: 0,
             download_speed_bps: 0, upload_speed_bps: 0, upload_cap_bps: None, error: None, updated_at: Utc::now(),
         });
@@ -1431,7 +1446,7 @@ mod tests {
         mgr.with_coordinator(tmp.path(), |c| c.sync_policy(SecurityProfile::PrivateCloud, false)).unwrap();
         mgr.upsert_status(LiveTransferStatus {
             id: "job-p2p".into(), kind: "download-p2p".into(), repo_id: "org/p2p".into(),
-            selection: None, install_id: None, infohash_v1: "b".repeat(40), infohash_v2: None, phase: "downloading".into(),
+            selection: None, install_id: None, include_patterns: Vec::new(), infohash_v1: "b".repeat(40), infohash_v2: None, phase: "downloading".into(),
             downloaded_bytes: 200, uploaded_bytes: 0, total_bytes: 2000, live_peers: 3,
             download_speed_bps: 100, upload_speed_bps: 0, upload_cap_bps: None, error: None, updated_at: Utc::now(),
         });

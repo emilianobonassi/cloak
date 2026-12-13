@@ -33,8 +33,9 @@ use crate::openface::{
     select_files_for_include_patterns, validate_control_plane_base_url,
 };
 use crate::snapshot::{
-    VerifiedSnapshotManifest, snapshot_match_for_files, snapshot_matches_maker,
-    snapshot_matches_spotlight, verified_manifests_in_local_snapshot,
+    SnapshotFileHit, VerifiedSnapshotManifest, find_in_local_snapshot_by_sha256,
+    snapshot_match_for_files, snapshot_matches_maker, snapshot_matches_spotlight,
+    verified_manifests_in_local_snapshot,
 };
 
 pub const DEFAULT_PIRATEFACE_API: &str = "https://pirateface.co";
@@ -271,6 +272,8 @@ pub struct PirateFaceRepoLookup {
     pub python_warning_files: Vec<String>,
     pub seeding_eligible: bool,
     pub openface_witness_verified: bool,
+    #[serde(default)]
+    pub manifest_fingerprint: String,
     pub note: String,
 }
 
@@ -282,6 +285,88 @@ pub struct PirateFaceSha256Hit {
     pub path: String,
     #[serde(default)] pub revision: Option<String>,
     #[serde(default)] pub infohash: Option<String>,
+}
+
+/// Deterministic SHA-256 fingerprint over a Pirate Face listing's `(repo_id, revision, infohash)`
+/// and canonical sorted `(path, sha256)` file inventory, binding download execution to the exact
+/// listing the user inspected.
+pub fn pirateface_manifest_fingerprint(
+    repo_id: &str,
+    revision: &str,
+    infohash: &str,
+    files: &[PirateFaceFileRef],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"cloak.pirateface.lookup.v1\n");
+    h.update(repo_id.trim().as_bytes());
+    h.update(b"\n");
+    h.update(revision.trim().to_ascii_lowercase().as_bytes());
+    h.update(b"\n");
+    h.update(infohash.trim().to_ascii_lowercase().as_bytes());
+    h.update(b"\n");
+    let mut sorted: Vec<(&str, String)> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.trim().to_ascii_lowercase()))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    for (path, sha) in sorted {
+        h.update(path.as_bytes());
+        h.update(b"\0");
+        h.update(sha.as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
+
+/// Verifies that a freshly fetched Pirate Face listing still matches the inspected revision,
+/// infohash, and/or file-inventory fingerprint before downloading. Fails closed with
+/// `OpenFaceError::CatalogChanged` on any mismatch.
+pub fn verify_pirateface_expected_identity(
+    lookup: &PirateFaceRepoLookup,
+    expected_revision: Option<&str>,
+    expected_infohash: Option<&str>,
+    expected_manifest_fingerprint: Option<&str>,
+) -> Result<(), OpenFaceError> {
+    if let Some(rev) = expected_revision.map(str::trim).filter(|s| !s.is_empty())
+        && !lookup.revision.trim().eq_ignore_ascii_case(rev)
+    {
+        return Err(OpenFaceError::CatalogChanged);
+    }
+    if let Some(ih) = expected_infohash.map(str::trim).filter(|s| !s.is_empty())
+        && !lookup.infohash.trim().eq_ignore_ascii_case(ih)
+    {
+        return Err(OpenFaceError::CatalogChanged);
+    }
+    if let Some(fp) = expected_manifest_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = if lookup.manifest_fingerprint.trim().is_empty() {
+            pirateface_manifest_fingerprint(&lookup.repo_id, &lookup.revision, &lookup.infohash, &lookup.files)
+        } else {
+            lookup.manifest_fingerprint.trim().to_string()
+        };
+        if !actual.eq_ignore_ascii_case(fp) {
+            return Err(OpenFaceError::CatalogChanged);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteLookupStatus {
+    Skipped,
+    Ok,
+    Unavailable,
+    PolicyDenied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sha256ProvenanceResponse {
+    pub openface_hits: Vec<SnapshotFileHit>,
+    pub pirateface_hits: Vec<PirateFaceSha256Hit>,
+    pub pirateface_status: RemoteLookupStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pirateface_error: Option<String>,
 }
 
 fn spotlight_target(seeders: u64) -> (u64, u8) {
@@ -539,6 +624,8 @@ pub async fn lookup_pirateface_repo(
         .and_then(|rel| validate_pirateface_torrent_url(&base, rel).ok());
     let license = raw.license.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
     let seeding_eligible = license.as_deref().is_some_and(is_permissive_spdx_for_seeding);
+    let manifest_fingerprint =
+        pirateface_manifest_fingerprint(&raw.repo_id, &raw.revision, &raw.infohash, &raw.files);
 
     Ok(PirateFaceRepoLookup {
         api_base: base,
@@ -561,6 +648,7 @@ pub async fn lookup_pirateface_repo(
         python_warning_files: audit.python_files,
         seeding_eligible,
         openface_witness_verified: openface_verified,
+        manifest_fingerprint,
         note: if openface_verified {
             "Listed on Pirate Face and cryptographically matched (revision, infohash, and file SHA-256s) against local OpenFace Ed25519 witness snapshot.".into()
         } else {
@@ -629,6 +717,47 @@ pub async fn lookup_pirateface_by_sha256(
     Ok(hits)
 }
 
+/// Runs local offline OpenFace snapshot SHA-256 provenance lookup and, ONLY when explicitly
+/// requested (`include_pirateface == true`), queries Pirate Face `/api/files/by-sha256` without
+/// swallowing transport, HTTP, or privacy-policy failures.
+pub async fn find_sha256_provenance(
+    data_dir: &Path,
+    sha256_hex: &str,
+    include_pirateface: bool,
+    pirateface_api_base: Option<&str>,
+    ctx: ControlPlaneContext<'_>,
+) -> Result<Sha256ProvenanceResponse, OpenFaceError> {
+    let openface_hits = find_in_local_snapshot_by_sha256(data_dir, sha256_hex)?;
+    if !include_pirateface {
+        return Ok(Sha256ProvenanceResponse {
+            openface_hits,
+            pirateface_hits: Vec::new(),
+            pirateface_status: RemoteLookupStatus::Skipped,
+            pirateface_error: None,
+        });
+    }
+    match lookup_pirateface_by_sha256(pirateface_api_base, &[sha256_hex.to_string()], ctx).await {
+        Ok(pirateface_hits) => Ok(Sha256ProvenanceResponse {
+            openface_hits,
+            pirateface_hits,
+            pirateface_status: RemoteLookupStatus::Ok,
+            pirateface_error: None,
+        }),
+        Err(OpenFaceError::PolicyDenied(msg)) => Ok(Sha256ProvenanceResponse {
+            openface_hits,
+            pirateface_hits: Vec::new(),
+            pirateface_status: RemoteLookupStatus::PolicyDenied,
+            pirateface_error: Some(msg),
+        }),
+        Err(err) => Ok(Sha256ProvenanceResponse {
+            openface_hits,
+            pirateface_hits: Vec::new(),
+            pirateface_status: RemoteLookupStatus::Unavailable,
+            pirateface_error: Some(err.to_string()),
+        }),
+    }
+}
+
 /// Parameters for downloading & verifying a Pirate Face package.
 #[derive(Debug, Clone)]
 pub struct PirateFacePackageRequest<'a> {
@@ -638,6 +767,9 @@ pub struct PirateFacePackageRequest<'a> {
     pub quant: Option<&'a str>,
     pub include_patterns: &'a [String],
     pub license_hint: Option<&'a str>,
+    pub expected_revision: Option<&'a str>,
+    pub expected_infohash: Option<&'a str>,
+    pub expected_manifest_fingerprint: Option<&'a str>,
 }
 
 /// Downloads a Pirate Face repo lookup + its canonical BEP-52 `.torrent`, verifies exact infohash
@@ -648,6 +780,12 @@ pub async fn fetch_pirateface_verified_package(
     ctx: ControlPlaneContext<'_>,
 ) -> Result<(OpenFaceVerifiedPackage, bool), OpenFaceError> {
     let lookup = lookup_pirateface_repo(req.data_dir, req.api_base, req.repo_id, req.quant, ctx).await?;
+    verify_pirateface_expected_identity(
+        &lookup,
+        req.expected_revision,
+        req.expected_infohash,
+        req.expected_manifest_fingerprint,
+    )?;
     let raw_torrent_url = lookup
         .torrent_url
         .as_deref()
