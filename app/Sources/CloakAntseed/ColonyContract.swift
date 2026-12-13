@@ -15,26 +15,57 @@ public struct ColonyPlan: Codable, Equatable, Sendable {
 
     public init() {}
 
+    public var trimmedPool: String { pool.trimmingCharacters(in: .whitespacesAndNewlines) }
+    public var trimmedService: String { service.trimmingCharacters(in: .whitespacesAndNewlines) }
+    public var trimmedPin: String { pin.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    public static func normalizedPoolURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: trimmed, encodingInvalidCharacters: false) else { return trimmed }
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        if comps.scheme == "wss" && comps.port == 443 { comps.port = nil }
+        if comps.scheme == "ws" && comps.port == 80 { comps.port = nil }
+        if comps.path == "/" { comps.path = "" }
+        return comps.string ?? trimmed
+    }
+
     public var poolProblem: String? {
-        if pool.isEmpty { return "Ask the pool operator for its public wss:// address and service name." }
-        guard let url = URLComponents(string: pool, encodingInvalidCharacters: false),
+        let p = trimmedPool
+        if p.isEmpty { return "Ask the pool operator for its public wss:// address and service name." }
+        guard !pool.contains(where: \.isNewline),
+              let url = URLComponents(string: p, encodingInvalidCharacters: false),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil, (1...65535).contains(url.port ?? 443),
-              !pool.contains("%"), !pool.contains("\\"),
-              url.scheme == "wss" || (url.scheme == "ws" && ["localhost", "127.0.0.1", "[::1]"].contains(host)) else {
+              !p.contains("%"), !p.contains("\\"),
+              url.scheme?.lowercased() == "wss" || (url.scheme?.lowercased() == "ws" && ["localhost", "127.0.0.1", "[::1]"].contains(host.lowercased())) else {
             return "Use a public wss:// address without credentials, query or fragment. Only local pools can use ws://."
+        }
+        return nil
+    }
+
+    public var serviceProblem: String? {
+        let s = trimmedService
+        guard !service.contains(where: \.isNewline),
+              s.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._:\/-]*/) != nil, s != "nothing" else {
+            return "Enter one service name from the pool operator."
+        }
+        return nil
+    }
+
+    public var pinProblem: String? {
+        let rev = trimmedPin
+        guard !pin.contains(where: \.isNewline),
+              rev.isEmpty || rev.wholeMatch(of: /[A-Za-z0-9._\/-]+@[A-Fa-f0-9]{40}/) != nil else {
+            return "For a pinned model, enter its repository and 40-digit commit, separated by @."
         }
         return nil
     }
 
     public func problem(model: AntseedLocalModel?) -> String? {
         if let poolProblem { return poolProblem }
-        guard service.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._:\/-]*/) != nil, service != "nothing" else {
-            return "Enter one service name from the pool operator."
-        }
-        guard pin.isEmpty || pin.wholeMatch(of: /[A-Za-z0-9._\/-]+@[A-Fa-f0-9]{40}/) != nil else {
-            return "For a pinned model, enter its repository and 40-digit commit, separated by @."
-        }
+        if let serviceProblem { return serviceProblem }
+        if let pinProblem { return pinProblem }
         guard let model, model.id == modelID else { return "Choose an available chat model." }
         guard model.baseURL.wholeMatch(of: /http:\/\/(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}/) != nil,
               let port = URL(string: model.baseURL)?.port, (1...65535).contains(port),
@@ -44,10 +75,16 @@ public struct ColonyPlan: Codable, Equatable, Sendable {
         return nil
     }
 
+    func trimmed() -> ColonyPlan {
+        var copy = self
+        copy.pool = trimmedPool; copy.service = trimmedService; copy.pin = trimmedPin
+        return copy
+    }
+
     func arguments(_ model: AntseedLocalModel) -> [String] {
-        var args = ["--pool", pool, "--services", "\(service)=\(model.model)", "--base-url", model.baseURL,
+        var args = ["--pool", trimmedPool, "--services", "\(trimmedService)=\(model.model)", "--base-url", model.baseURL,
                     "--chain-id", chain.rawValue, "--concurrency", "1"]
-        if !pin.isEmpty { args += ["--models", "\(service)=\(pin)"] }
+        if !trimmedPin.isEmpty { args += ["--models", "\(trimmedService)=\(trimmedPin)"] }
         args += freePerHour > 0 ? ["--free-per-hour", String(freePerHour)] : ["--no-serve-free"]
         return args
     }

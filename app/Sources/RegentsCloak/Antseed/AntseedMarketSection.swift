@@ -4,7 +4,7 @@ import SwiftUI
 private typealias Offer = AntseedMarket.Offering
 
 /// Price the same job on every peer. Keep per-item offers out of token comparisons.
-fileprivate struct Workload {
+fileprivate struct Workload: Equatable {
     var input = 100_000
     var output = 10_000
     var cachedPercent = 0
@@ -12,10 +12,11 @@ fileprivate struct Workload {
     var valid: Bool { input >= 0 && output >= 0 && (input > 0 || output > 0) }
 
     func cost(_ offer: Offer) -> Double? {
-        guard valid, !offer.hasPricedUnits, offer.inputUsdPerMillion >= 0, offer.outputUsdPerMillion >= 0 else { return nil }
+        guard valid, !offer.hasPricedUnits, offer.inputUsdPerMillion.isFinite, offer.outputUsdPerMillion.isFinite,
+              offer.inputUsdPerMillion >= 0, offer.outputUsdPerMillion >= 0 else { return nil }
         let cached = Double(input) * Double(cachedPercent) / 100
         let rate = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion
-        guard rate >= 0 else { return nil }
+        guard rate.isFinite, rate >= 0 else { return nil }
         let price = ((Double(input) - cached) * offer.inputUsdPerMillion + cached * rate
             + Double(output) * offer.outputUsdPerMillion) / 1_000_000
         return price.isFinite && price >= 0 ? price : nil
@@ -23,11 +24,10 @@ fileprivate struct Workload {
 }
 
 extension AntseedMarket.Offering {
-    struct Key: Equatable {
-        let id, seller, peer, service: String
+    var sellerRoute: String {
+        let tail = peerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tail.isEmpty ? marketSeller : "\(marketSeller) · \(tail.suffix(8))"
     }
-    var key: Key { Key(id: id, seller: sellerAddress, peer: peerId, service: service) }
-    var sellerRoute: String { "\(marketSeller) · \(peerId.suffix(8))" }
     var chat: Bool { protocols.contains("openai-chat-completions") }
     var marketTitle: String {
         let name = serviceDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -35,7 +35,9 @@ extension AntseedMarket.Offering {
     }
     var marketSeller: String {
         let name = sellerName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? sellerAddress : name
+        if !name.isEmpty { return name }
+        let addr = sellerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        return addr.isEmpty ? "Unknown seller" : addr
     }
 }
 
@@ -45,18 +47,17 @@ private extension Offer {
         guard maxConcurrency > 0, currentLoad >= 0 else { return "Capacity unknown" }
         return "\(currentLoad.formatted()) of \(maxConcurrency.formatted()) \(maxConcurrency == 1 ? "slot" : "slots") used"
     }
-    var free: Bool { isFree && (cachedInputUsdPerMillion ?? 0) == 0 }
-}
-
-private func usd(_ value: Double) -> String {
-    if value > 0, value < 0.000001 { return "<$0.000001" }
-    return value.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
+    var free: Bool { isFree }
+    var cleanRegion: String? {
+        let r = region?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return r.isEmpty || r.lowercased() == "unknown" ? nil : r
+    }
 }
 
 fileprivate enum NetworkPage: String, CaseIterable { case offers = "Offers", models = "Models", providers = "Providers" }
 fileprivate enum NetworkSort: String, CaseIterable { case cost = "Job cost", reputation = "Reputation", recent = "Last seen" }
 
-fileprivate struct Filter {
+fileprivate struct Filter: Equatable {
     var query = "", category = "", provider = "", service = ""
     var free = false, spare = false
 
@@ -75,6 +76,7 @@ fileprivate struct Filter {
 
 struct AntseedMarketSection: View {
     let mode: AntseedMode
+    let settings: AppSettings
     var choose: (AntseedMarket.Offering.Key) -> Void
 
     struct Browser {
@@ -90,27 +92,40 @@ struct AntseedMarketSection: View {
     @Binding var browser: Browser
     let refresh: () -> Void
 
+    @FocusState private var searchFocused: Bool
+    @State private var expandedTagOffers: Set<Offer.Key> = []
+
     var body: some View {
         Section {
-            if let failure = mode.marketFailure, !mode.loadingMarket {
+            if mode.marketNeedsTor && !mode.loadingMarket {
+                InlineStartTorBanner(message: "Start Tor in Cloak to check Antscan offers.", settings: settings)
+            } else if let failure = mode.marketFailure, !mode.loadingMarket {
                 AntseedFailureRow(failure: failure, retry: refresh)
             }
             if let market = mode.market {
                 summary(market)
             } else if mode.loadingMarket {
-                ProgressView("Loading offers…").controlSize(.small)
+                HStack(spacing: 8) {
+                    ProgressView("Loading offers…").controlSize(.small)
+                    Spacer()
+                    Button("Stop waiting") { mode.cancelMarketRefresh() }.controlSize(.small).fixedSize()
+                }
             }
         } header: {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Network")
                 Spacer()
-                if mode.loadingMarket { ProgressView().controlSize(.mini).accessibilityLabel("Refreshing") }
+                if mode.loadingMarket {
+                    ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
+                    Button("Stop waiting") { mode.cancelMarketRefresh() }.controlSize(.small).fixedSize()
+                }
                 Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
-                    .controlSize(.small).disabled(mode.loadingMarket)
+                    .controlSize(.small).fixedSize().disabled(mode.loadingMarket)
             }
         }
         if let market = mode.market {
             let offers = market.offerings
+            let sellersByAddress = Dictionary(market.sellers.map { ($0.address.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
             let pins = browser.comparison.compactMap { key in offers.first { $0.key == key } }
             Section {
                 calculator
@@ -118,10 +133,11 @@ struct AntseedMarketSection: View {
             }
             Section {
                 controls(market)
-                results(offers.filter(browser.filter.matches))
+                results(offers.filter(browser.filter.matches), sellers: sellersByAddress)
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Prices and load are advertised by peers. A free slot doesn’t guarantee a reply.")
+                        .fixedSize(horizontal: false, vertical: true)
                     DownloadSourceLink(url: Antseed.marketEndpoint)
                 }
             }
@@ -130,7 +146,7 @@ struct AntseedMarketSection: View {
 
     private func summary(_ market: AntseedMarket) -> some View {
         let offers = market.offerings
-        let date = Date(timeIntervalSince1970: Double(market.updatedAt) / 1_000)
+        let date = Antseed.saneEpochDate(ms: market.updatedAt)
         let free = offers.filter(\.free).count
         let spare = offers.filter(\.spare).count
         return VStack(alignment: .leading, spacing: 10) {
@@ -148,36 +164,41 @@ struct AntseedMarketSection: View {
             if !offers.isEmpty {
                 bar(Double(spare) / Double(offers.count), tint: .teal)
             }
+            let spareText = Text(verbatim: "\(spare.formatted()) with spare capacity").monospacedDigit()
             ViewThatFits(in: .horizontal) {
-                HStack { Text("\(spare) with spare capacity"); Spacer(); freshness(date) }
-                VStack(alignment: .leading) { Text("\(spare) with spare capacity"); freshness(date) }
+                HStack { spareText; Spacer(); freshness(date) }
+                VStack(alignment: .leading, spacing: 4) { spareText; freshness(date) }
             }.font(.caption).foregroundStyle(.secondary)
             if offers.count < market.totals.activeOfferings {
-                Text("Showing \(offers.count) of \(market.totals.activeOfferings) reported offers. Counts reflect this snapshot.")
-                    .font(.caption).foregroundStyle(.secondary)
+                let total = market.totals.activeOfferings
+                Text(verbatim: "Showing \(offers.count.formatted()) of \(total.formatted()) reported \(total == 1 ? "offer" : "offers"). Counts reflect this snapshot.")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 4)
     }
 
     private func bar(_ share: Double, tint: Color) -> some View {
-        GeometryReader { area in
+        let clamped = share.isFinite ? min(max(share, 0), 1) : 0
+        return GeometryReader { area in
             Capsule().fill(.quaternary).overlay(alignment: .leading) {
-                Capsule().fill(tint).frame(width: area.size.width * share)
+                Capsule().fill(tint).frame(width: area.size.width * clamped)
             }
         }.frame(height: 5).accessibilityHidden(true)
     }
 
-    private func freshness(_ date: Date) -> some View {
+    private func freshness(_ date: Date?) -> some View {
         TimelineView(.periodic(from: .now, by: 60)) { tick in
-            let stale = mode.marketFailure != nil || (date.timeIntervalSince1970 > 0 && tick.date.timeIntervalSince(date) >= 600)
-            HStack(spacing: 4) {
-                Image(systemName: "clock")
-                if date.timeIntervalSince1970 > 0 {
-                    Text(stale ? "Last known" : "Snapshot")
-                    Text(date, format: .dateTime.month().day().hour().minute())
-                    if stale { StatusPill("Stale", .attention) }
-                } else { Text("Time unknown") }
-            }.fixedSize()
+            let stale = mode.marketFailure != nil || date == nil || (date.map { tick.date.timeIntervalSince($0) >= 600 } ?? true)
+            TMFlowLayout(spacing: 4) {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock")
+                    if let date {
+                        Text(stale ? "Last known" : "Snapshot")
+                        Text(date, format: .dateTime.month().day().hour().minute()).monospacedDigit()
+                    } else { Text("Time unknown") }
+                }
+                if stale { StatusPill("Stale", .attention) }
+            }
         }
     }
 
@@ -185,7 +206,7 @@ struct AntseedMarketSection: View {
         VStack(alignment: .leading, spacing: 3) {
             Label(label, systemImage: icon).font(.caption).foregroundStyle(.secondary)
             Text(value, format: .number).font(.system(.title2, design: .rounded, weight: .semibold))
-                .monospacedDigit().foregroundStyle(tint)
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(tint)
         }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
     }
 
@@ -213,17 +234,20 @@ struct AntseedMarketSection: View {
                         }.labelsHidden().pickerStyle(.menu)
                     }
                 }.textFieldStyle(.roundedBorder)
-                if !browser.load.valid { Text("Enter nonnegative token counts with at least one token.").foregroundStyle(.orange) }
+                if !browser.load.valid {
+                    Text("Enter nonnegative token counts with at least one token.")
+                        .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Estimates use the advertised rates before fees. Missing cache rates use the regular input rate. Per-item services are priced separately.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } label: {
             let title = Label("Job cost", systemImage: "function").fontWeight(.medium)
-            let terms = Text("\(browser.load.input) in · \(browser.load.output) out · \(browser.load.cachedPercent)% cached")
+            let terms = Text(verbatim: "\(browser.load.input.formatted()) in · \(browser.load.output.formatted()) out · \(browser.load.cachedPercent)% cached")
                 .font(.callout).monospacedDigit().foregroundStyle(.secondary)
             ViewThatFits(in: .horizontal) {
                 HStack { title; Spacer(); terms }
-                VStack(alignment: .leading) { title; terms }
+                VStack(alignment: .leading, spacing: 2) { title; terms }
             }
         }
     }
@@ -235,21 +259,24 @@ struct AntseedMarketSection: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Compare").fontWeight(.semibold)
-                Text("\(browser.comparison.count)/3").foregroundStyle(.secondary)
+                Text(verbatim: "\(browser.comparison.count)/3").monospacedDigit().foregroundStyle(.secondary)
                 Spacer()
-                Button("Clear") { browser.comparison.removeAll() }.controlSize(.small)
+                Button("Clear") { browser.comparison.removeAll(); searchFocused = true }.controlSize(.small).fixedSize()
             }
             if browser.comparison.count == 3 {
-                Text("Unpin an offer to add another.").font(.caption).foregroundStyle(.secondary)
+                Text("Unpin an offer to add another.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if pins.count != browser.comparison.count {
                 if mode.marketFailure != nil || mode.loadingMarket {
-                    Text("Missing pins stay here until Network can check them again.").font(.caption)
+                    Text("Missing pins stay here until Network can check them again.").font(.caption).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Button("Remove unavailable offers") { browser.comparison = pins.map(\.key) }.controlSize(.small)
+                    Button("Remove unavailable offers") {
+                        browser.comparison = pins.map(\.key)
+                        searchFocused = true
+                    }.controlSize(.small).fixedSize()
                 }
             }
-            ForEach(ordered) { offer in
+            ForEach(ordered, id: \.key) { offer in
                 VStack(alignment: .leading, spacing: 4) {
                     let label = Button {
                         browser.filter = Filter(provider: offer.sellerAddress, service: offer.service)
@@ -257,16 +284,16 @@ struct AntseedMarketSection: View {
                         browser.page = .offers
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(offer.marketTitle).lineLimit(2).truncationMode(.middle)
-                            Text(offer.sellerRoute).font(.callout).lineLimit(2).truncationMode(.middle)
+                            Text(verbatim: offer.marketTitle).lineLimit(2).truncationMode(.middle).help(offer.marketTitle)
+                            Text(verbatim: offer.sellerRoute).font(.callout).lineLimit(2).truncationMode(.middle).help(offer.sellerRoute)
                         }.fixedSize(horizontal: false, vertical: true)
                     }.buttonStyle(.link).multilineTextAlignment(.leading)
                     let remove = Button { browser.comparison.removeAll { $0 == offer.key } } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }.buttonStyle(.plain).accessibilityLabel("Remove \(offer.marketTitle) from \(offer.sellerRoute)")
                     ViewThatFits(in: .horizontal) {
-                        HStack { label; Spacer(); price(offer); remove }
-                        VStack(alignment: .leading) {
+                        HStack(alignment: .top) { label; Spacer(); price(offer); remove }
+                        VStack(alignment: .leading, spacing: 4) {
                             label
                             HStack { price(offer); Spacer(); remove }
                         }
@@ -277,27 +304,31 @@ struct AntseedMarketSection: View {
                 }
             }
             if let minPrice = prices.first, maxPrice > minPrice {
-                Text("\(usd(maxPrice - minPrice)) between the lowest and highest job estimates.")
-                    .foregroundStyle(.secondary).font(.caption)
+                Text(verbatim: "\(AntseedFormat.usd(maxPrice - minPrice)) between the lowest and highest job estimates.")
+                    .monospacedDigit().foregroundStyle(.secondary).font(.caption).fixedSize(horizontal: false, vertical: true)
             } else if pins.count == 1 {
-                Text("Pin another offer to compare costs for this job.").foregroundStyle(.secondary).font(.caption)
+                Text("Pin another offer to compare costs for this job.").foregroundStyle(.secondary).font(.caption).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 4)
     }
 
     private func controls(_ market: AntseedMarket) -> some View {
         let categories = Set(market.offerings.flatMap(\.categories)).sorted()
+        let browsePicker = Picker("Browse", selection: $browser.page) {
+            ForEach(NetworkPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
         return VStack(alignment: .leading, spacing: 9) {
-            Picker("Browse", selection: $browser.page) {
-                ForEach(NetworkPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented)
+            ViewThatFits(in: .horizontal) {
+                browsePicker.labelsHidden().pickerStyle(.segmented)
+                browsePicker.pickerStyle(.menu)
+            }
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search", text: $browser.filter.query, prompt: Text("Search offers"))
-                    .labelsHidden().textFieldStyle(.plain).accessibilityIdentifier("network.search")
+                    .labelsHidden().textFieldStyle(.plain).focused($searchFocused).accessibilityIdentifier("network.search")
                     .help("Search by model, provider, address or capability")
                 if !browser.filter.query.isEmpty {
-                    Button { browser.filter.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { browser.filter.query = ""; searchFocused = true } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear search")
                 }
             }.padding(8).background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
@@ -306,39 +337,50 @@ struct AntseedMarketSection: View {
                 VStack(alignment: .leading, spacing: 8) { toggles; menus(categories) }
             }
             if !browser.filter.provider.isEmpty || !browser.filter.service.isEmpty {
-                HStack {
-                    let seller = market.offerings.first { $0.sellerAddress == browser.filter.provider }
-                    Text([browser.filter.service, seller?.marketSeller ?? browser.filter.provider].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .fontWeight(.medium).textSelection(.enabled)
-                    Spacer()
-                    Button("Show all") { browser.filter.provider = ""; browser.filter.service = "" }
+                let seller = market.offerings.first { $0.sellerAddress == browser.filter.provider }
+                let chip = [browser.filter.service, seller?.marketSeller ?? browser.filter.provider].filter { !$0.isEmpty }.joined(separator: " · ")
+                AntseedAdaptiveRow {
+                    Text(verbatim: chip).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(chip).textSelection(.enabled)
+                } trailing: {
+                    Button("Show all") {
+                        browser.filter.provider = ""; browser.filter.service = ""
+                        searchFocused = true
+                    }.fixedSize()
                 }
             }
         }.controlSize(.small).padding(.vertical, 4)
-            .onChange(of: browser.filter.query) { browser.limit = 20 }
+            .onChange(of: browser.filter) { browser.limit = 20 }
             .onChange(of: browser.page) { browser.limit = 20 }
+            .onChange(of: browser.sort) { browser.limit = 20 }
             .onChange(of: categories, initial: true) {
                 if !categories.contains(browser.filter.category) { browser.filter.category = "" }
             }
     }
 
     private var toggles: some View {
-        HStack(spacing: 12) {
+        TMFlowLayout(spacing: 12) {
             Toggle("Free", isOn: $browser.filter.free)
             Toggle("Spare capacity", isOn: $browser.filter.spare)
-        }.toggleStyle(.checkbox).fixedSize()
+        }.toggleStyle(.checkbox)
     }
 
     private func menus(_ categories: [String]) -> some View {
-        HStack {
-            Picker("Capability", selection: $browser.filter.category) {
-                Text("All capabilities").tag("")
-                ForEach(categories, id: \.self) { Text($0).tag($0) }
-            }.labelsHidden()
-            Picker("Sort", selection: $browser.sort) {
-                ForEach(NetworkSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden()
-        }.frame(maxWidth: 300)
+        let cap = Picker("Capability", selection: $browser.filter.category) {
+            Text("All capabilities").tag("")
+            ForEach(categories, id: \.self) { Text(verbatim: $0).tag($0) }
+        }.labelsHidden()
+        let sort = Picker("Sort", selection: $browser.sort) {
+            ForEach(NetworkSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden()
+        return ViewThatFits(in: .horizontal) {
+            HStack { cap; sort }.frame(maxWidth: 320)
+            VStack(alignment: .leading, spacing: 6) { cap; sort }
+        }
+    }
+
+    private func finiteRep(_ score: Double?) -> Double {
+        guard let score, score.isFinite else { return -1 }
+        return score
     }
 
     private func ranked(_ a: Offer, _ b: Offer) -> Bool {
@@ -350,11 +392,11 @@ struct AntseedMarketSection: View {
             if a.lastSeenAtMs != b.lastSeenAtMs { return a.lastSeenAtMs > b.lastSeenAtMs }
         case .reputation: break
         }
-        let lhs = a.sellerOnChainReputationScore ?? -1, rhs = b.sellerOnChainReputationScore ?? -1
+        let lhs = finiteRep(a.sellerOnChainReputationScore), rhs = finiteRep(b.sellerOnChainReputationScore)
         return lhs == rhs ? a.id < b.id : lhs > rhs
     }
 
-    @ViewBuilder private func results(_ matches: [Offer]) -> some View {
+    @ViewBuilder private func results(_ matches: [Offer], sellers: [String: AntseedMarket.Seller]) -> some View {
         let sorted = matches.sorted(by: ranked)
         if sorted.isEmpty {
             ContentUnavailableView {
@@ -362,34 +404,44 @@ struct AntseedMarketSection: View {
             } description: {
                 Text(mode.market?.offerings.isEmpty == true ? "Refresh to check for new offers." : "Try a shorter name or clear the filters.")
             } actions: {
-                if mode.market?.offerings.isEmpty == false { Button("Clear filters") { browser.filter = Filter() } }
+                if mode.market?.offerings.isEmpty == false {
+                    Button("Clear filters") { browser.filter = Filter(); searchFocused = true }
+                }
             }
         } else if browser.page == .offers {
-            Text("\(matches.count) \(matches.count == 1 ? "offer" : "offers") · estimated per job").font(.caption).foregroundStyle(.secondary)
-            ForEach(sorted.prefix(browser.limit)) { offer in offerRow(offer) }
+            Text(verbatim: "\(matches.count.formatted()) \(matches.count == 1 ? "offer" : "offers") · estimated per job")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            ForEach(sorted.prefix(browser.limit), id: \.key) { offer in
+                offerRow(offer, seller: sellers[offer.sellerAddress.lowercased()])
+            }
             more(matches.count)
         } else {
             let groups = Dictionary(grouping: sorted) { browser.page == .models ? $0.service : $0.sellerAddress }
             let heads = groups.values.compactMap(\.first).sorted(by: ranked)
             let kind = browser.page == .models ? "model" : "provider"
-            Text("\(groups.count) \(kind)\(groups.count == 1 ? "" : "s") · ranked by \(browser.sort.rawValue.lowercased())")
-                .font(.caption).foregroundStyle(.secondary)
-            ForEach(heads.prefix(browser.limit)) { offer in
+            Text(verbatim: "\(groups.count.formatted()) \(kind)\(groups.count == 1 ? "" : "s") · ranked by \(browser.sort.rawValue.lowercased())")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            ForEach(heads.prefix(browser.limit), id: \.key) { offer in
                 let group = groups[browser.page == .models ? offer.service : offer.sellerAddress] ?? []
+                let title = browser.page == .models ? offer.marketTitle : offer.marketSeller
+                let sub = "\(group.count.formatted()) \(group.count == 1 ? "offer" : "offers") · \(group.filter(\.spare).count.formatted()) with capacity"
                 Button {
                     browser.filter.service = browser.page == .models ? offer.service : ""
                     browser.filter.provider = browser.page == .providers ? offer.sellerAddress : ""
                     browser.page = .offers
                 } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(browser.page == .models ? offer.marketTitle : offer.marketSeller).fontWeight(.medium)
-                            Text("\(group.count) \(group.count == 1 ? "offer" : "offers") · \(group.filter(\.spare).count) with capacity")
-                                .foregroundStyle(.secondary).font(.caption)
+                    let info = VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(title)
+                        Text(verbatim: sub).monospacedDigit().foregroundStyle(.secondary).font(.caption)
+                    }
+                    let chevron = Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).flipsForRightToLeftLayoutDirection(true)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: 8) { info; Spacer(minLength: 8); price(offer); chevron }
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) { info; price(offer) }
+                            Spacer(minLength: 8)
+                            chevron
                         }
-                        Spacer()
-                        price(offer)
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
@@ -398,35 +450,37 @@ struct AntseedMarketSection: View {
     }
 
     @ViewBuilder private func more(_ count: Int) -> some View {
-        if count > browser.limit {
-            Button("Show \(min(count - browser.limit, 20)) more") { browser.limit += 20 }
-        }
+        AntseedMoreButton(total: count, limit: $browser.limit)
     }
 
     @ViewBuilder private func price(_ offer: Offer) -> some View {
         if offer.free { StatusPill("Free", .ready) }
         else if offer.hasPricedUnits { StatusPill("Per item", .off) }
-        else if let cost = browser.load.cost(offer) { Text(usd(cost)).monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75) }
+        else if let cost = browser.load.cost(offer) { Text(verbatim: AntseedFormat.usd(cost)).monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75) }
         else { Text("—").accessibilityLabel("No estimate") }
     }
 
-    private func offerRow(_ offer: Offer) -> some View {
+    private func offerRow(_ offer: Offer, seller: AntseedMarket.Seller?) -> some View {
         let pinned = browser.comparison.contains(offer.key)
         let selected = browser.expanded == offer.key
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
                 Button {
                     browser.expanded = selected ? nil : offer.key
                 } label: {
-                    let indicator = Image(systemName: selected ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(.secondary)
-                    let names = VStack(alignment: .leading, spacing: 4) {
-                        Text(offer.marketTitle).fontWeight(.semibold).lineLimit(selected ? nil : 2).truncationMode(.middle)
-                        Text(offer.sellerRoute).font(.callout).foregroundStyle(.secondary).lineLimit(selected ? nil : 2).truncationMode(.middle)
-                    }.fixedSize(horizontal: false, vertical: true)
-                    let capacity = Label(offer.capacity, systemImage: offer.spare ? "circle.fill" : "circle")
+                    let indicator = Image(systemName: selected ? "chevron.down" : "chevron.right")
                         .font(.caption).foregroundStyle(.secondary)
+                        .flipsForRightToLeftLayoutDirection(!selected)
+                        .padding(.top, 3)
+                    let names = VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: offer.marketTitle).fontWeight(.semibold).lineLimit(selected ? nil : 2).truncationMode(.middle).help(offer.marketTitle)
+                        Text(verbatim: offer.sellerRoute).font(.callout).foregroundStyle(.secondary).lineLimit(selected ? nil : 2).truncationMode(.middle).help(offer.sellerRoute)
+                    }.fixedSize(horizontal: false, vertical: true)
+                    let capacity = Label { Text(verbatim: offer.capacity).monospacedDigit() } icon: {
+                        Image(systemName: offer.spare ? "circle.fill" : "circle")
+                    }.font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
+                        HStack(alignment: .top, spacing: 10) {
                             indicator
                             names
                             Spacer(minLength: 8)
@@ -451,22 +505,72 @@ struct AntseedMarketSection: View {
                     .accessibilityLabel("\(pinned ? "Unpin" : "Compare") \(offer.marketTitle) from \(offer.sellerRoute)")
                     .help(pinned ? "Remove from comparison" : browser.comparison.count >= 3 ? "Unpin an offer first" : "Compare up to three offers")
             }
-            if selected { details(offer) }
+            if selected { details(offer, seller: seller) }
         }.padding(.vertical, 3)
     }
 
-    private func details(_ offer: Offer) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func details(_ offer: Offer, seller: AntseedMarket.Seller?) -> some View {
+        let trust = seller?.trust
+        let channels = offer.sellerOnChainChannelCount ?? seller?.onChainChannelCount
+        let region = offer.cleanRegion ?? {
+            let r = seller?.region?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return r.isEmpty || r.lowercased() == "unknown" ? nil : r
+        }()
+        let units = (offer.unitPrices ?? [:]).sorted { $0.key < $1.key }
+        let showAllTags = expandedTagOffers.contains(offer.key)
+        let visibleTags = showAllTags ? offer.categories : Array(offer.categories.prefix(6))
+
+        return VStack(alignment: .leading, spacing: 8) {
             if !offer.hasPricedUnits {
-                LabeledContent("Input", value: usd(offer.inputUsdPerMillion)).monospacedDigit()
-                LabeledContent("Cached", value: offer.cachedInputUsdPerMillion.map(usd) ?? "—").monospacedDigit()
-                LabeledContent("Output", value: usd(offer.outputUsdPerMillion)).monospacedDigit()
+                LabeledContent("Input") { Text(verbatim: AntseedFormat.usd(offer.inputUsdPerMillion)).monospacedDigit() }
+                LabeledContent("Cached") { Text(verbatim: offer.cachedInputUsdPerMillion.map(AntseedFormat.usd) ?? "—").monospacedDigit() }
+                LabeledContent("Output") { Text(verbatim: AntseedFormat.usd(offer.outputUsdPerMillion)).monospacedDigit() }
                 Text("Per million tokens, before fees.").foregroundStyle(.secondary)
+            } else if !units.isEmpty {
+                ForEach(units, id: \.key) { unitName, range in
+                    let formatted: String = switch (range.minUsd, range.maxUsd) {
+                    case (let lo?, let hi?) where lo == hi: AntseedFormat.usd(lo)
+                    case (let lo?, let hi?): "\(AntseedFormat.usd(lo)) – \(AntseedFormat.usd(hi))"
+                    case (let lo?, nil): AntseedFormat.usd(lo)
+                    case (nil, let hi?): AntseedFormat.usd(hi)
+                    default: "—"
+                    }
+                    LabeledContent(unitName.replacingOccurrences(of: "_", with: " ").capitalized) {
+                        Text(verbatim: formatted).monospacedDigit()
+                    }
+                }
             }
-            LabeledContent("Reputation", value: offer.sellerOnChainReputationScore?.formatted(.number.precision(.fractionLength(0...2))) ?? "Unrated")
+            if trust?.washFlagged == true {
+                StatusPill("Wash-activity flagged", .attention)
+            }
+            LabeledContent("Reputation") {
+                let score = (trust?.score ?? offer.sellerOnChainReputationScore).flatMap { $0.isFinite ? $0 : nil }
+                Text(verbatim: score?.formatted(.number.precision(.fractionLength(0...2))) ?? "Unrated").monospacedDigit()
+            }
+            if let ver = trust?.verification, (ver.sameCount ?? 0) > 0 || (ver.diffCount ?? 0) > 0 {
+                LabeledContent("Verification") {
+                    Text(verbatim: "\((ver.sameCount ?? 0).formatted()) matched · \((ver.diffCount ?? 0).formatted()) differed").monospacedDigit()
+                }
+            }
+            if let stake = trust?.poolStakeAnts, stake.isFinite, stake > 0 {
+                LabeledContent("Pool stake") {
+                    Text(verbatim: "\(stake.formatted(.number.precision(.fractionLength(0...2)))) ANTS").monospacedDigit()
+                }
+            }
+            if let micros = trust?.usageLastEpochUsdcMicros, micros.isFinite, micros > 0 {
+                LabeledContent("Last epoch volume") {
+                    Text(verbatim: AntseedFormat.usd(micros / 1_000_000)).monospacedDigit()
+                }
+            }
+            if let channels, channels > 0 {
+                LabeledContent("On-chain channels") { Text(verbatim: channels.formatted()).monospacedDigit() }
+            }
+            if let region {
+                LabeledContent("Region") { Text(verbatim: region) }
+            }
             LabeledContent("Last seen") {
-                if offer.lastSeenAtMs > 0 {
-                    Text(Date(timeIntervalSince1970: Double(offer.lastSeenAtMs) / 1_000), format: .dateTime.month().day().hour().minute())
+                if let seen = Antseed.saneEpochDate(ms: offer.lastSeenAtMs) {
+                    Text(seen, format: .dateTime.month().day().hour().minute()).monospacedDigit()
                 } else { Text("Unknown") }
             }
             if mode.market?.offerings.contains(where: { $0.service == offer.service && $0.sellerAddress != offer.sellerAddress }) == true {
@@ -475,14 +579,30 @@ struct AntseedMarketSection: View {
                     browser.expanded = nil
                 }.buttonStyle(.link)
             }
-            if !offer.categories.isEmpty { Text(offer.categories.joined(separator: " · ")).foregroundStyle(.secondary) }
-            Text(offer.route).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if !offer.categories.isEmpty {
+                TMFlowLayout(spacing: 6) {
+                    ForEach(Array(visibleTags.enumerated()), id: \.offset) { _, tag in
+                        Text(verbatim: tag).font(.caption).lineLimit(1).truncationMode(.tail)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(.quaternary.opacity(0.7), in: Capsule())
+                            .help(tag)
+                    }
+                    if offer.categories.count > 6 {
+                        Button(showAllTags ? "Show fewer" : "+\(offer.categories.count - 6) more") {
+                            if showAllTags { expandedTagOffers.remove(offer.key) } else { expandedTagOffers.insert(offer.key) }
+                        }.buttonStyle(.link).font(.caption).fixedSize()
+                    }
+                }
+            }
+            Text(verbatim: offer.route).font(.caption.monospaced()).textSelection(.enabled)
+                .environment(\.layoutDirection, .leftToRight)
+                .fixedSize(horizontal: false, vertical: true)
             TMFlowLayout(spacing: 8) {
-                Button("Copy route") { _ = Clipboard.copy(offer.route) }
+                Button("Copy route") { _ = Clipboard.copy(offer.route) }.fixedSize()
                 if offer.chat {
                     Button(mode.marketFailure == nil ? "Review in Use" : "Refresh offers") {
                         if mode.marketFailure == nil { choose(offer.key) } else { refresh() }
-                    }.buttonStyle(.cloakProminent).disabled(mode.loadingMarket)
+                    }.buttonStyle(.cloakProminent).fixedSize().disabled(mode.loadingMarket)
                 }
             }.controlSize(.small)
         }.font(.callout).padding(.leading, 18).padding(.bottom, 4)

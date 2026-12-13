@@ -1,5 +1,6 @@
 import CloakControl
 import Foundation
+import Network
 import Synchronization
 
 public enum Antseed {
@@ -19,21 +20,21 @@ public enum Antseed {
         public init(status: Int32, stdout: String, stderr: String) { self.status = status; self.stdout = stdout; self.stderr = stderr }
     }
 
-    private struct Verified: Sendable { let path: String; let inode: UInt64; let mtime: Int; let version: String }
+    private struct Verified: Sendable { let path: String; let inode: UInt64; let mtime: Int; let mtimeNsec: Int; let size: Int64; let version: String }
     private static let verified = Mutex<Verified?>(nil)
 
     @concurrent public static func find(searchDirectories: [URL]) async throws(AntseedFailure) -> Lookup {
         var st = stat()
         guard let binary = searchDirectories.lazy.map({ $0.appending(path: "antseed") }).first(where: { stat($0.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG && access($0.path, X_OK) == 0 }) else { return .missing }
         let path = (searchDirectories.map(\.path) + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]).joined(separator: ":")
-        let real = binary.resolvingSymlinksInPath().path, inode = st.st_ino, mtime = st.st_mtimespec.tv_sec, version: String
-        if let known = verified.withLock({ $0.flatMap { $0.path == real && $0.inode == inode && $0.mtime == mtime ? $0.version : nil } }) { version = known } else {
+        let real = binary.resolvingSymlinksInPath().path, inode = st.st_ino, mtime = st.st_mtimespec.tv_sec, mtimeNsec = st.st_mtimespec.tv_nsec, size = st.st_size, version: String
+        if let known = verified.withLock({ $0.flatMap { $0.path == real && $0.inode == inode && $0.mtime == mtime && $0.mtimeNsec == mtimeNsec && $0.size == size ? $0.version : nil } }) { version = known } else {
             let out: Output
             do { out = try await run(binary, path: path, ["--version"], timeout: .seconds(15)) } catch { throw AntseedFailure("Tool unreadable", detail: error.detail ?? error.words) }
             guard out.status == 0, let v = out.stdout.split(whereSeparator: \.isWhitespace).map(String.init).first(where: { release($0) != nil }) else {
                 throw AntseedFailure("Tool unreadable", detail: out.stderr.contains("env: node") ? "Antseed needs Node.js 20 or later." : lastLine(out))
             }
-            version = v; verified.withLock { $0 = Verified(path: real, inode: inode, mtime: mtime, version: v) }
+            version = v; verified.withLock { $0 = Verified(path: real, inode: inode, mtime: mtime, mtimeNsec: mtimeNsec, size: size, version: v) }
         }
         guard let nums = release(version), !nums.lexicographicallyPrecedes(oldest) else { return .outdated(version: version) }
         return .ready(Tool(binary: binary, version: version, path: path))
@@ -161,10 +162,39 @@ public enum Antseed {
         return last(out.stderr) ?? last(out.stdout)
     }
 
-    @concurrent public static func fetchMarket() async throws(AntseedFailure) -> AntseedMarket {
-        var req = URLRequest(url: marketEndpoint); req.timeoutInterval = 20; req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 20, resourceTimeout: 30); defer { session.invalidateAndCancel() }
+    private static let directMarket = URLSession.cloakEphemeralNoRedirect(
+        requestTimeout: 20,
+        resourceTimeout: 30
+    ) { cfg in
+        cfg.urlCredentialStorage = nil
+        cfg.proxyConfigurations = []
+    }
+
+    @concurrent public static func fetchMarket(requireTor: Bool = false, torSocket: String? = nil) async throws(AntseedFailure) -> AntseedMarket {
+        let socket = torSocket?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if requireTor, socket.isEmpty {
+            throw AntseedFailure("Tor required", detail: "Start Tor in Cloak to check Antscan offers, or turn off Tor routing in Settings.")
+        }
+        var req = URLRequest(url: marketEndpoint)
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let session: URLSession
+        if requireTor {
+            session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 20, resourceTimeout: 30) { cfg in
+                cfg.urlCredentialStorage = nil
+                var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: socket))
+                proxy.allowFailover = false
+                proxy.applyCredential(username: UUID().uuidString, password: "cloak")
+                cfg.proxyConfigurations = [proxy]
+            }
+        } else {
+            session = directMarket
+        }
+        defer {
+            if requireTor { session.invalidateAndCancel() }
+        }
         do {
+            try Task.checkCancellation()
             let (data, _) = try await session.cloakBoundedData(for: req, maxBytes: (16 << 20) - 1) { http in
                 guard http.statusCode == 200 else {
                     throw AntseedFailure("Market unavailable", detail: "Antscan answered \(http.statusCode).")
@@ -173,6 +203,8 @@ public enum Antseed {
             return try JSONDecoder().decode(AntseedMarket.self, from: data)
         } catch let failure as AntseedFailure {
             throw failure
+        } catch is CancellationError {
+            throw AntseedFailure("Stopped")
         } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
             throw AntseedFailure("Market unavailable", detail: "Antscan sent more than 16 MiB.")
         } catch {

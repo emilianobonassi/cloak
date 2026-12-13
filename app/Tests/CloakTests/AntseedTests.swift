@@ -87,6 +87,72 @@ struct AntseedTests {
         #expect(market.offerings(matching: "banter", freeOnly: false, limit: 10).map(\.service) == ["seedance-2.5"])
         #expect(market.offerings(matching: "Qwen3.5 9", freeOnly: false, limit: 10).map(\.service) == ["qwen3.5-9b"])
         #expect(market.offerings(matching: "", freeOnly: false, limit: 2).map(\.service) == ["levanto-router", "qwen3.5-9b"])
+        // Rich Antscan metadata decoding
+        #expect(market.source == "local-dht")
+        let banter = try #require(market.sellers.first { $0.name.contains("Banter") })
+        #expect(banter.onChainChannelCount == 10005)
+        #expect(banter.trust?.washFlagged == false)
+        #expect(banter.trust?.verification?.sameCount == 6)
+        #expect(banter.trust?.verification?.diffCount == 0)
+        #expect(banter.trust?.agentId == 47218)
+        #expect(video.unitPrices?["video_seconds"]?.minUsd == 0.1113)
+        #expect(video.unitPrices?["video_seconds"]?.maxUsd == 0.495)
+        #expect(video.sellerOnChainChannelCount == 10005)
+    }
+
+    @Test func offeringIsFreeRejectsPaidCacheAndKeyIncludesProvider() throws {
+        let json = #"{"status":"live","updatedAt":1797012471553,"totals":{"activePeers":1,"activeOfferings":2,"uniqueServices":1,"sellerCount":1},"sellers":[],"offerings":[{"id":"same","sellerAddress":"0x1","peerId":"p1","sellerName":"S","provider":"prov-a","service":"m","categories":[],"protocols":[],"inputUsdPerMillion":0,"outputUsdPerMillion":0,"cachedInputUsdPerMillion":0.25,"hasPricedUnits":false,"maxConcurrency":1,"currentLoad":0,"lastSeenAtMs":1797012471553},{"id":"same","sellerAddress":"0x1","peerId":"p1","sellerName":"S","provider":"prov-b","service":"m","categories":[],"protocols":[],"inputUsdPerMillion":0,"outputUsdPerMillion":0,"cachedInputUsdPerMillion":0,"hasPricedUnits":false,"maxConcurrency":1,"currentLoad":0,"lastSeenAtMs":1797012471553}]}"#
+        let market = try JSONDecoder().decode(AntseedMarket.self, from: Data(json.utf8))
+        #expect(!market.offerings[0].isFree)
+        #expect(market.offerings[1].isFree)
+        #expect(market.offerings[0].key != market.offerings[1].key)
+    }
+
+    @Test func fetchMarketFailsClosedWhenTorRequiredAndSocketMissing() async {
+        let failure = await #expect(throws: AntseedFailure.self) {
+            try await Antseed.fetchMarket(requireTor: true, torSocket: nil)
+        }
+        #expect(failure?.words == "Tor required")
+        let emptySocketFailure = await #expect(throws: AntseedFailure.self) {
+            try await Antseed.fetchMarket(requireTor: true, torSocket: "   ")
+        }
+        #expect(emptySocketFailure?.words == "Tor required")
+    }
+
+    @Test func unitAndDecimalHelpersPreserveNilVsZeroAndSaneDates() {
+        #expect(Antseed.hasPositiveUnits(nil) == nil)
+        #expect(Antseed.hasPositiveUnits("") == nil)
+        #expect(Antseed.hasPositiveUnits("abc") == nil)
+        #expect(Antseed.hasPositiveUnits("0") == false)
+        #expect(Antseed.hasPositiveUnits("000000000000000000") == false)
+        #expect(Antseed.hasPositiveUnits("1") == true)
+        #expect(Antseed.hasPositiveUnits("12345678901234567890123456") == true)
+        #expect(Antseed.hasPositiveDecimal(nil) == nil)
+        #expect(Antseed.hasPositiveDecimal("0.00") == false)
+        #expect(Antseed.hasPositiveDecimal("0.000001") == true)
+        #expect(Antseed.compareDecimal("5.000001", "5.000000") == .orderedDescending)
+        #expect(Antseed.compareDecimal("5.000000", "5") == .orderedSame)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(Antseed.saneEpochDate(ms: 0, now: now) == nil)
+        #expect(Antseed.saneEpochDate(ms: 1, now: now) == nil)
+        #expect(Antseed.saneEpochDate(ms: Int((now.timeIntervalSince1970 + 3600) * 1000), now: now) == nil)
+        #expect(Antseed.saneEpochDate(ms: Int((now.timeIntervalSince1970 - 60) * 1000), now: now) != nil)
+    }
+
+    @Test func colonyPlanNormalizesUrlsAndRejectsNewlines() {
+        var plan = ColonyPlan()
+        plan.pool = "  wss://Pool.Example.ORG:443/  "
+        plan.service = " qwen3.5-9b "
+        plan.modelID = "http://127.0.0.1:11434 qwen3.5:9b"
+        let model = AntseedLocalModel(server: "Ollama", baseURL: "http://127.0.0.1:11434", model: "qwen3.5:9b")
+        #expect(plan.poolProblem == nil)
+        #expect(plan.serviceProblem == nil)
+        #expect(plan.problem(model: model) == nil)
+        #expect(ColonyPlan.normalizedPoolURL("wss://Pool.Example.ORG:443/") == "wss://pool.example.org")
+        plan.pool = "wss://pool.example.org\nextra"
+        #expect(plan.poolProblem != nil)
+        plan.service = "nothing"
+        #expect(plan.serviceProblem != nil)
     }
 
     @Test(arguments: [

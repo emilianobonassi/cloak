@@ -13,7 +13,7 @@ struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor; @Bindable var selection: MainWindowSelection
     @State private var imd = IMDStore()
     @State private var poidh = PoidhStore()
-    @State private var antseedNavigation = AntseedView.Navigation()
+    @State private var antseedNavByProject: [UUID?: AntseedView.Navigation] = [:]
     @State private var taskmarket: TaskmarketStore
     @State private var sidebarOpen = true
     @State private var confirmExternalURL: URL?
@@ -113,6 +113,13 @@ struct LocalWorkWorkspaceView: View {
             }
             #endif
         }
+        .onChange(of: selection.sphere == .localWork) { _, visible in
+            if visible { activeAntseed?.reapIfNeeded() }
+        }
+        .onChange(of: settings.projectProfiles.map(\.id)) { _, ids in
+            let keep = Set(ids)
+            antseedNavByProject = antseedNavByProject.filter { $0.key == nil || keep.contains($0.key!) }
+        }
         .sheet(item: Binding<IdentifiableURL?>(
             get: { confirmExternalURL.map(IdentifiableURL.init) },
             set: { confirmExternalURL = $0?.url }
@@ -137,7 +144,18 @@ struct LocalWorkWorkspaceView: View {
                 onExternalURL: { confirmExternalURL = $0 }
             )
         case .antseed:
-            if isVisible { AntseedView(mode: antseed(), settings: settings, navigation: $antseedNavigation) }
+            if isVisible {
+                let navBinding = Binding(
+                    get: { antseedNavByProject[settings.activeProjectProfileID] ?? AntseedView.Navigation() },
+                    set: { antseedNavByProject[settings.activeProjectProfileID] = $0 }
+                )
+                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                let shownSeed = BreakUIStore.shared.antseedMode ?? antseed()
+                AntseedView(mode: shownSeed, settings: settings, navigation: navBinding)
+                #else
+                AntseedView(mode: antseed(), settings: settings, navigation: navBinding)
+                #endif
+            }
         case .darkbloom:
             #if DARKBLOOM
             DarkbloomView(mode: darkbloom(), settings: settings, embedded: true)

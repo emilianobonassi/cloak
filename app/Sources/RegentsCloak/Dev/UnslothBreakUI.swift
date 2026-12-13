@@ -1,5 +1,5 @@
 #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-import CloakChat; import CloakControl; import CloakDoor; import CloakFFI; import CloakSupervisor; import Foundation; import Observation; import SwiftUI
+import CloakAntseed; import CloakChat; import CloakControl; import CloakDoor; import CloakFFI; import CloakSupervisor; import Foundation; import Observation; import SwiftUI
 
 enum BreakUIDatasetMode: String, CaseIterable, Identifiable {
     case off = "Off", demo = "Demo", worst = "Worst case", empty = "Empty", one = "One", huge = "1,000 rows"
@@ -225,8 +225,8 @@ final class BreakUIStore {
 
     @ObservationIgnored private var cloudCacheKey: BreakUIDatasetMode?
     @ObservationIgnored private var cachedOrbio: OrbioMode?; @ObservationIgnored private var cachedOG: OpenGradientMode?
-    @ObservationIgnored private var cachedSurplus: SurplusMode?; @ObservationIgnored private var cachedVenice: VeniceMode?; @ObservationIgnored private var cachedArc: ArcMode?; @ObservationIgnored private var cachedZcash: ZcashWallet?
-    private func syncCloudCache() { if cloudCacheKey != mode { cloudCacheKey = mode; cachedOrbio = nil; cachedOG = nil; cachedSurplus = nil; cachedVenice = nil; cachedArc = nil; cachedZcash = nil } }
+    @ObservationIgnored private var cachedSurplus: SurplusMode?; @ObservationIgnored private var cachedVenice: VeniceMode?; @ObservationIgnored private var cachedArc: ArcMode?; @ObservationIgnored private var cachedZcash: ZcashWallet?; @ObservationIgnored private var cachedAntseed: AntseedMode?
+    private func syncCloudCache() { if cloudCacheKey != mode { cloudCacheKey = mode; cachedOrbio = nil; cachedOG = nil; cachedSurplus = nil; cachedVenice = nil; cachedArc = nil; cachedZcash = nil; cachedAntseed = nil } }
 
     fileprivate static func decodeZ<T: Decodable>(_ type: T.Type, _ dict: [String: Any]) -> T { try! JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict)) }
 
@@ -379,6 +379,39 @@ final class BreakUIStore {
         let gws = isW ? (0..<3).map { i in ArcBridgeJournal.GatewayTransferRecord(transferId: "gw_transfer_019b8c7d6e5f4a3b2c1d0e9f_\(i)", recipient: addr, amountMicroUnits: 500_000_000_000, status: "pending_attestation") } : []
         m.applyBreakUIFixture(presence: mode == .empty ? .absent : .held(address: addr), status: st, queuedCCTPBurns: burns, recentGatewayTransfers: gws, lastNotice: isW ? "Circle IRIS v2 attestation ready for 4 burns — select a Base ETH gas wallet." : nil, stop: isW ? RemoteStop(code: .torDown, detail: "Arc Mainnet RPC timed out over Tor circuit #12.") : nil)
         cachedArc = m; return m
+    }
+
+    var antseedMode: AntseedMode? {
+        syncCloudCache()
+        guard mode != .off else { return nil }
+        if let cached = cachedAntseed { return cached }
+        let isW = mode == .worst || mode == .huge
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let n = mode == .huge ? 1000 : (mode == .one ? 1 : (mode == .empty ? 0 : (isW ? 4 : 2)))
+        let tool = Antseed.Tool(binary: URL(filePath: "/usr/local/bin/antseed"), version: "0.1.278", path: "/usr/local/bin")
+        let offers: [[String: Any]] = (0..<n).map { i in
+            [
+                "id": "b-\(i)", "sellerAddress": String(format: "0x%040x", i + 1), "peerId": (isW && i == 1) ? "" : String(format: "%040x", i + 1),
+                "sellerName": (isW && i == 0) ? "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen" : ((isW && i == 1) ? "نور الهدى عبد الرحمن · 👩🏽‍💻 Priya" : ((isW && i == 2) ? "   " : "Mac Colony #\(i)")),
+                "provider": "local-llm", "service": (isW && i == 0) ? "bartholomew.fitzgerald/deepseek-v4.1-flash" : "qwen3.5-9b-\(i)",
+                "serviceDisplayName": (isW && i == 0) ? "Đặng Thị Ngọc Hân — DeepSeek V4.1 <script>alert(1)</script>" : "Qwen3.5 9B #\(i)",
+                "sellerOnChainReputationScore": 84.1, "categories": (isW && i == 0) ? (1...12).map { "tag-\($0)" } : ["chat"], "protocols": ["openai-chat-completions"],
+                "inputUsdPerMillion": (isW && i == 0) ? 12345.67 : Double(i) * 0.2, "outputUsdPerMillion": (isW && i == 0) ? 98765.43 : Double(i) * 0.8,
+                "cachedInputUsdPerMillion": 0, "hasPricedUnits": isW && i == 2, "maxConcurrency": isW ? 1284 : 20, "currentLoad": isW ? 1283 : 4, "lastSeenAtMs": (isW && i == 0) ? 1 : nowMs - 30_000,
+            ]
+        }
+        let mJSON = Self.enc(["status": "live", "updatedAt": isW ? nowMs - 900_000 : nowMs - 15_000, "totals": ["activePeers": isW ? 1284 : 12, "activeOfferings": mode == .huge ? 1_000_000 : n, "uniqueServices": n, "sellerCount": n], "sellers": [], "offerings": offers])
+        let antseed = AntseedMode(parts: AntseedMode.Parts(
+            find: { .ready(tool) }, run: { _, _, _ in .init(status: 0, stdout: "{}", stderr: "") },
+            perform: { _, _ in .init(succeeded: true, output: "OK") }, startNode: { _, _, _, _, _ in .init(pid: 99999, started: 1) },
+            isAlive: { _ in false }, stop: { _, _ in }, local: { _, _ in (200, Data("{\"data\":[]}".utf8)) },
+            fetchMarket: { try! JSONDecoder().decode(AntseedMarket.self, from: Data(mJSON.utf8)) },
+            authorize: { _ in true }, allowsCloud: { true }, allowsServing: { true },
+            localModels: { mode == .empty ? [] : [AntseedLocalModel(server: "LM Studio", baseURL: "http://127.0.0.1:1234", model: isW ? "bartholomew-fitzgerald/deepseek-r1-benachrichtigungseinstellungen" : "qwen3.5:9b")] },
+            openURL: { _ in }, loadProcesses: { [:] }, saveProcesses: { _ in }))
+        Task { @MainActor in await antseed.recheck(); await antseed.refreshMarket() }
+        cachedAntseed = antseed
+        return antseed
     }
 
     var cloudSpendReceipts: [SpendReceipt]? {

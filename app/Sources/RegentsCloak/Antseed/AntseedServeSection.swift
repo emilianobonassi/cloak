@@ -13,7 +13,10 @@ struct AntseedServeSection: View {
 
     private static let plugin = URL(string: "https://www.npmjs.com/package/@antseed/provider-local-llm")!
     private static let sellerPage = URL(string: "http://127.0.0.1:3120")!
-    private var paid: Bool { payments ?? (mode.servingActive && !mode.sellerPaymentsOff) }
+    private var paid: Bool {
+        if mode.servingActive && !mode.restoredSeller { return !mode.sellerPaymentsOff }
+        return payments ?? false
+    }
     private var chosen: AntseedLocalModel? { mode.localModels.first { $0.id == modelID } }
     private var listed: [String: AntseedSellerConfig.Service] { mode.sellerConfig?.providers?["local-llm"]?.services ?? [:] }
     private var otherServices: [String] {
@@ -29,28 +32,33 @@ struct AntseedServeSection: View {
     var body: some View {
         Section("Model") {
             if mode.localModels.isEmpty {
-                HStack(spacing: 8) {
-                    Text("No local models found. Start Ollama or LM Studio, then Refresh.").font(.callout).foregroundStyle(.secondary)
-                    Spacer(); Button("Refresh") { Task { await mode.recheck() } }.controlSize(.small)
+                AntseedAdaptiveRow {
+                    Text("No local models found. Start Ollama, LM Studio, llama-server, mlx-serve, Basalt Mac or TensorFold, then Refresh.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button("Refresh") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
                 }
             } else {
                 Picker("Model", selection: $modelID) {
                     Text("Choose").tag(String?.none)
-                    ForEach(mode.localModels) { Text("\($0.model) · \($0.server)").tag(Optional($0.id)) }
+                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").tag(Optional($0.id)) }
                 }.disabled(saving)
                 if let chosen {
-                    Text("\(chosen.model) · \(chosen.baseURL)").font(.callout).textSelection(.enabled)
+                    Text(verbatim: "\(chosen.model) · \(chosen.baseURL)").font(.callout).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if mode.restoredSeller {
                 Text("Payment mode unknown. Stop the restored seller before choosing how to charge.")
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Picker("Payments", selection: Binding(get: { paid }, set: { payments = $0 })) { Text("Off").tag(false); Text("On").tag(true) }.pickerStyle(.segmented).disabled(saving || mode.servingActive)
             }
             if paid && !mode.restoredSeller {
                 price("Input", $input); price("Output", $output)
                 if !validPrices {
-                    Text("Use nonnegative prices with up to six decimal places.").font(.caption).foregroundStyle(.secondary)
+                    Text("Use nonnegative prices with up to six decimal places.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else if !mode.restoredSeller {
                 AntseedBullets(["Anyone on the Antseed network can use this model for free.", "No wallet steps.", "New sellers rank low until they build trust, so buyers reach you mostly when they pick you."])
@@ -61,45 +69,52 @@ struct AntseedServeSection: View {
                 DownloadSourceLink(url: Self.plugin)
             }
             HStack {
-                if let update = mode.sellerUpdate {
+                if mode.sellerUpdate != nil {
                     ProgressView().controlSize(.small)
                     Spacer()
-                    Button("Cancel", action: mode.cancelSellerUpdate).disabled(update.isCancelled)
+                    Button("Cancel", action: mode.cancelSellerUpdate).disabled(mode.cancellingSellerUpdate).fixedSize()
                 } else {
                     if chosen == nil { Text("Choose a model").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
-                    Button("Save") { save() }.buttonStyle(.cloakProminent).controlSize(.small)
+                    Button("Save") { save() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .disabled(chosen == nil || !validPrices || mode.restoredSeller)
                 }
             }
-            if let saved = mode.sellerMessage { Text(saved).font(.callout).foregroundStyle(.secondary) }
+            if let saved = mode.sellerMessage {
+                Text(verbatim: saved).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let failure = mode.sellerFailure { AntseedFailureRow(failure: failure, action: "Dismiss") { mode.sellerFailure = nil } }
         }
         .onChange(of: mode.localModels) { if chosen == nil { modelID = nil } }
-        .onDisappear { check?.cancel() }
+        .onChange(of: mode.wallet) { check?.cancel(); check = nil; checkFailure = nil }
+        .onChange(of: mode.canUseWallet) { if !mode.canUseWallet { check?.cancel(); check = nil } }
+        .onDisappear { check?.cancel(); check = nil }
         if !otherServices.isEmpty {
-            Section("Other configured services") { Text(otherServices.joined(separator: "\n")).fixedSize(horizontal: false, vertical: true) }
+            Section("Other configured services") {
+                Text(verbatim: otherServices.joined(separator: "\n")).fixedSize(horizontal: false, vertical: true)
+            }
         }
         if !listed.isEmpty {
             Section("Listed") {
                 ForEach(listed.keys.sorted().prefix(listLimit), id: \.self) { id in
                     let pricing = listed[id]?.pricing
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(id).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        HStack {
+                        Text(verbatim: id).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        AntseedAdaptiveRow {
                             if let input = pricing?.inputUsdPerMillion, let output = pricing?.outputUsdPerMillion {
-                                Text(AntseedFormat.price(input, output)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                                Text(verbatim: AntseedFormat.price(input, output))
+                                    .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                             } else {
                                 Text("Price unavailable").font(.caption).foregroundStyle(.secondary)
                             }
-                            Spacer()
+                        } trailing: {
                             Button("Remove", role: .destructive) {
                                 mode.changeSeller("Removed \(id).") { await mode.removeService(id) }
-                            }.controlSize(.small).disabled(saving)
+                            }.controlSize(.small).fixedSize().disabled(saving)
                         }
                     }
                 }
-                if listLimit < listed.count { Button("Show more services") { listLimit += 20 } }
+                AntseedMoreButton(total: listed.count, limit: $listLimit)
             }
         }
         serving
@@ -113,19 +128,26 @@ struct AntseedServeSection: View {
                 mode.startSeller(paymentsOff: !paid)
             }
             if nothingListed && !mode.servingActive && mode.seller != .outside { Text("Save a model first.").font(.caption) }
-            if mode.servingActive && !mode.canUseWallet { Text("Seller health is unavailable without a readable wallet.").font(.caption) }
-            if mode.seller == .outside { Text("Antseed is already serving outside Cloak. Cloak leaves it alone.").font(.callout).foregroundStyle(.secondary) }
+            if mode.servingActive && !mode.canUseWallet { Text("Seller health is unavailable without a readable wallet.").font(.caption).fixedSize(horizontal: false, vertical: true) }
+            if mode.seller == .outside {
+                Text("Antseed is already serving outside Cloak. Cloak leaves it alone.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let status = mode.sellerStatus, mode.seller == .on || mode.seller == .outside {
-                LabeledContent("State") { Text(status.state?.capitalized ?? "—") }
-                LabeledContent("Peers") { Text(status.peerCount?.formatted() ?? "—").monospacedDigit() }
-                LabeledContent("Earned today") { Text(status.earningsToday.flatMap(Double.init).map(AntseedFormat.usd) ?? "—").monospacedDigit() }
-                LabeledContent("Tokens today") { Text(status.tokensToday?.formatted() ?? "—").monospacedDigit() }
-                LabeledContent("Channels") { Text(status.activeChannels?.formatted() ?? "—").monospacedDigit() }
+                LabeledContent("State") { Text(verbatim: status.state?.capitalized ?? "—") }
+                LabeledContent("Peers") { Text(verbatim: status.peerCount?.formatted() ?? "—").monospacedDigit() }
+                LabeledContent("Earned today") { Text(verbatim: status.earningsToday.flatMap(Double.init).map(AntseedFormat.usd) ?? "—").monospacedDigit() }
+                LabeledContent("Tokens today") { Text(verbatim: status.tokensToday?.formatted() ?? "—").monospacedDigit() }
+                LabeledContent("Channels") { Text(verbatim: status.activeChannels?.formatted() ?? "—").monospacedDigit() }
                 ForEach(Array((status.health?.models ?? []).enumerated()), id: \.offset) { _, model in
-                    LabeledContent(model.service ?? "Model") {
-                        VStack(alignment: .trailing, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        AntseedAdaptiveRow {
+                            Text(verbatim: model.service ?? "Model").lineLimit(2).truncationMode(.middle).help(model.service ?? "Model")
+                        } trailing: {
                             health(model.status)
-                            if let reason = model.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        if let reason = model.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                            Text(verbatim: reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -148,23 +170,28 @@ struct AntseedServeSection: View {
             LabeledContent("Registration") { flag(chain?.registryBound, yes: "Registered", no: "Not registered") }
             LabeledContent("Eligibility") { flag(chain?.eligible, yes: "Eligible", no: "Not eligible") }
             let alreadyReg = chain?.registryBound == true, gasEmpty = health?.gas?.depleted == true
-            HStack(spacing: 8) {
-                Text(alreadyReg ? "This Mac is registered on Base." : (gasEmpty ? "Add a little ETH on Base for gas before registering." : "Paid serving also needs staked ANTS. See ANTS.")).font(.caption).foregroundStyle(gasEmpty ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                AntseedPressPill(mode: mode) { $0 == .sellerRegister }
-                Button("Register") {
-                    confirm(AntseedConfirm(title: "Register as a seller?", message: "Antseed records this Mac as a seller on Base. The transaction needs a little ETH for gas.", button: "Register", action: .sellerRegister, reason: "Authenticate to register as an Antseed seller."))
-                }.controlSize(.small).disabled(!mode.canUseWallet || alreadyReg || gasEmpty)
+            AntseedAdaptiveRow {
+                Text(alreadyReg ? "This Mac is registered on Base." : (gasEmpty ? "Add a little ETH on Base for gas before registering." : "Paid serving also needs staked ANTS. See ANTS."))
+                    .font(.caption).foregroundStyle(gasEmpty ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                HStack(spacing: 8) {
+                    AntseedPressPill(mode: mode) { $0 == .sellerRegister }
+                    Button("Register") {
+                        confirm(AntseedConfirm(title: "Register as a seller?", message: "Antseed records this Mac as a seller on Base. The transaction needs a little ETH for gas.", button: "Register", action: .sellerRegister, reason: "Authenticate to register as an Antseed seller."))
+                    }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || alreadyReg || gasEmpty)
+                }
             }
-            if !mode.canUseWallet { Text("Registration requires an available Antseed wallet.").font(.caption) }
+            if !mode.canUseWallet { Text("Registration requires an available Antseed wallet.").font(.caption).fixedSize(horizontal: false, vertical: true) }
         }
     }
 
     private var reach: some View {
-        Section("Reach") {
-            if !mode.canUseWallet { Text("An available Antseed wallet is required to check reach.").font(.caption) }
+        let trimmedAddress = publicAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addressValid = !publicAddress.contains(where: \.isNewline) && AntseedMode.validPublicAddress(trimmedAddress)
+        return Section("Reach") {
+            if !mode.canUseWallet { Text("An available Antseed wallet is required to check reach.").font(.caption).fixedSize(horizontal: false, vertical: true) }
             LabeledContent("Buyers") {
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8) {
                     if check != nil { ProgressView().controlSize(.small).accessibilityLabel("Checking") }
                     else if let reach = mode.reach { flag(reach.publiclyRoutable, yes: "Reachable", no: "Not reachable") }
                     Button("Check") {
@@ -173,30 +200,47 @@ struct AntseedServeSection: View {
                             if !Task.isCancelled { checkFailure = failure }
                             check = nil
                         }
-                    }.controlSize(.small).disabled(check != nil || saving || !mode.canUseWallet)
+                    }.controlSize(.small).fixedSize().disabled(check != nil || saving || !mode.canUseWallet)
                 }
             }
             if let checkFailure, check == nil { AntseedFailureRow(failure: checkFailure, action: "Dismiss") { self.checkFailure = nil } }
-            if mode.reach?.publiclyRoutable == false { Text("Set a public address, or forward a port on your router to this Mac.").font(.caption).foregroundStyle(.secondary) }
-            LabeledContent("Public address") {
-                HStack(spacing: 8) {
-                    TextField("Public address", text: $publicAddress, prompt: Text(mode.sellerConfig?.publicAddress ?? "example.com:8080"), axis: .vertical).labelsHidden()
-                    Button("Save") {
-                        let address = publicAddress
-                        checkFailure = nil
-                        mode.changeSeller("Saved the public address.") { await mode.setPublicAddress(address) }
-                    }.controlSize(.small).disabled(!AntseedMode.validPublicAddress(publicAddress) || saving || check != nil)
+            if mode.reach?.publiclyRoutable == false {
+                Text("Set a public address, or forward a port on your router to this Mac.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            let addrField = TextField("Public address", text: $publicAddress, prompt: Text(mode.sellerConfig?.publicAddress ?? "example.com:8080"))
+                .labelsHidden().environment(\.layoutDirection, .leftToRight)
+            let saveBtn = Button("Save") {
+                let address = trimmedAddress
+                checkFailure = nil
+                mode.changeSeller("Saved the public address.") {
+                    let failure = await mode.setPublicAddress(address)
+                    if failure == nil { publicAddress = "" }
+                    return failure
+                }
+            }.controlSize(.small).fixedSize().disabled(!addressValid || saving || check != nil)
+            ViewThatFits(in: .horizontal) {
+                LabeledContent("Public address") { HStack(spacing: 8) { addrField; saveBtn } }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Public address")
+                    HStack(spacing: 8) { addrField; saveBtn }
                 }
             }
-            if !publicAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !AntseedMode.validPublicAddress(publicAddress) {
-                Text("Enter a host and port from 1 to 65535.").font(.caption).foregroundStyle(.orange)
+            if !trimmedAddress.isEmpty && !addressValid {
+                Text("Enter a host and port from 1 to 65535.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private func price(_ title: String, _ value: Binding<String>) -> some View {
-        LabeledContent(title) {
-            HStack(spacing: 6) { Text("$").foregroundStyle(.secondary); TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing).frame(width: 90); Text("per 1M tokens").foregroundStyle(.secondary) }
+        let field = HStack(spacing: 6) {
+            Text("$").foregroundStyle(.secondary)
+            TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing).frame(minWidth: 70, idealWidth: 92, maxWidth: 110)
+            Text("per 1M tokens").foregroundStyle(.secondary).fixedSize()
+        }
+        return ViewThatFits(in: .horizontal) {
+            LabeledContent(title) { field }
+            VStack(alignment: .leading, spacing: 4) { Text(title); field }
         }
     }
 

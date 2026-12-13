@@ -34,6 +34,7 @@ public final class ColonyWorker {
     public private(set) var checking = false
     public private(set) var phase = Phase.idle
     public private(set) var message: String?
+    public private(set) var poolContractUnverified = false
     public private(set) var session: Session?
     public private(set) var estimate: ColonyEstimate?
     public private(set) var estimateProblem: String?
@@ -82,8 +83,10 @@ public final class ColonyWorker {
     public func start(model: AntseedLocalModel) {
         guard !active, readiness(model: model) == nil else { return }
         cancelEstimate()
-        let selection = plan
-        phase = .starting; message = nil
+        let rawPlan = plan
+        let selection = rawPlan.trimmed()
+        plan = selection
+        phase = .starting; message = nil; poolContractUnverified = false
         launch = Task {
             defer { launch = nil }
             await inquiry?.value
@@ -93,7 +96,7 @@ public final class ColonyWorker {
             guard let tool else { fail("Check the worker installation and try again."); return }
             let models = await parts.localModels()
             guard !Task.isCancelled else { return }
-            guard parts.allowsCloud(), parts.allowsServing(), selection == plan,
+            guard parts.allowsCloud(), parts.allowsServing(), selection == plan.trimmed(),
                   models.contains(model) else { fail("Setup changed. Refresh your models and check your privacy mode."); return }
             let (lines, sink) = AsyncStream.makeStream(of: String.self)
             do {
@@ -180,11 +183,12 @@ public final class ColonyWorker {
            session.address == nil {
             self.session?.address = String(match.1)
             identityFile = WorkerIdentityFile()
-        } else if line == "[worker] connected to " + session.plan.pool {
+        } else if line.hasPrefix("[worker] connected to "),
+                  ColonyPlan.normalizedPoolURL(String(line.dropFirst("[worker] connected to ".count))) == ColonyPlan.normalizedPoolURL(session.plan.pool) {
             phase = .waiting; message = nil
             record("Socket open. Waiting for service acceptance.")
         } else if line.hasPrefix("[worker] joined pool as ") {
-            guard phase == .waiting, let address = session.address,
+            guard phase == .waiting || phase == .sharing, let address = session.address,
                   let join = line.wholeMatch(of: /\[worker\] joined pool as (0x[0-9a-fA-F]{40}): serving (.+), ([0-9]+(?:\.[0-9]+)?)% share/),
                   join.1.lowercased() == address.lowercased() else {
                 await stop(reason: "Worker identity or response changed. Check the worker installation and pool.")
@@ -194,9 +198,10 @@ public final class ColonyWorker {
                 await stop(reason: "Pool declined this service. Check the service, revision and free request limit with the operator.")
                 return
             }
+            let wasSharing = phase == .sharing
             self.session?.share = String(join.3)
             phase = .sharing
-            record("Pool accepted \(session.plan.service).")
+            if !wasSharing { record("Pool accepted \(session.plan.service).") }
         } else if line.hasPrefix("[worker] disconnected (") || line.hasPrefix("[worker] connection error:") ||
                     line.hasPrefix("[worker] the pool sent nothing for ") {
             phase = .retrying; self.session?.share = nil
@@ -205,7 +210,7 @@ public final class ColonyWorker {
             await stop(reason: "Pool error. Confirm the address and service with the operator before retrying.")
         } else if line.hasPrefix("[worker] unverified pool:") || line.hasPrefix("[worker] could not read the pool contract") ||
                     line.hasPrefix("[worker] pool ") && line.contains("has no pool contract") {
-            message = "Worker could not verify a pool contract. Payment is uncertain."
+            poolContractUnverified = true
             record("Pool contract unverified.")
         } else if line.hasPrefix("[worker] could not save the payment ledger:") {
             await stop(reason: "Worker could not save its ledger. Check disk space and worker folder permissions.")
@@ -240,7 +245,8 @@ public final class ColonyWorker {
                 return
             }
             let output = try? await parts.run(tool, ["--pool", pool, "--stats"], .seconds(15))
-            guard !Task.isCancelled, parts.allowsCloud(), parts.allowsServing() else { return }
+            guard !Task.isCancelled, parts.allowsCloud(), parts.allowsServing(),
+                  self.session?.address == address, self.session?.plan.pool == pool else { return }
             if let output, let report = ColonyEstimate(output, address: address) {
                 estimate = report
             } else {

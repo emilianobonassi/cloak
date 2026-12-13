@@ -238,9 +238,103 @@ struct AntseedModeTests {
         let stub = Stub(), mode = await ready(stub)
         mode.openDashboard()
         #expect(stub.with { $0.starts.first?.arguments } == ["ants", "--no-open"]); #expect(mode.dashboard == .starting)
-        stub.say(101, ["Starting dashboard", "Dashboard ready at http://127.0.0.1:3118/#token=s3cret"])
+        stub.say(101, ["Starting dashboard", "Dashboard ready at http://127.0.0.1:3118/#token=s3cret."])
         await eventually { mode.log[.dashboard]?.count == 2 }
         #expect(mode.dashboard == .on); #expect(stub.with { $0.opened } == [URL(string: "http://127.0.0.1:3118/#token=s3cret")!])
         #expect(mode.log[.dashboard] == ["Starting dashboard", "Dashboard opened in your browser"])
+        // Repeat #token= line after dashboard is already .on must not reopen browser
+        stub.say(101, ["Dashboard ready at http://127.0.0.1:3118/#token=s3cret"])
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(stub.with { $0.opened }.count == 1)
+    }
+
+    @Test func emptyOrWhitespaceWalletAddressIsMissingNotReady() async {
+        let stub = Stub(); stub.with { $0.answers["buyer identity list --json"] = Stub.out(#"[{"name":"default","address":"   "}]"#) }
+        let mode = await ready(stub)
+        #expect(mode.wallet == .missing)
+        #expect(!mode.canUseWallet)
+    }
+
+    @Test func concurrentHaltCoalescesIntoSingleStopCall() async {
+        let stub = Stub(), mode = await ready(stub)
+        mode.startSeller(paymentsOff: true)
+        async let first: Void = mode.stopSeller()
+        async let second: Void = mode.stopSeller()
+        _ = await (first, second)
+        #expect(stub.with { $0.stops.count } == 1)
+        #expect(mode.seller == .off)
+        #expect(!mode.sellerPaymentsOff)
+    }
+
+    @Test func emptyContentOnHttp200ReportsHelpfulFailureInsteadOfBlankAnswer() async {
+        let stub = Stub()
+        stub.with {
+            $0.endpoints["/_antseed/status"] = (200, #"{"ok":true}"#)
+            $0.endpoints["/v1/models"] = (200, #"{"data":[{"id":"qwen3.5-9b","name":"Qwen3.5 9B"}]}"#)
+            $0.endpoints["/v1/chat/completions"] = (200, #"{"choices":[{"message":{"content":"   "}}]}"#)
+        }
+        let mode = await ready(stub)
+        mode.ask(model: "qwen3.5-9b", prompt: "  hi  ")
+        await eventually { if case .failed = mode.reply { true } else { false } }
+        guard case .failed(let msg) = mode.reply else { Issue.record("Expected failed reply"); return }
+        #expect(msg.contains("empty answer"))
+    }
+
+    @Test func cancelSellerUpdateWhenIdleDoesNotStickCancellingMessage() async {
+        let stub = Stub(), mode = await ready(stub)
+        mode.cancelSellerUpdate()
+        #expect(mode.sellerMessage == nil)
+        #expect(!mode.cancellingSellerUpdate)
+    }
+
+    @Test func enforceCancelsMarketRefreshAndSellerUpdateAndStopForQuitCleansUp() async {
+        let stub = Stub(), mode = await ready(stub)
+        mode.startBuyer()
+        mode.changeSeller("Done") {
+            try? await Task.sleep(for: .seconds(5))
+            return nil
+        }
+        await mode.enforce(allowsCloud: false, allowsServing: false)
+        #expect(mode.buyer == .off)
+        #expect(!mode.loadingMarket)
+        await eventually { mode.sellerUpdate == nil }
+        #expect(mode.sellerUpdate == nil)
+        await mode.stopForQuit()
+        #expect(mode.buyer == .off)
+    }
+
+    @Test func colonyWorkerNormalizesPoolUrlAndPreservesUnverifiedWarningAcrossReconnect() async {
+        let stub = Stub()
+        let model = AntseedLocalModel(server: "Ollama", baseURL: "http://127.0.0.1:11434", model: "qwen3.5:9b")
+        let dir = FileManager.default.temporaryDirectory.appending(path: "colony-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let workerBin = dir.appending(path: "antseed-pool-worker")
+        let helpScript = "#!/bin/sh\necho 'Usage: antseed-pool-worker --pool u --services s --base-url b --chain-id c --models m --concurrency 1 --stats s --no-serve-free n --free-per-hour f'\n"
+        try? Data(helpScript.utf8).write(to: workerBin)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: workerBin.path)
+        var parts = stub.parts
+        parts.colonyDirectories = [dir]
+        parts.localModels = { [model] }
+        let mode = AntseedMode(parts: parts)
+        await mode.colony.checkInstallation()
+        mode.colony.plan.pool = "wss://pool.example.org"
+        mode.colony.plan.service = "qwen3.5-9b"
+        mode.colony.plan.modelID = model.id
+        mode.colony.start(model: model)
+        await eventually { mode.colony.phase == .connecting }
+        stub.say(101, [
+            "worker address: 0x1111111111111111111111111111111111111111 (earnings go here until you link a payout wallet with --link-payout)",
+            "[worker] unverified pool: no contract",
+            "[worker] connected to wss://POOL.EXAMPLE.ORG:443/",
+            "[worker] joined pool as 0x1111111111111111111111111111111111111111: serving qwen3.5-9b, 85% share",
+            "[worker] joined pool as 0x1111111111111111111111111111111111111111: serving qwen3.5-9b, 90% share",
+        ])
+        await eventually { mode.colony.session?.share == "90" }
+        #expect(mode.colony.phase == .sharing)
+        #expect(mode.colony.poolContractUnverified)
+        #expect(mode.colony.session?.share == "90")
+        await mode.colony.stop()
+        #expect(mode.colony.phase == .stopped)
     }
 }

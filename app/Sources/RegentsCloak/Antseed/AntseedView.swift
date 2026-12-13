@@ -7,6 +7,7 @@ import SwiftUI
 struct AntseedView: View {
     enum Tab: String, CaseIterable, Identifiable { case colony = "Colony", market = "Network", use = "Use", serve = "Serve", ants = "ANTS"; var id: Self { self } }
     private struct LoadKey: Equatable { var tab: Tab?; var wallet: AntseedMode.Wallet }
+    private struct MarketKey: Equatable { var id: UUID; var force: Bool }
 
     struct Navigation {
         var tab = Tab.colony
@@ -17,9 +18,9 @@ struct AntseedView: View {
     let mode: AntseedMode; let settings: AppSettings
     @Binding var navigation: Navigation
     @State private var confirming: AntseedConfirm?
-    @State private var refreshID = UUID()
+    @State private var refreshRequest = MarketKey(id: UUID(), force: false)
 
-    private var allowed: Bool { settings.securityProfile.allowsCloudIntegrations }
+    private var allowed: Bool { !settings.offlineSessionEnforced && settings.securityProfile.allowsCloudIntegrations }
     private var ready: Bool { if case .ready = mode.setup { true } else { false } }
 
     private var chatModelID: String? {
@@ -35,16 +36,21 @@ struct AntseedView: View {
             if Places.isDev {
                 Section {
                     Label("Cloak Dev uses this Mac's real Antseed wallet and settings. Payments, staking and serving here are real.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout).foregroundStyle(.orange)
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }
             if !allowed {
                 Section {
-                    HStack(spacing: 8) {
-                        Label("\(settings.securityProfile.title) keeps Cloak off Antseed. Choose \(SecurityProfile.privateCloud.title) in Settings → General → Connections to use it.", systemImage: settings.securityProfile.symbol)
+                    let msg = settings.offlineSessionEnforced
+                        ? "Offline Session is on. Antseed network features are paused."
+                        : "\(settings.securityProfile.title) keeps Cloak off Antseed. Choose \(SecurityProfile.privateCloud.title) in Settings → General → Connections to use it."
+                    let icon = settings.offlineSessionEnforced ? "wifi.slash" : settings.securityProfile.symbol
+                    AntseedAdaptiveRow {
+                        Label { Text(verbatim: msg) } icon: { Image(systemName: icon) }
                             .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small)
+                    } trailing: {
+                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                            .controlSize(.small).fixedSize()
                     }
                 }
             }
@@ -58,7 +64,7 @@ struct AntseedView: View {
                         views.pickerStyle(.menu)
                     }
                     if tab != .colony && tab != .market && ready {
-                        LabeledContent("Wallet") { AntseedWalletValue(mode: mode) }
+                        AntseedWalletRows(mode: mode)
                     }
                 }
             }
@@ -69,11 +75,11 @@ struct AntseedView: View {
                         ForEach(roles, id: \.self) { role in
                             let state = mode.state(of: role)
                             LabeledContent(role.rawValue.capitalized) {
-                                HStack {
+                                TMFlowLayout(spacing: 8) {
                                     StatusPill(state)
                                     Button("Stop", role: .destructive) { Task { await mode.stop(role) } }
-                                        .disabled(state == .stopping)
-                                }
+                                        .disabled(state == .stopping).fixedSize()
+                                }.controlSize(.small)
                             }
                         }
                     }
@@ -86,13 +92,15 @@ struct AntseedView: View {
                     if let stoppedModelID, chatModelID == stoppedModelID { AppDelegate.current?.openNewChat(mode: .llama) }
                 })
             } else if allowed && tab == .market {
-                AntseedMarketSection(mode: mode, choose: { offer in
+                AntseedMarketSection(mode: mode, settings: settings, choose: { offer in
                     navigation.selection = offer
-                    refreshID = UUID()
+                    refreshRequest = MarketKey(id: UUID(), force: true)
                     navigation.tab = .use
-                }, browser: $navigation.network, refresh: { refreshID = UUID() })
+                }, browser: $navigation.network, refresh: { refreshRequest = MarketKey(id: UUID(), force: true) })
             } else if allowed && tab == .use {
-                AntseedUseSection(mode: mode, selection: $navigation.selection, back: { navigation.tab = .market }) { confirming = $0 }
+                AntseedUseSection(mode: mode, settings: settings, selection: $navigation.selection, back: { navigation.tab = .market }, refreshMarket: {
+                    refreshRequest = MarketKey(id: UUID(), force: true)
+                }) { confirming = $0 }
             } else if allowed && !ready {
                 AntseedSetupSection(mode: mode)
             } else if allowed && tab == .serve {
@@ -113,11 +121,17 @@ struct AntseedView: View {
         .onChange(of: mode.ants?.wallet) { if tab == .ants { confirming = nil } }
         .onChange(of: mode.setup) { confirming = nil }
         .onChange(of: settings.securityProfile) { confirming = nil }
+        .onChange(of: settings.offlineSessionEnforced) { confirming = nil }
+        .onChange(of: settings.activeProjectProfileID) { confirming = nil }
         .task(id: allowed && tab == .colony) {
             if allowed && tab == .colony { await mode.colony.checkInstallation() }
         }
-        .task(id: browsing ? refreshID : nil) {
-            if browsing { await mode.refreshMarket() }
+        .task(id: browsing ? refreshRequest : nil) {
+            guard browsing else { return }
+            let stale = mode.marketFetchedAt.map { Date().timeIntervalSince($0) >= 60 } ?? true
+            if refreshRequest.force || mode.market == nil || mode.marketFailure != nil || navigation.selection != nil || stale {
+                await mode.refreshMarket()
+            }
         }
         .task(id: LoadKey(tab: ready && allowed ? tab : nil, wallet: mode.wallet)) {
             switch ready && allowed ? tab : nil {
@@ -128,7 +142,7 @@ struct AntseedView: View {
         }
         .confirmationDialog(confirming?.title ?? "", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }), presenting: confirming) { item in
             Button(item.button, role: item.destructive ? .destructive : nil) { Task { await mode.press(item.action, title: item.done, reason: item.reason) } }
-        } message: { Text($0.message) }
+        } message: { Text(verbatim: $0.message) }
     }
 }
 
@@ -140,9 +154,122 @@ struct AntseedConfirm: Identifiable {
 }
 
 enum AntseedFormat {
-    static func usd(_ value: Double) -> String { value.formatted(.currency(code: "USD").precision(.fractionLength(2...6))) }
+    static func usd(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        if value > 0, value < 0.000001 { return "<$0.000001" }
+        return value.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
+    }
+
     static func price(_ input: Double, _ output: Double) -> String { "\(usd(input)) / \(usd(output)) per 1M tokens" }
-    static func token(_ base: String?, _ symbol: String) -> String { base.map { "\(Antseed.units($0, decimals: 18, places: 18)) \(symbol)" } ?? "—" }
+
+    /// Locale-grouped display for base-unit token balances, with full 18-decimal precision for tooltips.
+    static func tokenParts(_ base: String?, _ symbol: String, decimals: Int = 18, maxPlaces: Int? = nil) -> (display: String, full: String?) {
+        guard let raw = base?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              raw.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else { return ("—", nil) }
+        let places = maxPlaces ?? (symbol == "ETH" ? 6 : 4)
+        let exact = Antseed.units(raw, decimals: decimals, places: decimals)
+        let positive = raw.utf8.contains { (0x31...0x39).contains($0) }
+        let shown = Antseed.units(raw, decimals: decimals, places: places)
+        if positive && shown == "0" {
+            let dust = places > 0 ? "0." + String(repeating: "0", count: places - 1) + "1" : "1"
+            return ("<\(dust) \(symbol)", "\(exact) \(symbol)")
+        }
+        let grouped = groupDecimalString(shown)
+        return ("\(grouped) \(symbol)", exact == shown ? nil : "\(exact) \(symbol)")
+    }
+
+    static func token(_ base: String?, _ symbol: String, decimals: Int = 18, maxPlaces: Int? = nil) -> String {
+        tokenParts(base, symbol, decimals: decimals, maxPlaces: maxPlaces).display
+    }
+
+    static func usdcUnits(_ base: String?) -> String {
+        token(base, "USDC", decimals: 6, maxPlaces: 6)
+    }
+
+    static func groupDecimalString(_ value: String) -> String {
+        let parts = value.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let intPart = String(parts[0])
+        let groupedInt: String = if let num = Decimal(string: intPart, locale: Locale(identifier: "en_US_POSIX")) {
+            num.formatted(.number.grouping(.automatic).precision(.fractionLength(0)))
+        } else { intPart }
+        return parts.count == 2 ? "\(groupedInt).\(parts[1])" : groupedInt
+    }
+}
+
+/// Horizontal split row that stacks vertically at narrow widths or large Dynamic Type sizes.
+struct AntseedAdaptiveRow<Leading: View, Trailing: View>: View {
+    var alignment: VerticalAlignment = .center
+    var spacing: CGFloat = 8
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: alignment, spacing: spacing) {
+                leading()
+                Spacer(minLength: spacing)
+                trailing()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                leading()
+                trailing()
+            }
+        }
+    }
+}
+
+/// Shared pagination button displaying both step size and remaining count.
+struct AntseedMoreButton: View {
+    let total: Int
+    @Binding var limit: Int
+    var step = 20
+
+    var body: some View {
+        if total > limit {
+            let remaining = total - limit
+            Button("Show \(min(remaining, step)) more (\(remaining.formatted()) left)") { limit += step }
+                .controlSize(.small)
+        }
+    }
+}
+
+/// Wrapping monospaced copyable row with LTR isolation for URLs, routes, and hex addresses.
+struct AntseedCopyable: View {
+    let text: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(verbatim: text).font(.callout.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.layoutDirection, .leftToRight)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            CopyButton(text: text)
+        }
+    }
+}
+
+/// Stacks label above left-aligned value at narrow widths so long URLs/identifiers never form jagged right columns.
+struct AntseedKeyValueRow: View {
+    let title: String; let value: String; var monospaced = false; var ltr = false
+    @Environment(\.layoutDirection) private var layoutDirection
+    var body: some View {
+        let dir: LayoutDirection = ltr ? .leftToRight : layoutDirection
+        let valText = Text(verbatim: value)
+            .font(monospaced ? .callout.monospaced() : .body)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .help(value)
+        ViewThatFits(in: .horizontal) {
+            LabeledContent(title) {
+                valText.lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, dir)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                valText.fixedSize(horizontal: false, vertical: true)
+                    .environment(\.layoutDirection, dir)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
 }
 
 private struct AntseedHeader: View {
@@ -172,16 +299,19 @@ struct AntseedSetupSection: View {
             switch mode.setup {
             case .missing:
                 status(StatusPill("Not installed", .off))
-                Text("Antseed is a separate install. It needs Node.js 20 or newer. Run this in Terminal, then check again.").font(.callout)
+                Text("Antseed is a separate install. It needs Node.js 20 or newer. Run this in Terminal, then check again.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
                 install(Antseed.installCommand)
             case .outdated(let version):
                 status(StatusPill("Update needed", .attention))
-                Text("Version \(version) is installed. Cloak needs \(Antseed.oldest.map(String.init).joined(separator: ".")) or newer. Run this in Terminal, then check again.").font(.callout)
+                Text(verbatim: "Version \(version) is installed. Cloak needs \(Antseed.oldest.map(String.init).joined(separator: ".")) or newer. Run this in Terminal, then check again.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
                 install(Antseed.updateCommand)
             case .unreadable(let failure):
                 status(StatusPill("Can't start", .blocked))
-                if let detail = failure.detail { Text(detail).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                Text("Reinstall Antseed in Terminal, then check again.").font(.callout)
+                if let detail = failure.detail { Text(verbatim: detail).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                Text("Reinstall Antseed in Terminal, then check again.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
                 install(Antseed.installCommand)
             case .checking, .ready:
                 LabeledContent("Antseed") { ProgressView().controlSize(.small).accessibilityLabel("Checking") }
@@ -190,58 +320,91 @@ struct AntseedSetupSection: View {
     }
 
     private func status(_ pill: StatusPill) -> some View {
-        LabeledContent("Antseed") { HStack(spacing: 8) { pill; Button("Check Again") { Task { await mode.recheck() } }.controlSize(.small) } }
+        LabeledContent("Antseed") {
+            TMFlowLayout(spacing: 8) {
+                pill
+                Button("Check Again") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
+            }
+        }
     }
 
     @ViewBuilder private func install(_ command: String) -> some View {
-        Copyable(text: command)
+        AntseedCopyable(text: command)
         VStack(alignment: .leading, spacing: 4) { DownloadSourceLink(url: Antseed.packagePage); DownloadSourceLink(url: Antseed.sourcePage) }
     }
 }
 
-private struct AntseedWalletValue: View {
+private struct AntseedWalletRows: View {
     let mode: AntseedMode
     var body: some View {
-        switch mode.wallet {
-        case .ready(let address):
-            HStack(spacing: 4) { Text(ShieldedWalletAddress.short(address)).monospaced().tip(address).accessibilityLabel(address); CopyButton("Copy Address", text: address) }
-        case .missing: note(Text("No wallet yet"), "Antseed makes one when you first press Start.")
-        case .locked: note(StatusPill("Locked", .attention), "This wallet has a passphrase or belongs to Antseed Desktop. Cloak can't sign with it. Use Antseed Desktop or Terminal to pay with it.")
-        case .unknown:
-            if mode.readingWallet { ProgressView().controlSize(.small).accessibilityLabel("Reading wallet") }
-            else { AntseedFailureRow(failure: AntseedFailure("Couldn’t read wallet")) { Task { await mode.recheck() } } }
+        LabeledContent("Wallet") {
+            switch mode.wallet {
+            case .ready(let address):
+                HStack(spacing: 4) {
+                    Text(verbatim: ShieldedWalletAddress.short(address)).monospaced()
+                        .environment(\.layoutDirection, .leftToRight)
+                        .tip(address).accessibilityLabel(address)
+                    CopyButton("Copy Address", text: address)
+                }
+            case .missing: StatusPill("No wallet yet", .off)
+            case .locked: StatusPill("Locked", .attention)
+            case .unknown:
+                if mode.readingWallet { ProgressView().controlSize(.small).accessibilityLabel("Reading wallet") }
+                else { Button("Try Again") { Task { await mode.recheck() } }.controlSize(.small).fixedSize() }
+            }
         }
-    }
-
-    private func note(_ head: some View, _ words: String) -> some View {
-        VStack(alignment: .trailing, spacing: 2) { head; Text(words).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
+        switch mode.wallet {
+        case .missing:
+            Text("Antseed makes a wallet when you first press Start.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        case .locked:
+            Text("This wallet has a passphrase or belongs to Antseed Desktop. Cloak can't sign with it. Use Antseed Desktop or Terminal to pay with it.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        case .unknown where !mode.readingWallet:
+            Text("Couldn’t read the Antseed wallet.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        default: EmptyView()
+        }
     }
 }
 
 private struct AntseedActivitySection: View {
     let entries: [AntseedMode.Entry]
+    @State private var limit = 10
+
     var body: some View {
         Section("Activity") {
-            ForEach(entries) { entry in
+            ForEach(entries.prefix(limit)) { entry in
                 VStack(alignment: .leading, spacing: 4) {
-                    if case .ready(let owner) = entry.owner { Text(ShieldedWalletAddress.short(owner)).font(.caption).tip(owner) }
+                    if case .ready(let owner) = entry.owner {
+                        Text(verbatim: ShieldedWalletAddress.short(owner)).font(.caption.monospaced())
+                            .foregroundStyle(.secondary).environment(\.layoutDirection, .leftToRight).tip(owner)
+                    }
                     if entry.lines.isEmpty { label(entry) } else {
                         DisclosureGroup {
-                            Text(entry.lines.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            ScrollView {
+                                Text(verbatim: entry.lines.joined(separator: "\n"))
+                                    .font(.caption.monospaced()).textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .scrollIndicators(.visible).frame(maxHeight: 180)
+                            .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         } label: { label(entry) }
                     }
                     ForEach(entry.transactions, id: \.self) { DownloadSourceLink(url: $0) }
                 }
             }
+            AntseedMoreButton(total: entries.count, limit: $limit, step: 10)
         }
     }
 
     private func label(_ entry: AntseedMode.Entry) -> some View {
-        HStack(spacing: 8) {
-            Text(entry.title).fontWeight(.medium)
-            Text(entry.startedAt, style: .time).font(.caption).foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            StatusPill(entry.state)
+        AntseedAdaptiveRow(alignment: .firstTextBaseline) {
+            Text(verbatim: entry.title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(entry.title)
+        } trailing: {
+            HStack(spacing: 8) {
+                Text(entry.startedAt, style: .time).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                StatusPill(entry.state)
+            }
         }
     }
 }
@@ -281,8 +444,8 @@ struct AntseedProcessRow: View {
                 } else { StatusPill(state) }
                 if role == .seller && mode.servingActive && mode.sellerPaymentsOff { StatusPill("Payments off", .off) }
                 switch state {
-                case .off: Button(verb, action: start).buttonStyle(.cloakProminent).disabled(!canStart)
-                case .starting, .on: Button("Stop") { Task { await mode.stop(role) } }
+                case .off: Button(verb, action: start).buttonStyle(.cloakProminent).disabled(!canStart).fixedSize()
+                case .starting, .on: Button("Stop") { Task { await mode.stop(role) } }.fixedSize()
                 case .stopping, .outside, .failed: EmptyView()
                 }
             }.controlSize(.small)
@@ -290,21 +453,26 @@ struct AntseedProcessRow: View {
         if case .failed(let failure) = state {
             if mode.owns(role) {
                 AntseedFailureRow(failure: failure, action: "Retry Stop") { Task { await mode.stop(role) } }
-            } else { AntseedFailureRow(failure: failure, action: verb + " Again", retry: start).disabled(!canStart) }
+            } else { AntseedFailureRow(failure: failure, action: verb + " Again", actionDisabled: !canStart, retry: start) }
         }
     }
 }
 
 struct AntseedFailureRow: View {
-    let failure: AntseedFailure; var action = "Try Again"; let retry: () -> Void
+    let failure: AntseedFailure; var action = "Try Again"; var actionDisabled = false; let retry: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            let button = Button(action, action: retry).controlSize(.small)
+            let button = Button(action, action: retry).controlSize(.small).fixedSize().disabled(actionDisabled)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { StatusPill(failure.words, .blocked); Spacer(minLength: 8); button }
-                HStack(spacing: 8) { Text(failure.words).fixedSize(horizontal: false, vertical: true); button }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: failure.words).fontWeight(.medium).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    button
+                }
             }
-            if let detail = failure.detail { Text(detail).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            if let detail = failure.detail {
+                Text(verbatim: detail).font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -316,8 +484,14 @@ struct AntseedLog: View {
         if !lines.isEmpty {
             DisclosureHeader(title: "Log", isExpanded: $open, secondaryTitle: true) { CopyButton("Copy Log", text: lines.joined(separator: "\n")) }
             if open {
-                ScrollView { Text(lines.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                    .frame(maxHeight: 180).padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                ScrollView {
+                    Text(verbatim: lines.joined(separator: "\n"))
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.visible).frame(maxHeight: 180)
+                .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
@@ -328,7 +502,12 @@ struct AntseedBullets: View {
     init(_ lines: [String]) { self.lines = lines }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(lines, id: \.self) { line in HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(line).fixedSize(horizontal: false, vertical: true) } }
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("•")
+                    Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }.font(.caption).foregroundStyle(.secondary)
     }
 }

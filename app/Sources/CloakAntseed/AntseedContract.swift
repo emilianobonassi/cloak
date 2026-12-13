@@ -9,21 +9,42 @@ public struct AntseedMarket: Decodable, Equatable, Sendable {
     public struct Totals: Decodable, Equatable, Sendable { public var activePeers, activeOfferings, uniqueServices, sellerCount: Int }
 
     public struct Seller: Decodable, Identifiable, Hashable, Sendable {
+        public struct Trust: Decodable, Hashable, Sendable {
+            public struct Verification: Decodable, Hashable, Sendable { public var sameCount, diffCount: Int? }
+            public struct Identity: Decodable, Hashable, Sendable { public var kind, claim: String? }
+            public var score, poolStakeAnts, usageLastEpochUsdcMicros: Double?
+            public var washFlagged: Bool?; public var agentId, fetchedAt: Int?
+            public var verification: Verification?; public var identity: Identity?
+        }
         public var address, peerId, name: String; public var onChainReputationScore: Double?; public var offeringCount, maxConcurrency, currentLoad: Int
+        public var onChainChannelCount: Int?; public var region: String?; public var trust: Trust?
         public var id: String { address }
     }
 
     public struct Offering: Decodable, Identifiable, Hashable, Sendable {
+        public struct Key: Hashable, Sendable {
+            public let id, seller, peer, provider, service: String
+            public init(id: String, seller: String, peer: String, provider: String, service: String) {
+                self.id = id; self.seller = seller; self.peer = peer; self.provider = provider; self.service = service
+            }
+        }
+        public struct UnitPrice: Decodable, Hashable, Sendable { public var minUsd, maxUsd: Double? }
         public var id, sellerAddress, peerId, sellerName, provider, service: String; public var serviceDisplayName: String?
         public var sellerOnChainReputationScore: Double?; public var categories, protocols: [String]
         public var inputUsdPerMillion, outputUsdPerMillion: Double; public var cachedInputUsdPerMillion: Double?
         public var hasPricedUnits: Bool; public var maxConcurrency, currentLoad, lastSeenAtMs: Int
-        public var isFree: Bool { inputUsdPerMillion == 0 && outputUsdPerMillion == 0 && !hasPricedUnits }
-        public var route: String { "\(peerId)@\(service)" }
-        fileprivate var order: (Int, Double, Double, String) { (hasPricedUnits ? 1 : 0, inputUsdPerMillion + outputUsdPerMillion, -(sellerOnChainReputationScore ?? -.infinity), id) }
+        public var region: String?; public var sellerOnChainChannelCount: Int?; public var unitPrices: [String: UnitPrice]?
+        public var key: Key { Key(id: id, seller: sellerAddress, peer: peerId, provider: provider, service: service) }
+        public var isFree: Bool { inputUsdPerMillion == 0 && outputUsdPerMillion == 0 && (cachedInputUsdPerMillion ?? 0) == 0 && !hasPricedUnits }
+        public var route: String { peerId.isEmpty ? service : "\(peerId)@\(service)" }
+        fileprivate var order: (Int, Double, Double, String) {
+            let sum = inputUsdPerMillion + outputUsdPerMillion
+            let rep = sellerOnChainReputationScore.flatMap { $0.isFinite ? $0 : nil }
+            return (hasPricedUnits ? 1 : 0, sum.isFinite ? sum : .infinity, -(rep ?? -.infinity), id)
+        }
     }
 
-    public var status: String; public var updatedAt: Int; public var totals: Totals; public var sellers: [Seller]; public var offerings: [Offering]
+    public var status: String; public var source: String?; public var updatedAt: Int; public var totals: Totals; public var sellers: [Seller]; public var offerings: [Offering]
 
     public func offerings(matching query: String, freeOnly: Bool, limit: Int) -> [Offering] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -169,4 +190,39 @@ public struct AntseedDeposits: Decodable, Equatable, Sendable {
     public struct Status: Decodable, Equatable, Sendable { public var usdcBalance: String?; public var lastEvent: Event? }
     public struct Event: Decodable, Equatable, Sendable { public var phase, amountBaseUnits, error: String? }
     public var watcher: Bool?; public var reason: String?; public var status: Status?
+}
+
+public extension Antseed {
+    /// Exact sign check for unsigned integer base-unit strings (e.g. 18-decimal wei). `nil` if missing or non-numeric.
+    static func hasPositiveUnits(_ base: String?) -> Bool? {
+        guard let raw = base?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              raw.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else { return nil }
+        return raw.utf8.contains { (0x31...0x39).contains($0) }
+    }
+
+    /// Exact sign check for decimal strings (e.g. USDC). `nil` if missing or unparseable.
+    static func hasPositiveDecimal(_ text: String?) -> Bool? {
+        guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let dec = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")), !dec.isNaN else { return nil }
+        return dec > 0
+    }
+
+    /// Exact comparison of two decimal strings without Double rounding drift.
+    static func compareDecimal(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+        let posix = Locale(identifier: "en_US_POSIX")
+        guard let a = Decimal(string: lhs.trimmingCharacters(in: .whitespacesAndNewlines), locale: posix),
+              let b = Decimal(string: rhs.trimmingCharacters(in: .whitespacesAndNewlines), locale: posix),
+              !a.isNaN, !b.isNaN else { return nil }
+        if a < b { return .orderedAscending }
+        if a > b { return .orderedDescending }
+        return .orderedSame
+    }
+
+    /// Rejects 1970 epoch placeholders (< 2000-01-01) and bogus future timestamps (> 5 min ahead).
+    static func saneEpochDate(ms: Int, now: Date = .now) -> Date? {
+        guard ms >= 946_684_800_000 else { return nil }
+        let date = Date(timeIntervalSince1970: Double(ms) / 1_000)
+        guard date.timeIntervalSince(now) <= 300 else { return nil }
+        return date
+    }
 }

@@ -157,8 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mode = AntseedMode(parts: .live(
             searchDirectories: LocalToolDetector.defaultSearchDirectories(),
             authorize: { reason in do { try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true); return true } catch { return false } },
-            allowsCloud: { AppSettings.standard.securityProfile.allowsCloudIntegrations },
-            allowsServing: { AppSettings.standard.securityProfile.allowsNetworkServing },
+            allowsCloud: { !AppSettings.standard.offlineSessionEnforced && AppSettings.standard.securityProfile.allowsCloudIntegrations },
+            allowsServing: { !AppSettings.standard.offlineSessionEnforced && AppSettings.standard.securityProfile.allowsNetworkServing },
+            requireTor: { AppSettings.standard.tokenTor },
+            torSocket: { Launch.supervisor.torSocket },
             localModels: {
                 await LocalServerDiscovery.discover().filter { $0.server != .darkbloomLocal }.map {
                     AntseedLocalModel(server: $0.server.rawValue, baseURL: $0.baseURL.absoluteString, model: $0.modelID)
@@ -166,7 +168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             openURL: { NSWorkspace.shared.open($0) },
             loadProcesses: { UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([String: AntseedProcess].self, from: $0) } ?? [:] },
-            saveProcesses: { UserDefaults.standard.set(try? JSONEncoder().encode($0), forKey: key) }
+            saveProcesses: {
+                if $0.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+                else { UserDefaults.standard.set(try? JSONEncoder().encode($0), forKey: key) }
+            }
         ), colonyDefaults: .standard)
         madeAntseedMode = mode
         return mode
