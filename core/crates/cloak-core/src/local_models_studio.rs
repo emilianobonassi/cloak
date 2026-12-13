@@ -447,7 +447,7 @@ fn infer_quant_label(filename: &str) -> String { let upper = filename.to_ascii_u
 fn build_hf_client() -> Result<reqwest::Client, StudioError> { reqwest::Client::builder().connect_timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS)).user_agent("RegentsCloak/0.9").build().map_err(|e| StudioError::Network(e.to_string())) }
 struct HfRepoMeta { repo_id: String, base: String, browser_url: String, client: reqwest::Client, api: HfApiModelResponse, commit_sha: String, gated: bool, license: Option<String> }
-enum HfMetaFetch { Ready(HfRepoMeta), Gated { repo_id: String, browser_url: String } }
+enum HfMetaFetch { Ready(Box<HfRepoMeta>), Gated { repo_id: String, browser_url: String } }
 async fn fetch_hf_model_metadata(repo_ref: &str, config: &HfInspectConfig, label: &str) -> Result<HfMetaFetch, StudioError> {
     check_provisioning_allowed(config.security_profile, config.offline_session_enforced, label).map_err(StudioError::PolicyBlocked)?;
     let repo_id = normalize_hf_repo_id(repo_ref)?; let base = config.base_url.trim_end_matches('/').to_string(); let browser_url = format!("https://huggingface.co/{repo_id}");
@@ -462,11 +462,11 @@ async fn fetch_hf_model_metadata(repo_ref: &str, config: &HfInspectConfig, label
     let gated = match &api.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
     let license = api.card_data.as_ref().and_then(|c| c.get("license")).and_then(|v| v.as_str()).map(str::to_string)
         .or_else(|| api.tags.iter().find_map(|t| t.strip_prefix("license:").map(str::to_string)));
-    Ok(HfMetaFetch::Ready(HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license }))
+    Ok(HfMetaFetch::Ready(Box::new(HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license })))
 }
 pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, config: &HfInspectConfig,) -> Result<HfRepoInspection, StudioError> {
     let HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license } = match fetch_hf_model_metadata(repo_ref, config, "Hugging Face repository inspection").await? {
-        HfMetaFetch::Ready(m) => m,
+        HfMetaFetch::Ready(m) => *m,
         HfMetaFetch::Gated { repo_id, browser_url } => return Ok(HfRepoInspection {
             repo_id, commit_sha: String::new(), browser_url, gated: true, gated_notice: Some(HF_GATED_NOTICE.into()), license: None,
             candidates: Vec::new(), selected_candidate_id: None, selected_artifact: None, inspect_stats: None,
@@ -681,7 +681,7 @@ async fn fetch_bounded_small_file(client: &reqwest::Client, url: &str, bearer_to
 /// never downloading safetensors weights during inspection.
 pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> Result<HfMlxInspection, StudioError> {
     let HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license } = match fetch_hf_model_metadata(repo_ref, config, "Hugging Face MLX repository inspection").await? {
-        HfMetaFetch::Ready(m) => m,
+        HfMetaFetch::Ready(m) => *m,
         HfMetaFetch::Gated { repo_id, browser_url } => return Ok(HfMlxInspection {
             repo_id, commit_sha: String::new(), browser_url, gated: true, gated_notice: Some(HF_GATED_NOTICE.into()), license: None,
             mlx_metadata: None, artifact: None, download_specs: Vec::new(), missing_indexed_shards: Vec::new(),
