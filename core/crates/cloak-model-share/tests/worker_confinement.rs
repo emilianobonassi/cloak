@@ -251,6 +251,7 @@ async fn confined_seeder_and_downloader_transfer_exact_bytes() {
         download_limit_bps: None,
         seed_listen_addr: None,
         allow_loopback_peers_for_test,
+        only_files: None,
     };
 
     // Seeder in the production shape: kernel-assigned listen port, no loopback allowance.

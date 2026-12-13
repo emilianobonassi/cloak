@@ -29,6 +29,14 @@ use crate::contracts::{
 };
 
 pub const DEFAULT_OPENFACE_MIRROR: &str = "https://openface.co";
+pub const OPENFACE_TOR_ONION_HOST: &str = "khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion";
+pub const OPENFACE_TOR_ONION_MIRROR: &str = "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion";
+pub const OPENFACE_HTTPS_MIRRORS: &[&str] = &[
+    "https://openface.co",
+    "https://us.mirror.openface.co",
+    "https://nl.mirror.openface.co",
+    "https://se.mirror.openface.co",
+];
 pub const OPENFACE_SCHEMA_VERSION: &str = "openface.manifest.v1";
 pub const OPENFACE_DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.openface.co:6969/announce",
@@ -332,17 +340,43 @@ pub struct OpenFaceVerifiedPackage {
     pub binding: TransportBindingV1,
     pub rights: RedistributionRightsDecision,
     pub compat_manifest: ModelTorrentCompatManifest,
+    /// Optional 0-based `librqbit` file indices when selective `--include` quant filtering is active.
+    pub selected_file_indices: Option<Vec<usize>>,
 }
 
-/// Validates that an OpenFace mirror URL uses `https://` (or loopback `http://127.0.0.1` / `localhost` for local mirrors/tests).
-pub fn validate_openface_mirror_url(raw: Option<&str>) -> Result<String, OpenFaceError> {
+/// Validates a Tor v3 onion hostname (exact 56-character lowercase RFC 4648 base32 label + `.onion`).
+pub fn is_valid_tor_v3_onion_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let Some(label) = lower.strip_suffix(".onion") else {
+        return false;
+    };
+    label.len() == 56 && label.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+}
+
+/// Returns true if `raw` parses as a URL whose host is a valid Tor v3 `.onion` address.
+pub fn mirror_url_is_tor_onion(raw: Option<&str>) -> bool {
+    raw.and_then(|s| Url::parse(s.trim()).ok())
+        .and_then(|u| u.host_str().map(is_valid_tor_v3_onion_host))
+        .unwrap_or(false)
+}
+
+/// Validates an OpenFace mirror URL. Clearnet calls permit `https://` and loopback `http://`;
+/// `http://<56-char-v3>.onion` is permitted ONLY when `tor_routed == true` (fail-closed otherwise).
+pub fn validate_openface_mirror_url_with_tor(raw: Option<&str>, tor_routed: bool) -> Result<String, OpenFaceError> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_OPENFACE_MIRROR);
     let parsed = Url::parse(trimmed).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
     let host = parsed.host_str().ok_or_else(|| OpenFaceError::InvalidMirror("missing host".into()))?;
     let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    let is_v3_onion = is_valid_tor_v3_onion_host(host);
     match parsed.scheme() {
-        "https" => {}
+        "https" if !is_v3_onion => {}
         "http" if is_loopback => {}
+        "http" if is_v3_onion && tor_routed => {}
+        "http" if is_v3_onion => {
+            return Err(OpenFaceError::InvalidMirror(
+                "Tor .onion mirrors require Cloak Tor routing (socks5h://) with zero clearnet fallback.".into(),
+            ));
+        }
         other => return Err(OpenFaceError::InvalidMirror(format!("mirror must use https:// (got '{other}://')"))),
     }
     if parsed.username() != "" || parsed.password().is_some() {
@@ -352,6 +386,11 @@ pub fn validate_openface_mirror_url(raw: Option<&str>) -> Result<String, OpenFac
         return Err(OpenFaceError::InvalidMirror("Use the mirror base URL without a query or fragment.".into()));
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Validates that an OpenFace mirror URL uses `https://` (or loopback `http://127.0.0.1` / `localhost` for local mirrors/tests).
+pub fn validate_openface_mirror_url(raw: Option<&str>) -> Result<String, OpenFaceError> {
+    validate_openface_mirror_url_with_tor(raw, false)
 }
 
 /// Applies the escaping Go `json.Marshal` adds over serde_json output (`<`, `>`, `&`, U+2028 and
@@ -541,16 +580,24 @@ pub fn has_invalid_attestation(manifest: &OpenFaceManifest) -> bool {
     manifest.attestations.iter().any(|att| !verify_openface_attestation_with_digest(att, &digest))
 }
 
-/// Witness keys approved for `mirror_url`: the pinned upstream keys when it is the official
-/// `https://` gateway (`openface.co` or a subdomain, upstream `IsOfficialGatewayURL`), else none.
-pub fn approved_openface_witness_keys(mirror_url: &str) -> &'static [&'static str] {
+/// Witness keys approved for `mirror_url`: pins official OpenFace Ed25519 keys for `https://*.openface.co`
+/// and for the official EU Tor v3 `.onion` host ONLY when routed through Cloak Tor (`tor_routed == true`).
+pub fn approved_openface_witness_keys_for_transport(mirror_url: &str, tor_routed: bool) -> &'static [&'static str] {
     let official = Url::parse(mirror_url.trim()).is_ok_and(|u| {
-        u.scheme() == "https" && u.host_str().is_some_and(|host| {
-            let host = host.to_ascii_lowercase();
-            host == "openface.co" || host.ends_with(".openface.co")
-        })
+        let Some(host) = u.host_str() else {
+            return false;
+        };
+        let host = host.to_ascii_lowercase();
+        let https_official = u.scheme() == "https" && (host == "openface.co" || host.ends_with(".openface.co"));
+        let onion_official = tor_routed && u.scheme() == "http" && host == OPENFACE_TOR_ONION_HOST;
+        https_official || onion_official
     });
     if official { OFFICIAL_OPENFACE_WITNESS_KEYS } else { &[] }
+}
+
+/// Witness keys approved for `mirror_url` on clearnet HTTPS (`openface.co` or a subdomain).
+pub fn approved_openface_witness_keys(mirror_url: &str) -> &'static [&'static str] {
+    approved_openface_witness_keys_for_transport(mirror_url, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -579,8 +626,16 @@ pub fn count_openface_witnesses(manifest: &OpenFaceManifest, approved_keys: &[&s
 }
 
 pub fn audit_openface_entry(mirror_url: &str, entry: &OpenFaceCatalogEntry) -> OpenFaceAuditedItem {
+    audit_openface_entry_for_transport(mirror_url, entry, false)
+}
+
+pub fn audit_openface_entry_for_transport(
+    mirror_url: &str,
+    entry: &OpenFaceCatalogEntry,
+    tor_routed: bool,
+) -> OpenFaceAuditedItem {
     let m = &entry.manifest;
-    let approved = approved_openface_witness_keys(mirror_url);
+    let approved = approved_openface_witness_keys_for_transport(mirror_url, tor_routed);
     let witnesses = count_openface_witnesses(m, approved);
     let approved_set: BTreeSet<[u8; 32]> = approved.iter().filter_map(|k| parse_canonical_ed25519_pubkey(k)).collect();
     let mut seen_labels = BTreeSet::new();
@@ -673,7 +728,7 @@ impl OpenFaceManifest {
 }
 
 impl OpenFaceSelection {
-    fn fingerprint(&self) -> String {
+    fn fingerprint_for_transport(&self, tor_routed: bool) -> String {
         // A selection identifies a choice, never permission to transfer or a trust decision.
         let mut hash = Sha256::new();
         hash.update(b"openface-snapshot/v1\0");
@@ -681,15 +736,17 @@ impl OpenFaceSelection {
         hash.update([u8::from(self.archive_only)]);
         hash.update(self.mirror_url.as_bytes());
         hash.update([0]);
-        for key in approved_openface_witness_keys(&self.mirror_url) { hash.update(key); }
+        for key in approved_openface_witness_keys_for_transport(&self.mirror_url, tor_routed) {
+            hash.update(key);
+        }
         hash.update(self.manifest_sha256.as_bytes());
         hex::encode(hash.finalize())
     }
 
-    fn lookup_url(&self) -> Result<Url, OpenFaceError> {
-        let mirror = validate_openface_mirror_url(Some(&self.mirror_url))?;
+    fn lookup_url_for_transport(&self, tor_routed: bool) -> Result<Url, OpenFaceError> {
+        let mirror = validate_openface_mirror_url_with_tor(Some(&self.mirror_url), tor_routed)?;
         let mut parts = self.repo_id.split('/');
-        if self.mirror_url != mirror || self.id != self.fingerprint()
+        if self.mirror_url != mirror || self.id != self.fingerprint_for_transport(tor_routed)
             || !matches!(self.repo_type.as_str(), "model" | "dataset")
             || !matches!((parts.next(), parts.next(), parts.next()), (Some(org), Some(repo), None)
                 if !org.is_empty() && !repo.is_empty())
@@ -705,10 +762,15 @@ impl OpenFaceSelection {
     }
 }
 
-fn download_issue(entry: &OpenFaceCatalogEntry, selection: &OpenFaceSelection, count: Option<usize>) -> Option<&'static str> {
+fn download_issue(
+    entry: &OpenFaceCatalogEntry,
+    selection: &OpenFaceSelection,
+    count: Option<usize>,
+    tor_routed: bool,
+) -> Option<&'static str> {
     let m = &entry.manifest;
     let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if m.schema_version != OPENFACE_SCHEMA_VERSION || selection.lookup_url().is_err() {
+    if m.schema_version != OPENFACE_SCHEMA_VERSION || selection.lookup_url_for_transport(tor_routed).is_err() {
         return Some("Choose a supported OpenFace model or dataset.");
     }
     if !hex(&m.revision, 40) { return Some("Choose a listing with a full 40-character commit ID."); }
@@ -734,11 +796,11 @@ fn download_issue(entry: &OpenFaceCatalogEntry, selection: &OpenFaceSelection, c
     None
 }
 
-struct Listing<'a> {
-    entry: OpenFaceCatalogEntry,
-    selection: OpenFaceSelection,
-    download_issue: Option<&'static str>,
-    manifest: &'a RawValue,
+pub(crate) struct Listing<'a> {
+    pub(crate) entry: OpenFaceCatalogEntry,
+    pub(crate) selection: OpenFaceSelection,
+    pub(crate) download_issue: Option<&'static str>,
+    pub(crate) manifest: &'a RawValue,
 }
 
 /// Stored next to the torrent, outside the files made available to a runtime.
@@ -751,7 +813,11 @@ pub struct OpenFaceSourceRecord {
 
 /// Preserve the original manifest bytes. A slim or incomplete file list can still
 /// be displayed, but cannot supply a signature, file preview or download.
-fn read_listing<'a>(mirror: &str, raw: &'a [u8]) -> Result<Listing<'a>, OpenFaceError> {
+pub(crate) fn read_listing_for_transport<'a>(
+    mirror: &str,
+    raw: &'a [u8],
+    tor_routed: bool,
+) -> Result<Listing<'a>, OpenFaceError> {
     #[derive(Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)] manifest: &'a RawValue,
@@ -769,26 +835,117 @@ fn read_listing<'a>(mirror: &str, raw: &'a [u8]) -> Result<Listing<'a>, OpenFace
         signed_payload_sha256: hex::encode(canonical_openface_manifest_digest(m)?),
         archive_only: true, trust_policy_version: "openface-witness-v2".into(),
     };
-    selection.id = selection.fingerprint();
-    let issue = download_issue(&entry, &selection, envelope.file_count);
+    selection.id = selection.fingerprint_for_transport(tor_routed);
+    let issue = download_issue(&entry, &selection, envelope.file_count, tor_routed);
     if m.files.is_empty() { entry.manifest.attestations.clear(); }
     Ok(Listing { entry, selection, download_issue: issue, manifest: envelope.manifest })
 }
 
-const MAX_OPENFACE_JSON_BYTES: usize = 8 * 1024 * 1024;
-const MAX_OPENFACE_TORRENT_BYTES: usize = crate::bencode::MAX_METAINFO_BYTES;
+pub(crate) const MAX_OPENFACE_JSON_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_OPENFACE_TORRENT_BYTES: usize = crate::bencode::MAX_METAINFO_BYTES;
 
-fn http_client() -> Result<reqwest::Client, OpenFaceError> {
-    // Disallow automatic HTTP redirects to prevent custom-mirror SSRF into localhost/LAN (`SM-14`).
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("RegentsCloak-OpenFace/0.10")
-        .build()
-        .map_err(|e| OpenFaceError::Network(e.to_string()))
+/// Enforces Cloak's control-plane privacy split:
+/// - `OfflineSession` blocks all network requests (local snapshot search remains usable).
+/// - Tor-routed control-plane catalog/snapshot queries are allowed under `AnonCloud`, `LocalOnly`,
+///   and `PrivateCloud` (strictly via Cloak's `TorSocksResolver` `socks5h://`, zero clearnet fallback).
+/// - Clearnet HTTPS catalog queries follow `ModelTransferSource::HttpsProvisioning` (blocked in `AnonCloud`).
+pub(crate) fn check_control_plane_policy(
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+    via_tor: bool,
+    label: &str,
+) -> Result<(), OpenFaceError> {
+    if offline_session_enforced {
+        return Err(OpenFaceError::PolicyDenied(format!(
+            "{label} is blocked while Strict Offline Session is enabled."
+        )));
+    }
+    if via_tor {
+        return Ok(());
+    }
+    check_model_transfer_allowed(profile, offline_session_enforced, ModelTransferSource::HttpsProvisioning, label)
+        .map_err(OpenFaceError::PolicyDenied)
 }
 
-async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, OpenFaceError> {
+/// Owns a control-plane `reqwest::Client` alongside its `TorSocksResolver` so any
+/// macOS/Linux loopback-to-Unix `UnixTorBridge` stays alive for the lifetime of the requests.
+pub(crate) struct ControlPlaneClient {
+    client: reqwest::Client,
+    _tor_resolver: Option<cloak_core::taskmarket_tempo::TorSocksResolver>,
+}
+
+impl std::ops::Deref for ControlPlaneClient {
+    type Target = reqwest::Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+/// Builds a no-redirect HTTP client for catalog/snapshot control-plane requests, reusing Cloak's
+/// `TorSocksResolver` (`socks5h://` + macOS/Linux Unix domain socket bridge) when `via_tor == true`.
+pub(crate) fn build_control_plane_client(
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
+    timeout: Duration,
+) -> Result<ControlPlaneClient, OpenFaceError> {
+    let resolver = cloak_core::taskmarket_tempo::TorSocksResolver::new(tor_socks_proxy.map(str::to_owned));
+    let client = resolver.build_http_client(
+        via_tor,
+        timeout,
+        Some("RegentsCloak-Swarm/0.10"),
+        "Cloak Tor is not running. Start Tor before querying .onion or Tor-routed catalog mirrors.",
+        OpenFaceError::PolicyDenied,
+        OpenFaceError::Network,
+    )?;
+    Ok(ControlPlaneClient {
+        client,
+        _tor_resolver: via_tor.then_some(resolver),
+    })
+}
+
+pub(crate) fn mirror_candidates(primary: &str, via_tor: bool) -> Vec<String> {
+    let norm = primary.trim_end_matches('/').to_string();
+    if via_tor || !norm.eq_ignore_ascii_case(DEFAULT_OPENFACE_MIRROR) {
+        return vec![norm];
+    }
+    OPENFACE_HTTPS_MIRRORS.iter().map(|m| (*m).to_string()).collect()
+}
+
+/// Sends a GET request across candidate mirrors in order, failing over on transport errors, 5xx, or 429.
+pub(crate) async fn get_with_mirror_failover(
+    client: &reqwest::Client,
+    candidates: &[String],
+    path_and_query: &str,
+    headers: &[(&str, &str)],
+) -> Result<(reqwest::Response, String), OpenFaceError> {
+    let mut last_err = None;
+    for (idx, base) in candidates.iter().enumerate() {
+        let url = format!("{}{}", base.trim_end_matches('/'), path_and_query);
+        let mut req = client.get(&url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let st = resp.status();
+                let retryable = st.is_server_error() || st == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                if !retryable || idx + 1 == candidates.len() {
+                    return Ok((resp, base.clone()));
+                }
+                last_err = Some(format!("mirror {base} returned HTTP {st}"));
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+    Err(OpenFaceError::Network(
+        last_err.unwrap_or_else(|| "no OpenFace mirror reachable".into()),
+    ))
+}
+
+pub(crate) async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, OpenFaceError> {
     if let Some(len) = resp.content_length() && len > max_bytes as u64 {
         return Err(OpenFaceError::InvalidPayload(format!("response exceeded {max_bytes}-byte cap")));
     }
@@ -802,25 +959,119 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
     Ok(buf)
 }
 
-/// Searches and locally audits an OpenFace catalog mirror (policy-gated under `HttpsOrigin`).
-pub async fn fetch_openface_browse(
+/// Case-insensitive glob matcher supporting `*` and `?` for selective quant `--include` patterns.
+pub fn match_glob_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    if p.is_empty() {
+        return false;
+    }
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn is_required_companion_or_notice(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base == "license"
+        || base.starts_with("license.")
+        || base == "notice"
+        || base.starts_with("notice.")
+        || base == "readme.md"
+        || base.ends_with(".json")
+        || base.ends_with(".txt")
+        || base == "tokenizer.model"
+        || base.ends_with(".tiktoken")
+        || base.starts_with("mmproj") && base.ends_with(".gguf")
+}
+
+/// Selects a complete runnable file subset for selective quant `--include` patterns, always
+/// retaining companion config/tokenizer/mmproj and required `LICENSE`/`NOTICE` files.
+pub fn select_files_for_include_patterns(
+    paths: &[String],
+    include_patterns: &[String],
+) -> Result<BTreeSet<String>, OpenFaceError> {
+    let patterns: Vec<&str> = include_patterns
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if patterns.is_empty() {
+        return Ok(paths.iter().cloned().collect());
+    }
+    let mut matched = BTreeSet::new();
+    for path in paths {
+        let base = path.rsplit('/').next().unwrap_or(path.as_str());
+        if patterns.iter().any(|pat| match_glob_ci(pat, path) || match_glob_ci(pat, base)) {
+            matched.insert(path.clone());
+        }
+    }
+    if matched.is_empty() {
+        return Err(OpenFaceError::InvalidPayload(format!(
+            "No files matched selective quant filter ({})",
+            patterns.join(", ")
+        )));
+    }
+    for path in paths {
+        if is_required_companion_or_notice(path) {
+            matched.insert(path.clone());
+        }
+    }
+    Ok(matched)
+}
+
+/// Searches and locally audits an OpenFace catalog mirror (supports multi-mirror failover and
+/// fail-closed Tor `.onion` control-plane routing).
+pub async fn fetch_openface_browse_with_options(
     query: &OpenFaceBrowseQuery,
     profile: SecurityProfile,
     offline_session_enforced: bool,
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
 ) -> Result<OpenFaceBrowseResponse, OpenFaceError> {
-    check_model_transfer_allowed(profile, offline_session_enforced, ModelTransferSource::HttpsProvisioning, "OpenFace catalog & package access")
-        .map_err(OpenFaceError::PolicyDenied)?;
-    let mirror = validate_openface_mirror_url(query.mirror_url.as_deref())?;
-    let client = http_client()?;
+    let requested_onion = query
+        .mirror_url
+        .as_deref()
+        .and_then(|raw| Url::parse(raw.trim()).ok())
+        .and_then(|u| u.host_str().map(is_valid_tor_v3_onion_host))
+        .unwrap_or(false);
+    let tor_routed = via_tor || requested_onion;
+    check_control_plane_policy(profile, offline_session_enforced, tor_routed, "OpenFace catalog & package access")?;
+    let mirror = validate_openface_mirror_url_with_tor(query.mirror_url.as_deref(), tor_routed)?;
+    let client = build_control_plane_client(tor_socks_proxy, tor_routed, Duration::from_secs(if tor_routed { 40 } else { 20 }))?;
+    let candidates = mirror_candidates(&mirror, tor_routed);
 
-    let stats: Option<OpenFaceStats> = match client.get(format!("{mirror}/api/v1/stats")).send().await {
-        Ok(r) if r.status().is_success() => read_bounded_bytes(r, 1024 * 1024).await.ok().and_then(|b| serde_json::from_slice(&b).ok()),
+    let stats: Option<OpenFaceStats> = match get_with_mirror_failover(&client, &candidates, "/api/v1/stats", &[]).await {
+        Ok((r, _)) if r.status().is_success() => read_bounded_bytes(r, 1024 * 1024)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok()),
         _ => None,
     };
 
-    let mut url = Url::parse(&format!("{mirror}/api/v1/repos")).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
+    let mut path_url = Url::parse("https://placeholder.invalid/api/v1/repos").expect("constant URL");
     {
-        let mut qp = url.query_pairs_mut();
+        let mut qp = path_url.query_pairs_mut();
         qp.append_pair("verified", "true");
         let rtype = query.repo_type.as_deref().unwrap_or("model");
         if !rtype.is_empty() && rtype != "all" { qp.append_pair("type", rtype); }
@@ -832,19 +1083,23 @@ pub async fn fetch_openface_browse(
         qp.append_pair("limit", &lim.to_string());
         if let Some(off) = query.offset { qp.append_pair("offset", &off.to_string()); }
     }
+    let path_and_query = match path_url.query() {
+        Some(q) => format!("/api/v1/repos?{q}"),
+        None => "/api/v1/repos".into(),
+    };
 
-    let resp = client.get(url).send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
+    let (resp, winner) = get_with_mirror_failover(&client, &candidates, &path_and_query, &[]).await?;
     if !resp.status().is_success() {
-        return Err(OpenFaceError::Network(format!("mirror returned HTTP {}", resp.status())));
+        return Err(OpenFaceError::Network(format!("mirror {winner} returned HTTP {}", resp.status())));
     }
     let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
     let page: OpenFaceSearchPage = serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in page.items {
-        let Listing { entry, selection, download_issue, .. } = read_listing(&mirror, raw.get().as_bytes())?;
+        let Listing { entry, selection, download_issue, .. } = read_listing_for_transport(&winner, raw.get().as_bytes(), tor_routed)?;
         if !seen.insert(selection.id.clone()) || query.max_size_bytes.is_some_and(|limit| entry.manifest.total_size_bytes > limit) { continue; }
-        let item = audit_openface_entry(&mirror, &entry);
+        let item = audit_openface_entry_for_transport(&winner, &entry, tor_routed);
         if query.safe_only && (!item.pickle_warning_files.is_empty() || entry.manifest.security.has_pickle_files || item.has_python_code) { continue; }
         let files = if download_issue.is_some() { Vec::new() } else {
             entry.manifest.files.iter().map(|f| {
@@ -855,12 +1110,66 @@ pub async fn fetch_openface_browse(
         items.push(OpenFaceBrowseRow { item, selection, files, download_issue: download_issue.map(str::to_owned) });
     }
     Ok(OpenFaceBrowseResponse {
-        mirror_url: mirror,
+        mirror_url: winner,
         stats,
         total: page.total,
         items,
-        note: "Cloak checks each file against the listing’s SHA-256. Downloading an archive does not enable it for chat or sharing.".into(),
+        note: if tor_routed {
+            "Catalog fetched via Cloak Tor (socks5h://). Weight downloads still require explicit mode allowance and SHA-256 verification.".into()
+        } else {
+            "Cloak checks each file against the listing’s SHA-256. Downloading an archive does not enable it for chat or sharing.".into()
+        },
     })
+}
+
+/// Searches and locally audits an OpenFace catalog mirror (policy-gated under `HttpsOrigin`).
+pub async fn fetch_openface_browse(
+    query: &OpenFaceBrowseQuery,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+) -> Result<OpenFaceBrowseResponse, OpenFaceError> {
+    fetch_openface_browse_with_options(query, profile, offline_session_enforced, None, false).await
+}
+
+/// Fetches an OpenFace repo manifest + its canonical hybrid `.torrent`, verifies parity locally,
+/// optionally narrows to selective quant `--include` patterns, and translates into Cloak contracts.
+pub async fn fetch_openface_verified_package_with_options(
+    selected: &OpenFaceSelection,
+    include_patterns: &[String],
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
+) -> Result<(OpenFaceVerifiedPackage, OpenFaceSourceRecord), OpenFaceError> {
+    let requested_onion = Url::parse(selected.mirror_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(is_valid_tor_v3_onion_host))
+        .unwrap_or(false);
+    let tor_routed = via_tor || requested_onion;
+    check_control_plane_policy(profile, offline_session_enforced, tor_routed, "OpenFace catalog & package access")?;
+    let mirror = &selected.mirror_url;
+    let client = build_control_plane_client(tor_socks_proxy, tor_routed, Duration::from_secs(if tor_routed { 45 } else { 25 }))?;
+    let resp = client
+        .get(selected.lookup_url_for_transport(tor_routed)?)
+        .send()
+        .await
+        .map_err(|e| OpenFaceError::Network(e.to_string()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND { return Err(OpenFaceError::CatalogChanged); }
+    if !resp.status().is_success() {
+        return Err(OpenFaceError::Network(format!("OpenFace repo lookup failed (HTTP {})", resp.status())));
+    }
+    let entry_bytes = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
+    let Listing { entry, selection: current, download_issue: issue, manifest } =
+        read_listing_for_transport(mirror, &entry_bytes, tor_routed).map_err(|_| OpenFaceError::CatalogChanged)?;
+    if selected != &current || issue.is_some() { return Err(OpenFaceError::CatalogChanged); }
+    let turl = format!("{mirror}/api/v1/torrents/{}.torrent", selected.infohash_v2.to_ascii_lowercase());
+    let tresp = client.get(&turl).send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
+    if !tresp.status().is_success() {
+        return Err(OpenFaceError::Network(format!("OpenFace torrent download failed (HTTP {})", tresp.status())));
+    }
+    let tbytes = read_bounded_bytes(tresp, MAX_OPENFACE_TORRENT_BYTES).await?;
+    let package = build_verified_package_with_includes(mirror, entry, tbytes, include_patterns, tor_routed)?;
+    Ok((package, OpenFaceSourceRecord { selection: current, manifest: manifest.to_owned() }))
 }
 
 /// Fetches an OpenFace repo manifest + its canonical hybrid `.torrent`, verifies parity locally,
@@ -870,33 +1179,23 @@ pub async fn fetch_openface_verified_package(
     profile: SecurityProfile,
     offline_session_enforced: bool,
 ) -> Result<(OpenFaceVerifiedPackage, OpenFaceSourceRecord), OpenFaceError> {
-    check_model_transfer_allowed(profile, offline_session_enforced, ModelTransferSource::HttpsProvisioning, "OpenFace catalog & package access")
-        .map_err(OpenFaceError::PolicyDenied)?;
-    let mirror = &selected.mirror_url;
-    let client = http_client()?;
-    let resp = client.get(selected.lookup_url()?).send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND { return Err(OpenFaceError::CatalogChanged); }
-    if !resp.status().is_success() {
-        return Err(OpenFaceError::Network(format!("OpenFace repo lookup failed (HTTP {})", resp.status())));
-    }
-    let entry_bytes = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
-    let Listing { entry, selection: current, download_issue: issue, manifest } = read_listing(mirror, &entry_bytes)
-        .map_err(|_| OpenFaceError::CatalogChanged)?;
-    if selected != &current || issue.is_some() { return Err(OpenFaceError::CatalogChanged); }
-    let turl = format!("{mirror}/api/v1/torrents/{}.torrent", selected.infohash_v2.to_ascii_lowercase());
-    let tresp = client.get(&turl).send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
-    if !tresp.status().is_success() {
-        return Err(OpenFaceError::Network(format!("OpenFace torrent download failed (HTTP {})", tresp.status())));
-    }
-    let tbytes = read_bounded_bytes(tresp, MAX_OPENFACE_TORRENT_BYTES).await?;
-    let package = build_verified_package_from_parts(mirror, entry, tbytes)?;
-    Ok((package, OpenFaceSourceRecord { selection: current, manifest: manifest.to_owned() }))
+    fetch_openface_verified_package_with_options(selected, &[], profile, offline_session_enforced, None, false).await
 }
 
 pub fn build_verified_package_from_parts(
     mirror_url: &str,
     entry: OpenFaceCatalogEntry,
     torrent_bytes: Vec<u8>,
+) -> Result<OpenFaceVerifiedPackage, OpenFaceError> {
+    build_verified_package_with_includes(mirror_url, entry, torrent_bytes, &[], false)
+}
+
+pub fn build_verified_package_with_includes(
+    mirror_url: &str,
+    entry: OpenFaceCatalogEntry,
+    torrent_bytes: Vec<u8>,
+    include_patterns: &[String],
+    tor_routed: bool,
 ) -> Result<OpenFaceVerifiedPackage, OpenFaceError> {
     let parsed = parse_v1_torrent_bytes(&torrent_bytes)
         .map_err(|e| OpenFaceError::VerificationFailed(format!("invalid hybrid .torrent: {e}")))?;
@@ -912,23 +1211,37 @@ pub fn build_verified_package_from_parts(
         return Err(OpenFaceError::VerificationFailed(format!("piece_length {} != manifest {}", parsed.piece_length, m.piece_length)));
     }
 
-    // Cross-check every non-padding file in the torrent against the manifest's SHA-256 inventory.
+    // Cross-check EVERY non-padding file in the torrent against the manifest's SHA-256 inventory first.
     let manifest_map: BTreeMap<&str, &OpenFaceFileEntry> = m.files.iter().map(|f| (f.path.as_str(), f)).collect();
     let real_files = parsed.real_files();
     if real_files.len() != m.files.len() {
         return Err(OpenFaceError::VerificationFailed(format!("torrent real file count {} != manifest {}", real_files.len(), m.files.len())));
     }
-    let mut art_files = Vec::with_capacity(real_files.len());
-    let mut mappings = Vec::with_capacity(real_files.len());
-    let mut compat_files = Vec::with_capacity(real_files.len());
-    let mut required_paths = Vec::new();
-    let mut notice_paths = Vec::new();
     for tf in &real_files {
         let mf = manifest_map.get(tf.relative_path.as_str())
             .ok_or_else(|| OpenFaceError::VerificationFailed(format!("torrent file '{}' missing from OpenFace manifest", tf.relative_path)))?;
         if mf.size_bytes != tf.length {
             return Err(OpenFaceError::VerificationFailed(format!("size mismatch on '{}': torrent {} != manifest {}", tf.relative_path, tf.length, mf.size_bytes)));
         }
+    }
+
+    let all_paths: Vec<String> = real_files.iter().map(|tf| tf.relative_path.clone()).collect();
+    let selected_paths = select_files_for_include_patterns(&all_paths, include_patterns)?;
+    let is_partial = selected_paths.len() < real_files.len();
+
+    let mut art_files = Vec::with_capacity(selected_paths.len());
+    let mut mappings = Vec::with_capacity(selected_paths.len());
+    let mut compat_files = Vec::with_capacity(selected_paths.len());
+    let mut required_paths = Vec::new();
+    let mut notice_paths = Vec::new();
+    let mut selected_indices = Vec::new();
+
+    for (raw_idx, tf) in parsed.files.iter().enumerate() {
+        if tf.is_padding || !selected_paths.contains(&tf.relative_path) {
+            continue;
+        }
+        selected_indices.push(raw_idx);
+        let mf = manifest_map[tf.relative_path.as_str()];
         let lower = tf.relative_path.to_ascii_lowercase();
         let is_notice = lower == "license" || lower.starts_with("license.") || lower == "notice" || lower == "readme.md";
         if is_notice { notice_paths.push(tf.relative_path.clone()); }
@@ -957,6 +1270,17 @@ pub fn build_verified_package_from_parts(
         notice_paths.push(first.clone());
     }
 
+    let group_id = if is_partial {
+        let mut gh = Sha256::new();
+        for p in &required_paths {
+            gh.update(p.as_bytes());
+            gh.update([0]);
+        }
+        format!("openface-selected-{}", &hex::encode(gh.finalize())[..8])
+    } else {
+        "openface-snapshot".into()
+    };
+
     let artifact = ArtifactContentV1 {
         schema_version: 1,
         immutable_sources: vec![ArtifactSourcePin {
@@ -965,16 +1289,16 @@ pub fn build_verified_package_from_parts(
             revision_sha: m.revision.to_ascii_lowercase(),
         }],
         files: art_files,
-        runtime_groups: vec![RuntimeGroupSpec { id: "openface-snapshot".into(), required_paths }],
+        runtime_groups: vec![RuntimeGroupSpec { id: group_id.clone(), required_paths }],
         declared_license_and_notice_paths: notice_paths.clone(),
     };
     let artifact_id = artifact.artifact_id().map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
-    let audited = audit_openface_entry(mirror_url, &entry);
+    let audited = audit_openface_entry_for_transport(mirror_url, &entry, tor_routed);
     let trackers = if !parsed.announce_urls.is_empty() { parsed.announce_urls.clone() } else { m.trackers.clone() };
     let binding = TransportBindingV1 {
         schema_version: 1,
         artifact_id: artifact_id.clone(),
-        group_id: "openface-snapshot".into(),
+        group_id,
         metainfo_sha256: parsed.metainfo_sha256.clone(),
         metainfo_length_decimal: parsed.metainfo_length.to_string(),
         raw_info_sha256: parsed.raw_info_sha256.clone(),
@@ -1027,6 +1351,7 @@ pub fn build_verified_package_from_parts(
         binding,
         rights,
         compat_manifest,
+        selected_file_indices: is_partial.then_some(selected_indices),
     })
 }
 
@@ -1673,6 +1998,7 @@ mod tests {
             target_dir: seed_dir.path().to_path_buf(), initial_peers: vec![], approved_trackers: vec![],
             allow_dht: false, upload_limit_bps: None, download_limit_bps: None,
             seed_listen_addr: Some((Ipv4Addr::LOCALHOST, 0).into()), allow_loopback_peers_for_test: true,
+            only_files: None,
         }).await.unwrap();
         for _ in 0..80 { if seeder.stats().finished { break; } tokio::time::sleep(Duration::from_millis(50)).await; }
         let dl_dir = tempfile::tempdir().unwrap();
@@ -1681,6 +2007,7 @@ mod tests {
             target_dir: dl_dir.path().to_path_buf(), initial_peers: vec![seeder.listen_addr().unwrap()],
             approved_trackers: vec![], allow_dht: false, upload_limit_bps: None, download_limit_bps: None,
             seed_listen_addr: None, allow_loopback_peers_for_test: true,
+            only_files: None,
         }).await.unwrap();
         let stats = dl.wait_until_completed(Duration::from_secs(20)).await.unwrap();
         assert!(stats.finished && stats.uploaded_bytes == 0);

@@ -3072,17 +3072,20 @@ fn show_model_share_install(install_id: String, app: AppHandle, runtime: State<'
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn browse_openface_catalog(
     mirror_url: Option<String>,
     query: Option<String>,
     health: Option<String>,
     max_size_bytes: Option<u64>,
     safe_only: Option<bool>,
+    via_tor: Option<bool>,
+    offline_snapshot_only: Option<bool>,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<Value, AppError> {
     let cfg = runtime.door_state.config();
     let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-        mirror_url,
+        mirror_url: mirror_url.clone(),
         query: query.unwrap_or_default(),
         repo_type: Some("model".into()),
         health,
@@ -3092,28 +3095,156 @@ async fn browse_openface_catalog(
         max_size_bytes,
         safe_only: safe_only.unwrap_or(false),
     };
-    let res = cloak_model_share::openface::fetch_openface_browse(&q, cfg.security_profile(), cfg.offline_session_enforced)
+    if offline_snapshot_only.unwrap_or(false) {
+        let res = cloak_model_share::snapshot::search_local_snapshot(&runtime.data_dir, &q)
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
+        return serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()));
+    }
+    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let tor_routed = via_tor.unwrap_or(false)
+        || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
+    let res = cloak_model_share::openface::fetch_openface_browse_with_options(
+        &q,
+        cfg.security_profile(),
+        cfg.offline_session_enforced,
+        tor_proxy.as_deref(),
+        tor_routed,
+    )
+    .await
+    .map_err(|e| AppError::Runtime(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+}
+
+#[tauri::command]
+async fn sync_openface_snapshot(
+    mirror_url: Option<String>,
+    via_tor: Option<bool>,
+    force_refresh: Option<bool>,
+    offline_only: Option<bool>,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    let cfg = runtime.door_state.config();
+    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let res = cloak_model_share::snapshot::sync_openface_snapshot(
+        &runtime.data_dir,
+        mirror_url.as_deref(),
+        tor_proxy.as_deref(),
+        via_tor.unwrap_or(false),
+        force_refresh.unwrap_or(false),
+        offline_only.unwrap_or(false),
+        cfg.security_profile(),
+        cfg.offline_session_enforced,
+    )
+    .await
+    .map_err(|e| AppError::Runtime(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+}
+
+#[tauri::command]
+async fn get_pirateface_home(
+    api_base: Option<String>,
+    via_tor: Option<bool>,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    let cfg = runtime.door_state.config();
+    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let res = cloak_model_share::pirateface::fetch_pirateface_home(
+        Some(&runtime.data_dir),
+        api_base.as_deref(),
+        tor_proxy.as_deref(),
+        via_tor.unwrap_or(false),
+        cfg.security_profile(),
+        cfg.offline_session_enforced,
+    )
+    .await
+    .map_err(|e| AppError::Runtime(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+}
+
+#[tauri::command]
+async fn lookup_pirateface_repo(
+    repo_id: String,
+    quant: Option<String>,
+    api_base: Option<String>,
+    via_tor: Option<bool>,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    let cfg = runtime.door_state.config();
+    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let res = cloak_model_share::pirateface::lookup_pirateface_repo(
+        Some(&runtime.data_dir),
+        api_base.as_deref(),
+        &repo_id,
+        quant.as_deref(),
+        tor_proxy.as_deref(),
+        via_tor.unwrap_or(false),
+        cfg.security_profile(),
+        cfg.offline_session_enforced,
+    )
+    .await
+    .map_err(|e| AppError::Runtime(e.to_string()))?;
+    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn start_pirateface_download(
+    repo_id: String,
+    quant: Option<String>,
+    include_patterns: Option<Vec<String>>,
+    license_hint: Option<String>,
+    api_base: Option<String>,
+    use_p2p: bool,
+    allow_dht: Option<bool>,
+    via_tor: Option<bool>,
+    explicit_p2p_consent: bool,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    let cfg = runtime.door_state.config();
+    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let st = cloak_model_share::runtime::global_share_runtime()
+        .start_pirateface_download(
+            runtime.data_dir.clone(),
+            api_base,
+            repo_id,
+            quant,
+            include_patterns.unwrap_or_default(),
+            license_hint,
+            use_p2p,
+            allow_dht.unwrap_or(true),
+            tor_proxy,
+            via_tor.unwrap_or(false),
+            cfg.security_profile(),
+            cfg.offline_session_enforced,
+            explicit_p2p_consent,
+        )
         .await
         .map_err(|e| AppError::Runtime(e.to_string()))?;
-    serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+    serde_json::to_value(st).map_err(|e| AppError::Runtime(e.to_string()))
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn start_openface_download(
     selection: cloak_model_share::openface::OpenFaceSelection,
+    include_patterns: Option<Vec<String>>,
     use_p2p: bool,
     allow_dht: Option<bool>,
+    via_tor: Option<bool>,
     explicit_p2p_consent: bool,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<Value, AppError> {
     let cfg = runtime.door_state.config();
+    let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
     let st = cloak_model_share::runtime::global_share_runtime()
-        .start_openface_download(
+        .start_openface_download_with_options(
             runtime.data_dir.clone(),
             selection,
+            include_patterns.unwrap_or_default(),
             use_p2p,
             allow_dht.unwrap_or(true),
+            tor_proxy,
+            via_tor.unwrap_or(false),
             cfg.security_profile(),
             cfg.offline_session_enforced,
             explicit_p2p_consent,
@@ -4395,7 +4526,7 @@ pub fn run() {
             list_vault_wallets, create_local_wallet, export_cloakvault, inspect_cloakvault, import_cloakvault, get_wallet_balances, quote_chain_bridge, execute_chain_bridge, list_bridge_transfers, refresh_bridge_transfer_status,
             list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
             list_pinned_model_artifacts, pin_model_artifact, remove_pinned_model_artifact, set_active_pinned_model_artifact, inspect_local_gguf, inspect_hf_gguf_repo, search_hf_gguf_repos, run_local_model_smoke_check, install_hf_model_artifact,
-            get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, start_openface_download, start_model_share_seed, stop_model_share,
+            get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, sync_openface_snapshot, get_pirateface_home, lookup_pirateface_repo, start_pirateface_download, start_openface_download, start_model_share_seed, stop_model_share,
             get_platform_isolation_posture, run_local_model_extended_eval, compare_local_model_profiles, check_local_offline_readiness, export_model_recipe_bundle, import_model_recipe_bundle, build_owned_device_scope,
             download_gguf_model, pause_gguf_download, cancel_gguf_download, download_unfiltered_adapter, delete_gguf_model, started_commands, show_gguf_model,
             get_managed_llama_status, start_managed_llama, stop_managed_llama, get_phase3_runtime_status, start_tor_daemon, stop_tor_daemon, start_zkapi_vm, stop_zkapi_vm,

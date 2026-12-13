@@ -197,18 +197,41 @@ pub fn validate_binding_against_torrent(binding: &TransportBindingV1, artifact: 
         return Err(ContractError::TorrentMismatch("raw info dictionary SHA-256, length, or infohash_v1 mismatch".into()));
     }
     let real_files = parsed.real_files();
-    if real_files.len() != binding.torrent_to_artifact_path_mapping.len() {
-        return Err(ContractError::TorrentMismatch("torrent file count differs from transport binding mapping".into()));
+    if binding.torrent_to_artifact_path_mapping.is_empty()
+        || binding.torrent_to_artifact_path_mapping.len() > real_files.len()
+    {
+        return Err(ContractError::TorrentMismatch(
+            "torrent file count differs from transport binding mapping".into(),
+        ));
     }
     let mut sum: u64 = 0;
-    for (tf, bm) in real_files.iter().zip(&binding.torrent_to_artifact_path_mapping) {
+    let mut cursor = 0usize;
+    for bm in &binding.torrent_to_artifact_path_mapping {
         let blen = parse_uint64_decimal(&bm.length_decimal)?;
-        if tf.relative_path != bm.torrent_path || tf.length != blen {
-            return Err(ContractError::TorrentMismatch(format!("file order/path/length mismatch at '{}'", tf.relative_path)));
+        let Some(pos) = real_files[cursor..]
+            .iter()
+            .position(|tf| tf.relative_path == bm.torrent_path)
+        else {
+            return Err(ContractError::TorrentMismatch(format!(
+                "file order or path mismatch at '{}'",
+                bm.torrent_path
+            )));
+        };
+        let tf = &real_files[cursor + pos];
+        if tf.length != blen {
+            return Err(ContractError::TorrentMismatch(format!(
+                "file length mismatch at '{}'",
+                tf.relative_path
+            )));
         }
-        sum = sum.checked_add(blen).ok_or_else(|| ContractError::TorrentMismatch("total length overflow".into()))?;
+        cursor += pos + 1;
+        sum = sum
+            .checked_add(blen)
+            .ok_or_else(|| ContractError::TorrentMismatch("total length overflow".into()))?;
     }
-    if sum != parsed.total_length {
+    if sum > parsed.total_length
+        || (binding.torrent_to_artifact_path_mapping.len() == real_files.len() && sum != parsed.total_length)
+    {
         return Err(ContractError::TorrentMismatch("checked total payload length mismatch".into()));
     }
     Ok(())
@@ -226,7 +249,13 @@ pub struct AuthContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum TrustBadge { PublisherSigned, RegentsCurated, OpenFaceWitnessAttested, UnknownExternalInspectOnly }
+pub enum TrustBadge {
+    PublisherSigned,
+    RegentsCurated,
+    OpenFaceWitnessAttested,
+    CommunityCatalogSha256Verified,
+    UnknownExternalInspectOnly,
+}
 
 pub fn derive_trust_badge(ctx: &AuthContext) -> TrustBadge {
     if ctx.revoked_or_blocked || !ctx.metadata_fresh { return TrustBadge::UnknownExternalInspectOnly; }

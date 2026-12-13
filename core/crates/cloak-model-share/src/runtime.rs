@@ -2,7 +2,7 @@
 //! confined `cloak-share-worker` verified-first P2P downloads (`disable-upload`),
 //! and separately authorized read-only swarm seeding with bounded stop confirmation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::btree_map::Entry;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,9 +26,10 @@ use crate::coordinator::{
 };
 use crate::openface::{
     OPENFACE_DEFAULT_TRACKERS, OpenFaceCatalogEntry, OpenFaceError, OpenFaceManifest, OpenFaceSecurityAudit, OpenFaceSelection,
-    OpenFaceVerifiedPackage, build_verified_package_from_parts, collect_local_dir_for_packing,
-    fetch_openface_verified_package, pack_openface_hybrid_files,
+    OpenFaceSourceRecord, OpenFaceVerifiedPackage, build_verified_package_from_parts, collect_local_dir_for_packing,
+    fetch_openface_verified_package_with_options, pack_openface_hybrid_files,
 };
+use crate::pirateface::fetch_pirateface_verified_package;
 use crate::sandbox::{WorkerSandboxPosture, probe_worker_sandbox_posture};
 use crate::transport::{
     RqbitTransport, TorrentTransferStats, TransferMode, TransferSessionSpec, TransportCapabilities,
@@ -440,6 +441,37 @@ impl ShareRuntimeManager {
         offline_session_enforced: bool,
         explicit_p2p_consent: bool,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
+        self.start_openface_download_with_options(
+            data_dir,
+            selection,
+            Vec::new(),
+            use_p2p,
+            allow_dht,
+            None,
+            false,
+            profile,
+            offline_session_enforced,
+            explicit_p2p_consent,
+        )
+        .await
+    }
+
+    /// Starts a verified HTTPS or opt-in confined P2P download for an OpenFace repo with optional
+    /// selective quant `--include` patterns and Tor `.onion` control-plane routing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_openface_download_with_options(
+        self: &Arc<Self>,
+        data_dir: PathBuf,
+        selection: OpenFaceSelection,
+        include_patterns: Vec<String>,
+        use_p2p: bool,
+        allow_dht: bool,
+        tor_socks_proxy: Option<String>,
+        via_tor: bool,
+        profile: SecurityProfile,
+        offline_session_enforced: bool,
+        explicit_p2p_consent: bool,
+    ) -> Result<LiveTransferStatus, OpenFaceError> {
         let source = if use_p2p { ModelTransferSource::P2pDownload } else { ModelTransferSource::HttpsProvisioning };
         let (eff_profile, eff_offline) = self
             .enforce_policy_for_start(profile, offline_session_enforced, source, "OpenFace model download")
@@ -462,8 +494,6 @@ impl ShareRuntimeManager {
         status.infohash_v1 = selection.infohash_v1.clone();
         status.infohash_v2 = Some(selection.infohash_v2.clone());
         status.selection = Some(selection.clone());
-        // The metadata request is part of the same cancellable operation. A
-        // policy change or Stop must not leave a lookup that can start later.
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,23 +503,155 @@ impl ShareRuntimeManager {
             self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
             Self::insert_status(&mut map, status.clone());
         }
-        let lookup = fetch_openface_verified_package(&selection, eff_profile, eff_offline);
+        let lookup = fetch_openface_verified_package_with_options(
+            &selection,
+            &include_patterns,
+            eff_profile,
+            eff_offline,
+            tor_socks_proxy.as_deref(),
+            via_tor,
+        );
         let prepared = unless_stopped(&mut signals.stop, lookup).await
             .unwrap_or(Err(OpenFaceError::Stopped))
             .and_then(|(pkg, record)| {
-                let job = self.with_coordinator(&data_dir, |coord| {
-                    if *signals.stop.borrow() { return Err(CoordinatorError::PolicyRevoked(STOPPED_REASON.into())); }
-                    let (ap, ao) = self
-                        .enforce_policy_for_start(profile, offline_session_enforced, source, "OpenFace model download")
-                        .map_err(CoordinatorError::PolicyRevoked)?;
-                    coord.sync_policy(ap, ao)?;
-                    let plan = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, posture.p2p_allowed())?;
-                    let avail_bytes = available_volume_bytes(&data_dir).unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
-                    let idem = format!("openface-{}-{}-{}", pkg.audited.infohash_v1, if use_p2p { "p2p" } else { "https" }, id.simple());
-                    coord.start_install_job_with_id(id, &idem, &plan, source, avail_bytes, posture.p2p_allowed(), 4 * 3600)
-                }).map_err(|e| OpenFaceError::Transfer(e.to_string()))?;
-                Ok((pkg, record, job))
+                let job = self.prepare_download_job(
+                    &data_dir,
+                    id,
+                    &pkg,
+                    "openface",
+                    use_p2p,
+                    source,
+                    profile,
+                    offline_session_enforced,
+                    posture.p2p_allowed(),
+                    &signals.stop,
+                )?;
+                Ok((pkg, Some(record), job))
             });
+        self.launch_prepared_download(data_dir, status, prepared, signals, use_p2p, allow_dht)
+    }
+
+    /// Starts a verified HTTPS or opt-in confined P2P download for a Pirate Face Spotlight / repo
+    /// listing with optional quant ID and selective `--include` patterns.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_pirateface_download(
+        self: &Arc<Self>,
+        data_dir: PathBuf,
+        api_base: Option<String>,
+        repo_id: String,
+        quant: Option<String>,
+        include_patterns: Vec<String>,
+        license_hint: Option<String>,
+        use_p2p: bool,
+        allow_dht: bool,
+        tor_socks_proxy: Option<String>,
+        via_tor: bool,
+        profile: SecurityProfile,
+        offline_session_enforced: bool,
+        explicit_p2p_consent: bool,
+    ) -> Result<LiveTransferStatus, OpenFaceError> {
+        let source = if use_p2p { ModelTransferSource::P2pDownload } else { ModelTransferSource::HttpsProvisioning };
+        let (eff_profile, eff_offline) = self
+            .enforce_policy_for_start(profile, offline_session_enforced, source, "Pirate Face model download")
+            .map_err(OpenFaceError::PolicyDenied)?;
+        if use_p2p && !explicit_p2p_consent {
+            return Err(OpenFaceError::PolicyDenied("Explicit user consent is required before joining a public P2P swarm.".into()));
+        }
+        let posture = probe_worker_sandbox_posture();
+        if use_p2p && !posture.p2p_allowed() {
+            return Err(OpenFaceError::PolicyDenied(posture.detail));
+        }
+
+        let id = Uuid::new_v4();
+        let status = LiveTransferStatus::new(
+            format!("job-{id}"),
+            if use_p2p { "download-p2p" } else { "download-https" },
+            repo_id.clone(),
+            "checking",
+        );
+        let (handle, mut signals) = live_signals();
+        {
+            let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.repo_id == repo_id) {
+                return Err(OpenFaceError::Transfer(format!("A download for '{repo_id}' is already in progress.")));
+            }
+            self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
+            Self::insert_status(&mut map, status.clone());
+        }
+        let lookup = fetch_pirateface_verified_package(
+            Some(&data_dir),
+            api_base.as_deref(),
+            &repo_id,
+            quant.as_deref(),
+            &include_patterns,
+            license_hint.as_deref(),
+            tor_socks_proxy.as_deref(),
+            via_tor,
+            eff_profile,
+            eff_offline,
+        );
+        let prepared = unless_stopped(&mut signals.stop, lookup).await
+            .unwrap_or(Err(OpenFaceError::Stopped))
+            .and_then(|(pkg, hf_backed)| {
+                if !use_p2p && !hf_backed {
+                    return Err(OpenFaceError::Transfer(
+                        "This Pirate Face listing is not hosted on Hugging Face; use confined P2P download.".into(),
+                    ));
+                }
+                let job = self.prepare_download_job(
+                    &data_dir,
+                    id,
+                    &pkg,
+                    "pirateface",
+                    use_p2p,
+                    source,
+                    profile,
+                    offline_session_enforced,
+                    posture.p2p_allowed(),
+                    &signals.stop,
+                )?;
+                Ok((pkg, None, job))
+            });
+        self.launch_prepared_download(data_dir, status, prepared, signals, use_p2p, allow_dht)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_download_job(
+        &self,
+        data_dir: &Path,
+        id: Uuid,
+        pkg: &OpenFaceVerifiedPackage,
+        prefix: &str,
+        use_p2p: bool,
+        source: ModelTransferSource,
+        profile: SecurityProfile,
+        offline_session_enforced: bool,
+        sandbox_enforced: bool,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<crate::coordinator::TransferJobRecord, OpenFaceError> {
+        self.with_coordinator(data_dir, |coord| {
+            if *stop.borrow() { return Err(CoordinatorError::PolicyRevoked(STOPPED_REASON.into())); }
+            let (ap, ao) = self
+                .enforce_policy_for_start(profile, offline_session_enforced, source, "Swarm model download")
+                .map_err(CoordinatorError::PolicyRevoked)?;
+            coord.sync_policy(ap, ao)?;
+            let plan = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, sandbox_enforced)?;
+            let avail_bytes = available_volume_bytes(data_dir).unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
+            let idem = format!("{prefix}-{}-{}-{}", pkg.audited.infohash_v1, if use_p2p { "p2p" } else { "https" }, id.simple());
+            coord.start_install_job_with_id(id, &idem, &plan, source, avail_bytes, sandbox_enforced, 4 * 3600)
+        })
+        .map_err(|e| OpenFaceError::Transfer(e.to_string()))
+    }
+
+    fn launch_prepared_download(
+        self: &Arc<Self>,
+        data_dir: PathBuf,
+        mut status: LiveTransferStatus,
+        prepared: Result<(OpenFaceVerifiedPackage, Option<OpenFaceSourceRecord>, crate::coordinator::TransferJobRecord), OpenFaceError>,
+        signals: TaskSignals,
+        use_p2p: bool,
+        allow_dht: bool,
+    ) -> Result<LiveTransferStatus, OpenFaceError> {
         let (pkg, record, job) = match prepared {
             Ok(ready) => ready,
             Err(error) => {
@@ -500,8 +662,16 @@ impl ShareRuntimeManager {
                 return Err(error);
             }
         };
+        let selected_bytes: u64 = pkg
+            .artifact
+            .files
+            .iter()
+            .filter_map(|f| f.size_decimal.parse::<u64>().ok())
+            .sum();
         status.phase = "downloading".into();
-        status.total_bytes = pkg.audited.total_size_bytes;
+        status.infohash_v1 = pkg.audited.infohash_v1.clone();
+        status.infohash_v2 = (!pkg.audited.infohash_v2.is_empty()).then(|| pkg.audited.infohash_v2.clone());
+        status.total_bytes = if selected_bytes > 0 { selected_bytes } else { pkg.audited.total_size_bytes };
         self.update_status(&status.id, |current| {
             if current.phase == "checking" { *current = status.clone(); }
         });
@@ -524,21 +694,23 @@ impl ShareRuntimeManager {
                 None => true,
             };
             let _ = exited.send(confirmed);
-            // Whoever removes the handle owns the outcome: a stopper that took it records the status itself.
             let owned = mgr.release_handle(&job_id);
             let outcome = match transfer {
                 _ if !confirmed => Err(UNCONFIRMED_STOP.to_string()),
                 Err(e) => Err(e),
                 Ok(()) if !owned => Err("download cancelled".to_string()),
                 Ok(()) => {
-                    // The download worker is confirmed exited before the coordinator verifies every file's SHA-256.
                     mgr.update_status(&job_id, |s| s.phase = "verifying".into());
-                    // Keep the exact reviewed metadata by journal job, including for two
-                    // different mirrors of the same artifact. Never add it to the payload.
-                    let path = data_dir.join("model-share/metainfo").join(format!("{job_id}.openface.json"));
-                    serde_json::to_vec(&record).map_err(|e| e.to_string())
-                        .and_then(|bytes| cloak_core::storage::write_owner_only_atomically(&path, &bytes).map_err(|e| e.to_string()))
-                        .and_then(|()| mgr.commit_verified_package(&data_dir, &job_id, &pkg))
+                    let persist_record = match &record {
+                        Some(rec) => {
+                            let path = data_dir.join("model-share/metainfo").join(format!("{job_id}.openface.json"));
+                            serde_json::to_vec(rec)
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| cloak_core::storage::write_owner_only_atomically(&path, &bytes).map_err(|e| e.to_string()))
+                        }
+                        None => Ok(()),
+                    };
+                    persist_record.and_then(|()| mgr.commit_verified_package(&data_dir, &job_id, &pkg))
                 }
             };
             match outcome {
@@ -578,7 +750,13 @@ impl ShareRuntimeManager {
     ) -> Result<(), String> {
         let manifest = &pkg.entry.manifest;
         let base_url = manifest.https_base();
-        let specs: Vec<_> = manifest.files.iter().map(|f| manifest.file_spec(f)).collect();
+        let selected_paths: BTreeSet<&str> = pkg.artifact.files.iter().map(|f| f.path.as_str()).collect();
+        let specs: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|f| selected_paths.contains(f.path.as_str()))
+            .map(|f| manifest.file_spec(f))
+            .collect();
         let staging_parent = staging_dir.parent().ok_or_else(|| "invalid staging path".to_string())?;
         let staging_leaf = staging_dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| "invalid staging leaf".to_string())?;
         let reuse = local_weight_search_roots(&data_dir.join("models"));
@@ -639,6 +817,7 @@ impl ShareRuntimeManager {
             download_limit_bps: None,
             seed_listen_addr: None,
             allow_loopback_peers_for_test: false,
+            only_files: pkg.selected_file_indices.clone(),
         };
         start_worker_session(handle, job_id, spec, stop, "download cancelled", "unexpected worker response starting download").await?;
 
@@ -685,7 +864,7 @@ impl ShareRuntimeManager {
 
         let worker_bin = resolve_share_worker_binary(std::env::current_exe().ok().as_deref())
             .ok_or_else(|| "cloak-share-worker binary not found".to_string())?;
-        let (inst, share) = self
+        let (inst, share, verified_paths) = self
             .authorize_share(&data_dir, &install_id, upload_cap_bps, posture.sandbox_enforced, profile, offline_session_enforced)
             .map_err(|e| e.to_string())?;
         let mut status = LiveTransferStatus::new(
@@ -702,7 +881,7 @@ impl ShareRuntimeManager {
         let (handle, mut signals) = live_signals();
         self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(share.share_id.clone(), handle);
         self.upsert_status(status.clone());
-        let (worker, parsed) = match Self::launch_seed_worker(&data_dir, worker_bin, &inst, &share, allow_dht, &mut signals.stop).await {
+        let (worker, parsed) = match Self::launch_seed_worker(&data_dir, worker_bin, &inst, &share, &verified_paths, allow_dht, &mut signals.stop).await {
             Ok(launched) => launched,
             Err((mut e, worker)) => {
                 let confirmed = match worker {
@@ -752,7 +931,7 @@ impl ShareRuntimeManager {
         sandbox_enforced: bool,
         profile: SecurityProfile,
         offline_session_enforced: bool,
-    ) -> Result<(CommittedInstallRecord, ActiveShareRecord), CoordinatorError> {
+    ) -> Result<(CommittedInstallRecord, ActiveShareRecord, BTreeSet<String>), CoordinatorError> {
         let cap = upload_cap_bps.unwrap_or(DEFAULT_MODEL_SEEDING_UPLOAD_BPS).clamp(64 * 1024, 256 * 1024 * 1024);
         let arbiter = default_idle_arbiter(Some(cap));
         self.with_coordinator(data_dir, |coord| {
@@ -763,6 +942,7 @@ impl ShareRuntimeManager {
             let inst = coord.journal.installs.get(install_id).cloned()
                 .ok_or_else(|| CoordinatorError::NotFound(format!("committed install '{install_id}'")))?;
             let permission = coord.load_share_permission(&inst)?;
+            let verified_paths: BTreeSet<String> = permission.artifact.files.iter().map(|f| f.path.clone()).collect();
             let share = coord.start_share(
                 install_id,
                 &permission.artifact,
@@ -774,7 +954,7 @@ impl ShareRuntimeManager {
                 SHARE_BYTE_BUDGET,
                 SHARE_TTL_HOURS,
             )?;
-            Ok((inst, share))
+            Ok((inst, share, verified_paths))
         })
     }
 
@@ -785,6 +965,7 @@ impl ShareRuntimeManager {
         worker_bin: PathBuf,
         inst: &CommittedInstallRecord,
         share: &ActiveShareRecord,
+        verified_paths: &BTreeSet<String>,
         allow_dht: bool,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(WorkerClientHandle, ParsedTorrentV1), (String, Option<Box<WorkerClientHandle>>)> {
@@ -808,6 +989,20 @@ impl ShareRuntimeManager {
         } else {
             OPENFACE_DEFAULT_TRACKERS.iter().map(|s| (*s).to_string()).collect()
         };
+        let real_count = parsed.real_files().len();
+        let only_files = if verified_paths.len() < real_count {
+            Some(
+                parsed
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| !f.is_padding && verified_paths.contains(&f.relative_path))
+                    .map(|(idx, _)| idx)
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let spec = TransferSessionSpec {
             mode: TransferMode::ReadOnlySeed,
             torrent_bytes,
@@ -819,6 +1014,7 @@ impl ShareRuntimeManager {
             download_limit_bps: None,
             seed_listen_addr: None,
             allow_loopback_peers_for_test: false,
+            only_files,
         };
         // Policy may have revoked the journal entry between authorization and registration.
         if !share_is_active(data_dir, share_id) {
@@ -1265,6 +1461,7 @@ mod tests {
 
     fn authorize(mgr: &ShareRuntimeManager, data_dir: &Path, install_id: &str) -> Result<(CommittedInstallRecord, ActiveShareRecord), CoordinatorError> {
         mgr.authorize_share(data_dir, install_id, None, true, SecurityProfile::PrivateCloud, false)
+            .map(|(inst, share, _)| (inst, share))
     }
 
     /// The journal's share records and seed leases.

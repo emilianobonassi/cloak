@@ -10,6 +10,7 @@
 //! - Public mode rejects loopback/private/link-local peers (`TRN-04`); loopback peers require
 //!   `allow_loopback_peers_for_test: true` strictly in isolated test harnesses.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
@@ -83,6 +84,9 @@ pub struct TransferSessionSpec {
     #[serde(default)] pub seed_listen_addr: Option<SocketAddr>,
     /// Strictly `false` in production (`TRN-04`); enabled only in isolated loopback test suites.
     #[serde(default)] pub allow_loopback_peers_for_test: bool,
+    /// Optional 0-based `librqbit` file indices for selective quant downloads and partial seeding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_files: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,13 +182,18 @@ impl TorrentSessionHandle {
 #[derive(Clone)]
 struct ReadOnlySeedStorageFactory {
     dir: PathBuf,
+    only_files: Option<BTreeSet<usize>>,
 }
 
 impl StorageFactory for ReadOnlySeedStorageFactory {
     type Storage = ReadOnlySeedStorage;
 
     fn create(&self, _shared: &ManagedTorrentShared, _metadata: &TorrentMetadata) -> anyhow::Result<ReadOnlySeedStorage> {
-        Ok(ReadOnlySeedStorage { dir: self.dir.clone(), files: Vec::new() })
+        Ok(ReadOnlySeedStorage {
+            dir: self.dir.clone(),
+            only_files: self.only_files.clone(),
+            files: Vec::new(),
+        })
     }
 
     fn clone_box(&self) -> BoxStorageFactory {
@@ -194,7 +203,8 @@ impl StorageFactory for ReadOnlySeedStorageFactory {
 
 struct ReadOnlySeedStorage {
     dir: PathBuf,
-    /// One entry per torrent file; `None` for BEP 47 padding files, which have no data on disk.
+    only_files: Option<BTreeSet<usize>>,
+    /// One entry per torrent file; `None` for BEP 47 padding files or unselected quant files.
     files: Vec<Option<Arc<File>>>,
 }
 
@@ -213,8 +223,9 @@ impl TorrentStorage for ReadOnlySeedStorage {
         self.files = metadata
             .file_infos
             .iter()
-            .map(|info| {
-                if info.attrs.padding {
+            .enumerate()
+            .map(|(idx, info)| {
+                if info.attrs.padding || self.only_files.as_ref().is_some_and(|set| !set.contains(&idx)) {
                     return Ok(None);
                 }
                 let path = self.dir.join(&info.relative_filename);
@@ -248,7 +259,11 @@ impl TorrentStorage for ReadOnlySeedStorage {
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
-        Ok(Box::new(Self { dir: self.dir.clone(), files: self.files.clone() }))
+        Ok(Box::new(Self {
+            dir: self.dir.clone(),
+            only_files: self.only_files.clone(),
+            files: self.files.clone(),
+        }))
     }
 }
 
@@ -333,9 +348,16 @@ impl RqbitTransport {
         .await
         .map_err(|e| TransportError::Engine(format!("session init failed: {e:#}")))?;
 
+        let only_set = spec.only_files.as_ref().map(|v| v.iter().copied().collect::<BTreeSet<_>>());
         let storage_factory = match spec.mode {
             TransferMode::DownloadNoUpload => None,
-            TransferMode::ReadOnlySeed => Some(ReadOnlySeedStorageFactory { dir: spec.target_dir.clone() }.boxed()),
+            TransferMode::ReadOnlySeed => Some(
+                ReadOnlySeedStorageFactory {
+                    dir: spec.target_dir.clone(),
+                    only_files: only_set.clone(),
+                }
+                .boxed(),
+            ),
         };
         let add_opts = AddTorrentOptions {
             overwrite: true,
@@ -343,6 +365,7 @@ impl RqbitTransport {
             disable_trackers,
             initial_peers: (!spec.initial_peers.is_empty()).then_some(spec.initial_peers),
             trackers: (!spec.approved_trackers.is_empty()).then_some(spec.approved_trackers),
+            only_files: spec.only_files.clone(),
             storage_factory,
             ..Default::default()
         };
@@ -354,11 +377,22 @@ impl RqbitTransport {
             .into_handle()
             .ok_or_else(|| TransportError::Engine("add_torrent returned no managed handle".into()))?;
 
+        let selected_total_bytes = match &only_set {
+            Some(set) => parsed
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(idx, f)| !f.is_padding && set.contains(idx))
+                .map(|(_, f)| f.length)
+                .sum(),
+            None => parsed.total_length,
+        };
+
         Ok(TorrentSessionHandle {
             session,
             handle,
             infohash_v1: parsed.infohash_v1,
-            total_bytes: parsed.total_length,
+            total_bytes: selected_total_bytes,
             upload_disabled,
         })
     }
@@ -416,6 +450,7 @@ mod tests {
             download_limit_bps: None,
             seed_listen_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
             allow_loopback_peers_for_test: true,
+            only_files: None,
         }).await.unwrap();
         // Wait for seeder to finish hashing its files and go live.
         let mut ready = false;
@@ -482,6 +517,7 @@ mod tests {
             download_limit_bps: None,
             seed_listen_addr: None,
             allow_loopback_peers_for_test: true,
+            only_files: None,
         }).await.unwrap();
 
         let final_stats = downloader.wait_until_completed(Duration::from_secs(20)).await.unwrap();

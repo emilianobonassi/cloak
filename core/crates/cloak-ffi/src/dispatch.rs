@@ -555,6 +555,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
         }
         "models.openface_browse" => {
             let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
                 mirror_url: Option<String>,
                 #[serde(default)] query: String,
                 repo_type: Option<String>,
@@ -565,10 +566,27 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 max_size_bytes: Option<u64>,
                 #[serde(default)] safe_only: bool,
                 security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool
+                #[serde(default)] offline_session_enforced: bool,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                #[serde(default)] offline_snapshot_only: bool
             );
+            let q = cloak_model_share::openface::OpenFaceBrowseQuery {
+                mirror_url: p.mirror_url.clone(), query: p.query, repo_type: p.repo_type, health: p.health,
+                sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes, safe_only: p.safe_only,
+            };
+            if p.offline_snapshot_only {
+                let dir = p.data_dir.unwrap_or_else(default_data_dir);
+                return val(cloak_model_share::snapshot::search_local_snapshot(&dir, &q)
+                    .map_err(|e| FfiError::failed("openface_browse_error", e))?);
+            }
             let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if synced.synced {
+            let onion_requested = cloak_model_share::openface::mirror_url_is_tor_onion(p.mirror_url.as_deref());
+            let tor_routed = p.via_tor || onion_requested;
+            if synced.synced && synced.offline_session_enforced {
+                return Err(FfiError::new("openface_browse_error", "OpenFace catalog browsing is blocked while Strict Offline Session is enabled."));
+            }
+            if synced.synced && !tor_routed {
                 cloak_core::check_model_transfer_allowed(
                     synced.security_profile, synced.offline_session_enforced,
                     cloak_core::ModelTransferSource::HttpsProvisioning, "OpenFace catalog & package access",
@@ -576,19 +594,179 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             }
             let prof = p.security_profile.unwrap_or(synced.security_profile);
             let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-                mirror_url: p.mirror_url, query: p.query, repo_type: p.repo_type, health: p.health,
-                sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes, safe_only: p.safe_only,
-            };
-            val(ffi_runtime().block_on(cloak_model_share::openface::fetch_openface_browse(&q, prof, off))
-                .map_err(|e| FfiError::failed("openface_browse_error", e))?)
+            val(ffi_runtime().block_on(cloak_model_share::openface::fetch_openface_browse_with_options(
+                &q, prof, off, p.tor_socks_proxy.as_deref(), tor_routed,
+            )).map_err(|e| FfiError::failed("openface_browse_error", e))?)
+        }
+        "models.openface_snapshot_sync" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
+                mirror_url: Option<String>,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                #[serde(default)] force_refresh: bool,
+                #[serde(default)] offline_only: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool
+            );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(p.mirror_url.as_deref());
+            if synced.synced && !p.offline_only && !tor_routed {
+                cloak_core::check_model_transfer_allowed(
+                    synced.security_profile, synced.offline_session_enforced,
+                    cloak_core::ModelTransferSource::HttpsProvisioning, "OpenFace catalog snapshot sync",
+                ).map_err(|e| FfiError::new("openface_snapshot_error", e))?;
+            }
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let prof = p.security_profile.unwrap_or(synced.security_profile);
+            let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
+            val(ffi_runtime().block_on(cloak_model_share::snapshot::sync_openface_snapshot(
+                &dir,
+                p.mirror_url.as_deref(),
+                p.tor_socks_proxy.as_deref(),
+                tor_routed,
+                p.force_refresh,
+                p.offline_only,
+                prof,
+                off,
+            )).map_err(|e| FfiError::failed("openface_snapshot_error", e))?)
+        }
+        "models.openface_find_sha256" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                sha256: String,
+                #[serde(default)] include_pirateface: bool,
+                pirateface_api_base: Option<String>,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let openface_hits = cloak_model_share::snapshot::find_in_local_snapshot_by_sha256(&dir, &p.sha256)
+                .map_err(|e| FfiError::failed("openface_find_error", e))?;
+            let mut pirateface_hits = Vec::new();
+            if p.include_pirateface {
+                let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let prof = p.security_profile.unwrap_or(synced.security_profile);
+                let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
+                let synced_allows = !synced.synced
+                    || p.via_tor
+                    || cloak_core::check_model_transfer_allowed(
+                        synced.security_profile,
+                        synced.offline_session_enforced,
+                        cloak_core::ModelTransferSource::HttpsProvisioning,
+                        "Pirate Face SHA-256 lookup",
+                    ).is_ok();
+                if !off && synced_allows && (p.via_tor || prof != SecurityProfile::AnonCloud) {
+                    if let Ok(found) = ffi_runtime().block_on(cloak_model_share::pirateface::lookup_pirateface_by_sha256(
+                        p.pirateface_api_base.as_deref(),
+                        &[p.sha256],
+                        p.tor_socks_proxy.as_deref(),
+                        p.via_tor,
+                        prof,
+                        off,
+                    )) {
+                        pirateface_hits = found;
+                    }
+                }
+            }
+            Ok(json!({ "openfaceHits": openface_hits, "piratefaceHits": pirateface_hits }))
+        }
+        "models.pirateface_home" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
+                api_base: Option<String>,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool
+            );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if synced.synced && synced.offline_session_enforced {
+                return Err(FfiError::new("pirateface_home_error", "Pirate Face Spotlight is blocked while Strict Offline Session is enabled."));
+            }
+            if synced.synced && !p.via_tor {
+                cloak_core::check_model_transfer_allowed(
+                    synced.security_profile, synced.offline_session_enforced,
+                    cloak_core::ModelTransferSource::HttpsProvisioning, "Pirate Face Spotlight feed",
+                ).map_err(|e| FfiError::new("pirateface_home_error", e))?;
+            }
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let prof = p.security_profile.unwrap_or(synced.security_profile);
+            let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
+            val(ffi_runtime().block_on(cloak_model_share::pirateface::fetch_pirateface_home(
+                Some(&dir), p.api_base.as_deref(), p.tor_socks_proxy.as_deref(), p.via_tor, prof, off,
+            )).map_err(|e| FfiError::failed("pirateface_home_error", e))?)
+        }
+        "models.pirateface_lookup" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                api_base: Option<String>,
+                repo_id: String,
+                quant: Option<String>,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool
+            );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if synced.synced && synced.offline_session_enforced {
+                return Err(FfiError::new("pirateface_lookup_error", "Pirate Face lookup is blocked while Strict Offline Session is enabled."));
+            }
+            if synced.synced && !p.via_tor {
+                cloak_core::check_model_transfer_allowed(
+                    synced.security_profile, synced.offline_session_enforced,
+                    cloak_core::ModelTransferSource::HttpsProvisioning, "Pirate Face repo lookup",
+                ).map_err(|e| FfiError::new("pirateface_lookup_error", e))?;
+            }
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let prof = p.security_profile.unwrap_or(synced.security_profile);
+            let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
+            val(ffi_runtime().block_on(cloak_model_share::pirateface::lookup_pirateface_repo(
+                Some(&dir), p.api_base.as_deref(), &p.repo_id, p.quant.as_deref(), p.tor_socks_proxy.as_deref(), p.via_tor, prof, off,
+            )).map_err(|e| FfiError::failed("pirateface_lookup_error", e))?)
+        }
+        "models.pirateface_download" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                api_base: Option<String>,
+                repo_id: String,
+                quant: Option<String>,
+                #[serde(default)] include_patterns: Vec<String>,
+                license_hint: Option<String>,
+                #[serde(default)] use_p2p: bool,
+                #[serde(default)] allow_dht: bool,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
+                security_profile: SecurityProfile,
+                #[serde(default)] offline_session_enforced: bool,
+                #[serde(default)] explicit_p2p_consent: bool
+            );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let src = if p.use_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
+            if synced.synced {
+                cloak_core::check_model_transfer_allowed(synced.security_profile, synced.offline_session_enforced, src, "Pirate Face model download")
+                    .map_err(|e| FfiError::new("pirateface_download_error", e))?;
+            }
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let rt = cloak_model_share::runtime::global_share_runtime();
+            let res = ffi_runtime().block_on(rt.start_pirateface_download(
+                dir, p.api_base, p.repo_id, p.quant, p.include_patterns, p.license_hint, p.use_p2p, p.allow_dht,
+                p.tor_socks_proxy, p.via_tor, p.security_profile,
+                p.offline_session_enforced || (synced.synced && synced.offline_session_enforced), p.explicit_p2p_consent,
+            )).map_err(|e| FfiError::failed("pirateface_download_error", e))?;
+            val(res)
         }
         "models.openface_download" => {
             let p = ffi_params!(params;
                 data_dir: Option<PathBuf>,
                 selection: cloak_model_share::openface::OpenFaceSelection,
+                #[serde(default)] include_patterns: Vec<String>,
                 #[serde(default)] use_p2p: bool,
                 #[serde(default)] allow_dht: bool,
+                tor_socks_proxy: Option<String>,
+                #[serde(default)] via_tor: bool,
                 security_profile: SecurityProfile,
                 #[serde(default)] offline_session_enforced: bool,
                 #[serde(default)] explicit_p2p_consent: bool
@@ -601,8 +779,8 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             }
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
             let rt = cloak_model_share::runtime::global_share_runtime();
-            let res = ffi_runtime().block_on(rt.start_openface_download(
-                dir, p.selection, p.use_p2p, p.allow_dht,
+            let res = ffi_runtime().block_on(rt.start_openface_download_with_options(
+                dir, p.selection, p.include_patterns, p.use_p2p, p.allow_dht, p.tor_socks_proxy, p.via_tor,
                 p.security_profile, p.offline_session_enforced || (synced.synced && synced.offline_session_enforced), p.explicit_p2p_consent,
             )).map_err(|e| {
                 use cloak_model_share::openface::OpenFaceError;
