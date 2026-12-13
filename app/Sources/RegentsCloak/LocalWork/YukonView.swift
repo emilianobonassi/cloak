@@ -30,13 +30,8 @@ struct YukonView: View {
     private var online: Bool { policy.isOnline }
     private var agentName: String { Self.agentNames[settings.yukonRunnerConfig.agentCLI] ?? "Unknown agent" }
 
-    private var scheduleDates: [Date] {
-        [Date.now, store.retryAfter, store.cache.catalogDate?.addingTimeInterval(300),
-         store.trackState.resultsDate?.addingTimeInterval(300), store.cache.selected?.deadline].compactMap { $0 }.sorted()
-    }
-
     var body: some View {
-        TimelineView(.explicit(scheduleDates)) { clock in
+        TimelineView(.explicit(store.scheduleDates())) { clock in
             VStack(spacing: 0) {
                 header
                 Divider()
@@ -46,7 +41,7 @@ struct YukonView: View {
                     case .challenges: challenges(at: clock.date)
                     case .runs: runs
                     case .submissions: submissions
-                    case .settings: preferences
+                    case .settings: preferences(at: clock.date)
                     }
                 }
                 .formStyle(.grouped).scrollContentBackground(.hidden)
@@ -109,7 +104,7 @@ struct YukonView: View {
         } else if let notice = store.notice {
             banner(icon: "info.circle", text: notice, tint: .secondary, button: "Dismiss") { store.notice = nil }
         }
-        if store.cacheNeedsSave {
+        if store.hasUnsavedChanges {
             banner(
                 icon: "exclamationmark.triangle",
                 text: "Offline storage couldn’t save recent Yukon changes. Check available space and retry before closing Work.",
@@ -124,7 +119,7 @@ struct YukonView: View {
             Section {
                 TMFlowLayout(spacing: 8) {
                     Button(results ? "Refresh results" : "Refresh challenges") { store.refresh(results: results) }
-                        .disabled(!online || missing || store.isBusy || (store.retryAfter ?? .distantPast) > now).fixedSize()
+                        .disabled(!online || missing || store.isBusy || store.isRateLimited(at: now)).fixedSize()
                     if let date {
                         YukonLine(text: store.cacheNeedsSave ? "Fetched \(date.formatted())" : "Saved \(date.formatted())", secondary: true, digits: true)
                         if !online || now.timeIntervalSince(date) > 300 { StatusPill("May be stale", .attention).fixedSize() }
@@ -153,10 +148,7 @@ struct YukonView: View {
                 }.fixedSize()
             }
         }
-        let matches = store.cache.tracks.filter {
-            (!store.crypto || $0.crypto) && (store.status == "All" || store.status == $0.state(at: now))
-                && (store.host == nil || store.host == $0.host) && $0.matches(store.query)
-        }
+        let matches = store.matchingTracks(at: now)
         if matches.isEmpty && !store.isBusy {
             Section {
                 if store.cache.tracks.isEmpty {
@@ -306,8 +298,8 @@ struct YukonView: View {
                 Section("Saved receipt") {
                     receiptRows(saved, showID: true)
                     if pinned.lastSeenAt > .distantPast { YukonLine(text: "Last seen · \(pinned.lastSeenAt.formatted())", secondary: true, digits: true) }
-                    if let row = state.history?.submissions.first(where: { $0.id == saved.id }) {
-                        if row != saved { Text("The history shows a different version of this receipt.").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                    if state.history?.submissions.contains(where: { $0.id == saved.id }) == true {
+                        if store.savedReceiptChanged { Text("The history shows a different version of this receipt.").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                         Button("Find in history") { store.resultQuery = saved.id.uuidString }
                     } else if let missing = pinned.missingSince ?? state.resultsDate {
                         YukonLine(text: "Missing from results dated \(missing.formatted()). Showing the last saved copy.", secondary: true)
@@ -365,7 +357,7 @@ struct YukonView: View {
         }
     }
 
-    @ViewBuilder private var preferences: some View {
+    @ViewBuilder private func preferences(at now: Date) -> some View {
         Section("Yukon access") {
             YukonLine(text: "Solver and CLI version unverified. Public browsing needs no sign-in.")
             Group {
@@ -386,7 +378,13 @@ struct YukonView: View {
             YukonLine(text: "Installs research instructions for local agents. Review the source before installing. This is separate from the Yukon CLI.")
             if online { DownloadSourceLink(url: YukonRunnerConfig.skillURL) }
             else { YukonLine(text: YukonRunnerConfig.skillURL.absoluteString, mono: true, secondary: true) }
-            Button("Install or update guidance") { store.installGuidance() }.disabled(!online || store.isBusy)
+            TMFlowLayout(spacing: 8) {
+                Button("Install or update guidance") { store.installGuidance() }
+                    .disabled(!online || store.isBusy || store.isRateLimited(at: now)).fixedSize()
+                if let until = store.retryAfter, until > now {
+                    StatusPill("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention).fixedSize()
+                }
+            }
         }
         Section("Offline storage") {
             YukonLine(text: "Cloak stores the dated catalog, per-track results, pinned receipts, and local file inventories on this Mac. Clearing removes only saved Yukon data.", secondary: true)

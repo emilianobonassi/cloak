@@ -3,6 +3,11 @@ import Foundation
 public struct YukonDetailLine: Codable, Equatable, Sendable {
     public let text: String
     public let mono: Bool
+
+    public init(text: String, mono: Bool) {
+        self.text = text
+        self.mono = mono
+    }
 }
 
 /// Thin Codable DTOs decoded from `cloak-core::yukon` FFI replies and owner-only caches.
@@ -86,11 +91,22 @@ public struct YukonLeaderboard: Codable, Equatable, Sendable {
     public let leaderIds: [UUID]
     public let unrankedReason: String?
     public let evalKey: String
+
+    public init(leaderIds: [UUID], unrankedReason: String? = nil, evalKey: String) {
+        self.leaderIds = leaderIds
+        self.unrankedReason = unrankedReason
+        self.evalKey = evalKey
+    }
 }
 
 public struct YukonHistory: Codable, Equatable, Sendable {
     public let submissions: [YukonReceipt]
     public let leaderboard: YukonLeaderboard
+
+    public init(submissions: [YukonReceipt], leaderboard: YukonLeaderboard) {
+        self.submissions = submissions
+        self.leaderboard = leaderboard
+    }
 }
 
 public func yukonDate(_ value: String) -> Date? {

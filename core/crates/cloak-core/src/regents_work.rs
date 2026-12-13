@@ -443,10 +443,10 @@ mod tests {
         cancel_request("   ");
         cancel_request(&"x".repeat(129));
         for i in 0..70 { cancel_request(&format!("{prefix}-{i}")); }
-        assert_eq!(register_request(Some(&format!("{prefix}-69"))).err(), Some("Lookup canceled."));
+        assert_eq!(IN_FLIGHT.register(Some(&format!("{prefix}-69")), "Lookup canceled.", "Request already in progress.").err(), Some("Lookup canceled."));
         let active = format!("{prefix}-active");
-        let (mut rx, _guard) = register_request(Some(&active)).unwrap();
-        assert_eq!(register_request(Some(&active)).err(), Some("Request already in progress."));
+        let (mut rx, _guard) = IN_FLIGHT.register(Some(&active), "Lookup canceled.", "Request already in progress.").unwrap();
+        assert_eq!(IN_FLIGHT.register(Some(&active), "Lookup canceled.", "Request already in progress.").err(), Some("Request already in progress."));
         cancel_request(&active);
         assert!(rx.try_recv().is_ok());
 
