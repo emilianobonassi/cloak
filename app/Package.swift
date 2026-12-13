@@ -73,7 +73,8 @@ let package = Package(
                 "CloakFFI", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor", "CloakSupervisor",
                 .product(name: "CloakHost", package: "host"),
                 .product(name: "NewmeanPII", package: "pii"),
-            ]),
+            ],
+            exclude: ["Fixtures"]),
     ] + (workspaceAgent ? [
         .executableTarget(
             name: "cloak-workspace-agent",
