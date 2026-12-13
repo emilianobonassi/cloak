@@ -293,6 +293,16 @@ public final class SecretsBroker: @unchecked Sendable {
         return obj
     }
 
+    public struct ClientScripts: Decodable, Sendable {
+        public let agentInstructions: String
+        public let gitSshSign: String
+        public let opRemote: String
+    }
+
+    public static func clientScripts() -> ClientScripts {
+        (try? CloakFFI.invoke("secrets_broker.client_scripts")) ?? ClientScripts(agentInstructions: "", gitSshSign: "", opRemote: "")
+    }
+
     public static func clean(_ text: String, limit: Int) -> String {
         struct Req: Encodable { let text: String; let limit: Int }; struct Res: Decodable { let text: String }
         return (try? CloakFFI.invoke("secrets_broker.clean", params: Req(text: text, limit: limit)) as Res)?.text ?? ""

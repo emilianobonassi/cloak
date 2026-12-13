@@ -7,7 +7,7 @@ use std::time::Duration;
 use cloak_core::orbio::{
     ORBIO_LOOPBACK_REDIRECT_URI, OrbioError,
     oauth::OrbioOAuthManager,
-    service::{OrbioDispatchCtx, OrbioDispatchError, OrbioService},
+    service::{OrbioDispatchCtx, OrbioService},
 };
 use serde_json::{Value, json};
 use tauri::{AppHandle, State};
@@ -39,14 +39,8 @@ fn json_val<T: serde::Serialize>(v: T) -> Result<Value, AppError> {
 fn map_err(e: OrbioError) -> AppError {
     match e {
         OrbioError::ProfileBlocked(msg) => AppError::SecurityProfileBlocked(msg),
+        OrbioError::InvalidRequest(msg) => AppError::InvalidInput(msg),
         other => AppError::Runtime(other.to_string()),
-    }
-}
-
-fn map_dispatch_err(e: OrbioDispatchError) -> AppError {
-    match e {
-        OrbioDispatchError::InvalidParams(msg) => AppError::InvalidInput(msg),
-        OrbioDispatchError::Core(err) => map_err(err),
     }
 }
 
@@ -146,7 +140,7 @@ pub async fn orbio_action(
             let ctx = OrbioDispatchCtx::fail_closed(profile, via_tor, &cfg.spend_policy, &rt.door_state);
             svc.dispatch_shared_action(other, &p, &ctx)
                 .await
-                .map_err(map_dispatch_err)?
+                .map_err(map_err)?
                 .ok_or_else(|| AppError::InvalidInput(format!("Unknown orbio_action '{other}'")))
         }
     }

@@ -583,6 +583,135 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     pub fn connect_upstream(path: &str) -> Option<UpstreamAgent> { OpenOptions::new().read(true).write(true).open(path).ok() }
 }
 
+/// Single-source MIT-credited client scripts & agent instructions (`nearai/op-broker`),
+/// shared by macOS (`cloak-ffi`), Windows, and Linux hosts.
+pub const AGENT_INSTRUCTIONS_SNIPPET: &str = "<!-- op-broker:begin -->\n## Credentials and SSH via Cloak Secrets Broker (op-broker)\n\nThis environment does not store 1Password sessions or private SSH keys on disk. Secrets and SSH operations are brokered through Cloak via `op-remote` (or `op` on remote hosts) and `~/.op-broker/ssh-agent.sock`, and require owner approval in Cloak.\n\n- Use `op-remote read --reason \"<short reason>\" \"op://Vault/Item/field\"` (or `op read` remotely).\n- Prefer `op-remote run --env-file .env --reason \"<short reason>\" -- <command>` or `op-remote inject`.\n- For multi-command SSH/SCP/rsync, request one timed approval upfront:\n  `op-remote ssh-request --reason \"<short reason>\" --minutes 15 [user@]<host>`\n  and revoke early when done: `op-remote ssh-done <id>`.\n- Check connectivity without prompting: `op-remote status`.\n- If a prompt is denied, times out, or the broker is unreachable, stop and inform the user.\n<!-- op-broker:end -->";
+
+pub const GIT_SSH_SIGN_SCRIPT: &str = "#!/bin/sh\n# Wrapper for Git gpg.ssh.program using Cloak Secrets Broker (adapted from nearai/op-broker, MIT).\nset -eu\nBROKER_DIR=\"${OP_BROKER_DIR:-$HOME/.op-broker}\"\nexport SSH_AUTH_SOCK=\"${OP_REMOTE_AGENT_SOCK:-$BROKER_DIR/ssh-agent.sock}\"\nexec ssh-keygen \"$@\"\n";
+
+pub const OP_REMOTE_SCRIPT: &str = r##"#!/usr/bin/env python3
+"""op-remote: 1Password secrets & SSH broker client (adapted from nearai/op-broker, MIT License)."""
+import getpass, json, os, re, socket, subprocess, sys
+BDIR = os.path.expanduser(os.environ.get("OP_BROKER_DIR", "~/.op-broker"))
+SOCK = os.environ.get("OP_REMOTE_SOCK", os.path.join(BDIR, "secrets.sock"))
+ASOCK = os.environ.get("OP_REMOTE_AGENT_SOCK", os.path.join(BDIR, "ssh-agent.sock"))
+PH = re.compile(r"\{\{\s*(op://[^}]+?)\s*\}\}")
+def die(m, c=1): sys.stderr.write(f"op-remote: {m}\n"); sys.exit(c)
+def who():
+    h, c, cmd = os.path.expanduser("~"), os.getcwd(), ""
+    if c == h or c.startswith(h + os.sep): c = "~" + c[len(h):]
+    try: cmd = open(f"/proc/{os.getppid()}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()[:120]
+    except OSError: pass
+    i = {"pid": os.getpid(), "cwd": c, "cmd": cmd}
+    if os.environ.get("OP_REMOTE_AGENT"): i["agent"] = os.environ["OP_REMOTE_AGENT"]
+    return i
+def req(p, timeout=180):
+    s, buf = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), b""; s.settimeout(timeout)
+    try: s.connect(SOCK)
+    except OSError: die("can't reach Cloak broker (broker stopped, tunnel down, or host asleep)")
+    try:
+        with s:
+            s.sendall((json.dumps(p) + "\n").encode())
+            while not buf.endswith(b"\n"):
+                c = s.recv(65536)
+                if not c: break
+                buf += c
+    except socket.timeout: die("timed out waiting for owner approval in Cloak")
+    if not buf: die("broker closed connection without answering")
+    return json.loads(buf)
+def resolve(refs, why):
+    bs, cur, ch, vals, caller = [], [], 0, {}, who()
+    for r in refs:
+        add = len(r) + (2 if cur else 0)
+        if cur and (len(cur) >= 20 or ch + add > 300): bs.append(cur); cur, ch = [r], len(r)
+        else: cur.append(r); ch += add
+    if cur: bs.append(cur)
+    for b in bs:
+        r = req({"v": 1, "action": "read", "refs": b, "who": caller, "why": why})
+        if not r.get("ok"): die(r.get("error", "request failed"))
+        vals.update(r["values"])
+    return vals
+def parse(args, val, flg):
+    opts, pos, rest, i = {}, [], None, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--": rest = args[i + 1:]; break
+        k, eq, v = a.partition("=")
+        if k in val:
+            if not eq:
+                if i + 1 >= len(args): die(f"{a} needs a value", 2)
+                i += 1; v = args[i]
+            opts.setdefault(k, []).append(v)
+        elif a in flg: opts[a] = True
+        elif a.startswith("-") and a != "-": die(f"unknown option {a}", 2)
+        else: pos.append(a)
+        i += 1
+    return opts, pos, rest
+def wpriv(path, data):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600), "w") as f: f.write(data)
+def why_of(o): return (o.get("--reason") or [None])[-1] or os.environ.get("OP_REMOTE_REASON")
+def ssh_u(h):
+    try:
+        for l in subprocess.run(["ssh", "-G", "--", h], capture_output=True, text=True, timeout=5).stdout.splitlines():
+            if l.startswith("user "): return l.split(None, 1)[1].strip()
+    except OSError: pass
+    return getpass.getuser()
+def cmd_read(a):
+    o, p, _ = parse(a, {"--reason", "-o", "--out-file"}, {"-n", "--no-newline"})
+    if len(p) != 1: die("usage: op read [-n] [-o FILE] [--reason TEXT] op://Vault/Item/field", 2)
+    v, out = resolve([p[0]], why_of(o))[p[0]], (o.get("-o") or o.get("--out-file") or [None])[-1]
+    if out: wpriv(out, v)
+    else: sys.stdout.write(v if ("-n" in o or "--no-newline" in o) else v + "\n")
+def cmd_run(a):
+    o, _, cmd = parse(a, {"--reason", "--env-file"}, {"--no-masking"})
+    if not cmd: die("usage: op run [--env-file FILE]... [--reason TEXT] -- COMMAND [ARGS...]", 2)
+    env = dict(os.environ)
+    for fp in o.get("--env-file", []):
+        for l in open(fp):
+            s = l.strip()
+            if not s or s.startswith("#") or "=" not in s: continue
+            k, _, v = (s[7:] if s.startswith("export ") else s).partition("="); v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'): v = v[1:-1]
+            env[k.strip()] = v
+    refs = sorted({v for v in env.values() if v.startswith("op://")})
+    if refs: vals = resolve(refs, why_of(o)); env = {k: vals.get(v, v) for k, v in env.items()}
+    if os.name == "nt": sys.exit(subprocess.call(cmd, env=env))
+    os.execvpe(cmd[0], cmd, env)
+def cmd_inject(a):
+    o, _, _ = parse(a, {"--reason", "-i", "--in-file", "-o", "--out-file"}, set())
+    src = (o.get("-i") or o.get("--in-file") or [None])[-1]; tpl = open(src).read() if src else sys.stdin.read()
+    refs = sorted(set(PH.findall(tpl))); vals = resolve(refs, why_of(o)) if refs else {}
+    res, out = PH.sub(lambda m: vals[m.group(1)], tpl), (o.get("-o") or o.get("--out-file") or [None])[-1]
+    if out: wpriv(out, res)
+    else: sys.stdout.write(res)
+def cmd_ssh_req(a):
+    o, hs, _ = parse(a, {"--reason", "--minutes", "--user", "--key"}, set())
+    w, m, du = why_of(o), (o.get("--minutes") or ["15"])[-1], (o.get("--user") or [None])[-1]
+    if not hs or not w or not re.fullmatch("[0-9]{1,4}", m): die("usage: op ssh-request --reason TEXT [--minutes N] [--user USER] [--key KEY]... [USER@]HOST...", 2)
+    p = {"v": 1, "action": "ssh-request", "hosts": [h if "@" in h else f"{du or ssh_u(h)}@{h}" for h in hs], "minutes": int(m), "who": who(), "why": w}
+    if o.get("--key"): p["keys"] = o["--key"]
+    r = req(p)
+    if not r.get("ok"): die(r.get("error", "request failed"))
+    print(f"Approved for {r['minutes']} min (key: {', '.join(r.get('keys', []))}): {', '.join(r['hosts'])}\nRevoke early: op ssh-done {r['id']}")
+def cmd_ssh_done(a):
+    if len(a) != 1 or a[0].startswith("-"): die("usage: op ssh-done ID", 2)
+    r = req({"v": 1, "action": "ssh-done", "id": a[0]}, timeout=10)
+    if not r.get("ok"): die(r.get("error", "request failed"))
+    print(f"Ended SSH approval {a[0]}")
+def cmd_status(_):
+    r = req({"v": 1, "action": "ping"}, timeout=10)
+    print(f"secrets: OK, Cloak broker reachable (host label: {r.get('host_label')})")
+    if r.get("policy_error"): print(f"policy: WARNING ({r['policy_error']})")
+    for a in r.get("approvals") or []: print(f"ssh approval {a['id']}: {', '.join(a['hosts'])}; up to {(a['seconds_left']+59)//60} min left; {a['why']}")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try: s.connect(ASOCK); print(f"ssh agent: OK ({ASOCK})")
+    except OSError as e: print(f"ssh agent: unreachable ({e})")
+    finally: s.close()
+CMDS = {"read": cmd_read, "run": cmd_run, "inject": cmd_inject, "ssh-request": cmd_ssh_req, "ssh-done": cmd_ssh_done, "status": cmd_status}
+if len(sys.argv) < 2 or sys.argv[1] not in CMDS: die("supported commands: read, run, inject, ssh-request, ssh-done, status", 2)
+CMDS[sys.argv[1]](sys.argv[2:])
+"##;
+
 #[cfg(test)] mod tests {
     use super::*; use std::sync::atomic::AtomicUsize;
     fn hostbound(k: &[u8], hk: &[u8], u: &str) -> Vec<u8> {

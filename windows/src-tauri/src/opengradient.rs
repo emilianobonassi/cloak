@@ -9,7 +9,7 @@ use cloak_core::{
     SecurityProfile, WalletKind, WalletSigningKey,
     opengradient::{
         OpenGradientError,
-        service::{OpenGradientDispatchCtx, OpenGradientDispatchError, OpenGradientService},
+        service::{OpenGradientDispatchCtx, OpenGradientService},
     },
 };
 use cloak_door::providers::shared_opengradient_service;
@@ -29,13 +29,6 @@ fn map_og_err(e: OpenGradientError) -> AppError {
             AppError::InvalidInput(msg)
         }
         other => AppError::Runtime(other.to_string()),
-    }
-}
-
-fn map_og_dispatch_err(e: OpenGradientDispatchError) -> AppError {
-    match e {
-        OpenGradientDispatchError::InvalidParams(msg) => AppError::InvalidInput(msg),
-        OpenGradientDispatchError::Core(err) => map_og_err(err),
     }
 }
 
@@ -158,7 +151,7 @@ pub async fn opengradient_action(
             );
             svc.dispatch_shared_action(other, &params, &ctx)
                 .await
-                .map_err(map_og_dispatch_err)?
+                .map_err(map_og_err)?
                 .ok_or_else(|| AppError::InvalidInput(format!("Unknown opengradient action '{other}'")))
         }
     }

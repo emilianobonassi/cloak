@@ -186,6 +186,8 @@ pub enum OrbioError {
     WorkerUnavailable(String),
     #[error("Orbio API returned HTTP {status}: {message}")]
     UpstreamError { status: u16, code: String, message: String, retryable: bool },
+    #[error("Orbio request invalid: {0}")]
+    InvalidRequest(String),
     #[error("Secret storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("I/O error: {0}")]
@@ -210,6 +212,7 @@ impl OrbioError {
             Self::BudgetRejected(_) => "budget_limit_exceeded",
             Self::WorkerUnavailable(_) => "orbio_worker_unavailable",
             Self::UpstreamError { .. } => "orbio_upstream_error",
+            Self::InvalidRequest(_) => "invalid_params",
             Self::Storage(_) => "orbio_storage_error",
             Self::Io(_) => "orbio_io_error",
         }
@@ -224,6 +227,7 @@ impl OrbioError {
             Self::TorNotQualified(_) | Self::WorkerUnavailable(_) | Self::TrustPolicyOutdated(_) => 503,
             Self::VerificationFailed(_) | Self::ChargeStatusPending { .. } => 502,
             Self::UpstreamError { status, .. } => *status,
+            Self::InvalidRequest(_) => 400,
             Self::Storage(_) | Self::Io(_) => 500,
         }
     }

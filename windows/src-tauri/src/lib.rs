@@ -1927,6 +1927,32 @@ impl CloudTurnCtx<'_> {
     }
 }
 
+async fn resolve_compat_route_auth(
+    rt: &CloakRuntime,
+    cfg: &CloakConfig,
+    route: DoorRoute,
+) -> Result<(bool, Option<String>), AppError> {
+    let via_tor = match route {
+        DoorRoute::PrimeInference => cfg.prime_tor,
+        DoorRoute::OrbioGateway => cfg.orbio_tor,
+        _ => cfg.firewall_snapshot.token_tor,
+    };
+    let key = if route == DoorRoute::OrbioGateway {
+        let svc = crate::orbio::shared_orbio(
+            rt.data_dir.clone(),
+            rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")),
+        );
+        match svc.oauth().access_token(cfg.security_profile(), via_tor, Utc::now()).await {
+            Ok(tok) => Some((*tok).clone()),
+            Err(cloak_core::OrbioError::TorNotQualified(msg)) => return Err(AppError::Runtime(msg)),
+            Err(_) => lock_state(&rt.credentials)?.provider_api_key(route.as_str()).map(str::to_string),
+        }
+    } else {
+        lock_state(&rt.credentials)?.provider_api_key(route.as_str()).map(str::to_string)
+    };
+    Ok((via_tor, key))
+}
+
 async fn compat_transport(rt: &CloakRuntime, via_tor: bool, identity: String) -> Result<cloak_door::CompatTransport, AppError> {
     if via_tor { Ok(cloak_door::CompatTransport::via_sender(rt.vm_sender().ok_or_else(|| AppError::Runtime(START_CLOAK_WORDS.into()))?, identity, true)) }
     else if let Ok(s) = rt.helper_sender().await { Ok(cloak_door::CompatTransport::via_sender(s, identity, false)) }
@@ -2143,21 +2169,20 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             }
         }
         route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => {
-            let via_tor = match route { DoorRoute::PrimeInference => cfg.prime_tor, DoorRoute::OrbioGateway => cfg.orbio_tor, _ => fw.token_tor };
             let pid = route.as_str();
+            let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
+                Ok(v) => v,
+                Err(AppError::Runtime(msg)) => {
+                    let g = ctx.chips(&[transport_chip(cfg.orbio_tor), "Standard Cloud Gateway (not Incognito attested)"]);
+                    return Ok(ctx.not_sent(&msg, g, "Tor isn't running"));
+                }
+                Err(err) => return Err(err),
+            };
             let mut base = vec![transport_chip(via_tor)];
             if route == DoorRoute::Chutes { base.push("Standard HTTPS (not client-encrypted)"); }
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
             let g = ctx.chips(&base);
-            let key: Option<String> = if route == DoorRoute::OrbioGateway {
-                let svc = crate::orbio::shared_orbio(rt.data_dir.clone(), rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")));
-                match svc.oauth().access_token(cfg.security_profile(), via_tor, Utc::now()).await {
-                    Ok(tok) => Some((*tok).clone()),
-                    Err(cloak_core::OrbioError::TorNotQualified(msg)) => return Ok(ctx.not_sent(&msg, g, "Tor isn't running")),
-                    Err(_) => lock_state(&rt.credentials)?.provider_api_key(pid).map(str::to_string),
-                }
-            } else { lock_state(&rt.credentials)?.provider_api_key(pid).map(str::to_string) };
             match key {
                 None => ctx.not_sent(&if route == DoorRoute::OrbioGateway { "Connect your Orbio account in Private Cloud → Orbio.".into() } else { format!("Add your {} API key in Private Cloud.", route.display_name()) }, g, &format!("No {} key", route.display_name())),
                 Some(_) if via_tor && rt.vm_sender().is_none() => ctx.not_sent(START_CLOAK_WORDS, g, "Cloak isn't running"),
@@ -2603,7 +2628,6 @@ rt_cmds! { blocking
     list_gguf_catalog() -> GgufCatalogSnapshotDto, |rt| rt.list_gguf_catalog_internal();
     get_local_models_enhanced() -> LocalModelsEnhancedDto, |rt| rt.local_models_enhanced_internal();
     toggle_pin_local_model(model_id: String) -> Vec<String>, |rt| rt.toggle_pin_local_model_internal(&model_id);
-    get_user_model_overrides() -> UserModelOverridesReport, |rt| Ok(rt.user_model_overrides_internal());
     set_kv_cache_persistent(persistent: bool) -> EncryptedKvCacheStatus, |rt| rt.set_kv_cache_persistent_internal(persistent);
     list_pinned_model_artifacts() -> cloak_core::PinnedArtifactStoreData, |rt| Ok(cloak_core::PinnedArtifactStore::open(&rt.data_dir).data);
     pin_model_artifact(artifact: cloak_core::ModelArtifact) -> cloak_core::PinnedArtifactStoreData, |rt| {
@@ -2782,16 +2806,8 @@ rt_cmds! { async
                 Ok(serde_json::to_vec(&json!({ "object": "list", "data": data })).unwrap_or_default())
             }
             route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => {
-                let via_tor = match route { DoorRoute::PrimeInference => cfg.prime_tor, DoorRoute::OrbioGateway => cfg.orbio_tor, _ => fw.token_tor };
+                let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
-                let api_key: Option<String> = if route == DoorRoute::OrbioGateway {
-                    let svc = crate::orbio::shared_orbio(rt.data_dir.clone(), rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")));
-                    match svc.oauth().access_token(cfg.security_profile(), via_tor, Utc::now()).await {
-                        Ok(tok) => Some((*tok).clone()),
-                        Err(cloak_core::OrbioError::TorNotQualified(msg)) => return Err(AppError::Runtime(msg)),
-                        Err(_) => lock_state(&rt.credentials)?.provider_api_key(route.as_str()).map(str::to_string),
-                    }
-                } else { lock_state(&rt.credentials)?.provider_api_key(route.as_str()).map(str::to_string) };
                 let tr = compat_transport(rt, via_tor, fresh_64_hex_identity()).await?;
                 cloak_door::compat_list_models(route, &CloudRouteSettings::from_config(&cfg), api_key.as_deref(), tr).await
             }
@@ -4288,7 +4304,7 @@ pub fn run() {
             get_provider_credentials_status, set_near_api_key, verify_near_tee, verify_phala, set_venice_api_key, test_venice_connection, list_provider_models,
             set_provider_api_key, list_provider_definitions, get_provider_privacy_taxonomy, start_openrouter_pkce,
             list_vault_wallets, create_local_wallet, export_cloakvault, inspect_cloakvault, import_cloakvault, get_wallet_balances, quote_chain_bridge, execute_chain_bridge, list_bridge_transfers, refresh_bridge_transfer_status,
-            list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, get_user_model_overrides, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
+            list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
             list_pinned_model_artifacts, pin_model_artifact, remove_pinned_model_artifact, set_active_pinned_model_artifact, inspect_local_gguf, inspect_hf_gguf_repo, search_hf_gguf_repos, run_local_model_smoke_check, install_hf_model_artifact,
             get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, start_openface_download, start_model_share_seed, stop_model_share,
             get_platform_isolation_posture, run_local_model_extended_eval, compare_local_model_profiles, check_local_offline_readiness, export_model_recipe_bundle, import_model_recipe_bundle, build_owned_device_scope,

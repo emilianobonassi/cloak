@@ -1315,21 +1315,28 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let mut reservation_id = None;
     let mut open_hold: Option<OpenHold> = None;
     let mut perm_hold: Option<OpenPermissionHold> = None;
+    let reject_before_send = |reservation_id: Option<Uuid>, perm_hold: &mut Option<OpenPermissionHold>, err: DoorFailure, note: Option<String>| {
+        if let Some(res_id) = reservation_id {
+            state.lock_inner().spend_ledger.release(res_id, false);
+        }
+        if let Some(ph) = perm_hold.as_mut() {
+            ph.release();
+        }
+        let summary = note.unwrap_or_else(|| err.message.clone());
+        log_door_failure(&state, &admitted, route, Some(model_label.clone()), endpoint, "blocked", &err, masked_count, Vec::new(), summary, started);
+        err.into_http_response(anthropic)
+    };
     if route.uses_spend_ledger() {
         let perm_rem = admitted.app_id().and_then(|id| state.context_backend.get().and_then(|b| b.active_inference_budget_remaining_micro_usd(id)));
         if perm_rem == Some(0) {
-            let err = DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", "This app's temporary permission inference budget has been exhausted.");
-            log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-            return err.into_http_response(anthropic);
+            return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", "This app's temporary permission inference budget has been exhausted."), None);
         }
         let task_margin_rem = match (header_task_id.as_deref(), tm_data_dir.as_deref()) {
             (Some(tid), Some(dir)) => cloak_core::check_task_margin_budget(dir, tid, 1).map(|c| (c.allowed, c.remaining_micro_usd, c.reason)),
             _ => None,
         };
         if let Some((false, _, reason)) = task_margin_rem {
-            let err = DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", reason.unwrap_or_else(|| "Taskmarket worker margin cap reached; switch to Local AI ($0).".into()));
-            log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-            return err.into_http_response(anthropic);
+            return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", reason.unwrap_or_else(|| "Taskmarket worker margin cap reached; switch to Local AI ($0).".into())), None);
         }
         let (decision, held_micro_usd) = {
             let mut g = match state.try_lock_inner() { Ok(g) => g, Err(e) => return e.into_http_response(anthropic) };
@@ -1359,18 +1366,14 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             let (capped, hold) = hold::plan(outbound_bytes, pricing, cap);
             if perm_rem.is_some_and(|rem| hold > rem) {
                 drop(g);
-                let err = DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", "This request exceeds the remaining temporary permission inference budget.");
-                log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-                return err.into_http_response(anthropic);
+                return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", "This request exceeds the remaining temporary permission inference budget."), None);
             }
             if let (Some(tid), Some(dir)) = (header_task_id.as_deref(), tm_data_dir.as_deref())
                 && let Some(chk) = cloak_core::check_task_margin_budget(dir, tid, hold)
                 && !chk.allowed
             {
                 drop(g);
-                let err = DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", chk.reason.unwrap_or_else(|| "Taskmarket worker margin cap exceeded.".into()));
-                log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-                return err.into_http_response(anthropic);
+                return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", chk.reason.unwrap_or_else(|| "Taskmarket worker margin cap exceeded.".into())), None);
             }
             outbound_bytes = capped;
             let was_rewritten = route.rewords() && reworded > 0;
@@ -1400,10 +1403,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                         }
                         Ok(None) => {}
                         Err(msg) => {
-                            state.lock_inner().spend_ledger.release(id, false);
-                            let err = DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", msg);
-                            log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-                            return err.into_http_response(anthropic);
+                            return reject_before_send(Some(id), &mut perm_hold, DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", msg), None);
                         }
                     }
                 }
@@ -1414,31 +1414,19 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             SpendDecision::Rejected(rej) => {
                 let code = rej.door_error_code();
                 let err = DoorFailure::new(StatusCode::from_u16(rej.door_http_status()).unwrap_or(StatusCode::PAYMENT_REQUIRED), code, rej.to_string());
-                log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), format!("SpendGuard rejected request ({code})."), started);
-                return err.into_http_response(anthropic);
+                return reject_before_send(None, &mut perm_hold, err, Some(format!("SpendGuard rejected request ({code}).")));
             }
         }
     }
     // Re-check live SecurityProfile right before send for ALL callers (including guest agents).
     if let Some(refusal) = state.config().security_profile().route_refusal(route) {
-        if let Some(res_id) = reservation_id { state.lock_inner().spend_ledger.release(res_id, false); }
-        if let Some(ref mut ph) = perm_hold { ph.release(); }
-        let err = DoorFailure::security_profile_blocked(refusal);
-        log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-        return err.into_http_response(anthropic);
+        return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::security_profile_blocked(refusal), None);
     }
     if !admitted.agent && let Some(err) = state.refusal_before_send(admitted.id, route) {
-        if let Some(res_id) = reservation_id { state.lock_inner().spend_ledger.release(res_id, false); }
-        if let Some(ref mut ph) = perm_hold { ph.release(); }
-        log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-        return err.into_http_response(anthropic);
+        return reject_before_send(reservation_id, &mut perm_hold, err, None);
     }
     if route == DoorRoute::OrbioIncognito && streaming {
-        if let Some(res_id) = reservation_id { state.inner.lock().unwrap().spend_ledger.release(res_id, false); }
-        if let Some(ref mut ph) = perm_hold { ph.release(); }
-        let err = DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming.");
-        log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "blocked", &err, masked_count, Vec::new(), err.message.clone(), started);
-        return err.into_http_response(anthropic);
+        return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming."), None);
     }
     let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway);
     if is_streaming_compat {

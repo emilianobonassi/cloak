@@ -1045,18 +1045,8 @@ impl<'a> OpenGradientDispatchCtx<'a> {
     }
 }
 
-#[derive(Debug)]
-pub enum OpenGradientDispatchError {
-    InvalidParams(String),
-    Core(OpenGradientError),
-}
-
-impl From<OpenGradientError> for OpenGradientDispatchError {
-    fn from(err: OpenGradientError) -> Self { Self::Core(err) }
-}
-
-fn og_to_val<T: Serialize>(v: T) -> Result<Value, OpenGradientDispatchError> {
-    serde_json::to_value(v).map_err(|e| OpenGradientDispatchError::InvalidParams(e.to_string()))
+fn og_to_val<T: Serialize>(v: T) -> Result<Value, OpenGradientError> {
+    serde_json::to_value(v).map_err(|e| OpenGradientError::UnsupportedRequest(e.to_string()))
 }
 
 impl OpenGradientService {
@@ -1068,7 +1058,7 @@ impl OpenGradientService {
         action: &str,
         params: &Value,
         ctx: &OpenGradientDispatchCtx<'_>,
-    ) -> Result<Option<Value>, OpenGradientDispatchError> {
+    ) -> Result<Option<Value>, OpenGradientError> {
         let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
         let via_tor = if ctx.allow_param_via_tor {
             params.get("viaTor").and_then(Value::as_bool).unwrap_or(ctx.via_tor)
@@ -1092,20 +1082,20 @@ impl OpenGradientService {
                 ctx.wallet_address.map(str::to_string)
             }
         };
-        let resolve_wallet_pair = |addr_key: &str| -> Result<(String, Zeroizing<String>), OpenGradientDispatchError> {
+        let resolve_wallet_pair = |addr_key: &str| -> Result<(String, Zeroizing<String>), OpenGradientError> {
             if ctx.allow_param_wallet {
                 let addr = str_opt(addr_key)
                     .or(ctx.wallet_address)
-                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams(format!("{addr_key} is required")))?
+                    .ok_or_else(|| OpenGradientError::UnsupportedRequest(format!("{addr_key} is required")))?
                     .to_string();
                 let key = str_opt("privateKeyHex")
                     .or(ctx.wallet_key)
-                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("privateKeyHex is required".into()))?
+                    .ok_or_else(|| OpenGradientError::UnsupportedRequest("privateKeyHex is required".into()))?
                     .to_string();
                 Ok((addr, Zeroizing::new(key)))
             } else {
                 let (Some(addr), Some(key)) = (ctx.wallet_address, ctx.wallet_key) else {
-                    return Err(OpenGradientDispatchError::Core(OpenGradientError::WalletMissing));
+                    return Err(OpenGradientError::WalletMissing);
                 };
                 Ok((addr.to_string(), Zeroizing::new(key.to_string())))
             }
@@ -1119,17 +1109,17 @@ impl OpenGradientService {
             "set_settlement_mode" => {
                 let raw = str_opt("settlementMode").unwrap_or("private");
                 let mode = OpenGradientSettlementMode::parse(raw)
-                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams(format!("Invalid settlementMode '{raw}'")))?;
+                    .ok_or_else(|| OpenGradientError::UnsupportedRequest(format!("Invalid settlementMode '{raw}'")))?;
                 og_to_val(self.set_settlement_mode(mode)?)?
             }
             "set_relay_url" => {
                 let raw = str_opt("relayUrl")
-                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("relayUrl is required".into()))?;
+                    .ok_or_else(|| OpenGradientError::UnsupportedRequest("relayUrl is required".into()))?;
                 og_to_val(self.set_relay_url(raw)?)?
             }
             "opg_status" => {
                 let addr = resolve_wallet_addr("address")
-                    .ok_or(OpenGradientDispatchError::Core(OpenGradientError::WalletMissing))?;
+                    .ok_or(OpenGradientError::WalletMissing)?;
                 og_to_val(self.opg_wallet_status(ctx.profile, &addr, via_tor).await?)?
             }
             "opg_approve_permit2" => {
@@ -1145,7 +1135,7 @@ impl OpenGradientService {
                 let body = params
                     .get("body")
                     .cloned()
-                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("body JSON is required".into()))?;
+                    .ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
                 let pol = eff_policy();
                 og_to_val(self.run_private_ohttp(ctx.profile, &body, via_tor, &pol, ctx.spend_sink).await?)?
             }
@@ -1153,7 +1143,7 @@ impl OpenGradientService {
                 let body = params
                     .get("body")
                     .cloned()
-                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("body JSON is required".into()))?;
+                    .ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
                 let (addr, key) = resolve_wallet_pair("walletAddress")?;
                 let sm = str_opt("settlementMode").and_then(OpenGradientSettlementMode::parse);
                 let pol = eff_policy();
@@ -1202,7 +1192,7 @@ mod tests {
             .dispatch_shared_action("list_active_tees", &json!({ "viaTor": false }), &ctx)
             .await
             .unwrap_err();
-        assert!(matches!(err, OpenGradientDispatchError::Core(OpenGradientError::TorNotQualified(_))));
+        assert!(matches!(err, OpenGradientError::TorNotQualified(_)));
         let _ = fs::remove_dir_all(&dir);
     }
 

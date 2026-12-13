@@ -21,8 +21,8 @@ use cloak_core::local_models_workflows::{CompareProfilesRequest, EscalationBuild
 use cloak_core::mcp_firewall::{MCPFirewallEngine, MCPFirewallPolicy};
 use cloak_core::models::{DEFAULT_HUGGINGFACE_BASE_URL, ModelDownloadProgress, ModelFileSpec, OFFLINE_DATASETS_JSON, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, RewordingTier, TESTED_LOCAL_MODELS_JSON, check_model_updates, default_user_overrides_path, delete_model_preserving_shared_sidecars, detect_gpu_backend, detect_system_memory_gib, find_curated_model, is_safe_model_id, load_curated_catalog, load_user_model_overrides, local_weight_search_roots, recommended_for_hardware, reuse_cached_model_file, rewording_model_for_tier, scan_all_installed_models};
 use cloak_core::neural_pii::{NeuralPiiManager, NeuralSpanDetector};
-use cloak_core::opengradient::{OpenGradientError, service::{OpenGradientDispatchCtx, OpenGradientDispatchError, OpenGradientService}};
-use cloak_core::orbio::{policy::validate_incognito_openai_compat_request, service::{OrbioDispatchCtx, OrbioDispatchError, OrbioService}};
+use cloak_core::opengradient::{OpenGradientError, service::{OpenGradientDispatchCtx, OpenGradientService}};
+use cloak_core::orbio::{policy::validate_incognito_openai_compat_request, service::{OrbioDispatchCtx, OrbioService}};
 use cloak_core::prime::{PRIME_LOCAL_SPEND_CAP_DISCLAIMER, parse_prime_models};
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy};
 use cloak_core::provider_catalog::{CatalogStore, SignedCatalog};
@@ -778,6 +778,11 @@ fn dispatch_workspace_and_account(op: &str, params: Value) -> FfiResult {
             let (version, plain) = open_raw_envelope(&bytes, &pass).map_err(|e| FfiError::new("archive_error", e))?;
             Ok(json!({ "version": version, "plaintextBase64": b64_encode(&plain) }))
         }
+        "secrets_broker.client_scripts" => Ok(json!({
+            "agentInstructions": sb::AGENT_INSTRUCTIONS_SNIPPET,
+            "gitSshSign": sb::GIT_SSH_SIGN_SCRIPT,
+            "opRemote": sb::OP_REMOTE_SCRIPT,
+        })),
         "secrets_broker.clean" => {
             let p = ffi_params!(params; text: String, limit: usize);
             Ok(json!({ "text": sb::clean(&p.text, p.limit) }))
@@ -1162,10 +1167,6 @@ fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or(SecurityProfile::PrivateCloud);
     let via_tor = params.get("viaTor").and_then(Value::as_bool).unwrap_or(false);
-    let map_orbio_dispatch = |e: OrbioDispatchError| match e {
-        OrbioDispatchError::InvalidParams(msg) => FfiError::invalid(msg),
-        OrbioDispatchError::Core(err) => orbio_err(err),
-    };
 
     match action {
         "status" => val(get_or_open_orbio_with_tor(Some(data_dir), tor).suite_status(profile)),
@@ -1208,7 +1209,7 @@ fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
             };
             ffi_runtime()
                 .block_on(svc.dispatch_shared_action(other, &params, &ctx))
-                .map_err(map_orbio_dispatch)?
+                .map_err(orbio_err)?
                 .ok_or_else(|| FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}")))
         }
     }
@@ -1236,10 +1237,6 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
         cloak_door::providers::shared_opengradient_service(data_dir.clone(), tor)
     } else {
         cloak_door::providers::shared_opengradient_service_existing_tor(data_dir.clone())
-    };
-    let map_og_dispatch = |e: OpenGradientDispatchError| match e {
-        OpenGradientDispatchError::InvalidParams(msg) => FfiError::invalid(msg),
-        OpenGradientDispatchError::Core(err) => og_err(err),
     };
 
     match action {
@@ -1300,7 +1297,7 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
             };
             ffi_runtime()
                 .block_on(svc.dispatch_shared_action(other, &params, &ctx))
-                .map_err(map_og_dispatch)?
+                .map_err(og_err)?
                 .ok_or_else(|| FfiError::new("unknown_op", format!("unsupported opengradient op: {op}")))
         }
     }

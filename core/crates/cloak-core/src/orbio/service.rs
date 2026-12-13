@@ -733,18 +733,8 @@ impl<'a> OrbioDispatchCtx<'a> {
     }
 }
 
-#[derive(Debug)]
-pub enum OrbioDispatchError {
-    InvalidParams(String),
-    Core(OrbioError),
-}
-
-impl From<OrbioError> for OrbioDispatchError {
-    fn from(err: OrbioError) -> Self { Self::Core(err) }
-}
-
-fn orbio_to_val<T: serde::Serialize>(v: T) -> Result<Value, OrbioDispatchError> {
-    serde_json::to_value(v).map_err(|e| OrbioDispatchError::InvalidParams(e.to_string()))
+fn orbio_to_val<T: serde::Serialize>(v: T) -> Result<Value, OrbioError> {
+    serde_json::to_value(v).map_err(|e| OrbioError::InvalidRequest(e.to_string()))
 }
 
 impl OrbioService {
@@ -755,7 +745,7 @@ impl OrbioService {
         action: &str,
         params: &Value,
         ctx: &OrbioDispatchCtx<'_>,
-    ) -> Result<Option<Value>, OrbioDispatchError> {
+    ) -> Result<Option<Value>, OrbioError> {
         let via_tor = if ctx.allow_param_via_tor {
             params.get("viaTor").and_then(Value::as_bool).unwrap_or(ctx.via_tor)
         } else {
@@ -804,7 +794,7 @@ impl OrbioService {
             "run_private_text" => {
                 let raw = params.get("request").unwrap_or(params);
                 let mut req: OrbioPrivateTextRequest = serde_json::from_value(raw.clone())
-                    .map_err(|e| OrbioDispatchError::InvalidParams(format!("invalid private text request: {e}")))?;
+                    .map_err(|e| OrbioError::InvalidRequest(format!("invalid private text request: {e}")))?;
                 if !ctx.allow_param_via_tor {
                     req.via_tor = ctx.via_tor;
                 }
@@ -826,7 +816,7 @@ impl OrbioService {
             "call_tool" => {
                 let raw = params.get("request").unwrap_or(params);
                 let mut req: OrbioToolCallRequest = serde_json::from_value(raw.clone())
-                    .map_err(|e| OrbioDispatchError::InvalidParams(format!("invalid tool request: {e}")))?;
+                    .map_err(|e| OrbioError::InvalidRequest(format!("invalid tool request: {e}")))?;
                 if !ctx.allow_param_via_tor {
                     req.via_tor = ctx.via_tor;
                 }
@@ -837,7 +827,7 @@ impl OrbioService {
             "call_infra" => {
                 let raw = params.get("request").unwrap_or(params);
                 let mut req: OrbioInfraCallRequest = serde_json::from_value(raw.clone())
-                    .map_err(|e| OrbioDispatchError::InvalidParams(format!("invalid infra request: {e}")))?;
+                    .map_err(|e| OrbioError::InvalidRequest(format!("invalid infra request: {e}")))?;
                 if !ctx.allow_param_via_tor {
                     req.via_tor = ctx.via_tor;
                 }
@@ -874,7 +864,7 @@ mod tests {
             .dispatch_shared_action("list_private_models", &json!({ "viaTor": false }), &ctx)
             .await
             .unwrap_err();
-        assert!(matches!(err, OrbioDispatchError::Core(OrbioError::TorNotQualified(_))));
+        assert!(matches!(err, OrbioError::TorNotQualified(_)));
         let _ = fs::remove_dir_all(&dir);
     }
 
