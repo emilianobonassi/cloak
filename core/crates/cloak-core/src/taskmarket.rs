@@ -840,20 +840,7 @@ impl TaskmarketAdapter for DirectApiAdapter {
         })
     }
     fn get_legal_current(&self) -> BoxFuture<'_, Result<LegalBundleInfo, TaskmarketError>> {
-        Box::pin(async move {
-            let v = self.get_json("/legal/current", vec![], None).await?;
-            let src = v.get("bundle").filter(|b| b.is_object()).unwrap_or(&v);
-            Ok(LegalBundleInfo {
-                bundle_version: j_str(src, &["bundleVersion", "version"]).unwrap_or_default(),
-                bundle_digest: j_str(src, &["bundleDigest", "digest"]).unwrap_or_default(),
-                policies: parse_legal_policies(src),
-                acceptance_available: j_bool(src, &["acceptanceAvailable"]).unwrap_or(true),
-                enforcement_enabled: j_bool(src, &["enforcementEnabled"]).unwrap_or(true),
-                bundle_status: j_str(src, &["status"]),
-                acceptance_statement: j_str(src, &["acceptanceStatement"]),
-                raw: v,
-            })
-        })
+        Box::pin(async move { Ok(parse_legal_bundle_info(self.get_json("/legal/current", vec![], None).await?)) })
     }
     fn post_legal_challenge<'a>(
         &'a self, wallet_address: &'a str,
@@ -1005,23 +992,23 @@ impl TaskmarketAdapter for BundledCliAdapter {
         Box::pin(async move { let mut a = vec!["get".into()]; if let Some(id) = intent_id { a.push(id.into()); } else if let Some(k) = idempotency_key { a.extend(["--idempotency-key".into(), k.into()]); } match self.run_subcommand("intents", &a, None, 0).await { Ok(v) => Ok(Some(parse_intent_record(&v))), Err(_) => Ok(None) } })
     }
     fn get_legal_current(&self) -> BoxFuture<'_, Result<LegalBundleInfo, TaskmarketError>> {
-        Box::pin(async move {
-            let v = self.run_subcommand("legal", &["status".into()], None, 0).await?;
-            let src = v.get("bundle").filter(|b| b.is_object()).unwrap_or(&v);
-            Ok(LegalBundleInfo {
-                bundle_version: j_str(src, &["bundleVersion", "version"]).unwrap_or_default(),
-                bundle_digest: j_str(src, &["bundleDigest", "digest"]).unwrap_or_default(),
-                policies: parse_legal_policies(src),
-                acceptance_available: j_bool(src, &["acceptanceAvailable"]).unwrap_or(true),
-                enforcement_enabled: j_bool(src, &["enforcementEnabled"]).unwrap_or(true),
-                bundle_status: j_str(src, &["status"]),
-                acceptance_statement: j_str(src, &["acceptanceStatement"]),
-                raw: v,
-            })
-        })
+        Box::pin(async move { Ok(parse_legal_bundle_info(self.run_subcommand("legal", &["status".into()], None, 0).await?)) })
     }
     fn post_legal_challenge<'a>(&'a self, _: &'a str,) -> BoxFuture<'a, Result<LegalChallenge, TaskmarketError>> { Box::pin(async { Err(TaskmarketError::Adapter("Use DirectApi adapter or `taskmarket legal accept` for legal challenge".into(),)) }) }
     fn post_legal_accept<'a>(&'a self, _: &'a Value,) -> BoxFuture<'a, Result<Value, TaskmarketError>> { Box::pin(async { Err(TaskmarketError::Adapter("Use DirectApi adapter or `taskmarket legal accept` for legal acceptance".into(),)) }) }
+}
+fn parse_legal_bundle_info(v: Value) -> LegalBundleInfo {
+    let src = v.get("bundle").filter(|b| b.is_object()).unwrap_or(&v);
+    LegalBundleInfo {
+        bundle_version: j_str(src, &["bundleVersion", "version"]).unwrap_or_default(),
+        bundle_digest: j_str(src, &["bundleDigest", "digest"]).unwrap_or_default(),
+        policies: parse_legal_policies(src),
+        acceptance_available: j_bool(src, &["acceptanceAvailable"]).unwrap_or(true),
+        enforcement_enabled: j_bool(src, &["enforcementEnabled"]).unwrap_or(true),
+        bundle_status: j_str(src, &["status"]),
+        acceptance_statement: j_str(src, &["acceptanceStatement"]),
+        raw: v,
+    }
 }
 // ---- Scoped, Bounded HTTP Event Feed Consumer (Bugs 11, 12, 13, 14 — Zero XMTP!) ----
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ScopedEventCursor { pub anchor_cursor: Option<String>, pub last_cursor: Option<String>, pub anchored_at: Option<DateTime<Utc>> } #[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct EventFeedState { pub anchor_cursor: Option<String>, pub last_cursor: Option<String>,

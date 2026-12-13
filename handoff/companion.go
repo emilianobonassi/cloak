@@ -1208,39 +1208,50 @@ func validateChatTurnResponse(body []byte, expectedTurnID string) ([]byte, error
 	return json.Marshal(resp)
 }
 
-func (s *server) serveChatTurn(w http.ResponseWriter, r *http.Request) {
+func (s *server) prepareChatRequest(w http.ResponseWriter, r *http.Request, allowDefaultTurnID bool) (chatTurnRequest, string, context.Context, func(), DarkbloomYieldCallback, bool) {
 	if r.Method != "POST" {
 		http.NotFound(w, r)
-		return
+		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	var req chatTurnRequest
 	if !decode(w, r, &req) {
-		return
+		return chatTurnRequest{}, "", nil, nil, nil, false
+	}
+	if allowDefaultTurnID && req.TurnID == "" {
+		req.TurnID = randomUUIDv4()
 	}
 	if err := validateChatTurnRequest(&req); err != nil {
 		http.Error(w, err.Error(), 400)
-		return
+		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	deviceHash, ok := s.requirePairedLocked(w, r)
 	if !ok {
-		return
+		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	if s.meshLocked {
 		s.mu.Unlock()
 		writeMeshLockedError(w)
-		return
+		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	for _, fid := range req.SharedFolderIDs {
 		if !slices.Contains(s.store.data.ScreenshotFolders, fid) {
 			s.mu.Unlock()
 			http.Error(w, "folder unavailable", 403)
-			return
+			return chatTurnRequest{}, "", nil, nil, nil, false
 		}
 	}
 	turnCtx, endStream := s.registerStreamLocked(r.Context(), deviceHash)
-	defer endStream()
 	yieldFn := s.YieldDarkbloomForMeshTurn
 	s.mu.Unlock()
+	return req, deviceHash, turnCtx, endStream, yieldFn, true
+}
+
+func (s *server) serveChatTurn(w http.ResponseWriter, r *http.Request) {
+	req, _, turnCtx, endStream, yieldFn, ok := s.prepareChatRequest(w, r, false)
+	if !ok {
+		return
+	}
+	defer endStream()
 
 	yielded, releaseDarkbloom := invokeDarkbloomYield(turnCtx, yieldFn, "chat-turn")
 	defer releaseDarkbloom()
@@ -1815,36 +1826,13 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 	if !s.requirePaired(w, r) {
 		return
 	}
-	var req chatTurnRequest
-	if !decode(w, r, &req) {
-		return
-	}
-	if req.TurnID == "" {
-		req.TurnID = randomUUIDv4()
-	}
-	if err := validateChatTurnRequest(&req); err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-	deviceHash, ok := s.requirePairedLocked(w, r)
+	req, deviceHash, turnCtx, endStream, yieldFn, ok := s.prepareChatRequest(w, r, true)
 	if !ok {
 		return
 	}
-	if s.meshLocked {
-		s.mu.Unlock()
-		writeMeshLockedError(w)
-		return
-	}
-	for _, fid := range req.SharedFolderIDs {
-		if !slices.Contains(s.store.data.ScreenshotFolders, fid) {
-			s.mu.Unlock()
-			http.Error(w, "folder unavailable", 403)
-			return
-		}
-	}
-	cb, yieldFn := s.ChatStreamCallback, s.YieldDarkbloomForMeshTurn
-	turnCtx, endStream := s.registerStreamLocked(r.Context(), deviceHash)
 	defer endStream()
+	s.mu.Lock()
+	cb := s.ChatStreamCallback
 	s.mu.Unlock()
 
 	yielded, releaseDarkbloom := invokeDarkbloomYield(turnCtx, yieldFn, "chat-stream")

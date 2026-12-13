@@ -176,6 +176,26 @@ impl SandboxedOrbioWorker {
             .await
     }
 
+    fn cancel_and_terminate(&mut self, target_id: Option<u64>) -> OrbioError {
+        if let Some(target) = target_id {
+            let cancel_id = self.next_cmd_id;
+            self.next_cmd_id += 1;
+            let _ = self.write_json_line(&json!({
+                "type": "cmd", "id": cancel_id, "op": "cancel", "params": { "targetId": target },
+            }));
+        }
+        self.terminate();
+        OrbioError::VerificationFailed("Cancelled by user.".into())
+    }
+
+    fn unwrap_read_timeout<T>(&mut self, res: Result<Result<T, tokio::task::JoinError>, tokio::time::error::Elapsed>) -> Result<T, OrbioError> {
+        match res {
+            Ok(Ok(tuple)) => Ok(tuple),
+            Ok(Err(_)) => { self.terminate(); Err(OrbioError::WorkerUnavailable("worker reader task failed".into())) }
+            Err(_) => { self.terminate(); Err(OrbioError::WorkerUnavailable("Orbio Incognito worker timed out waiting for response.".into())) }
+        }
+    }
+
     /// Executes a command in the zero-network Node worker with optional cooperative + hard
     /// cancellation via `(cancelled_flag, notify)`.
     #[allow(clippy::too_many_arguments)]
@@ -194,8 +214,7 @@ impl SandboxedOrbioWorker {
         F: FnMut(OrbioProgressStage),
     {
         if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
-            self.terminate();
-            return Err(OrbioError::VerificationFailed("Cancelled by user.".into()));
+            return Err(self.cancel_and_terminate(None));
         }
 
         let cmd_id = self.next_cmd_id;
@@ -209,16 +228,7 @@ impl SandboxedOrbioWorker {
 
         loop {
             if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
-                let cancel_id = self.next_cmd_id;
-                self.next_cmd_id += 1;
-                let _ = self.write_json_line(&json!({
-                    "type": "cmd",
-                    "id": cancel_id,
-                    "op": "cancel",
-                    "params": { "targetId": cmd_id },
-                }));
-                self.terminate();
-                return Err(OrbioError::VerificationFailed("Cancelled by user.".into()));
+                return Err(self.cancel_and_terminate(Some(cmd_id)));
             }
 
             let mut stdout = self
@@ -238,52 +248,15 @@ impl SandboxedOrbioWorker {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 if flag.load(Ordering::SeqCst) {
-                    self.terminate();
-                    return Err(OrbioError::VerificationFailed("Cancelled by user.".into()));
+                    return Err(self.cancel_and_terminate(None));
                 }
                 tokio::select! {
-                    _ = &mut notified => {
-                        let cancel_id = self.next_cmd_id;
-                        self.next_cmd_id += 1;
-                        let _ = self.write_json_line(&json!({
-                            "type": "cmd",
-                            "id": cancel_id,
-                            "op": "cancel",
-                            "params": { "targetId": cmd_id },
-                        }));
-                        self.terminate();
-                        return Err(OrbioError::VerificationFailed("Cancelled by user.".into()));
-                    }
-                    res = tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, &mut read_future) => {
-                        match res {
-                            Ok(Ok(tuple)) => tuple,
-                            Ok(Err(_)) => {
-                                self.terminate();
-                                return Err(OrbioError::WorkerUnavailable("worker reader task failed".into()));
-                            }
-                            Err(_) => {
-                                self.terminate();
-                                return Err(OrbioError::WorkerUnavailable(
-                                    "Orbio Incognito worker timed out waiting for response.".into(),
-                                ));
-                            }
-                        }
-                    }
+                    _ = &mut notified => return Err(self.cancel_and_terminate(Some(cmd_id))),
+                    res = tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, &mut read_future) => self.unwrap_read_timeout(res)?,
                 }
             } else {
-                match tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, read_future).await {
-                    Ok(Ok(tuple)) => tuple,
-                    Ok(Err(_)) => {
-                        self.terminate();
-                        return Err(OrbioError::WorkerUnavailable("worker reader task failed".into()));
-                    }
-                    Err(_) => {
-                        self.terminate();
-                        return Err(OrbioError::WorkerUnavailable(
-                            "Orbio Incognito worker timed out waiting for response.".into(),
-                        ));
-                    }
-                }
+                let res = tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, read_future).await;
+                self.unwrap_read_timeout(res)?
             };
             self.stdout = Some(stdout);
 
@@ -323,14 +296,10 @@ impl SandboxedOrbioWorker {
                         let notified = notify.notified();
                         tokio::pin!(notified);
                         if flag.load(Ordering::SeqCst) {
-                            self.terminate();
-                            return Err(OrbioError::VerificationFailed("Cancelled by user.".into()));
+                            return Err(self.cancel_and_terminate(None));
                         }
                         tokio::select! {
-                            _ = &mut notified => {
-                                self.terminate();
-                                return Err(OrbioError::VerificationFailed("Cancelled by user.".into()));
-                            }
+                            _ = &mut notified => return Err(self.cancel_and_terminate(None)),
                             r = broker.execute_worker_request(profile, &req, access_token, via_tor) => r,
                         }
                     } else {

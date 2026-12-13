@@ -200,14 +200,6 @@ struct ShieldedPrivateSwapView: View {
         }
     }
 
-    private static func isConfirmedPreBroadcastRefusal(_ error: any Error) -> Bool {
-        if error is CancellationError { return true }
-        if let p = error as? ShieldedWalletProblem {
-            return p == .authenticationCancelled || p == .offline || p == .noWallet || p == .cannotStart
-        }
-        return false
-    }
-
     private func confirmSwap(quote: PrivateSwapQuote, request: PrivateSwapQuoteRequest) {
         guard !isSubmitting else { return }
         errorMessage = nil; isSubmitting = true; isAuthenticating = (onAuthenticateOwner != nil)
@@ -228,7 +220,7 @@ struct ShieldedPrivateSwapView: View {
             } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
                 await ledger.releaseQuoteHash(sha); consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); return
             } catch {
-                if Self.isConfirmedPreBroadcastRefusal(error) {
+                if isConfirmedPreBroadcastRefusal(error) {
                     await ledger.releaseQuoteHash(sha); consumedHashesSnapshot = await ledger.snapshotConsumedHashes()
                 }
                 errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
@@ -414,14 +406,6 @@ struct ShieldedFundPrivateAIView: View {
         }
     }
 
-    private static func isConfirmedPreBroadcastRefusal(_ error: any Error) -> Bool {
-        if error is CancellationError { return true }
-        if let p = error as? ShieldedWalletProblem {
-            return p == .authenticationCancelled || p == .offline || p == .noWallet || p == .cannotStart
-        }
-        return false
-    }
-
     private func confirmFunding(quote: PrivateAIFundingQuote, request: PrivateAIFundingQuoteRequest) {
         guard !isSubmitting else { return }
         errorMessage = nil; isSubmitting = true; isAuthenticating = (onAuthenticateOwner != nil)
@@ -445,7 +429,7 @@ struct ShieldedFundPrivateAIView: View {
                 consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
                 return
             } catch {
-                if Self.isConfirmedPreBroadcastRefusal(error) {
+                if isConfirmedPreBroadcastRefusal(error) {
                     await ledger.releaseQuoteHash(sha)
                     if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
                     consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
@@ -454,6 +438,14 @@ struct ShieldedFundPrivateAIView: View {
             }
         }
     }
+}
+
+private func isConfirmedPreBroadcastRefusal(_ error: any Error) -> Bool {
+    if error is CancellationError { return true }
+    if let p = error as? ShieldedWalletProblem {
+        return p == .authenticationCancelled || p == .offline || p == .noWallet || p == .cannotStart
+    }
+    return false
 }
 
 private struct PrivateAITargetCard: View {

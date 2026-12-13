@@ -620,3 +620,142 @@ pub struct OrbioSuiteStatus {
     pub recent_receipts: Vec<OrbioVerificationReceipt>,
     pub unresolved_operations: usize,
 }
+
+pub(super) fn validate_tool_name<'a>(name: &'a str, kind: &str) -> Result<&'a str, OrbioError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(OrbioError::BrokerBlocked(format!("invalid {kind} name '{name}'")));
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn parse_json_items(body: &[u8], code: &str, k1: &str, k2: &str) -> Result<Vec<Value>, OrbioError> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| OrbioError::UpstreamError {
+        status: 502, code: code.into(), message: e.to_string(), retryable: false,
+    })?;
+    Ok(v.get(k1).or_else(|| v.get(k2)).and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+pub(super) fn parse_object_args_and_max_cost(
+    arguments: &Value,
+    req_cap: Option<u64>,
+    kind: &str,
+) -> Result<(Value, Option<u64>), OrbioError> {
+    let body_val = if arguments.is_null() {
+        serde_json::json!({})
+    } else if arguments.is_object() {
+        arguments.clone()
+    } else {
+        return Err(OrbioError::BrokerBlocked(format!("{kind} arguments must be a JSON object.")));
+    };
+    let body_max = if let Some(raw_max) = body_val.get("max_cost") {
+        let Some(parsed) = parse_credit_to_micro_usd(raw_max) else {
+            return Err(OrbioError::BudgetRejected("Invalid arguments.max_cost value.".into()));
+        };
+        if let Some(cap) = req_cap && parsed > cap {
+            return Err(OrbioError::BudgetRejected(format!(
+                "arguments.max_cost ({}) exceeds approved max_cost_micro_usd ({}).",
+                format_micro_usd_credit(parsed), format_micro_usd_credit(cap)
+            )));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    Ok((body_val, body_max))
+}
+
+pub(super) fn extract_upstream_error(status: u16, parsed: &Value, default_code: &str, default_msg: &str) -> OrbioError {
+    let err = parsed.get("error");
+    OrbioError::UpstreamError {
+        status,
+        code: err.and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or(default_code).into(),
+        message: err.and_then(|e| e.get("message").or(Some(e))).and_then(Value::as_str).unwrap_or(default_msg).into(),
+        retryable: err.and_then(|e| e.get("retryable")).and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn worker_get_bytes(
+    profile: crate::security_profile::SecurityProfile,
+    feature: &str,
+    oauth: &oauth::OrbioOAuthManager,
+    broker: &broker::OrbioNetworkBroker,
+    api_v1_base: Option<&str>,
+    path: &str,
+    require_auth: bool,
+    err_code: &str,
+    via_tor: bool,
+) -> Result<Vec<u8>, OrbioError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    if profile != crate::security_profile::SecurityProfile::PrivateCloud {
+        return Err(OrbioError::ProfileBlocked(profile.refusal_message(feature)));
+    }
+    let token = match oauth.access_token(profile, via_tor, Utc::now()).await {
+        Ok(t) => Some(t),
+        Err(e) if require_auth => return Err(e),
+        Err(_) => None,
+    };
+    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
+    let req = broker::WorkerHttpRequest {
+        method: "GET".into(), url: format!("{base}{path}"), headers: std::collections::BTreeMap::new(), body_base64: None,
+    };
+    let resp = broker.execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor).await?;
+    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
+    if !(200..300).contains(&resp.status) {
+        return Err(OrbioError::UpstreamError {
+            status: resp.status, code: err_code.into(), message: String::from_utf8_lossy(&bytes).into_owned(), retryable: resp.status >= 500,
+        });
+    }
+    Ok(bytes)
+}
+
+pub(super) fn settle_tool_cost(
+    spend_sink: &dyn OrbioSpendSink,
+    reservation_id: Uuid,
+    parsed: &Value,
+    fallback_est: Option<u64>,
+) -> CostStatus {
+    if let Some(actual) = extract_reported_cost_micro_usd(parsed) {
+        spend_sink.settle(reservation_id, actual, crate::spend_guard::SpendCostSource::Reported, None);
+        CostStatus::Settled
+    } else if let Some(est) = fallback_est {
+        spend_sink.settle(reservation_id, est, crate::spend_guard::SpendCostSource::Estimated, None);
+        CostStatus::Estimated
+    } else {
+        spend_sink.mark_ambiguous(reservation_id, Some(crate::spend_guard::SpendCostSource::Unknown));
+        CostStatus::CostPending
+    }
+}
+
+pub(super) struct ReservationDropGuard<'a> {
+    pub journal: Option<(&'a std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
+    pub spend_sink: &'a dyn OrbioSpendSink,
+    pub reservation_id: Option<Uuid>,
+    pub dispatched: bool,
+    pub armed: bool,
+}
+
+impl Drop for ReservationDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let (state, cost) = if self.dispatched {
+            (crate::task_grant::OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
+        } else {
+            (crate::task_grant::OperationState::Cancelled, None)
+        };
+        if let Some((journal, op_id)) = self.journal && let Ok(mut j) = journal.lock() {
+            let _ = j.transition(op_id, state, cost, Utc::now());
+        }
+        if let Some(rid) = self.reservation_id {
+            if self.dispatched {
+                self.spend_sink.mark_ambiguous(rid, Some(crate::spend_guard::SpendCostSource::Unknown));
+            } else {
+                self.spend_sink.release(rid, true);
+            }
+        }
+    }
+}

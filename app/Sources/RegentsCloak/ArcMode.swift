@@ -286,9 +286,7 @@ final class ArcMode {
         await pollCCTPAttestation(for: cleaned)
     }
 
-    func dismissPendingCCTPBurn() { if let a = pendingCCTPBurn { removePendingCCTPBurn(txHash: a.burnTxHash) } }
     func dismissCCTPBurn(txHash: String) { removePendingCCTPBurn(txHash: txHash) }
-    func pollPendingCCTPAttestation() async { if let a = pendingCCTPBurn { await pollCCTPAttestation(for: a.burnTxHash) } }
 
     func pollCCTPAttestation(for burnTxHash: String) async {
         guard let record = queuedCCTPBurns.first(where: { $0.burnTxHash.lowercased() == burnTxHash.lowercased() }) else { return }
@@ -304,10 +302,6 @@ final class ArcMode {
             pendingCCTPBurn = PendingCCTPBurn(burnTxHash: record.burnTxHash, sourceDomain: record.sourceDomain, destinationDomain: record.destinationDomain, recipient: record.recipient, amount: record.amount, attestation: att)
             lastNotice = att.isReady ? "Circle IRIS v2 attestation ready — choose a Base ETH wallet and press Complete Base Mint." : "IRIS v2 status: \(att.status). Try again in a few seconds."
         }
-    }
-
-    func completePendingCCTPMint(gasWallet: MintGasWallet = .veniceBase) async {
-        if let a = pendingCCTPBurn { await completeCCTPMint(for: a.burnTxHash, gasWallet: gasWallet) }
     }
 
     func completeCCTPMint(for burnTxHash: String, gasWallet: MintGasWallet = .veniceBase) async {

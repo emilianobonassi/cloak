@@ -322,29 +322,10 @@ impl OrbioService {
         profile: SecurityProfile,
         via_tor: bool,
     ) -> Result<Vec<OrbioPrivateModel>, OrbioError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Incognito")));
-        }
-        let token = self.oauth.access_token(profile, via_tor, Utc::now()).await.ok();
-        let req = WorkerHttpRequest {
-            method: "GET".into(),
-            url: format!("{}/incognito/models", self.api_v1_base.trim_end_matches('/')),
-            headers: BTreeMap::new(),
-            body_base64: None,
-        };
-        let resp = self
-            .broker
-            .execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor)
-            .await?;
-        let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-        if !(200..300).contains(&resp.status) {
-            return Err(OrbioError::UpstreamError {
-                status: resp.status,
-                code: "incognito_models_failed".into(),
-                message: String::from_utf8_lossy(&bytes).into_owned(),
-                retryable: resp.status >= 500,
-            });
-        }
+        let bytes = super::worker_get_bytes(
+            profile, "Orbio Incognito", &self.oauth, &self.broker, Some(&self.api_v1_base),
+            "/incognito/models", false, "incognito_models_failed", via_tor,
+        ).await?;
         let models = parse_incognito_models(&bytes)?;
         if let Ok(mut cache) = self.private_model_rates.lock() {
             for m in &models {
@@ -360,29 +341,10 @@ impl OrbioService {
         profile: SecurityProfile,
         via_tor: bool,
     ) -> Result<Vec<OrbioGatewayModel>, OrbioError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Gateway")));
-        }
-        let token = self.oauth.access_token(profile, via_tor, Utc::now()).await.ok();
-        let req = WorkerHttpRequest {
-            method: "GET".into(),
-            url: format!("{}/models", self.api_v1_base.trim_end_matches('/')),
-            headers: BTreeMap::new(),
-            body_base64: None,
-        };
-        let resp = self
-            .broker
-            .execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor)
-            .await?;
-        let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-        if !(200..300).contains(&resp.status) {
-            return Err(OrbioError::UpstreamError {
-                status: resp.status,
-                code: "gateway_models_failed".into(),
-                message: String::from_utf8_lossy(&bytes).into_owned(),
-                retryable: resp.status >= 500,
-            });
-        }
+        let bytes = super::worker_get_bytes(
+            profile, "Orbio Gateway", &self.oauth, &self.broker, Some(&self.api_v1_base),
+            "/models", false, "gateway_models_failed", via_tor,
+        ).await?;
         parse_gateway_models(&bytes)
     }
 
@@ -987,18 +949,7 @@ fn parse_per_token_to_mtok(pricing: Option<&serde_json::Map<String, Value>>, key
 }
 
 pub fn parse_incognito_models(body: &[u8]) -> Result<Vec<OrbioPrivateModel>, OrbioError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| OrbioError::UpstreamError {
-        status: 502,
-        code: "incognito_models_parse".into(),
-        message: e.to_string(),
-        retryable: false,
-    })?;
-    let items = v
-        .get("data")
-        .or_else(|| v.get("models"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let items = super::parse_json_items(body, "incognito_models_parse", "data", "models")?;
     let mut out = Vec::new();
     for item in items {
         let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
@@ -1032,18 +983,7 @@ pub fn parse_incognito_models(body: &[u8]) -> Result<Vec<OrbioPrivateModel>, Orb
 }
 
 pub fn parse_gateway_models(body: &[u8]) -> Result<Vec<OrbioGatewayModel>, OrbioError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| OrbioError::UpstreamError {
-        status: 502,
-        code: "gateway_models_parse".into(),
-        message: e.to_string(),
-        retryable: false,
-    })?;
-    let items = v
-        .get("data")
-        .or_else(|| v.get("models"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let items = super::parse_json_items(body, "gateway_models_parse", "data", "models")?;
     let mut out = Vec::new();
     for item in items {
         let Some(id) = item.get("id").and_then(Value::as_str) else { continue };

@@ -15,15 +15,15 @@ use uuid::Uuid;
 
 use super::{
     ORBIO_API_V1_BASE, ORBIO_SCOPE_SOCIAL, ORBIO_SCOPE_TOOLS, OrbioError, OrbioSpendSink,
-    OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec,
+    OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec, ReservationDropGuard,
     broker::{OrbioNetworkBroker, WorkerHttpRequest},
-    extract_reported_cost_micro_usd, format_micro_usd_credit, oauth::OrbioOAuthManager,
-    parse_credit_to_micro_usd,
+    extract_upstream_error, format_micro_usd_credit, oauth::OrbioOAuthManager,
+    parse_credit_to_micro_usd, parse_json_items, parse_object_args_and_max_cost,
+    settle_tool_cost, validate_tool_name, worker_get_bytes,
 };
 use crate::{
     security_profile::SecurityProfile,
-    spend_guard::{SpendCostSource, SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote},
-    task_grant::CostStatus,
+    spend_guard::{SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote},
 };
 
 fn is_publish_tool(name: &str) -> bool {
@@ -46,32 +46,8 @@ fn requires_social_oauth_scope(name: &str) -> bool {
     ) || is_publish_tool(name)
 }
 
-fn validate_tool_name(name: &str) -> Result<&str, OrbioError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 80
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(OrbioError::BrokerBlocked(format!("invalid Orbio tool name '{name}'")));
-    }
-    Ok(trimmed)
-}
-
 pub fn parse_tools_list(body: &[u8]) -> Result<Vec<OrbioToolSpec>, OrbioError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| OrbioError::UpstreamError {
-        status: 502,
-        code: "tools_parse".into(),
-        message: e.to_string(),
-        retryable: false,
-    })?;
-    let items = v
-        .get("data")
-        .or_else(|| v.get("tools"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let items = parse_json_items(body, "tools_parse", "data", "tools")?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let Some(name) = item.get("name").or_else(|| item.get("id")).and_then(Value::as_str) else {
@@ -123,29 +99,9 @@ pub async fn list_tools(
     api_v1_base: Option<&str>,
     via_tor: bool,
 ) -> Result<Vec<OrbioToolSpec>, OrbioError> {
-    if profile != SecurityProfile::PrivateCloud {
-        return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Tools")));
-    }
-    let token = oauth.access_token(profile, via_tor, Utc::now()).await.ok();
-    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
-    let req = WorkerHttpRequest {
-        method: "GET".into(),
-        url: format!("{base}/tools"),
-        headers: BTreeMap::new(),
-        body_base64: None,
-    };
-    let resp = broker
-        .execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor)
-        .await?;
-    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-    if !(200..300).contains(&resp.status) {
-        return Err(OrbioError::UpstreamError {
-            status: resp.status,
-            code: "tools_list_failed".into(),
-            message: String::from_utf8_lossy(&bytes).into_owned(),
-            retryable: resp.status >= 500,
-        });
-    }
+    let bytes = worker_get_bytes(
+        profile, "Orbio Tools", oauth, broker, api_v1_base, "/tools", false, "tools_list_failed", via_tor,
+    ).await?;
     parse_tools_list(&bytes)
 }
 
@@ -178,7 +134,7 @@ pub async fn call_tool_with_sink(
     if profile != SecurityProfile::PrivateCloud {
         return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Tools")));
     }
-    let tool_name = validate_tool_name(&req.tool_name)?;
+    let tool_name = validate_tool_name(&req.tool_name, "Orbio tool")?;
     let requires_publish = is_publish_tool(tool_name);
     let required_scope = if requires_social_oauth_scope(tool_name) {
         ORBIO_SCOPE_SOCIAL
@@ -194,30 +150,8 @@ pub async fn call_tool_with_sink(
         )));
     }
 
-    let mut body_val = if req.arguments.is_null() {
-        json!({})
-    } else if req.arguments.is_object() {
-        req.arguments.clone()
-    } else {
-        return Err(OrbioError::BrokerBlocked("Orbio tool arguments must be a JSON object.".into()));
-    };
-    let body_max_micro_usd = if let Some(raw_max) = body_val.get("max_cost") {
-        let Some(parsed) = parse_credit_to_micro_usd(raw_max) else {
-            return Err(OrbioError::BudgetRejected("Invalid arguments.max_cost value.".into()));
-        };
-        if let Some(req_cap) = req.max_cost_micro_usd
-            && parsed > req_cap
-        {
-            return Err(OrbioError::BudgetRejected(format!(
-                "arguments.max_cost ({}) exceeds approved max_cost_micro_usd ({}).",
-                format_micro_usd_credit(parsed),
-                format_micro_usd_credit(req_cap)
-            )));
-        }
-        Some(parsed)
-    } else {
-        None
-    };
+    let (mut body_val, body_max_micro_usd) =
+        parse_object_args_and_max_cost(&req.arguments, req.max_cost_micro_usd, "Orbio tool")?;
 
     let now = Utc::now();
     let operation_id = Uuid::new_v4();
@@ -254,49 +188,22 @@ pub async fn call_tool_with_sink(
         SpendDecision::Rejected(rej) => return Err(OrbioError::BudgetRejected(rej.to_string())),
     };
 
-    struct ToolReservationGuard<'a> {
-        spend_sink: &'a dyn OrbioSpendSink,
-        reservation_id: Uuid,
-        dispatched: bool,
-        armed: bool,
-    }
-    impl Drop for ToolReservationGuard<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                if self.dispatched {
-                    self.spend_sink.mark_ambiguous(self.reservation_id, Some(SpendCostSource::Unknown));
-                } else {
-                    self.spend_sink.release(self.reservation_id, true);
-                }
-            }
-        }
-    }
-    let mut res_guard = ToolReservationGuard {
+    let mut res_guard = ReservationDropGuard {
+        journal: None,
         spend_sink,
-        reservation_id,
+        reservation_id: Some(reservation_id),
         dispatched: false,
         armed: true,
     };
 
-    let token = match oauth.access_token(profile, req.via_tor, now).await {
-        Ok(t) => t,
-        Err(e) => {
-            res_guard.armed = false;
-            spend_sink.release(reservation_id, true);
-            return Err(e);
-        }
-    };
+    let token = oauth.access_token(profile, req.via_tor, now).await?;
 
     let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
     // Unconditionally stamp the SpendLedger-authorized ceiling so body `max_cost` can never exceed it.
     if let Some(obj) = body_val.as_object_mut() {
         obj.insert("max_cost".into(), Value::String(format_micro_usd_credit(max_micro_usd)));
     }
-    let payload = serde_json::to_vec(&body_val).map_err(|e| {
-        res_guard.armed = false;
-        spend_sink.release(reservation_id, true);
-        OrbioError::BrokerBlocked(e.to_string())
-    })?;
+    let payload = serde_json::to_vec(&body_val).map_err(|e| OrbioError::BrokerBlocked(e.to_string()))?;
     let mut headers = BTreeMap::new();
     headers.insert("content-type".into(), "application/json".into());
     headers.insert("idempotency-key".into(), idem);
@@ -329,39 +236,10 @@ pub async fn call_tool_with_sink(
         } else {
             spend_sink.mark_ambiguous(reservation_id, None);
         }
-        let msg = parsed
-            .get("error")
-            .and_then(|e| e.get("message").or(Some(e)))
-            .and_then(Value::as_str)
-            .unwrap_or("Orbio tool call failed")
-            .to_string();
-        return Err(OrbioError::UpstreamError {
-            status: resp.status,
-            code: parsed
-                .get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool_error")
-                .into(),
-            message: msg,
-            retryable: parsed
-                .get("error")
-                .and_then(|e| e.get("retryable"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        });
+        return Err(extract_upstream_error(resp.status, &parsed, "tool_error", "Orbio tool call failed"));
     }
 
-    let cost_status = if let Some(actual) = extract_reported_cost_micro_usd(&parsed) {
-        spend_sink.settle(reservation_id, actual, SpendCostSource::Reported, None);
-        CostStatus::Settled
-    } else if let Some(explicit_est) = req.max_cost_micro_usd {
-        spend_sink.settle(reservation_id, explicit_est, SpendCostSource::Estimated, None);
-        CostStatus::Estimated
-    } else {
-        spend_sink.mark_ambiguous(reservation_id, Some(SpendCostSource::Unknown));
-        CostStatus::CostPending
-    };
+    let cost_status = settle_tool_cost(spend_sink, reservation_id, &parsed, req.max_cost_micro_usd);
     Ok(OrbioToolCallResult {
         operation_id,
         tool_name: tool_name.to_string(),

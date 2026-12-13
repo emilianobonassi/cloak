@@ -122,24 +122,14 @@ impl ModelMatrixStore {
     fn bundle_path(&self) -> PathBuf { self.dir.join("model-matrix.v1.bundle.json") }
     fn min_revision_path(&self) -> PathBuf { self.dir.join("model-matrix.gen2.min-revision") }
     fn stored_min_revision(&self) -> Option<String> {
-        let from_floor = fs::read_to_string(self.min_revision_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let from_bundle = fs::read(self.bundle_path()).ok()
             .and_then(|b| serde_json::from_slice::<StoredModelMatrixBundle>(&b).ok())
             .filter(|b| b.trust_generation >= CATALOG_TRUST_GENERATION)
-            .and_then(|b| b.min_revision)
-            .filter(|s| !s.trim().is_empty());
-        match (from_floor, from_bundle) {
-            (Some(a), Some(b)) => Some(if compare_catalog_revisions(&a, &b) == Ordering::Greater { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+            .and_then(|b| b.min_revision);
+        crate::provider_catalog::read_stored_min_revision(&self.min_revision_path(), from_bundle)
     }
     fn effective_min_revision(&self, current_rev: &str) -> String {
-        match self.stored_min_revision() {
-            Some(saved) if compare_catalog_revisions(&saved, current_rev) == Ordering::Greater => saved,
-            _ => current_rev.to_string(),
-        }
+        crate::provider_catalog::max_catalog_revision(self.stored_min_revision(), current_rev)
     }
     pub fn bundled() -> (AllowedModelMatrix, RecommendedModelMatrix) {
         let a: AllowedModelMatrix = serde_json::from_str(BUNDLED_ALLOWED_MATRIX_JSON).expect("bundled allowed matrix valid");

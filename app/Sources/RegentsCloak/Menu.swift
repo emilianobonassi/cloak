@@ -56,7 +56,7 @@ struct PinnedAppCloud {
 final class StatusMenu: NSObject, NSMenuDelegate {
     private let supervisor: Supervisor; private let download: ModelDownload; private let settings: AppSettings; private let door: Door
     private let indicator: MenuBarIndicator; private let updateAvailability: UpdateAvailability
-    private let showChat, showLocalWork, showConnectedApps, showLocalWorkspace, showShieldedWallet, showFunds, showTour, showDetails, showSettings, showCommandWheel, checkForUpdates, refreshUpdateAvailability: () -> Void
+    private let actions: MenuPanelController.Actions
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength), menu = NSMenu(), header = NSMenuItem(), headerView = MenuHeaderView()
     private var panelController: MenuPanelController?; private var rightClickMonitor: Any?; private var bloomAnimationTask: Task<Void, Never>?; private var bloomFrame = 0; private var open = false
 
@@ -70,21 +70,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     init(
         supervisor: Supervisor, download: ModelDownload, settings: AppSettings, door: Door, indicator: MenuBarIndicator,
         updateAvailability: UpdateAvailability = UpdateAvailability(),
-        showChat: @escaping () -> Void, showLocalWork: @escaping () -> Void, showConnectedApps: @escaping () -> Void, showLocalWorkspace: @escaping () -> Void,
-        showShieldedWallet: @escaping () -> Void, inspectDoorRequest: @escaping (UUID) -> Void, showFunds: @escaping () -> Void,
-        showTour: @escaping () -> Void, showDetails: @escaping () -> Void, showSettings: @escaping () -> Void, showCommandWheel: @escaping () -> Void = {},
-        checkForUpdates: @escaping () -> Void, refreshUpdateAvailability: @escaping () -> Void = {}, submitPrompt: @escaping (String) -> Void,
-        selectMode: @escaping (Chat.Kind) -> Void, activeMode: @escaping () -> Chat.Kind,
-        fundsBadge: @escaping () -> String?, cloudCreditGlance: @escaping () -> CloudCreditGlance? = { nil },
-        menuStatusSnapshot: @escaping () -> CloakMenuStatus.Snapshot
+        actions: MenuPanelController.Actions
     ) {
         self.supervisor = supervisor; self.download = download; self.settings = settings; self.door = door; self.indicator = indicator; self.updateAvailability = updateAvailability
-        self.showChat = showChat; self.showLocalWork = showLocalWork; self.showConnectedApps = showConnectedApps; self.showLocalWorkspace = showLocalWorkspace
-        self.showShieldedWallet = showShieldedWallet; self.showFunds = showFunds; self.showTour = showTour
-        self.showDetails = showDetails; self.showSettings = showSettings; self.showCommandWheel = showCommandWheel; self.checkForUpdates = checkForUpdates; self.refreshUpdateAvailability = refreshUpdateAvailability
+        self.actions = actions
         super.init()
         header.view = headerView
-        headerView.act = { [unowned self] fix in
+        headerView.act = { [unowned self, showChat = actions.showChat, showDetails = actions.showDetails] fix in
             menu.cancelTracking()
             switch fix { case .start: supervisor.send(.start); showChat(); case .download: showDetails(); case .repair: download.repair(); showDetails(); case .showModel: Fix.showModel() }
         }
@@ -93,11 +85,6 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         item.button?.image = MenuBarIcon.image(supervisor.phase)
         if Places.isDev { item.button?.title = Places.devLabel.map { " DEV \($0)" } ?? " DEV"; item.button?.imagePosition = .imageLeading; item.button?.toolTip = "\(Places.devDisplayName) (isolated local test build)" }
         if #available(macOS 27.0, *) {
-            #if DARKBLOOM
-            let actions = MenuPanelController.Actions(showChat: showChat, showLocalWork: showLocalWork, showConnectedApps: showConnectedApps, showLocalWorkspace: showLocalWorkspace, showShieldedWallet: showShieldedWallet, inspectDoorRequest: inspectDoorRequest, showFunds: showFunds, showTour: showTour, showDetails: showDetails, showSettings: showSettings, showCommandWheel: showCommandWheel, checkForUpdates: checkForUpdates, refreshUpdateAvailability: refreshUpdateAvailability, submitPrompt: submitPrompt, selectMode: selectMode, activeMode: activeMode, lastChat: { AppDelegate.current.lastChat?.at }, continueLastChat: { AppDelegate.current.continueLastChat() }, fundsBadge: fundsBadge, cloudCreditGlance: cloudCreditGlance, menuStatusSnapshot: menuStatusSnapshot, showDarkbloom: { AppDelegate.current.showDarkbloom() })
-            #else
-            let actions = MenuPanelController.Actions(showChat: showChat, showLocalWork: showLocalWork, showConnectedApps: showConnectedApps, showLocalWorkspace: showLocalWorkspace, showShieldedWallet: showShieldedWallet, inspectDoorRequest: inspectDoorRequest, showFunds: showFunds, showTour: showTour, showDetails: showDetails, showSettings: showSettings, showCommandWheel: showCommandWheel, checkForUpdates: checkForUpdates, refreshUpdateAvailability: refreshUpdateAvailability, submitPrompt: submitPrompt, selectMode: selectMode, activeMode: activeMode, lastChat: { AppDelegate.current.lastChat?.at }, continueLastChat: { AppDelegate.current.continueLastChat() }, fundsBadge: fundsBadge, cloudCreditGlance: cloudCreditGlance, menuStatusSnapshot: menuStatusSnapshot)
-            #endif
             panelController = MenuPanelController(supervisor: supervisor, download: download, settings: settings, door: door, indicator: indicator, updateAvailability: updateAvailability, actions: actions)
             item.expandedInterfaceDelegate = self
             rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
@@ -105,7 +92,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
                 let classicMenu = event.modifierFlags.contains(.option)
                 Task { @MainActor [weak self, weak button] in
                     guard let self, let button else { return }
-                    if classicMenu { self.showContextMenu(below: button) } else { self.item.expandedInterfaceSession?.cancel(); self.showCommandWheel() }
+                    if classicMenu { self.showContextMenu(below: button) } else { self.item.expandedInterfaceSession?.cancel(); self.actions.showCommandWheel() }
                 }
                 return nil
             }
@@ -176,7 +163,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
     }
 
-    private func saveCloudChoice(for app: AgentApp, _ change: (inout AgentAppPolicy) -> Void) { if !door.updateAppPolicy(app.id, change) { showConnectedApps() } }
+    private func saveCloudChoice(for app: AgentApp, _ change: (inout AgentAppPolicy) -> Void) { if !door.updateAppPolicy(app.id, change) { actions.showConnectedApps() } }
     func menuNeedsUpdate(_ menu: NSMenu) { download.refresh(); rebuild() }
     func menuWillOpen(_ menu: NSMenu) { open = true }
     func menuDidClose(_ menu: NSMenu) { open = false; if #available(macOS 27.0, *), panelController != nil { item.menu = nil; item.expandedInterfaceDelegate = self } }
@@ -209,16 +196,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(Action("Cloak \(supervisor.manifest.release) · Port \(door.port)", symbol: "doc.on.doc") { [supervisor, door] in Clipboard.copy("Cloak \(supervisor.manifest.release)\nOpenAI: \(door.address)\nAnthropic: \(door.baseURL)\nContext MCP: \(door.contextMCPURL)") })
         menu.addItem(.separator()); addPinnedApps()
-        if AppDelegate.current.lastChat != nil { menu.addItem(Action("Continue Chat", symbol: "arrow.uturn.forward") { AppDelegate.current.continueLastChat() }) }
-        menu.addItem(Action("Command Wheel (⌥⇧Space)", symbol: "circle.grid.cross", run: showCommandWheel))
-        menu.addItem(Action("Open Chat", symbol: "bubble.left", run: showChat))
-        menu.addItem(Action("Local", symbol: "laptopcomputer", run: showLocalWorkspace))
-        menu.addItem(Action("Work", symbol: "briefcase", run: showLocalWork))
-        menu.addItem(Action("Cloud", symbol: "cloud", run: showFunds))
-        if ShieldedWalletView.isAvailable { menu.addItem(Action("Private Funds Wallet", symbol: "lock.shield", run: showShieldedWallet)) }
-        menu.addItem(Action("External Apps", symbol: "cable.connector", run: showConnectedApps))
+        if actions.lastChat() != nil { menu.addItem(Action("Continue Chat", symbol: "arrow.uturn.forward", run: actions.continueLastChat)) }
+        menu.addItem(Action("Command Wheel (⌥⇧Space)", symbol: "circle.grid.cross", run: actions.showCommandWheel))
+        menu.addItem(Action("Open Chat", symbol: "bubble.left", run: actions.showChat))
+        menu.addItem(Action("Local", symbol: "laptopcomputer", run: actions.showLocalWorkspace))
+        menu.addItem(Action("Work", symbol: "briefcase", run: actions.showLocalWork))
+        menu.addItem(Action("Cloud", symbol: "cloud", run: actions.showFunds))
+        if ShieldedWalletView.isAvailable { menu.addItem(Action("Private Funds Wallet", symbol: "lock.shield", run: actions.showShieldedWallet)) }
+        menu.addItem(Action("External Apps", symbol: "cable.connector", run: actions.showConnectedApps))
         #if DARKBLOOM
-        if indicator.isDarkbloomServing { menu.addItem(Action("Darkbloom Earn…", symbol: "server.rack") { AppDelegate.current.showDarkbloom() }) }
+        if indicator.isDarkbloomServing { menu.addItem(Action("Darkbloom Earn…", symbol: "server.rack", run: actions.showDarkbloom)) }
         #endif
         if settings.securityProfile.allowsAnyCloud {
             menu.addItem(.separator())
@@ -233,8 +220,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
         let availableUpdate = settings.securityProfile == .privateCloud ? updateAvailability.availableVersion : nil
-        menu.addItem(Action(availableUpdate.map { "Update Available \($0.hasPrefix("v") ? $0 : "v\($0)")" } ?? "Check for Updates…", symbol: "arrow.down.circle", run: checkForUpdates))
-        menu.addItem(Action("Settings…", symbol: "gearshape", key: ",", run: showSettings))
+        menu.addItem(Action(availableUpdate.map { "Update Available \($0.hasPrefix("v") ? $0 : "v\($0)")" } ?? "Check for Updates…", symbol: "arrow.down.circle", run: actions.checkForUpdates))
+        menu.addItem(Action("Settings…", symbol: "gearshape", key: ",", run: actions.showSettings))
         menu.addItem(Action("Quit Cloak", symbol: "power", key: "q") { NSApp.terminate(nil) })
     }
 }
@@ -245,7 +232,7 @@ extension StatusMenu: NSStatusItemExpandedInterfaceDelegate {
         MainActor.assumeIsolated {
             if let event = NSApp.currentEvent, event.type == .rightMouseDown || event.type == .rightMouseUp || event.modifierFlags.contains(.control), let button = item.button {
                 let classicMenu = event.modifierFlags.contains(.option); item.expandedInterfaceSession?.cancel()
-                Task { @MainActor [weak self, weak button] in guard let self, let button else { return }; if classicMenu { self.showContextMenu(below: button) } else { self.showCommandWheel() } }
+                Task { @MainActor [weak self, weak button] in guard let self, let button else { return }; if classicMenu { self.showContextMenu(below: button) } else { self.actions.showCommandWheel() } }
                 return
             }
             panelController?.show(below: item) { [weak self] in self?.item.expandedInterfaceSession?.cancel() }

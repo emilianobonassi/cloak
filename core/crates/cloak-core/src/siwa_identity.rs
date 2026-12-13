@@ -613,46 +613,52 @@ impl SiwaIdentityManager {
             .ok_or(SiwaError::AgentNotFound(agent_id))
     }
 
-    /// Pauses local signing for this agent on this device and purges any cached
-    /// SIWA receipts for it (does not revoke remote grants).
-    pub fn pause_identity(&self, agent_id: Uuid) -> Result<SiwaAgentRecord, SiwaError> {
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit(
+        &self,
+        recorded_at: DateTime<Utc>,
+        agent: &SiwaAgentRecord,
+        grant_id: Option<Uuid>,
+        caller: GrantCaller,
+        action: SiwaServiceAction,
+        authority: String,
+        decision: &str,
+        refusal_code: Option<String>,
+        http_status: Option<u16>,
+        summary: String,
+    ) {
+        self.append_audit(&SiwaSigningAuditEntry {
+            entry_id: Uuid::new_v4(), recorded_at, agent_id: agent.agent_id, subject: agent.subject.clone(),
+            grant_id, caller, action: action.as_str().into(), method: action.http_method().into(),
+            path: action.http_path().into(), authority, decision: decision.into(), refusal_code, http_status, summary,
+        });
+    }
+
+    fn set_identity_status(&self, agent_id: Uuid, next: SiwaAgentStatus, verb: &str) -> Result<SiwaAgentRecord, SiwaError> {
         self.mutate_state(|state| {
-            let agent = state
-                .agents
-                .iter_mut()
-                .find(|a| a.agent_id == agent_id)
-                .ok_or(SiwaError::AgentNotFound(agent_id))?;
+            let agent = state.agents.iter_mut().find(|a| a.agent_id == agent_id).ok_or(SiwaError::AgentNotFound(agent_id))?;
             if agent.status == SiwaAgentStatus::Revoked {
                 return Err(SiwaError::ActionRefused {
                     code: "agent_revoked".into(),
-                    reason: "Cannot pause a permanently revoked agent identity.".into(),
+                    reason: format!("Cannot {verb} a permanently revoked agent identity."),
                 });
             }
-            agent.status = SiwaAgentStatus::Paused;
+            agent.status = next;
             agent.updated_at = Utc::now();
             let out = agent.clone();
-            state.receipts.retain(|r| r.agent_id != agent_id);
+            if next == SiwaAgentStatus::Paused { state.receipts.retain(|r| r.agent_id != agent_id); }
             Ok(out)
         })
     }
 
+    /// Pauses local signing for this agent on this device and purges any cached
+    /// SIWA receipts for it (does not revoke remote grants).
+    pub fn pause_identity(&self, agent_id: Uuid) -> Result<SiwaAgentRecord, SiwaError> {
+        self.set_identity_status(agent_id, SiwaAgentStatus::Paused, "pause")
+    }
+
     pub fn resume_identity(&self, agent_id: Uuid) -> Result<SiwaAgentRecord, SiwaError> {
-        self.mutate_state(|state| {
-            let agent = state
-                .agents
-                .iter_mut()
-                .find(|a| a.agent_id == agent_id)
-                .ok_or(SiwaError::AgentNotFound(agent_id))?;
-            if agent.status == SiwaAgentStatus::Revoked {
-                return Err(SiwaError::ActionRefused {
-                    code: "agent_revoked".into(),
-                    reason: "Cannot resume a permanently revoked agent identity.".into(),
-                });
-            }
-            agent.status = SiwaAgentStatus::Active;
-            agent.updated_at = Utc::now();
-            Ok(agent.clone())
-        })
+        self.set_identity_status(agent_id, SiwaAgentStatus::Active, "resume")
     }
 
     /// Permanently revokes the local signing key (erases sealed key material,
@@ -830,26 +836,8 @@ impl SiwaIdentityManager {
         let now = Utc::now();
         let authority = extract_authority(&self.endpoints.regents_url)?;
         if !(200..300).contains(&status) {
-            self.append_audit(&SiwaSigningAuditEntry {
-                entry_id: Uuid::new_v4(),
-                recorded_at: now,
-                agent_id: agent.agent_id,
-                subject: agent.subject.clone(),
-                grant_id: None,
-                caller: GrantCaller::NativeChat,
-                action: action.as_str().into(),
-                method: action.http_method().into(),
-                path: action.http_path().into(),
-                authority,
-                decision: "upstream_refused".into(),
-                refusal_code: payload
-                    .get("code")
-                    .or_else(|| payload.pointer("/error/code"))
-                    .and_then(Value::as_str)
-                    .map(String::from),
-                http_status: Some(status),
-                summary: format!("Regents rejected pairing with HTTP {status}"),
-            });
+            let code = payload.get("code").or_else(|| payload.pointer("/error/code")).and_then(Value::as_str).map(String::from);
+            self.record_audit(now, &agent, None, GrantCaller::NativeChat, action, authority, "upstream_refused", code, Some(status), format!("Regents rejected pairing with HTTP {status}"));
             return Err(SiwaError::Protocol(
                 "regents".into(),
                 format!("pairing failed with HTTP {status}: {payload}"),
@@ -892,22 +880,7 @@ impl SiwaIdentityManager {
             Ok(stored.clone())
         })?;
 
-        self.append_audit(&SiwaSigningAuditEntry {
-            entry_id: Uuid::new_v4(),
-            recorded_at: now,
-            agent_id: updated.agent_id,
-            subject: updated.subject.clone(),
-            grant_id: None,
-            caller: GrantCaller::NativeChat,
-            action: action.as_str().into(),
-            method: action.http_method().into(),
-            path: action.http_path().into(),
-            authority,
-            decision: "allowed".into(),
-            refusal_code: None,
-            http_status: Some(status),
-            summary: "Paired with a Regents account via one-time code".into(),
-        });
+        self.record_audit(now, &updated, None, GrantCaller::NativeChat, action, authority, "allowed", None, Some(status), "Paired with a Regents account via one-time code".into());
 
         Ok(updated)
     }
@@ -961,22 +934,7 @@ impl SiwaIdentityManager {
 
             // 1. Privacy profile gate (8C)
             if let Err(SiwaError::ProfileBlocked(reason)) = enforce_network_profile(profile) {
-                self.append_audit(&SiwaSigningAuditEntry {
-                    entry_id: Uuid::new_v4(),
-                    recorded_at: now,
-                    agent_id: agent.agent_id,
-                    subject: agent.subject.clone(),
-                    grant_id: Some(grant_id),
-                    caller,
-                    action: action.as_str().into(),
-                    method: action.http_method().into(),
-                    path: action.http_path().into(),
-                    authority: authority.clone(),
-                    decision: "denied".into(),
-                    refusal_code: Some("profile_blocked".into()),
-                    http_status: None,
-                    summary: reason.clone(),
-                });
+                self.record_audit(now, &agent, Some(grant_id), caller, action, authority.clone(), "denied", Some("profile_blocked".into()), None, reason.clone());
                 return Err(SiwaError::ProfileBlocked(reason));
             }
 
@@ -988,22 +946,7 @@ impl SiwaIdentityManager {
                 &self.endpoints.regents_url,
                 now,
             ) {
-                self.append_audit(&SiwaSigningAuditEntry {
-                    entry_id: Uuid::new_v4(),
-                    recorded_at: now,
-                    agent_id: agent.agent_id,
-                    subject: agent.subject.clone(),
-                    grant_id: Some(grant_id),
-                    caller,
-                    action: action.as_str().into(),
-                    method: action.http_method().into(),
-                    path: action.http_path().into(),
-                    authority: authority.clone(),
-                    decision: "denied".into(),
-                    refusal_code: Some(code.clone()),
-                    http_status: None,
-                    summary: reason.clone(),
-                });
+                self.record_audit(now, &agent, Some(grant_id), caller, action, authority.clone(), "denied", Some(code.clone()), None, reason.clone());
                 return Err(SiwaError::ActionRefused { code, reason });
             }
 
@@ -1022,25 +965,7 @@ impl SiwaIdentityManager {
         {
             Ok(res) => res,
             Err(err) => {
-                self.append_audit(&SiwaSigningAuditEntry {
-                    entry_id: Uuid::new_v4(),
-                    recorded_at: Utc::now(),
-                    agent_id: agent.agent_id,
-                    subject: agent.subject.clone(),
-                    grant_id: Some(grant_id),
-                    caller,
-                    action: action.as_str().into(),
-                    method: action.http_method().into(),
-                    path: action.http_path().into(),
-                    authority,
-                    decision: "error".into(),
-                    refusal_code: Some("transport_error".into()),
-                    http_status: None,
-                    summary: format!(
-                        "{} -> transport error after call slot reserved: {err}",
-                        action.summary()
-                    ),
-                });
+                self.record_audit(Utc::now(), &agent, Some(grant_id), caller, action, authority, "error", Some("transport_error".into()), None, format!("{} -> transport error after call slot reserved: {err}", action.summary()));
                 return Err(err);
             }
         };
@@ -1051,22 +976,7 @@ impl SiwaIdentityManager {
             self.endpoints.regents_url.trim_end_matches('/'),
             action.http_path()
         );
-        self.append_audit(&SiwaSigningAuditEntry {
-            entry_id: Uuid::new_v4(),
-            recorded_at: Utc::now(),
-            agent_id: agent.agent_id,
-            subject: agent.subject.clone(),
-            grant_id: Some(grant_id),
-            caller,
-            action: action.as_str().into(),
-            method: action.http_method().into(),
-            path: action.http_path().into(),
-            authority,
-            decision: "allowed".into(),
-            refusal_code: None,
-            http_status: Some(status),
-            summary: format!("{} -> HTTP {status}", action.summary()),
-        });
+        self.record_audit(Utc::now(), &agent, Some(grant_id), caller, action, authority, "allowed", None, Some(status), format!("{} -> HTTP {status}", action.summary()));
 
         Ok(SiwaActionExecutionResult {
             agent_id: agent.agent_id,

@@ -90,19 +90,6 @@ enum PrivateJSONDirectory {
         return v
     }
 
-    static func loadForMutation<T: Decodable>(_ type: T.Type, from file: URL, default fallback: T) throws -> T {
-        guard FileManager.default.fileExists(atPath: file.path) else { return fallback }
-        let data = try Data(contentsOf: file)
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        do { return try dec.decode(T.self, from: data) }
-        catch {
-            let backup = CorruptFileQuarantine.save(data, beside: file)
-            logger.error("refusing overwrite of corrupt \(file.lastPathComponent, privacy: .public); quarantined as \(backup?.lastPathComponent ?? "none", privacy: .public)")
-            let note = backup.map { " A backup was saved as \($0.lastPathComponent)." } ?? ""
-            throw PrivateInboxError("Cloak couldn't read \(file.lastPathComponent) without risking data loss.\(note)")
-        }
-    }
-
     static func save<T: Encodable>(_ value: T, to file: URL, in folder: URL) throws {
         try prepare(folder)
         if FileManager.default.fileExists(atPath: file.path),

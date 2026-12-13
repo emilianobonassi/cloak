@@ -44,9 +44,7 @@ extension AppDelegate {
         logger.notice("opened \(Launch.manifest.release, privacy: .public) (\(Launch.manifest.build, privacy: .public))")
         door.setPaused(AppSettings.standard.doorPaused)
         menuBarIndicator.modelDownloads = downloads.filter { !$0.rewords }
-        menu = StatusMenu(
-            supervisor: supervisor, download: download, settings: .standard, door: door, indicator: menuBarIndicator,
-            updateAvailability: updates.availability,
+        let menuActions = MenuPanelController.Actions(
             showChat: showChat, showLocalWork: { [unowned self] in self.showLocalWork() }, showConnectedApps: showAgents, showLocalWorkspace: showLocalWorkspace,
             showShieldedWallet: showShieldedWallet, inspectDoorRequest: inspectDoorRequest, showFunds: showCloudAndFunds,
             showTour: showTour, showDetails: showDetails, showSettings: showSettings,
@@ -60,6 +58,8 @@ extension AppDelegate {
                 publishWidgetSnapshot()
             },
             activeMode: { [unowned self] in madeChat?.kind ?? .llama },
+            lastChat: { AppDelegate.current.lastChat?.at },
+            continueLastChat: { AppDelegate.current.continueLastChat() },
             fundsBadge: { [unowned self] in
                 guard let chat = madeChat else { return nil }
                 return UnifiedBalanceBuilder.snapshot(
@@ -69,6 +69,9 @@ extension AppDelegate {
             },
             cloudCreditGlance: { [unowned self] in makeCloudCreditGlance() },
             menuStatusSnapshot: { [unowned self] in makeMenuStatusSnapshot() })
+        menu = StatusMenu(
+            supervisor: supervisor, download: download, settings: .standard, door: door, indicator: menuBarIndicator,
+            updateAvailability: updates.availability, actions: menuActions)
 
         Task { [door] in for await paused in Observations({ AppSettings.standard.doorPaused }) { door.setPaused(paused) } }
         if !Places.isDev { startWidgetSync(); registerWidgetCommandObserver() }

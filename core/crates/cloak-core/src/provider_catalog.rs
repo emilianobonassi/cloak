@@ -135,6 +135,22 @@ pub fn verify_catalog_bytes_at(
     Ok(catalog)
 }
 
+pub(crate) fn read_stored_min_revision(floor_path: &Path, from_bundle: Option<String>) -> Option<String> {
+    let from_floor = fs::read_to_string(floor_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let from_bundle = from_bundle.filter(|s| !s.trim().is_empty());
+    match (from_floor, from_bundle) {
+        (Some(a), Some(b)) => Some(if compare_catalog_revisions(&a, &b) == Ordering::Greater { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+pub(crate) fn max_catalog_revision(saved: Option<String>, current_rev: &str) -> String {
+    match saved {
+        Some(s) if compare_catalog_revisions(&s, current_rev) == Ordering::Greater => s,
+        _ => current_rev.to_string(),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredCatalogBundle {
@@ -156,24 +172,14 @@ impl CatalogStore {
     fn bundle_path(&self) -> PathBuf { self.cache_dir.join("provider-catalog.v1.bundle.json") }
     fn min_revision_path(&self) -> PathBuf { self.cache_dir.join("provider-catalog.gen2.min-revision") }
     fn stored_min_revision(&self) -> Option<String> {
-        let from_floor = fs::read_to_string(self.min_revision_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let from_bundle = fs::read(self.bundle_path()).ok()
             .and_then(|b| serde_json::from_slice::<StoredCatalogBundle>(&b).ok())
             .filter(|b| b.trust_generation >= CATALOG_TRUST_GENERATION)
-            .and_then(|b| b.min_revision)
-            .filter(|s| !s.trim().is_empty());
-        match (from_floor, from_bundle) {
-            (Some(a), Some(b)) => Some(if compare_catalog_revisions(&a, &b) == Ordering::Greater { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+            .and_then(|b| b.min_revision);
+        read_stored_min_revision(&self.min_revision_path(), from_bundle)
     }
     fn effective_min_revision(&self, current_rev: &str) -> String {
-        match self.stored_min_revision() {
-            Some(saved) if compare_catalog_revisions(&saved, current_rev) == Ordering::Greater => saved,
-            _ => current_rev.to_string(),
-        }
+        max_catalog_revision(self.stored_min_revision(), current_rev)
     }
     /// Loads the cached signed catalog ONLY if it belongs to `CATALOG_TRUST_GENERATION`,
     /// passes signature/expiry/invariant verification, exceeds the bundled revision, AND is

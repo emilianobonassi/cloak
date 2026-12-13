@@ -18,7 +18,7 @@ final class MenuPanelController: NSObject {
         let lastChat: () -> Date?; let continueLastChat: () -> Void; let fundsBadge: () -> String?
         let cloudCreditGlance: () -> CloudCreditGlance?; let menuStatusSnapshot: () -> CloakMenuStatus.Snapshot
         #if DARKBLOOM
-        let showDarkbloom: () -> Void
+        private(set) var showDarkbloom: @MainActor () -> Void = { AppDelegate.current.showDarkbloom() }
         #endif
     }
     @MainActor @Observable final class PanelState { var selectedMode: Chat.Kind = .llama; var choosingCloudFor: UUID?; var lastChat: Date?; var showEndpoints = false }
