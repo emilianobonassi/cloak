@@ -3,12 +3,12 @@ use crate::{
     DEFAULT_REGENTS_SERVICE_URL as SITE, DEFAULT_SIWA_AUDIENCE, PrivacyShield, SecurityProfile,
     SiwaActionGrant, SiwaAgentRecord, SiwaAgentStatus, SiwaError, SiwaIdentityManager,
     taskmarket_tempo::TorSocksResolver,
+    work_http::{self, BoundedReadError, InFlightRegistry},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
-use tokio::sync::oneshot;
+use std::{path::Path, sync::LazyLock, time::Duration};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -22,7 +22,7 @@ pub struct Request {
 impl Request {
     pub fn cancel_if_cancel(&self) -> Option<Reply> {
         if self.op != Operation::Cancel { return None; }
-        let target = self.request_id.as_deref().and_then(valid_key).unwrap_or(&self.input);
+        let target = self.request_id.as_deref().and_then(InFlightRegistry::valid_key).unwrap_or(&self.input);
         cancel_request(target);
         Some(reply(vec![]))
     }
@@ -117,22 +117,7 @@ pub fn valid_url(url: &str) -> bool {
     }
 }
 
-enum CancelSlot { Active(u64, oneshot::Sender<()>), Tombstone(Instant) }
-static IN_FLIGHT: LazyLock<Mutex<HashMap<String, CancelSlot>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn valid_key(id: &str) -> Option<&str> { let k = id.trim(); (!k.is_empty() && k.len() <= 128).then_some(k) }
-fn prune_tombstones(g: &mut HashMap<String, CancelSlot>, now: Instant) {
-    g.retain(|_, v| !matches!(v, CancelSlot::Tombstone(ts) if now.saturating_duration_since(*ts) > Duration::from_secs(30)));
-}
-
-struct CancelGuard(String, u64);
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(g.get(&self.0), Some(CancelSlot::Active(t, _)) if *t == self.1) { g.remove(&self.0); }
-    }
-}
+static IN_FLIGHT: LazyLock<InFlightRegistry> = LazyLock::new(InFlightRegistry::new);
 
 pub(crate) fn validate_tor_socks_proxy(via_tor: bool, tor_socks_proxy: Option<&str>, msg: &str) -> Result<(), String> {
     if !via_tor {
@@ -158,48 +143,7 @@ pub(crate) fn validate_tor_socks_proxy(via_tor: bool, tor_socks_proxy: Option<&s
     Ok(())
 }
 
-pub fn cancel_request(id: &str) {
-    let Some(key) = valid_key(id) else { return; };
-    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    match g.remove(key) {
-        Some(CancelSlot::Active(_, tx)) => { let _ = tx.send(()); }
-        _ => {
-            let now = Instant::now();
-            prune_tombstones(&mut g, now);
-            let mut count = 0usize;
-            let mut oldest: Option<(&str, Instant)> = None;
-            for (k, v) in g.iter() {
-                if let CancelSlot::Tombstone(ts) = v {
-                    count += 1;
-                    if oldest.is_none_or(|(_, old_ts)| *ts < old_ts) {
-                        oldest = Some((k.as_str(), *ts));
-                    }
-                }
-            }
-            if count >= 64
-                && let Some(evict) = oldest.map(|(k, _)| k.to_owned())
-            {
-                g.remove(&evict);
-            }
-            g.insert(key.to_owned(), CancelSlot::Tombstone(now));
-        }
-    }
-}
-
-fn register_request(request_id: Option<&str>) -> Result<(oneshot::Receiver<()>, CancelGuard), &'static str> {
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let key = request_id.and_then(valid_key).map(ToOwned::to_owned).unwrap_or_else(|| format!("anon-{token}"));
-    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    prune_tombstones(&mut g, Instant::now());
-    match g.get(&key) {
-        Some(CancelSlot::Tombstone(_)) => { g.remove(&key); return Err("Lookup canceled."); }
-        Some(CancelSlot::Active(_, _)) => return Err("Request already in progress."),
-        None => {}
-    }
-    let (tx, rx) = oneshot::channel();
-    g.insert(key.clone(), CancelSlot::Active(token, tx));
-    Ok((rx, CancelGuard(key, token)))
-}
+pub fn cancel_request(id: &str) { IN_FLIGHT.cancel(id); }
 
 pub async fn run(profile: SecurityProfile, offline: bool, via_tor: bool, tor_socks_proxy: Option<&str>, request: Request, data_dir: &Path) -> Result<Reply, String> {
     if let Some(done) = request.cancel_if_cancel() { return Ok(done); }
@@ -212,7 +156,7 @@ pub async fn run(profile: SecurityProfile, offline: bool, via_tor: bool, tor_soc
         Identities => identities(data_dir)?,
         _ => {
             if offline || profile != SecurityProfile::PrivateCloud { return Err("Your current connection settings don’t allow public lookups.".into()); }
-            let (mut rx, _guard) = register_request(request_id.as_deref())?;
+            let (mut rx, _guard) = IN_FLIGHT.register(request_id.as_deref(), "Lookup canceled.", "Request already in progress.")?;
             tokio::select! { biased; _ = &mut rx => return Err("Lookup canceled.".into()), result = fetch(op, input.trim(), via_tor, tor_socks_proxy) => result? }
         }
     };
@@ -290,17 +234,7 @@ fn repair_record(input: &str) -> Result<Item, String> {
 }
 
 pub(crate) fn rate_limit_message(headers: &reqwest::header::HeaderMap, suffix: &str) -> String {
-    let secs = headers.get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::trim).and_then(|raw| {
-        raw.parse::<u64>().ok().or_else(|| {
-            let delta = chrono::DateTime::parse_from_rfc2822(raw).ok()?.signed_duration_since(Utc::now()).num_seconds();
-            (delta > 0).then_some(delta as u64)
-        })
-    }).map(|s| s.clamp(1, 3600));
-    match secs {
-        Some(s) if s >= 60 && s % 60 == 0 => format!("Too many requests. Wait {} {} before {suffix}.", s / 60, if s == 60 { "minute" } else { "minutes" }),
-        Some(s) => format!("Too many requests. Wait {s} {} before {suffix}.", if s == 1 { "second" } else { "seconds" }),
-        None => format!("Too many requests. Wait before {suffix}."),
-    }
+    work_http::rate_limit_message(headers, suffix)
 }
 
 const BAD_DATA: &str = "The service returned an unexpected result. Try again or open the product on the web.";
@@ -341,11 +275,10 @@ async fn fetch(op: Operation, input: &str, via_tor: bool, tor_socks_proxy: Optio
         404 => return Err("That result is unavailable. Refresh the list.".into()),
         _ => return Err(UNAVAILABLE.into()),
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
-        if bytes.len() + chunk.len() > 2 * 1024 * 1024 { return Err(BAD_DATA.into()); }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = work_http::read_bounded_bytes(&mut response, 2 * 1024 * 1024).await.map_err(|e| match e {
+        BoundedReadError::Oversized => BAD_DATA,
+        BoundedReadError::Transport => UNAVAILABLE,
+    })?;
     let data = serde_json::from_slice(&bytes).map_err(|_| BAD_DATA)?;
     project(op, input, &data)
 }

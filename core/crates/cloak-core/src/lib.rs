@@ -89,6 +89,8 @@ pub mod tor;
 pub mod tor_relay;
 pub mod trust_bundle;
 pub mod vault;
+pub(crate) mod work_http;
+pub mod yukon;
 
 pub use agent_task::{
     AgentStep, PiEvent, RUNNER_MAX_FRAME_BYTES, RunnerExit, RunnerRequest, RunnerStop, TaskEnd,

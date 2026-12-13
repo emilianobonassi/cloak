@@ -32,9 +32,7 @@ struct AgentsView: View {
     @State private var wiringToolIDs: Set<String> = []; @State private var checkingAppIDs: Set<UUID> = []
     @State private var appHealthChecks: [UUID: Door.ConnectionCheck] = [:]; @State private var testingToolIDs: Set<String> = []
     @State private var toolTestResults: [String: Door.ConnectionCheck] = [:]; @State private var lastWireOutcome: AgentAutoWirer.WireOutcome?
-    @State private var wireError: String?; @State var showYukonOptions = false; @State var yukonSkillInstalled = false
-    @State var yukonInstallingSkill = false; @State var yukonTools = YukonToolStatus(yukonPath: nil, regentsPath: nil); @State var yukonNote: String?
-    @State var yukonWiredKeys: [String: String] = [:]
+    @State private var wireError: String?
     @State var hermesStatus: HermesInstallationStatusDTO?; @State var hermesSelectedProfile = "default"
     @State var hermesLocalAux = false; @State var hermesWireMCP = true; @State var hermesBusy = false; @State var showHermesOptions = false
     @State var hermesAuditing = false; @State var hermesAuditReport: HermesCloudAuditReportDTO?
@@ -86,7 +84,7 @@ struct AgentsView: View {
             .onChange(of: ArrivalCueStore.shared.activeToken) { _, _ in handleFirewallArrival(proxy: proxy) }
         }
         .task {
-            await door.load(); await door.refreshSpendSnapshot(); await refreshDetectedTools(); await refreshHermesState(); await refreshYukonState()
+            await door.load(); await door.refreshSpendSnapshot(); await refreshDetectedTools(); await refreshHermesState()
             await probeConnectedApps(); openPendingRequestIfNeeded()
             if case .refused = line { showAdvancedDetails = true }
         }

@@ -194,6 +194,20 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
             val(ffi_runtime().block_on(cloak_core::regents_work::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request, &p.data_dir)).map_err(|e| FfiError::failed("regents_work", e))?)
         }
+        "yukon" if op == "yukon.cancel" => {
+            let p = ffi_params!(params; request_id: String);
+            cloak_core::yukon::cancel_request(&p.request_id);
+            val(cloak_core::yukon::YukonReply::Cancelled)
+        }
+        "yukon" if op == "yukon.read" => {
+            let p = ffi_params!(params; security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::yukon::YukonRequest);
+            if let cloak_core::yukon::YukonRequest::Cancel { ref request_id } = p.request {
+                cloak_core::yukon::cancel_request(request_id);
+                return val(cloak_core::yukon::YukonReply::Cancelled);
+            }
+            let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            val(ffi_runtime().block_on(cloak_core::yukon::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request)).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
+        }
         "orbio" => dispatch_orbio(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }

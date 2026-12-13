@@ -23,9 +23,9 @@ enum LocalWorkCategory: String, CaseIterable, Identifiable {
 }
 
 enum LocalWorkTab: String, CaseIterable, Identifiable {
-    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio"
+    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio", yukon = "Yukon"
     var id: Self { self }
-    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .taskmarket, .poidh, .arkhai, .bio, .imd]
+    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .taskmarket, .poidh, .arkhai, .yukon, .bio, .imd]
     var button: (symbol: String, accessibilityID: String) {
         switch self {
         case .overview: ("square.grid.2x2", "cloak.localWork.tab.overview")
@@ -36,12 +36,13 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: ("point.3.connected.trianglepath.dotted", "cloak.localWork.tab.imd")
         case .arkhai: ("server.rack", "cloak.localWork.tab.arkhai")
         case .bio: ("atom", "cloak.localWork.tab.bio")
+        case .yukon: ("mountain.2", "cloak.localWork.tab.yukon")
         }
     }
     var category: LocalWorkCategory {
         switch self {
         case .overview, .darkbloom, .antseed: .earnCompute
-        case .taskmarket, .poidh, .arkhai: .marketsBounties
+        case .taskmarket, .poidh, .arkhai, .yukon: .marketsBounties
         case .bio: .scienceBio
         case .imd: .monitoring
         }
@@ -56,6 +57,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: "Live decentralized inference market quotes, routing, and latency monitor."
         case .arkhai: "Escrowed software and task verification contracts with local review."
         case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
+        case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
         }
     }
     var websiteURL: URL? {
@@ -67,6 +69,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .poidh: URL(string: "https://poidh.xyz")
         case .arkhai: URL(string: "https://arkhai.io")
         case .bio: URL(string: "https://bio.xyz")
+        case .yukon: URL(string: "https://www.yukon.org")
         }
     }
     var searchKeywords: [String] {
@@ -79,6 +82,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: ["imd", "quotes", "market", "routing", "monitor"]
         case .arkhai: ["arkhai", "scm", "escrow", "contracts"]
         case .bio: ["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]
+        case .yukon: ["yukon", "benchmarks", "challenges", "labinius", "mlx", "leaderboard", "research"]
         }
     }
 }
@@ -269,9 +273,9 @@ struct MainWorkspaceView: View {
                 selection.navigate(to: .local, returnTo: CloakReturnLink(sphere: .localWork, localWorkTabRaw: LocalWorkTab.bio.rawValue, label: "Bio"))
             }
             #if DARKBLOOM
-            LocalWorkWorkspaceView(settings: settings, supervisor: supervisor, selection: selection, antseed: { AppDelegate.current.antseedMode }, darkbloom: darkbloom, openNotebook: openNotebookFromWork)
+            LocalWorkWorkspaceView(settings: settings, supervisor: supervisor, door: door, selection: selection, antseed: { AppDelegate.current.antseedMode }, darkbloom: darkbloom, openNotebook: openNotebookFromWork)
             #else
-            LocalWorkWorkspaceView(settings: settings, supervisor: supervisor, selection: selection, antseed: { AppDelegate.current.antseedMode }, openNotebook: openNotebookFromWork)
+            LocalWorkWorkspaceView(settings: settings, supervisor: supervisor, door: door, selection: selection, antseed: { AppDelegate.current.antseedMode }, openNotebook: openNotebookFromWork)
             #endif
         }
     }
