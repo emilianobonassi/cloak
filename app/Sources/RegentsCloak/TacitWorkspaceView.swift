@@ -66,7 +66,7 @@ struct TacitWorkspaceView: View {
                         ForEach(TacitAsset.allCases) { ShieldedWalletPill(words: "\($0.rawValue) \($0.alphaCapLabel)", color: .secondary, flexible: true) }
                     }
                 }
-                Text("PQAI Scope (docs/QUANTUM-STATUS.md): \(effectiveRegistry?.quantumStatusNotice ?? TacitPreviewSession.fallbackQuantumNotice)")
+                Text(verbatim: "PQAI Scope (docs/QUANTUM-STATUS.md): \(effectiveRegistry?.quantumStatusNotice ?? TacitPreviewSession.fallbackQuantumNotice)")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
 
@@ -128,7 +128,7 @@ struct TacitWorkspaceView: View {
             TextField("Filter bookmark, destination, or item…", text: $session.archiveFilter).textFieldStyle(.roundedBorder).privacySensitive()
                 .onChange(of: session.archiveFilter) { _, _ in visibleMoveLimit = 20 }
             if filtered.isEmpty {
-                Text("No moves match “\(session.archiveFilter)”.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "No moves match “\(session.archiveFilter)”.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(filtered.prefix(visibleMoveLimit)) { m in
                     VStack(alignment: .leading, spacing: 3) {
