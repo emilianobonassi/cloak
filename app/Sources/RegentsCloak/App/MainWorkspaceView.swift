@@ -38,7 +38,7 @@ final class MainWindowSelection {
             if localWorkTab != oldValue { Speed.untilDrawn("local work tab") }
         }
     }
-    enum ActiveSheet: String, Identifiable { case credits, trustProofs; var id: Self { self } }
+    enum ActiveSheet: Hashable, Identifiable { case credits, trustProofs, agents(String?); var id: Self { self } }
     var activeSheet: ActiveSheet?
     init() {
         self.nav = CloakNavigationState(sphere: .chat, returnLink: nil, poppedOutConversationID: nil, chatDrawerOpen: true)
@@ -106,6 +106,7 @@ struct MainWorkspaceView: View {
                 case "4": selection.navigate(to: .connectedApps); return true
                 case "5": selection.navigate(to: .privateFunds); return true
                 case "6": selection.navigate(to: .localWork); return true
+                case "7": selection.navigate(to: .regents); return true
                 case "s": if selection.sphere != .chat { selection.openChat() } else { selection.toggleChatDrawer() }; return true
                 default: break
                 }
@@ -168,6 +169,7 @@ struct MainWorkspaceView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading).buttonStyle(.cloakPush)
         .sheet(item: $selection.activeSheet) { sheet in
             switch sheet {
+            case .agents(let id): RegentsAgentsPanel(settings: settings, selection: selection, initialID: id)
             case .credits: CreditsView(onClose: { selection.activeSheet = nil }).frame(minWidth: 520, minHeight: 460)
             case .trustProofs: TrustProofsSheet(supervisor: supervisor, near: near, door: door, payer: chat.payer, settings: settings, chatReceipts: { AppDelegate.current?.chatSentCloudReceipts ?? [] }, onClose: { selection.activeSheet = nil }).frame(minWidth: 640, minHeight: 500)
             }
@@ -196,6 +198,8 @@ struct MainWorkspaceView: View {
         case .privateFunds:
             ShieldedWalletView(embeddedInSettings: true, anonFundsTermsAccepted: Binding(get: { settings.anonFundsTermsAccepted }, set: { if $0 { settings.acceptAnonFundsTerms() } }), anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt)
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .regents:
+            RegentsWorkspaceView(settings: settings, selection: selection)
         case .localWork:
             #if DARKBLOOM
             LocalWorkWorkspaceView(settings: settings, supervisor: supervisor, selection: selection, antseed: { AppDelegate.current.antseedMode }, darkbloom: darkbloom)
@@ -217,7 +221,7 @@ private struct CompactAppRail: View {
 
     var body: some View {
         let visibleSpheres = CloakSphere.allCases.filter { settings.isSphereVisible($0) }
-        VStack(spacing: compact ? 3 : 6) {
+        VStack(spacing: compact ? 3 : 4) {
             Spacer().frame(height: 36)
             ForEach(visibleSpheres) { sphere in
                 RailButton(
@@ -247,9 +251,9 @@ private struct CompactAppRail: View {
                     }
                     if sphere == .chat { indicator.hasUnreadAnswer = false }
                     onPickSphere()
-                }
+                }.accessibilityIdentifier("cloak.rail.\(sphere.rawValue)")
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: 4)
             VStack(spacing: compact ? 5 : 8) {
                 Button(action: showSettings) {
                     HStack(spacing: 4) { Circle().fill(profileDotColor).frame(width: 6, height: 6); Text(profileShortLabel).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary).lineLimit(1) }
@@ -313,7 +317,7 @@ struct ConnectedAppsWorkspaceView: View {
     @Bindable var selection: MainWindowSelection; @Bindable var settingsSelection: SettingsView.Selection
     var body: some View {
         VStack(spacing: 0) {
-            SettingsSubTabBar(tabs: ConnectedAppsTab.allCases, selection: $selection.connectedAppsTab, title: \.rawValue)
+            SettingsSubTabBar(tabs: ConnectedAppsTab.allCases, selection: $selection.connectedAppsTab, title: \.rawValue, emphasizePairing: true)
             AppKitPaneDeck(selection: selection.connectedAppsTab) { AnyView(content(for: $0)) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

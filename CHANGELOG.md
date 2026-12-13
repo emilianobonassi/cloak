@@ -11,6 +11,8 @@ All notable changes to Cloak are documented in this file.
 - **Chat modal (Windows and Linux).** Releases the hidden Chat dialog when Work opens and retains unsaved edits on return.
 - **macOS Updates.** Manual **Check for Updates…** / **Check Now** now clears `SUSkippedVersion` so previously skipped releases are no longer stuck on **Up to Date**; updated macOS/Windows/Linux release and skip-recovery docs.
 - **Arkhai SCM.** Aligns macOS canonical Unicode duplicate-reference detection and Windows/Linux 16-byte UTF-8 input length checks.
+- **Regents workspace & Agents pairing (macOS, Windows, Linux).** Added the Regents sidebar section (`⌘⌥7` / `Ctrl+Alt+7`), header Agents pairing sheet, public discovery and offline Defend repair review, local `cloak_regents_describe` / `cloak_regents_prepare` MCP tools, and 3-field SIWA pairing with passive `whoami` verification. Outbound requests route through Cloak's isolated Tor SOCKS5 client with redirects disabled, fail closed when Tor is enabled and stopped, block under Strict Offline / Local-only / Anon-only profiles, enforce per-request cancellation, and surface inline `429 Retry-After` wait times.
+- **Antseed desktop offer route copy (Windows and Linux).** Added one-click `peerId@service` route copy (with LTR rendering and null-safe missing-field fallback) and `peerId` search filtering in Local Work.
 - **LM Studio add-on.** The optional [add-on](lmstudio-plugin/README.md) routes text chats through Cloak Incognito on the same computer. Replies arrive in one piece. Only local stand-ins have been exercised.
 
 ## v0.11.0 (Mac Beta) — 2026-12-13

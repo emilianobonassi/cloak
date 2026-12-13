@@ -7,18 +7,19 @@ import Foundation
 import Testing
 @Suite("Window Navigation, Local Work & Fail-Closed Spend Persistence")
 struct WindowNavigationTests {
-    @Test("All 6 operational spheres have unique titles, symbols, and shortcut digits")
+    @Test("All 7 operational spheres have unique titles, symbols, and shortcut digits")
     func spheresAreUniqueAndOrdered() {
         let spheres = CloakSphere.allCases
-        #expect(spheres == [.chat, .local, .cloudAndCredits, .connectedApps, .privateFunds, .localWork])
+        #expect(spheres == [.chat, .local, .cloudAndCredits, .connectedApps, .privateFunds, .localWork, .regents])
         #expect(Set(spheres.map(\.railLabel)).count == spheres.count)
         #expect(Set(spheres.map(\.fullTitle)).count == spheres.count)
         #expect(Set(spheres.map(\.symbol)).count == spheres.count)
-        #expect(spheres.map(\.shortcutDigit) == [1, 2, 3, 4, 5, 6])
+        #expect(spheres.map(\.shortcutDigit) == [1, 2, 3, 4, 5, 6, 7])
         #expect(CloakSphere.cloudAndCredits.railLabel == "Cloud")
         #expect(CloakSphere.cloudAndCredits.fullTitle == "Cloud AI")
         #expect(CloakSphere.localWork.railLabel == "Work")
         #expect(CloakSphere.localWork.fullTitle == "Local Work")
+        #expect(CloakSphere.regents.railLabel == "Regents")
     }
     @Test("SpendLedger fails closed and rolls back in-memory reservation when ledger path is unwriteable")
     func spendLedgerFailsClosedOnPersistenceError() async throws {

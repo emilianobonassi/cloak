@@ -1,6 +1,7 @@
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { SecurityProfile } from "../types/cloak";
 
-export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "settings";
+export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
 export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai";
 export type LocalPillar = "models" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
@@ -20,6 +21,7 @@ export const OPERATIONAL_SPHERES: readonly SphereMeta[] = (
     ["chat", "Chat", "Chat", "Ctrl+Alt+1"], ["local", "Local", "Local", "Ctrl+Alt+2"],
     ["cloud", "Cloud", "Cloud AI", "Ctrl+Alt+3"], ["apps", "Apps", "Connected Apps", "Ctrl+Alt+4"],
     ["privateFunds", "Private", "Private Funds", "Ctrl+Alt+5"], ["localWork", "Work", "Local Work", "Ctrl+Alt+6"],
+    ["regents", "Regents", "Regents", "Ctrl+Alt+7"],
   ] as const
 ).map(([id, railLabel, fullTitle, shortcutHint]) => ({ id, railLabel, fullTitle, shortcutHint }));
 
@@ -92,9 +94,20 @@ const SCREEN_ROUTES: Record<string, ScreenDestination> = {
   apps: { sphere: "apps", appsTab: "apps" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
   privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" }, antseed: { sphere: "localWork", localWorkTab: "antseed" },
-  "local-work": { sphere: "localWork" }, darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" }, taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" },
+  "local-work": { sphere: "localWork" }, darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" }, taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" }, regents: { sphere: "regents" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },
   status: { sphere: "settings", settingsTab: "status" }, "trust-proofs": { sphere: "settings", settingsTab: "status", openTrustProofs: true },
   advanced: { sphere: "settings", settingsTab: "advanced" }, feedback: { sphere: "settings", settingsTab: "feedback" },
 };
 export const resolveScreenRoute = (screen: string): ScreenDestination | null => (Object.hasOwn(SCREEN_ROUTES, screen) ? { ...SCREEN_ROUTES[screen] } : null);
+
+export function moveTabFocus(event: ReactKeyboardEvent) {
+  const { key, currentTarget } = event;
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) return;
+  const tabs = Array.from(currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:enabled'));
+  const index = tabs.indexOf(event.target as HTMLButtonElement);
+  if (index < 0) return;
+  event.preventDefault();
+  const delta = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
+  tabs[key === "Home" ? 0 : key === "End" ? tabs.length - 1 : (index + delta + tabs.length) % tabs.length].focus();
+}

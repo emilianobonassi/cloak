@@ -310,6 +310,7 @@ impl TorSocksResolver {
         map_build_err: impl Fn(String) -> E,
     ) -> Result<reqwest::Client, E> {
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout);
         if let Some(ua) = user_agent {
@@ -317,10 +318,19 @@ impl TorSocksResolver {
         }
         if via_tor {
             let proxy_url = self.resolve_proxy_url(missing_tor_msg).map_err(&map_tor_err)?;
-            let proxy = reqwest::Proxy::all(&proxy_url)
+            let isolated = isolate_socks5_url(&proxy_url).map_err(&map_tor_err)?;
+            let proxy = reqwest::Proxy::all(&isolated)
                 .map_err(|e| map_tor_err(format!("invalid Tor proxy URL: {e}")))?;
             builder = builder.proxy(proxy);
         }
         builder.build().map_err(|e| map_build_err(e.to_string()))
     }
+}
+
+fn isolate_socks5_url(raw: &str) -> Result<String, String> {
+    let rest = raw.strip_prefix("socks5h://").or_else(|| raw.strip_prefix("socks5://")).ok_or_else(|| "Tor proxy URL must use socks5h://".to_string())?;
+    if rest.contains('@') { return Ok(format!("socks5h://{rest}")); }
+    let mut cred = [0u8; 24];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut cred);
+    Ok(format!("socks5h://{}:{}@{rest}", hex::encode(&cred[..12]), hex::encode(&cred[12..])))
 }

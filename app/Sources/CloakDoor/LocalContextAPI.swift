@@ -288,7 +288,8 @@ enum LocalContextAPI {
                 outcome = await writeDraftData(title: (args["title"] as? String) ?? "", content: (args["content"] as? String) ?? "", folderName: args["folder_name"] as? String, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
+            case "cloak_regents_describe", "cloak_regents_prepare",
+                 "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
                 do {
                     let argData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)

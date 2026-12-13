@@ -9,7 +9,7 @@ import { isTauriRuntime, onEvent, onSignal, rpc } from "./rpc";
 
 export { isTauriRuntime };
 export { SURPLUS_DEFAULT_MODEL } from "./models";
-export type TrayScreen = "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline" | "cloud" | "zkapi" | "apps" | "activity" | "permissions" | "privateFunds" | "local-work" | "darkbloom" | "taskmarket" | "general" | "settings" | "status" | "advanced" | "feedback" | "trust-proofs" | "tour" | "updates";
+export type TrayScreen = "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline" | "cloud" | "zkapi" | "apps" | "activity" | "permissions" | "privateFunds" | "local-work" | "darkbloom" | "taskmarket" | "regents" | "general" | "settings" | "status" | "advanced" | "feedback" | "trust-proofs" | "tour" | "updates";
 export const plural = (count: number, one: string, many: string) => formatCount(count, one, many);
 const RECORDING_EXT = ["m4a", "mp3", "wav", "flac", "aac", "ogg", "opus", "mp4", "mov", "m4v"];
 export const isRecording = (path: string) => RECORDING_EXT.includes(path.split(".").pop()?.toLowerCase() ?? "");
@@ -176,6 +176,10 @@ export const cloakIpc = {
   promoteInboxItem: (id: string, target: "ai_profile" | "memory" | "library", category?: T.AiProfileCategory, folderId?: string | null): Promise<T.PrivateInboxItem> => rpc("promote_inbox_item", { id, target, category: category ?? null, folderId: folderId ?? null }),
   captureKnowledgeSnapshot: (kind: T.KnowledgeSnapshotKind, label?: string | null): Promise<T.KnowledgeSnapshotMeta> => rpc("capture_knowledge_snapshot", { kind, label: label ?? null }),
   grantContextPermission: (appId: string, scope: T.ContextPermissionScope, duration: T.PermissionDuration, allowedProfileCategories: T.AiProfileCategory[] = [], _appName = "Connected App", allowedOutputFolder: string | null = null, inferenceBudgetMicroUsd: number | null = null): Promise<T.PermissionGrant> => rpc("grant_context_permission", { appId, scope, duration, allowedProfileCategories, allowedOutputFolder, inferenceBudgetMicroUsd }),
+  regentsAgent: (request: { op: "create" | "status"; input: string } | { op: "pair"; input: string; code: string }): Promise<T.RegentsReply> => rpc("regents_agent", { request }),
+  regentsWork: (op: string, input = "", requestId?: string): Promise<T.RegentsReply> => rpc("regents_work", { request: requestId ? { op, input, requestId } : { op, input } }),
+  regentsCompanion: (): Promise<"unavailable" | "paired" | "unpaired" | "idle"> => rpc("regents_companion"),
+  openRegentsUrl: (url: string): Promise<void> => rpc("open_regents_url", { url }),
   taskmarketAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("taskmarket_action", { action, params }),
   windowReady: (label: string): Promise<void> => rpc<void>("window_ready", { label }, () => undefined).catch(() => {}),
   getActiveTripwirePrompt: (): Promise<T.TripwirePromptEvent | null> => rpc<T.TripwirePromptEvent | null>("get_active_tripwire_prompt", undefined, () => null).catch(() => null),
@@ -210,5 +214,5 @@ export const cloakIpc = {
   orbioAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("orbio_action", { action, params }),
   opengradientAction: <TRes = unknown>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("opengradient_action", { action, params }),
   secretsBrokerAction: <TRes = T.SecretsBrokerSnapshotDto>(action: string, params: Record<string, unknown> = {}): Promise<TRes> => rpc("secrets_broker_action", { action, params }),
-  fetchAntscanMarketplace: (): Promise<{ status?: string; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings?: Array<{ id: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> }> => rpc("fetch_antscan_marketplace"),
+  fetchAntscanMarketplace: (): Promise<{ status?: string; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings?: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> }> => rpc("fetch_antscan_marketplace"),
 };

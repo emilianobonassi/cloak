@@ -13,7 +13,7 @@ const MOD_KEYS: Record<string, Shortcut> = {
   "1": { kind: "newChat", route: "local" }, "2": { kind: "newChat", route: "near" },
   "3": { kind: "newChat", route: "venice" }, "4": { kind: "newChat", route: "zkapi" },
 };
-const CTRL_ALT_SPHERES: Record<string, OperationalSphere> = { "1": "chat", "2": "local", "3": "cloud", "4": "apps", "5": "privateFunds", "6": "localWork" };
+const CTRL_ALT_SPHERES: Record<string, OperationalSphere> = { "1": "chat", "2": "local", "3": "cloud", "4": "apps", "5": "privateFunds", "6": "localWork", "7": "regents" };
 
 function isEditableEventTarget(target: EventTarget | null | undefined): boolean {
   if (!target || typeof target !== "object") return false;
@@ -35,9 +35,9 @@ export function shortcutFor(e: KeyboardEvent): Shortcut | null {
     // Windows emits Ctrl+Alt for AltGr on European keyboards (@ # { [ ] } \ ~ €).
     // Never hijack Ctrl+Alt inside editable inputs or when a non-shortcut printable symbol is typed.
     if (isEditableEventTarget(e.target)) return null;
-    if (key.length === 1 && !/^[1-6s]$/.test(key)) return null;
+    if (key.length === 1 && !/^[1-7s]$/.test(key)) return null;
     if (key === "s" || e.code === "KeyS") return { kind: "toggleChatDrawer" };
-    const sphere = CTRL_ALT_SPHERES[/^Digit([1-6])$/.exec(e.code)?.[1] ?? key];
+    const sphere = CTRL_ALT_SPHERES[/^Digit([1-7])$/.exec(e.code)?.[1] ?? key];
     return sphere ? { kind: "sphere", sphere } : null;
   }
   return e.shiftKey && key !== e.key ? null : (MOD_KEYS[key] ?? null);

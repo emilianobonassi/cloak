@@ -316,6 +316,8 @@ These candidates serve the shielded balance in the Mac dev app. The [research pl
 
 ### Regents website and shared platform
 - **ID:** `regents`
+- **Regents (unreleased)** uses `core/crates/cloak-core/src/regents_work.rs` for explicit, signed-out public lookups routed through Cloak's `TorSocksResolver` when Tor is enabled (failing closed when Tor is not running) and blocked in Strict Offline / Local-only / Anon-only profiles. The directory and selected Defend repair records work offline. Local agents can describe the controls and prepare a text preview. The Agents panel handles pairing separately. Account briefs, publishing, room sends and financial execution remain outside this workspace.
+- **Separate destination** [Chainagent](https://chainagent.ai) receives only an explicit public catalog request. The Protocol view reads the public staking summary on Regents.
 - **Status:** Active
 - **User benefit:** Make installation, updates, checksum verification, documentation, product discovery, and support consistent across Cloak and `regents.sh`.
 - **Cloak baseline:** `regents.sh/cloak` auto-fetches GitHub's latest `checksums.json` into a 5-minute cache for download URLs, versions, and SHA-256 hashes; the README and app link to `regents.sh/cloak`, installation/verification instructions, reference docs, and forum.
@@ -325,7 +327,8 @@ These candidates serve the shielded balance in the Mac dev app. The [research pl
 
 ### SIWA
 - **ID:** `siwa`
-- **Status:** Active *(Steps 1–2 implemented in `cloak-core` + `cloak-cli`; macOS desktop UI wiring and WAG federation remain planned)*
+- **Agents (unreleased)** opens from all seven main sections. Local creation uses the existing identity store. Native pairing includes the supported `other` harness, routes through Cloak's Tor SOCKS5 resolver when Tor is enabled (failing closed if Tor is not running), and verifies the pairing ID and wallet against a signed `whoami` response. Status checks use the same read without checking in. The header reads no account data in the background. App permissions stay in Cloak Incognito.
+- **Status:** Active (desktop pairing prepared locally, production verification pending)
 - **User benefit:** Let a user create a dedicated SIWA agent identity sealed in Cloak, pair it with their Regents account, and authorize scoped typed Regents actions with visible refusals outside the grant.
 - **Cloak baseline:**
   - **Implemented & unit/mock-HTTP tested (`core/crates/cloak-core/src/siwa_identity.rs`, `core/crates/cloak-cli/src/main.rs` `cloak siwa`):** Native offline secp256k1 identity creation sealed via `SecretStore` (stable internal `agent_id: Uuid` separate from signing address, explicit `SiwaCustodyKind` + `SecretBacking` labels), live SIWA broker nonce/verify + RFC 9421 v2 signing + Regents owner pairing (`POST /api/agents/v1/pair`, labeled `"Paired with a Regents account"`), privacy-profile fail-closed enforcement (`LocalOnly` and `AnonCloud` block outbound SIWA identity traffic while allowing offline keygen), typed [`SiwaServiceAction`] execution under [`SiwaActionGrant`] bound to [`GrantCaller`] (never raw "sign any bytes"), local pause/resume/revoke lifecycle, and secret-free JSONL signing audit log (`siwa/audit.jsonl`).
