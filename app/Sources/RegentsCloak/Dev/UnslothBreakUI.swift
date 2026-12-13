@@ -381,35 +381,26 @@ final class BreakUIStore {
         cachedArc = m; return m
     }
 
+    private struct AntseedFixture: Decodable, Sendable {
+        let market: AntseedMarket
+        let commands: [String: String]
+        let localModels: [AntseedLocalModel]
+    }
+    private static let antseedFixtures: [String: AntseedFixture] = {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../../Tests/CloakTests/Fixtures/antseed_break_ui.json").standardizedFileURL
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: AntseedFixture].self, from: $0) } ?? [:]
+    }()
     var antseedMode: AntseedMode? {
         syncCloudCache()
-        guard mode != .off else { return nil }
+        guard mode != .off, let fx = Self.antseedFixtures[mode.rawValue] else { return nil }
         if let cached = cachedAntseed { return cached }
-        let isW = mode == .worst || mode == .huge
-        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-        let n = mode == .huge ? 1000 : (mode == .one ? 1 : (mode == .empty ? 0 : (isW ? 4 : 2)))
-        let tool = Antseed.Tool(binary: URL(filePath: "/usr/local/bin/antseed"), version: "0.1.278", path: "/usr/local/bin")
-        let offers: [[String: Any]] = (0..<n).map { i in
-            [
-                "id": "b-\(i)", "sellerAddress": String(format: "0x%040x", i + 1), "peerId": (isW && i == 1) ? "" : String(format: "%040x", i + 1),
-                "sellerName": (isW && i == 0) ? "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen" : ((isW && i == 1) ? "نور الهدى عبد الرحمن · 👩🏽‍💻 Priya" : ((isW && i == 2) ? "   " : "Mac Colony #\(i)")),
-                "provider": "local-llm", "service": (isW && i == 0) ? "bartholomew.fitzgerald/deepseek-v4.1-flash" : "qwen3.5-9b-\(i)",
-                "serviceDisplayName": (isW && i == 0) ? "Đặng Thị Ngọc Hân — DeepSeek V4.1 <script>alert(1)</script>" : "Qwen3.5 9B #\(i)",
-                "sellerOnChainReputationScore": 84.1, "categories": (isW && i == 0) ? (1...12).map { "tag-\($0)" } : ["chat"], "protocols": ["openai-chat-completions"],
-                "inputUsdPerMillion": (isW && i == 0) ? 12345.67 : Double(i) * 0.2, "outputUsdPerMillion": (isW && i == 0) ? 98765.43 : Double(i) * 0.8,
-                "cachedInputUsdPerMillion": 0, "hasPricedUnits": isW && i == 2, "maxConcurrency": isW ? 1284 : 20, "currentLoad": isW ? 1283 : 4, "lastSeenAtMs": (isW && i == 0) ? 1 : nowMs - 30_000,
-            ]
-        }
-        let mJSON = Self.enc(["status": "live", "updatedAt": isW ? nowMs - 900_000 : nowMs - 15_000, "totals": ["activePeers": isW ? 1284 : 12, "activeOfferings": mode == .huge ? 1_000_000 : n, "uniqueServices": n, "sellerCount": n], "sellers": [], "offerings": offers])
         let antseed = AntseedMode(parts: AntseedMode.Parts(
-            find: { .ready(tool) }, run: { _, _, _ in .init(status: 0, stdout: "{}", stderr: "") },
-            perform: { _, _ in .init(succeeded: true, output: "OK") }, startNode: { _, _, _, _, _ in .init(pid: 99999, started: 1) },
-            isAlive: { _ in false }, stop: { _, _ in }, local: { _, _ in (200, Data("{\"data\":[]}".utf8)) },
-            fetchMarket: { try! JSONDecoder().decode(AntseedMarket.self, from: Data(mJSON.utf8)) },
-            authorize: { _ in true }, allowsCloud: { true }, allowsServing: { true },
-            localModels: { mode == .empty ? [] : [AntseedLocalModel(server: "LM Studio", baseURL: "http://127.0.0.1:1234", model: isW ? "bartholomew-fitzgerald/deepseek-r1-benachrichtigungseinstellungen" : "qwen3.5:9b")] },
-            openURL: { _ in }, loadProcesses: { [:] }, saveProcesses: { _ in }))
-        Task { @MainActor in await antseed.recheck(); await antseed.refreshMarket() }
+            find: { .ready(.init(binary: URL(filePath: "/usr/local/bin/antseed"), version: "0.1.278", path: "/usr/local/bin")) },
+            run: { _, args, _ in .init(status: 0, stdout: fx.commands[args.joined(separator: " ")] ?? "{}", stderr: "") },
+            fetchMarket: { fx.market },
+            localModels: { fx.localModels }))
+        Task { @MainActor in await antseed.recheck(); await antseed.refreshMarket(); await antseed.refreshBalance(); await antseed.refreshAnts() }
         cachedAntseed = antseed
         return antseed
     }

@@ -112,4 +112,26 @@ struct AntseedBreakUIFixturesTests {
         #expect(Antseed.hasPositiveUnits(ants.wallet?.eth) == true)
         #expect(Antseed.hasPositiveUnits(ants.wallet?.ants) == true)
     }
+
+    @Test func antseedBreakUIJsonFixturesDecodeAllModes() throws {
+        struct Fixture: Decodable {
+            let market: AntseedMarket
+            let commands: [String: String]
+            let localModels: [AntseedLocalModel]
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/antseed_break_ui.json")
+        let data = try Data(contentsOf: url)
+        let decoded = try JSONDecoder().decode([String: Fixture].self, from: data)
+        for mode in ["Demo", "Empty", "One", "Worst case", "1,000 rows"] {
+            let fx = try #require(decoded[mode], "Missing fixture mode \(mode)")
+            #expect(fx.commands["buyer identity list --json"] != nil)
+            if mode == "1,000 rows" {
+                #expect(fx.market.offerings.count == 1000)
+            }
+        }
+        let worst = try #require(decoded["Worst case"])
+        #expect(worst.market.sellers.first?.trust?.washFlagged == true)
+        #expect(worst.market.offerings.count == 4)
+        #expect(worst.market.offerings[0].categories.count == 13)
+    }
 }

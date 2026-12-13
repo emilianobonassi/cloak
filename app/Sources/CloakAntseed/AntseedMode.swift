@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-public struct AntseedLocalModel: Identifiable, Hashable, Sendable {
+public struct AntseedLocalModel: Identifiable, Hashable, Sendable, Decodable {
     public var server, baseURL, model: String
     public var id: String { baseURL + " " + model }
     public init(server: String, baseURL: String, model: String) {
@@ -34,19 +34,19 @@ public final class AntseedMode {
         public init(
             find: @escaping @Sendable () async throws(AntseedFailure) -> Antseed.Lookup,
             run: @escaping @Sendable (Antseed.Tool, [String], Duration) async throws(AntseedFailure) -> Antseed.Output,
-            perform: @escaping @Sendable (Antseed.Tool, AntseedAction) async -> AntseedActionResult,
-            startNode: @escaping @Sendable (Antseed.Tool, [String], [String: String], @escaping @Sendable (String) -> Void, @escaping @Sendable (Int32) -> Void) throws(AntseedFailure) -> AntseedProcess,
-            isAlive: @escaping @Sendable (AntseedProcess) -> Bool,
-            stop: @escaping @Sendable (AntseedProcess, Duration) async -> Void,
-            local: @escaping @Sendable (String, Data?) async throws(AntseedFailure) -> (status: Int, data: Data),
+            perform: @escaping @Sendable (Antseed.Tool, AntseedAction) async -> AntseedActionResult = { _, _ in AntseedActionResult(succeeded: true, output: "OK") },
+            startNode: @escaping @Sendable (Antseed.Tool, [String], [String: String], @escaping @Sendable (String) -> Void, @escaping @Sendable (Int32) -> Void) throws(AntseedFailure) -> AntseedProcess = { _, _, _, _, _ in AntseedProcess(pid: 99999, started: 1) },
+            isAlive: @escaping @Sendable (AntseedProcess) -> Bool = { _ in false },
+            stop: @escaping @Sendable (AntseedProcess, Duration) async -> Void = { _, _ in },
+            local: @escaping @Sendable (String, Data?) async throws(AntseedFailure) -> (status: Int, data: Data) = { _, _ in (200, Data("{\"data\":[]}".utf8)) },
             fetchMarket: @escaping @Sendable () async throws(AntseedFailure) -> AntseedMarket,
-            authorize: @escaping @Sendable (String) async -> Bool,
-            allowsCloud: @escaping @MainActor @Sendable () -> Bool,
-            allowsServing: @escaping @MainActor @Sendable () -> Bool,
-            localModels: @escaping @Sendable () async -> [AntseedLocalModel],
-            openURL: @escaping @MainActor @Sendable (URL) -> Void,
-            loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess],
-            saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void,
+            authorize: @escaping @Sendable (String) async -> Bool = { _ in true },
+            allowsCloud: @escaping @MainActor @Sendable () -> Bool = { true },
+            allowsServing: @escaping @MainActor @Sendable () -> Bool = { true },
+            localModels: @escaping @Sendable () async -> [AntseedLocalModel] = { [] },
+            openURL: @escaping @MainActor @Sendable (URL) -> Void = { _ in },
+            loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess] = { [:] },
+            saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void = { _ in },
             colonyDirectories: [URL] = []
         ) {
             self.find = find; self.run = run; self.perform = perform; self.startNode = startNode
