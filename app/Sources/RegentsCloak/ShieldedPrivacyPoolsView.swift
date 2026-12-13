@@ -215,14 +215,16 @@ private struct PrivacyPoolsRuntimePackCard: View {
 private enum ShieldedPrivacyPoolsFormat {
     private static let minPlausibleUnix: Int64 = 1_577_836_800 // 2020-01-01
     private static let sevenDaysSecs: TimeInterval = 7 * 86_400
+    private static let relativeDateStyle: Date.RelativeFormatStyle = .relative(presentation: .named)
+    private static let abbreviatedDateStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
 
     static func timestamp(_ unix: Int64) -> String? {
         guard unix >= minPlausibleUnix else { return nil }
         let date = Date(timeIntervalSince1970: TimeInterval(unix))
         if abs(date.timeIntervalSinceNow) <= sevenDaysSecs {
-            return date.formatted(.relative(presentation: .named))
+            return date.formatted(relativeDateStyle)
         }
-        return date.formatted(date: .abbreviated, time: .omitted)
+        return date.formatted(abbreviatedDateStyle)
     }
 
     static func evaluateReport(

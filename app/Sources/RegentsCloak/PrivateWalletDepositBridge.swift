@@ -107,8 +107,14 @@ struct SendToPrivateWalletSheet: View {
     let supervisor: Supervisor = Launch.supervisor
     @State private var rail: PrivateDepositRailChoice = PrivateDepositRailChoice.saved; @State private var selectedSourceID = ""; @State private var asset = "USDC"; @State private var amountText = ""; @State private var useGaslessEthPPv2 = false
     @State private var busy = false; @State private var statusMessage: String?; @State private var errorMessage: String?; @State private var step1TxRef: String?; @State private var completedShield: ShieldedWallet.PendingShieldDeposit?
-    @State private var directShieldReceipt: (txHash: String, detail: String, tone: Tone)?; @State private var freshDarkbloomDest: String?; @State private var allocatingDarkbloom = false; @State private var sweepingVaultIndex: UInt32?; @State private var vaultsLimit = 4
-    @State private var openedShieldedPane = false; @State private var navigatingToPrivate = false
+    @State private var directShieldReceipt: (txHash: String, detail: String, tone: Tone)?
+    @State private var freshDarkbloomDest: String?
+    @State private var allocatingDarkbloom = false
+    @State private var sweepingVaultIndex: UInt32?
+    @State private var vaultsLimit = 4
+    @State private var openedShieldedPane = false
+    @State private var navigatingToPrivate = false
+    @State private var showDarkbloomPayoutsBrowser = false
     private var isBusyAction: Bool { busy || allocatingDarkbloom || sweepingVaultIndex != nil }
 
     private var selectableSources: [CloakFundedSourceWallet] {
@@ -268,6 +274,14 @@ struct SendToPrivateWalletSheet: View {
             if guardsReady { _ = try? await shielded.loadEphemeralVaults() }
         }
         .onDisappear { if openedShieldedPane && !navigatingToPrivate { shielded.setPaneVisible(false); openedShieldedPane = false } }
+        .sheet(isPresented: $showDarkbloomPayoutsBrowser) {
+            let url = URL(string: "https://console.darkbloom.dev/")!
+            ExternalBrowserConfirmSheet(
+                url: url,
+                onConfirm: { NSWorkspace.shared.open(url) },
+                onClose: { showDarkbloomPayoutsBrowser = false }
+            )
+        }
     }
 
     private var darkbloomVaults: [EphemeralVaultStatus] { shielded.ephemeralVaults.filter { $0.target.lowercased().contains("darkbloom") && !$0.isSwept } }
@@ -281,7 +295,7 @@ struct SendToPrivateWalletSheet: View {
                     allocatingDarkbloom = true; errorMessage = nil; let cid: UInt64 = rail == .privacyPoolsV2 ? 8453 : 1
                     Task { defer { allocatingDarkbloom = false }; do { freshDarkbloomDest = try await shielded.allocateEphemeralRecipient(purpose: "darkbloom_payout", destinationLabel: "Darkbloom Payout", chainId: cid).address; _ = try? await shielded.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) } }
                 }.controlSize(.small).disabled(!guardsReady || allocatingDarkbloom)
-                Button { NSWorkspace.shared.open(URL(string: "https://console.darkbloom.dev/")!) } label: { Label("Open Darkbloom Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                Button { showDarkbloomPayoutsBrowser = true } label: { Label("Open Darkbloom Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
                 Button("Refresh Balances") { Task { _ = try? await shielded.loadEphemeralVaults() } }.controlSize(.small).disabled(!guardsReady || sweepingVaultIndex != nil)
                 Button("Step 2: Open Private Funds…") { closeAndOpenPrivate(prefill: .init(rail: rail, network: rail == .privacyPoolsV2 ? .base : .ethereum, symbol: "USDC", amount: "")) }.controlSize(.small).disabled(!guardsReady)
             }

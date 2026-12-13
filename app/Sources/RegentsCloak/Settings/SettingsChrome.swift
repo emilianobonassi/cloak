@@ -257,6 +257,7 @@ enum SettingsSearchIndex {
             .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds, keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
             .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds, keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
+            .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
         ]
         return cloud + cloudExtras + work + privateFunds
     }()

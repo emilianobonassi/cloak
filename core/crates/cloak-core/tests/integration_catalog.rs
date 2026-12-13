@@ -26,6 +26,12 @@ fn integration_catalog_covers_all_four_spheres_with_unique_ids() {
         assert!(filtered.iter().all(|d| d.sphere == sphere));
     }
 
+    let private_catalog = reg.integration_catalog(Some(IntegrationSphere::Private));
+    let private_ids: BTreeSet<&str> = private_catalog.iter().map(|d| d.id.as_str()).collect();
+    for required in ["privacy_pools_v2", "railgun", "zcash_orchard", "stealth_erc5564", "ens_tor"] {
+        assert!(private_ids.contains(required), "missing Private descriptor: {required}");
+    }
+
     let work_catalog = reg.integration_catalog(Some(IntegrationSphere::Work));
     let work_ids: BTreeSet<&str> = work_catalog.iter().map(|d| d.id.as_str()).collect();
     for required in ["darkbloom", "antseed", "taskmarket", "poidh", "imd", "arkhai"] {
