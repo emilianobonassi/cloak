@@ -95,7 +95,7 @@ final class OrbioMode {
 
     func handleOAuthCallback(url: URL) {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
-        let items = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        let items = Dictionary((comps.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
         if let err = items["error"], !err.isEmpty { errorMessage = "Orbio sign-in cancelled: \(err)"; return }
         guard let state = items["state"], let code = items["code"], !state.isEmpty, !code.isEmpty else { errorMessage = "Orbio OAuth callback missing state or code."; return }
         guard handledOAuthStates.insert(state).inserted else { return }

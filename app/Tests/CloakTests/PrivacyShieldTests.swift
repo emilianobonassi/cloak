@@ -455,6 +455,69 @@ struct PrivacyShieldTests {
         #expect(String(decoding: defs, as: UTF8.self).contains("cloak_routines_manage"))
     }
 
+    @Test("OrbioMode OAuth failure does not permanently poison handledOAuthStates and allows retry")
+    func orbioOAuthFailureDoesNotPoisonStateAndAllowsRetry() throws {
+        // 1) Runtime FFI check: a Tor preflight failure on orbio.complete_oauth preserves the pending PKCE state for retry.
+        let dir = Self.tempDir("orbio-oauth-retry"); defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        struct StartReq: Encodable { let dataDir, profile, redirectUri: String; let extraScopes: [String] }
+        struct Pending: Decodable { let state: String }
+        struct CompleteReq: Encodable { let dataDir, profile, state, code: String; let iss: String?; let viaTor: Bool; let torSocksProxy: String? }
+        struct ConnStatus: Decodable { let state: String }
+        let pending: Pending = try CloakFFI.invoke("orbio.start_oauth", params: StartReq(dataDir: dir.path, profile: "privateCloud", redirectUri: "cloak://oauth/orbio/callback", extraScopes: []))
+        let complete = CompleteReq(dataDir: dir.path, profile: "privateCloud", state: pending.state, code: "auth-code", iss: "https://www.orbio.so", viaTor: true, torSocksProxy: nil)
+        for attempt in 1...2 {
+            do {
+                let _: ConnStatus = try CloakFFI.invoke("orbio.complete_oauth", params: complete)
+                Issue.record("Expected Tor preflight failure on attempt \(attempt)")
+            } catch {
+                let msg = error.localizedDescription.lowercased()
+                #expect(msg.contains("tor"), "Attempt \(attempt) should fail at Tor preflight (not burned state): \(msg)")
+                #expect(!msg.contains("mismatch") && !msg.contains("no pending"))
+            }
+        }
+        // 2) Source regression guard on OrbioMode.swift: catch clears handledOAuthStates and query parsing survives duplicate params.
+        let appRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let orbioSrc = try String(contentsOf: appRoot.appending(path: "Sources/RegentsCloak/OrbioMode.swift"), encoding: .utf8)
+        #expect(orbioSrc.contains("self.handledOAuthStates.remove(state)"))
+        #expect(!orbioSrc.contains("Dictionary(uniqueKeysWithValues: (comps.queryItems"))
+    }
+
+    @Test("AppSettings.doorPrivacyPolicy(includeActiveProject: false) excludes active project terms while keeping global secrets/PII/terms")
+    func doorPrivacyPolicyExcludeActiveProjectKeepsGlobalProtection() throws {
+        let project = ProjectProfile(name: "Secret Client", privateTerms: "ProjectCodenameX, ClientAlpha")
+        let withProjectTerms = PrivacyShieldPolicy.parsePrivateTerms(ProjectProfileResolver.mergedPrivateTermsRaw(active: project, globalTermsRaw: "GlobalTermY"))
+        #expect(withProjectTerms.contains("ProjectCodenameX") && withProjectTerms.contains("ClientAlpha") && withProjectTerms.contains("GlobalTermY"))
+
+        let withoutProjectTerms = PrivacyShieldPolicy.parsePrivateTerms(ProjectProfileResolver.mergedPrivateTermsRaw(active: nil, globalTermsRaw: "GlobalTermY"))
+        #expect(!withoutProjectTerms.contains("ProjectCodenameX") && !withoutProjectTerms.contains("ClientAlpha") && withoutProjectTerms.contains("GlobalTermY"))
+
+        let isolatedPolicy = PrivacyShieldPolicy(blockSecrets: true, maskEntities: true, privateTerms: withoutProjectTerms)
+        var map = RedactionMap()
+        let tSecret = Turn(original: "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", reworded: nil)
+        if case .blockedSecrets(let kinds) = ChatPrivacyProtector.prepareOutbound(Conversation(turns: [tSecret]), targetTurn: tSecret.id, map: &map, policy: isolatedPolicy) {
+            #expect(kinds.contains("AWS Access Key"))
+        } else { Issue.record("Expected global secret blocking to remain active") }
+
+        let tPrompt = Turn(original: "Review ProjectCodenameX and GlobalTermY with alice@example.org", reworded: nil)
+        guard case .ready(let wire, let count, _) = ChatPrivacyProtector.prepareOutbound(Conversation(turns: [tPrompt]), targetTurn: tPrompt.id, map: &map, policy: isolatedPolicy) else {
+            Issue.record("Expected .ready for isolated policy"); return
+        }
+        let sent = try #require(wire.turns.first?.sent)
+        #expect(count == 2)
+        #expect(sent.contains("ProjectCodenameX"))
+        #expect(!sent.contains("GlobalTermY") && !sent.contains("alice@example.org"))
+        #expect(sent.contains("[ENTITY_1]") && sent.contains("[EMAIL_1]"))
+
+        // Source regression guard on AppSettings.swift + Chat+Cloud.swift wiring.
+        let appRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let settingsSrc = try String(contentsOf: appRoot.appending(path: "Sources/RegentsCloak/AppSettings.swift"), encoding: .utf8)
+        let chatCloudSrc = try String(contentsOf: appRoot.appending(path: "Sources/RegentsCloak/Chat/Model/Chat+Cloud.swift"), encoding: .utf8)
+        #expect(settingsSrc.contains("func doorPrivacyPolicy(includeActiveProject: Bool) -> PrivacyShieldPolicy"))
+        #expect(settingsSrc.contains("includeActiveProject ? activeProjectProfile(in: defaults) : nil"))
+        #expect(chatCloudSrc.contains("settings.doorPrivacyPolicy(includeActiveProject: !isolated)"))
+    }
+
     private static func tempDir(_ prefix: String) -> URL { FileManager.default.temporaryDirectory.appending(path: "\(prefix)-\(UUID().uuidString.prefix(8))") }
     private static func makeDoor(in folder: URL, standIn: PayTests.StandIn, policy: @escaping @Sendable () -> PrivacyShieldPolicy, neuralDetector: NeuralSpanDetector? = nil) -> Door {
         let key = SymmetricKey(size: .bits256)

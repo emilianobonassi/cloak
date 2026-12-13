@@ -185,4 +185,43 @@ struct RuntimePackTests {
         #expect(layout.url(pin) == kernelURL)
         try await manager.ensureInstalled(.linuxVM)
     }
+    @Test("RuntimePackManager version-token guard ignores stale failure after newer install starts")
+    @MainActor func versionTokenGuardIgnoresStaleFailureAfterNewerInstallStarts() async throws {
+        let root = try Self.makeTempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let bundleDir = root.appending(path: "bundle"), supportDir = root.appending(path: "support")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        let workerBytes = Data("#!/bin/sh\necho vmlx-v2\n".utf8)
+        let archiveData = try Self.makeTarGz(files: [("worker/cloak-worker-vmlx", workerBytes)], root: root)
+        let workerPin = Manifest.Pin(part: .vmlxWorker, path: "worker/cloak-worker-vmlx", sha256: Self.sha256Hex(workerBytes))
+        let pack = Manifest.RuntimePack(id: .vmlx, title: "vMLX", summary: "Test", archiveURL: URL(string: "https://example.invalid/vmlx-race.tar.gz")!, archiveSize: archiveData.count, archiveSHA256: Self.sha256Hex(archiveData), parts: [.vmlxWorker])
+        final class RaceBox: @unchecked Sendable {
+            let lock = NSLock(); var calls = 0
+            let releaseFirst = DispatchSemaphore(value: 0)
+        }
+        let box = RaceBox()
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        StubURLProtocol.handler = { req in
+            let n: Int = { box.lock.lock(); defer { box.lock.unlock() }; box.calls += 1; return box.calls }()
+            if n == 1 {
+                enteredCont.yield(); enteredCont.finish()
+                _ = box.releaseFirst.wait(timeout: .now() + 5)
+                throw URLError(.timedOut)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(archiveData.count)"])!, archiveData)
+        }
+        let cfg = URLSessionConfiguration.ephemeral; cfg.protocolClasses = [StubURLProtocol.self]
+        let layout = Layout(bundle: bundleDir, support: supportDir)
+        let manager = RuntimePackManager(manifest: Self.sampleManifest(pins: [workerPin], packs: [pack]), layout: layout, session: URLSession(configuration: cfg))
+        let first = Task { try? await manager.ensureInstalled(.vmlx) }
+        var enteredIt = enteredStream.makeAsyncIterator()
+        #expect(await enteredIt.next() != nil)
+        manager.cancel(.vmlx)
+        let second = Task { try await manager.ensureInstalled(.vmlx) }
+        box.releaseFirst.signal()
+        _ = await first.value
+        try await second.value
+        #expect(manager.state(for: .vmlx) == .installed(bytesOnDisk: Int64(workerBytes.count)))
+        #expect(try Data(contentsOf: layout.url(workerPin)) == workerBytes)
+    }
 }

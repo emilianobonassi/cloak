@@ -1801,7 +1801,7 @@ impl Wallet {
         insufficient_msg: &'static str,
         place: &'static str,
     ) -> Result<bool, Failure> {
-        if eth_units >= EPHEMERAL_MIN_GAS_WEI {
+        if eth_units >= self.ephemeral_gas_thresholds().0 {
             return Ok(false);
         }
         if let Some(ai_url) = self.network.test_chain().and_then(|t| t.ai_fund_url.as_deref()) {
@@ -3615,5 +3615,55 @@ mod sync_cursor_tests {
         assert!(ensure_no_inflight_nullifier_collision(&rows, &["0xaa".into()], Some("k1")).is_ok());
         assert_eq!((resolve_tor_circuit("cloak-swap", false, false).unwrap(), resolve_tor_circuit("cloak-ai-fund", false, false).unwrap()), (None, None));
         assert!(resolve_tor_circuit("cloak-swap", true, false).unwrap().is_some_and(|id| id.starts_with("cloak-swap-")));
+    }
+
+    #[tokio::test]
+    async fn finance_regressions_base_gas_read_failed_settlement_and_floor_math() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = Arc::new(std::sync::Mutex::new((10_000_000u128, L2_EPHEMERAL_MIN_GAS_WEI - 1, false)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: alloy::transports::http::reqwest::Url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let st = state.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096]; let n = s.read(&mut buf).await.unwrap_or(0);
+                let body = std::str::from_utf8(&buf[..n]).unwrap_or("").split("\r\n\r\n").nth(1).unwrap_or("");
+                let (usdc, eth, fail) = *st.lock().unwrap();
+                let resp = if fail { "HTTP/1.1 500 Err\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned() } else {
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let res = match v["method"].as_str().unwrap_or("") {
+                        "eth_chainId" => "0x2105".to_owned(), "eth_getBalance" => format!("0x{eth:x}"),
+                        "eth_call" if v["params"][0]["to"].as_str().unwrap_or("").eq_ignore_ascii_case("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913") => format!("0x{usdc:064x}"),
+                        _ => format!("0x{:064x}", 0u128),
+                    };
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":v["id"],"result":res}).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len())
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("cloak-fin-qa-{}", random_id("w").unwrap())); std::fs::create_dir_all(&dir).unwrap();
+        let req: OpenRequest = serde_json::from_value(serde_json::json!({ "secret": { "phrase": "test test test test test test test test test test test junk" }, "network": { "chainID": 31337, "rpc": url.as_str(), "testChain": { "chainID": 31337, "instance": "0123456789abcdef", "pool": "0x0000000000000000000000000000000000000001", "relayAdapt": "0x0000000000000000000000000000000000000002", "weth": "0x0000000000000000000000000000000000000003", "usdc": "0x0000000000000000000000000000000000000004", "deploymentBlock": 1 } }, "stateDirectory": dir })).unwrap();
+        let (mut w, _) = Wallet::open(req).await.unwrap();
+        w.network = Network::Base; w.rpc = QuorumRpc::new(&[url.clone()]).unwrap();
+        w.pp_live = crate::privacy_pools_live::PrivacyPoolsLiveSession::open_if_supported(8453, url.to_string(), &dir, &[9u8; 32]).unwrap();
+        let eph = w.keys.derive_ephemeral_signer(0).unwrap().address();
+        w.meta.ephemeral_vaults.push(EphemeralVaultRecord { address_index: 0, ephemeral_address: eph.to_checksum(None), target: "darkbloom_payout".into(), destination_chain_id: 8453, token_symbol: "USDC".into(), funded_amount_decimal: "10".into(), quote_sha256: "0".repeat(64), funding_tx_hash: "0x0".into(), destination_deposit_address: None, activation_tx_hash: None, activation_status: None, created_at_unix: 1, status: "funded".into(), sweep_tx_hash: None });
+        let v_low = &w.ephemeral_vaults().await.unwrap().vaults[0];
+        assert_eq!((v_low.can_sweep_on_active_network, v_low.balance_read_failed, v_low.status.as_str()), (Some(false), false, "funded"));
+        let e_gas = w.sweep_ephemeral(0, &quiet()).await.unwrap_err();
+        assert!(matches!(e_gas.code, Code::InsufficientFunds) && e_gas.place == "sweep ppv2 gas");
+        *state.lock().unwrap() = (10_000_000, L2_EPHEMERAL_MIN_GAS_WEI, false);
+        assert_eq!(w.ephemeral_vaults().await.unwrap().vaults[0].can_sweep_on_active_network, Some(true));
+        assert_eq!(w.sweep_ephemeral(0, &quiet()).await.unwrap_err().place, "pp ephemeral prewarm_required");
+        *state.lock().unwrap() = (0, 0, true);
+        let v_err = &w.ephemeral_vaults().await.unwrap().vaults[0];
+        assert_eq!((v_err.balance_read_failed, v_err.can_sweep_on_active_network, v_err.status.as_str()), (true, Some(false), "funded"));
+        w.network = Network::Arbitrum;
+        assert_eq!(w.sponsor_ephemeral_gas_if_needed(eph, L2_EPHEMERAL_MIN_GAS_WEI, "gas", "sweep gas").await.unwrap(), false);
+        assert!(matches!(w.sponsor_ephemeral_gas_if_needed(eph, L2_EPHEMERAL_MIN_GAS_WEI - 1, "gas", "sweep gas").await.unwrap_err().code, Code::InsufficientFunds));
+        assert_eq!((format_units_decimal(1_239_999, 6), format_units_decimal(1_239_999 / 2, 6)), ("1.239999".into(), "0.619999".into()));
+        assert_eq!((parse_decimal_to_units(&format_units_decimal(1_239_999, 6), 6).unwrap(), parse_decimal_to_units(&format_units_decimal(1_239_999 / 2, 6), 6).unwrap()), (1_239_999, 619_999));
+        srv.abort(); let _ = std::fs::remove_dir_all(&dir);
     }
 }

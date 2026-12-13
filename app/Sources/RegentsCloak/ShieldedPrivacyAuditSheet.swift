@@ -26,10 +26,11 @@ struct ShieldedPrivacyAuditSheet: View {
                         AuditCheckRow(title: "Groth16 Circuit Artifacts (SHA-256)", detail: artifactsDetail(r), status: !r.tamperedArtifactPaths.isEmpty ? .attention : (r.artifactsVerifiedCount == 0 && r.artifactsTotalPinned > 0 ? .pending : .passed))
                         AuditCheckRow(title: "Chainlink On-Chain Oracles", detail: !wallet.online ? "Offline — check when online" : oracleDetail(r), status: r.chainlinkLive ? .passed : (!wallet.online ? .pending : .attention))
                         let poiStatus: AuditCheckRow.Status = {
-                            if r.poiPosture.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || r.poiPosture == "disabled" { return .attention }
+                            let p = r.poiPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if p.isEmpty || p == "disabled" || p == "none" || p == "unverified" { return .attention }
                             if r.poiSynced == true { return .passed }
-                            if r.poiSynced == false { return wallet.online ? .pending : .pending }
-                            return r.poiPosture == "local-testchain" ? .pending : .attention
+                            if r.poiSynced == false { return .pending }
+                            return (p == "local-testchain" || p == "disabled-testchain" || p == "test-chain-no-poi") ? .pending : .attention
                         }()
                         let poiDetail: String = switch r.poiPosture {
                         case "local-merkle-poi": r.poiSynced == true ? "Range-synced local Merkle POI (zero per-note blinded queries)" : "Local Merkle POI not synced yet — sync wallet to verify"

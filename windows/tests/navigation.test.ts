@@ -186,6 +186,28 @@ test("evaluateCloudProviderState reports green/orange readiness, action buttons,
   });
   assert.equal(veniceEmpty.isReady, false);
   assert.equal(veniceEmpty.actionLabel, "Top up");
+
+  // showCredits == false never mislabels funded/configured Venice, Boundless, zkAPI, or OpenGradient as "$0.00" / "Fund".
+  const hiddenBase = { ...base, state: { platform: "windows" as const, venicePays: "base" as const }, showCredits: false };
+  for (const [route, extra] of [
+    ["venice", {}],
+    ["tempo", {}],
+    ["zkapi", {}],
+    ["opengradient_verified", { og: { authKind: "none" as const, walletAddress: "0x1111111111111111111111111111111111111111" } }],
+  ] as const) {
+    const item = evaluateCloudProviderState(route, { ...hiddenBase, ...extra });
+    assert.equal(item.isReady, true, `${route} should be ready when showCredits is false`);
+    assert.equal(item.actionLabel, "Configure", `${route} must not show Fund/Deposit when showCredits is false`);
+    assert.equal(item.creditsText, "Credits off", `${route} must not show $0.00 when showCredits is false`);
+  }
+  const ogPending = evaluateCloudProviderState("opengradient_verified", {
+    ...hiddenBase,
+    og: { authKind: "none", walletAddress: "0x1111111111111111111111111111111111111111", paymentUncertainPending: true },
+  });
+  assert.equal(ogPending.isReady, false);
+  const ogNoWallet = evaluateCloudProviderState("opengradient_verified", hiddenBase);
+  assert.equal(ogNoWallet.isReady, false);
+  assert.equal(ogNoWallet.actionLabel, "Add wallet");
 });
 
 test("Modal outside-click and isEditing/busy dismiss guard protects in-progress edits across all modals", () => {

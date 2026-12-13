@@ -200,12 +200,12 @@ export const evaluatePrivacyAuditChecks = (r: PrivacyAuditReportDto, onlineAllow
   const stateOk = r.stateFileEncryptedV2 && r.opaqueStateFilename && (r.statePermissionsOctal === "0600" || r.statePermissionsOctal === "0400");
   const uncached = r.artifactsTotalPinned > 0 && r.artifactsVerifiedCount === 0 && r.tamperedArtifactPaths.length === 0;
   const artOk = r.artifactsTotalPinned > 0 && r.artifactsVerifiedCount === r.artifactsTotalPinned && r.tamperedArtifactPaths.length === 0;
-  const posture = r.poiPosture.trim().toLowerCase();
-  const poiDisabled = !r.tlsResumptionDisabled || !posture || posture === "disabled" || posture === "none";
-  const poiPending = !poiDisabled && (r.poiSynced === false || posture === "local-testchain");
+  const posture = r.poiPosture.trim().toLowerCase(), poiTestchain = posture === "local-testchain" || posture === "disabled-testchain" || posture === "test-chain-no-poi";
+  const poiDisabled = !r.tlsResumptionDisabled || !posture || posture === "disabled" || posture === "none" || posture === "unverified";
+  const poiPending = !poiDisabled && (r.poiSynced === false || poiTestchain);
   const poiStatus: PrivacyAuditCheckStatus = poiDisabled ? "attention" : poiPending ? "pending" : "passed";
   const poiDetail = poiPending
-    ? (posture === "local-testchain" ? "PoI: local-testchain (no external POI) · TLS resumption disabled: yes" : `PoI: ${r.poiPosture} (not synced yet — sync wallet) · TLS resumption disabled: yes`)
+    ? (poiTestchain ? `PoI: ${r.poiPosture} (no external POI) · TLS resumption disabled: yes` : `PoI: ${r.poiPosture} (not synced yet — sync wallet) · TLS resumption disabled: yes`)
     : `PoI: ${r.poiPosture || "missing"} · TLS resumption disabled: ${r.tlsResumptionDisabled ? "yes" : "no"}`;
   const oracleStatus: PrivacyAuditCheckStatus = r.chainlinkLive ? "passed" : !onlineAllowed ? "pending" : "attention";
   const oracleDetail = r.chainlinkLive

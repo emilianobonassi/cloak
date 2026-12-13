@@ -2457,4 +2457,29 @@ mod tests {
         assert_eq!(e3.place, "pp ephemeral prewarm_required");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn settlement_outcome_preserves_in_flight_and_reverted_never_conflated_with_confirmed() {
+        use PrivacyPoolsNoteStatus::*;
+        let dir = std::env::temp_dir().join(format!("cloak-pp-settle-{}", random_hex_tag()));
+        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".into(), &dir, &[0x44u8; 32]).unwrap().unwrap();
+        let asset = "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094";
+        let in_note = PrivacyPoolsNoteRecord { commitment: "c-in".into(), nullifier: "nf-in".into(), label: "7".into(), asset_symbol: "USDC".into(), pool_asset_address: asset.into(), amount_raw: 1_239_999, status: InFlight, deposit_tx_hash: Some("0x".to_owned() + &"11".repeat(32)), created_at_unix: unix_now() };
+        let chg_note = PrivacyPoolsNoteRecord { commitment: "c-chg".into(), nullifier: "nf-chg".into(), label: "7".into(), asset_symbol: "USDC".into(), pool_asset_address: asset.into(), amount_raw: 619_999, status: InFlight, deposit_tx_hash: None, created_at_unix: unix_now() };
+        sess.state.notes.extend([in_note, chg_note.clone()]);
+        sess.state.note_secrets.insert("c-chg".into(), "0x".to_owned() + &"22".repeat(32));
+        sess.state.note_label_hashes.insert("c-chg".into(), "0x".to_owned() + &"33".repeat(32));
+        let row = PrivacyPoolsRecoveryRow { op_id: "op-rev".into(), kind: PrivacyPoolsOpKind::RelayedWithdraw, chain_id: 8453, processor_address: sess.manifest.privacy_pool_relay.into(), plan_sha256: "a".repeat(64), asp_root: "r1".into(), input_nullifiers: vec!["nf-in".into()], output_commitments: vec!["c-chg".into()], status: "in_flight".into(), tx_hash: Some("0x".to_owned() + &"aa".repeat(32)), created_at_unix: unix_now(), pre_flight_note_statuses: BTreeMap::from([("nf-in".into(), AspApprovedSpendable)]), pending_output_note: Some(chg_note), tx_nonce: None, fee_commitment_expires_at_unix: None, signer_address: None };
+        sess.state.recovery_rows.insert("r1".into(), row.clone());
+        sess.apply_spend_reconcile_outcome("r1", &row, false, false).unwrap();
+        assert_eq!((sess.state.recovery_rows["r1"].status.as_str(), sess.live_state().in_flight_ops.len()), ("outcome_unknown", 1));
+        sess.apply_spend_reconcile_outcome("r1", &row, false, true).unwrap();
+        assert_eq!((sess.state.recovery_rows["r1"].status.as_str(), sess.state.notes.len(), sess.state.notes[0].status), ("reverted_on_chain", 1, AspApprovedSpendable));
+        assert!(sess.live_state().in_flight_ops.is_empty() && !sess.state.note_secrets.contains_key("c-chg") && !sess.state.note_label_hashes.contains_key("c-chg"));
+        sess.state.notes.push(PrivacyPoolsNoteRecord { commitment: "c-dep".into(), nullifier: "nf-dep".into(), label: "8".into(), asset_symbol: "USDC".into(), pool_asset_address: asset.into(), amount_raw: 1_239_999, status: InFlight, deposit_tx_hash: Some("0x".to_owned() + &"bb".repeat(32)), created_at_unix: unix_now() });
+        sess.state.note_secrets.insert("c-dep".into(), "0x".to_owned() + &"44".repeat(32));
+        sess.cleanup_reverted_in_flight_outputs(&["c-dep".into()]);
+        assert!(!sess.state.notes.iter().any(|n| n.commitment == "c-dep") && !sess.state.note_secrets.contains_key("c-dep"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

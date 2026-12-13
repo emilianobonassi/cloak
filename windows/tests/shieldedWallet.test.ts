@@ -173,6 +173,34 @@ test("Phase 4C hardware formatting, 0zk-only sweep guard, and privacy audit chec
   const uncached = evaluatePrivacyAuditChecks({ ...baseAudit, artifactsVerifiedCount: 0, ephemeralVaultCount: 0, consumedQuoteCount: 0 });
   assert.equal(uncached.find((c) => c.id === "pinned-artifacts")?.status, "pending");
   assert.match(uncached.find((c) => c.id === "pinned-artifacts")?.detail ?? "", /pre-warm/i);
+
+  // Honest Kohaku POI/ASP check: disabled/none/unverified/empty never pass; unsynced or testchain stays pending.
+  for (const badPosture of ["disabled", "unverified", "none", ""]) {
+    const poi = evaluatePrivacyAuditChecks({ ...baseAudit, poiPosture: badPosture }).find((c) => c.id === "poi-tls");
+    assert.equal(poi?.passed, false, `poiPosture=${badPosture} must never pass`);
+    assert.equal(poi?.status, "attention", `poiPosture=${badPosture} must require attention`);
+  }
+  for (const pendingAudit of [
+    { ...baseAudit, poiPosture: "local-merkle-poi", poiSynced: false },
+    { ...baseAudit, poiPosture: "privacy-pools-asp-only", poiSynced: false },
+    { ...baseAudit, poiPosture: "disabled-testchain" },
+    { ...baseAudit, poiPosture: "local-testchain" },
+  ]) {
+    const poi = evaluatePrivacyAuditChecks(pendingAudit).find((c) => c.id === "poi-tls");
+    assert.equal(poi?.passed, false);
+    assert.equal(poi?.status, "pending");
+  }
+  const syncedPoi = evaluatePrivacyAuditChecks({ ...baseAudit, poiPosture: "privacy-pools-asp-only", poiSynced: true }).find((c) => c.id === "poi-tls");
+  assert.equal(syncedPoi?.passed, true);
+  assert.equal(syncedPoi?.status, "passed");
+
+  // Offline Chainlink oracle reports pending (not attention/failed); online stale oracle reports attention.
+  const offlineOracle = evaluatePrivacyAuditChecks({ ...baseAudit, chainlinkLive: false, ethUsdPrice: null, usdcUsdPrice: null, oracleAgeSeconds: null }, false).find((c) => c.id === "chainlink-oracle");
+  assert.equal(offlineOracle?.passed, false);
+  assert.equal(offlineOracle?.status, "pending");
+  assert.match(offlineOracle?.detail ?? "", /offline/i);
+  const onlineStaleOracle = evaluatePrivacyAuditChecks({ ...baseAudit, chainlinkLive: false, ethUsdPrice: null, usdcUsdPrice: null, oracleAgeSeconds: null }, true).find((c) => c.id === "chainlink-oracle");
+  assert.equal(onlineStaleOracle?.status, "attention");
 });
 
 test("Audit hardening & break-ui formatters handle positive sub-micro dust, NaN, invalid dates, and verbose RPC errors", () => {

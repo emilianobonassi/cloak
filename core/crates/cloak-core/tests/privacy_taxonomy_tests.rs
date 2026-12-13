@@ -1,6 +1,6 @@
 use cloak_core::{
-    CloudPrivacyTag, PlaintextAccess, ProviderRegistry, RetentionPolicyKind,
-    RuntimePrivacyContext, VerificationStatus, provider_matches_tags,
+    CloudPrivacyTag, PlaintextAccess, PlatformKind, ProviderRegistry, RetentionPolicyKind,
+    RuntimePrivacyContext, VerificationStatus, provider_matches_tags, zkapi_supported_on_platform,
 };
 
 #[test]
@@ -97,4 +97,51 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     ctx.chutes_e2ee_enabled = true;
     let chutes_e2ee = reg.evaluated_modes_for("chutes", &ctx);
     assert!(chutes_e2ee.iter().all(|m| !m.runnable));
+}
+
+#[test]
+fn chutes_https_and_zkapi_tor_and_platform_gates_hold() {
+    let reg = ProviderRegistry::bundled();
+    let mut ctx = RuntimePrivacyContext::default();
+
+    // Chutes Standard HTTPS is runnable when chutes_e2ee_enabled == false (even though catalog windows=false),
+    // while Attested E2EE stays non-runnable until live negotiation is wired.
+    assert!(!reg.get("chutes").unwrap().supported_platforms.windows);
+    let chutes_default = reg.evaluated_modes_for("chutes", &ctx);
+    let https = chutes_default.iter().find(|m| m.id == "https").expect("chutes https mode");
+    let e2ee = chutes_default.iter().find(|m| m.id == "e2ee-tee").expect("chutes e2ee mode");
+    assert!(https.runnable && https.enforced_tags == vec![CloudPrivacyTag::Standard]);
+    assert!(!e2ee.runnable && e2ee.enforced_tags.is_empty());
+    assert!(e2ee.upstream_tags.contains(&CloudPrivacyTag::E2ee) && e2ee.upstream_tags.contains(&CloudPrivacyTag::Attested));
+
+    // Enabling chutes_e2ee_enabled blocks Standard HTTPS (zero silent downgrade) and leaves no runnable modes.
+    ctx.chutes_e2ee_enabled = true;
+    let chutes_blocked = reg.evaluated_modes_for("chutes", &ctx);
+    assert!(chutes_blocked.iter().all(|m| !m.runnable && m.enforced_tags.is_empty()));
+    assert!(!provider_matches_tags(&chutes_blocked, &[CloudPrivacyTag::Standard]));
+    assert!(!provider_matches_tags(&chutes_blocked, &[CloudPrivacyTag::E2ee]));
+
+    // zkAPI is blocked whenever tor_running == false, and strictly platform-gated when tor_running == true.
+    assert!(zkapi_supported_on_platform(PlatformKind::Macos));
+    assert!(!zkapi_supported_on_platform(PlatformKind::Windows));
+    assert!(!zkapi_supported_on_platform(PlatformKind::Linux));
+
+    ctx.tor_running = false;
+    let zk_no_tor = reg.evaluated_modes_for("zkapi", &ctx);
+    assert!(zk_no_tor.iter().all(|m| !m.runnable && m.enforced_tags.is_empty()));
+    assert!(!provider_matches_tags(&zk_no_tor, &[CloudPrivacyTag::Unlinkable]));
+    assert!(!provider_matches_tags(&zk_no_tor, &[CloudPrivacyTag::AnonNet]));
+
+    ctx.tor_running = true;
+    let zk_tor = reg.evaluated_modes_for("zkapi", &ctx);
+    let anon = zk_tor.iter().find(|m| m.id == "anon").expect("zkapi anon mode");
+    let platform_supported = zkapi_supported_on_platform(PlatformKind::current());
+    assert_eq!(anon.runnable, platform_supported);
+    if platform_supported {
+        assert_eq!(anon.enforced_tags, vec![CloudPrivacyTag::Unlinkable, CloudPrivacyTag::AnonNet]);
+        assert!(!provider_matches_tags(&zk_tor, &[CloudPrivacyTag::E2ee]));
+        assert!(!provider_matches_tags(&zk_tor, &[CloudPrivacyTag::Standard]));
+    } else {
+        assert!(anon.enforced_tags.is_empty());
+    }
 }

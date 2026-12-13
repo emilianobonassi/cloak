@@ -219,6 +219,9 @@ export function evaluateCloudProviderState(
         }
         return { isReady: false, actionLabel: "Fund", creditsText: disp, detail: funded ? "Needs Base ETH for Permit2 gas" : "Fund Base $OPG wallet in Cloud AI" };
       }
+      if (creditsHidden) {
+        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Base $OPG balance" };
+      }
       return { isReady: false, actionLabel: "Configure", creditsText: "Wallet ready", detail: "Check Base $OPG balance in Cloud AI" };
     }
     default: {

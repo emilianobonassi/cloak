@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { fileURLToPath } from "node:url";
 import {
   createHudPromptTracker,
   createInFlightCounter,
@@ -7,6 +10,7 @@ import {
   createRefreshLock,
   shouldAutoOpenShieldedWallet,
 } from "../lib/stateHelpers.ts";
+import { formatTime } from "../lib/format.ts";
 
 test("createInFlightCounter keeps busy true across overlapping calls until all finish", () => {
   const c = createInFlightCounter();
@@ -116,4 +120,112 @@ test("createRefreshLock never permanently wedges when bump() runs mid-refresh", 
   assert.equal(lock.isRefreshing(), true);
   assert.equal(lock.endRefresh(t3), true);
   assert.equal(lock.isRefreshing(), false);
+});
+
+const readSrc = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+const stripBlock = (ts) => stripTypeScriptTypes(ts).replace(/\bexport\s+/g, "");
+
+test("createDraftMap notifies subscribers reactively, preserves empty-text route, and chatTitle never renders 'Draft undefined'", () => {
+  const src = readSrc("../lib/chatHistory.ts");
+  const draftBlock = src.slice(src.indexOf("export const EMPTY_DRAFT"), src.indexOf("export interface Chat {"));
+  const titleBlock = src.slice(src.indexOf("export const chatTitle"), src.indexOf("export const isEmptyChat"));
+  const { EMPTY_DRAFT, createDraftMap, chatTitle } = new Function(
+    "formatTime",
+    `${stripBlock(draftBlock)}\n${stripBlock(titleBlock)}\nreturn { EMPTY_DRAFT, createDraftMap, chatTitle };`,
+  )(formatTime);
+
+  const map = createDraftMap();
+  let notifications = 0;
+  const unsub = map.subscribe(() => { notifications += 1; });
+
+  // No-op clear/update on missing empty draft must not fire spurious notifications.
+  map.clear("c1");
+  map.update("c1", () => EMPTY_DRAFT);
+  assert.equal(notifications, 0);
+
+  // Empty-text draft with route MUST be preserved and emit a new immutable snapshot reference.
+  const snap0 = map.read();
+  map.update("c1", (d) => ({ ...d, route: "venice" }));
+  const snap1 = map.read();
+  assert.equal(notifications, 1);
+  assert.notEqual(snap1, snap0);
+  assert.equal(map.get("c1").route, "venice");
+  assert.equal(map.get("c1").text, "");
+
+  // Editing text updates reactively; clearing removes draft and notifies; unsubscribe halts notifications.
+  map.update("c1", (d) => ({ ...d, text: "hello" }));
+  assert.equal(notifications, 2);
+  assert.equal(map.get("c1").text, "hello");
+  map.clear("c1");
+  assert.equal(notifications, 3);
+  assert.equal(map.get("c1"), EMPTY_DRAFT);
+  unsub();
+  map.update("c1", (d) => ({ ...d, text: "after-unsub" }));
+  assert.equal(notifications, 3);
+
+  // chatTitle never emits "Draft undefined" or "Taskmarket draft undefined" when draftNumber is omitted.
+  const baseChat = { id: "c1", created: 1_780_000_000_000, messages: [], continuedFrom: null, unreadable: false, stored: false, memoryOnly: false, pending: null, rewording: null, unsent: null, stop: null };
+  const draft = { text: "unsent prompt", files: [], notice: null };
+  const unnamed = chatTitle(baseChat, draft);
+  assert.ok(unnamed.startsWith("Draft · ") && !unnamed.includes("undefined"), `unexpected title: ${unnamed}`);
+  const tmUnnamed = chatTitle({ ...baseChat, source: "taskmarket" }, draft);
+  assert.ok(tmUnnamed.startsWith("Taskmarket draft · ") && !tmUnnamed.includes("undefined"), `unexpected tm title: ${tmUnnamed}`);
+  const numbered = chatTitle({ ...baseChat, draftNumber: 3 }, draft);
+  assert.ok(numbered.startsWith("Draft 3 · "));
+  assert.equal(chatTitle(baseChat, { text: "", files: [], notice: null, route: "venice" }), "New chat");
+});
+
+test("LocalWorkView W3 encodes ::wsl vs ::host tool choices distinctly and validates finite holdout numeric bounds", () => {
+  const src = readSrc("../views/LocalWorkView.tsx");
+  const toolBlock = src.slice(src.indexOf("const toolChoiceKey"), src.indexOf("const safeHttpsUrl"));
+  const { toolChoiceKey, findToolByChoice } = new Function(
+    `${stripBlock(toolBlock)}\nreturn { toolChoiceKey, findToolByChoice };`,
+  )();
+
+  const tools = [
+    { id: "claude-code", name: "Claude Code", wsl: false },
+    { id: "claude-code", name: "Claude Code", wsl: true },
+  ];
+  assert.equal(toolChoiceKey(tools[0]), "claude-code::host");
+  assert.equal(toolChoiceKey(tools[1]), "claude-code::wsl");
+  assert.equal(findToolByChoice(tools, "claude-code::host")?.wsl, false);
+  assert.equal(findToolByChoice(tools, "claude-code::wsl")?.wsl, true);
+  assert.equal(findToolByChoice(tools, "claude-code")?.wsl, false);
+  assert.equal(findToolByChoice(tools, null), undefined);
+
+  // Extract real handleAddHoldout validation directly from LocalWorkView.tsx.
+  const holdStart = src.indexOf("const handleAddHoldout = () => {");
+  const holdEnd = src.indexOf("const toWireHoldout =");
+  const holdFnBody = stripBlock(src.slice(holdStart, holdEnd));
+  const runHoldout = (kind, expVal, maxVal) => {
+    let err = null;
+    const added = [];
+    new Function(
+      "holdoutKind", "holdoutExpected", "holdoutMax", "holdoutLabel", "holdoutTarget", "holdoutGlob", "holdoutItems",
+      "setError", "setHoldoutItems", "setHoldoutLabel", "setHoldoutExpected", "setHoldoutMax",
+      `${holdFnBody}\nhandleAddHoldout();`,
+    )(kind, expVal, maxVal, "", "/metrics/score", "*.json", added, (e) => { err = e; }, (fn) => added.push(...fn([])), () => {}, () => {}, () => {});
+    return { err, added };
+  };
+
+  for (const [lo, hi] of [["abc", "10"], ["0", "NaN"], ["Infinity", "100"], ["-Infinity", "1"], ["0", "1e999"]]) {
+    const r = runHoldout("jsonNumericRange", lo, hi);
+    assert.match(r.err ?? "", /valid finite numbers/i, `expected finite error for [${lo}, ${hi}]`);
+    assert.equal(r.added.length, 0);
+  }
+  assert.match(runHoldout("jsonNumericRange", "10", "5").err ?? "", /cannot exceed maximum/i);
+  assert.match(runHoldout("jsonNumericRange", "", "").err ?? "", /expected value or range bound/i);
+  for (const [lo, hi] of [["0", "100"], ["0.5", ""], ["", "0.05"], ["-10.5", "0"]]) {
+    const r = runHoldout("jsonNumericRange", lo, hi);
+    assert.equal(r.err, null, `expected valid bounds [${lo}, ${hi}], got ${r.err}`);
+    assert.equal(r.added.length, 1);
+  }
+
+  // Verify SendToPrivateModal exact integer floor math never rounds 1,239,999 micro-USDC up to 1.24 / 0.62.
+  const modalSrc = readSrc("../components/SendToPrivateModal.tsx");
+  const floorBlock = modalSrc.slice(modalSrc.indexOf("const formatMicroFloor"), modalSrc.indexOf("const savedRail"));
+  const formatMicroFloor = new Function(`${stripBlock(floorBlock)}\nreturn formatMicroFloor;`)();
+  assert.equal(formatMicroFloor(1_239_999), "1.239999");
+  assert.equal(formatMicroFloor(Math.floor(1_239_999 / 2)), "0.619999");
+  assert.equal(formatMicroFloor(5_000_000), "5.00");
 });

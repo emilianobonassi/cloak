@@ -512,4 +512,77 @@ struct StateMachineAuditRegressionTests {
             watcher.stop()
         }
     }
+
+    // MARK: - 9. Wave 4 Post-Release Regression Guards (DirectSender & ModelDownload Preflight)
+
+    @Test("DirectSender socket path < 88 bound rejects paths whose .tmp.<pid> suffix would overflow sockaddr_un")
+    func directSenderSocketPathBoundRejectsOverflowPaths() async throws {
+        let root = try Self.makeTempDir("direct-sender-bound")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appending(path: "bundle", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let helper = bundle.appending(path: "sender")
+        let script = Data("#!/bin/sh\nprintf '%s' \"$2\" > \"$0.chosen\"\nexit 1\n".utf8)
+        try script.write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        let sha = SHA256.hash(data: script).map { String(format: "%02x", $0) }.joined()
+        let manifest = Manifest(release: "0.11.0", build: "qa", cloakMemory: 8 << 30, model: "other", answerModels: [], pins: [.init(part: .sender, path: "sender", sha256: sha)])
+        let chosenFile = URL(fileURLWithPath: helper.path + ".chosen")
+        let makeSupport: (Int) throws -> URL = { targetSockLen in
+            let suffixLen = "/control/sender.sock".utf8.count
+            let base = "/tmp/c-\(UUID().uuidString.prefix(6))-"
+            let pad = max(1, targetSockLen - suffixLen - base.utf8.count)
+            let dir = URL(fileURLWithPath: base + String(repeating: "a", count: pad), isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        // 87 bytes (< 88): preferred layout path accepted directly.
+        let sup87 = try makeSupport(87); defer { try? FileManager.default.removeItem(at: sup87) }
+        let layout87 = Layout(bundle: bundle, support: sup87)
+        #expect(layout87.directSenderSocket.path.utf8.count == 87)
+        try? FileManager.default.removeItem(at: chosenFile)
+        _ = try? await DirectSender(manifest: manifest, layout: layout87).connect()
+        #expect(try String(contentsOf: chosenFile, encoding: .utf8) == layout87.directSenderSocket.path)
+
+        // 88 bytes and 99 bytes (previously accepted by < 100!): must fall back so path + `.tmp.<pid>` + NUL <= 104.
+        for overLen in [88, 99] {
+            let sup = try makeSupport(overLen); defer { try? FileManager.default.removeItem(at: sup) }
+            let layout = Layout(bundle: bundle, support: sup)
+            #expect(layout.directSenderSocket.path.utf8.count == overLen)
+            try? FileManager.default.removeItem(at: chosenFile)
+            _ = try? await DirectSender(manifest: manifest, layout: layout).connect()
+            let chosen = try String(contentsOf: chosenFile, encoding: .utf8)
+            #expect(chosen != layout.directSenderSocket.path)
+            #expect(chosen.contains("cloak-sender-\(getuid())"))
+            #expect(chosen.utf8.count + ".tmp.\(getpid())".utf8.count + 1 <= 104)
+        }
+    }
+
+    @Test("ModelDownload low-disk preflight refuses start() and repair() without trapping isReplacing = true")
+    @MainActor
+    func modelDownloadLowDiskPreflightDoesNotTrapIsReplacing() throws {
+        let root = try Self.makeTempDir("model-low-disk")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = root.appending(path: "bundle", directoryHint: .isDirectory)
+        let support = root.appending(path: "support", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let file = Manifest.Model.File(path: "huge.gguf", size: 1 << 50, sha256: String(repeating: "c", count: 64), url: URL(string: "https://huggingface.co/example/huge/resolve/main/huge.gguf")!)
+        let model = Manifest.Model(name: "huge-model", label: "Huge", engine: .llama, memory: 0, files: [file])
+        let manifest = Manifest(release: "0.11.0", build: "qa", cloakMemory: 8 << 30, model: "other", answerModels: [model], pins: [])
+        let layout = Layout(bundle: bundle, support: support)
+        let installedDir = layout.model(model)
+        try FileManager.default.createDirectory(at: installedDir, withIntermediateDirectories: true)
+        try Data("prior-version".utf8).write(to: installedDir.appending(path: "old-weights.gguf"))
+
+        let dl = ModelDownload(model: model, manifest: manifest, layout: layout)
+        dl.start()
+        #expect(!dl.isReplacing)
+        #expect(dl.state == .stopped(nil))
+        if case .disk = dl.blocked {} else { Issue.record("Expected .disk block, got \(String(describing: dl.blocked))") }
+
+        dl.repair()
+        #expect(!dl.isReplacing)
+        #expect(dl.state == .stopped(nil))
+    }
 }
