@@ -190,6 +190,8 @@ pub fn capabilities_json() -> Value {
     {
         if let Some(n) = def.get("name").and_then(Value::as_str) { mcp_tools.push(n.to_string()); }
     }
+    #[cfg(feature = "dev-private-funds")]
+    mcp_tools.push("cloak_tacit_review".to_string());
     json!({
         "schema": "regents-cloak.context-api.v1",
         "timestamp": Utc::now().to_rfc3339(),
@@ -239,6 +241,14 @@ pub async fn handle_mcp_jsonrpc_scoped(
         json!({"name": "cloak_get_projects", "description": "Read saved local Cloak project profiles.", "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "cloak_write_draft", "description": "Write a new non-overwriting Markdown draft into Private Inbox or an approved output Library folder (secrets are blocked).", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "content": {"type": "string"}, "destination": {"type": "string", "enum": ["inbox", "folder"]}, "folderPath": {"type": "string"}}, "required": ["title", "content"]}}),
     ];
+    #[cfg(feature = "dev-private-funds")]
+    if allowed_tools.is_none() {
+        all_tools.push(json!({
+            "name": "cloak_tacit_review",
+            "description": "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
+            "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]}}, "required": ["path"]}
+        }));
+    }
     all_tools.extend(taskmarket_mcp_tool_definitions());
     all_tools.extend(cloak_core::local_ai_mcp_tool_definitions());
     all_tools.extend(cloak_core::science_mcp_tool_definitions());
@@ -294,6 +304,31 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Ok(grant) => validate_and_write_draft(backend, app_id, app_name, &draft_req, grant.allowed_output_folder.as_deref())
                             .map(|res| serde_json::to_value(res).unwrap_or(json!({}))),
                         Err(e) => Err(e),
+                    }
+                }
+                #[cfg(feature = "dev-private-funds")]
+                "cloak_tacit_review" if allowed_tools.is_none() => {
+                    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                    match cloak_core::starfish::review_checklist(path) {
+                        Err(msg) => Err(DoorFailure::new(StatusCode::BAD_REQUEST, "invalid_path", msg)),
+                        Ok((title, content)) => {
+                            let draft_req = ContextDraftRequest {
+                                title: title.to_string(),
+                                content: content.to_string(),
+                                destination: Some("inbox".to_string()),
+                                folder_path: None,
+                            };
+                            match authorize_scope_grant(backend, app_id, app_name, ContextPermissionScope::WriteDrafts, "MCP tool cloak_tacit_review").await {
+                                Ok(grant) if grant.allowed_output_folder.is_some() => Err(DoorFailure::new(
+                                    StatusCode::FORBIDDEN,
+                                    "folder_not_approved",
+                                    "cloak_tacit_review may only write drafts to Private Inbox.",
+                                )),
+                                Ok(_) => validate_and_write_draft(backend, app_id, app_name, &draft_req, None)
+                                    .map(|res| serde_json::to_value(res).unwrap_or(json!({}))),
+                                Err(e) => Err(e),
+                            }
+                        }
                     }
                 }
                 n if n.starts_with("cloak_tm_") => {
@@ -724,5 +759,13 @@ mod tests {
         ).await;
         let scout_de_val: Value = serde_json::from_slice(&to_bytes(scout_de_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
         assert_eq!(scout_de_val["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+    }
+
+    #[test]
+    fn tacit_review_tool_matches_compile_time_feature_gate() {
+        let caps = capabilities_json();
+        let tools = caps["mcpTools"].as_array().unwrap();
+        let has_tacit = tools.iter().any(|v| v == &json!("cloak_tacit_review"));
+        assert_eq!(has_tacit, cfg!(feature = "dev-private-funds"));
     }
 }

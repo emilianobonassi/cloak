@@ -175,7 +175,7 @@ enum LocalContextAPI {
         }
     }
 
-    private static func writeDraftData(title: String, content: String, folderName: String?, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
+    private static func writeDraftData(title: String, content: String, folderName: String?, privateInboxOnly: Bool = false, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty, cleanTitle.count <= 120 else { return .failure(APIError(status: 400, code: "invalid_title", message: "Provide a draft title of 1–120 characters.")) }
@@ -198,6 +198,7 @@ enum LocalContextAPI {
         case .allowed(let grant):
             let targetFolderPath: String?
             if let gf = grant.allowedOutputFolder {
+                if privateInboxOnly { return .failure(APIError(status: 403, code: "folder_not_approved", message: "This tool may only write drafts to Private Inbox, not folder-scoped grants.")) }
                 if let resolved, resolved != gf { return .failure(APIError(status: 403, code: "folder_not_approved", message: "This grant only allows writing drafts to \(URL(filePath: gf).lastPathComponent).")) }
                 guard snapshot.approvedFolders.contains(gf) else { return .failure(APIError(status: 403, code: "folder_not_approved", message: "Granted output folder is no longer approved in Cloak.")) }
                 targetFolderPath = gf
@@ -273,7 +274,7 @@ enum LocalContextAPI {
         case "notifications/initialized":
             return HTTPResponse(status: 202, body: Data())
         case "tools/list":
-            let combined = allMcpToolDefinitions()
+            let combined = allMcpToolDefinitions(includeLocalOnly: remoteLease == nil && allowedTools == nil)
             let defs = allowedTools.map { allow in combined.filter { ($0["name"] as? String).map(allow.contains) ?? false } } ?? combined
             return mcpResult(id: id, result: ["tools": defs])
         case "tools/call":
@@ -297,6 +298,17 @@ enum LocalContextAPI {
                 outcome = await projectsData(app: app, endpoint: endpoint, purpose: purpose, pc: pc, snapshot: snapshot)
             case "cloak_write_draft":
                 outcome = await writeDraftData(title: (args["title"] as? String) ?? "", content: (args["content"] as? String) ?? "", folderName: args["folder_name"] as? String, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            #if CLOAK_DEV_PRIVATE_FUNDS
+            case "cloak_tacit_review" where remoteLease == nil && allowedTools == nil:
+                struct Req: Encodable { let path: String }
+                struct Res: Decodable { let title, content: String }
+                let path = (args["path"] as? String) ?? ""
+                if let pair: Res = try? CloakFFI.invoke("starfish.review_checklist", params: Req(path: path)) {
+                    outcome = await writeDraftData(title: pair.title, content: pair.content, folderName: nil, privateInboxOnly: true, purpose: purpose ?? "Tacit review checklist", endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+                } else {
+                    outcome = .failure(APIError(status: 400, code: "invalid_path", message: "Choose Pay, STARFISH, Prove, or PQ."))
+                }
+            #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_"):
@@ -459,6 +471,7 @@ enum LocalContextAPI {
         }.value
     }
 
+<<<<<<< HEAD
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
         if isRemote && name == "cloak_pack_rehearse_handoff" {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
@@ -510,8 +523,13 @@ enum LocalContextAPI {
         }
     }
 
-    private static func allMcpToolDefinitions() -> [[String: Any]] {
+    private static func allMcpToolDefinitions(includeLocalOnly: Bool = true) -> [[String: Any]] {
         var list = mcpToolDefinitions
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        if includeLocalOnly {
+            list.append(mcpTool("cloak_tacit_review", "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.", required: ["path"], props: ["path": ["type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]]]))
+        }
+        #endif
         if let localAI = (try? CloakFFI.localAIMcpToolDefsJSON()).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) {
             list.append(contentsOf: localAI)
         }

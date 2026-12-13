@@ -80,6 +80,8 @@ pub mod security_profile;
 pub mod sidecar_integrity;
 pub mod siwa_identity;
 pub mod spend_guard;
+#[cfg(feature = "dev-private-funds")]
+pub mod starfish;
 pub mod state;
 pub mod storage;
 pub mod surplus;

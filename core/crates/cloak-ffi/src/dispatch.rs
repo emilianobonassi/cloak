@@ -237,6 +237,8 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             val(ffi_runtime().block_on(cloak_core::yukon::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request)).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
         "orbio" => dispatch_orbio(op, params),
+        #[cfg(feature = "dev-private-funds")]
+        "starfish" => dispatch_starfish(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -1853,5 +1855,28 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             cloak_core::dispatch_agent_home_mcp_tool(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &p.ctx).map_err(err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported agent_home op: {op}"))),
+    }
+}
+
+#[cfg(feature = "dev-private-funds")]
+#[inline(never)]
+fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
+    use cloak_core::starfish;
+    match op {
+        "starfish.registry" => val(starfish::registry_snapshot()),
+        "starfish.verify_archive" => {
+            let p = ffi_params!(params; raw_json: String);
+            val(starfish::verify_archive(&p.raw_json).map_err(FfiError::invalid)?)
+        }
+        "starfish.mine_create2_batch" => {
+            let p = ffi_params!(params; deployer_hex: String, init_code_hash_hex: String, salt_prefix24_hex: String, start_nonce: u64, iterations: u32, min_zero_bytes: u8);
+            val(starfish::mine_create2_batch(&p.deployer_hex, &p.init_code_hash_hex, &p.salt_prefix24_hex, p.start_nonce, p.iterations, p.min_zero_bytes).map_err(FfiError::invalid)?)
+        }
+        "starfish.review_checklist" => {
+            let p = ffi_params!(params; path: String);
+            let (title, content) = starfish::review_checklist(&p.path).map_err(FfiError::invalid)?;
+            Ok(json!({ "title": title, "content": content }))
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported starfish op: {op}"))),
     }
 }
