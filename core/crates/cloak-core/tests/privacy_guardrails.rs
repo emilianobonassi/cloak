@@ -124,5 +124,5 @@ fn audit_overlay_tightening_path_boundaries_and_chat_history_purge() {
     purge_non_financial_app_data(dir.path()).unwrap();
     assert!(!dir.path().join("chat-history.sqlite3").exists());
     assert!(dir.path().join("credentials.enc").exists() && dir.path().join("spend-ledger.json").exists());
-    let _ = ProcessJobObject::attach_pid(std::process::id());
+    assert!(ProcessJobObject::attach_pid(std::process::id()).is_err());
 }

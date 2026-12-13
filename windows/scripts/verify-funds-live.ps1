@@ -135,7 +135,7 @@ foreach ($s in $suites) {
 }
 
 # 2. Read-only ($0) public RPC & API health checks for rows 77-82 and 132
-Write-Host "[2/3] Checking public RPC & API endpoints ($0 read-only)..." -ForegroundColor Yellow
+Write-Host "[2/3] Checking public RPC & API endpoints (`$0 read-only)..." -ForegroundColor Yellow
 $endpoints = @(
     (Test-RpcEndpoint -Name "Base Mainnet RPC (Row 77 Venice / Row 81,132 Mint)" -Url "https://mainnet.base.org"),
     (Test-RpcEndpoint -Name "Ethereum Mainnet RPC (Row 78,79 zkAPI)" -Url "https://ethereum-rpc.publicnode.com"),
@@ -179,7 +179,7 @@ if ($Mode -eq "live_micro") {
         }
     }
 } else {
-    Write-Host "[3/3] Preflight mode complete ($0 spent; no mainnet transactions signed)." -ForegroundColor Green
+    Write-Host "[3/3] Preflight mode complete (`$0 spent; no mainnet transactions signed)." -ForegroundColor Green
 }
 
 $proof = [ordered]@{

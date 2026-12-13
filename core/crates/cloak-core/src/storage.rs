@@ -868,8 +868,11 @@ impl ProcessJobObject {
         #[cfg(target_os = "linux")] { Ok(Self { pids: std::sync::Mutex::new(Vec::new()) }) }
         #[cfg(all(not(windows), not(target_os = "linux")))] { Ok(Self {}) } }
     pub fn assign_pid(&self, pid: u32) -> io::Result<()> {
+        if pid <= 1 || pid == std::process::id() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("refusing to track self or unsafe PID {pid}")));
+        }
         #[cfg(windows)] { windows_impl::assign_pid_to_job(&self.inner, pid) }
-        #[cfg(target_os = "linux")] { if pid <= 1 || pid > i32::MAX as u32 { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("refusing to track unsafe PID {pid}")));
+        #[cfg(target_os = "linux")] { if pid > i32::MAX as u32 { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("refusing to track unsafe PID {pid}")));
             } let mut g = self.pids.lock().unwrap_or_else(|e| e.into_inner()); if !g.contains(&pid) { g.push(pid); } Ok(()) }
         #[cfg(all(not(windows), not(target_os = "linux")))] { let _ = pid; Ok(()) } }
     pub fn disarm(&self) {

@@ -16,10 +16,16 @@ fn security_profile_blocks_cloud_integrations_under_anon_and_local() {
 
 #[test]
 fn secrets_broker_add_replace_remove_known_host_is_owner_only() {
+    #[cfg(unix)]
     let tmp = tempfile::Builder::new()
         .prefix("sb")
         .tempdir_in("/tmp")
         .expect("short tempdir in /tmp for macOS SUN_LEN");
+    #[cfg(not(unix))]
+    let tmp = tempfile::Builder::new()
+        .prefix("sb")
+        .tempdir()
+        .expect("tempdir for secrets broker test");
     let approver: ApproverFn = Arc::new(|_, _| (false, "denied".into()));
     let broker = SecretsBroker::new(tmp.path(), approver, None);
 
