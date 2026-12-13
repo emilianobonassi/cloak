@@ -451,7 +451,7 @@ struct TaskmarketView: View {
                 ForEach(allArts.prefix(artLim)) { art in
                     VStack(alignment: .leading, spacing: 4) {
                         TMFlowLayout(spacing: 6) {
-                            Text(art.fileName).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(art.fileName); StatusPill(art.role, .off)
+                            Text(verbatim: art.fileName).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(art.fileName); StatusPill(art.role, .off)
                             StatusPill(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : (art.checkReport.hasUnsupported ? "Unsupported" : "Checks Failed")), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
                             leakBadge(art.leakScan)
                             if let ms = art.metadataScrubbed, ms.scrubbed { StatusPill("Metadata Scrubbed (\(TaskmarketHelpers.formatCount(ms.removedFields.count)))", .ready) }

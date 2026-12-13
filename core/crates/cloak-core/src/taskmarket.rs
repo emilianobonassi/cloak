@@ -2857,9 +2857,13 @@ pub fn read_safe_mcp_staging_bytes(
         )));
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    file.take(max_bytes as u64)
+    let read_cap = if allow_truncate { max_bytes as u64 } else { (max_bytes as u64).saturating_add(1) };
+    file.take(read_cap)
         .read_to_end(&mut buf)
         .map_err(|e| TaskmarketError::InvalidState(format!("read {}: {e}", canon.display())))?;
+    if !allow_truncate && buf.len() > max_bytes {
+        return Err(TaskmarketError::InvalidState(format!("File exceeds maximum {} bytes.", max_bytes)));
+    }
     Ok((canon, buf))
 }
 pub async fn dispatch_taskmarket_mcp_tool(
