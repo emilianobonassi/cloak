@@ -8,14 +8,21 @@ struct BioWorkspaceView: View {
     @Bindable var settings: AppSettings
     let supervisor: Supervisor
     let openNotebook: @MainActor (String) -> Void
+    let onExternalURL: (URL) -> Void
     @State private var store: BioStore
     @State private var openlabsLimit = 25
     @State private var labFilesLimit = 25
 
-    init(settings: AppSettings, supervisor: Supervisor, openNotebook: @escaping @MainActor (String) -> Void) {
+    init(
+        settings: AppSettings,
+        supervisor: Supervisor,
+        openNotebook: @escaping @MainActor (String) -> Void,
+        onExternalURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
+    ) {
         self.settings = settings
         self.supervisor = supervisor
         self.openNotebook = openNotebook
+        self.onExternalURL = onExternalURL
         self._store = State(initialValue: BioStore(settings: settings, supervisor: supervisor))
     }
 
@@ -127,7 +134,7 @@ struct BioWorkspaceView: View {
                                 Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
                             }.buttonStyle(.cloakProminent).controlSize(.small)
                             if let url = model.repositoryURL {
-                                Button("Open on Hugging Face") { NSWorkspace.shared.open(url) }
+                                Button("Open on Hugging Face") { onExternalURL(url) }
                                     .buttonStyle(.cloakPush).controlSize(.small)
                             }
                         }
@@ -160,7 +167,7 @@ struct BioWorkspaceView: View {
                                 }
                             }.buttonStyle(.cloakProminent).controlSize(.small)
                             if let url = URL(string: proj.browserUrl), url.scheme == "https" {
-                                Button("Open in Browser") { NSWorkspace.shared.open(url) }
+                                Button("Open in Browser") { onExternalURL(url) }
                                     .buttonStyle(.cloakPush).controlSize(.small)
                             }
                         }

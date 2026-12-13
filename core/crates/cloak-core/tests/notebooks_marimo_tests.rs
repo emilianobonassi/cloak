@@ -263,4 +263,9 @@ fn watchdog_p0_p1_python_injection_unicode_xss_mcp_permissions_and_launch_env() 
     assert!(spec.env.get("PATH").map(|p| p.contains("/usr/bin:/bin")).unwrap_or(false));
     assert!(!spec.has_forbidden_secret_env());
     assert!(std::path::Path::new(spec.env.get("TMPDIR").unwrap()).is_dir());
+
+    // Descriptor-driven catalog alignment (INTEGRATION_ARCHITECTURE.md).
+    let catalog = cloak_core::provider_registry::ProviderRegistry::bundled().integration_catalog(None);
+    assert!(catalog.iter().any(|d| d.id == "bio_molecule" && d.category == "Science & Bio"));
+    assert!(catalog.iter().any(|d| d.id == "marimo_notebooks" && !d.requires_cloud_profile));
 }

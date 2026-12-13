@@ -316,7 +316,7 @@ impl ProviderRegistry {
     }
     pub fn list(&self) -> Vec<&ProviderDefinition> { self.providers.values().collect() }
     pub fn integration_catalog(&self, sphere_filter: Option<IntegrationSphere>) -> Vec<IntegrationDescriptor> {
-        let mut items = Vec::with_capacity(self.providers.len() + 14);
+        let mut items = Vec::with_capacity(self.providers.len() + 17);
         let entry = |id: &str, sphere: IntegrationSphere, category: &str, name: &str, sub: &str, url: Option<&str>, cloud: bool, tor: bool, plat: PlatformSupport, kw: &[&str]| {
             IntegrationDescriptor {
                 id: id.into(),
@@ -336,6 +336,7 @@ impl ProviderRegistry {
         items.push(entry("local_library", IntegrationSphere::Local, "Knowledge", "Local Library & RAG", "Private local folder indexing and retrieval without cloud upload.", None, false, false, ALL_PLATFORMS, &["rag", "folders", "notes", "documents"]));
         items.push(entry("local_voice", IntegrationSphere::Local, "Audio", "Voice & Transcription", "Offline Whisper speech-to-text and Kokoro/Supertonic voice synthesis.", None, false, false, ALL_PLATFORMS, &["whisper", "kokoro", "tts", "voice"]));
         items.push(entry("secrets_broker", IntegrationSphere::Local, "Connected Tools", "1Password · Secrets & SSH Broker", "Touch ID / owner-approved 1Password secrets, hostbound SSH keys, and Git signing via nearai/op-broker.", Some("https://github.com/nearai/op-broker"), false, false, ALL_PLATFORMS, &["1password", "op-broker", "ssh", "git", "secrets", "broker"]));
+        items.push(entry("marimo_notebooks", IntegrationSphere::Local, "Research", "marimo Notebooks", "Local-first reactive Python notebooks (.py + PEP 723) with SourceOnly default and BioEmu2-MLX support.", Some("https://marimo.io"), false, false, MACOS_ONLY, &["marimo", "notebooks", "python", "bioemu2", "mlx", "jupyter", "ipynb"]));
 
         for def in self.providers.values().filter(|d| d.id != "local") {
             let category = match def.protocol {
@@ -370,6 +371,7 @@ impl ProviderRegistry {
         items.push(entry("taskmarket", IntegrationSphere::Work, "Markets & Bounties", "Taskmarket", "Claim, execute, and post verifiable USDC agent tasks via Daydreams.", Some("https://daydreams.systems"), true, true, ALL_PLATFORMS, &["daydreams", "bounties", "usdc", "agents"]));
         items.push(entry("poidh", IntegrationSphere::Work, "Markets & Bounties", "POIDH", "Pics or it didn't happen on-chain bounties with isolated chat drafting.", Some("https://poidh.xyz"), true, true, MACOS_ONLY, &["bounty", "bounties", "proof", "poidh"]));
         items.push(entry("arkhai", IntegrationSphere::Work, "Markets & Bounties", "Arkhai SCM", "Escrowed software and task verification contracts with local review.", Some("https://arkhai.io"), true, true, ALL_PLATFORMS, &["escrow", "contracts", "scm", "arkhai"]));
+        items.push(entry("bio_molecule", IntegrationSphere::Work, "Science & Bio", "Bio & Molecule", "Literature-only Bio Protocol, honest non-ZK Molecule Labs data rooms, and local BioEmu2-MLX.", Some("https://bio.xyz"), false, true, MACOS_ONLY, &["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]));
         items.push(entry("imd", IntegrationSphere::Work, "Monitoring & Quotes", "IMD", "Live decentralized inference market quotes, routing, and latency monitor.", None, true, true, MACOS_ONLY, &["quotes", "market", "routing", "imd"]));
 
         match sphere_filter {

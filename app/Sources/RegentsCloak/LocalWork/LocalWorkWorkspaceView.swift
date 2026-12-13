@@ -168,7 +168,7 @@ struct LocalWorkWorkspaceView: View {
                 openDraft(brief, from: LocalWorkTab.arkhai.rawValue, tab: .arkhai, onFailure: onFailure)
             }
         case .bio:
-            BioWorkspaceView(settings: settings, supervisor: supervisor, openNotebook: openNotebook)
+            BioWorkspaceView(settings: settings, supervisor: supervisor, openNotebook: openNotebook, onExternalURL: { confirmExternalURL = $0 })
         }
     }
 
@@ -385,7 +385,7 @@ private struct WorkCatalogGalleryView: View {
                             WorkIntegrationCard(
                                 tab: tab,
                                 isLive: live,
-                                requiresAllModesNotice: settings.securityProfile != .privateCloud,
+                                requiresAllModesNotice: tab != .bio && settings.securityProfile != .privateCloud,
                                 onOpen: { onOpen(tab) },
                                 onExternalURL: onExternalURL
                             )
