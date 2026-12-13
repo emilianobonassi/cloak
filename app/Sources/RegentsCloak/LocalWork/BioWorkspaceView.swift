@@ -74,6 +74,7 @@ struct BioWorkspaceView: View {
             }
             .textSelection(.enabled)
         }
+        .task { store.refreshLocalEnvChecks() }
         .task(id: [settings.securityProfile.rawValue, "\(settings.offlineSessionEnforced)", supervisor.torSocket ?? ""]) {
             await store.syncAndLoad()
         }

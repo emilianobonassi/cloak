@@ -226,4 +226,43 @@ struct BioMoleculeAndNotebookFFITests {
             dataDir: dir.path, documentId: nb.documentId, proposalId: p2.proposalId
         ))
     }
+
+    @Test("ParsedPDBBackbone rejects symlinks, non-regular files, and oversized PDBs while parsing valid C-alpha traces")
+    func parsedPDBBackboneSecurityAndBounds() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let validLines = [
+            "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 20.00           C",
+            "ATOM      2  CA  GLY A   2       4.000   2.500   3.200  1.00 20.00           C",
+            "ATOM      3  CA  VAL A   3       7.000   3.100   4.100  1.00 20.00           C",
+            "ATOM      4  CA  LEU A   4      10.000   4.000   5.000  1.00 20.00           C",
+        ].joined(separator: "\n") + "\n"
+        let validURL = dir.appendingPathComponent("ubq_mini.pdb")
+        try validLines.write(to: validURL, atomically: true, encoding: .utf8)
+
+        let parsed = ParsedPDBBackbone.parse(url: validURL)
+        guard case .success(let backbone) = parsed else {
+            Issue.record("Expected valid PDB parse to succeed, got \(parsed)")
+            return
+        }
+        #expect(backbone.fileName == "ubq_mini.pdb")
+        #expect(backbone.coords.count == 4)
+
+        // Symlink refusal (O_NOFOLLOW).
+        let linkURL = dir.appendingPathComponent("evil_link.pdb")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: validURL)
+        #expect(ParsedPDBBackbone.parse(url: linkURL) == .failure(.notRegularFile))
+
+        // Non-regular file (directory) refusal.
+        #expect(ParsedPDBBackbone.parse(url: dir) == .failure(.notRegularFile))
+
+        // Explicit byte-cap refusal.
+        #expect(ParsedPDBBackbone.parse(url: validURL, maxBytes: 64) == .failure(.tooLarge(limitBytes: 64)))
+
+        // Insufficient C-alpha atoms refusal.
+        let tinyURL = dir.appendingPathComponent("tiny.pdb")
+        try "ATOM      1  CA  ALA A   1       1.000   2.000   3.000\n".write(to: tinyURL, atomically: true, encoding: .utf8)
+        #expect(ParsedPDBBackbone.parse(url: tinyURL) == .failure(.insufficientAtoms))
+    }
 }
