@@ -709,4 +709,71 @@ struct AntseedObservedCostAccountingTests {
         let contacted = tracker.actualRecipientsContacted()
         #expect(contacted == [Stage5Fixtures.peerA, Stage5Fixtures.peerB])
     }
+
+    @Test("Watchdog P1: finalized reservations reject markAmbiguous, releaseNoCharge, and duplicate reserve idempotency keys")
+    func finalizedReservationsRejectCorruptingTransitionsAndDuplicateReserve() throws {
+        var tracker = AntseedBatchCostTracker(
+            authorizedAllowanceMicroUSD: 100_000,
+            estimatedPreFlightMicroUSD: 30_000
+        )
+
+        // Settled primary reservation.
+        let rPrimary = try tracker.reserve(
+            idempotencyKey: "k-primary", itemIndex: 0, attemptIndex: 0, isFailover: false,
+            recipient: Stage5Fixtures.peerA, transport: .directClearnetExternalCLI, maxMicroUSD: 25_000
+        ).get()
+        try tracker.settle(
+            reservationID: rPrimary, actualMicroUSD: 18_000, feeMicroUSD: 500,
+            costSource: .reported, isPrimarySuccess: true
+        ).get()
+
+        // Settled retry/failover reservation.
+        let rRetry = try tracker.reserve(
+            idempotencyKey: "k-retry", itemIndex: 0, attemptIndex: 1, isFailover: true,
+            recipient: Stage5Fixtures.peerB, transport: .directClearnetExternalCLI, maxMicroUSD: 20_000
+        ).get()
+        try tracker.settle(
+            reservationID: rRetry, actualMicroUSD: 9_000, feeMicroUSD: 250,
+            costSource: .estimated, isPrimarySuccess: false
+        ).get()
+
+        // Released zero-charge reservation.
+        let rReleased = try tracker.reserve(
+            idempotencyKey: "k-released", itemIndex: 1, attemptIndex: 0, isFailover: false,
+            recipient: Stage5Fixtures.peerA, transport: .directClearnetExternalCLI, maxMicroUSD: 15_000
+        ).get()
+        try tracker.releaseNoCharge(reservationID: rReleased, reason: "Pre-dispatch fail").get()
+
+        let expectedRemaining: UInt64 = 100_000 - (18_000 + 500 + 9_000 + 250)
+        #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining)
+
+        // P1 #1: releaseNoCharge and markAmbiguous must reject all finalized states without mutating totals.
+        for finalizedID in [rPrimary, rRetry, rReleased] {
+            #expect(tracker.releaseNoCharge(reservationID: finalizedID, reason: "Late release") == .failure(.reservationAlreadyFinalized(finalizedID)))
+            #expect(tracker.markAmbiguous(reservationID: finalizedID, reason: "Late sleep") == .failure(.reservationAlreadyFinalized(finalizedID)))
+        }
+        #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining)
+        #expect(tracker.summary().observedEndToEndMicroUSD == 27_750)
+
+        // P1 #2: reserve with finalized idempotency keys must fail closed (never returning .success).
+        for (key, existingID) in [("k-primary", rPrimary), ("k-retry", rRetry), ("k-released", rReleased)] {
+            let replay = tracker.reserve(
+                idempotencyKey: key, itemIndex: 9, attemptIndex: 0, isFailover: false,
+                recipient: Stage5Fixtures.peerA, transport: .directClearnetExternalCLI, maxMicroUSD: 5_000
+            )
+            #expect(replay == .failure(.reservationAlreadyFinalized(existingID)))
+        }
+
+        // Ambiguous reservation rejects double markAmbiguous, but permits explicit zero-charge reconciliation.
+        let rAmb = try tracker.reserve(
+            idempotencyKey: "k-amb", itemIndex: 2, attemptIndex: 0, isFailover: false,
+            recipient: Stage5Fixtures.peerA, transport: .directClearnetExternalCLI, maxMicroUSD: 10_000
+        ).get()
+        try tracker.markAmbiguous(reservationID: rAmb, reason: "Mac sleep").get()
+        #expect(tracker.markAmbiguous(reservationID: rAmb, reason: "Duplicate sleep") == .failure(.reservationAlreadyFinalized(rAmb)))
+        #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining - 10_000)
+        try tracker.releaseNoCharge(reservationID: rAmb, reason: "Gateway confirmed uncharged on wake").get()
+        #expect(tracker.remainingAllowanceMicroUSD == expectedRemaining)
+        #expect(tracker.releaseNoCharge(reservationID: rAmb, reason: "Duplicate release") == .failure(.reservationAlreadyFinalized(rAmb)))
+    }
 }

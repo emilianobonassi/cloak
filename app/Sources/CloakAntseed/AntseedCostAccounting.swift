@@ -115,7 +115,7 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
             if existing.outcome == .reserved || existing.outcome == .ambiguous {
                 return .failure(.duplicateInFlight(idempotencyKey: idempotencyKey))
             }
-            return .success(existing.id)
+            return .failure(.reservationAlreadyFinalized(existing.id))
         }
         let remaining = remainingAllowanceMicroUSD
         guard remaining >= maxMicroUSD else {
@@ -162,6 +162,9 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
         guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
             return .failure(.reservationNotFound(reservationID))
         }
+        guard attempts[idx].outcome == .reserved else {
+            return .failure(.reservationAlreadyFinalized(reservationID))
+        }
         attempts[idx].outcome = .ambiguous
         attempts[idx].note = reason
         return .success(())
@@ -178,6 +181,9 @@ public struct AntseedBatchCostTracker: Codable, Equatable, Sendable {
     public mutating func releaseNoCharge(reservationID: UUID, reason: String) -> Result<Void, AntseedCostError> {
         guard let idx = attempts.firstIndex(where: { $0.id == reservationID }) else {
             return .failure(.reservationNotFound(reservationID))
+        }
+        guard attempts[idx].outcome == .reserved || attempts[idx].outcome == .ambiguous else {
+            return .failure(.reservationAlreadyFinalized(reservationID))
         }
         attempts[idx].actualMicroUSD = 0
         attempts[idx].feeMicroUSD = 0
