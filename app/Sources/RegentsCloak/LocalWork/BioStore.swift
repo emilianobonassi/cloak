@@ -42,11 +42,19 @@ enum ScienceUI {
     }
 }
 
+struct BioEnvCheckItem: Sendable, Identifiable {
+    var id: String { name }
+    let name: String
+    let ready: Bool
+    let detail: String
+}
+
 @MainActor @Observable
 final class BioStore {
     let settings: AppSettings
     let supervisor: Supervisor
     private var syncGeneration: UInt64 = 0
+    private var envCheckGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
 
@@ -68,24 +76,43 @@ final class BioStore {
     var inlineDraftName = "assay-note.md"
     var inlineDraftText = ""
     var stageVisibility = "localConfidential"
-    var envChecks: [(name: String, ready: Bool, detail: String)] = []
+    var envChecks: [BioEnvCheckItem] = [
+        BioEnvCheckItem(name: "Python 3", ready: false, detail: "Checking…"),
+        BioEnvCheckItem(name: "uv", ready: false, detail: "Checking…"),
+        BioEnvCheckItem(name: "marimo", ready: false, detail: "Checking…"),
+        BioEnvCheckItem(name: "MLX", ready: false, detail: "Checking…"),
+        BioEnvCheckItem(name: "BioEmu2", ready: false, detail: "Checking…"),
+    ]
     var errorText: String?
     var noticeText: String?
 
     init(settings: AppSettings, supervisor: Supervisor) {
         self.settings = settings
         self.supervisor = supervisor
-        refreshLocalEnvChecks()
     }
 
     var dataDir: String { Launch.layout.support.path }
 
     func refreshLocalEnvChecks() {
+        envCheckGeneration &+= 1
+        let gen = envCheckGeneration
+        let supportPath = Launch.layout.support.path
+        let homeDir = NSHomeDirectory()
+        Task {
+            let results = await Task.detached(priority: .utility) {
+                Self.probeLocalScienceEnv(supportPath: supportPath, homeDir: homeDir)
+            }.value
+            guard gen == envCheckGeneration else { return }
+            envChecks = results
+        }
+    }
+
+    private nonisolated static func probeLocalScienceEnv(supportPath: String, homeDir: String) -> [BioEnvCheckItem] {
         let fm = FileManager.default
         let has = { (paths: [String]) in paths.contains { fm.isExecutableFile(atPath: $0) } }
-        let packDir = Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook")
+        let packDir = URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook")
         let pyOK = has([packDir.appendingPathComponent("bin/python3").path, "/opt/homebrew/bin/python3", "/usr/bin/python3"])
-        let uvOK = has([packDir.appendingPathComponent("bin/uv").path, "/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"])
+        let uvOK = has([packDir.appendingPathComponent("bin/uv").path, "/opt/homebrew/bin/uv", "/usr/local/bin/uv", homeDir + "/.local/bin/uv"])
         let marimoOK = has([packDir.appendingPathComponent("bin/marimo").path, "/opt/homebrew/bin/marimo", "/usr/local/bin/marimo"])
         let packOK = fm.isExecutableFile(atPath: packDir.appendingPathComponent("bin/marimo").path)
         let siteCandidates = [
@@ -96,12 +123,12 @@ final class BioStore {
         let hasPkg = { (pkg: String) in
             siteCandidates.contains { fm.fileExists(atPath: $0.appendingPathComponent(pkg).path) }
         }
-        envChecks = [
-            ("Python 3", pyOK, pyOK ? "Executable found" : "Install via Runtime Pack"),
-            ("uv", uvOK, uvOK ? "PEP 723 ready" : "Optional fast resolver"),
-            ("marimo", marimoOK, packOK ? "Bundled pack ready" : (marimoOK ? "System CLI ready" : "Install pack or CLI")),
-            ("MLX", hasPkg("mlx"), hasPkg("mlx") ? "Apple Silicon array ops" : "Auto-resolved via uv"),
-            ("BioEmu2", hasPkg("bioemu"), hasPkg("bioemu") ? "Local sampler ready" : "Install via setup snippet"),
+        return [
+            BioEnvCheckItem(name: "Python 3", ready: pyOK, detail: pyOK ? "Executable found" : "Install via Runtime Pack"),
+            BioEnvCheckItem(name: "uv", ready: uvOK, detail: uvOK ? "PEP 723 ready" : "Optional fast resolver"),
+            BioEnvCheckItem(name: "marimo", ready: marimoOK, detail: packOK ? "Bundled pack ready" : (marimoOK ? "System CLI ready" : "Install pack or CLI")),
+            BioEnvCheckItem(name: "MLX", ready: hasPkg("mlx"), detail: hasPkg("mlx") ? "Apple Silicon array ops" : "Auto-resolved via uv"),
+            BioEnvCheckItem(name: "BioEmu2", ready: hasPkg("bioemu"), detail: hasPkg("bioemu") ? "Local sampler ready" : "Install via setup snippet"),
         ]
     }
 
