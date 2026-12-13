@@ -494,10 +494,10 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
     };
 
     // `/api/home` Spotlight & Maker cross-checks require exact infohash / revision, never `repo_id` alone.
-    assert!(snapshot_matches_spotlight(&[verified_manifest.clone()], &verified_manifest.repo_id, &parsed.infohash_v1));
-    assert!(!snapshot_matches_spotlight(&[verified_manifest.clone()], &verified_manifest.repo_id, &"f".repeat(40)));
-    assert!(snapshot_matches_maker(&[verified_manifest.clone()], &verified_manifest.repo_id, &"4".repeat(40)));
-    assert!(!snapshot_matches_maker(&[verified_manifest.clone()], &verified_manifest.repo_id, &"5".repeat(40)));
+    assert!(snapshot_matches_spotlight(std::slice::from_ref(&verified_manifest), &verified_manifest.repo_id, &parsed.infohash_v1));
+    assert!(!snapshot_matches_spotlight(std::slice::from_ref(&verified_manifest), &verified_manifest.repo_id, &"f".repeat(40)));
+    assert!(snapshot_matches_maker(std::slice::from_ref(&verified_manifest), &verified_manifest.repo_id, &"4".repeat(40)));
+    assert!(!snapshot_matches_maker(std::slice::from_ref(&verified_manifest), &verified_manifest.repo_id, &"5".repeat(40)));
 
     let mut lookup = PirateFaceRepoLookup {
         api_base: DEFAULT_PIRATEFACE_API.into(),
@@ -546,7 +546,7 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
         packed.torrent_bytes.clone(),
         &[],
         Some("Apache-2.0"),
-        &[verified_manifest.clone()],
+        std::slice::from_ref(&verified_manifest),
     )
     .unwrap();
     assert_eq!(attested.audited.trust_badge, TrustBadge::OpenFaceWitnessAttested);
@@ -560,7 +560,7 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
         packed.torrent_bytes.clone(),
         &["*Q4_K_M*.gguf".into()],
         None,
-        &[verified_manifest.clone()],
+        std::slice::from_ref(&verified_manifest),
     )
     .unwrap();
     assert_eq!(partial.audited.trust_badge, TrustBadge::OpenFaceWitnessAttested);
@@ -578,7 +578,7 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
         packed.torrent_bytes.clone(),
         &[],
         Some("Apache-2.0"),
-        &[verified_manifest.clone()],
+        std::slice::from_ref(&verified_manifest),
     )
     .unwrap();
     assert_eq!(rev_res.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);
@@ -613,7 +613,7 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
         trojan_packed.torrent_bytes,
         &["*Q4_K_M*.gguf".into()],
         Some("Apache-2.0"),
-        &[verified_manifest.clone()],
+        std::slice::from_ref(&verified_manifest),
     )
     .unwrap();
     assert_eq!(trojan_res.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);

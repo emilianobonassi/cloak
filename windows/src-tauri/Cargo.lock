@@ -986,6 +986,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloak-core",
+ "flate2",
  "hex",
  "landlock",
  "libc",

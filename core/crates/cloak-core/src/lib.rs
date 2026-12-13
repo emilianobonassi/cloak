@@ -85,6 +85,7 @@ pub mod surplus;
 pub mod task_grant;
 pub mod taskmarket;
 pub(crate) mod taskmarket_tempo;
+pub use taskmarket_tempo::TorSocksResolver;
 pub mod tor;
 pub mod tor_relay;
 pub mod trust_bundle;
