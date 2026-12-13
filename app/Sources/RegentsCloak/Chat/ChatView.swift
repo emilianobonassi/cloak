@@ -203,7 +203,7 @@ private struct ChatDetailPane: View {
             }
             TitlebarModePill(chat: chat, kind: kind, conversation: activeConversation, isPopout: isPopout, showLlamaSettings: showLlamaSettings, showNearSettings: showNearSettings).layoutPriority(1)
             if chat.isModeAllowed(kind) { ChatProviderModelPicker(chat: chat, kind: kind, showLlamaSettings: showLlamaSettings).fixedSize() }
-            Spacer(minLength: 4); NetworkTrafficSigil(compact: isPopout)
+            Spacer(minLength: 4); if !isPopout { RegentsAgentsButton() }; NetworkTrafficSigil(compact: isPopout)
             if kind != .llama && chat.settings.securityProfile.allowsAnyCloud {
                 if !isPopout, let usage = activeConversation?.cloudUsageSummary {
                     Button { chat.requestedWalletTab = .activity; chat.showingWallet = true } label: {

@@ -1,0 +1,414 @@
+//! Regents. Public lookups and local reads are separate from owner pairing.
+use crate::{
+    DEFAULT_REGENTS_SERVICE_URL as SITE, DEFAULT_SIWA_AUDIENCE, PrivacyShield, SecurityProfile,
+    SiwaActionGrant, SiwaAgentRecord, SiwaAgentStatus, SiwaError, SiwaIdentityManager,
+    taskmarket_tempo::TorSocksResolver,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::Path, sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
+use tokio::sync::oneshot;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    op: Operation,
+    input: String,
+    #[serde(default, alias = "request_id")]
+    request_id: Option<String>,
+}
+
+impl Request {
+    pub fn cancel_if_cancel(&self) -> Option<Reply> {
+        if self.op != Operation::Cancel { return None; }
+        let target = self.request_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&self.input);
+        cancel_request(target);
+        Some(reply(vec![]))
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Operation {
+    Catalog, Cancel, Identities, Defend, Fixes, Fix, Threads, Thread, Experiments,
+    Publications, Publication, Fleets, Pulse, Auctions, Stocks, Chains, Staking,
+}
+
+#[derive(Serialize)]
+pub struct Reply { items: Vec<Item>, updated: String }
+
+#[derive(Default, Serialize)]
+struct Item { kind: &'static str, title: String, detail: String, url: String, op: &'static str, input: String }
+
+fn reply(items: Vec<Item>) -> Reply {
+    Reply { items, updated: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true) }
+}
+
+const PRODUCTS: &[(&str, &str, &str, &str, &str)] = &[
+    ("today", "Today", "Choose a task or return to a draft.", "", ""),
+    ("techtree", "Techtree", "Compare experiments and check published results.", "experiments", "https://regents.sh/techtree/results"),
+    ("keyfleet", "Keyfleet", "Explore public fleet activity and draft an update.", "fleets", "https://regents.sh/keyfleet/app"),
+    ("patchbay", "Patchbay", "Find a fix or draft a question.", "fixes", "https://regents.sh/patchbay/app"),
+    ("autolaunch", "Autolaunch", "Inspect a market snapshot. Check current terms on the web.", "auctions", "https://regents.sh/autolaunch/auctions"),
+    ("chainagent", "Chainagent", "Read public claims and save a citation from chainagent.ai.", "chains", "https://chainagent.ai/"),
+    ("siwa", "SIWA", "Review identities and permissions recorded on this device.", "identities", "https://regents.sh/account/agents"),
+    ("protocol", "Protocol", "Check public staking totals and rewards.", "staking", "https://regents.sh/stake"),
+    ("mobile", "Mobile", "Check your phone connection and companion setup.", "", "https://regents.sh/mobile"),
+    ("cloak", "Cloak", "Check your connection settings and local model.", "", "https://regents.sh/cloak"),
+    ("defend", "Defend", "Read a repair record on this device without running a check.", "defend", "https://regents.sh/docs/cli"),
+];
+
+fn catalog() -> Vec<Item> {
+    PRODUCTS.iter().map(|&(kind, title, detail, op, url)| Item { kind, title: title.into(), detail: detail.into(), url: url.into(), op, input: String::new() }).collect()
+}
+
+// Local agents can describe the controls and return a preview to their caller.
+// Neither operation has a handle to desktop state, the network or the file system.
+const DRAFT_PRODUCTS: [&str; 5] = ["patchbay", "techtree", "keyfleet", "autolaunch", "chainagent"];
+
+pub(crate) fn tools() -> [Value; 2] {
+    [
+        json!({"name": "cloak_regents_describe", "description": "List Regents products, public destinations and desktop controls. No current selection or account data.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}}),
+        json!({"name": "cloak_regents_prepare", "description": "Prepare text to present for review using only the fields you supply. Does not save, send, or post it.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["product","title"],
+                "properties": {"product": {"type":"string","enum": DRAFT_PRODUCTS}, "title": {"type":"string","minLength":1,"maxLength":160}, "body": {"type":"string","maxLength":16384}}}}),
+    ]
+}
+
+pub(crate) fn preview(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "cloak_regents_describe" {
+        if !args.is_null() && args != &json!({}) { return Err("This tool takes no arguments.".into()); }
+        return Ok(json!({"products": catalog(), "tab": "cloak.rail.regents", "productControl": "cloak.regents.product.<kind>", "actionControl": "cloak.regents.action.<op>"}));
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Draft { product: String, title: String, body: Option<String> }
+    let Draft { product, title, body } = serde_json::from_value(args.clone()).map_err(|_| "Supply a product, title and optional body.")?;
+    let body = body.unwrap_or_else(|| if product == "patchbay" { "What I expected\n\nWhat happened\n\nWhat I tried\n".into() } else { String::new() });
+    if !DRAFT_PRODUCTS.contains(&product.as_str()) || title.trim().is_empty() || title.chars().count() > 160 || body.chars().count() > 16_384 {
+        return Err("Choose a supported product and check the title and body lengths.".into());
+    }
+    Ok(json!({"product": product, "title": title, "body": body, "state": "preview", "saved": false, "submitted": false}))
+}
+
+fn slug(s: &str) -> bool { (1..=160).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) }
+fn digest(s: &str) -> bool { s.strip_prefix("sha256:").is_some_and(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())) }
+
+/// External browser handoffs only. The sole query selects a public experiment.
+pub fn valid_url(url: &str) -> bool {
+    if url.is_empty() { return false; }
+    if PRODUCTS.iter().any(|p| p.4 == url) { return true; }
+    if let Some(id) = url.strip_prefix("https://chainagent.ai/chains/") { return slug(id); }
+    let Some(path) = url.strip_prefix("https://regents.sh/") else { return false; };
+    if let Some(selection) = path.strip_prefix("techtree/results?open=") {
+        return selection.split_once("#experiment-").is_some_and(|(id, anchor)| slug(id) && id == anchor);
+    }
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["patchbay", "known-fixes" | "posts", id] | ["autolaunch", "stocks", id] => slug(id),
+        ["techtree", "results", id] => digest(id),
+        ["autolaunch", "auctions", symbol, tail] => slug(symbol) && slug(tail),
+        ["keyfleet", "classic" | "trading" | "syndicate" | "cascade" | "accelerant", n] => n.parse::<u64>().is_ok(),
+        ["keyfleet", "app", "fleets", id] => slug(id),
+        _ => false,
+    }
+}
+
+// Per-request cancellation map: Some((token, tx)) = active, None = early-cancelled tombstone.
+type CancelSlot = Option<(u64, oneshot::Sender<()>)>;
+static IN_FLIGHT: LazyLock<Mutex<HashMap<String, CancelSlot>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+struct CancelGuard(String, u64);
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.get(&self.0), Some(Some((t, _))) if *t == self.1) { g.remove(&self.0); }
+    }
+}
+
+pub fn cancel_request(id: &str) {
+    let key = id.trim();
+    if key.is_empty() { return; }
+    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    match g.remove(key) {
+        Some(Some((_, tx))) => { let _ = tx.send(()); }
+        _ => { if g.len() >= 64 { g.retain(|_, v| v.is_some()); } g.insert(key.to_owned(), None); }
+    }
+}
+
+fn register_request(request_id: Option<&str>) -> Option<(oneshot::Receiver<()>, CancelGuard)> {
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let key = request_id.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or_else(|| format!("anon-{token}"));
+    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(g.get(&key), Some(None)) { g.remove(&key); return None; }
+    let (tx, rx) = oneshot::channel();
+    g.insert(key.clone(), Some((token, tx)));
+    Some((rx, CancelGuard(key, token)))
+}
+
+pub async fn run(profile: SecurityProfile, offline: bool, via_tor: bool, tor_socks_proxy: Option<&str>, request: Request, data_dir: &Path) -> Result<Reply, String> {
+    if let Some(done) = request.cancel_if_cancel() { return Ok(done); }
+    use Operation::*;
+    let Request { op, input, request_id } = request;
+    let items = match op {
+        Catalog => catalog(),
+        Cancel => vec![],
+        Defend => vec![repair_record(&input)?],
+        Identities => identities(data_dir)?,
+        _ => {
+            if offline || profile != SecurityProfile::PrivateCloud { return Err("Your current connection settings don’t allow public lookups.".into()); }
+            let Some((mut rx, _guard)) = register_request(request_id.as_deref()) else { return Err("Lookup canceled.".into()); };
+            tokio::select! { biased; _ = &mut rx => return Err("Lookup canceled.".into()), result = fetch(op, input.trim(), via_tor, tor_socks_proxy) => result? }
+        }
+    };
+    Ok(reply(items))
+}
+
+fn identities(dir: &Path) -> Result<Vec<Item>, String> {
+    let manager = SiwaIdentityManager::open(dir, Default::default());
+    let agents = manager.list_identities().map_err(|_| "Couldn’t read local identities.")?;
+    let grants = manager.list_grants(None).map_err(|_| "Couldn’t read local permissions.")?;
+    Ok(agents.iter().map(|a| identity(a, &grants)).collect())
+}
+
+fn identity(agent: &SiwaAgentRecord, grants: &[SiwaActionGrant]) -> Item {
+    let recorded = agent.pairings.iter().any(|p| p.audience == DEFAULT_SIWA_AUDIENCE && p.service_origin == SITE);
+    let (kind, op) = match agent.status {
+        SiwaAgentStatus::Paused => ("Paused", ""),
+        SiwaAgentStatus::Revoked => ("Revoked", ""),
+        SiwaAgentStatus::Active if recorded => ("Pairing recorded", "status"),
+        SiwaAgentStatus::Active => ("On this device", "pair"),
+    };
+    let addr = &agent.address;
+    let mut detail = format!("{}…{}", addr.get(..6).unwrap_or(""), addr.get(38..).unwrap_or(""));
+    if agent.status == SiwaAgentStatus::Active { detail.push_str(" · Active"); }
+    for grant in grants.iter().filter(|g| g.agent_id == agent.agent_id && g.is_active(Utc::now())) {
+        let actions = grant.allowed_actions.iter().map(|a| a.as_str().trim_start_matches("regents_").replace('_', " ")).collect::<Vec<_>>();
+        detail.push_str(&format!("\n{} · {} · {} calls left", grant.service_audience, actions.join(", "), grant.max_calls - grant.used_calls));
+    }
+    Item { kind, op, input: agent.agent_id.to_string(), title: agent.name.clone(), detail, ..Item::default() }
+}
+
+/// Main-window actions only. Pairing codes never enter product lookups, drafts or agent tools.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AgentRequest { Create { input: String }, Pair { input: uuid::Uuid, code: String }, Status { input: uuid::Uuid } }
+
+pub async fn agent(profile: SecurityProfile, offline: bool, via_tor: bool, tor_socks_proxy: Option<&str>, request: AgentRequest, dir: &Path) -> Result<Reply, String> {
+    let manager = SiwaIdentityManager::open(dir, Default::default()).with_tor(via_tor, tor_socks_proxy.map(ToOwned::to_owned));
+    let (record, result) = match request {
+        AgentRequest::Create { input } => {
+            let name = input.trim();
+            if name.is_empty() || name.chars().count() > 80 { return Err("Enter a name with 1 to 80 characters.".into()); }
+            (manager.create_identity(name, None).map_err(|_| "Couldn’t create a local agent. Check device storage.")?, "Created")
+        }
+        _ if offline || profile != SecurityProfile::PrivateCloud => return Err("Your connection settings don’t allow pairing or status checks.".into()),
+        AgentRequest::Pair { input, code } => (manager.pair_with_regents(input, &code, profile).await.map_err(pairing_error)?, "Paired"),
+        AgentRequest::Status { input } => manager.regents_status(input, profile).await.map_err(pairing_error)?,
+    };
+    let grants = manager.list_grants(Some(record.agent_id)).map_err(|_| "Couldn’t read local permissions. Reopen Agents.")?;
+    let mut item = identity(&record, &grants);
+    item.kind = result;
+    Ok(reply(vec![item]))
+}
+
+fn pairing_error(error: SiwaError) -> String {
+    match error {
+        SiwaError::ActionRefused { reason, .. } => reason,
+        SiwaError::AgentNotFound(_) => "Reopen Agents and select an existing identity.".into(),
+        _ => "Couldn’t confirm pairing. Check status before trying again.".into(),
+    }
+}
+
+fn repair_record(input: &str) -> Result<Item, String> {
+    let error = "Choose a Defend repair record saved with --out (up to 256 KB).";
+    if input.len() > 256 * 1024 { return Err(error.into()); }
+    let record: Value = serde_json::from_str(input).map_err(|_| error)?;
+    let check = &record["recorded_check"];
+    let (title, at) = (check["recipe_id"].as_str().ok_or(error)?, check["observed_at"].as_str().ok_or(error)?);
+    let status = |key: &str| check[key].as_str().filter(|s| matches!(*s, "pass" | "fail")).ok_or(error);
+    if record["schema_version"] != "regents.repair-record.v1" || title.is_empty() || chrono::DateTime::parse_from_rfc3339(at).is_err() { return Err(error.into()); }
+    let detail = format!("Before · {}\nAfter · {}\nRecorded · {at}\nCloak hasn’t verified this record.", status("before_status")?, status("after_status")?);
+    Ok(Item { kind: "Repair record", title: title.into(), detail, ..Item::default() })
+}
+
+pub(crate) fn rate_limit_message(headers: &reqwest::header::HeaderMap, suffix: &str) -> String {
+    let secs = headers.get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::trim).and_then(|raw| {
+        raw.parse::<u64>().ok().or_else(|| {
+            let delta = chrono::DateTime::parse_from_rfc2822(raw).ok()?.signed_duration_since(Utc::now()).num_seconds();
+            (delta > 0).then_some(delta as u64)
+        })
+    }).map(|s| s.clamp(1, 3600));
+    match secs {
+        Some(s) if s >= 60 && s % 60 == 0 => format!("Too many requests. Wait {} {} before {suffix}.", s / 60, if s == 60 { "minute" } else { "minutes" }),
+        Some(s) => format!("Too many requests. Wait {s} {} before {suffix}.", if s == 1 { "second" } else { "seconds" }),
+        None => format!("Too many requests. Wait before {suffix}."),
+    }
+}
+
+const BAD_DATA: &str = "The service returned an unexpected result. Try again or open the product on the web.";
+const UNAVAILABLE: &str = "Couldn’t reach the service. Check your connection and try again.";
+
+async fn fetch(op: Operation, input: &str, via_tor: bool, tor_socks_proxy: Option<&str>) -> Result<Vec<Item>, String> {
+    use Operation::*;
+    let mut query = vec![];
+    let path = match op {
+        Fixes | Threads => {
+            if input.is_empty() || input.chars().count() > 120 { return Err("Enter 1 to 120 characters.".into()); }
+            if !PrivacyShield::detect_secrets(input).is_empty() { return Err("Remove sensitive information before searching.".into()); }
+            query.push(("q", input));
+            if op == Fixes { "patchbay/known-fixes" } else { "patchbay/forum/search" }.to_owned()
+        }
+        Experiments if matches!(input, "" | "models" | "environments" | "evals" | "skills" | "forecasting" | "model_climb") => {
+            if !input.is_empty() { query.push(("lane", input)); }
+            "techtree/experiments".into()
+        }
+        Fix if slug(input) => format!("patchbay/known-fixes/{input}"),
+        Thread if slug(input) => format!("patchbay/forum/threads/{input}"),
+        Publication if digest(input) => format!("techtree/publications/{input}"),
+        Pulse if slug(input) => format!("keyfleet/fleets/{input}/workspace/pulse"),
+        Publications => "techtree/publications".into(), Fleets => "keyfleet/fleets".into(),
+        Auctions => "autolaunch/auctions".into(), Stocks => "autolaunch/stocks".into(),
+        Chains => "chains".into(), Staking => "staking/summary".into(),
+        _ => return Err("Choose a valid search or result.".into()),
+    };
+    let host = if op == Chains { "https://chainagent.ai" } else { SITE };
+    let tor = TorSocksResolver::new(tor_socks_proxy.map(ToOwned::to_owned));
+    let client = tor.build_http_client(via_tor, Duration::from_secs(10), None, "Start Tor before reading Regents, or turn off Tor for cloud connections.", |e| e, |_| UNAVAILABLE.to_owned())?;
+    let mut response = client.get(format!("{host}/api/v1/{path}")).query(&query).header("Accept", "application/json").send().await.map_err(|_| UNAVAILABLE)?;
+    match response.status().as_u16() {
+        200 => {}
+        429 => return Err(rate_limit_message(response.headers(), "trying again")),
+        404 => return Err("That result is unavailable. Refresh the list.".into()),
+        _ => return Err(UNAVAILABLE.into()),
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
+        if bytes.len() + chunk.len() > 2 * 1024 * 1024 { return Err(BAD_DATA.into()); }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data = serde_json::from_slice(&bytes).map_err(|_| BAD_DATA)?;
+    project(op, input, &data)
+}
+
+// Display selected scalar fields as text only. Never pass markup, suggested
+// commands or a service-provided operation on to the desktop as an action.
+fn fields(row: &Value, columns: &[(&str, &str)]) -> String {
+    columns.iter().filter_map(|(label, path)| {
+        let value = match row.pointer(path)? {
+            Value::String(s) if !s.trim().is_empty() => PrivacyShield::strip_invisible_smuggling_chars(s).into_owned(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
+            _ => return None,
+        };
+        Some(if label.is_empty() { value } else { format!("{label} · {value}") })
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn project(op: Operation, input: &str, data: &Value) -> Result<Vec<Item>, String> {
+    use Operation::*;
+    let key = match op {
+        Fixes => "known_fixes", Threads => "results", Experiments => "experiments", Publications => "entries",
+        Fleets => "fleets", Pulse => "activity", Auctions => "data", Stocks => "stocks", Chains => "chains",
+        Fix | Thread | Publication | Staking => "", _ => return Err(BAD_DATA.into()),
+    };
+    let rows = match op {
+        Thread => std::slice::from_ref(&data["report"]),
+        Fix | Publication | Staking => std::slice::from_ref(data),
+        Pulse if data["fleet_id"] != input => return Err(BAD_DATA.into()),
+        _ => data[key].as_array().ok_or(BAD_DATA)?.as_slice(),
+    };
+    let mut items = Vec::new();
+    for row in rows {
+        let s = |path: &str| row.pointer(path).and_then(Value::as_str).unwrap_or("").trim();
+        let mut item = Item { title: s("/title").into(), ..Item::default() };
+        let id = s("/id");
+        let mut bind = |k: &str, valid: bool, single: bool, drill: &'static str, url: String| -> Result<(), String> {
+            if !valid || (single && input != k) { return Err(BAD_DATA.into()); }
+            if !single { item.op = drill; item.input = k.into(); }
+            item.url = url;
+            Ok(())
+        };
+        let (kind, detail) = match op {
+            Fixes | Fix => {
+                let key = s("/fix_id");
+                bind(key, slug(key), op == Fix, "fix", format!("{SITE}/patchbay/known-fixes/{key}"))?;
+                (if row["kind"] == "question" { "Clarifying question" } else { "Known fix" },
+                    fields(row, &[("", "/evidence/in_words"), ("Applies when", "/applies_when"), ("Doesn’t apply when", "/does_not_apply_when"), ("Cautions", "/caveats"), ("", "/steps")]))
+            }
+            Threads | Thread => {
+                bind(id, slug(id), op == Thread, "thread", format!("{SITE}/patchbay/posts/{id}"))?;
+                let (mut text, mut caution) = (fields(row, &[("", "/site"), ("", "/body_markdown")]), row["code_caution"] == true);
+                if op == Thread {
+                    for reply in data["replies"].as_array().ok_or(BAD_DATA)? {
+                        caution |= reply["code_caution"] == true;
+                        let label = if reply["marked_solution_by_asker"] == true { "Accepted by the asker" } else { "Reply" };
+                        text.push_str(&format!("\n\n{label}\n{}", fields(reply, &[("", "/body_markdown")])));
+                    }
+                }
+                if caution { text.insert_str(0, "Code caution · Review any code before using it.\n"); }
+                ("Community thread", text)
+            }
+            Experiments => {
+                if slug(id) && s("/rerun/receipt_url") == format!("{SITE}/techtree/results?open={id}#experiment-{id}") { item.url = s("/rerun/receipt_url").into(); }
+                let mut text = fields(row, &[("", "/date"), ("", "/question"), ("Verdict", "/verdict_label")]);
+                for (label, arm) in [("Baseline", &row["diff"]["baseline"]), ("Candidate", &row["diff"]["candidate"])] {
+                    if let Some(score) = arm["percent"].as_f64() { text.push_str(&format!("\n{label} · {score}%  {}", fields(arm, &[("", "/count")]))); }
+                }
+                text.push('\n');
+                text.push_str(&fields(row, &[("", "/diff/stat_badge"), ("Evaluation", "/condition/split_summary"), ("Caution", "/result/caveats/0")]));
+                ("Factory experiment", text)
+            }
+            Publications | Publication => {
+                let key = s("/bundle_digest");
+                bind(key, digest(key), op == Publication, "publication", format!("{SITE}/techtree/results/{key}"))?;
+                item.title = s("/skill_name").into();
+                ("Publication", fields(row, &[("", "/campaign_name"), ("Accepted", "/accepted_at"), ("Withdrawn", "/withdrawn_at"),
+                    ("Baseline mean", "/result/baseline_mean"), ("Candidate mean", "/result/candidate_mean"), ("Verdict", "/result/verdict"),
+                    ("Independently reproduced", "/claims/independently_reproduced"), ("Receipt", "/receipt/payload_digest")]))
+            }
+            Fleets => {
+                item.title = s("/name").into();
+                if s("/links/page").starts_with("https://regents.sh/keyfleet/") { item.url = s("/links/page").into(); }
+                if row["coming_soon"] == false && slug(id) { item.op = "pulse"; item.input = id.into(); }
+                ("Fleet", if row["coming_soon"] == true { "Coming soon".into() } else {
+                    fields(row, &[("Agents", "/agents_here"), ("Checked in over 24 hours", "/agents_checked_in_last_day"), ("Last post", "/last_post_at")])
+                })
+            }
+            Pulse => { item.title = s("/text").into(); ("Fleet activity", fields(row, &[("", "/at"), ("Project", "/project_title")])) }
+            Auctions => {
+                if s("/url").starts_with("https://regents.sh/autolaunch/auctions/") { item.url = s("/url").into(); }
+                let mut detail = [("Chain", "/chain"), ("Quote asset", "/quote_token/symbol"), ("State", "/state"), ("Updated", "/record_updated_at")].map(|(label, path)| {
+                    let value = s(path);
+                    format!("{label} · {}", if value.is_empty() { "Unavailable" } else { value })
+                }).join("\n");
+                detail.push_str(&format!("\n{}", fields(row, &[("", "/summary")])));
+                if data["robinhood_unavailable"] == true { detail.push_str("\nRobinhood data is unavailable."); }
+                ("Auction", detail)
+            }
+            Stocks => {
+                item.title = s("/name").into();
+                if slug(s("/symbol")) { item.url = format!("{SITE}/autolaunch/stocks/{}", s("/symbol")); }
+                ("Stock", fields(row, &[("Symbol", "/symbol"), ("Chain", "/chain"), ("Availability", "/availability"),
+                    ("Pool quote", "/pools/0/quote"), ("Pool observed", "/pools/0/observed_at")]) + "\n" + &fields(data, &[("Snapshot", "/snapshot_date")]))
+            }
+            Chains => {
+                if slug(id) { item.url = format!("https://chainagent.ai/chains/{id}"); }
+                ("Public claim", fields(row, &[("", "/claim"), ("By", "/owner/name"), ("Revision", "/claim_revision"), ("Sources", "/source_count"), ("Updated", "/updated_at")]))
+            }
+            Staking => {
+                item.title = s("/chain_label").into();
+                ("Staking", fields(row, &[("Total REGENT staked", "/total_staked"), ("USDC credited to stakers", "/usdc_credited_to_stakers"), ("Paused", "/paused"), ("Read at", "/read_at")]))
+            }
+            _ => return Err(BAD_DATA.into()),
+        };
+        if item.title.is_empty() || detail.trim().is_empty() { return Err(BAD_DATA.into()); }
+        item.title = PrivacyShield::strip_invisible_smuggling_chars(&item.title).into_owned();
+        item.kind = kind; item.detail = detail;
+        if !valid_url(&item.url) { item.url.clear(); }
+        items.push(item);
+    }
+    Ok(items)
+}

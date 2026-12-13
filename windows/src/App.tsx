@@ -1,5 +1,5 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
-import { Briefcase, Bug, Cable, ChevronLeft, Cloud, Laptop, Lock, MessageSquare, Moon, Settings, Sun, X } from "lucide-react";
+import { Activity, Component, lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
+import { Briefcase, Bug, Cable, ChevronLeft, Cloud, Crown, Laptop, Lock, MessageSquare, Moon, Settings, Sun, UsersRound, X } from "lucide-react";
 import {
   SECURITY_PROFILE_META, liveActiveGrants, type ActivityEntryDto, type AppSettingsPatch, type AppStateSnapshot, type ConnectedAppDto,
   type ContextPermissionDecision, type DetectedCodingTool, type DiscoveredLocalServerDto, type DoorRoute,
@@ -28,14 +28,15 @@ const PrivateCloudView = named(() => import("./views/PrivateCloudView"), "Privat
 const TrayPanelWindow = named(() => import("./windows/TrayPanelWindow"), "TrayPanelWindow"), TripwireHudWindow = named(() => import("./windows/TripwireHudWindow"), "TripwireHudWindow");
 const PermissionPromptHudWindow = named(() => import("./windows/PermissionPromptHudWindow"), "PermissionPromptHudWindow"), CommandWheelWindow = named(() => import("./windows/CommandWheelWindow"), "CommandWheelWindow");
 const WelcomeTour = named(() => import("./components/WelcomeTour"), "WelcomeTour"), ShieldedWalletView = lazy(() => import("./views/ShieldedWalletView"));
+const AgentsPanel = lazy(() => import("./components/AgentsPanel")), RegentsView = lazy(() => import("./views/RegentsView"));
 const LocalWorkView = named(() => import("./views/LocalWorkView"), "LocalWorkView"), FeedbackBugReportModal = lazy(() => import("./components/FeedbackBugReportModal"));
 
 type BrowserPreviewKind = null | "quickbar" | "tripwire" | "permission" | "commandwheel";
-type ActiveOverlay = null | { kind: "preview"; preview: Exclude<BrowserPreviewKind, null> } | { kind: "tour" } | { kind: "bugReport" };
+type ActiveOverlay = null | { kind: "agents"; id?: string } | { kind: "preview"; preview: Exclude<BrowserPreviewKind, null> } | { kind: "tour" } | { kind: "bugReport" };
 type ThemePref = "system" | "light" | "dark";
 interface TabReqs { apps: { tab: AppsViewTab; seq: number } | null; local: { page: LocalPage; seq: number } | null; cloud: { tab: CloudProviderTab; seq: number } | null; localWork: { tab: LocalWorkTab; seq: number } | null; settings: { tab: SettingsTab; seq: number } | null; }
 const THEME_KEY = "sh.regents.cloak.theme";
-const SPHERE_ICONS: Record<CloakSphere, typeof MessageSquare> = { chat: MessageSquare, local: Laptop, cloud: Cloud, apps: Cable, privateFunds: Lock, localWork: Briefcase, settings: Settings };
+const SPHERE_ICONS: Record<CloakSphere, typeof MessageSquare> = { chat: MessageSquare, local: Laptop, cloud: Cloud, apps: Cable, privateFunds: Lock, localWork: Briefcase, regents: Crown, settings: Settings };
 const readSavedTheme = (): ThemePref => { try { const r = window.localStorage.getItem(THEME_KEY); return r === "dark" || r === "light" || r === "system" ? r : "system"; } catch { return "system"; } };
 
 class AppErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
@@ -55,9 +56,9 @@ export function App() {
 }
 
 const RailButton = ({ label, fullTitle, shortcutHint, tooltipExtra, icon: Icon, active, badgeCount = 0, badgeTone = "ok", onClick, onDoubleClick }: {
-  label: string; fullTitle: string; shortcutHint: string; tooltipExtra?: string; icon: typeof MessageSquare; active: boolean; badgeCount?: number; badgeTone?: "ok" | "warn"; onClick: () => void; onDoubleClick?: () => void;
+  label: string; fullTitle: string; shortcutHint: string; tooltipExtra?: string; icon: typeof SPHERE_ICONS[CloakSphere]; active: boolean; badgeCount?: number; badgeTone?: "ok" | "warn"; onClick: () => void; onDoubleClick?: () => void;
 }) => (
-  <button type="button" aria-label={fullTitle} aria-current={active ? "page" : undefined} title={`${fullTitle} (${shortcutHint})${tooltipExtra ?? ""}`} onClick={onClick} onDoubleClick={onDoubleClick}
+  <button type="button" data-testid={Icon === Crown ? "cloak.rail.regents" : undefined} aria-label={fullTitle} aria-current={active ? "page" : undefined} title={`${fullTitle} (${shortcutHint})${tooltipExtra ?? ""}`} onClick={onClick} onDoubleClick={onDoubleClick}
     className={`group relative flex w-full flex-col items-center justify-center gap-0.5 rounded-[10px] py-[7px] px-1 border cursor-pointer active:scale-[0.95] ${active ? "bg-active border-strong text-ink shadow-[0_1px_2px_rgba(0,0,0,0.06)]" : "bg-transparent border-transparent text-sec hover:bg-hover hover:text-ink"}`}>
     <span aria-hidden="true" className={`absolute left-0 top-1/2 -translate-y-1/2 h-4 w-[2.5px] rounded-full bg-cta transition-[transform,opacity] duration-150 ease-[var(--ease-out)] cloak-reduce-no-transform ${active ? "scale-y-100 opacity-100" : "scale-y-0 opacity-0"}`} />
     <span className="relative inline-flex h-[22px] w-[26px] items-center justify-center"><Icon aria-hidden="true" className={`h-[17px] w-[17px] transition-transform duration-150 ease-[var(--ease-out)] cloak-reduce-no-transform group-hover:scale-[1.06] ${active ? "text-ink" : "text-sec group-hover:text-ink"}`} strokeWidth={active ? 2 : 1.75} />{badgeCount > 0 && <span aria-hidden="true" className={`absolute -top-1 -right-2 min-w-[14px] rounded-full px-1.5 text-[9px] font-bold leading-[14px] tabular-nums text-center text-cta-text ${badgeTone === "warn" ? "bg-warn" : "bg-ok"}`}>{badgeCount > 99 ? "99+" : badgeCount}</span>}</span>
@@ -87,12 +88,16 @@ function MainShell() {
   const [trustProofsRequestSeq, setTrustProofsRequestSeq] = useState(0), [phonePairRequestSeq, setPhonePairRequestSeq] = useState(0), [chatRequest, setChatRequest] = useState<ChatOpenRequest | null>(null);
   const [tabReqs, setTabReqs] = useState<TabReqs>({ apps: null, local: null, cloud: null, localWork: null, settings: null });
   const [privateFundsRail, setPrivateFundsRail] = useState<{ rail: "evm" | "zcash"; seq: number } | null>(null);
+  const [visitedRegents, setVisitedRegents] = useState(false);
+  const inRegents = sphere === "regents", agentsOpen = activeOverlay?.kind === "agents";
+  const openAgents = (id?: string) => setActiveOverlay({ kind: "agents", id });
   const mainRef = useRef<HTMLElement | null>(null), toastTimerRef = useRef<number | null>(null), toastRafRef = useRef<number | null>(null), cloakStarts = useRef<Promise<unknown>>(Promise.resolve());
   const tourOfferedRef = useRef(false), lastComposeRef = useRef<{ text: string; at: number } | null>(null), lastNewChatRef = useRef<{ route: DoorRoute; at: number } | null>(null);
 
   const navigateTo = useCallback((next: CloakSphere, opts?: { returnTo?: ReturnLink | null; localPage?: LocalPage; cloudTab?: CloudProviderTab; appsTab?: AppsViewTab; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab; ensureChatDrawer?: boolean }) => {
     const enteringChat = next === "chat" && sphereRef.current !== "chat";
     if ((enteringChat || (next === "chat" && opts?.ensureChatDrawer)) && !isNarrowViewport) setChatDrawerOpen(true);
+    if (next === "regents") setVisitedRegents(true);
     setSphere(next); setReturnLink(opts?.returnTo ?? null);
     if (opts && (opts.localPage || opts.cloudTab || opts.appsTab || opts.localWorkTab || opts.settingsTab)) {
       setTabReqs((p) => ({
@@ -306,7 +311,11 @@ function MainShell() {
             {returnLink ? <><button type="button" title={`Return to ${returnLink.label}`} onClick={() => navigateTo(returnLink.sphere, { localPage: returnLink.localPage, returnTo: null })} className="cloak-btn-secondary inline-flex min-w-0 max-w-full items-center gap-1 py-0.5 text-[12px]"><ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 rtl:rotate-180" /><span className="truncate">Return to {returnLink.label}</span></button><button type="button" onClick={() => setReturnLink(null)} aria-label="Dismiss return bar" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted hover:bg-hover hover:text-ink cursor-pointer"><X aria-hidden="true" className="h-3.5 w-3.5" /></button></>
               : <span className="truncate text-[12px] font-semibold text-sec">{sphere === "privateFunds" ? "Cloak Private Funds" : sphereFullTitle(sphere)}</span>}
           </div>
-          <div className="flex shrink-0 items-center gap-2"><NetworkTrafficSigil torRunning={phase3Status?.torState === "running"} torStarting={torBusy || phase3Status?.torState === "bootstrapping"} canStartTor={state.securityProfile !== "localOnly"} onToggleTor={() => void handleToggleTor()} onOpenSecuritySettings={() => navigateTo("settings", { settingsTab: "preferences" })} onAnnounce={announce} /></div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button type="button" data-testid="cloak.agents.open" onClick={() => openAgents()} aria-haspopup="dialog" title="Pair an agent or check its status" className={(sphere === "apps" ? "cloak-btn-primary" : "cloak-btn-secondary") + " inline-flex items-center gap-1.5"}>
+              <UsersRound aria-hidden="true" size={15} />{sphere === "apps" ? "Pair agent" : "Agents"}
+            </button>
+            <NetworkTrafficSigil torRunning={phase3Status?.torState === "running"} torStarting={torBusy || phase3Status?.torState === "bootstrapping"} canStartTor={state.securityProfile !== "localOnly"} onToggleTor={() => void handleToggleTor()} onOpenSecuritySettings={() => navigateTo("settings", { settingsTab: "preferences" })} onAnnounce={announce} /></div>
         </header>
 
         <main id="main-content" ref={mainRef} tabIndex={-1} className="min-w-0 flex-1 overflow-y-auto px-6 py-5">
@@ -324,10 +333,21 @@ function MainShell() {
             {sphere === "privateFunds" && <ShieldedWalletView platform={state.platform} secretBacking={state.secretBacking} termsAccepted={Boolean(state.anonFundsTermsAccepted)} termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null} requestedRail={privateFundsRail} onStateUpdated={setState} onOpenPrivateCloud={() => navigateTo("cloud", { cloudTab: "zkapi", returnTo: { sphere: "privateFunds", label: "Private Funds" } })} onStartTor={() => void handleStartAgain("tor")} onOpenGeneral={() => goSettings("privateFunds", "Private Funds")} onAnnounce={announce} />}
             {sphere === "localWork" && <LocalWorkView state={state} phase3Status={phase3Status} requestedTab={tabReqs.localWork} chatAvailable={!history.busy} setTab={(localWorkTab: LocalWorkTab) => navigateTo("localWork", { localWorkTab })}
               onOpenGeneral={() => goSettings("localWork", "Local Work")} onOpenFunds={() => navigateTo("privateFunds", { returnTo: { sphere: "localWork", label: "Local Work" } })} onOpenInChat={(text: string, source?: "taskmarket") => openCompose(text, "local", tabReqs.localWork?.tab === "arkhai" ? { sphere: "localWork", label: "Arkhai SCM" } : undefined, source)} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
+            {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>
+              <RegentsView key={state.activeProjectId} state={state} torRunning={phase3Status?.torState === "running"} agentsOpen={agentsOpen} onOpenAgents={openAgents} onOpenModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "regents", label: "Regents" } })}
+                onOpenPhone={openPhonePairing} onAsk={(text) => openCompose(text, "local", { sphere: "regents", label: "Regents" })} onAnnounce={announce} />
+            </Activity>}
             {sphere === "cloud" && <PrivateCloudView state={state} chats={history.chats} phase3Status={phase3Status} requestedTab={tabReqs.cloud} onStateUpdated={setState} onPhase3StatusUpdated={setPhase3Status} onCredentialsUpdated={setCredentialsStatus} onUpdateRule={handleUpdateRule} onSetVeniceAllTiers={(veniceAllTiers: boolean) => handleUpdateSettings({ veniceAllTiers })} onSetProofFreshness={(proofFreshness: AppSettingsPatch["proofFreshness"]) => handleUpdateSettings({ proofFreshness })} onSelectProfile={handleSelectProfile} onOpenGeneral={() => goSettings("cloud", "Cloud AI")} onOpenSecretsBroker={() => navigateTo("local", { localPage: "secretsBroker", returnTo: { sphere: "cloud", label: "Cloud AI" } })} onOpenChat={(chatId: string) => { history.select(chatId); navigateTo("chat"); }} onAnnounce={announce} />}
           </Suspense>
         </main>
       </div>
+
+      {agentsOpen && <Suspense fallback={null}>
+        <AgentsPanel state={state} torRunning={phase3Status?.torState === "running"} initialId={activeOverlay.id} key={state.activeProjectId} onClose={() => setActiveOverlay(null)} onOpenApps={(appsTab) => {
+          setActiveOverlay(null);
+          navigateTo("apps", { appsTab, returnTo: sphere === "apps" ? returnLink : { sphere, label: sphereFullTitle(sphere) } });
+        }} />
+      </Suspense>}
 
       <ClipboardGuardToast onAnnounce={announce} />
       <div role="status" aria-live="polite" className="fixed bottom-14 end-4 z-50 max-w-[min(420px,calc(100vw-2rem))] pointer-events-none">{statusMessage && <div className="rounded-[8px] bg-cta text-cta-text shadow-[var(--shadow-float)] px-3 py-1.5 text-[12px] font-medium [overflow-wrap:anywhere]">{statusMessage}</div>}</div>

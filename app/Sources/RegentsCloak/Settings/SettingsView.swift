@@ -362,7 +362,7 @@ struct CloudProviderTopBar: View {
                             .padding(.horizontal, 12).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
                     }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize(horizontal: true, vertical: false).accessibilityIdentifier("cloak.cloud.overviewTab")
                     providerMenu.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 12); NetworkTrafficSigil()
+                    Spacer(minLength: 12); RegentsAgentsButton(); NetworkTrafficSigil()
                 }
                 HStack(spacing: 6) {
                     Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
@@ -370,7 +370,7 @@ struct CloudProviderTopBar: View {
                             .padding(.horizontal, 9).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
                     }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize().accessibilityLabel("Overview").accessibilityIdentifier("cloak.cloud.overviewTab")
                     providerMenu.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    NetworkTrafficSigil()
+                    RegentsAgentsButton(); NetworkTrafficSigil()
                 }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()
@@ -379,7 +379,7 @@ struct CloudProviderTopBar: View {
 }
 
 struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
-    let tabs: [Tab]; @Binding var selection: Tab; let title: (Tab) -> String; var showsTrafficSigil = true
+    let tabs: [Tab]; @Binding var selection: Tab; let title: (Tab) -> String; var showsTrafficSigil = true, emphasizePairing = false
     @Namespace private var activeTabNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
 
@@ -387,7 +387,7 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 ViewThatFits(in: .horizontal) { tabStrip; ScrollView(.horizontal, showsIndicators: false) { tabStrip } }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                if showsTrafficSigil { NetworkTrafficSigil() }
+                if showsTrafficSigil { RegentsAgentsButton(prominent: emphasizePairing); NetworkTrafficSigil() }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()
         }

@@ -100,7 +100,7 @@ private struct LocalWorkTabBar: View {
                         Button(role: .destructive, action: stopAntseed) { Label("Stop Antseed", systemImage: "stop.circle.fill") }
                             .controlSize(.small).fixedSize().tip("Stop Colony and seller sharing started by Cloak.")
                     }
-                    NetworkTrafficSigil()
+                    RegentsAgentsButton(); NetworkTrafficSigil()
                 }.layoutPriority(1)
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity).background(.bar)
             Divider()

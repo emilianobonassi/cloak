@@ -6,7 +6,7 @@ import { errText, formatBytes, formatCountdown, formatDateTime, shortMiddle } fr
 import { useAsyncAction, useCopyText, useSeqGuard } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
-import type { LocalWorkTab } from "../lib/navigation";
+import { moveTabFocus, type LocalWorkTab } from "../lib/navigation";
 import {
   formatCompactCount, formatCount, formatMicroUsd, formatSignedUsd, parseUsdToMicro,
   type AppStateSnapshot, type CloakBaseWalletDto, type DetectedCodingTool, type HarnessLaunchPlanDto, type Phase3RuntimeStatusDto, type TaskmarketActionPolicy,
@@ -19,7 +19,7 @@ import {
   type TaskmarketQuarantinedReportDto, type TaskmarketDraftTaskResultDto,
   type TaskmarketLoraFlywheelPrepDto,
 } from "../types/cloak";
-import { Disclosure, HoldToConfirmButton, Modal, StatusPill } from "../components/Controls";
+import { CopySnippet, Disclosure, HoldToConfirmButton, Modal, StatusPill } from "../components/Controls";
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
 import { AlertBanner, CollapsiblePills, KvList, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 
@@ -157,7 +157,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [postMode, setPostMode] = useState<"claim" | "bounty">("claim"), [postTermsPreset, setPostTermsPreset] = useState<(typeof TERMS_PRESETS)[number]>("standard");
   const [grantPreset, setGrantPreset] = useState<GrantExpiryPreset>("24h"), [maxCommitDraft, setMaxCommitDraft] = useState(1);
   const [artRole, setArtRole] = useState<(typeof ARTIFACT_ROLES)[number]>("final");
-  const [antscan, setAntscan] = useState<{ fetchedAt: number; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings: Array<{ id: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> } | null>(null);
+  const [antscan, setAntscan] = useState<{ fetchedAt: number; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> } | null>(null);
   const [antscanBusy, setAntscanBusy] = useState(false), [antscanErr, setAntscanErr] = useState<string | null>(null);
   const [antscanQuery, setAntscanQuery] = useState(""), [antscanFreeOnly, setAntscanFreeOnly] = useState(false), [antscanTick, setAntscanTick] = useState(() => Date.now());
   const loadAntscan = useCallback(async () => {
@@ -708,7 +708,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       </SubtlePanel>
     );
   };
-  const tabBtn = (id: LocalWorkTab, label: string) => <button type="button" role="tab" data-testid={`cloak-tm-tab-${id}`} aria-selected={tab === id} onClick={() => setTab(id)} className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer ${tab === id ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.14)]" : "text-sec hover:bg-hover hover:text-ink"}`}>{label}</button>;
+  const tabBtn = (id: LocalWorkTab, label: string) => <button type="button" role="tab" data-testid={`cloak-tm-tab-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer ${tab === id ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.14)]" : "text-sec hover:bg-hover hover:text-ink"}`}>{label}</button>;
   const subTabBtn = (id: TmSubTab, label: string, badgeCount = 0) => (
     <button key={id} type="button" role="tab" data-testid={`cloak-tm-subtab-${id}`} aria-selected={subTab === id} onClick={() => setSubTab(id)} className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12px] font-medium cursor-pointer transition-colors ${subTab === id ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.14)]" : "text-sec hover:bg-hover hover:text-ink"}`}>
       <span>{label}</span>{badgeCount > 0 && <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${subTab === id ? "bg-white/20 text-cta-text" : "bg-warn/20 text-warn"}`}>{formatCompactCount(badgeCount)}</span>}
@@ -719,7 +719,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     <div className="mx-auto max-w-4xl space-y-4 pb-10">
       <Row cls="gap-3">
         <div className="min-w-0"><h1 className="flex items-center gap-2 text-[19px] font-semibold tracking-tight"><Briefcase aria-hidden="true" className="h-5 w-5 shrink-0" />Local Work</h1><p dir="auto" className="text-[12.5px] text-sec">Unified local earning, supervised tasks, and local agent harness workflows.</p></div>
-        <div role="tablist" aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
+        <div role="tablist" onKeyDown={moveTabFocus} aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
           {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
           {tabBtn("arkhai", "Arkhai SCM")}
         </div>
@@ -731,7 +731,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
           const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
           if (antscanFreeOnly && !isFree) return false;
           if (!q) return true;
-          return [o.service, o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? ""].some((s) => s.toLowerCase().includes(q));
+          return [o.service, o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? "", o.peerId ?? ""].some((s) => s.toLowerCase().includes(q));
         }).slice(0, 60);
         const ageMins = antscan ? Math.max(0, Math.floor((antscanTick - antscan.fetchedAt) / 60_000)) : 0;
         const stale = Boolean(antscan && (antscanErr || ageMins >= 10));
@@ -752,10 +752,16 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 : filtered.length === 0 ? <p className="text-[12px] text-sec">{antscan ? "No offers match your filter." : "Click Refresh to fetch live Antscan offers."}</p>
                 : <div className="divide-y divide-hairline max-h-[26rem] overflow-y-auto pr-1">{filtered.map((o) => {
                     const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
+                    const peerId = o.peerId?.trim() ?? "", service = o.service.trim();
                     return (
-                      <div key={o.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px]">
-                        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-semibold">{o.serviceDisplayName || o.service}</p><p className="text-[11px] text-sec">{o.sellerName || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{o.maxConcurrency ? ` · Load ${o.currentLoad ?? 0}/${o.maxConcurrency}` : ""}</p></div>
-                        <StatusPill tone={isFree ? "green" : "neutral"}>{isFree ? "Free" : `$${(o.inputUsdPerMillion ?? 0).toFixed(2)} / $${(o.outputUsdPerMillion ?? 0).toFixed(2)} per 1M`}</StatusPill>
+                      <div key={o.id} className="space-y-1.5 py-2 text-[12px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-semibold">{o.serviceDisplayName || o.service}</p><p className="text-[11px] text-sec">{o.sellerName || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{o.maxConcurrency ? ` · Load ${o.currentLoad ?? 0}/${o.maxConcurrency}` : ""}</p></div>
+                          <StatusPill tone={isFree ? "green" : "neutral"}>{isFree ? "Free" : `$${(o.inputUsdPerMillion ?? 0).toFixed(2)} / $${(o.outputUsdPerMillion ?? 0).toFixed(2)} per 1M`}</StatusPill>
+                        </div>
+                        {peerId && service ? (
+                          <div className="[&_code]:[direction:ltr]"><CopySnippet label="route" value={`${peerId}@${service}`} onCopied={onAnnounce} /></div>
+                        ) : <p className="text-[11px] text-sec">Route unavailable. The peer ID or service is missing.</p>}
                       </div>
                     );
                   })}</div>}

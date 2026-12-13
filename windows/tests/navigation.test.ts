@@ -9,7 +9,7 @@ import { IDLE_NETWORK_TELEMETRY, buildWavePath, formatCompactBytes, formatCompac
 import { cloudTabForRoute, evaluateCloudProviderState } from "../src/lib/cloudPickerState.ts";
 import { isOutsideModalClick, shouldBlockModalDismiss } from "../src/lib/modalDismissGuard.ts";
 
-test("operational rail spheres match 6-sphere + bottom Settings layout including Local Work", () => {
+test("operational rail spheres match the seven sections and bottom Settings layout", () => {
   assert.deepEqual(
     OPERATIONAL_SPHERES.map((s) => [s.id, s.railLabel, s.fullTitle]),
     [
@@ -19,6 +19,7 @@ test("operational rail spheres match 6-sphere + bottom Settings layout including
       ["apps", "Apps", "Connected Apps"],
       ["privateFunds", "Private", "Private Funds"],
       ["localWork", "Work", "Local Work"],
+      ["regents", "Regents", "Regents"],
     ],
   );
   assert.equal(SETTINGS_SPHERE_META.fullTitle, "Settings");
@@ -83,10 +84,11 @@ test("resolveScreenRoute maps both canonical and legacy tray/IPC routes", () => 
   assert.deepEqual(resolveScreenRoute("local-work"), { sphere: "localWork" });
   assert.deepEqual(resolveScreenRoute("darkbloom"), { sphere: "localWork", localWorkTab: "darkbloom" });
   assert.deepEqual(resolveScreenRoute("taskmarket"), { sphere: "localWork", localWorkTab: "taskmarket" });
+  assert.deepEqual(resolveScreenRoute("regents"), { sphere: "regents" });
   assert.deepEqual(resolveScreenRoute("unknown-xyz"), null);
 });
 
-test("Ctrl+Alt+1..6 switch spheres, Ctrl+Alt+S toggles Chat drawer, and Ctrl+, opens Settings", () => {
+test("Ctrl+Alt+1..7 switch spheres, Ctrl+Alt+S toggles Chat drawer, and Ctrl+, opens Settings", () => {
   const keyEvent = (over: Partial<KeyboardEvent>) =>
     ({ ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, repeat: false, isComposing: false, key: "", code: "", ...over }) as KeyboardEvent;
 
@@ -97,6 +99,7 @@ test("Ctrl+Alt+1..6 switch spheres, Ctrl+Alt+S toggles Chat drawer, and Ctrl+, o
   assert.deepEqual(shortcutFor(keyEvent({ altKey: true, key: "4", code: "Digit4" })), { kind: "sphere", sphere: "apps" });
   assert.deepEqual(shortcutFor(keyEvent({ altKey: true, key: "5", code: "Digit5" })), { kind: "sphere", sphere: "privateFunds" });
   assert.deepEqual(shortcutFor(keyEvent({ altKey: true, key: "6", code: "Digit6" })), { kind: "sphere", sphere: "localWork" });
+  assert.deepEqual(shortcutFor(keyEvent({ altKey: true, key: "7", code: "Digit7" })), { kind: "sphere", sphere: "regents" });
   assert.deepEqual(shortcutFor(keyEvent({ altKey: true, key: "s", code: "KeyS" })), { kind: "toggleChatDrawer" });
   assert.deepEqual(shortcutFor(keyEvent({ key: "1", code: "Digit1" })), { kind: "newChat", route: "local" });
   assert.deepEqual(shortcutFor(keyEvent({ key: "w", code: "KeyW" })), { kind: "close" });

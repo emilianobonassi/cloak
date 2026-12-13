@@ -37,7 +37,7 @@ use chrono::{DateTime, Utc};
 use k256::ecdsa::SigningKey;
 use rand::RngCore;
 use rand::rngs::OsRng;
-use reqwest::{Client, Url, redirect};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -165,6 +165,8 @@ pub struct SiwaAgentRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiwaServiceAction {
+    /// Check pairing without recording contact.
+    RegentsWhoAmI,
     /// `GET /api/agents/v1/me` — check in and read permitted account/agent pairing state.
     RegentsCheckIn,
     /// `GET /api/agents/v1/assignments` — read permitted agent task assignments.
@@ -180,6 +182,7 @@ pub enum SiwaServiceAction {
 impl SiwaServiceAction {
     const fn meta(self) -> (&'static str, &'static str, &'static str, bool, &'static str) {
         match self {
+            Self::RegentsWhoAmI => ("regents_whoami", "GET", "/api/agents/v1/whoami", false, "Check Regents pairing status"),
             Self::RegentsCheckIn => ("regents_check_in", "GET", "/api/agents/v1/me", false, "Read agent check-in and permitted account status on Regents"),
             Self::RegentsListAssignments => ("regents_list_assignments", "GET", "/api/agents/v1/assignments", false, "List permitted assignments on Regents"),
             Self::RegentsPairWithCode => ("regents_pair_with_code", "POST", "/api/agents/v1/pair", false, "Pair agent with Regents account using one-time code"),
@@ -197,6 +200,7 @@ impl SiwaServiceAction {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "regents_whoami" | "whoami" => Some(Self::RegentsWhoAmI),
             "regents_check_in" | "check_in" | "checkin" | "me" => Some(Self::RegentsCheckIn),
             "regents_list_assignments" | "assignments" => Some(Self::RegentsListAssignments),
             "regents_pair_with_code" | "pair" => Some(Self::RegentsPairWithCode),
@@ -447,11 +451,19 @@ pub struct SiwaIdentityManager {
     data_dir: PathBuf,
     secret_store: SecretStore,
     endpoints: SiwaEndpointConfig,
+    via_tor: bool,
+    tor: crate::taskmarket_tempo::TorSocksResolver,
 }
 
 impl SiwaIdentityManager {
     fn from_store(data_dir: PathBuf, secret_store: SecretStore, endpoints: SiwaEndpointConfig) -> Self {
-        Self { data_dir, secret_store, endpoints }
+        Self { data_dir, secret_store, endpoints, via_tor: false, tor: crate::taskmarket_tempo::TorSocksResolver::new(None) }
+    }
+
+    pub fn with_tor(mut self, via_tor: bool, tor_socks_proxy: Option<String>) -> Self {
+        self.via_tor = via_tor;
+        self.tor.set(tor_socks_proxy);
+        self
     }
 
     pub fn open(data_dir: impl Into<PathBuf>, endpoints: SiwaEndpointConfig) -> Self {
@@ -751,95 +763,92 @@ impl SiwaIdentityManager {
         Ok(entries)
     }
 
-    /// **Step 1b**: Pairs a local SIWA agent identity with the user's Regents
-    /// account using a one-time pairing code (`POST /api/agents/v1/pair`).
-    ///
-    /// Enforces `SecurityProfile::PrivateCloud` (8C) and active agent status.
-    pub async fn pair_with_regents(
-        &self,
-        agent_id: Uuid,
-        pairing_code: &str,
-        profile: SecurityProfile,
-    ) -> Result<SiwaAgentRecord, SiwaError> {
+    fn active_agent(&self, id: Uuid, profile: SecurityProfile) -> Result<SiwaAgentRecord, SiwaError> {
         enforce_network_profile(profile)?;
-        let clean_code = pairing_code.trim();
-        if clean_code.is_empty() {
-            return Err(SiwaError::ActionRefused {
-                code: "invalid_pairing_code".into(),
-                reason: "Pairing code cannot be empty.".into(),
-            });
+        let agent = self.get_identity(id)?;
+        match agent.status {
+            SiwaAgentStatus::Active => Ok(agent),
+            SiwaAgentStatus::Paused => Err(SiwaError::ActionRefused { code: "agent_paused".into(), reason: "Select an active agent.".into() }),
+            SiwaAgentStatus::Revoked => Err(SiwaError::ActionRefused { code: "agent_revoked".into(), reason: "Select an active agent.".into() }),
         }
+    }
 
-        let agent = self.get_identity(agent_id)?;
-        if agent.status != SiwaAgentStatus::Active {
-            let code = match agent.status {
-                SiwaAgentStatus::Paused => "agent_paused",
-                SiwaAgentStatus::Revoked => "agent_revoked",
-                SiwaAgentStatus::Active => unreachable!(),
-            };
-            return Err(SiwaError::ActionRefused {
-                code: code.into(),
-                reason: "Only an active agent identity can be paired.".into(),
-            });
+    /// Only the owner enters a one-time code. Confirm the same pairing with a passive read.
+    pub async fn pair_with_regents(&self, agent_id: Uuid, pairing_code: &str, profile: SecurityProfile) -> Result<SiwaAgentRecord, SiwaError> {
+        let agent = self.active_agent(agent_id, profile)?;
+        let code = pairing_code.trim();
+        if code.is_empty() || code.len() > 128 || code.starts_with("kfp_") {
+            return Err(SiwaError::ActionRefused { code: "invalid_pairing_code".into(), reason: "Use a one-time code from Pair New Agent on Regents.".into() });
         }
+        let body = json!({"code": code, "name": agent.name, "harness": "other"}).to_string();
+        let data = self.owner_request(&agent, SiwaServiceAction::RegentsPairWithCode, Some(body.as_bytes())).await?;
+        let id = pairing_id(&data)?;
+        if !same_wallet(&data, &agent) || data["harness"] != "other" { return Err(unconfirmed()); }
+        Ok(self.check_pairing(&agent, Some(id)).await?.0)
+    }
 
-        let action = SiwaServiceAction::RegentsPairWithCode;
-        let body = serde_json::to_vec(&json!({
-            "code": clean_code,
-            "name": agent.name,
-        }))
-        .map_err(|e| SiwaError::Protocol("regents".into(), e.to_string()))?;
+    pub(crate) async fn regents_status(&self, id: Uuid, profile: SecurityProfile) -> Result<(SiwaAgentRecord, &'static str), SiwaError> {
+        self.check_pairing(&self.active_agent(id, profile)?, None).await
+    }
 
-        let (status, payload) = self
-            .send_signed_service_request(&agent, action, Some(&body))
-            .await?;
-
-        let now = Utc::now();
-        let authority = extract_authority(&self.endpoints.regents_url)?;
-        if !(200..300).contains(&status) {
-            let code = payload.get("code").or_else(|| payload.pointer("/error/code")).and_then(Value::as_str).map(String::from);
-            self.record_audit(now, &agent, None, GrantCaller::NativeChat, action, authority, "upstream_refused", code, Some(status), format!("Regents rejected pairing with HTTP {status}"));
-            return Err(SiwaError::Protocol(
-                "regents".into(),
-                format!("pairing failed with HTTP {status}: {payload}"),
-            ));
+    async fn check_pairing(&self, agent: &SiwaAgentRecord, expected: Option<Uuid>) -> Result<(SiwaAgentRecord, &'static str), SiwaError> {
+        let data = self.owner_request(agent, SiwaServiceAction::RegentsWhoAmI, None).await?;
+        if data["authenticated"] != true || data["audience"] != DEFAULT_SIWA_AUDIENCE || !same_wallet(&data["agent"], agent) {
+            return Err(unconfirmed());
         }
-
-        let account_handle = payload
-            .pointer("/data/account")
-            .or_else(|| payload.pointer("/data/person"))
-            .or_else(|| payload.get("account"))
-            .and_then(Value::as_str)
-            .map(String::from);
-        let agent_name = payload
-            .pointer("/data/name")
-            .or_else(|| payload.get("name"))
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| Some(agent.name.clone()));
-
-        let pairing = SiwaPairingRecord {
-            audience: DEFAULT_SIWA_AUDIENCE.into(),
-            service_origin: normalize_origin(&self.endpoints.regents_url),
-            pairing_label: "Paired with a Regents account".into(),
-            agent_name,
-            account_handle,
-            paired_at: now,
+        let status = match data["status"].as_str() {
+            Some("paired") => "Paired",
+            Some("person_not_here") => "Sign in on Regents",
+            Some("not_paired") if data.get("pairing") == Some(&Value::Null) => "Not paired",
+            _ => return Err(unconfirmed()),
         };
+        let origin = normalize_origin(&self.endpoints.regents_url);
+        let pairing = if data["pairing"].is_null() {
+            if expected.is_some() || status != "Not paired" { return Err(unconfirmed()); }
+            None
+        } else {
+            let id = pairing_id(&data["pairing"])?;
+            if expected.is_some_and(|value| id != value || status != "Paired") { return Err(unconfirmed()); }
+            let paired_at = data["pairing"]["paired_at"].as_str().and_then(|s| s.parse::<DateTime<Utc>>().ok()).ok_or_else(unconfirmed)?;
+            Some(SiwaPairingRecord {
+                audience: DEFAULT_SIWA_AUDIENCE.into(), service_origin: origin.clone(),
+                pairing_label: "Paired with a Regents account".into(), agent_name: Some(agent.name.clone()), account_handle: None, paired_at,
+            })
+        };
+        self.mutate_state(|state| {
+            let stored = state.agent_mut(agent.agent_id)?;
+            if stored.status != SiwaAgentStatus::Active || stored.address != agent.address { return Err(unconfirmed()); }
+            stored.pairings.retain(|p| p.audience != DEFAULT_SIWA_AUDIENCE || p.service_origin != origin);
+            stored.pairings.extend(pairing);
+            stored.updated_at = Utc::now();
+            Ok((stored.clone(), status))
+        })
+    }
 
-        let updated = self.mutate_state(|state| {
-            let stored = state.agent_mut(agent_id)?;
-            stored
-                .pairings
-                .retain(|p| p.audience != pairing.audience || p.service_origin != pairing.service_origin);
-            stored.pairings.push(pairing);
-            stored.updated_at = now;
-            Ok(stored.clone())
-        })?;
-
-        self.record_audit(now, &updated, None, GrantCaller::NativeChat, action, authority, "allowed", None, Some(status), "Paired with a Regents account via one-time code".into());
-
-        Ok(updated)
+    async fn owner_request(&self, agent: &SiwaAgentRecord, action: SiwaServiceAction, body: Option<&[u8]>) -> Result<Value, SiwaError> {
+        let (status, mut payload, retry_msg) = self.send_signed_service_request(agent, action, body).await?;
+        let ok = status == if body.is_some() { 201 } else { 200 };
+        let code = match payload.pointer("/error/code").and_then(Value::as_str) {
+            Some(c @ ("pairing_failed" | "already_paired_other_person" | "agent_limit" | "invalid_name")) => c,
+            _ if status == 429 => "rate_limited",
+            _ => "unconfirmed",
+        };
+        self.record_audit(
+            Utc::now(), agent, None, GrantCaller::NativeChat, action, extract_authority(&self.endpoints.regents_url)?,
+            if ok { "allowed" } else { "upstream_refused" }, (!ok).then(|| code.to_owned()), Some(status), format!("{} (HTTP {status})", action.summary()),
+        );
+        if !ok {
+            let reason = match code {
+                "pairing_failed" => "Check the code or get a new one from Pair New Agent on Regents.".into(),
+                "already_paired_other_person" => "This agent belongs to another account. Choose a different agent.".into(),
+                "agent_limit" => "This account has reached its agent limit. Manage agents on Regents.".into(),
+                "invalid_name" => "Choose an agent with a valid name of up to 80 characters.".into(),
+                "rate_limited" => retry_msg.unwrap_or_else(|| "Too many requests. Wait before checking status again.".into()),
+                _ => return Err(unconfirmed()),
+            };
+            return Err(SiwaError::ActionRefused { code: code.into(), reason });
+        }
+        Ok(payload["data"].take())
     }
 
     /// **Step 2**: Executes a typed [`SiwaServiceAction`] under a Cloak
@@ -906,7 +915,7 @@ impl SiwaIdentityManager {
         // 3. Construct, RFC 9421 sign, and send the exact typed HTTP request.
         // Always record an audit entry even if transport fails/times out so the
         // reserved call slot is never invisible in the audit log.
-        let (status, response_body) = match self
+        let (status, response_body, _) = match self
             .send_signed_service_request(&agent, action, body_bytes.as_deref())
             .await
         {
@@ -942,11 +951,12 @@ impl SiwaIdentityManager {
     }
 
     fn build_http_client(&self) -> Result<Client, SiwaError> {
-        Client::builder()
-            .redirect(redirect::Policy::none())
-            .timeout(Duration::from_secs(MAX_HTTP_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| SiwaError::Network("http".into(), e.to_string()))
+        self.tor.build_http_client(
+            self.via_tor, Duration::from_secs(MAX_HTTP_TIMEOUT_SECS), None,
+            "Start Tor before pairing or checking agent status on Regents, or turn off Tor for cloud connections.",
+            |reason| SiwaError::ActionRefused { code: "tor_required".into(), reason },
+            |e| SiwaError::Network("http".into(), e),
+        )
     }
 
     async fn ensure_receipt(
@@ -1045,7 +1055,7 @@ impl SiwaIdentityManager {
         agent: &SiwaAgentRecord,
         action: SiwaServiceAction,
         body: Option<&[u8]>,
-    ) -> Result<(u16, Value), SiwaError> {
+    ) -> Result<(u16, Value, Option<String>), SiwaError> {
         validate_endpoint(&self.endpoints.regents_url, self.endpoints.allow_loopback_http)?;
         let receipt = self
             .ensure_receipt(agent, action.service_audience())
@@ -1087,14 +1097,19 @@ impl SiwaIdentityManager {
             .await
             .map_err(|e| SiwaError::Network(url.clone(), e.to_string()))?;
         let status = res.status().as_u16();
+        let retry_msg = (status == 429).then(|| crate::regents_work::rate_limit_message(res.headers(), "checking status again"));
         let text = res
             .text()
             .await
             .map_err(|e| SiwaError::Protocol(url.clone(), e.to_string()))?;
         let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
-        Ok((status, parsed))
+        Ok((status, parsed, retry_msg))
     }
 }
+
+fn unconfirmed() -> SiwaError { SiwaError::Protocol("regents".into(), "Pairing unconfirmed. Check status before trying again.".into()) }
+fn pairing_id(value: &Value) -> Result<Uuid, SiwaError> { value["id"].as_str().and_then(|id| id.parse().ok()).ok_or_else(unconfirmed) }
+fn same_wallet(value: &Value, agent: &SiwaAgentRecord) -> bool { value["wallet"].as_str().is_some_and(|addr| addr.eq_ignore_ascii_case(&agent.address)) }
 
 /// Enforces Cloak's privacy-profile network boundary for SIWA identity traffic (8C).
 pub fn enforce_network_profile(profile: SecurityProfile) -> Result<(), SiwaError> {
@@ -1355,6 +1370,7 @@ mod tests {
         #[derive(Clone, Default)]
         struct MockState {
             pair_hits: Arc<AtomicUsize>,
+            status_hits: Arc<AtomicUsize>,
             me_hits: Arc<AtomicUsize>,
             publish_hits: Arc<AtomicUsize>,
             expected_addr: Arc<std::sync::Mutex<String>>,
@@ -1410,18 +1426,25 @@ mod tests {
             );
             assert!(headers.contains_key("x-siwa-signature"));
             assert!(headers.contains_key("content-digest"));
-            assert_eq!(body["code"].as_str(), Some("PAIR-1234"));
+            if body != json!({"name": "Project Assistant", "code": "PAIR-1234", "harness": "other"}) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "pairing_failed"}})));
+            }
             st.pair_hits.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "code": "agent_paired",
-                    "data": {
-                        "account": "@sean",
-                        "name": body["name"],
-                    }
-                })),
-            )
+            (StatusCode::CREATED, Json(json!({"data": {
+                "id": "594331ba-fe33-4b67-9ae8-26f9fc280363", "name": body["name"], "harness": "other",
+                "wallet": st.expected_addr.lock().unwrap().clone(), "paired_at": "2026-01-01T00:00:00Z"
+            }})))
+        }
+
+        async fn handle_whoami(State(st): State<MockState>, headers: HeaderMap) -> Json<Value> {
+            assert!(headers.contains_key("x-siwa-signature"));
+            let count = st.status_hits.fetch_add(1, Ordering::SeqCst);
+            let status = match count { 0 => "paired", 1 => "person_not_here", _ => "not_paired" };
+            let pairing = (count < 2).then(|| json!({"id": "594331ba-fe33-4b67-9ae8-26f9fc280363", "paired_at": "2026-01-01T00:00:00Z"}));
+            Json(json!({"data": {
+                "authenticated": true, "audience": "regents", "status": status, "pairing": pairing,
+                "agent": {"wallet": st.expected_addr.lock().unwrap().clone()}
+            }}))
         }
 
         async fn handle_me(
@@ -1460,6 +1483,7 @@ mod tests {
             .route("/api/shared/siwa/wallet/nonce", post(handle_nonce))
             .route("/api/shared/siwa/wallet/verify", post(handle_verify))
             .route("/api/agents/v1/pair", post(handle_pair))
+            .route("/api/agents/v1/whoami", get(handle_whoami))
             .route("/api/agents/v1/me", get(handle_me))
             .route("/api/agents/v1/proposals", post(handle_publish))
             .with_state(mock.clone());
@@ -1504,7 +1528,10 @@ mod tests {
         assert_eq!(mock.pair_hits.load(Ordering::SeqCst), 1);
         assert_eq!(paired.pairings.len(), 1);
         assert_eq!(paired.pairings[0].pairing_label, "Paired with a Regents account");
-        assert_eq!(paired.pairings[0].account_handle.as_deref(), Some("@sean"));
+        assert_eq!(mock.status_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.me_hits.load(Ordering::SeqCst), 0);
+        assert!(mgr.list_grants(None).unwrap().is_empty());
+        assert!(!std::fs::read_to_string(mgr.state_path()).unwrap().contains("PAIR-1234"));
 
         // Step 2: Create a scoped grant allowing ONLY RegentsCheckIn for one specific local caller
         let caller_app_id = Uuid::new_v4();
@@ -1573,6 +1600,15 @@ mod tests {
             SiwaError::ActionRefused { ref code, .. } if code == "caller_mismatch"
         ));
 
+        let (pending, status) = mgr.regents_status(agent.agent_id, SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!(status, "Sign in on Regents");
+        assert_eq!(pending.pairings.len(), 1);
+        let (unpaired, status) = mgr.regents_status(agent.agent_id, SecurityProfile::PrivateCloud).await.unwrap();
+        assert_eq!(status, "Not paired");
+        assert!(unpaired.pairings.is_empty());
+        assert_eq!(mock.me_hits.load(Ordering::SeqCst), 1);
+        assert!(!std::fs::read_to_string(mgr.audit_path()).unwrap().contains("PAIR-1234"));
+
         // Pausing the agent stops further local signing immediately!
         mgr.pause_identity(agent.agent_id).unwrap();
         let err_paused = mgr
@@ -1594,11 +1630,13 @@ mod tests {
 
         // Audit log captured pair + allow + all 3 refusals without leaking private key
         let audit = mgr.read_audit_log(20).unwrap();
-        assert_eq!(audit.len(), 5);
+        assert_eq!(audit.len(), 8);
         assert_eq!(audit[0].refusal_code.as_deref(), Some("agent_paused"));
-        assert_eq!(audit[1].refusal_code.as_deref(), Some("caller_mismatch"));
-        assert_eq!(audit[2].refusal_code.as_deref(), Some("action_not_permitted"));
-        assert_eq!(audit[3].decision, "allowed");
+        assert_eq!(audit[1].action, "regents_whoami");
+        assert_eq!(audit[2].action, "regents_whoami");
+        assert_eq!(audit[3].refusal_code.as_deref(), Some("caller_mismatch"));
+        assert_eq!(audit[4].refusal_code.as_deref(), Some("action_not_permitted"));
+        assert_eq!(audit[5].decision, "allowed");
 
         // Pausing the agent also purges cached SIWA receipts from persisted state.
         let state_after_pause = mgr.load_state().unwrap();

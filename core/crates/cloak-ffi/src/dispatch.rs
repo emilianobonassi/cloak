@@ -138,6 +138,12 @@ fn opengradient_cli_auth_task() -> &'static Mutex<Option<tokio::task::JoinHandle
     T.get_or_init(|| Mutex::new(None))
 }
 fn default_true() -> bool { true }
+fn effective_regents_policy(profile: SecurityProfile, offline: bool) -> (SecurityProfile, bool) {
+    let policy = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let eff_offline = offline || (policy.synced && (policy.offline_session_enforced || policy.security_profile != SecurityProfile::PrivateCloud));
+    let eff_profile = if policy.synced && policy.security_profile != SecurityProfile::PrivateCloud { policy.security_profile } else { profile };
+    (eff_profile, eff_offline)
+}
 fn default_host_ram_bytes(override_bytes: Option<u64>) -> u64 {
     override_bytes.unwrap_or_else(|| detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824))
 }
@@ -154,6 +160,17 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "providers" | "prime" | "catalog" | "openrouter" | "grants" => dispatch_providers(op, params),
         "opengradient" => dispatch_opengradient(op, params),
         "taskmarket" => dispatch_taskmarket(op, params),
+        "regents_agent" if op == "regents_agent.run" => {
+            let p = ffi_params!(params; data_dir: PathBuf, security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::regents_work::AgentRequest);
+            let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            val(ffi_runtime().block_on(cloak_core::regents_work::agent(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request, &p.data_dir)).map_err(|e| FfiError::failed("regents_agent", e))?)
+        }
+        "regents_work" if op == "regents_work.run" => {
+            let p = ffi_params!(params; data_dir: PathBuf, security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::regents_work::Request);
+            if let Some(reply) = p.request.cancel_if_cancel() { return val(reply); }
+            let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
+            val(ffi_runtime().block_on(cloak_core::regents_work::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request, &p.data_dir)).map_err(|e| FfiError::failed("regents_work", e))?)
+        }
         "orbio" => dispatch_orbio(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }

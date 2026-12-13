@@ -187,7 +187,7 @@ pub fn capabilities_json() -> Value {
         },
         "grantableScopes": ["read_library_files", "read_ai_profile", "read_memory", "read_projects", "write_drafts"],
         "hardBlockedScopes": ["read_financial_info", "external_publication"],
-        "mcpTools": ["cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects", "cloak_write_draft", "cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_stage_and_check", "cloak_tm_propose_action", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_reconcile_op", "cloak_tm_search_playbooks", "cloak_tm_record_dead_end", "cloak_tm_notify_match"]
+        "mcpTools": ["cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects", "cloak_write_draft", "cloak_regents_describe", "cloak_regents_prepare", "cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_stage_and_check", "cloak_tm_propose_action", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_reconcile_op", "cloak_tm_search_playbooks", "cloak_tm_record_dead_end", "cloak_tm_notify_match"]
     })
 }
 
@@ -328,7 +328,8 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Err(e) => Err(e),
                     }
                 }
-                "cloak_models_matrix" | "cloak_models_adopt_scan" | "cloak_sessions_import_scrub"
+                "cloak_regents_describe" | "cloak_regents_prepare"
+                | "cloak_models_matrix" | "cloak_models_adopt_scan" | "cloak_sessions_import_scrub"
                 | "cloak_kv_cache_inspect" | "cloak_lora_plan_or_propose"
                 | "cloak_speculative_check" | "cloak_routines_manage" => {
                     let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());

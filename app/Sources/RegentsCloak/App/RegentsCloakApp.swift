@@ -49,6 +49,7 @@ struct RegentsCloakApp: App {
                         Button("Private Funds Wallet") { app.showShieldedWallet() }.keyboardShortcut("5", modifiers: [.command, .option])
                     }
                     Button("Local Work") { app.showLocalWork() }.keyboardShortcut("6", modifiers: [.command, .option])
+                    Button("Regents") { app.showMain(sphere: .regents) }.keyboardShortcut("7", modifiers: [.command, .option])
                     Divider()
                     Button("Back") {
                         if app.mainSelection.followReturnLink() != nil { return }

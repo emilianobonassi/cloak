@@ -67,6 +67,7 @@ pub mod provider_catalog;
 pub mod provider_registry;
 pub mod rag;
 pub mod regents_account;
+pub mod regents_work;
 pub mod remote_mcp;
 pub mod library_archive;
 pub mod scrub_engine;

@@ -8,6 +8,7 @@ public enum CloakSphere: String, CaseIterable, Identifiable, Sendable {
     case connectedApps
     case privateFunds
     case localWork
+    case regents
 
     public var id: Self { self }
 
@@ -20,6 +21,7 @@ public enum CloakSphere: String, CaseIterable, Identifiable, Sendable {
         case .connectedApps: "Apps"
         case .privateFunds: "Private"
         case .localWork: "Work"
+        case .regents: "Regents"
         }
     }
 
@@ -32,6 +34,7 @@ public enum CloakSphere: String, CaseIterable, Identifiable, Sendable {
         case .connectedApps: "Connected Apps"
         case .privateFunds: "Private Funds Wallet"
         case .localWork: "Local Work"
+        case .regents: "Regents"
         }
     }
 
@@ -43,10 +46,11 @@ public enum CloakSphere: String, CaseIterable, Identifiable, Sendable {
         case .connectedApps: "cable.connector"
         case .privateFunds: "lock.shield"
         case .localWork: "briefcase"
+        case .regents: "crown"
         }
     }
 
-    /// 1-based index for ⌘⌥1…⌘⌥6 navigation shortcuts.
+    /// 1-based index for ⌘⌥1…⌘⌥7 navigation shortcuts.
     public var shortcutDigit: Int {
         switch self {
         case .chat: 1
@@ -55,6 +59,7 @@ public enum CloakSphere: String, CaseIterable, Identifiable, Sendable {
         case .connectedApps: 4
         case .privateFunds: 5
         case .localWork: 6
+        case .regents: 7
         }
     }
 }

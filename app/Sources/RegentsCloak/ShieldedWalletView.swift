@@ -18,7 +18,7 @@ struct ShieldedWalletView: View {
                     HStack(spacing: 12) {
                         Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280)
                         Spacer()
-                        NetworkTrafficSigil()
+                        RegentsAgentsButton(); NetworkTrafficSigil()
                     }.padding(.horizontal, 16).padding(.vertical, 8).background(.bar)
                     Divider()
                     if rail == .zcash { ZcashWalletView() } else { WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt).id(ShieldedWallet.shared.visit) }

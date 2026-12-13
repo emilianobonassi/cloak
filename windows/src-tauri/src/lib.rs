@@ -2888,6 +2888,42 @@ fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig) -> Vec<(S
     }
     corpus
 }
+fn regents_ctx(rt: &CloakRuntime) -> (SecurityProfile, bool, bool, Option<String>) {
+    let cfg = rt.door_state.config();
+    (cfg.security_profile(), cfg.offline_session_enforced, cfg.firewall_snapshot.token_tor, rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")))
+}
+#[tauri::command]
+async fn regents_agent(request: cloak_core::regents_work::AgentRequest, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<cloak_core::regents_work::Reply, String> {
+    if window.label() != "main" { return Err("Open Agents in the main window.".into()); }
+    let (profile, offline, via_tor, tor) = regents_ctx(&runtime);
+    cloak_core::regents_work::agent(profile, offline, via_tor, tor.as_deref(), request, &runtime.data_dir).await
+}
+#[tauri::command]
+async fn regents_work(request: cloak_core::regents_work::Request, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<cloak_core::regents_work::Reply, String> {
+    if window.label() != "main" { return Err("Open Regents in the main window.".into()); }
+    if let Some(reply) = request.cancel_if_cancel() { return Ok(reply); }
+    let (profile, offline, via_tor, tor) = regents_ctx(&runtime);
+    cloak_core::regents_work::run(profile, offline, via_tor, tor.as_deref(), request, &runtime.data_dir).await
+}
+// Snapshot only. The full companion status call can start the helper and load pairing data.
+#[tauri::command]
+async fn regents_companion(window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<&'static str, String> {
+    if window.label() != "main" { return Err("Open Regents in the main window.".into()); }
+    if cloak_door::locate_handoff_sidecar().is_none() { return Ok("unavailable"); }
+    Ok(match runtime.phone_companion.run_if_running(json!({"command": "status"})).await {
+        Some(status) if status["name"].is_string() => "paired",
+        Some(_) => "unpaired",
+        None => "idle",
+    })
+}
+#[tauri::command]
+fn open_regents_url(url: String, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), String> {
+    let cfg = runtime.door_state.config();
+    if window.label() != "main" || cfg.security_profile() != SecurityProfile::PrivateCloud || cfg.offline_session_enforced || !cloak_core::regents_work::valid_url(&url) {
+        return Err("This link is unavailable in the current session.".into());
+    }
+    window.opener().open_url(url, None::<&str>).map_err(|_| "Could not open the browser. Check your default browser and try again.".into())
+}
 #[tauri::command]
 async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     run_taskmarket_action_with_app(&runtime, Some(&app), &action, params).await
@@ -4269,7 +4305,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, taskmarket_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, taskmarket_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

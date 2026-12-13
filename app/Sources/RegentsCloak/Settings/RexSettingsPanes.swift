@@ -395,7 +395,7 @@ struct ShortcutsPane: View {
             }
             Section("App & Chat Shortcuts") {
                 shortcutRow("New Private Chat", keys: "⌘N"); shortcutRow("Switch Chat Mode (Local / NEAR / Cloud / Anon)", keys: "⌘1–4")
-                shortcutRow("Switch Workspaces (Chat → Work)", keys: "⌘⌥1–6"); shortcutRow("Toggle Chat Sidebar", keys: "⌘⌥S")
+                shortcutRow("Switch Workspaces (Chat → Regents)", keys: "⌘⌥1–7"); shortcutRow("Toggle Chat Sidebar", keys: "⌘⌥S")
                 shortcutRow("Pop Out / Dock Conversation", keys: "⌘⇧P"); shortcutRow("Voice Dictation", keys: "⌘⇧D")
                 shortcutRow("Back / Forward", keys: "⌘[ / ⌘]"); shortcutRow("Open Settings", keys: "⌘,")
             }
