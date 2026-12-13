@@ -273,6 +273,24 @@ pub struct ResolvedEnsRecord {
     pub ccip_used: bool,
 }
 
+pub fn validate_resolvable_ens_name(name: &str) -> Result<B256, Failure> {
+    let trimmed = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        return Err(Failure::invalid_request("Enter a full ENS name (e.g. name.eth).", "ens name"));
+    }
+    if labels.iter().any(|l| l.starts_with('-') || l.ends_with('-')) {
+        return Err(Failure::invalid_request("ENS labels cannot start or end with a hyphen.", "ens label"));
+    }
+    ens_namehash(&trimmed)
+}
+
+fn is_forbidden_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || is_cgnat
+}
+
 pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
     let url = Url::parse(raw).map_err(|_| Failure::rejected("CCIP-Read gateway URL is malformed.", "ens ccip_url_invalid"))?;
     Failure::reject_any(&[
@@ -287,8 +305,11 @@ pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
     )?;
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         let forbidden = match ip {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast(),
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unique_local() || v6.is_unicast_link_local(),
+            IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unique_local() || v6.is_unicast_link_local()
+                    || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
+            }
         };
         Failure::reject_if(forbidden, "CCIP-Read gateway IP literal targets a private/loopback address.", "ens ccip_ssrf_ip")?;
     }
@@ -300,11 +321,17 @@ pub async fn resolve_ens_over_tor(
     name: &str,
     ens_registry_override: Option<Address>,
 ) -> Result<ResolvedEnsRecord, Failure> {
-    let node = ens_namehash(name)?;
+    let normalized = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let node = validate_resolvable_ens_name(&normalized)?;
     let at = BlockId::latest();
     let resolver = rpc.read_required(ens_registry_override.unwrap_or(ENS_REGISTRY_ADDRESS), IENSRegistry::resolverCall { node }, at).await?;
     if resolver == Address::ZERO {
-        return Err(Failure::rejected("No ENS resolver is configured for that name.", "ens no_resolver"));
+        let msg = if normalized.ends_with(".base.eth") || normalized.split('.').count() >= 3 {
+            "No direct ENS resolver is configured for this subdomain (ENSIP-10 wildcard / Basenames are not supported yet — paste the checksummed 0x address)."
+        } else {
+            "No ENS resolver is configured for that name."
+        };
+        return Err(Failure::rejected(msg, "ens no_resolver"));
     }
     let mut ccip_used = false;
     let resolved_addr = call_with_ccip_tor(rpc, resolver, Bytes::from(IENSPublicResolver::addrCall { node }.abi_encode()), at, &mut ccip_used)
@@ -316,7 +343,7 @@ pub async fn resolve_ens_over_tor(
         .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if let Some(ref uri) = stealth_meta_address { let _ = StealthMetaAddress::parse_uri(uri)?; }
     Ok(ResolvedEnsRecord {
-        schema_version: "cloak-wallet/v1".to_owned(), name: name.trim().to_ascii_lowercase(),
+        schema_version: "cloak-wallet/v1".to_owned(), name: normalized,
         namehash: format!("{node:#x}"), resolver: resolver.to_checksum(None),
         address: resolved_addr, stealth_meta_address, routed_via_isolated_tor: crate::http::has_active_proxy(), ccip_used,
     })
@@ -326,7 +353,10 @@ async fn call_with_ccip_tor(rpc: &QuorumRpc, resolver: Address, calldata: Bytes,
     match rpc.primary().call(TransactionRequest::default().to(resolver).input(calldata.into())).block(at).await {
         Ok(out) => Ok(Some(out)),
         Err(err) => {
-            let Some(revert) = err.as_error_resp().and_then(|r| r.as_revert_data()) else { return Ok(None); };
+            let Some(resp) = err.as_error_resp() else {
+                return Err(Failure::network("ens rpc"));
+            };
+            let Some(revert) = resp.as_revert_data() else { return Ok(None); };
             let Ok(lookup) = OffchainLookup::abi_decode(&revert) else { return Ok(None); };
             if lookup.sender != resolver {
                 return Err(Failure::rejected("ERC-3668 OffchainLookup sender did not match the resolver contract.", "ens ccip_sender_mismatch"));

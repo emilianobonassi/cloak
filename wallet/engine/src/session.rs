@@ -14,6 +14,7 @@ use alloy::{
     providers::Provider,
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
+    transports::http::reqwest::Url,
 };
 use kohaku_railgun::{
     caip::AssetId,
@@ -165,15 +166,20 @@ impl Session {
             Op::PrivacyPoolsPhase2Plan => parse_do!(pp_p2::Phase2HandoffPlanRequest, |r| pp_p2::build_phase2_handoff_plan(&r).map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))),
             Op::PrivacyPoolsState => Ok(Reply::PrivacyPoolsLiveState(Box::new(self.wallet()?.privacy_pools_state()))),
             Op::PrivacyPoolsPrewarm => parse_do!(wallet pp_live::PrivacyPoolsPrewarmRequest, |w, r| w.pp_live_mut()?.prewarm(r.circuits.as_deref(), report).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))),
-            Op::PrivacyPoolsSync => self.wallet()?.privacy_pools_sync().await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s))),
+            Op::PrivacyPoolsSync => {
+                let req = serde_json::from_str::<pp_live::PrivacyPoolsSyncRequest>(line).unwrap_or_default();
+                self.wallet()?
+                    .privacy_pools_sync(req.rescan_notes)
+                    .await
+                    .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
+            }
             Op::PrivacyPoolsPrepare => parse_do!(wallet pp_live::PrivacyPoolsPrepareRequest, |w, r| {
                 let (signer, rpc) = (w.sender()?, w.rpc.clone());
                 w.pp_live_mut()?.prepare(&r, &signer, &rpc).await.map(|p| Reply::PrivacyPoolsPreparedPlan(Box::new(p)))
             }),
             Op::PrivacyPoolsExecute => parse_do!(wallet pp_live::PrivacyPoolsExecuteRequest, |w, r| w.privacy_pools_execute(&r, report).await.map(|res| Reply::PrivacyPoolsExecuted(Box::new(res)))),
             Op::PrivacyPoolsReconcile => parse_do!(wallet pp_live::PrivacyPoolsReconcileRequest, |w, r| {
-                let signer = w.sender()?;
-                w.pp_live_mut()?.reconcile(r.op_id.as_deref(), &signer).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
+                w.privacy_pools_reconcile(r.op_id.as_deref()).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
             }),
             Op::PqFramesCapabilities => parse_do!(frames_account::PqFramesCapabilitiesRequest, |r| Ok(Reply::PqFramesCapabilities(frames_account::capabilities_reply(r.chain_id)))),
             Op::PqFramesPlanPreview => parse_do!(frames_account::PqFramesPlanPreviewRequest, |r| frames_account::build_dev_plan_preview(&r).map(|p| Reply::PqFramesPlanPreview(Box::new(p)))),
@@ -2619,7 +2625,19 @@ impl Wallet {
             }
             None => None,
         };
-        crate::stealth::resolve_ens_over_tor(&self.rpc, &req.name, registry_override).await
+        if !self.network.is_test() && !crate::http::has_active_proxy() {
+            return Err(Failure::rejected(
+                "ENS lookup requires an active Tor proxy on live networks.",
+                "ens tor_required",
+            ));
+        }
+        if matches!(self.network, Network::Ethereum | Network::Sepolia | Network::Test(_)) {
+            return crate::stealth::resolve_ens_over_tor(&self.rpc, &req.name, registry_override).await;
+        }
+        let mainnet_url = Url::parse("https://ethereum-rpc.publicnode.com")
+            .map_err(|_| Failure::internal("ens mainnet url"))?;
+        let ens_rpc = QuorumRpc::new(&[mainnet_url])?;
+        crate::stealth::resolve_ens_over_tor(&ens_rpc, &req.name, registry_override).await
     }
 
     fn prepare_typed_intent(
@@ -3055,12 +3073,13 @@ impl Wallet {
         })
     }
 
-    async fn privacy_pools_sync(&mut self) -> Result<crate::privacy_pools_live::PrivacyPoolsLiveState, Failure> {
+    async fn privacy_pools_sync(&mut self, rescan_notes: bool) -> Result<crate::privacy_pools_live::PrivacyPoolsLiveState, Failure> {
         let signer = self.sender()?;
-        let mut live = self.pp_live_mut()?.sync(&signer).await?;
+        let mut live = self.pp_live_mut()?.sync_with_options(&signer, rescan_notes).await?;
         if live.synced_block > 0 {
             live.pool_stats = self.refresh_ppv2_stats(Some(live.synced_block), unix_now() as i64).await;
         }
+        self.sync_ephemeral_vaults_from_pp();
         Ok(live)
     }
 
@@ -3077,14 +3096,59 @@ impl Wallet {
         if let Some((rcpt, sym, amt)) = wd_info
             && let Some(v) = self.meta.ephemeral_vaults.iter_mut().find(|v| v.status == "allocated_unfunded" && v.ephemeral_address.eq_ignore_ascii_case(&rcpt))
         {
-            v.status = "funded".to_owned();
-            v.activation_status = Some("funded_ephemeral_only".to_owned());
-            v.token_symbol = sym;
-            v.funded_amount_decimal = amt;
-            v.funding_tx_hash = reply.tx_hash.clone();
-            let _ = self.persist_metadata_if_saved();
+            match reply.status.as_str() {
+                "confirmed_on_chain" => {
+                    v.status = "funded".to_owned();
+                    v.activation_status = Some("funded_ephemeral_only".to_owned());
+                    v.token_symbol = sym;
+                    v.funded_amount_decimal = amt;
+                    v.funding_tx_hash = reply.tx_hash.clone();
+                    let _ = self.persist_metadata_if_saved();
+                }
+                "in_flight_submitted" | "asp_screening_pending" => {
+                    v.status = "funding_in_flight".to_owned();
+                    v.activation_status = None;
+                    v.token_symbol = sym;
+                    v.funded_amount_decimal = amt;
+                    v.funding_tx_hash = reply.tx_hash.clone();
+                    let _ = self.persist_metadata_if_saved();
+                }
+                _ => {} // Reverted/failed withdrawal must keep ephemeral vault allocated_unfunded.
+            }
         }
         Ok(reply)
+    }
+    async fn privacy_pools_reconcile(
+        &mut self,
+        op_id: Option<&str>,
+    ) -> Result<crate::privacy_pools_live::PrivacyPoolsLiveState, Failure> {
+        let signer = self.sender()?;
+        let state = self.pp_live_mut()?.reconcile(op_id, &signer).await?;
+        self.sync_ephemeral_vaults_from_pp();
+        Ok(state)
+    }
+
+    fn sync_ephemeral_vaults_from_pp(&mut self) {
+        let Some(pp) = self.pp_live.as_ref() else { return; };
+        let mut changed = false;
+        for v in &mut self.meta.ephemeral_vaults {
+            if v.status != "funding_in_flight" || v.funding_tx_hash.is_empty() { continue; }
+            match pp.recovery_row_outcome_by_tx(&v.funding_tx_hash) {
+                Some("confirmed_on_chain") => {
+                    v.status = "funded".to_owned();
+                    v.activation_status = Some("funded_ephemeral_only".to_owned());
+                    changed = true;
+                }
+                Some("reverted_on_chain" | "dropped_on_chain" | "expired_not_spent") => {
+                    v.status = "allocated_unfunded".to_owned();
+                    v.activation_status = None;
+                    v.funding_tx_hash.clear();
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed { let _ = self.persist_metadata_if_saved(); }
     }
 }
 

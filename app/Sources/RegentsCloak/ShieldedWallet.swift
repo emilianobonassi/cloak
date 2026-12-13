@@ -34,7 +34,7 @@ enum ShieldedWalletNetwork: String, CaseIterable, Identifiable {
             "rail-squid.squids.live", "ppoi.fdi.network", "raw.githubusercontent.com", "api.cow.fi", "app.across.to",
             "api-v2.0xbow.io", "api-dev.0xbow.io",
             "relayer-v2-prod-149184580131.us-east1.run.app", "relayer-v2-staging-149184580131.us-east1.run.app",
-            "gateway.pinata.cloud",
+            "gateway.pinata.cloud", "ethereum-rpc.publicnode.com",
         ]
         return self == .testChain
             ? try .init(testChain: file, extraAllowedHosts: extraAllowedHosts)
@@ -606,8 +606,8 @@ final class ShieldedWallet {
             try await engine().privacyPoolsPrewarm { if self.sessionGeneration == gen { self.ppProgress = $0 } }
         }
     }
-    func syncPrivacyPools() async {
-        await runPrivacyPoolsTask(.sync) { _ in try await engine().privacyPoolsSync() }
+    func syncPrivacyPools(rescanNotes: Bool = false) async {
+        await runPrivacyPoolsTask(.sync) { _ in try await engine().privacyPoolsSync(rescanNotes: rescanNotes) }
     }
     func preparePrivacyPools(_ req: PrivacyPoolsPrepareRequest) async throws -> PrivacyPoolsPreparedPlan {
         guard online else { throw ShieldedWalletProblem.offline }
@@ -637,6 +637,7 @@ final class ShieldedWallet {
         guard online else { throw ShieldedWalletProblem.offline }
         return try await engine().resolveEns(name: name)
     }
+    func leanPcsStatus() async throws -> LeanPcsStatusResponse { try await engine().leanPcsStatus() }
     func runLeanPcsWhirClaim(numVariables: UInt8 = 15) async throws -> LeanPcsWhirResponse { try await engine().leanPcsProveWhirClaim(numVariables: numVariables) }
     func queryHardwareDevices(accountIndex: UInt32 = 0) async throws -> HardwareDevicesResponse {
         let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: false); defer { e.end() }

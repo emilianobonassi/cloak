@@ -230,6 +230,31 @@ final class BreakUIStore {
 
     fileprivate static func decodeZ<T: Decodable>(_ type: T.Type, _ dict: [String: Any]) -> T { try! JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict)) }
 
+    var privacyAuditReport: PrivacyAuditReport? = nil
+    var ephemeralVaults: [EphemeralVaultStatus]? = nil
+    var privacyPoolsState: PrivacyPoolsLiveState? {
+        guard mode != .off else { return nil }
+        let now = Int64(Date().timeIntervalSince1970), isW = mode == .worst || mode == .huge, empty = mode == .empty
+        let count = empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : (isW ? 5 : 2)))
+        let notes = (0..<count).map { i -> PrivacyPoolsNoteView in
+            let h = String(format: "0x%064x", 0x9f8e7d6c5b4a0000 + i)
+            let st: PrivacyPoolsNoteStatus = i == 1 ? .aspScreeningPending : (i == 2 ? .inFlight : .aspApprovedSpendable)
+            return PrivacyPoolsNoteView(
+                commitmentPrefix: "\(h.prefix(6))…\(h.suffix(6))", commitment: h, label: "\(10_000 + i)",
+                assetSymbol: i % 2 == 0 ? "USDC" : "ETH", amountDecimal: isW && i == 0 ? "12345678.901234" : "\(i + 1).50",
+                status: st, spendable: st == .aspApprovedSpendable, ragequitEligible: st != .inFlight,
+                depositTxHash: h, createdAtUnix: isW && i == 1 ? 1 : now - Int64(i * 3600))
+        }
+        let ops = (0..<(mode == .huge ? 1000 : (isW ? 3 : 0))).map { i in
+            PrivacyPoolsRecoveryRowView(opId: "op-\(i)", kind: .relayedWithdraw, status: i == 0 ? "outcome_unknown" : "in_flight", txHash: nil, createdAtUnix: i == 1 ? 0 : now - Int64(i * 300))
+        }
+        return PrivacyPoolsLiveState(
+            supportedOnChain: true, chainId: 8453, chainName: "Base", workerAvailable: true, workerHint: "Ready",
+            artifactsReady: !empty, cachedCircuits: empty ? [] : ["deposit"], missingCircuits: empty ? ["deposit"] : [],
+            syncedBlock: empty ? 0 : 21_480_999, lastVerifiedAspRoot: empty ? "" : "0x" + String(repeating: "a", count: 64),
+            verifierCodehashVerified: true, relayerProcessorVerified: !empty, perTxTorIsolated: true, routes: [], notes: notes,
+            inFlightOps: ops, spendableByAsset: empty ? [:] : ["USDC": isW ? "12345678.901234" : "100"], pendingByAsset: isW ? ["USDC": "9876543.210000"] : [:], aspLeafCount: empty ? 0 : (mode == .one ? 1 : 420))
+    }
     var zcashWallet: ZcashWallet? {
         syncCloudCache(); guard mode != .off else { return nil }; if let c = cachedZcash { return c }
         let w = ZcashWallet(breakUIFixture: true)

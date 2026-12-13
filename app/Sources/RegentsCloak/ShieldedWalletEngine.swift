@@ -164,8 +164,9 @@ final class ShieldedWalletEngine {
         let f: [(key: String, value: Data)] = try circuits.map { [("circuits", try ShieldedWalletJSON.value($0))] } ?? []
         return try decodeRPC(await request("privacyPoolsPrewarm", f, progress: Self.updates(progress)), PrivacyPoolsLiveState.decodeRPC)
     }
-    func privacyPoolsSync() async throws -> PrivacyPoolsLiveState {
-        try decodeRPC(await request("privacyPoolsSync"), PrivacyPoolsLiveState.decodeRPC)
+    func privacyPoolsSync(rescanNotes: Bool = false) async throws -> PrivacyPoolsLiveState {
+        let f: [(key: String, value: Data)] = rescanNotes ? [("rescanNotes", try ShieldedWalletJSON.value(true))] : []
+        return try decodeRPC(await request("privacyPoolsSync", f), PrivacyPoolsLiveState.decodeRPC)
     }
     func privacyPoolsPrepare(_ req: PrivacyPoolsPrepareRequest) async throws -> PrivacyPoolsPreparedPlan {
         try decodeRPC(await request("privacyPoolsPrepare", merging: try req.encodeRPC()), PrivacyPoolsPreparedPlan.decodeRPC)

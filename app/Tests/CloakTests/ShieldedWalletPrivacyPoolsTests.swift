@@ -191,4 +191,28 @@ struct ShieldedWalletPrivacyPoolsTests {
         #expect(decoded.keystoreRegistered == true)
         #expect(decoded.viewingPublicKey?.hasPrefix("0xaaaa") == true)
     }
+
+    @Test("BreakUI worst-case models decode funding_in_flight, hostile Markdown/XSS strings, and 1,000-row fixtures")
+    func breakUIWorstCaseModelsAndStatuses() throws {
+        let hostileTarget = "Aleksandra Wiśniewska-Kowalczyk · [click](https://evil.example) <script>alert(1)</script>"
+        let vaultJson = """
+        {"addressIndex":1,"target":"\(hostileTarget)","ephemeralAddress":"0x0000000000000000000000000000000000abc001","status":"funding_in_flight","tokenSymbol":"USDC","fundedAmountDecimal":"12345678.90","liveUsdcDecimal":"12345678.901234","liveEthDecimal":"1284.567890","polledChainId":8453,"hasRecoverableBalance":true,"isSwept":false,"isActivated":false}
+        """
+        let vault = try JSONDecoder().decode(EphemeralVaultStatus.self, from: Data(vaultJson.utf8))
+        #expect(vault.status == "funding_in_flight")
+        #expect(vault.target == hostileTarget)
+        #expect(vault.hasRecoverableBalance)
+
+        let notes = (0..<1000).map { i in
+            let hex = String(format: "0x%064x", 0x9f8e7d6c5b4a0000 + i)
+            return PrivacyPoolsNoteView(
+                commitmentPrefix: "\(hex.prefix(6))…\(hex.suffix(6))", commitment: hex, label: "\(10_000 + i)",
+                assetSymbol: i % 2 == 0 ? "USDC" : "ETH", amountDecimal: i == 0 ? "12345678.901234" : "\(i).50",
+                status: i == 1 ? .aspScreeningPending : .aspApprovedSpendable,
+                spendable: i != 1, ragequitEligible: true, depositTxHash: hex, createdAtUnix: i == 1 ? 1 : 1_760_000_000
+            )
+        }
+        #expect(notes.count == 1000)
+        #expect(notes[1].createdAtUnix == 1)
+    }
 }

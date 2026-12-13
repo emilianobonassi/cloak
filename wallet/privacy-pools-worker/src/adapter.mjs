@@ -443,19 +443,7 @@ async function createWitnessContext(volatileKeys, ownerAddress, action) {
   const makeNote = ({ tokenId, value, label, noteSecret, status, createdAtBlock, txHash, owner = ownerAddress, isOwned = true }) => {
     const noteAddressHash = ncs.computeNoteAddressHash(owner, noteSecret);
     const commitment = ncs.computeFullCommitment({ noteAddressHash, tokenId, value, label });
-    return {
-      noteAddressHash,
-      commitment,
-      value,
-      tokenId,
-      label,
-      noteSecret,
-      ownerAddress: owner,
-      metadata: METADATA_STANDARD,
-      status,
-      isOwned,
-      ...(createdAtBlock !== undefined ? { createdAtBlock, spentAtBlock: null, txHash } : {}),
-    };
+    return { noteAddressHash, commitment, value, tokenId, label, noteSecret, ownerAddress: owner, metadata: METADATA_STANDARD, status, isOwned, ...(createdAtBlock !== undefined ? { createdAtBlock, spentAtBlock: null, txHash } : {}) };
   };
   return { hashService, ncs, witnessSvc, keystoreLeaf, makeNote };
 }
@@ -548,24 +536,26 @@ async function computeAndCheckTreeRoot(merkle, rpc, contract, leavesHex, kind) {
   return [root, known];
 }
 
-export async function syncMerkleTrees({ aspBaseUrl, rpcUrl, chainId, entrypoint = null, poolVault, keystore, fromBlock = 0, toBlock = null, opId, brokerHttp }) {
-  const aspHttp = new BrokerHttpClient(brokerHttp, "pp_asp", opId);
+export async function syncMerkleTrees({ aspBaseUrl, rpcUrl, chainId, entrypoint = null, poolVault, keystore, fromBlock = 0, toBlock = null, rpcOnly = false, keystoreOnly = false, opId, brokerHttp }) {
   const rpc = new BrokerRpcInteractor(rpcUrl, brokerHttp, opId);
-  const base = aspBaseUrl.replace(/\/$/, "");
-  if (!entrypoint) throw new Error("entrypoint is required for Privacy Pools v2 event-snapshot tree sync");
-  const snapshot = await aspHttp.get(`${base}/${chainId}/public/event-snapshot/payload?entrypoint=${entrypoint}`);
-  if (!snapshot || typeof snapshot !== "object" || !Array.isArray(snapshot.leaves) || !Array.isArray(snapshot.keystoreLeaves)) {
-    throw new Error("ASP event-snapshot payload missing required leaves or keystoreLeaves arrays");
+  let stateLeavesHex = [], keystoreLeavesHex = [];
+  let snapshotBlock = BigInt(fromBlock) > 0n ? BigInt(fromBlock) - 1n : 0n;
+  if (!rpcOnly) {
+    const aspHttp = new BrokerHttpClient(brokerHttp, "pp_asp", opId);
+    const base = aspBaseUrl.replace(/\/$/, "");
+    if (!entrypoint) throw new Error("entrypoint is required for Privacy Pools v2 event-snapshot tree sync");
+    const snapshot = await aspHttp.get(`${base}/${chainId}/public/event-snapshot/payload?entrypoint=${entrypoint}`);
+    if (!snapshot || typeof snapshot !== "object" || !Array.isArray(snapshot.leaves) || !Array.isArray(snapshot.keystoreLeaves)) {
+      throw new Error("ASP event-snapshot payload missing required leaves or keystoreLeaves arrays");
+    }
+    stateLeavesHex = indexSnapshotLeaves(snapshot.leaves, "state");
+    keystoreLeavesHex = indexSnapshotLeaves(snapshot.keystoreLeaves, "keystore");
+    if (snapshot.snapshotBlockNumber != null) snapshotBlock = BigInt(snapshot.snapshotBlockNumber);
   }
-  const stateLeavesHex = indexSnapshotLeaves(snapshot.leaves, "state");
-  const keystoreLeavesHex = indexSnapshotLeaves(snapshot.keystoreLeaves, "keystore");
-  const snapshotBlock = snapshot.snapshotBlockNumber != null ? BigInt(snapshot.snapshotBlockNumber) : (BigInt(fromBlock) > 0n ? BigInt(fromBlock) - 1n : 0n);
   const endBlock = toBlock != null ? BigInt(toBlock) : BigInt(await rpc.getBlockNumber());
   if (endBlock > snapshotBlock) {
-    const [stateLogs, ksLogs] = await Promise.all([
-      fetchTypedLogsRange(rpc, poolVault, [LEAVES_INSERTED_TOPIC], snapshotBlock + 1n, endBlock),
-      fetchTypedLogsRange(rpc, keystore, [[LEAF_INSERTED_TOPIC, LEAF_UPDATED_TOPIC]], snapshotBlock + 1n, endBlock),
-    ]);
+    const stateLogs = keystoreOnly ? [] : await fetchTypedLogsRange(rpc, poolVault, [LEAVES_INSERTED_TOPIC], snapshotBlock + 1n, endBlock);
+    const ksLogs = await fetchTypedLogsRange(rpc, keystore, [[LEAF_INSERTED_TOPIC, LEAF_UPDATED_TOPIC]], snapshotBlock + 1n, endBlock);
     for (const log of stateLogs) {
       const decoded = decodeEventLog({ abi: POOL_VAULT_LEAVES_INSERTED_ABI, data: log.data, topics: log.topics });
       if (decoded.eventName !== "LeavesInserted") continue;
@@ -580,7 +570,7 @@ export async function syncMerkleTrees({ aspBaseUrl, rpcUrl, chainId, entrypoint 
     }
   }
   const merkle = new MerkleService({ hashService: await getPoseidonService() });
-  const [stateRoot, stateRootKnownOnChain] = await computeAndCheckTreeRoot(merkle, rpc, poolVault, stateLeavesHex, "state");
+  const [stateRoot, stateRootKnownOnChain] = keystoreOnly ? [null, false] : await computeAndCheckTreeRoot(merkle, rpc, poolVault, stateLeavesHex, "state");
   const [keystoreRoot, keystoreRootKnownOnChain] = await computeAndCheckTreeRoot(merkle, rpc, keystore, keystoreLeavesHex, "keystore");
   return { snapshotBlockNumber: snapshotBlock.toString(), syncedToBlock: endBlock.toString(), stateLeavesHex, keystoreLeavesHex, stateLeafCount: stateLeavesHex.length, keystoreLeafCount: keystoreLeavesHex.length, stateRoot, keystoreRoot, stateRootKnownOnChain, keystoreRootKnownOnChain };
 }
@@ -689,12 +679,15 @@ export async function scanNotesForAccount({
   const { cryptoService, ncs } = await getNoteServices();
   const known = new Set(knownCommitments.map(String)), discoveredNotes = [];
   for (const ev of candidates) {
+    let dec, commitmentHex, commitment;
     try {
-      const dec = decryptNotePayload(ncs, cryptoService, volatileKeys.viewingPrivateKey, ev.ephemeralPubKey, ev.encryptedPayload);
+      dec = decryptNotePayload(ncs, cryptoService, volatileKeys.viewingPrivateKey, ev.ephemeralPubKey, ev.encryptedPayload);
       const noteAddressHash = ncs.computeNoteAddressHash(ownerAddress, dec.noteSecret);
-      const commitmentHex = ncs.computeFullCommitment({ noteAddressHash, tokenId: dec.tokenId, value: dec.value, label: dec.label });
-      const commitment = decStr(commitmentHex);
-      if (known.has(commitment)) continue;
+      commitmentHex = ncs.computeFullCommitment({ noteAddressHash, tokenId: dec.tokenId, value: dec.value, label: dec.label });
+      commitment = decStr(commitmentHex);
+    } catch { continue; /* trial-decrypt miss */ }
+    if (known.has(commitment)) continue;
+    try {
       const createdAt = BigInt(await rpc.readContract({ address: poolVault, abi: POOL_VAULT_COMMITMENTS_ABI, functionName: "commitments", args: [BigInt(commitment)] }));
       if (createdAt < MIN_PLAUSIBLE_NOTE_TIMESTAMP) continue;
       const nullifier = decStr(ncs.computeNullifier(volatileKeys.privateNullifyingKey, commitmentHex));
@@ -705,7 +698,7 @@ export async function scanNotesForAccount({
         noteSecret: dec.noteSecret, tokenId: dec.tokenId, value: decStr(dec.value),
         createdAtTimestamp: createdAt.toString(), spent: spentAt > 0n, txHash: ev.txHash,
       });
-    } catch { /* trial-decrypt miss */ }
+    } catch { scanComplete = false; break; /* never advance scan cursor past an RPC failure */ }
   }
   return { discoveredNotes, scannedToBlock: scanComplete ? endBlock.toString() : null, scanComplete };
 }

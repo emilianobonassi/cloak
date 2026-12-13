@@ -7,11 +7,12 @@ struct ShieldedPrivacyAuditSheet: View {
     @State private var isRunning = false
     @State private var auditSeq = 0
     @State private var errorMessage: String?
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @State private var leanPcsExperimentalEnabled = false
     @State private var whirNumVariables: UInt8 = 15
     @State private var whirResult: LeanPcsWhirResponse?
     @State private var whirRunning = false
     @State private var whirError: String?
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private let previewOnly: Bool
     init(wallet: ShieldedWallet, previewReport: PrivacyAuditReport? = nil) {
         self.wallet = wallet
@@ -20,17 +21,30 @@ struct ShieldedPrivacyAuditSheet: View {
     }
     #endif
 
+    private var effectiveReport: PrivacyAuditReport? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let mock = BreakUIStore.shared.privacyAuditReport { return mock }
+        #endif
+        return report
+    }
+    private var isWhirBusy: Bool {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        return whirRunning
+        #else
+        return false
+        #endif
+    }
     private var torStatusLabel: String {
         switch wallet.torPosture { case .connected: "Tor Isolated (IsolateSOCKSAuth · Remote DNS)"; case .bootstrapping: "Tor Connecting"; case .directClearnet: "Direct HTTPS (Degraded · No Tor)"; case .offline: "Offline (Local only)"; case .failed(let m): "Tor Failed (\(m))" }
     }
     private var torIsHealthy: Bool { wallet.torPosture == .connected || wallet.torPosture == .offline }
     var body: some View {
-        ActionSheetChrome(title: "Privacy Audit", width: 600, minWidth: 340, height: 620, onDismissRequest: { if !whirRunning { dismiss() } }) {
-            if isRunning && report != nil { ProgressView().controlSize(.small) }
+        ActionSheetChrome(title: "Privacy Audit", width: 600, minWidth: 340, height: 620, onDismissRequest: { if !isRunning && !isWhirBusy { dismiss() } }) {
+            if isRunning && effectiveReport != nil { ProgressView().controlSize(.small) }
         } content: {
             Form {
                 if let errorMessage { Section { ShieldedWalletProblemText(message: errorMessage) } }
-                if let r = report {
+                if let r = effectiveReport {
                     Section("Network & Sandbox") {
                         AuditCheckRow(title: "Tor & Sandbox Isolation", detail: "\(torStatusLabel) · sandbox-exec deny-all · TLS resumption \(r.tlsResumptionDisabled ? "off" : "on")", passed: torIsHealthy && r.tlsResumptionDisabled)
                         AuditCheckRow(title: "RPC Quorum", detail: rpcDetail(r), passed: r.rpcQuorumCount > 0 && r.rpcQuorumAgreed)
@@ -75,35 +89,39 @@ struct ShieldedPrivacyAuditSheet: View {
                         let invDetail = [classesText.isEmpty ? nil : classesText, "Zero witness egress guard \(inv.zeroWitnessEgressGuard ? "ON" : "OFF")"].compactMap { $0 }.joined(separator: " · ")
                         Section("Network Request Inventory") { AuditCheckRow(title: "Isolated Tor Request Classes (\(inv.isolatedTorRequestClasses.count.formatted()))", detail: invDetail, passed: inv.tlsResumptionDisabled && inv.zeroWitnessEgressGuard && inv.isolatedTorRequestClasses.count >= 11) }
                     }
+                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                     Section("WHIR Lab (Non-ZK Prototype)") {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) { ShieldedWalletPill(words: "Non-ZK prototype · synthetic data only", color: .orange, flexible: true); Spacer(minLength: 0) }
-                            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 6) {
-                                HStack(spacing: 10) {
-                                    Text("Variables").font(.callout).foregroundStyle(.secondary).fixedSize()
-                                    whirVariablesPicker
+                            if leanPcsExperimentalEnabled {
+                                AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 6) {
+                                    HStack(spacing: 10) {
+                                        Text("Variables").font(.callout).foregroundStyle(.secondary).fixedSize()
+                                        whirVariablesPicker
+                                    }
+                                } trailing: {
+                                    whirRunButton
                                 }
-                            } trailing: {
-                                whirRunButton
-                            }
-                            Text("Runs a local WHIR commit, open, and verify check on synthetic data. Real wallet notes are blocked.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            if let whirError { ShieldedWalletProblemText(message: whirError) }
-                            if let w = whirResult {
-                                let levelLabel = w.evidenceLevel ?? "pcs_opening_verified"
-                                let trimmedRev = w.backendRevision?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                let revTag = trimmedRev.isEmpty ? "" : " · rev \(trimmedRev.prefix(8))"
-                                let commitMs = (Double(w.commitTimeUs) / 1000).formatted(.number.precision(.fractionLength(2)))
-                                let openMs = (Double(w.openTimeUs) / 1000).formatted(.number.precision(.fractionLength(2)))
-                                let verifyMs = (Double(w.verifyTimeUs) / 1000).formatted(.number.precision(.fractionLength(2)))
-                                let rssMb = (Double(w.peakRssBytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))
-                                AuditCheckRow(
-                                    title: "Upstream WHIR pcs_claim (n=\(w.numVariables), \(w.committedWords.formatted()) \(w.committedWords == 1 ? "word" : "words") · \(levelLabel))",
-                                    detail: "evidence \(levelLabel)\(revTag) · commit \(commitMs)ms · open \(openMs)ms · verify \(verifyMs)ms · wire \(w.claimWireBytes.formatted()) B · RSS \(rssMb) MB",
-                                    passed: w.verifiedByUpstreamWhir && !w.isZeroKnowledge && levelLabel == "pcs_opening_verified"
-                                )
+                                Text("Runs a local WHIR commit, open, and verify check on synthetic data. Real wallet notes are blocked.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                if let whirError { ShieldedWalletProblemText(message: whirError) }
+                                if let w = whirResult {
+                                    let levelLabel = w.evidenceLevel ?? "pcs_opening_verified"
+                                    let trimmedRev = w.backendRevision?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                    let revTag = trimmedRev.isEmpty ? "" : " · rev \(trimmedRev.prefix(8))"
+                                    let fmtMs: (UInt64) -> String = { (Double($0) / 1000).formatted(.number.precision(.fractionLength(2))) }
+                                    let rssMb = (Double(w.peakRssBytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))
+                                    AuditCheckRow(
+                                        title: "Upstream WHIR pcs_claim (n=\(w.numVariables), \(w.committedWords.formatted()) \(w.committedWords == 1 ? "word" : "words") · \(levelLabel))",
+                                        detail: "evidence \(levelLabel)\(revTag) · commit \(fmtMs(w.commitTimeUs))ms · open \(fmtMs(w.openTimeUs))ms · verify \(fmtMs(w.verifyTimeUs))ms · wire \(w.claimWireBytes.formatted()) B · RSS \(rssMb) MB",
+                                        passed: w.verifiedByUpstreamWhir && !w.isZeroKnowledge && levelLabel == "pcs_opening_verified"
+                                    )
+                                }
+                            } else {
+                                Text("Experimental leanPCS WHIR is disabled in this engine build (compile cloak-wallet with --features lean-pcs-experimental to run synthetic benchmarks).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
                         }.padding(.vertical, 2)
                     }
+                    #endif
                 } else if errorMessage == nil {
                     Section {
                         HStack(alignment: .top, spacing: 10) {
@@ -117,9 +135,9 @@ struct ShieldedPrivacyAuditSheet: View {
                 }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         } footer: {
-            let copyBtn = Group { if let r = report { ShieldedCopyButton(text: r.redactedProofSummary(torStatus: torStatusLabel, securityProfileTitle: wallet.securityProfile.title), sensitive: false, label: "Copy redacted proof").fixedSize() } }
-            let rerunBtn = Button("Re-run") { Task { await runAudit() } }.disabled(isRunning || whirRunning).fixedSize()
-            let doneBtn = Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(whirRunning).fixedSize()
+            let copyBtn = Group { if let r = effectiveReport { ShieldedCopyButton(text: r.redactedProofSummary(torStatus: torStatusLabel, securityProfileTitle: wallet.securityProfile.title), sensitive: false, label: "Copy redacted proof").fixedSize() } }
+            let rerunBtn = Button("Re-run") { Task { await runAudit() } }.disabled(isRunning || isWhirBusy).fixedSize()
+            let doneBtn = Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(isRunning || isWhirBusy).fixedSize()
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     copyBtn
@@ -128,7 +146,7 @@ struct ShieldedPrivacyAuditSheet: View {
                     doneBtn
                 }
                 VStack(alignment: .trailing, spacing: 6) {
-                    if report != nil {
+                    if effectiveReport != nil {
                         HStack {
                             copyBtn
                             Spacer(minLength: 0)
@@ -142,17 +160,20 @@ struct ShieldedPrivacyAuditSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
-        }.modalEditingGuard(whirRunning).task { await runAudit() }
+        }.modalEditingGuard(isRunning || isWhirBusy).task { await runAudit() }.applyBreakUILayoutDirection()
     }
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     private var whirVariablesPicker: some View {
         Picker("Variables (n)", selection: $whirNumVariables) {
             ForEach([UInt8(15), 16, 17, 18], id: \.self) { Text("n=\($0) (2^\($0))").tag($0) }
-        }.pickerStyle(.menu).labelsHidden().fixedSize().disabled(whirRunning)
+        }.pickerStyle(.menu).labelsHidden().accessibilityLabel("WHIR variable count").fixedSize().disabled(whirRunning)
     }
     private var whirRunButton: some View {
         Button(whirRunning ? "Proving…" : "Run WHIR Proof") { Task { await runWhir() } }
             .controlSize(.small).buttonStyle(.cloakProminent).disabled(whirRunning).fixedSize()
     }
+    private func runWhir() async { whirRunning = true; whirError = nil; defer { whirRunning = false }; do { whirResult = try await wallet.runLeanPcsWhirClaim(numVariables: whirNumVariables) } catch { whirError = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+    #endif
     private func rpcDetail(_ r: PrivacyAuditReport) -> String {
         if r.rpcQuorumCount == 0 { return "No RPCs configured" }
         if r.rpcQuorumCount == 1 { return "Single RPC · \(r.rpcQuorumAgreed ? "reachable" : "offline")" }
@@ -179,7 +200,7 @@ struct ShieldedPrivacyAuditSheet: View {
     }
     private func runAudit() async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if previewOnly { return }
+        if previewOnly || BreakUIStore.shared.privacyAuditReport != nil { return }
         #endif
         auditSeq += 1
         let seq = auditSeq
@@ -190,12 +211,14 @@ struct ShieldedPrivacyAuditSheet: View {
             let next = try await wallet.runPrivacyAudit()
             guard auditSeq == seq else { return }
             report = next
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            leanPcsExperimentalEnabled = (try? await wallet.leanPcsStatus().experimentalEnabled) ?? false
+            #endif
         } catch {
             guard auditSeq == seq else { return }
             errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
         }
     }
-    private func runWhir() async { whirRunning = true; whirError = nil; defer { whirRunning = false }; do { whirResult = try await wallet.runLeanPcsWhirClaim(numVariables: whirNumVariables) } catch { whirError = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
 }
 
 private struct AuditCheckRow: View {
@@ -229,6 +252,13 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
         self._isSweeping = isSweeping
     }
 
+    private var displayedVaults: [EphemeralVaultStatus] {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let mock = BreakUIStore.shared.ephemeralVaults { return mock }
+        #endif
+        return wallet.ephemeralVaults
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -238,16 +268,20 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
                 Button("Refresh") { Task { await reload() } }.controlSize(.small).disabled(isLoading || sweepingIndex != nil).fixedSize()
             }
             if let errorMessage { ShieldedWalletProblemText(message: errorMessage) }
-            if let sweptNotice { Label(sweptNotice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(sweptNotice.contains("reverted") ? .red : (sweptNotice.contains("awaiting") || sweptNotice.contains("screening") ? .orange : .green)).fixedSize(horizontal: false, vertical: true) }
-            if wallet.ephemeralVaults.isEmpty {
+            if let sweptNotice {
+                let isRev = sweptNotice.contains("reverted"), isWait = sweptNotice.contains("awaiting") || sweptNotice.contains("screening")
+                Label { Text(verbatim: sweptNotice) } icon: { Image(systemName: isRev ? "exclamationmark.triangle.fill" : (isWait ? "clock.fill" : "checkmark.circle.fill")) }
+                    .font(.caption).foregroundStyle(isRev ? .red : (isWait ? .orange : .green)).fixedSize(horizontal: false, vertical: true)
+            }
+            if displayedVaults.isEmpty {
                 Text("One-time addresses derived for Private AI funding appear here so any leftover funds can always be re-shielded back to your private 0zk pool.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(wallet.ephemeralVaults.prefix(visibleVaultCount).enumerated()), id: \.element.id) { idx, v in
+                    ForEach(Array(displayedVaults.prefix(visibleVaultCount).enumerated()), id: \.element.id) { idx, v in
                         if idx > 0 { Divider() }
                         EphemeralVaultRow(vault: v, isBasePPv2: wallet.network == .base, isSweeping: sweepingIndex == v.addressIndex, canSweep: wallet.online && sweepingIndex == nil && v.hasRecoverableBalance && !v.isSwept) { sweep(v.addressIndex) }
                     }
-                    PagedListFooter(total: wallet.ephemeralVaults.count, visible: $visibleVaultCount, step: Self.pageSize, verb: "Load").padding(.top, 8)
+                    PagedListFooter(total: displayedVaults.count, visible: $visibleVaultCount, step: Self.pageSize, verb: "Load").padding(.top, 8)
                 }
             }
             Text("Sweeps always re-shield directly into your Private Funds pool (Privacy Pools v2 on Base, RAILGUN 0zk elsewhere) and never touch your main public EOA.").font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
@@ -256,6 +290,7 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
         .onChange(of: sweepingIndex) { _, next in isSweeping = (next != nil) }
         .onDisappear { isSweeping = false }
         .task { await reload() }
+        .applyBreakUILayoutDirection()
     }
 
     private func reload() async { isLoading = true; errorMessage = nil; defer { isLoading = false }; do { _ = try await wallet.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
@@ -265,11 +300,8 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
             defer { sweepingIndex = nil }
             do {
                 let r = try await wallet.sweepEphemeralVault(addressIndex: index)
-                let proto = r.isPrivacyPoolsV2 ? "Privacy Pools v2" : "your shielded 0zk pool"
-                let amt = ShieldedDecimalParser.formattedDisplay(r.sweptAmountDecimal)
-                if r.isReverted { errorMessage = "Sweep tx \(ShieldedWalletAddress.short(r.txHash)) reverted on-chain — funds remain recoverable in Vault #\(index.formatted())." }
-                else if r.isPendingInFlight { sweptNotice = r.settlementStatus == "asp_screening_pending" ? "Submitted \(amt) \(r.sweptTokenSymbol) into \(proto) — awaiting ASP screening approval." : "Submitted \(amt) \(r.sweptTokenSymbol) sweep tx (\(ShieldedWalletAddress.short(r.txHash))) — awaiting on-chain confirmation." }
-                else { sweptNotice = "Shielded \(amt) \(r.sweptTokenSymbol) from Vault #\(index.formatted()) directly into \(proto)." }
+                let outcome = ShieldedEphemeralVaultFormatter.sweepOutcome(r, index: index, step2: false)
+                if outcome.tone == .attention { errorMessage = outcome.text } else { sweptNotice = outcome.text }
             } catch { if let msg = ShieldedWallet.message(for: error) { errorMessage = msg } }
         }
     }
@@ -283,21 +315,17 @@ private struct EphemeralVaultRow: View {
     }
     @ViewBuilder private var statusView: some View {
         if vault.status == "order_submitted" || vault.activationStatus == "order_submitted" { ShieldedWalletPill(words: "Order submitted", color: .orange) }
+        else if vault.status == "funding_in_flight" { ShieldedWalletPill(words: "Funding pending", color: .orange) }
         else if vault.status == "allocated_unfunded" { ShieldedWalletPill(words: "Reserved (unfunded)", color: .gray) }
         else { Text(vault.isSwept ? (isBasePPv2 ? "Shielded (PPv2)" : "Swept to 0zk") : (vault.isActivated ? "Activated" : "Funded")).font(.caption).foregroundStyle(.secondary).fixedSize() }
     }
-    private var liveBalancesText: String {
-        if vault.balanceReadFailed == true { return "Balance read failed over RPC — refresh" }
-        let weth = vault.liveWethDecimal.map { " · \(ShieldedDecimalParser.formattedDisplay($0)) WETH" } ?? ""
-        let net = vault.polledChainId.map { $0 == 8453 ? " (Base)" : ($0 == 1 ? " (Ethereum)" : "") } ?? ""
-        return "Live: \(ShieldedDecimalParser.formattedDisplay(vault.liveUsdcDecimal)) USDC · \(ShieldedDecimalParser.formattedDisplay(vault.liveEthDecimal)) ETH\(weth)\(net)"
-    }
+    private var liveBalancesText: String { ShieldedEphemeralVaultFormatter.liveBalances(vault, includePrefix: true) }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     Text("#\(vault.addressIndex.formatted())").font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize()
-                    Text(title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title).fixedSize()
+                    Text(verbatim: title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title).fixedSize()
                     statusView
                     Spacer(minLength: 6)
                     ShieldedWalletAddress(address: vault.ephemeralAddress).fixedSize()
@@ -305,7 +333,7 @@ private struct EphemeralVaultRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text("#\(vault.addressIndex.formatted())").font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize()
-                        Text(title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title)
+                        Text(verbatim: title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail).help(title)
                         Spacer(minLength: 4)
                     }
                     TMFlowLayout(spacing: 8, lineSpacing: 4) {
@@ -354,7 +382,7 @@ private struct EphemeralVaultRow: View {
         } else if canSweep {
             Button(isBasePPv2 ? "Shield into PPv2" : "Sweep to 0zk", action: onSweep).controlSize(.small).buttonStyle(.cloakPush).fixedSize()
         } else if let blocked = vault.sweepBlockedReason, !vault.isSwept {
-            Text(blocked).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: blocked).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

@@ -1,0 +1,176 @@
+//! Deterministic state-machine & ENS/CCIP-Read hardening tests for Privacy Pools v2 + ENS.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use cloak_wallet::{
+    chain::QuorumRpc,
+    http::has_active_proxy,
+    privacy_pools::PrivacyPoolsOpKind,
+    privacy_pools_lifecycle::{
+        PrivacyPoolsNoteStatus, PrivacyPoolsRecoveryRow, PrivacyPoolsVaultState,
+        PrivacyPoolsVaultStore,
+    },
+    privacy_pools_live::{
+        PrivacyPoolsLiveSession, PrivacyPoolsSyncRequest, transition_note_status,
+    },
+    stealth::{resolve_ens_over_tor, validate_ccip_gateway_url, validate_resolvable_ens_name},
+};
+use serde_json::{Value, json};
+
+fn spawn_mock_ens_rpc(responses: Vec<Option<String>>) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_bg = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let idx = count_bg.fetch_add(1, Ordering::SeqCst);
+            let Some(slot) = responses.get(idx) else { break };
+            let mut s = stream;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let Some(result_hex) = slot else {
+                // Deliberately drop socket without HTTP response to simulate transport failure.
+                drop(s);
+                continue;
+            };
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let id = serde_json::from_str::<Value>(body_str)
+                .ok()
+                .and_then(|v| v.get("id").cloned())
+                .unwrap_or(json!(1));
+            let resp_body = json!({ "jsonrpc": "2.0", "id": id, "result": result_hex }).to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = s.write_all(http_resp.as_bytes());
+        }
+    });
+    (port, count)
+}
+
+#[test]
+fn ens_name_validation_and_ccip_ssrf_cgnat_ipv4_mapped_guards() {
+    assert!(validate_resolvable_ens_name("vitalik.eth").is_ok());
+    assert!(validate_resolvable_ens_name("Sub.Domain.ETH.").is_ok());
+    for bad in ["", "eth", "-leading.eth", "trailing-.eth", "bücher.eth"] {
+        assert!(validate_resolvable_ens_name(bad).is_err(), "must reject {bad:?}");
+    }
+    let too_long = format!("{}.eth", "a".repeat(250));
+    assert!(validate_resolvable_ens_name(&too_long).is_err());
+
+    assert!(validate_ccip_gateway_url("https://ccip.ens.xyz/v1/{sender}/{data}.json").is_ok());
+    for (url, expected_place) in [
+        ("http://ccip.ens.xyz/a", "ens ccip_non_https"),
+        ("https://user:pass@ccip.ens.xyz/a", "ens ccip_credentials"),
+        ("https://service.internal/a", "ens ccip_ssrf_host"),
+        ("https://100.64.0.1/a", "ens ccip_ssrf_ip"),
+        ("https://100.127.255.254/a", "ens ccip_ssrf_ip"),
+        ("https://[::ffff:127.0.0.1]/a", "ens ccip_ssrf_ip"),
+        ("https://[::ffff:100.64.0.1]/a", "ens ccip_ssrf_ip"),
+        ("https://[::ffff:169.254.169.254]/a", "ens ccip_ssrf_ip"),
+    ] {
+        assert_eq!(
+            validate_ccip_gateway_url(url).unwrap_err().place,
+            expected_place,
+            "unexpected rejection for {url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ens_resolution_handles_wildcard_propagates_rpc_errors_and_reports_honest_tor_flag() {
+    let zero_word = format!("0x{}", "00".repeat(32));
+    let resolver_word = "0x000000000000000000000000231b0ee14048e9dccd1d247744d114a4eb5e8e63";
+    let target_word = "0x000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa96045";
+    let empty_abi_str = format!("0x{:064x}{:064x}", 32u64, 0u64);
+
+    // 1. Subdomain / Basenames zero resolver returns ENSIP-10 guidance.
+    let (p1, _) = spawn_mock_ens_rpc(vec![Some(zero_word)]);
+    let rpc1 = QuorumRpc::new(&[format!("http://127.0.0.1:{p1}").parse().unwrap()]).unwrap();
+    let err1 = resolve_ens_over_tor(&rpc1, "alice.base.eth", None).await.unwrap_err();
+    assert_eq!(err1.place, "ens no_resolver");
+    assert!(err1.message.contains("ENSIP-10"), "got: {}", err1.message);
+
+    // 2. Dropped socket on addr(node) propagates `ens rpc` error instead of silent Ok(None).
+    let (p2, _) = spawn_mock_ens_rpc(vec![Some(resolver_word.into()), None]);
+    let rpc2 = QuorumRpc::new(&[format!("http://127.0.0.1:{p2}").parse().unwrap()]).unwrap();
+    let err2 = resolve_ens_over_tor(&rpc2, "vitalik.eth", None).await.unwrap_err();
+    assert_eq!(err2.place, "ens rpc");
+
+    // 3. Valid resolution reports honest `routed_via_isolated_tor == has_active_proxy()`.
+    let (p3, _) = spawn_mock_ens_rpc(vec![
+        Some(resolver_word.into()),
+        Some(target_word.into()),
+        Some(empty_abi_str),
+    ]);
+    let rpc3 = QuorumRpc::new(&[format!("http://127.0.0.1:{p3}").parse().unwrap()]).unwrap();
+    let rec = resolve_ens_over_tor(&rpc3, "Vitalik.ETH.", None).await.unwrap();
+    assert_eq!(rec.name, "vitalik.eth");
+    assert_eq!(rec.address.as_deref(), Some("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"));
+    assert_eq!(rec.routed_via_isolated_tor, has_active_proxy());
+}
+
+#[test]
+fn ppv2_sync_request_compat_note_transitions_and_recovery_outcome_lookup() {
+    use PrivacyPoolsNoteStatus::*;
+    assert!(!serde_json::from_str::<PrivacyPoolsSyncRequest>("{}").unwrap().rescan_notes);
+    assert!(serde_json::from_str::<PrivacyPoolsSyncRequest>(r#"{"rescanNotes":true}"#).unwrap().rescan_notes);
+    assert!(serde_json::from_str::<PrivacyPoolsSyncRequest>(r#"{"rescan_notes":true}"#).unwrap().rescan_notes);
+
+    assert_eq!(transition_note_status(InFlight, RagequitExited).unwrap(), RagequitExited);
+    assert_eq!(transition_note_status(InFlight, Spent).unwrap(), Spent);
+    for (from, to) in [
+        (Spent, RagequitExited),
+        (RagequitExited, Spent),
+        (AspApprovedSpendable, AspScreeningPending),
+        (Spent, InFlight),
+    ] {
+        assert_eq!(transition_note_status(from, to).unwrap_err().place, "pp note invalid_transition");
+    }
+
+    let dir = std::env::temp_dir().join(format!("pp-sm-ext-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let secret = [0x66u8; 32];
+    let store = PrivacyPoolsVaultStore::new(&dir, 8453, &secret).unwrap();
+    let mk = |op: &str, st: &str, tx: &str| PrivacyPoolsRecoveryRow {
+        op_id: op.into(), kind: PrivacyPoolsOpKind::RelayedWithdraw, chain_id: 8453,
+        processor_address: "0x01a8Fa4dbb60187aD8d3c3d08E7Fb8C14198A461".into(),
+        plan_sha256: "a".repeat(64), asp_root: "r1".into(), input_nullifiers: vec!["1".into()],
+        output_commitments: vec![], status: st.into(), tx_hash: Some(tx.into()),
+        created_at_unix: 1_760_000_000, pre_flight_note_statuses: BTreeMap::new(),
+        pending_output_note: None, tx_nonce: None, fee_commitment_expires_at_unix: None,
+        signer_address: None,
+    };
+    let mut state = PrivacyPoolsVaultState { chain_id: 8453, ..Default::default() };
+    let tx_ok = format!("0x{}", "ab".repeat(32));
+    let tx_rev = format!("0x{}", "cd".repeat(32));
+    let tx_inf = format!("0x{}", "ef".repeat(32));
+    state.recovery_rows.insert("k1".into(), mk("op-1", "confirmed_on_chain", &tx_ok));
+    state.recovery_rows.insert("k2".into(), mk("op-2", "reverted_on_chain", &tx_rev));
+    state.recovery_rows.insert("k3".into(), mk("op-3", "in_flight", &tx_inf));
+    store.save(&state).unwrap();
+
+    let sess = PrivacyPoolsLiveSession::open_if_supported(8453, "http://127.0.0.1:1".into(), &dir, &secret).unwrap().unwrap();
+    assert_eq!(sess.recovery_row_outcome_by_tx(&tx_ok.to_uppercase()), Some("confirmed_on_chain"));
+    assert_eq!(sess.recovery_row_outcome_by_tx(&tx_rev), Some("reverted_on_chain"));
+    assert_eq!(sess.recovery_row_outcome_by_tx("0x0000"), None);
+    let live = sess.live_state();
+    assert_eq!(live.in_flight_ops.len(), 1);
+    assert_eq!(live.in_flight_ops[0].op_id, "op-3");
+    let _ = fs::remove_dir_all(&dir);
+}
