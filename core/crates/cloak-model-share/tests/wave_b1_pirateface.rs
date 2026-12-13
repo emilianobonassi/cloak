@@ -21,24 +21,27 @@ use cloak_model_share::contracts::{
     RedistributionScope, TrustBadge, validate_binding_against_torrent,
 };
 use cloak_model_share::openface::{
-    DEFAULT_OPENFACE_MIRROR, OPENFACE_SCHEMA_VERSION, OPENFACE_TOR_ONION_HOST,
+    ControlPlaneContext, DEFAULT_OPENFACE_MIRROR, OPENFACE_SCHEMA_VERSION, OPENFACE_TOR_ONION_HOST,
     OPENFACE_TOR_ONION_MIRROR, OpenFaceBrowseQuery, OpenFaceCatalogEntry, OpenFaceError,
     approved_openface_witness_keys, approved_openface_witness_keys_for_transport,
     build_verified_package_with_includes, check_control_plane_policy, is_valid_tor_v3_onion_host,
-    match_glob_ci, mirror_url_is_tor_onion, pack_openface_hybrid_bytes,
+    match_glob_ci, mirror_url_is_tor_onion, pack_openface_hybrid_bytes, parse_gguf_shard_family,
     select_files_for_include_patterns, validate_openface_mirror_url,
     validate_openface_mirror_url_with_tor,
 };
 use cloak_model_share::pirateface::{
-    DEFAULT_PIRATEFACE_API, PirateFaceFileRef, PirateFaceRepoLookup,
+    DEFAULT_PIRATEFACE_API, PirateFaceFileRef, PirateFaceRepoLookup, RemoteLookupStatus,
     build_pirateface_verified_package_from_parts, canonical_pirateface_piece_length,
-    summarize_quant_label, validate_pirateface_api_url, validate_pirateface_api_url_with_tor,
-    validate_pirateface_torrent_url,
+    find_sha256_provenance, pirateface_manifest_fingerprint, summarize_quant_label,
+    validate_pirateface_api_url, validate_pirateface_api_url_with_tor,
+    validate_pirateface_torrent_url, verify_pirateface_expected_identity,
 };
+use cloak_model_share::runtime::LiveTransferStatus;
 use cloak_model_share::snapshot::{
-    SnapshotMeta, VerifiedSnapshotManifest, decompress_snapshot_bounded,
-    find_in_local_snapshot_by_sha256, parse_and_verify_snapshot, search_local_snapshot,
-    snapshot_matches_maker, snapshot_matches_spotlight,
+    OFFICIAL_OPENFACE_CATALOG_ID, SnapshotMeta, VerifiedSnapshotManifest,
+    decompress_snapshot_bounded, find_in_local_snapshot_by_sha256, logical_catalog_id,
+    parse_and_verify_snapshot, search_local_snapshot, snapshot_matches_maker,
+    snapshot_matches_spotlight, sync_openface_snapshot,
 };
 use cloak_model_share::transport::{RqbitTransport, TransferMode, TransferSessionSpec};
 use flate2::Compression;
@@ -315,6 +318,8 @@ fn snapshot_gzip_bomb_guard_verification_offline_search_and_sha256_find() {
     let meta = SnapshotMeta {
         etag: Some("\"etag-test\"".into()),
         fetched_at: Utc::now(),
+        catalog_id: None,
+        configured_mirror_url: None,
         source_url: "https://mirror.example.test".into(),
         via_tor: false,
         total_entries: 2,
@@ -522,6 +527,7 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
         // Even if caller flips this bool to true, `build_pirateface_verified_package_from_parts`
         // MUST verify against `verified_snapshot_manifests` cryptographically!
         openface_witness_verified: true,
+        manifest_fingerprint: String::new(),
         note: String::new(),
     };
 
@@ -703,4 +709,502 @@ async fn readonly_seed_storage_never_advertises_incomplete_boundary_pieces() {
     );
     assert!(!observed.finished);
     session.stop().await;
+}
+
+#[test]
+fn finding_25_split_gguf_shard_family_expansion_and_completeness() {
+    assert_eq!(
+        parse_gguf_shard_family("Model-Q4_K_M-00001-of-00003.gguf"),
+        Some(("model-q4_k_m".into(), 1, 3))
+    );
+    assert_eq!(
+        parse_gguf_shard_family("Q4_K_M/Model-Q4_K_M-00002-of-00003.GGUF"),
+        Some(("q4_k_m/model-q4_k_m".into(), 2, 3))
+    );
+    assert_eq!(parse_gguf_shard_family("mmproj-model-00001-of-00002.gguf"), None);
+    assert_eq!(parse_gguf_shard_family("imatrix-00001-of-00002.gguf"), None);
+    assert_eq!(parse_gguf_shard_family("Model-Q4_K_M-00000-of-00003.gguf"), None);
+    assert_eq!(parse_gguf_shard_family("Model-Q4_K_M-00004-of-00003.gguf"), None);
+    assert_eq!(parse_gguf_shard_family("Model-Q4_K_M-00001-of-00001.gguf"), None);
+    assert_eq!(parse_gguf_shard_family("Model-Q4_K_M.gguf"), None);
+
+    let paths = vec![
+        "Model-Q4_K_M-00001-of-00003.gguf".to_string(),
+        "Model-Q4_K_M-00002-of-00003.gguf".to_string(),
+        "Model-Q4_K_M-00003-of-00003.gguf".to_string(),
+        "Model-Q8_0.gguf".to_string(),
+        "mmproj-model-F16.gguf".to_string(),
+        "config.json".to_string(),
+        "LICENSE".to_string(),
+    ];
+    // Selecting ONLY shard 1 MUST automatically include shards 2 & 3 plus companions/LICENSE,
+    // while excluding unrelated quants (`Model-Q8_0.gguf`).
+    let selected = select_files_for_include_patterns(
+        &paths,
+        &["Model-Q4_K_M-00001-of-00003.gguf".to_string()],
+    )
+    .unwrap();
+    assert!(selected.contains("Model-Q4_K_M-00001-of-00003.gguf"));
+    assert!(selected.contains("Model-Q4_K_M-00002-of-00003.gguf"));
+    assert!(selected.contains("Model-Q4_K_M-00003-of-00003.gguf"));
+    assert!(selected.contains("mmproj-model-F16.gguf"));
+    assert!(selected.contains("config.json"));
+    assert!(selected.contains("LICENSE"));
+    assert!(!selected.contains("Model-Q8_0.gguf"));
+
+    // Missing sibling shard (2 of 3 absent) MUST fail closed.
+    let incomplete_paths = vec![
+        "Model-Q4_K_M-00001-of-00003.gguf".to_string(),
+        "Model-Q4_K_M-00003-of-00003.gguf".to_string(),
+        "LICENSE".to_string(),
+    ];
+    assert!(matches!(
+        select_files_for_include_patterns(
+            &incomplete_paths,
+            &["Model-Q4_K_M-00001-of-00003.gguf".to_string()],
+        ),
+        Err(OpenFaceError::VerificationFailed(_))
+    ));
+}
+
+#[tokio::test]
+async fn finding_23_failover_mirror_snapshot_reopens_offline_under_primary() {
+    assert_eq!(logical_catalog_id("https://openface.co", false), OFFICIAL_OPENFACE_CATALOG_ID);
+    assert_eq!(logical_catalog_id("https://us.mirror.openface.co", false), OFFICIAL_OPENFACE_CATALOG_ID);
+    assert_eq!(logical_catalog_id("https://nl.mirror.openface.co/", false), OFFICIAL_OPENFACE_CATALOG_ID);
+    assert_eq!(logical_catalog_id("https://se.mirror.openface.co", false), OFFICIAL_OPENFACE_CATALOG_ID);
+    assert_eq!(logical_catalog_id(OPENFACE_TOR_ONION_MIRROR, true), OFFICIAL_OPENFACE_CATALOG_ID);
+    assert_ne!(
+        logical_catalog_id("https://mirror-a.example.test", false),
+        logical_catalog_id("https://mirror-b.example.test", false)
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("model-share/openface-cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let offline_ctx = ControlPlaneContext {
+        tor_socks_proxy: None,
+        via_tor: false,
+        profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+    };
+
+    // 1. Snapshot written after failover to `us.mirror.openface.co` (even legacy meta without `catalog_id`)
+    //    MUST reopen offline when the configured primary mirror is `https://openface.co`.
+    fs::write(cache_dir.join("catalog-snapshot.jsonl"), b"").unwrap();
+    let failover_meta = SnapshotMeta {
+        etag: Some("\"etag-us\"".into()),
+        fetched_at: Utc::now(),
+        catalog_id: None,
+        configured_mirror_url: None,
+        source_url: "https://us.mirror.openface.co".into(),
+        via_tor: false,
+        total_entries: 0,
+        verified_entries: 0,
+        rejected_entries: 0,
+    };
+    fs::write(
+        cache_dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&failover_meta).unwrap(),
+    )
+    .unwrap();
+    let reopened = sync_openface_snapshot(
+        tmp.path(),
+        Some(DEFAULT_OPENFACE_MIRROR),
+        false,
+        true,
+        offline_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(reopened.from_cache);
+    assert_eq!(reopened.catalog_id, OFFICIAL_OPENFACE_CATALOG_ID);
+    assert_eq!(reopened.source_url, "https://us.mirror.openface.co");
+
+    // 2. Snapshot written over the official Tor `.onion` mirror also reopens offline under primary.
+    let onion_meta = SnapshotMeta {
+        etag: Some("\"etag-onion\"".into()),
+        fetched_at: Utc::now(),
+        catalog_id: Some(OFFICIAL_OPENFACE_CATALOG_ID.into()),
+        configured_mirror_url: Some(OPENFACE_TOR_ONION_MIRROR.into()),
+        source_url: OPENFACE_TOR_ONION_MIRROR.into(),
+        via_tor: true,
+        total_entries: 0,
+        verified_entries: 0,
+        rejected_entries: 0,
+    };
+    fs::write(
+        cache_dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&onion_meta).unwrap(),
+    )
+    .unwrap();
+    let reopened_onion = sync_openface_snapshot(
+        tmp.path(),
+        Some(DEFAULT_OPENFACE_MIRROR),
+        false,
+        true,
+        offline_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(reopened_onion.from_cache);
+    assert!(reopened_onion.via_tor);
+    assert_eq!(reopened_onion.source_url, OPENFACE_TOR_ONION_MIRROR);
+
+    // 3. Matching the failover cache MUST still run strict official Ed25519 witness verification
+    //    (rejecting unsigned entries with VerificationFailed, not silently skipping them).
+    let unsigned_entry = serde_json::to_string(&serde_json::json!({
+        "manifest": {
+            "schema_version": OPENFACE_SCHEMA_VERSION,
+            "repo_type": "model",
+            "repo_id": "org/unsigned-failover",
+            "revision": "a".repeat(40),
+            "upstream_url": "https://huggingface.co/org/unsigned-failover",
+            "license": "Apache-2.0",
+            "tier": 1,
+            "summary": "Unsigned failover verification test",
+            "piece_length": 16384,
+            "total_size_bytes": 16,
+            "infohash_v1": "b".repeat(40),
+            "infohash_v2": "c".repeat(64),
+            "magnet_uri": format!("magnet:?xt=urn:btih:{}", "b".repeat(40)),
+            "files": [{ "path": "model.gguf", "size_bytes": 16, "sha256": "d".repeat(64) }],
+            "security": { "status": "safe", "has_pickle_files": false, "pickle_files": [] },
+            "created_at": Utc::now(),
+            "attestations": []
+        },
+        "health": "healthy",
+        "has_torrent_blob": true
+    }))
+    .unwrap();
+    fs::write(cache_dir.join("catalog-snapshot.jsonl"), unsigned_entry.as_bytes()).unwrap();
+    fs::write(
+        cache_dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&failover_meta).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        sync_openface_snapshot(tmp.path(), Some(DEFAULT_OPENFACE_MIRROR), false, true, offline_ctx).await,
+        Err(OpenFaceError::VerificationFailed(_))
+    ));
+
+    // 4. Unrelated custom third-party mirrors MUST NOT match each other's cached snapshots.
+    let custom_meta = SnapshotMeta {
+        etag: None,
+        fetched_at: Utc::now(),
+        catalog_id: None,
+        configured_mirror_url: None,
+        source_url: "https://mirror-a.example.test".into(),
+        via_tor: false,
+        total_entries: 0,
+        verified_entries: 0,
+        rejected_entries: 0,
+    };
+    fs::write(cache_dir.join("catalog-snapshot.jsonl"), b"").unwrap();
+    fs::write(
+        cache_dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&custom_meta).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        sync_openface_snapshot(
+            tmp.path(),
+            Some("https://mirror-b.example.test"),
+            false,
+            true,
+            offline_ctx
+        )
+        .await,
+        Err(OpenFaceError::PolicyDenied(_))
+    ));
+}
+
+#[test]
+fn finding_20_pirateface_download_binds_inspected_revision_and_fingerprint() {
+    let files_a = vec![
+        PirateFaceFileRef { path: "model-Q4_K_M.gguf".into(), sha256: "1".repeat(64) },
+        PirateFaceFileRef { path: "LICENSE".into(), sha256: "2".repeat(64) },
+    ];
+    let files_reordered = vec![
+        PirateFaceFileRef { path: "LICENSE".into(), sha256: "2".repeat(64) },
+        PirateFaceFileRef { path: "model-Q4_K_M.gguf".into(), sha256: "1".repeat(64) },
+    ];
+    let rev = "a".repeat(40);
+    let ih = "b".repeat(40);
+    let fp = pirateface_manifest_fingerprint("org/model", &rev, &ih, &files_a);
+    assert_eq!(fp, pirateface_manifest_fingerprint("org/model", &rev, &ih, &files_reordered));
+
+    let lookup = PirateFaceRepoLookup {
+        api_base: DEFAULT_PIRATEFACE_API.into(),
+        repo_id: "org/model".into(),
+        revision: rev.clone(),
+        source: "pirateface".into(),
+        status: "ready".into(),
+        license: Some("Apache-2.0".into()),
+        seeders: 100,
+        leechers: 5,
+        infohash: ih.clone(),
+        magnet: format!("magnet:?xt=urn:btih:{ih}"),
+        torrent_url: Some(format!("{DEFAULT_PIRATEFACE_API}/api/torrents/{ih}.torrent")),
+        hf_backed: true,
+        active_quant: Some("q4_k_m".into()),
+        files: files_a,
+        quants: Vec::new(),
+        pickle_warning_files: Vec::new(),
+        has_python_code: false,
+        python_warning_files: Vec::new(),
+        seeding_eligible: true,
+        openface_witness_verified: false,
+        manifest_fingerprint: fp.clone(),
+        note: String::new(),
+    };
+
+    verify_pirateface_expected_identity(&lookup, Some(&rev), Some(&ih), Some(&fp)).unwrap();
+
+    // Revision drift fails closed with CatalogChanged.
+    let mut drifted_rev = lookup.clone();
+    drifted_rev.revision = "c".repeat(40);
+    assert_eq!(
+        verify_pirateface_expected_identity(&drifted_rev, Some(&rev), Some(&ih), Some(&fp)),
+        Err(OpenFaceError::CatalogChanged)
+    );
+
+    // Infohash drift fails closed with CatalogChanged.
+    let mut drifted_ih = lookup.clone();
+    drifted_ih.infohash = "d".repeat(40);
+    assert_eq!(
+        verify_pirateface_expected_identity(&drifted_ih, Some(&rev), Some(&ih), Some(&fp)),
+        Err(OpenFaceError::CatalogChanged)
+    );
+
+    // File SHA-256 inventory drift (same revision & infohash) fails closed with CatalogChanged.
+    let mut drifted_files = lookup.clone();
+    drifted_files.files[0].sha256 = "9".repeat(64);
+    drifted_files.manifest_fingerprint = pirateface_manifest_fingerprint(
+        &drifted_files.repo_id,
+        &drifted_files.revision,
+        &drifted_files.infohash,
+        &drifted_files.files,
+    );
+    assert_eq!(
+        verify_pirateface_expected_identity(&drifted_files, Some(&rev), Some(&ih), Some(&fp)),
+        Err(OpenFaceError::CatalogChanged)
+    );
+}
+
+#[test]
+fn finding_18_live_transfer_status_preserves_include_patterns() {
+    let status = LiveTransferStatus {
+        id: "job-quant-1".into(),
+        kind: "download-https".into(),
+        repo_id: "org/model-gguf".into(),
+        install_id: None,
+        selection: None,
+        include_patterns: vec![
+            "Model-Q4_K_M-00001-of-00003.gguf".into(),
+            "Model-Q4_K_M-00002-of-00003.gguf".into(),
+            "Model-Q4_K_M-00003-of-00003.gguf".into(),
+        ],
+        infohash_v1: "e".repeat(40),
+        infohash_v2: None,
+        phase: "failed".into(),
+        downloaded_bytes: 0,
+        uploaded_bytes: 0,
+        total_bytes: 10_000,
+        live_peers: 0,
+        download_speed_bps: 0,
+        upload_speed_bps: 0,
+        upload_cap_bps: None,
+        error: Some("temporary network failure".into()),
+        updated_at: Utc::now(),
+    };
+    let encoded = serde_json::to_value(&status).unwrap();
+    let encoded_patterns = encoded["includePatterns"].as_array().unwrap();
+    assert_eq!(encoded_patterns.len(), 3);
+    assert_eq!(encoded_patterns[0], "Model-Q4_K_M-00001-of-00003.gguf");
+    let decoded: LiveTransferStatus = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.include_patterns, status.include_patterns);
+}
+
+#[tokio::test]
+async fn finding_22_and_19_sha256_provenance_distinguishes_skipped_policy_and_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("model-share/openface-cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let target_sha = "7".repeat(64);
+    let line = serde_json::to_string(&serde_json::json!({
+        "manifest": {
+            "schema_version": OPENFACE_SCHEMA_VERSION,
+            "repo_type": "model",
+            "repo_id": "org/local-provenance",
+            "revision": "a".repeat(40),
+            "upstream_url": "https://huggingface.co/org/local-provenance",
+            "license": "Apache-2.0",
+            "tier": 1,
+            "summary": "Local provenance fixture",
+            "piece_length": 16384,
+            "total_size_bytes": 1024,
+            "infohash_v1": "b".repeat(40),
+            "infohash_v2": "c".repeat(64),
+            "magnet_uri": format!("magnet:?xt=urn:btih:{}", "b".repeat(40)),
+            "files": [{ "path": "model-Q4_K_M.gguf", "size_bytes": 1024, "sha256": target_sha }],
+            "security": { "status": "safe", "has_pickle_files": false, "pickle_files": [] },
+            "created_at": Utc::now(),
+            "attestations": []
+        },
+        "seeder_count": 5,
+        "tracker_seeders": 5,
+        "health": "healthy",
+        "has_torrent_blob": true
+    }))
+    .unwrap();
+    fs::write(cache_dir.join("catalog-snapshot.jsonl"), line.as_bytes()).unwrap();
+    let meta = SnapshotMeta {
+        etag: None,
+        fetched_at: Utc::now(),
+        catalog_id: None,
+        configured_mirror_url: None,
+        source_url: "https://mirror.example.test".into(),
+        via_tor: false,
+        total_entries: 1,
+        verified_entries: 1,
+        rejected_entries: 0,
+    };
+    fs::write(
+        cache_dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Offline-only inspect (`include_pirateface: false`) MUST skip Pirate Face even in PrivateCloud.
+    let online_ctx = ControlPlaneContext {
+        tor_socks_proxy: None,
+        via_tor: false,
+        profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+    };
+    let skipped = find_sha256_provenance(tmp.path(), &target_sha, false, None, online_ctx)
+        .await
+        .unwrap();
+    assert_eq!(skipped.pirateface_status, RemoteLookupStatus::Skipped);
+    assert!(skipped.pirateface_error.is_none());
+    assert_eq!(skipped.openface_hits.len(), 1);
+    assert!(skipped.pirateface_hits.is_empty());
+
+    // 2. Policy denial preserves local hits and reports `PolicyDenied` rather than empty `Ok`.
+    let offline_ctx = ControlPlaneContext {
+        tor_socks_proxy: None,
+        via_tor: false,
+        profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: true,
+    };
+    let denied = find_sha256_provenance(tmp.path(), &target_sha, true, None, offline_ctx)
+        .await
+        .unwrap();
+    assert_eq!(denied.pirateface_status, RemoteLookupStatus::PolicyDenied);
+    assert!(denied.pirateface_error.as_deref().is_some_and(|e| !e.is_empty()));
+    assert_eq!(denied.openface_hits.len(), 1);
+
+    // 3. Unreachable remote endpoint (instant ECONNREFUSED on closed loopback SOCKS port) reports
+    //    `Unavailable` with error details instead of being swallowed into empty `Ok`.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let proxy = format!("socks5h://127.0.0.1:{closed_port}");
+    let unreachable_ctx = ControlPlaneContext {
+        tor_socks_proxy: Some(&proxy),
+        via_tor: true,
+        profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+    };
+    let unavailable = find_sha256_provenance(tmp.path(), &target_sha, true, None, unreachable_ctx)
+        .await
+        .unwrap();
+    assert_eq!(unavailable.pirateface_status, RemoteLookupStatus::Unavailable);
+    assert!(unavailable.pirateface_error.as_deref().is_some_and(|e| !e.is_empty()));
+    assert_eq!(unavailable.openface_hits.len(), 1);
+}
+
+#[test]
+fn finding_13_local_snapshot_pagination_reaches_rows_beyond_25() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("model-share/openface-cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let mut lines = Vec::with_capacity(60);
+    for i in 1..=60u64 {
+        let h1 = format!("{i:040x}");
+        let h2 = format!("{i:064x}");
+        let line = serde_json::to_string(&serde_json::json!({
+            "manifest": {
+                "schema_version": OPENFACE_SCHEMA_VERSION,
+                "repo_type": "model",
+                "repo_id": format!("org/model-{i:03}"),
+                "revision": h1,
+                "upstream_url": format!("https://huggingface.co/org/model-{i:03}"),
+                "license": "Apache-2.0",
+                "tier": 1,
+                "summary": format!("Model {i}"),
+                "piece_length": 16384,
+                "total_size_bytes": 1024 * i,
+                "infohash_v1": h1,
+                "infohash_v2": h2,
+                "magnet_uri": format!("magnet:?xt=urn:btih:{h1}"),
+                "files": [{ "path": "model.gguf", "size_bytes": 1024 * i, "sha256": h2 }],
+                "security": { "status": "safe", "has_pickle_files": false, "pickle_files": [] },
+                "created_at": Utc::now(),
+                "attestations": []
+            },
+            "seeder_count": 100 - i,
+            "tracker_seeders": 100 - i,
+            "health": "healthy",
+            "has_torrent_blob": true
+        }))
+        .unwrap();
+        lines.push(line);
+    }
+    fs::write(cache_dir.join("catalog-snapshot.jsonl"), lines.join("\n").as_bytes()).unwrap();
+    let meta = SnapshotMeta {
+        etag: None,
+        fetched_at: Utc::now(),
+        catalog_id: None,
+        configured_mirror_url: None,
+        source_url: "https://mirror.example.test".into(),
+        via_tor: false,
+        total_entries: 60,
+        verified_entries: 60,
+        rejected_entries: 0,
+    };
+    fs::write(
+        cache_dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let p1 = search_local_snapshot(
+        tmp.path(),
+        &OpenFaceBrowseQuery { limit: Some(25), offset: Some(0), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!((p1.items.len(), p1.total, p1.next_offset, p1.has_more), (25, 60, Some(25), true));
+
+    let p2 = search_local_snapshot(
+        tmp.path(),
+        &OpenFaceBrowseQuery { limit: Some(25), offset: Some(25), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!((p2.items.len(), p2.total, p2.next_offset, p2.has_more), (25, 60, Some(50), true));
+
+    let p3 = search_local_snapshot(
+        tmp.path(),
+        &OpenFaceBrowseQuery { limit: Some(25), offset: Some(50), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!((p3.items.len(), p3.total, p3.next_offset, p3.has_more), (10, 60, Some(60), false));
+
+    let mut all_ids = std::collections::BTreeSet::new();
+    for row in p1.items.into_iter().chain(p2.items).chain(p3.items) {
+        all_ids.insert(row.item.repo_id);
+    }
+    assert_eq!(all_ids.len(), 60);
 }
