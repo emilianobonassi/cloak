@@ -25,11 +25,13 @@ use crate::coordinator::{
     ModelDistributionCoordinator, REVOKED_BY_POLICY, SharingState,
 };
 use crate::openface::{
-    OPENFACE_DEFAULT_TRACKERS, OpenFaceCatalogEntry, OpenFaceError, OpenFaceManifest, OpenFaceSecurityAudit, OpenFaceSelection,
-    OpenFaceSourceRecord, OpenFaceVerifiedPackage, build_verified_package_from_parts, collect_local_dir_for_packing,
-    fetch_openface_verified_package_with_options, pack_openface_hybrid_files,
+    ControlPlaneContext, OPENFACE_DEFAULT_TRACKERS, OpenFaceCatalogEntry, OpenFaceError,
+    OpenFaceManifest, OpenFaceSecurityAudit, OpenFaceSelection, OpenFaceSourceRecord,
+    OpenFaceVerifiedPackage, build_verified_package_from_parts, check_control_plane_policy,
+    collect_local_dir_for_packing, fetch_openface_verified_package_with_options,
+    mirror_url_is_tor_onion, pack_openface_hybrid_files,
 };
-use crate::pirateface::fetch_pirateface_verified_package;
+use crate::pirateface::{PirateFacePackageRequest, fetch_pirateface_verified_package};
 use crate::sandbox::{WorkerSandboxPosture, probe_worker_sandbox_posture};
 use crate::transport::{
     RqbitTransport, TorrentTransferStats, TransferMode, TransferSessionSpec, TransportCapabilities,
@@ -147,6 +149,50 @@ pub struct PolicySyncOutcome {
     pub revoked_jobs: Vec<String>,
     pub revoked_shares: Vec<String>,
     pub stopped_live: usize,
+}
+
+/// Request options for starting an OpenFace verified HTTPS or confined P2P download.
+#[derive(Debug, Clone)]
+pub struct OpenFaceDownloadRequest {
+    pub data_dir: PathBuf,
+    pub selection: OpenFaceSelection,
+    pub include_patterns: Vec<String>,
+    pub use_p2p: bool,
+    pub allow_dht: bool,
+    pub tor_socks_proxy: Option<String>,
+    pub via_tor: bool,
+    pub profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub explicit_p2p_consent: bool,
+}
+
+/// Request options for starting a Pirate Face verified HTTPS or confined P2P download.
+#[derive(Debug, Clone)]
+pub struct PirateFaceDownloadRequest {
+    pub data_dir: PathBuf,
+    pub api_base: Option<String>,
+    pub repo_id: String,
+    pub quant: Option<String>,
+    pub include_patterns: Vec<String>,
+    pub license_hint: Option<String>,
+    pub use_p2p: bool,
+    pub allow_dht: bool,
+    pub tor_socks_proxy: Option<String>,
+    pub via_tor: bool,
+    pub profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub explicit_p2p_consent: bool,
+}
+
+struct PrepareJobContext<'a> {
+    data_dir: &'a Path,
+    id: Uuid,
+    prefix: &'static str,
+    use_p2p: bool,
+    source: ModelTransferSource,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+    sandbox_enforced: bool,
 }
 
 /// A stopper's side of one live transfer. The transfer's task alone owns its worker.
@@ -441,204 +487,196 @@ impl ShareRuntimeManager {
         offline_session_enforced: bool,
         explicit_p2p_consent: bool,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        self.start_openface_download_with_options(
+        self.start_openface_download_with_options(OpenFaceDownloadRequest {
             data_dir,
             selection,
-            Vec::new(),
+            include_patterns: Vec::new(),
             use_p2p,
             allow_dht,
-            None,
-            false,
+            tor_socks_proxy: None,
+            via_tor: false,
             profile,
             offline_session_enforced,
             explicit_p2p_consent,
-        )
+        })
         .await
     }
 
     /// Starts a verified HTTPS or opt-in confined P2P download for an OpenFace repo with optional
     /// selective quant `--include` patterns and Tor `.onion` control-plane routing.
-    #[allow(clippy::too_many_arguments)]
     pub async fn start_openface_download_with_options(
         self: &Arc<Self>,
-        data_dir: PathBuf,
-        selection: OpenFaceSelection,
-        include_patterns: Vec<String>,
-        use_p2p: bool,
-        allow_dht: bool,
-        tor_socks_proxy: Option<String>,
-        via_tor: bool,
-        profile: SecurityProfile,
-        offline_session_enforced: bool,
-        explicit_p2p_consent: bool,
+        req: OpenFaceDownloadRequest,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        let source = if use_p2p { ModelTransferSource::P2pDownload } else { ModelTransferSource::HttpsProvisioning };
+        let source = if req.use_p2p {
+            ModelTransferSource::P2pDownload
+        } else {
+            ModelTransferSource::HttpsProvisioning
+        };
         let (eff_profile, eff_offline) = self
-            .enforce_policy_for_start(profile, offline_session_enforced, source, "OpenFace model download")
+            .enforce_policy_for_start(
+                req.profile,
+                req.offline_session_enforced,
+                source,
+                "OpenFace model download",
+            )
             .map_err(OpenFaceError::PolicyDenied)?;
-        if use_p2p && !explicit_p2p_consent {
+        let tor_routed = req.via_tor || mirror_url_is_tor_onion(Some(&req.selection.mirror_url));
+        check_control_plane_policy(eff_profile, eff_offline, tor_routed, "OpenFace catalog & package access")?;
+        if req.use_p2p && !req.explicit_p2p_consent {
             return Err(OpenFaceError::PolicyDenied("Explicit user consent is required before joining a public P2P swarm.".into()));
         }
         let posture = probe_worker_sandbox_posture();
-        if use_p2p && !posture.p2p_allowed() {
+        if req.use_p2p && !posture.p2p_allowed() {
             return Err(OpenFaceError::PolicyDenied(posture.detail));
         }
 
         let id = Uuid::new_v4();
         let mut status = LiveTransferStatus::new(
             format!("job-{id}"),
-            if use_p2p { "download-p2p" } else { "download-https" },
-            selection.repo_id.clone(),
+            if req.use_p2p { "download-p2p" } else { "download-https" },
+            req.selection.repo_id.clone(),
             "checking",
         );
-        status.infohash_v1 = selection.infohash_v1.clone();
-        status.infohash_v2 = Some(selection.infohash_v2.clone());
-        status.selection = Some(selection.clone());
+        status.infohash_v1 = req.selection.infohash_v1.clone();
+        status.infohash_v2 = Some(req.selection.infohash_v2.clone());
+        status.selection = Some(req.selection.clone());
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.infohash_v1 == selection.infohash_v1) {
-                return Err(OpenFaceError::Transfer(format!("A download for '{}' is already in progress.", selection.repo_id)));
+            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.infohash_v1 == req.selection.infohash_v1) {
+                return Err(OpenFaceError::Transfer(format!("A download for '{}' is already in progress.", req.selection.repo_id)));
             }
             self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
             Self::insert_status(&mut map, status.clone());
         }
         let lookup = fetch_openface_verified_package_with_options(
-            &selection,
-            &include_patterns,
+            &req.selection,
+            &req.include_patterns,
             eff_profile,
             eff_offline,
-            tor_socks_proxy.as_deref(),
-            via_tor,
+            req.tor_socks_proxy.as_deref(),
+            tor_routed,
         );
+        let prep_ctx = PrepareJobContext {
+            data_dir: &req.data_dir,
+            id,
+            prefix: "openface",
+            use_p2p: req.use_p2p,
+            source,
+            profile: eff_profile,
+            offline_session_enforced: eff_offline,
+            sandbox_enforced: posture.p2p_allowed(),
+        };
         let prepared = unless_stopped(&mut signals.stop, lookup).await
             .unwrap_or(Err(OpenFaceError::Stopped))
             .and_then(|(pkg, record)| {
-                let job = self.prepare_download_job(
-                    &data_dir,
-                    id,
-                    &pkg,
-                    "openface",
-                    use_p2p,
-                    source,
-                    profile,
-                    offline_session_enforced,
-                    posture.p2p_allowed(),
-                    &signals.stop,
-                )?;
+                let job = self.prepare_download_job(&prep_ctx, &pkg, &signals.stop)?;
                 Ok((pkg, Some(record), job))
             });
-        self.launch_prepared_download(data_dir, status, prepared, signals, use_p2p, allow_dht)
+        self.launch_prepared_download(req.data_dir, status, prepared, signals, req.use_p2p, req.allow_dht)
     }
 
     /// Starts a verified HTTPS or opt-in confined P2P download for a Pirate Face Spotlight / repo
     /// listing with optional quant ID and selective `--include` patterns.
-    #[allow(clippy::too_many_arguments)]
     pub async fn start_pirateface_download(
         self: &Arc<Self>,
-        data_dir: PathBuf,
-        api_base: Option<String>,
-        repo_id: String,
-        quant: Option<String>,
-        include_patterns: Vec<String>,
-        license_hint: Option<String>,
-        use_p2p: bool,
-        allow_dht: bool,
-        tor_socks_proxy: Option<String>,
-        via_tor: bool,
-        profile: SecurityProfile,
-        offline_session_enforced: bool,
-        explicit_p2p_consent: bool,
+        req: PirateFaceDownloadRequest,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        let source = if use_p2p { ModelTransferSource::P2pDownload } else { ModelTransferSource::HttpsProvisioning };
+        let source = if req.use_p2p {
+            ModelTransferSource::P2pDownload
+        } else {
+            ModelTransferSource::HttpsProvisioning
+        };
         let (eff_profile, eff_offline) = self
-            .enforce_policy_for_start(profile, offline_session_enforced, source, "Pirate Face model download")
+            .enforce_policy_for_start(
+                req.profile,
+                req.offline_session_enforced,
+                source,
+                "Pirate Face model download",
+            )
             .map_err(OpenFaceError::PolicyDenied)?;
-        if use_p2p && !explicit_p2p_consent {
+        check_control_plane_policy(eff_profile, eff_offline, req.via_tor, "Pirate Face repo lookup")?;
+        if req.use_p2p && !req.explicit_p2p_consent {
             return Err(OpenFaceError::PolicyDenied("Explicit user consent is required before joining a public P2P swarm.".into()));
         }
         let posture = probe_worker_sandbox_posture();
-        if use_p2p && !posture.p2p_allowed() {
+        if req.use_p2p && !posture.p2p_allowed() {
             return Err(OpenFaceError::PolicyDenied(posture.detail));
         }
 
         let id = Uuid::new_v4();
         let status = LiveTransferStatus::new(
             format!("job-{id}"),
-            if use_p2p { "download-p2p" } else { "download-https" },
-            repo_id.clone(),
+            if req.use_p2p { "download-p2p" } else { "download-https" },
+            req.repo_id.clone(),
             "checking",
         );
         let (handle, mut signals) = live_signals();
         {
             let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.repo_id == repo_id) {
-                return Err(OpenFaceError::Transfer(format!("A download for '{repo_id}' is already in progress.")));
+            if map.values().any(|s| s.kind != "seed" && is_active_phase(&s.phase) && s.repo_id == req.repo_id) {
+                return Err(OpenFaceError::Transfer(format!("A download for '{}' is already in progress.", req.repo_id)));
             }
             self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
             Self::insert_status(&mut map, status.clone());
         }
         let lookup = fetch_pirateface_verified_package(
-            Some(&data_dir),
-            api_base.as_deref(),
-            &repo_id,
-            quant.as_deref(),
-            &include_patterns,
-            license_hint.as_deref(),
-            tor_socks_proxy.as_deref(),
-            via_tor,
-            eff_profile,
-            eff_offline,
+            PirateFacePackageRequest {
+                data_dir: Some(&req.data_dir),
+                api_base: req.api_base.as_deref(),
+                repo_id: &req.repo_id,
+                quant: req.quant.as_deref(),
+                include_patterns: &req.include_patterns,
+                license_hint: req.license_hint.as_deref(),
+            },
+            ControlPlaneContext {
+                tor_socks_proxy: req.tor_socks_proxy.as_deref(),
+                via_tor: req.via_tor,
+                profile: eff_profile,
+                offline_session_enforced: eff_offline,
+            },
         );
+        let prep_ctx = PrepareJobContext {
+            data_dir: &req.data_dir,
+            id,
+            prefix: "pirateface",
+            use_p2p: req.use_p2p,
+            source,
+            profile: eff_profile,
+            offline_session_enforced: eff_offline,
+            sandbox_enforced: posture.p2p_allowed(),
+        };
         let prepared = unless_stopped(&mut signals.stop, lookup).await
             .unwrap_or(Err(OpenFaceError::Stopped))
             .and_then(|(pkg, hf_backed)| {
-                if !use_p2p && !hf_backed {
+                if !req.use_p2p && !hf_backed {
                     return Err(OpenFaceError::Transfer(
                         "This Pirate Face listing is not hosted on Hugging Face; use confined P2P download.".into(),
                     ));
                 }
-                let job = self.prepare_download_job(
-                    &data_dir,
-                    id,
-                    &pkg,
-                    "pirateface",
-                    use_p2p,
-                    source,
-                    profile,
-                    offline_session_enforced,
-                    posture.p2p_allowed(),
-                    &signals.stop,
-                )?;
+                let job = self.prepare_download_job(&prep_ctx, &pkg, &signals.stop)?;
                 Ok((pkg, None, job))
             });
-        self.launch_prepared_download(data_dir, status, prepared, signals, use_p2p, allow_dht)
+        self.launch_prepared_download(req.data_dir, status, prepared, signals, req.use_p2p, req.allow_dht)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_download_job(
         &self,
-        data_dir: &Path,
-        id: Uuid,
+        ctx: &PrepareJobContext<'_>,
         pkg: &OpenFaceVerifiedPackage,
-        prefix: &str,
-        use_p2p: bool,
-        source: ModelTransferSource,
-        profile: SecurityProfile,
-        offline_session_enforced: bool,
-        sandbox_enforced: bool,
         stop: &watch::Receiver<bool>,
     ) -> Result<crate::coordinator::TransferJobRecord, OpenFaceError> {
-        self.with_coordinator(data_dir, |coord| {
+        self.with_coordinator(ctx.data_dir, |coord| {
             if *stop.borrow() { return Err(CoordinatorError::PolicyRevoked(STOPPED_REASON.into())); }
             let (ap, ao) = self
-                .enforce_policy_for_start(profile, offline_session_enforced, source, "Swarm model download")
+                .enforce_policy_for_start(ctx.profile, ctx.offline_session_enforced, ctx.source, "Swarm model download")
                 .map_err(CoordinatorError::PolicyRevoked)?;
             coord.sync_policy(ap, ao)?;
-            let plan = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, sandbox_enforced)?;
-            let avail_bytes = available_volume_bytes(data_dir).unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
-            let idem = format!("{prefix}-{}-{}-{}", pkg.audited.infohash_v1, if use_p2p { "p2p" } else { "https" }, id.simple());
-            coord.start_install_job_with_id(id, &idem, &plan, source, avail_bytes, sandbox_enforced, 4 * 3600)
+            let plan = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, ctx.sandbox_enforced)?;
+            let avail_bytes = available_volume_bytes(ctx.data_dir).unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
+            let idem = format!("{}-{}-{}-{}", ctx.prefix, pkg.audited.infohash_v1, if ctx.use_p2p { "p2p" } else { "https" }, ctx.id.simple());
+            coord.start_install_job_with_id(ctx.id, &idem, &plan, ctx.source, avail_bytes, ctx.sandbox_enforced, 4 * 3600)
         })
         .map_err(|e| OpenFaceError::Transfer(e.to_string()))
     }

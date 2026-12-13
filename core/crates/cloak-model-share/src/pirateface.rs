@@ -14,7 +14,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::Utc;
-use cloak_core::SecurityProfile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -27,12 +26,16 @@ use crate::contracts::{
     is_permissive_spdx_for_seeding, validate_binding_against_torrent,
 };
 use crate::openface::{
-    MAX_OPENFACE_JSON_BYTES, MAX_OPENFACE_TORRENT_BYTES, OPENFACE_SCHEMA_VERSION,
-    OpenFaceAuditedItem, OpenFaceCatalogEntry, OpenFaceError, OpenFaceFileEntry, OpenFaceManifest,
-    OpenFaceSecurityAudit, OpenFaceVerifiedPackage, build_control_plane_client,
-    check_control_plane_policy, read_bounded_bytes, select_files_for_include_patterns,
+    ControlPlaneContext, MAX_OPENFACE_JSON_BYTES, MAX_OPENFACE_TORRENT_BYTES,
+    OPENFACE_SCHEMA_VERSION, OpenFaceAuditedItem, OpenFaceCatalogEntry, OpenFaceError,
+    OpenFaceFileEntry, OpenFaceManifest, OpenFaceSecurityAudit, OpenFaceVerifiedPackage,
+    build_control_plane_client, check_control_plane_policy, read_bounded_bytes,
+    select_files_for_include_patterns, validate_control_plane_base_url,
 };
-use crate::snapshot::verified_repos_in_local_snapshot;
+use crate::snapshot::{
+    VerifiedSnapshotManifest, snapshot_match_for_files, snapshot_matches_maker,
+    snapshot_matches_spotlight, verified_manifests_in_local_snapshot,
+};
 
 pub const DEFAULT_PIRATEFACE_API: &str = "https://pirateface.co";
 pub const PIRATEFACE_DEFAULT_TRACKERS: &[&str] = &[
@@ -52,20 +55,53 @@ pub fn canonical_pirateface_piece_length(total_bytes: u64) -> u64 {
     piece
 }
 
+pub fn validate_pirateface_api_url_with_tor(raw: Option<&str>, via_tor: bool) -> Result<String, OpenFaceError> {
+    validate_control_plane_base_url(raw, DEFAULT_PIRATEFACE_API, via_tor, false, "Pirate Face API")
+}
+
 pub fn validate_pirateface_api_url(raw: Option<&str>) -> Result<String, OpenFaceError> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_PIRATEFACE_API);
-    let parsed = Url::parse(trimmed).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
-    let host = parsed.host_str().ok_or_else(|| OpenFaceError::InvalidMirror("missing host".into()))?;
-    let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
-    match parsed.scheme() {
-        "https" => {}
-        "http" if is_loopback => {}
-        other => return Err(OpenFaceError::InvalidMirror(format!("Pirate Face API must use https:// (got '{other}://')"))),
+    validate_pirateface_api_url_with_tor(raw, false)
+}
+
+/// Strictly validates a Pirate Face API relative `.torrent` path against `base`,
+/// rejecting scheme-relative `//`, traversal `..`, percent-encoded traversal (`%2e`), `@`, `\`,
+/// `?`, `#`, whitespace/control chars, cross-origin redirects, or paths outside `/api/torrents/`.
+pub fn validate_pirateface_torrent_url(base: &str, raw_rel: &str) -> Result<String, OpenFaceError> {
+    let Some(tail) = raw_rel.strip_prefix("/api/torrents/") else {
+        return Err(OpenFaceError::InvalidPayload(format!(
+            "Pirate Face .torrent path must start with /api/torrents/ (got '{raw_rel}')"
+        )));
+    };
+    if tail.is_empty()
+        || raw_rel.contains("//")
+        || raw_rel.contains("..")
+        || !tail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(OpenFaceError::InvalidPayload(format!(
+            "Pirate Face returned unsafe .torrent path '{raw_rel}'"
+        )));
     }
-    if parsed.username() != "" || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(OpenFaceError::InvalidMirror("Use the Pirate Face base URL without credentials, query, or fragment.".into()));
+    let base_url = Url::parse(base).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
+    let joined = base_url
+        .join(raw_rel)
+        .map_err(|e| OpenFaceError::InvalidPayload(format!("invalid Pirate Face .torrent URL: {e}")))?;
+    if joined.scheme() != base_url.scheme()
+        || joined.host() != base_url.host()
+        || joined.port_or_known_default() != base_url.port_or_known_default()
+        || !joined.username().is_empty()
+        || joined.password().is_some()
+        || joined.query().is_some()
+        || joined.fragment().is_some()
+        || !joined.path().starts_with("/api/torrents/")
+        || joined.path().contains("..")
+    {
+        return Err(OpenFaceError::InvalidPayload(
+            "Pirate Face .torrent URL escaped base origin or /api/torrents/ prefix.".into(),
+        ));
     }
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
+    Ok(joined.into())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,14 +345,20 @@ pub fn summarize_quant_label(files: &[PirateFaceFileRef]) -> String {
 pub async fn fetch_pirateface_home(
     data_dir: Option<&Path>,
     api_base: Option<&str>,
-    tor_socks_proxy: Option<&str>,
-    via_tor: bool,
-    profile: SecurityProfile,
-    offline_session_enforced: bool,
+    ctx: ControlPlaneContext<'_>,
 ) -> Result<PirateFaceHomeResponse, OpenFaceError> {
-    check_control_plane_policy(profile, offline_session_enforced, via_tor, "Pirate Face Spotlight feed")?;
-    let base = validate_pirateface_api_url(api_base)?;
-    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(if via_tor { 40 } else { 20 }))?;
+    check_control_plane_policy(
+        ctx.profile,
+        ctx.offline_session_enforced,
+        ctx.via_tor,
+        "Pirate Face Spotlight feed",
+    )?;
+    let base = validate_pirateface_api_url_with_tor(api_base, ctx.via_tor)?;
+    let client = build_control_plane_client(
+        ctx.tor_socks_proxy,
+        ctx.via_tor,
+        Duration::from_secs(if ctx.via_tor { 40 } else { 20 }),
+    )?;
     let resp = client
         .get(format!("{base}/api/home"))
         .send()
@@ -327,7 +369,9 @@ pub async fn fetch_pirateface_home(
     }
     let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
     let raw: RawHomeResponse = serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
-    let openface_verified = data_dir.map(verified_repos_in_local_snapshot).unwrap_or_default();
+    let openface_manifests = data_dir
+        .map(verified_manifests_in_local_snapshot)
+        .unwrap_or_default();
 
     let spotlights = raw
         .spotlights
@@ -336,7 +380,8 @@ pub async fn fetch_pirateface_home(
             let (target_seeders, progress_pct) = spotlight_target(s.seeders);
             let lic = s.license.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
             let seeding_eligible = lic.as_deref().is_some_and(is_permissive_spdx_for_seeding);
-            let openface_witness_verified = openface_verified.contains(&s.repo_id.to_ascii_lowercase());
+            let openface_witness_verified =
+                snapshot_matches_spotlight(&openface_manifests, &s.repo_id, &s.infohash);
             PirateFaceSpotlight {
                 repo_id: s.repo_id,
                 infohash: s.infohash,
@@ -365,7 +410,8 @@ pub async fn fetch_pirateface_home(
         .makers
         .into_iter()
         .map(|m| {
-            let openface_witness_verified = openface_verified.contains(&m.id.to_ascii_lowercase());
+            let openface_witness_verified =
+                snapshot_matches_maker(&openface_manifests, &m.id, &m.revision);
             PirateFaceMakerModel {
                 repo_id: m.id,
                 author: m.author,
@@ -388,7 +434,7 @@ pub async fn fetch_pirateface_home(
 
     Ok(PirateFaceHomeResponse {
         api_base: base,
-        via_tor,
+        via_tor: ctx.via_tor,
         spotlights,
         needs_seeders,
         makers,
@@ -398,24 +444,29 @@ pub async fn fetch_pirateface_home(
 
 /// Inspects a Pirate Face repository (`GET /api/torrents?repo=...[&quant=...]`) including its
 /// multi-quant options, file SHA-256 inventory, and pickle/Python security audit.
-#[allow(clippy::too_many_arguments)]
 pub async fn lookup_pirateface_repo(
     data_dir: Option<&Path>,
     api_base: Option<&str>,
     repo_id: &str,
     quant: Option<&str>,
-    tor_socks_proxy: Option<&str>,
-    via_tor: bool,
-    profile: SecurityProfile,
-    offline_session_enforced: bool,
+    ctx: ControlPlaneContext<'_>,
 ) -> Result<PirateFaceRepoLookup, OpenFaceError> {
-    check_control_plane_policy(profile, offline_session_enforced, via_tor, "Pirate Face repo lookup")?;
-    let base = validate_pirateface_api_url(api_base)?;
+    check_control_plane_policy(
+        ctx.profile,
+        ctx.offline_session_enforced,
+        ctx.via_tor,
+        "Pirate Face repo lookup",
+    )?;
+    let base = validate_pirateface_api_url_with_tor(api_base, ctx.via_tor)?;
     let repo = repo_id.trim();
     if repo.is_empty() || !repo.contains('/') || repo.contains("..") {
         return Err(OpenFaceError::InvalidPayload("Provide a valid Hugging Face repo ID (org/model).".into()));
     }
-    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(if via_tor { 40 } else { 20 }))?;
+    let client = build_control_plane_client(
+        ctx.tor_socks_proxy,
+        ctx.via_tor,
+        Duration::from_secs(if ctx.via_tor { 40 } else { 20 }),
+    )?;
     let mut url = Url::parse(&format!("{base}/api/torrents")).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
     {
         let mut qp = url.query_pairs_mut();
@@ -439,9 +490,22 @@ pub async fn lookup_pirateface_repo(
     let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
     let raw: RawTorrentLookup = serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
     let audit = OpenFaceSecurityAudit::for_local_paths(raw.files.iter().map(|f| f.path.as_str()));
-    let openface_verified = data_dir
-        .map(verified_repos_in_local_snapshot)
-        .is_some_and(|set| set.contains(&raw.repo_id.to_ascii_lowercase()));
+    let openface_manifests = data_dir
+        .map(verified_manifests_in_local_snapshot)
+        .unwrap_or_default();
+    let file_pairs: Vec<(&str, &str)> = raw
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_str()))
+        .collect();
+    let openface_verified = snapshot_match_for_files(
+        &openface_manifests,
+        &raw.repo_id,
+        &raw.revision,
+        Some(&raw.infohash),
+        &file_pairs,
+    )
+    .is_some();
 
     let quants = raw
         .quants
@@ -469,9 +533,10 @@ pub async fn lookup_pirateface_repo(
         })
         .collect();
 
-    let torrent_url = raw.torrent.as_deref().and_then(|rel| {
-        if rel.starts_with('/') { Some(format!("{base}{rel}")) } else { None }
-    });
+    let torrent_url = raw
+        .torrent
+        .as_deref()
+        .and_then(|rel| validate_pirateface_torrent_url(&base, rel).ok());
     let license = raw.license.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
     let seeding_eligible = license.as_deref().is_some_and(is_permissive_spdx_for_seeding);
 
@@ -497,7 +562,7 @@ pub async fn lookup_pirateface_repo(
         seeding_eligible,
         openface_witness_verified: openface_verified,
         note: if openface_verified {
-            "Listed on Pirate Face and cross-verified in local OpenFace Ed25519 witness snapshot.".into()
+            "Listed on Pirate Face and cryptographically matched (revision, infohash, and file SHA-256s) against local OpenFace Ed25519 witness snapshot.".into()
         } else {
             "Pirate Face community listing (SHA-256 verified against .torrent; no Ed25519 witness signature).".into()
         },
@@ -508,13 +573,15 @@ pub async fn lookup_pirateface_repo(
 pub async fn lookup_pirateface_by_sha256(
     api_base: Option<&str>,
     hashes: &[String],
-    tor_socks_proxy: Option<&str>,
-    via_tor: bool,
-    profile: SecurityProfile,
-    offline_session_enforced: bool,
+    ctx: ControlPlaneContext<'_>,
 ) -> Result<Vec<PirateFaceSha256Hit>, OpenFaceError> {
-    check_control_plane_policy(profile, offline_session_enforced, via_tor, "Pirate Face SHA-256 provenance lookup")?;
-    let base = validate_pirateface_api_url(api_base)?;
+    check_control_plane_policy(
+        ctx.profile,
+        ctx.offline_session_enforced,
+        ctx.via_tor,
+        "Pirate Face SHA-256 provenance lookup",
+    )?;
+    let base = validate_pirateface_api_url_with_tor(api_base, ctx.via_tor)?;
     let mut normalized: Vec<String> = hashes
         .iter()
         .map(|h| h.trim().to_ascii_lowercase())
@@ -525,7 +592,7 @@ pub async fn lookup_pirateface_by_sha256(
     if normalized.is_empty() {
         return Ok(Vec::new());
     }
-    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(30))?;
+    let client = build_control_plane_client(ctx.tor_socks_proxy, ctx.via_tor, Duration::from_secs(30))?;
     let mut hits = Vec::new();
     for chunk in normalized.chunks(100) {
         let resp = client
@@ -562,40 +629,40 @@ pub async fn lookup_pirateface_by_sha256(
     Ok(hits)
 }
 
+/// Parameters for downloading & verifying a Pirate Face package.
+#[derive(Debug, Clone)]
+pub struct PirateFacePackageRequest<'a> {
+    pub data_dir: Option<&'a Path>,
+    pub api_base: Option<&'a str>,
+    pub repo_id: &'a str,
+    pub quant: Option<&'a str>,
+    pub include_patterns: &'a [String],
+    pub license_hint: Option<&'a str>,
+}
+
 /// Downloads a Pirate Face repo lookup + its canonical BEP-52 `.torrent`, verifies exact infohash
 /// and per-file SHA-256 parity, applies optional selective quant `--include` patterns, and builds
 /// an `OpenFaceVerifiedPackage` ready for Cloak's crash-safe coordinator & confined worker.
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_pirateface_verified_package(
-    data_dir: Option<&Path>,
-    api_base: Option<&str>,
-    repo_id: &str,
-    quant: Option<&str>,
-    include_patterns: &[String],
-    license_hint: Option<&str>,
-    tor_socks_proxy: Option<&str>,
-    via_tor: bool,
-    profile: SecurityProfile,
-    offline_session_enforced: bool,
+    req: PirateFacePackageRequest<'_>,
+    ctx: ControlPlaneContext<'_>,
 ) -> Result<(OpenFaceVerifiedPackage, bool), OpenFaceError> {
-    let lookup = lookup_pirateface_repo(
-        data_dir,
-        api_base,
-        repo_id,
-        quant,
-        tor_socks_proxy,
-        via_tor,
-        profile,
-        offline_session_enforced,
-    )
-    .await?;
-    let torrent_url = lookup
+    let lookup = lookup_pirateface_repo(req.data_dir, req.api_base, req.repo_id, req.quant, ctx).await?;
+    let raw_torrent_url = lookup
         .torrent_url
         .as_deref()
-        .ok_or_else(|| OpenFaceError::InvalidPayload("Pirate Face listing has no .torrent file available.".into()))?;
-    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(if via_tor { 45 } else { 30 }))?;
+        .ok_or_else(|| OpenFaceError::InvalidPayload("Pirate Face listing has no safe .torrent URL available.".into()))?;
+    let rel_path = raw_torrent_url
+        .strip_prefix(lookup.api_base.trim_end_matches('/'))
+        .ok_or_else(|| OpenFaceError::InvalidPayload("Pirate Face .torrent URL escaped API base origin.".into()))?;
+    let verified_torrent_url = validate_pirateface_torrent_url(&lookup.api_base, rel_path)?;
+    let client = build_control_plane_client(
+        ctx.tor_socks_proxy,
+        ctx.via_tor,
+        Duration::from_secs(if ctx.via_tor { 45 } else { 30 }),
+    )?;
     let resp = client
-        .get(torrent_url)
+        .get(&verified_torrent_url)
         .send()
         .await
         .map_err(|e| OpenFaceError::Network(e.to_string()))?;
@@ -606,14 +673,19 @@ pub async fn fetch_pirateface_verified_package(
     let effective_license = lookup
         .license
         .as_deref()
-        .or(license_hint)
+        .or(req.license_hint)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let verified_manifests = req
+        .data_dir
+        .map(verified_manifests_in_local_snapshot)
+        .unwrap_or_default();
     let pkg = build_pirateface_verified_package_from_parts(
         &lookup,
         torrent_bytes,
-        include_patterns,
+        req.include_patterns,
         effective_license,
+        &verified_manifests,
     )?;
     Ok((pkg, lookup.hf_backed))
 }
@@ -623,6 +695,7 @@ pub fn build_pirateface_verified_package_from_parts(
     torrent_bytes: Vec<u8>,
     include_patterns: &[String],
     license_spdx: Option<&str>,
+    verified_snapshot_manifests: &[VerifiedSnapshotManifest],
 ) -> Result<OpenFaceVerifiedPackage, OpenFaceError> {
     let parsed = parse_v1_torrent_bytes(&torrent_bytes)
         .map_err(|e| OpenFaceError::VerificationFailed(format!("invalid Pirate Face .torrent: {e}")))?;
@@ -786,6 +859,24 @@ pub fn build_pirateface_verified_package_from_parts(
     validate_binding_against_torrent(&binding, &artifact, &parsed)
         .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
 
+    let selected_file_pairs: Vec<(&str, &str)> = artifact
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_str()))
+        .collect();
+    let expected_ih = (!is_partial).then_some(parsed.infohash_v1.as_str());
+    let matched_witness = snapshot_match_for_files(
+        verified_snapshot_manifests,
+        &lookup.repo_id,
+        &lookup.revision,
+        expected_ih,
+        &selected_file_pairs,
+    );
+    let witness_count = matched_witness.map_or(0, |m| m.locally_verified_witnesses);
+    let witness_labels = matched_witness
+        .map(|m| m.verified_witness_labels.clone())
+        .unwrap_or_default();
+
     let spdx = license_spdx.map(str::trim).filter(|s| !s.is_empty());
     let seeding_eligible = spdx.is_some_and(is_permissive_spdx_for_seeding);
     let scope = if seeding_eligible {
@@ -801,8 +892,8 @@ pub fn build_pirateface_verified_package_from_parts(
         evidence_urls_and_revisions: vec![format!("https://huggingface.co/{}/commit/{}", lookup.repo_id, lookup.revision)],
         required_notice_paths: notice_paths,
         allowed_scope: scope,
-        reviewer: if lookup.openface_witness_verified {
-            "pirateface+openface-witness-crosscheck".into()
+        reviewer: if witness_count > 0 {
+            format!("pirateface+openface-witness-crosscheck({witness_count}w)")
         } else {
             "pirateface-community-sha256".into()
         },
@@ -837,7 +928,7 @@ pub fn build_pirateface_verified_package_from_parts(
         attestations: Vec::new(),
         created_at: Utc::now(),
     };
-    let trust_badge = if lookup.openface_witness_verified {
+    let trust_badge = if witness_count > 0 {
         TrustBadge::OpenFaceWitnessAttested
     } else {
         TrustBadge::CommunityCatalogSha256Verified
@@ -859,13 +950,13 @@ pub fn build_pirateface_verified_package_from_parts(
         tracker_leechers: lookup.leechers,
         health: if lookup.seeders < 3 { "endangered".into() } else { "healthy".into() },
         has_torrent_blob: true,
-        locally_verified_witnesses: usize::from(lookup.openface_witness_verified),
-        valid_signature_count: usize::from(lookup.openface_witness_verified),
+        locally_verified_witnesses: witness_count,
+        valid_signature_count: witness_count,
         trust_badge,
         pickle_warning_files: security.pickle_files,
         has_python_code: security.has_python_code,
         python_warning_files: security.python_files,
-        verified_witness_labels: Vec::new(),
+        verified_witness_labels: witness_labels,
         seeding_eligible,
         seeding_denial_reason: (!seeding_eligible).then(|| "License is not in Cloak's permissive seeding allowlist (download-only)".into()),
         summary: String::new(),
@@ -877,7 +968,7 @@ pub fn build_pirateface_verified_package_from_parts(
         tracker_seeders: lookup.seeders,
         tracker_leechers: lookup.leechers,
         health: audited.health.clone(),
-        verified_witnesses: u64::from(lookup.openface_witness_verified),
+        verified_witnesses: witness_count as u64,
         has_torrent_blob: true,
     };
     let compat_manifest = ModelTorrentCompatManifest {

@@ -1,17 +1,22 @@
 //! Wave B1 & Pirate Face integration tests:
-//! - Tor `.onion` control-plane URL validation & transport-scoped witness key pinning
+//! - Tor `.onion` control-plane URL validation, SSRF/private-IP blocking & witness key pinning
+//! - Control-plane policy enforcement (`LocalOnly + via_tor` rejected, `OfflineSession` rejected)
 //! - Bounded streaming gzip catalog snapshot decompression, gzip-bomb rejection,
 //!   per-entry Ed25519 verification, offline zero-egress search, and reverse SHA-256 `find`
-//! - Selective quant `--include` glob filtering, companion/LICENSE retention, and
-//!   subset `TransportBindingV1` validation
-//! - Pirate Face piece length spec, quant labels, API URL validation, and
-//!   `.torrent` / SHA-256 parity + tamper rejection.
+//! - Selective quant `--include` glob filtering, companion/LICENSE retention, subset
+//!   `TransportBindingV1` validation, and non-BEP-47 boundary piece safety in `ReadOnlySeedStorage`
+//! - Pirate Face piece length spec, quant labels, `raw.torrent` same-origin validation,
+//!   cryptographic OpenFace snapshot cross-verification (anti-forgery), and tamper rejection.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use chrono::Utc;
-use cloak_model_share::bencode::parse_v1_torrent_bytes;
+use cloak_core::SecurityProfile;
+use cloak_model_share::bencode::{build_v1_torrent_bytes, parse_v1_torrent_bytes};
 use cloak_model_share::contracts::{
     RedistributionScope, TrustBadge, validate_binding_against_torrent,
 };
@@ -19,19 +24,23 @@ use cloak_model_share::openface::{
     DEFAULT_OPENFACE_MIRROR, OPENFACE_SCHEMA_VERSION, OPENFACE_TOR_ONION_HOST,
     OPENFACE_TOR_ONION_MIRROR, OpenFaceBrowseQuery, OpenFaceCatalogEntry, OpenFaceError,
     approved_openface_witness_keys, approved_openface_witness_keys_for_transport,
-    build_verified_package_with_includes, is_valid_tor_v3_onion_host, match_glob_ci,
-    mirror_url_is_tor_onion, pack_openface_hybrid_bytes, select_files_for_include_patterns,
-    validate_openface_mirror_url, validate_openface_mirror_url_with_tor,
+    build_verified_package_with_includes, check_control_plane_policy, is_valid_tor_v3_onion_host,
+    match_glob_ci, mirror_url_is_tor_onion, pack_openface_hybrid_bytes,
+    select_files_for_include_patterns, validate_openface_mirror_url,
+    validate_openface_mirror_url_with_tor,
 };
 use cloak_model_share::pirateface::{
     DEFAULT_PIRATEFACE_API, PirateFaceFileRef, PirateFaceRepoLookup,
     build_pirateface_verified_package_from_parts, canonical_pirateface_piece_length,
-    summarize_quant_label, validate_pirateface_api_url,
+    summarize_quant_label, validate_pirateface_api_url, validate_pirateface_api_url_with_tor,
+    validate_pirateface_torrent_url,
 };
 use cloak_model_share::snapshot::{
-    SnapshotMeta, decompress_snapshot_bounded, find_in_local_snapshot_by_sha256,
-    parse_and_verify_snapshot, search_local_snapshot,
+    SnapshotMeta, VerifiedSnapshotManifest, decompress_snapshot_bounded,
+    find_in_local_snapshot_by_sha256, parse_and_verify_snapshot, search_local_snapshot,
+    snapshot_matches_maker, snapshot_matches_spotlight,
 };
+use cloak_model_share::transport::{RqbitTransport, TransferMode, TransferSessionSpec};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
@@ -67,6 +76,130 @@ fn tor_onion_mirror_validation_and_witness_pinning_fail_closed() {
         other_onion
     );
     assert!(approved_openface_witness_keys_for_transport(&other_onion, true).is_empty());
+}
+
+#[test]
+fn control_plane_url_ssrf_and_pirateface_torrent_path_guards() {
+    let ssrf_urls = [
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://172.16.0.1",
+        "https://192.168.1.1",
+        "https://100.64.0.1",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://localhost",
+        "https://localhost.",
+        "http://localhost.",
+        "https://sub.localhost",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::ffff:169.254.169.254]",
+        "https://[::ffff:10.0.0.1]",
+        "https://[fc00::1]",
+        "https://[fe80::1]",
+        "https://[2001:db8::1]",
+        "https://router.local",
+        "https://metadata.internal",
+        "https://singlelabel",
+    ];
+    for url in ssrf_urls {
+        assert!(
+            validate_openface_mirror_url_with_tor(Some(url), false).is_err(),
+            "openface clearnet must reject {url}"
+        );
+        assert!(
+            validate_openface_mirror_url_with_tor(Some(url), true).is_err(),
+            "openface Tor must reject {url}"
+        );
+        assert!(
+            validate_pirateface_api_url_with_tor(Some(url), false).is_err(),
+            "pirateface clearnet must reject {url}"
+        );
+        assert!(
+            validate_pirateface_api_url_with_tor(Some(url), true).is_err(),
+            "pirateface Tor must reject {url}"
+        );
+    }
+
+    // Loopback `http://` is permitted ONLY for clearnet local tests, NEVER when `via_tor == true`.
+    for loopback in ["http://127.0.0.1:8080", "http://[::1]:8080", "http://localhost:8080"] {
+        assert!(validate_openface_mirror_url_with_tor(Some(loopback), false).is_ok());
+        assert!(validate_pirateface_api_url_with_tor(Some(loopback), false).is_ok());
+        assert!(
+            validate_openface_mirror_url_with_tor(Some(loopback), true).is_err(),
+            "openface Tor must reject loopback {loopback}"
+        );
+        assert!(
+            validate_pirateface_api_url_with_tor(Some(loopback), true).is_err(),
+            "pirateface Tor must reject loopback {loopback}"
+        );
+    }
+
+    // Pirate Face API does not permit `.onion` URLs even when `via_tor == true`.
+    assert!(validate_pirateface_api_url_with_tor(Some(OPENFACE_TOR_ONION_MIRROR), true).is_err());
+
+    // `raw.torrent` relative path validation: accept strict same-origin `/api/torrents/<file>` only.
+    let valid_tor = validate_pirateface_torrent_url(
+        DEFAULT_PIRATEFACE_API,
+        "/api/torrents/0123456789abcdef0123456789abcdef01234567.torrent",
+    )
+    .unwrap();
+    assert_eq!(
+        valid_tor,
+        "https://pirateface.co/api/torrents/0123456789abcdef0123456789abcdef01234567.torrent"
+    );
+    let bad_rel_paths = [
+        "//evil.example/api/torrents/a.torrent",
+        "/api/torrents/../../etc/passwd",
+        "/api/torrents/..%2fsecret",
+        "/api/torrents/%2e%2e/secret",
+        "/api/torrents/a.torrent@evil.example",
+        "/api/torrents/a.torrent?token=1",
+        "/api/torrents/a.torrent#frag",
+        "/api/torrents/a\\b.torrent",
+        "/api/torrents/a\nb.torrent",
+        "/api/torrents/a b.torrent",
+        "/api/torrents/",
+        "/api/other/a.torrent",
+        "https://evil.example/api/torrents/a.torrent",
+    ];
+    for rel in bad_rel_paths {
+        assert!(
+            validate_pirateface_torrent_url(DEFAULT_PIRATEFACE_API, rel).is_err(),
+            "must reject unsafe Pirate Face torrent path '{rel}'"
+        );
+    }
+}
+
+#[test]
+fn control_plane_policy_rejects_local_only_tor_and_offline_session() {
+    // LocalOnly forbids Tor egress (`NetworkTrafficMonitor::localOnlyLeak`) while allowing clearnet HTTPS provisioning.
+    assert!(matches!(
+        check_control_plane_policy(SecurityProfile::LocalOnly, false, true, "test"),
+        Err(OpenFaceError::PolicyDenied(_))
+    ));
+    assert!(check_control_plane_policy(SecurityProfile::LocalOnly, false, false, "test").is_ok());
+
+    // AnonCloud forbids clearnet HTTPS while permitting Tor-routed (`socks5h://`) control-plane reads.
+    assert!(matches!(
+        check_control_plane_policy(SecurityProfile::AnonCloud, false, false, "test"),
+        Err(OpenFaceError::PolicyDenied(_))
+    ));
+    assert!(check_control_plane_policy(SecurityProfile::AnonCloud, false, true, "test").is_ok());
+
+    // PrivateCloud permits both clearnet and Tor control-plane reads.
+    assert!(check_control_plane_policy(SecurityProfile::PrivateCloud, false, false, "test").is_ok());
+    assert!(check_control_plane_policy(SecurityProfile::PrivateCloud, false, true, "test").is_ok());
+
+    // Strict Offline Session blocks ALL control-plane network reads regardless of profile or Tor.
+    for profile in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud, SecurityProfile::PrivateCloud] {
+        for via_tor in [false, true] {
+            assert!(matches!(
+                check_control_plane_policy(profile, true, via_tor, "test"),
+                Err(OpenFaceError::PolicyDenied(_))
+            ));
+        }
+    }
 }
 
 #[test]
@@ -306,7 +439,7 @@ fn selective_quant_include_patterns_and_subset_binding_validation() {
 }
 
 #[test]
-fn pirateface_piece_length_quant_labels_and_verified_package_parity() {
+fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
     assert_eq!(canonical_pirateface_piece_length(0), 256 * 1024);
     assert_eq!(canonical_pirateface_piece_length(100 * 1024 * 1024), 256 * 1024);
     let ten_gib = 10u64 * 1024 * 1024 * 1024;
@@ -321,8 +454,8 @@ fn pirateface_piece_length_quant_labels_and_verified_package_parity() {
     assert!(validate_pirateface_api_url(Some("https://user:pass@pirateface.co")).is_err());
 
     let label = summarize_quant_label(&[
-        PirateFaceFileRef { path: "Inkling-2-Mini-Q4_K_M.gguf".into(), sha256: "a".repeat(64) },
-        PirateFaceFileRef { path: "Inkling-2-Mini-Q8_0.gguf".into(), sha256: "b".repeat(64) },
+        PirateFaceFileRef { path: "Qwen3-8B-Instruct-Q4_K_M.gguf".into(), sha256: "a".repeat(64) },
+        PirateFaceFileRef { path: "Qwen3-8B-Instruct-Q8_0.gguf".into(), sha256: "b".repeat(64) },
         PirateFaceFileRef { path: "mmproj-BF16.gguf".into(), sha256: "c".repeat(64) },
     ]);
     assert_eq!(label, "Q4_K_M · Q8_0");
@@ -347,6 +480,24 @@ fn pirateface_piece_length_quant_labels_and_verified_package_parity() {
         .iter()
         .map(|f| PirateFaceFileRef { path: f.path.clone(), sha256: f.sha256.clone() })
         .collect();
+    let verified_manifest = VerifiedSnapshotManifest {
+        repo_id: "OBLITERATUS/Inkling-2-Mini-OBLITERATED".into(),
+        revision: "4".repeat(40),
+        infohash_v1: parsed.infohash_v1.clone(),
+        locally_verified_witnesses: 2,
+        verified_witness_labels: vec!["openface-witness-1".into(), "openface-epyc-datasets".into()],
+        file_sha256s: packed
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), f.sha256.to_ascii_lowercase()))
+            .collect::<BTreeMap<_, _>>(),
+    };
+
+    // `/api/home` Spotlight & Maker cross-checks require exact infohash / revision, never `repo_id` alone.
+    assert!(snapshot_matches_spotlight(&[verified_manifest.clone()], &verified_manifest.repo_id, &parsed.infohash_v1));
+    assert!(!snapshot_matches_spotlight(&[verified_manifest.clone()], &verified_manifest.repo_id, &"f".repeat(40)));
+    assert!(snapshot_matches_maker(&[verified_manifest.clone()], &verified_manifest.repo_id, &"4".repeat(40)));
+    assert!(!snapshot_matches_maker(&[verified_manifest.clone()], &verified_manifest.repo_id, &"5".repeat(40)));
 
     let mut lookup = PirateFaceRepoLookup {
         api_base: DEFAULT_PIRATEFACE_API.into(),
@@ -368,59 +519,188 @@ fn pirateface_piece_length_quant_labels_and_verified_package_parity() {
         has_python_code: false,
         python_warning_files: Vec::new(),
         seeding_eligible: true,
-        openface_witness_verified: false,
+        // Even if caller flips this bool to true, `build_pirateface_verified_package_from_parts`
+        // MUST verify against `verified_snapshot_manifests` cryptographically!
+        openface_witness_verified: true,
         note: String::new(),
     };
 
-    // Full community listing carries honest `CommunityCatalogSha256Verified` trust badge.
-    let full = build_pirateface_verified_package_from_parts(
+    // 1. Without a matching local OpenFace snapshot manifest -> stays `CommunityCatalogSha256Verified` with 0 witnesses.
+    let unattested = build_pirateface_verified_package_from_parts(
         &lookup,
         packed.torrent_bytes.clone(),
         &[],
         Some("Apache-2.0"),
+        &[],
     )
     .unwrap();
-    assert_eq!(full.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);
-    assert_eq!(full.rights.allowed_scope, RedistributionScope::CuratedPublicSwarm);
-    assert!(full.selected_file_indices.is_none());
-    validate_binding_against_torrent(&full.binding, &full.artifact, &full.parsed_torrent).unwrap();
+    assert_eq!(unattested.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);
+    assert_eq!(unattested.audited.locally_verified_witnesses, 0);
+    assert_eq!(unattested.audited.valid_signature_count, 0);
+    assert_eq!(unattested.rights.allowed_scope, RedistributionScope::CuratedPublicSwarm);
+    validate_binding_against_torrent(&unattested.binding, &unattested.artifact, &unattested.parsed_torrent).unwrap();
 
-    // Selective quant + cross-verified in local OpenFace snapshot + unspecified license -> download-only.
-    lookup.openface_witness_verified = true;
+    // 2. Exact `(repo_id, revision, infohash_v1, file SHA-256s)` match promotes to `OpenFaceWitnessAttested`.
+    let attested = build_pirateface_verified_package_from_parts(
+        &lookup,
+        packed.torrent_bytes.clone(),
+        &[],
+        Some("Apache-2.0"),
+        &[verified_manifest.clone()],
+    )
+    .unwrap();
+    assert_eq!(attested.audited.trust_badge, TrustBadge::OpenFaceWitnessAttested);
+    assert_eq!(attested.audited.locally_verified_witnesses, 2);
+    assert_eq!(attested.audited.valid_signature_count, 2);
+    assert_eq!(attested.audited.verified_witness_labels.len(), 2);
+
+    // 3. Selective quant subset matching exact `(repo_id, revision, selected file SHA-256s)` promotes cleanly.
     let partial = build_pirateface_verified_package_from_parts(
         &lookup,
         packed.torrent_bytes.clone(),
         &["*Q4_K_M*.gguf".into()],
         None,
+        &[verified_manifest.clone()],
     )
     .unwrap();
     assert_eq!(partial.audited.trust_badge, TrustBadge::OpenFaceWitnessAttested);
+    assert_eq!(partial.audited.locally_verified_witnesses, 2);
     assert_eq!(partial.rights.allowed_scope, RedistributionScope::DownloadOnlyNoSeeding);
     assert!(partial.selected_file_indices.is_some());
     assert!(!partial.artifact.files.iter().any(|f| f.path == "Inkling-2-Mini-Q8_0.gguf"));
     validate_binding_against_torrent(&partial.binding, &partial.artifact, &partial.parsed_torrent).unwrap();
 
-    // Infohash mismatch MUST fail closed.
+    // 4. Forged revision under a known OpenFace `repo_id` MUST NOT mint `OpenFaceWitnessAttested`.
+    let mut forged_rev = lookup.clone();
+    forged_rev.revision = "5".repeat(40);
+    let rev_res = build_pirateface_verified_package_from_parts(
+        &forged_rev,
+        packed.torrent_bytes.clone(),
+        &[],
+        Some("Apache-2.0"),
+        &[verified_manifest.clone()],
+    )
+    .unwrap();
+    assert_eq!(rev_res.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);
+    assert_eq!(rev_res.audited.locally_verified_witnesses, 0);
+
+    // 5. Trojanized weights (altered file SHA-256) under a known OpenFace `repo_id` + matching revision
+    //    MUST stay `CommunityCatalogSha256Verified` with 0 witnesses.
+    let trojan_q4 = vec![0x99u8; 20_000];
+    let trojan_packed = pack_openface_hybrid_bytes(
+        "OBLITERATUS--Inkling-2-Mini-OBLITERATED@444444444444",
+        &[
+            ("Inkling-2-Mini-Q4_K_M.gguf", &trojan_q4),
+            ("Inkling-2-Mini-Q8_0.gguf", &q8),
+            ("LICENSE", b"Apache-2.0\n"),
+        ],
+        Some(16_384),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let trojan_lookup = PirateFaceRepoLookup {
+        infohash: trojan_packed.infohash_v1.clone(),
+        files: trojan_packed
+            .files
+            .iter()
+            .map(|f| PirateFaceFileRef { path: f.path.clone(), sha256: f.sha256.clone() })
+            .collect(),
+        ..lookup.clone()
+    };
+    let trojan_res = build_pirateface_verified_package_from_parts(
+        &trojan_lookup,
+        trojan_packed.torrent_bytes,
+        &["*Q4_K_M*.gguf".into()],
+        Some("Apache-2.0"),
+        &[verified_manifest.clone()],
+    )
+    .unwrap();
+    assert_eq!(trojan_res.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);
+    assert_eq!(trojan_res.audited.locally_verified_witnesses, 0);
+
+    // 6. Full-repo torrent with altered `infohash_v1` MUST NOT mint `OpenFaceWitnessAttested`.
+    let mut diff_ih_manifest = verified_manifest;
+    diff_ih_manifest.infohash_v1 = "9".repeat(40);
+    let diff_ih_res = build_pirateface_verified_package_from_parts(
+        &lookup,
+        packed.torrent_bytes.clone(),
+        &[],
+        Some("Apache-2.0"),
+        &[diff_ih_manifest],
+    )
+    .unwrap();
+    assert_eq!(diff_ih_res.audited.trust_badge, TrustBadge::CommunityCatalogSha256Verified);
+    assert_eq!(diff_ih_res.audited.locally_verified_witnesses, 0);
+
+    // 7. Infohash mismatch, missing file SHA-256, and short revision still fail closed.
     let mut bad_ih = lookup.clone();
     bad_ih.infohash = "f".repeat(40);
     assert!(matches!(
-        build_pirateface_verified_package_from_parts(&bad_ih, packed.torrent_bytes.clone(), &[], Some("Apache-2.0")),
+        build_pirateface_verified_package_from_parts(&bad_ih, packed.torrent_bytes.clone(), &[], Some("Apache-2.0"), &[]),
         Err(OpenFaceError::VerificationFailed(_))
     ));
-
-    // Missing file SHA-256 in API response MUST fail closed.
     let mut missing_sha = lookup.clone();
     missing_sha.files.pop();
     assert!(matches!(
-        build_pirateface_verified_package_from_parts(&missing_sha, packed.torrent_bytes.clone(), &[], Some("Apache-2.0")),
+        build_pirateface_verified_package_from_parts(&missing_sha, packed.torrent_bytes.clone(), &[], Some("Apache-2.0"), &[]),
         Err(OpenFaceError::VerificationFailed(_))
     ));
-
-    // Short / non-40-hex commit revision MUST fail closed.
-    let mut short_rev = lookup;
-    short_rev.revision = "main".into();
+    lookup.revision = "main".into();
     assert!(matches!(
-        build_pirateface_verified_package_from_parts(&short_rev, packed.torrent_bytes, &[], Some("Apache-2.0")),
+        build_pirateface_verified_package_from_parts(&lookup, packed.torrent_bytes, &[], Some("Apache-2.0"), &[]),
         Err(OpenFaceError::VerificationFailed(_))
     ));
+}
+
+#[tokio::test]
+async fn readonly_seed_storage_never_advertises_incomplete_boundary_pieces() {
+    // Non-BEP-47 v1 torrent where `selected.gguf` (20,000 B) and `unselected.gguf` (20,000 B)
+    // share piece 1 (`16,384..32,768`). Only `selected.gguf` is present on disk.
+    let selected_bytes = vec![0xA5u8; 20_000];
+    let unselected_bytes = vec![0x5Au8; 20_000];
+    let torrent = build_v1_torrent_bytes(
+        "boundary-test",
+        &[("selected.gguf", &selected_bytes), ("unselected.gguf", &unselected_bytes)],
+        16_384,
+        None,
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("selected.gguf"), &selected_bytes).unwrap();
+
+    let session = RqbitTransport::start_session(TransferSessionSpec {
+        mode: TransferMode::ReadOnlySeed,
+        torrent_bytes: torrent,
+        target_dir: dir.path().to_path_buf(),
+        initial_peers: Vec::new(),
+        approved_trackers: Vec::new(),
+        allow_dht: false,
+        upload_limit_bps: None,
+        download_limit_bps: None,
+        seed_listen_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        allow_loopback_peers_for_test: true,
+        only_files: Some(vec![0]),
+    })
+    .await
+    .unwrap();
+
+    // Wait briefly for initial hash check to verify piece 0 while rejecting boundary piece 1.
+    let mut observed = session.stats();
+    for _ in 0..40 {
+        observed = session.stats();
+        if observed.downloaded_bytes >= 16_384 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(observed.total_bytes, 20_000);
+    assert!(
+        observed.downloaded_bytes <= 16_384,
+        "ReadOnlySeedStorage must not claim incomplete boundary piece (got {} bytes)",
+        observed.downloaded_bytes
+    );
+    assert!(!observed.finished);
+    session.stop().await;
 }
