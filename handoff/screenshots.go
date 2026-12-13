@@ -76,25 +76,42 @@ func (b *callBroker[Req, Res]) finish(ticket string, res *Res) {
 	}
 }
 
+func (b *callBroker[Req, Res]) enqueueLocked(limit int, ticket string, req Req, streamBuf int) (*pendingCall[Req, Res], string, bool) {
+	if len(b.calls) >= limit {
+		return nil, "", false
+	}
+	call := &pendingCall[Req, Res]{ticket: ticket, request: req, done: make(chan Res, 1)}
+	if streamBuf > 0 {
+		call.chunks, call.closed = make(chan string, streamBuf), make(chan struct{})
+	}
+	b.calls = append(b.calls, call)
+	wakeDesktop()
+	return call, b.epoch, true
+}
+
+func (b *callBroker[Req, Res]) removeLocked(call *pendingCall[Req, Res]) {
+	if call.closed != nil {
+		close(call.closed)
+	}
+	b.calls = slices.DeleteFunc(b.calls, func(p *pendingCall[Req, Res]) bool { return p == call })
+}
+
 // dispatchCallLocked expects s.mu to be held and always unlocks it before returning.
 func dispatchCallLocked[Req, Res any](
 	s *server, b *callBroker[Req, Res], w http.ResponseWriter, r *http.Request,
 	limit int, timeout time.Duration, timeoutCode int, timeoutMsg, changedMsg, ticket string, req Req,
 ) (Res, bool) {
 	var zero Res
-	if len(b.calls) >= limit {
+	call, epoch, ok := b.enqueueLocked(limit, ticket, req, 0)
+	if !ok {
 		s.mu.Unlock()
 		http.Error(w, "Mac is busy", 429)
 		return zero, false
 	}
-	epoch := b.epoch
-	call := &pendingCall[Req, Res]{ticket: ticket, request: req, done: make(chan Res, 1)}
-	b.calls = append(b.calls, call)
-	wakeDesktop()
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		b.calls = slices.DeleteFunc(b.calls, func(p *pendingCall[Req, Res]) bool { return p == call })
+		b.removeLocked(call)
 		s.mu.Unlock()
 	}()
 	timer := time.NewTimer(timeout)

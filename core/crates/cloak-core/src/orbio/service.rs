@@ -24,11 +24,11 @@ use super::{
     OrbioPrivateTextRequest, OrbioPrivateTextResult, OrbioProgressStage, OrbioServingProvider,
     OrbioSpendSink, OrbioSuiteStatus, OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec,
     OrbioVerificationOutcome, OrbioVerificationReceipt, ReservationDropGuard,
-    authorize_orbio_spend,
+    authorize_orbio_spend, begin_orbio_journal,
     broker::{ORBIO_BROKER_SENTINEL_TOKEN, OrbioNetworkBroker},
     infra,
     oauth::OrbioOAuthManager,
-    policy, settle_tool_cost, tools,
+    policy, require_private_cloud, settle_tool_cost, tools, transition_orbio_journal,
     worker::{SandboxedOrbioWorker, locate_incognito_worker},
 };
 use crate::{
@@ -148,9 +148,7 @@ impl OrbioService {
     fn record_receipt(&self, receipt: OrbioVerificationReceipt) { self.receipts.record(receipt); }
 
     fn transition_journal(&self, op_id: Uuid, state: OperationState, cost: Option<CostStatus>) {
-        if let Ok(mut j) = self.journal.lock() {
-            let _ = j.transition(op_id, state, cost, Utc::now());
-        }
+        transition_orbio_journal(&self.journal, op_id, state, cost);
     }
 
     fn take_cancelled(&self, cancel_op_id: Uuid, journal_op_id: Uuid) -> bool {
@@ -313,9 +311,7 @@ impl OrbioService {
         model: &str,
         via_tor: bool,
     ) -> Result<Value, OrbioError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Incognito")));
-        }
+        require_private_cloud(profile, "Orbio Incognito")?;
         let token = self.oauth.access_token(profile, via_tor, Utc::now()).await?;
         let (node_bin, worker_script) = self.require_worker_paths(
             "Pinned Node runtime (>=22.15) or workers/orbio-incognito/src/worker.mjs not found.",
@@ -373,9 +369,7 @@ impl OrbioService {
     where
         F: FnMut(OrbioProgressStage),
     {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Incognito")));
-        }
+        require_private_cloud(profile, "Orbio Incognito")?;
         if req.prompt.trim().is_empty() {
             return Err(OrbioError::CapabilityUnsupported("empty prompt text".into()));
         }
@@ -409,21 +403,16 @@ impl OrbioService {
             now,
         )?;
 
-        let op_rec = match self
-            .journal
-            .lock()
-            .map_err(|_| OrbioError::WorkerUnavailable("journal lock poisoned".into()))
-            .and_then(|mut j| {
-                j.begin(req.grant_id, ProviderId::OrbioIncognito, Some(reservation_id), prompt_hash, now)
-                    .map_err(|e| OrbioError::WorkerUnavailable(format!("journal begin failed: {e}")))
-            }) {
-            Ok(r) => r,
-            Err(e) => {
-                spend_sink.release(reservation_id, true);
-                return Err(e);
-            }
-        };
-        let journal_op_id = op_rec.operation_id;
+        let journal_op_id = begin_orbio_journal(
+            &self.journal,
+            req.grant_id,
+            ProviderId::OrbioIncognito,
+            Some(reservation_id),
+            prompt_hash,
+            now,
+            spend_sink,
+            |e| OrbioError::WorkerUnavailable(format!("journal begin failed: {e}")),
+        )?;
         let cancel_op_id = req.operation_id.unwrap_or(journal_op_id);
 
         let mut run_drop_guard = ReservationDropGuard::new(
@@ -737,6 +726,11 @@ fn orbio_to_val<T: serde::Serialize>(v: T) -> Result<Value, OrbioError> {
     serde_json::to_value(v).map_err(|e| OrbioError::InvalidRequest(e.to_string()))
 }
 
+fn parse_orbio_dispatch_req<T: serde::de::DeserializeOwned>(params: &Value, label: &str) -> Result<T, OrbioError> {
+    serde_json::from_value(params.get("request").unwrap_or(params).clone())
+        .map_err(|e| OrbioError::InvalidRequest(format!("invalid {label} request: {e}")))
+}
+
 impl OrbioService {
     /// Shared cross-host dispatcher for Orbio actions used by both `cloak-ffi` and `windows/src-tauri`.
     /// Returns `Ok(None)` for host-specific actions (`status`, `start_oauth`, `gateway_http`, etc.).
@@ -746,21 +740,13 @@ impl OrbioService {
         params: &Value,
         ctx: &OrbioDispatchCtx<'_>,
     ) -> Result<Option<Value>, OrbioError> {
-        let via_tor = if ctx.allow_param_via_tor {
-            params.get("viaTor").and_then(Value::as_bool).unwrap_or(ctx.via_tor)
-        } else {
-            ctx.via_tor
-        };
-        let eff_policy = || -> SpendPolicy {
-            if ctx.allow_param_spend_policy {
-                params
-                    .get("spendPolicy")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_else(|| ctx.spend_policy.clone())
-            } else {
-                ctx.spend_policy.clone()
-            }
-        };
+        let via_tor = crate::storage::resolve_param_override(ctx.allow_param_via_tor, params, "viaTor", ctx.via_tor);
+        let eff_policy = || crate::storage::resolve_param_override(
+            ctx.allow_param_spend_policy,
+            params,
+            "spendPolicy",
+            ctx.spend_policy.clone(),
+        );
         let out = match action {
             "complete_oauth" => {
                 let state = params.get("state").and_then(Value::as_str).unwrap_or("");
@@ -792,45 +778,27 @@ impl OrbioService {
                 self.doctor(ctx.profile, provider, model, via_tor).await?
             }
             "run_private_text" => {
-                let raw = params.get("request").unwrap_or(params);
-                let mut req: OrbioPrivateTextRequest = serde_json::from_value(raw.clone())
-                    .map_err(|e| OrbioError::InvalidRequest(format!("invalid private text request: {e}")))?;
-                if !ctx.allow_param_via_tor {
-                    req.via_tor = ctx.via_tor;
-                }
+                let mut req: OrbioPrivateTextRequest = parse_orbio_dispatch_req(params, "private text")?;
+                if !ctx.allow_param_via_tor { req.via_tor = ctx.via_tor; }
                 let pol = eff_policy();
                 orbio_to_val(self.run_private_text_with_sink(ctx.profile, &req, &pol, ctx.spend_sink, |_| {}).await?)?
             }
             "cancel" => {
-                let op_id = params
-                    .get("operationId")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok());
-                let cancelled = match op_id {
-                    Some(id) => self.cancel_operation(id),
-                    None => self.cancel_all_active() > 0,
-                };
+                let op_id = params.get("operationId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+                let cancelled = op_id.map_or_else(|| self.cancel_all_active() > 0, |id| self.cancel_operation(id));
                 json!({ "cancelled": cancelled })
             }
             "list_tools" => orbio_to_val(self.list_tools(ctx.profile, via_tor).await?)?,
             "call_tool" => {
-                let raw = params.get("request").unwrap_or(params);
-                let mut req: OrbioToolCallRequest = serde_json::from_value(raw.clone())
-                    .map_err(|e| OrbioError::InvalidRequest(format!("invalid tool request: {e}")))?;
-                if !ctx.allow_param_via_tor {
-                    req.via_tor = ctx.via_tor;
-                }
+                let mut req: OrbioToolCallRequest = parse_orbio_dispatch_req(params, "tool")?;
+                if !ctx.allow_param_via_tor { req.via_tor = ctx.via_tor; }
                 let pol = eff_policy();
                 orbio_to_val(self.call_tool_with_sink(ctx.profile, &req, &pol, ctx.spend_sink).await?)?
             }
             "list_infra_tools" => orbio_to_val(self.list_infra_tools(ctx.profile, via_tor).await?)?,
             "call_infra" => {
-                let raw = params.get("request").unwrap_or(params);
-                let mut req: OrbioInfraCallRequest = serde_json::from_value(raw.clone())
-                    .map_err(|e| OrbioError::InvalidRequest(format!("invalid infra request: {e}")))?;
-                if !ctx.allow_param_via_tor {
-                    req.via_tor = ctx.via_tor;
-                }
+                let mut req: OrbioInfraCallRequest = parse_orbio_dispatch_req(params, "infra")?;
+                if !ctx.allow_param_via_tor { req.via_tor = ctx.via_tor; }
                 let pol = eff_policy();
                 orbio_to_val(self.call_infra_tool_with_sink(ctx.profile, &req, &pol, ctx.spend_sink).await?)?
             }

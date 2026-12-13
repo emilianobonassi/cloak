@@ -8,10 +8,8 @@
 //! 4. Strict custody isolation: linked Privy wallets are read-only informational records in v1.
 
 use std::{
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{Mutex, MutexGuard, atomic::{AtomicU64, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     security_profile::SecurityProfile,
-    storage::{SecretStore, StorageError},
+    storage::{SecretStore, StorageError, remove_file_if_exists},
 };
 
 pub const DEFAULT_REGENTS_API_BASE: &str = "https://regents.sh";
@@ -561,12 +559,12 @@ impl RegentsAccountManager {
         Ok(self.secret_store.save_sealed_json(&self.session_path, session, SEALED_ENTROPY)?)
     }
 
+    fn lock_session(&self) -> MutexGuard<'_, ()> {
+        self.session_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn wipe_local_session(&self) -> Result<(), RegentsAccountError> {
-        match fs::remove_file(&self.session_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(RegentsAccountError::Io(e)),
-        }
+        Ok(remove_file_if_exists(&self.session_path)?)
     }
 
     async fn send_checked(&self, req: reqwest::RequestBuilder) -> Result<(u16, reqwest::Response), RegentsAccountError> {
@@ -581,37 +579,30 @@ impl RegentsAccountManager {
     /// Reads current status strictly locally (zero network calls).
     pub fn status(&self, profile: SecurityProfile) -> Result<RegentsAccountStatusDto, RegentsAccountError> {
         let allowed = profile.allows_cloud_integrations();
-        match self.load_sealed_session()? {
-            None => Ok(RegentsAccountStatusDto {
-                connected: false,
-                suspended_by_profile: false,
-                allowed_in_current_profile: allowed,
-                profile_notice: (!allowed).then(|| profile.refusal_message("Regents Account (Privy)")),
-                device_id: None,
-                account: None,
-                session_expires_at_unix: None,
-            }),
-            Some(s) if self.now_unix() >= s.session_expires_at_unix => Ok(RegentsAccountStatusDto {
-                connected: false,
-                suspended_by_profile: false,
-                allowed_in_current_profile: allowed,
-                profile_notice: Some("Regents Account session expired; reconnect to refresh.".to_owned()),
-                device_id: None,
-                account: None,
-                session_expires_at_unix: Some(s.session_expires_at_unix),
-            }),
-            Some(s) => Ok(RegentsAccountStatusDto {
-                connected: true,
-                suspended_by_profile: !allowed,
-                allowed_in_current_profile: allowed,
-                profile_notice: (!allowed).then(|| {
+        let mut dto = RegentsAccountStatusDto {
+            connected: false,
+            suspended_by_profile: false,
+            allowed_in_current_profile: allowed,
+            profile_notice: (!allowed).then(|| profile.refusal_message("Regents Account (Privy)")),
+            device_id: None,
+            account: None,
+            session_expires_at_unix: None,
+        };
+        if let Some(s) = self.load_sealed_session()? {
+            dto.session_expires_at_unix = Some(s.session_expires_at_unix);
+            if self.now_unix() >= s.session_expires_at_unix {
+                dto.profile_notice = Some("Regents Account session expired; reconnect to refresh.".to_owned());
+            } else {
+                dto.connected = true;
+                dto.suspended_by_profile = !allowed;
+                dto.profile_notice = (!allowed).then(|| {
                     "Regents Account paused under this Security Profile (zero background requests).".to_owned()
-                }),
-                device_id: Some(s.device_id),
-                account: Some(s.account),
-                session_expires_at_unix: Some(s.session_expires_at_unix),
-            }),
+                });
+                dto.device_id = Some(s.device_id);
+                dto.account = Some(s.account);
+            }
         }
+        Ok(dto)
     }
 
     /// Starts a new 5-minute QR / browser PKCE device-link challenge (`All modes` only).
@@ -725,7 +716,7 @@ impl RegentsAccountManager {
                     device_box_secret_key_b64_url: Some(URL_SAFE_NO_PAD.encode(pending.x25519_secret_key.as_slice())),
                     account: account.clone(),
                 };
-                let _lock = self.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = self.lock_session();
                 if self.session_epoch.load(Ordering::SeqCst) != epoch_before {
                     return Err(RegentsAccountError::ChallengeRejected("Regents account was disconnected while linking.".into()));
                 }
@@ -743,7 +734,7 @@ impl RegentsAccountManager {
     ) -> Result<RegentsAccountSummary, RegentsAccountError> {
         assert_profile_allows_regents_account(profile)?;
         let (epoch_before, mut session) = {
-            let _lock = self.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = self.lock_session();
             let epoch = self.session_epoch.load(Ordering::SeqCst);
             let Some(session) = self.load_sealed_session()? else {
                 return Err(RegentsAccountError::ChallengeRejected("No Regents account is currently linked.".into()));
@@ -758,7 +749,7 @@ impl RegentsAccountManager {
         let url = self.endpoint_url("/api/v1/cloak/account/summary")?;
         let (status, resp) = self.send_checked(self.client.get(url).bearer_auth(&session.device_session_token)).await?;
         if status == 401 || status == 403 {
-            let _lock = self.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = self.lock_session();
             if self.session_epoch.load(Ordering::SeqCst) == epoch_before {
                 let _ = self.wipe_local_session();
             }
@@ -771,7 +762,7 @@ impl RegentsAccountManager {
         let mut account: RegentsAccountSummary = resp.json().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))?;
         force_read_only_wallets(&mut account);
         {
-            let _lock = self.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = self.lock_session();
             if self.session_epoch.load(Ordering::SeqCst) != epoch_before {
                 return Err(RegentsAccountError::ChallengeRejected("Regents session was disconnected during refresh.".into()));
             }
@@ -829,7 +820,7 @@ impl RegentsAccountManager {
     /// and best-effort revokes the server token when `SecurityProfile` allows cloud integrations.
     pub async fn disconnect(&self, profile: SecurityProfile) -> Result<bool, RegentsAccountError> {
         let previous = {
-            let _lock = self.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = self.lock_session();
             self.session_epoch.fetch_add(1, Ordering::SeqCst);
             let prev = self.load_sealed_session().ok().flatten();
             self.wipe_local_session()?;
@@ -850,7 +841,7 @@ impl RegentsAccountManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    use std::{collections::HashMap, fs, sync::{Arc, Mutex}};
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
 
     #[derive(Default)]

@@ -67,20 +67,16 @@ impl FirewallLevel {
     }
 
     pub const fn title(self) -> &'static str {
-        match self {
-            Self::Standard => "Standard",
-            Self::Strict => "Strict",
-            Self::Paranoid => "Paranoid",
-            Self::Custom => "Custom",
+        match self.preset() {
+            Some(p) => p.title(),
+            None => "Custom",
         }
     }
 
     pub const fn symbol(self) -> &'static str {
-        match self {
-            Self::Standard => "shield.lefthalf.filled",
-            Self::Strict => "shield.checkered",
-            Self::Paranoid => "lock.shield.fill",
-            Self::Custom => "slider.horizontal.3",
+        match self.preset() {
+            Some(p) => p.symbol(),
+            None => "slider.horizontal.3",
         }
     }
 

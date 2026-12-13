@@ -155,15 +155,35 @@ pub async fn read_chainlink_round(
     })
 }
 
-async fn read_chainlink_price(
+/// Reads verified on-chain Chainlink ETH/USD and USDC/USD feeds (falling back to a 1.00 USD
+/// peg when no USDC/USD feed is configured on testnet) at the latest quorum block.
+pub async fn read_eth_usdc_feeds(
     rpc: &QuorumRpc,
-    feed: Address,
-    block_timestamp: u64,
-    max_age_secs: u64,
-    block: BlockId,
-) -> Result<(U256, u8), Failure> {
-    let reading = read_chainlink_round(rpc, feed, block_timestamp, max_age_secs, block).await?;
-    Ok((reading.answer, reading.decimals))
+    feeds: OracleFeeds,
+) -> Result<(ChainlinkReading, ChainlinkReading, u64), Failure> {
+    let block_num = rpc.block_number().await?;
+    let block_ts = rpc.block_timestamp(block_num).await?;
+    let at = BlockId::number(block_num);
+    let eth_feed = feeds.eth_usd.ok_or_else(|| {
+        Failure::rejected(
+            "No on-chain Chainlink ETH/USD oracle is configured for this chain.",
+            "chainlink missing",
+        )
+    })?;
+    let eth = read_chainlink_round(rpc, eth_feed, block_ts, feeds.eth_max_age_secs, at).await?;
+    let usdc = match feeds.usdc_usd {
+        Some(usdc_feed) => {
+            read_chainlink_round(rpc, usdc_feed, block_ts, feeds.usdc_max_age_secs, at).await?
+        }
+        None => ChainlinkReading {
+            feed: eth_feed,
+            answer: U256::from(100_000_000u64),
+            decimals: 8,
+            updated_at: eth.updated_at,
+            round_id: eth.round_id,
+        },
+    };
+    Ok((eth, usdc, block_ts))
 }
 
 /// Verifies a broadcaster's quoted fee against BOTH the user's hard `max_fee_cap` AND
@@ -186,27 +206,16 @@ pub async fn check_broadcaster_fee_sanity(
         return Err(Failure::rejected("The broadcaster's fee exceeds your maximum fee cap.", "broadcaster fee cap"));
     }
 
-    let block_num = rpc.block_number().await?;
-    let block = BlockId::number(block_num);
-    let block_ts = rpc.block_timestamp(block_num).await?;
-
     let (fair_fee_units, floor_units, source_label) = if fee_token == weth {
         (gas_ceiling_wei.try_into().unwrap_or(u128::MAX), MIN_WETH_FEE_FLOOR, "native-weth-1:1")
     } else if fee_token == usdc {
-        let eth_feed = feeds.eth_usd.ok_or_else(|| {
-            Failure::rejected("No on-chain Chainlink oracle is configured to verify broadcaster fees.", "chainlink missing")
-        })?;
-        let (eth_price, eth_dec) = read_chainlink_price(rpc, eth_feed, block_ts, feeds.eth_max_age_secs, block).await?;
-        let (usdc_price, usdc_dec) = match feeds.usdc_usd {
-            Some(usdc_feed) => read_chainlink_price(rpc, usdc_feed, block_ts, feeds.usdc_max_age_secs, block).await?,
-            None => (U256::from(100_000_000u64), 8u8),
-        };
+        let (eth, usdc_r, _) = read_eth_usdc_feeds(rpc, feeds).await?;
         let num = gas_ceiling_wei
-            .saturating_mul(eth_price)
-            .saturating_mul(U256::from(10u64).pow(U256::from(6u8 + usdc_dec)));
+            .saturating_mul(eth.answer)
+            .saturating_mul(U256::from(10u64).pow(U256::from(6u8 + usdc_r.decimals)));
         let den = U256::from(10u64)
-            .pow(U256::from(18u8 + eth_dec))
-            .saturating_mul(usdc_price);
+            .pow(U256::from(18u8 + eth.decimals))
+            .saturating_mul(usdc_r.answer);
         let fair_u256 = if den.is_zero() { U256::ZERO } else { (num + den - U256::from(1)) / den };
         (fair_u256.try_into().unwrap_or(u128::MAX), MIN_USDC_FEE_FLOOR, "chainlink-eth-usdc")
     } else {
@@ -684,21 +693,15 @@ mod tests {
             Eip7702DelegationState::CleanEoa
         );
 
-        let mut same_designator = Vec::with_capacity(23);
-        same_designator.extend_from_slice(&EIP7702_DESIGNATOR_PREFIX);
-        same_designator.extend_from_slice(expected.as_slice());
+        let designator = |addr: Address| {
+            [EIP7702_DESIGNATOR_PREFIX.as_slice(), addr.as_slice()].concat()
+        };
         assert_eq!(
-            inspect_eip7702_code(&same_designator, expected).unwrap(),
+            inspect_eip7702_code(&designator(expected), expected).unwrap(),
             Eip7702DelegationState::AlreadyDelegatedToExpected
         );
-
-        let mut foreign_designator = Vec::with_capacity(23);
-        foreign_designator.extend_from_slice(&EIP7702_DESIGNATOR_PREFIX);
-        foreign_designator.extend_from_slice(foreign.as_slice());
         assert_eq!(
-            inspect_eip7702_code(&foreign_designator, expected)
-                .unwrap_err()
-                .place,
+            inspect_eip7702_code(&designator(foreign), expected).unwrap_err().place,
             "eip7702 delegation_collision"
         );
 
@@ -745,59 +748,50 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn submit_eip7702_fails_closed_on_builder_hash_mismatch() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
-
+    async fn run_one(status_line: &'static str, body: String) -> String {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let fake_hash = B256::repeat_byte(0x99);
-        let server = tokio::spawn(async move {
+        tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
-            let body = format!(
-                r#"{{"jsonrpc":"2.0","id":1,"result":"{fake_hash:#x}"}}"#
-            );
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.write_all(resp.as_bytes()).await;
         });
+        format!("http://127.0.0.1:{port}")
+    }
 
+    #[tokio::test]
+    async fn submit_eip7702_fails_closed_on_builder_hash_mismatch() {
+        let fake_hash = B256::repeat_byte(0x99);
+        let builder_rpc = run_one(
+            "200 OK",
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{fake_hash:#x}"}}"#),
+        )
+        .await;
         let spec = RelayAdapt7702Spec {
             contract: format!("{:#x}", address!("0xAc9f360Ae85469B27aEDdEaFC579Ef2d052aD405")),
-            builder_rpc: format!("http://127.0.0.1:{port}"),
+            builder_rpc,
             max_coinbase_tip: "5000000000000000".to_owned(),
         };
-        let expected = B256::repeat_byte(0x11);
-        let err = submit_eip7702_to_builder(&spec, expected, &Bytes::from_static(&[0x04, 0x01]))
-            .await
-            .unwrap_err();
+        let err = submit_eip7702_to_builder(
+            &spec,
+            B256::repeat_byte(0x11),
+            &Bytes::from_static(&[0x04, 0x01]),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.place, "eip7702 hash_mismatch");
-        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn verify_secondary_receipt_fails_closed_on_errors_and_accepts_match() {
-        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
         let (tx_hash, bh, other) = (B256::repeat_byte(0xaa), B256::repeat_byte(0xbb), B256::repeat_byte(0xcc));
         assert_eq!(verify_secondary_receipt("http://127.0.0.1:1", tx_hash, Some(bh)).await.unwrap_err().place, "dual_receipt unreachable");
-        async fn run_one(status_line: &'static str, body: String) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096]; let _ = sock.read(&mut buf).await;
-                let resp = format!("HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-            format!("http://127.0.0.1:{port}")
-        }
         assert_eq!(verify_secondary_receipt(&run_one("500 Internal Server Error", "{}".into()).await, tx_hash, Some(bh)).await.unwrap_err().place, "dual_receipt http_status");
         assert_eq!(verify_secondary_receipt(&run_one("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":null}"#.into()).await, tx_hash, Some(bh)).await.unwrap_err().place, "dual_receipt missing_receipt");
         assert_eq!(verify_secondary_receipt(&run_one("200 OK", format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"blockHash":"{bh:#x}"}}}}"#)).await, tx_hash, Some(bh)).await.unwrap_err().place, "dual_receipt missing_status");

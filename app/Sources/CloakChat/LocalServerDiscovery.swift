@@ -337,23 +337,11 @@ public enum LocalServerDiscovery {
     private static func streamOrBufferLoopback(
         session: URLSession, request: URLRequest, model: String, onPartial: (@Sendable (String) -> Void)?
     ) async throws -> LoopbackStreamDelegate.Outcome {
-        let taskBox = Mutex<URLSessionDataTask?>(nil)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let delegate = LoopbackStreamDelegate(model: model, onPartial: onPartial, continuation: continuation)
-                let task = session.dataTask(with: request)
-                task.delegate = delegate
-                taskBox.withLock { $0 = task }
-                if Task.isCancelled {
-                    task.cancel()
-                    delegate.finish(.failure(CancellationError()))
-                    return
-                }
-                task.resume()
-            }
-        } onCancel: {
-            taskBox.withLock { $0 }?.cancel()
-        }
+        try await session.cloakRunDataTask(
+            for: request,
+            makeDelegate: { LoopbackStreamDelegate(model: model, onPartial: onPartial, continuation: $0) },
+            onCancelled: { $0.finish(.failure(CancellationError())) }
+        )
     }
 
     /// Evaluates candidate targets against exact `ExecutionRequirements` via Rust `local_server.evaluate_targets`.
@@ -500,14 +488,11 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                     if byte != 10 { emptyLine = false; continue }
                     if !emptyLine { emptyLine = true; continue }
                     do {
-                        let delta: Delta = try parser.call("push", params: ["chunkBase64": event.base64EncodedString()])
-                        event.removeAll(keepingCapacity: true)
-                        if let reason = delta.thinking { thinking += reason }
-                        if let piece = delta.text { text += piece; latestPartial = text }
-                        if let finish = delta.finish {
-                            let payload = try Self.makeCompletion(text: text, thinking: thinking, finish: finish)
-                            return (latestPartial, .success(.sseComplete(payload)))
-                        }
+                        let (partial, payload) = try Self.pushSSEEvent(
+                            parser: parser, event: &event, text: &text, thinking: &thinking
+                        )
+                        if let partial { latestPartial = partial }
+                        if let payload { return (latestPartial, .success(.sseComplete(payload))) }
                     } catch {
                         return (latestPartial, .failure(error))
                     }
@@ -542,14 +527,10 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
                     }
                     event.append(contentsOf: suffix)
                     do {
-                        let delta: Delta = try parser.call("push", params: ["chunkBase64": event.base64EncodedString()])
-                        var partial: String?
-                        if let reason = delta.thinking { thinking += reason }
-                        if let piece = delta.text { text += piece; partial = text }
-                        if let finish = delta.finish {
-                            let payload = try Self.makeCompletion(text: text, thinking: thinking, finish: finish)
-                            return (partial, .success(.sseComplete(payload)))
-                        }
+                        let (partial, payload) = try Self.pushSSEEvent(
+                            parser: parser, event: &event, text: &text, thinking: &thinking
+                        )
+                        if let payload { return (partial, .success(.sseComplete(payload))) }
                         return (partial, .failure(URLError(.networkConnectionLost)))
                     } catch {
                         return (nil, .failure(error))
@@ -562,6 +543,20 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
         }
         if let partial = result.partial { onPartial?(partial) }
         finish(result.outcome)
+    }
+
+    private static func pushSSEEvent(
+        parser: CloakFFIHandle, event: inout Data, text: inout String, thinking: inout String
+    ) throws -> (partial: String?, completed: Data?) {
+        let delta: Delta = try parser.call("push", params: ["chunkBase64": event.base64EncodedString()])
+        event.removeAll(keepingCapacity: true)
+        if let reason = delta.thinking { thinking += reason }
+        var partial: String?
+        if let piece = delta.text { text += piece; partial = text }
+        if let finish = delta.finish {
+            return (partial, try makeCompletion(text: text, thinking: thinking, finish: finish))
+        }
+        return (partial, nil)
     }
 
     private static func makeCompletion(text: String, thinking: String, finish: String) throws -> Data {

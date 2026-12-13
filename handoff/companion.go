@@ -57,8 +57,13 @@ func companionSignature(deviceHashHex string, body []byte) string {
 	return "hmac-sha256=" + companionSignatureHex(deviceHashHex, body)
 }
 
+func normLower(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+func trimSlash(s string) string { return strings.TrimRight(strings.TrimSpace(s), "/") }
+
+func decodeStrictBytes(body []byte, dst any) error { return strict(bytes.NewReader(body), dst) }
+
 func normalizeDeviceKind(raw string) (string, bool) {
-	k := strings.ToLower(strings.TrimSpace(raw))
+	k := normLower(raw)
 	if k == "" {
 		return "phone", true
 	}
@@ -75,7 +80,7 @@ func normalizeCapabilities(raw []string) ([]string, bool) {
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]bool, len(raw))
 	for _, c := range raw {
-		norm := strings.ToLower(strings.TrimSpace(c))
+		norm := normLower(c)
 		if !allowedCapabilities[norm] {
 			return nil, false
 		}
@@ -268,14 +273,10 @@ func decodeKeyOrSigBytes(raw string) ([]byte, error) {
 	if trimmed == "" {
 		return nil, errors.New("empty")
 	}
-	if b, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(b) > 0 {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(trimmed); err == nil && len(b) > 0 {
-		return b, nil
-	}
-	if b, err := base64.RawURLEncoding.DecodeString(trimmed); err == nil && len(b) > 0 {
-		return b, nil
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(trimmed); err == nil && len(b) > 0 {
+			return b, nil
+		}
 	}
 	if b, err := hex.DecodeString(strings.TrimPrefix(trimmed, "0x")); err == nil && len(b) > 0 {
 		return b, nil
@@ -362,36 +363,31 @@ func verifyApprovalSignature(pubKeyStr, sigStr, approvalID, challengeNonce, deci
 	}
 }
 
-func desktopPlatform() string {
-	switch runtime.GOOS {
-	case "darwin":
-		return "macos"
-	case "windows":
-		return "windows"
-	case "linux":
-		return "linux"
-	default:
-		return "unknown"
+var (
+	goosPlatforms  = map[string]string{"darwin": "macos", "windows": "windows", "linux": "linux"}
+	platformRoutes = map[string]string{
+		"macos": "cloak_mac_local", "windows": "cloak_windows_local", "linux": "cloak_linux_local",
 	}
+)
+
+func desktopPlatform() string {
+	if p, ok := goosPlatforms[runtime.GOOS]; ok {
+		return p
+	}
+	return "unknown"
 }
 
 func desktopLocalRoute() string {
-	switch desktopPlatform() {
-	case "macos":
-		return "cloak_mac_local"
-	case "windows":
-		return "cloak_windows_local"
-	case "linux":
-		return "cloak_linux_local"
-	default:
-		return "cloak_desktop_local"
+	if r, ok := platformRoutes[desktopPlatform()]; ok {
+		return r
 	}
+	return "cloak_desktop_local"
 }
 
 func buildPairingURL(invite, lan, serverOrigin, bonjour, desktopName, fp, spkiPin string) string {
 	q := url.Values{"v": {"2"}, "invite": {invite}, "platform": {desktopPlatform()}}
 	for _, kv := range [][2]string{
-		{"lan", strings.TrimRight(lan, "/")}, {"server", strings.TrimRight(serverOrigin, "/")},
+		{"lan", trimSlash(lan)}, {"server", trimSlash(serverOrigin)},
 		{"bonjour", bonjour}, {"name", desktopName}, {"fp", fp}, {"spki", spkiPin},
 	} {
 		if kv[1] != "" {
@@ -417,15 +413,23 @@ func containsForbiddenLeak(raw string) bool {
 	return privKeyHexPattern.MatchString(raw)
 }
 
-func marshalRedacted(v any, errMsg string) ([]byte, error) {
+func marshalRedactedChecked(v any, errMsg string, allowTxHash bool) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > maxBody || containsForbiddenLeak(string(raw)) {
+	check := string(raw)
+	if allowTxHash {
+		check = txHashFieldRegex.ReplaceAllString(check, `"txHash":"<tx>"`)
+	}
+	if len(raw) > maxBody || containsForbiddenLeak(check) {
 		return nil, errors.New(errMsg)
 	}
 	return raw, nil
+}
+
+func marshalRedacted(v any, errMsg string) ([]byte, error) {
+	return marshalRedactedChecked(v, errMsg, false)
 }
 
 func validOptionalAddress(addr *string) bool {
@@ -722,15 +726,19 @@ func capApprovals(approvals []approvalRecord, limit int) ([]approvalRecord, erro
 	return kept, nil
 }
 
+func (s *server) saveApprovalsLocked(approvals []approvalRecord) error {
+	db := s.store.data
+	db.Approvals = approvals
+	return s.store.save(db)
+}
+
 // sweepAndSaveApprovalsLocked never mutates RAM state unless disk persistence succeeds.
 func (s *server) sweepAndSaveApprovalsLocked(now time.Time) error {
 	nextApprovals, changed := sweepExpiredApprovalsCopy(s.store.data.Approvals, now)
 	if !changed {
 		return nil
 	}
-	db := s.store.data
-	db.Approvals = nextApprovals
-	return s.store.save(db)
+	return s.saveApprovalsLocked(nextApprovals)
 }
 
 func findApproval(list []approvalRecord, id string) int {
@@ -785,8 +793,7 @@ func (s *server) createApprovalLocked(in *approvalCreateInput) (*approvalRecord,
 	if err != nil {
 		return nil, err
 	}
-	db.Approvals = capped
-	if err := s.store.save(db); err != nil {
+	if err := s.saveApprovalsLocked(capped); err != nil {
 		return nil, err
 	}
 	return &rec, nil
@@ -797,8 +804,7 @@ func (s *server) cancelApprovalLocked(id string) error {
 		return errors.New("invalid approval ID")
 	}
 	now := s.nowTime()
-	db := s.store.data
-	approvals, _ := sweepExpiredApprovalsCopy(db.Approvals, now)
+	approvals, _ := sweepExpiredApprovalsCopy(s.store.data.Approvals, now)
 	idx := findApproval(approvals, id)
 	if idx < 0 {
 		return errors.New("approval not found")
@@ -808,8 +814,7 @@ func (s *server) cancelApprovalLocked(id string) error {
 	}
 	ts := now.Format(time.RFC3339)
 	approvals[idx].Status, approvals[idx].DecidedAt = "cancelled", &ts
-	db.Approvals = approvals
-	return s.store.save(db)
+	return s.saveApprovalsLocked(approvals)
 }
 
 func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath string) {
@@ -837,28 +842,27 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 	if !s.requirePaired(w, r) {
 		return
 	}
-	var req approvalDecisionRequest
-	if !decode(w, r, &req) {
+	req, ok := decodeJSON[approvalDecisionRequest](w, r)
+	if !ok {
 		return
 	}
+	var badReq string
 	switch {
 	case req.Decision != "approved" && req.Decision != "rejected":
-		http.Error(w, "decision must be approved or rejected", 400)
-		return
+		badReq = "decision must be approved or rejected"
 	case req.Decision == "approved" && !req.BiometricVerified:
-		http.Error(w, "biometric verification required to approve", 400)
-		return
+		badReq = "biometric verification required to approve"
 	case !validToken(req.ChallengeNonce):
-		http.Error(w, "invalid challenge nonce", 400)
-		return
+		badReq = "invalid challenge nonce"
 	case req.DecidedByDevice != "" && !validName(req.DecidedByDevice):
-		http.Error(w, "invalid deciding device name", 400)
-		return
+		badReq = "invalid deciding device name"
 	case req.Note != nil && len(*req.Note) > 256:
-		http.Error(w, "note too long", 400)
-		return
+		badReq = "note too long"
 	case req.Signature != nil && len(*req.Signature) > 1024:
-		http.Error(w, "signature too long", 400)
+		badReq = "signature too long"
+	}
+	if badReq != "" {
+		http.Error(w, badReq, 400)
 		return
 	}
 
@@ -876,27 +880,24 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 		return
 	}
 	target := &approvals[idx]
+	var denyCode int
+	var denyMsg string
 	switch {
 	case target.Status == "expired":
-		http.Error(w, "approval expired", 410)
-		return
+		denyCode, denyMsg = 410, "approval expired"
 	case validateApprovalTransition(target.Status, req.Decision) != nil:
-		http.Error(w, "approval already finalized", 409)
-		return
+		denyCode, denyMsg = 409, "approval already finalized"
 	case subtle.ConstantTimeCompare([]byte(req.ChallengeNonce), []byte(target.ChallengeNonce)) != 1:
-		http.Error(w, "challenge nonce mismatch", 403)
-		return
+		denyCode, denyMsg = 403, "challenge nonce mismatch"
+	case strings.TrimSpace(dev.PublicKey) == "":
+		denyCode, denyMsg = 403, "device public key required for approval decisions"
+	case req.Signature == nil || strings.TrimSpace(*req.Signature) == "":
+		denyCode, denyMsg = 403, "approval signature required"
+	case !verifyApprovalSignature(dev.PublicKey, *req.Signature, target.ID, target.ChallengeNonce, req.Decision):
+		denyCode, denyMsg = 403, "invalid approval signature"
 	}
-	if strings.TrimSpace(dev.PublicKey) == "" {
-		http.Error(w, "device public key required for approval decisions", 403)
-		return
-	}
-	if req.Signature == nil || strings.TrimSpace(*req.Signature) == "" {
-		http.Error(w, "approval signature required", 403)
-		return
-	}
-	if !verifyApprovalSignature(dev.PublicKey, *req.Signature, target.ID, target.ChallengeNonce, req.Decision) {
-		http.Error(w, "invalid approval signature", 403)
+	if denyCode != 0 {
+		http.Error(w, denyMsg, denyCode)
 		return
 	}
 	decidedAt, deviceName := now.Format(time.RFC3339), req.DecidedByDevice
@@ -905,9 +906,7 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 	}
 	target.Status, target.DecidedAt, target.DecidedByDevice = req.Decision, &decidedAt, &deviceName
 	target.BiometricVerified, target.Signature, target.Note = req.BiometricVerified, req.Signature, req.Note
-	nextDB := s.store.data
-	nextDB.Approvals = approvals
-	if err := s.store.save(nextDB); err != nil {
+	if err := s.saveApprovalsLocked(approvals); err != nil {
 		http.Error(w, "could not save approval decision", 500)
 		return
 	}
@@ -1121,6 +1120,30 @@ func (s *server) resetCompanionLocked() {
 	s.companion.reset(companionResponse{Code: 403})
 }
 
+func (s *server) dispatchCompanionLocked(
+	w http.ResponseWriter, r *http.Request, timeout time.Duration, timeoutCode int, timeoutMsg string, req companionRequest,
+) (companionResponse, bool) {
+	req.Ticket = token()
+	return dispatchCallLocked(s, &s.companion, w, r, 4, timeout, timeoutCode, timeoutMsg, "companion session changed", req.Ticket, req)
+}
+
+func writeValidatedJSON(w http.ResponseWriter, deviceHash string, body []byte, errMsg string, validate func([]byte) ([]byte, error)) {
+	clean, err := validate(body)
+	if err != nil {
+		http.Error(w, errMsg, 500)
+		return
+	}
+	writeSignedJSON(w, 200, deviceHash, clean)
+}
+
+func writeCompanionErr(w http.ResponseWriter, deviceHash string, res companionResponse, passBody, checkLeak bool) {
+	if passBody && len(res.Body) > 0 && res.Code >= 400 && res.Code < 600 && (!checkLeak || !containsForbiddenLeak(string(res.Body))) {
+		writeSignedJSON(w, res.Code, deviceHash, res.Body)
+		return
+	}
+	http.Error(w, http.StatusText(res.Code), res.Code)
+}
+
 func (s *server) serveWalletsSummary(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, "GET") {
 		return
@@ -1139,27 +1162,22 @@ func (s *server) serveWalletsSummary(w http.ResponseWriter, r *http.Request) {
 		s.walletCache = nil
 		s.walletCacheAt = time.Time{}
 	}
-	ticket := token()
-	res, ok := dispatchCallLocked(s, &s.companion, w, r, 4, 8*time.Second, 503, "Cloak is unavailable", "companion session changed",
-		ticket, companionRequest{Ticket: ticket, Operation: "wallets-summary"})
+	res, ok := s.dispatchCompanionLocked(w, r, 8*time.Second, 503, "Cloak is unavailable", companionRequest{Operation: "wallets-summary"})
 	if !ok {
 		return
 	}
 	if res.Code != 200 {
-		http.Error(w, http.StatusText(res.Code), res.Code)
+		writeCompanionErr(w, "", res, false, false)
 		return
 	}
 	var summary walletSummary
-	if strict(strings.NewReader(string(res.Body)), &summary) != nil {
+	if decodeStrictBytes(res.Body, &summary) != nil {
 		http.Error(w, "wallet summary invalid", 500)
 		return
 	}
-	clean, err := validateWalletSummary(&summary)
-	if err != nil {
-		http.Error(w, "wallet summary failed redaction", 500)
-		return
-	}
-	writeSignedJSON(w, 200, deviceHash, clean)
+	writeValidatedJSON(w, deviceHash, nil, "wallet summary failed redaction", func([]byte) ([]byte, error) {
+		return validateWalletSummary(&summary)
+	})
 }
 
 func validateChatTurnRequest(req *chatTurnRequest) error {
@@ -1199,9 +1217,9 @@ func validateChatTurnRequest(req *chatTurnRequest) error {
 	return nil
 }
 
-func validateChatTurnResponse(body []byte, expectedTurnID string) ([]byte, error) {
+func parseValidatedChatTurnResponse(body []byte, expectedTurnID string) (*chatTurnResponse, error) {
 	var resp chatTurnResponse
-	if err := strict(strings.NewReader(string(body)), &resp); err != nil {
+	if err := decodeStrictBytes(body, &resp); err != nil {
 		return nil, err
 	}
 	switch {
@@ -1220,6 +1238,14 @@ func validateChatTurnResponse(body []byte, expectedTurnID string) ([]byte, error
 			return nil, errors.New("grounded folder name must not contain path separators")
 		}
 	}
+	return &resp, nil
+}
+
+func validateChatTurnResponse(body []byte, expectedTurnID string) ([]byte, error) {
+	resp, err := parseValidatedChatTurnResponse(body, expectedTurnID)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(resp)
 }
 
@@ -1227,14 +1253,14 @@ func (s *server) prepareChatRequest(w http.ResponseWriter, r *http.Request, allo
 	if !requireMethod(w, r, "POST") {
 		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
-	var req chatTurnRequest
-	if !decode(w, r, &req) {
+	req, ok := decodeJSON[chatTurnRequest](w, r)
+	if !ok {
 		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	if allowDefaultTurnID && req.TurnID == "" {
 		req.TurnID = randomUUIDv4()
 	}
-	if err := validateChatTurnRequest(&req); err != nil {
+	if err := validateChatTurnRequest(req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
@@ -1252,7 +1278,7 @@ func (s *server) prepareChatRequest(w http.ResponseWriter, r *http.Request, allo
 	turnCtx, endStream := s.registerStreamLocked(r.Context(), deviceHash)
 	yieldFn := s.YieldDarkbloomForMeshTurn
 	s.mu.Unlock()
-	return req, deviceHash, turnCtx, endStream, yieldFn, true
+	return *req, deviceHash, turnCtx, endStream, yieldFn, true
 }
 
 func (s *server) serveChatTurn(w http.ResponseWriter, r *http.Request) {
@@ -1262,35 +1288,24 @@ func (s *server) serveChatTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	defer endStream()
 
-	yielded, releaseDarkbloom := invokeDarkbloomYield(turnCtx, yieldFn, "chat-turn")
+	yielded, releaseDarkbloom := yieldDarkbloomHeader(w, turnCtx, yieldFn, "chat-turn")
 	defer releaseDarkbloom()
-	if yielded {
-		w.Header().Set("X-Cloak-Darkbloom-Yielded", "true")
-	}
 
 	if _, ok := s.requireUnlockedPairedLocked(w, r); !ok {
 		return
 	}
-	ticket := token()
-	res, ok := dispatchCallLocked(s, &s.companion, w, r.WithContext(turnCtx), 4, 75*time.Second, 504, "Cloak local model timed out", "companion session changed",
-		ticket, companionRequest{Ticket: ticket, Operation: "chat-turn", ChatTurn: &req, YieldDarkbloom: yielded})
+	res, ok := s.dispatchCompanionLocked(w, r.WithContext(turnCtx), 75*time.Second, 504, "Cloak local model timed out",
+		companionRequest{Operation: "chat-turn", ChatTurn: &req, YieldDarkbloom: yielded})
 	if !ok {
 		return
 	}
 	if res.Code != 200 {
-		if len(res.Body) > 0 && res.Code >= 400 && res.Code < 600 {
-			writeSignedJSON(w, res.Code, "", res.Body)
-			return
-		}
-		http.Error(w, http.StatusText(res.Code), res.Code)
+		writeCompanionErr(w, "", res, true, false)
 		return
 	}
-	clean, err := validateChatTurnResponse(res.Body, req.TurnID)
-	if err != nil {
-		http.Error(w, "local model reply invalid", 500)
-		return
-	}
-	writeSignedJSON(w, 200, "", clean)
+	writeValidatedJSON(w, "", res.Body, "local model reply invalid", func(b []byte) ([]byte, error) {
+		return validateChatTurnResponse(b, req.TurnID)
+	})
 }
 
 // --- Remote Desktop Control & Idle Earn (Cloak Incognito Pause, Darkbloom/Antseed, Emergency Lock) ---
@@ -1440,18 +1455,6 @@ func validateTaskmarketTask(t *taskmarketTask) error {
 	return nil
 }
 
-func marshalRedactedAllowingValidatedTxHash(v any, errMsg string) ([]byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	scrubbed := txHashFieldRegex.ReplaceAllString(string(raw), `"txHash":"<tx>"`)
-	if len(raw) > maxBody || containsForbiddenLeak(scrubbed) {
-		return nil, errors.New(errMsg)
-	}
-	return raw, nil
-}
-
 func validateTaskmarketStatus(tm *taskmarketStatus) error {
 	if tm == nil {
 		return nil
@@ -1477,7 +1480,7 @@ func validateTaskmarketStatus(tm *taskmarketStatus) error {
 
 func validateTaskmarketTasksPage(body []byte) ([]byte, error) {
 	var page taskmarketTasksPage
-	if err := strict(strings.NewReader(string(body)), &page); err != nil {
+	if err := decodeStrictBytes(body, &page); err != nil {
 		return nil, err
 	}
 	if page.Tasks == nil {
@@ -1491,12 +1494,12 @@ func validateTaskmarketTasksPage(body []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return marshalRedactedAllowingValidatedTxHash(page, "taskmarket tasks failed redaction check")
+	return marshalRedactedChecked(page, "taskmarket tasks failed redaction check", true)
 }
 
 func validateControlStatus(body []byte) ([]byte, error) {
 	var st remoteControlStatus
-	if err := strict(strings.NewReader(string(body)), &st); err != nil {
+	if err := decodeStrictBytes(body, &st); err != nil {
 		return nil, err
 	}
 	if st.Version == 0 {
@@ -1541,69 +1544,63 @@ func validateControlStatus(body []byte) ([]byte, error) {
 	if err := validateTaskmarketStatus(st.Taskmarket); err != nil {
 		return nil, err
 	}
-	return marshalRedactedAllowingValidatedTxHash(st, "control status failed redaction check")
+	return marshalRedactedChecked(st, "control status failed redaction check", true)
 }
 
 func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath string) {
 	if !s.requirePaired(w, r) {
 		return
 	}
-	var op string
 	var reqPayload companionRequest
 
 	switch {
 	case r.Method == "GET" && subpath == "status":
-		op = "control-status"
+		reqPayload.Operation = "control-status"
 	case r.Method == "POST" && subpath == "apps":
-		var body controlAppsRequest
-		if !decode(w, r, &body) {
+		body, ok := decodeJSON[controlAppsRequest](w, r)
+		if !ok {
 			return
 		}
-		op = "control-apps"
-		reqPayload.ControlApps = &body
+		reqPayload.Operation, reqPayload.ControlApps = "control-apps", body
 	case r.Method == "POST" && subpath == "earn":
-		var body controlEarnRequest
-		if !decode(w, r, &body) {
+		body, ok := decodeJSON[controlEarnRequest](w, r)
+		if !ok {
 			return
 		}
-		body.Provider = strings.ToLower(strings.TrimSpace(body.Provider))
-		body.Action = strings.ToLower(strings.TrimSpace(body.Action))
+		body.Provider, body.Action = normLower(body.Provider), normLower(body.Action)
 		if !allowedEarnProviders[body.Provider] || !allowedEarnActions[body.Action] {
 			http.Error(w, "invalid earn control request", 400)
 			return
 		}
-		op = "control-earn"
-		reqPayload.ControlEarn = &body
+		reqPayload.Operation, reqPayload.ControlEarn = "control-earn", body
 	case r.Method == "POST" && subpath == "taskmarket":
-		var body controlTaskmarketRequest
-		if !decode(w, r, &body) {
+		body, ok := decodeJSON[controlTaskmarketRequest](w, r)
+		if !ok {
 			return
 		}
-		body.Action = strings.ToLower(strings.TrimSpace(body.Action))
+		body.Action = normLower(body.Action)
 		if !allowedTaskmarketActions[body.Action] || (body.Action == "" && body.AutoAccept == nil) {
 			http.Error(w, "invalid taskmarket control request", 400)
 			return
 		}
-		op = "control-taskmarket"
-		reqPayload.ControlTaskmarket = &body
+		reqPayload.Operation, reqPayload.ControlTaskmarket = "control-taskmarket", body
 	case r.Method == "POST" && strings.HasPrefix(subpath, "taskmarket/tasks/") && strings.HasSuffix(subpath, "/action"):
 		taskID := strings.TrimSuffix(strings.TrimPrefix(subpath, "taskmarket/tasks/"), "/action")
 		if !validTaskmarketID(taskID) {
 			http.Error(w, "invalid task id", 400)
 			return
 		}
-		var body controlTaskmarketTaskActionRequest
-		if !decode(w, r, &body) {
+		body, ok := decodeJSON[controlTaskmarketTaskActionRequest](w, r)
+		if !ok {
 			return
 		}
-		body.Action = strings.ToLower(strings.TrimSpace(body.Action))
+		body.Action = normLower(body.Action)
 		if !allowedTaskmarketTaskActions[body.Action] {
 			http.Error(w, "invalid taskmarket task action", 400)
 			return
 		}
 		body.TaskID = taskID
-		op = "control-taskmarket-task-action"
-		reqPayload.ControlTaskmarketTaskAction = &body
+		reqPayload.Operation, reqPayload.ControlTaskmarketTaskAction = "control-taskmarket-task-action", body
 	case r.Method == "GET" && subpath == "taskmarket/tasks":
 		limit := 25
 		if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
@@ -1619,11 +1616,11 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 			http.Error(w, "invalid cursor", 400)
 			return
 		}
-		op = "control-taskmarket-tasks"
+		reqPayload.Operation = "control-taskmarket-tasks"
 		reqPayload.ControlTaskmarketTasks = &controlTaskmarketTasksRequest{Limit: limit, Cursor: cursor}
 	case r.Method == "POST" && subpath == "security-profile":
-		var body controlSecurityProfileRequest
-		if !decode(w, r, &body) {
+		body, ok := decodeJSON[controlSecurityProfileRequest](w, r)
+		if !ok {
 			return
 		}
 		if body.SecurityProfile != "localOnly" {
@@ -1634,8 +1631,7 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 			return
 		}
 		s.activateEmergencyLock()
-		op = "control-security-profile"
-		reqPayload.ControlSecurityProfile = &body
+		reqPayload.Operation, reqPayload.ControlSecurityProfile = "control-security-profile", body
 	default:
 		http.NotFound(w, r)
 		return
@@ -1645,29 +1641,16 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 	if !ok {
 		return
 	}
-	ticket := token()
-	reqPayload.Ticket = ticket
-	reqPayload.Operation = op
-	res, ok := dispatchCallLocked(s, &s.companion, w, r, 4, 10*time.Second, 503, "Cloak Desktop is unavailable", "companion session changed",
-		ticket, reqPayload)
+	res, ok := s.dispatchCompanionLocked(w, r, 10*time.Second, 503, "Cloak Desktop is unavailable", reqPayload)
 	if !ok {
 		return
 	}
 	if res.Code != 200 {
-		if len(res.Body) > 0 && res.Code >= 400 && res.Code < 600 && !containsForbiddenLeak(string(res.Body)) {
-			writeSignedJSON(w, res.Code, deviceHash, res.Body)
-			return
-		}
-		http.Error(w, http.StatusText(res.Code), res.Code)
+		writeCompanionErr(w, deviceHash, res, true, true)
 		return
 	}
-	if op == "control-taskmarket-tasks" {
-		clean, err := validateTaskmarketTasksPage(res.Body)
-		if err != nil {
-			http.Error(w, "taskmarket tasks invalid", 500)
-			return
-		}
-		writeSignedJSON(w, 200, deviceHash, clean)
+	if reqPayload.Operation == "control-taskmarket-tasks" {
+		writeValidatedJSON(w, deviceHash, res.Body, "taskmarket tasks invalid", validateTaskmarketTasksPage)
 		return
 	}
 	clean, err := validateControlStatus(res.Body)
@@ -1675,7 +1658,7 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 		http.Error(w, "control status invalid", 500)
 		return
 	}
-	if op == "control-security-profile" {
+	if reqPayload.Operation == "control-security-profile" {
 		var st remoteControlStatus
 		if json.Unmarshal(clean, &st) != nil || st.SecurityProfile != "localOnly" {
 			http.Error(w, "desktop did not confirm localOnly emergency lock", 502)
@@ -1737,13 +1720,16 @@ func writeMeshLockedError(w http.ResponseWriter) {
 	reply(w, 403, map[string]string{"error": "emergency_local_lock_active", "message": "Cloak Desktop is locked to Local only."})
 }
 
-func invokeDarkbloomYield(ctx context.Context, fn DarkbloomYieldCallback, op string) (bool, func()) {
+func yieldDarkbloomHeader(w http.ResponseWriter, ctx context.Context, fn DarkbloomYieldCallback, op string) (bool, func()) {
 	if fn == nil {
 		return false, func() {}
 	}
 	yielded, release := fn(ctx, op)
 	if release == nil {
 		release = func() {}
+	}
+	if yielded {
+		w.Header().Set("X-Cloak-Darkbloom-Yielded", "true")
 	}
 	return yielded, release
 }
@@ -1811,32 +1797,16 @@ func (e *streamDeltaEmitter) emit(delta string) error {
 
 func (s *server) enqueueCompanionCall(limit int, req companionRequest, streamBuf int) (*pendingCall[companionRequest, companionResponse], string, func(), bool) {
 	s.mu.Lock()
-	if len(s.companion.calls) >= limit {
-		s.mu.Unlock()
+	call, epoch, ok := s.companion.enqueueLocked(limit, req.Ticket, req, streamBuf)
+	s.mu.Unlock()
+	if !ok {
 		return nil, "", nil, false
 	}
-	epoch := s.companion.epoch
-	call := &pendingCall[companionRequest, companionResponse]{
-		ticket:  req.Ticket,
-		request: req,
-		done:    make(chan companionResponse, 1),
-	}
-	if streamBuf > 0 {
-		call.chunks = make(chan string, streamBuf)
-		call.closed = make(chan struct{})
-	}
-	s.companion.calls = append(s.companion.calls, call)
-	wakeDesktop()
-	s.mu.Unlock()
-	cleanup := func() {
+	return call, epoch, func() {
 		s.mu.Lock()
-		if call.closed != nil {
-			close(call.closed)
-		}
-		s.companion.calls = slices.DeleteFunc(s.companion.calls, func(p *pendingCall[companionRequest, companionResponse]) bool { return p == call })
+		s.companion.removeLocked(call)
 		s.mu.Unlock()
-	}
-	return call, epoch, cleanup, true
+	}, true
 }
 
 func (s *server) companionEpochCurrent(epoch string) bool {
@@ -1880,16 +1850,13 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 	cb := s.ChatStreamCallback
 	s.mu.Unlock()
 
-	yielded, releaseDarkbloom := invokeDarkbloomYield(turnCtx, yieldFn, "chat-stream")
+	yielded, releaseDarkbloom := yieldDarkbloomHeader(w, turnCtx, yieldFn, "chat-stream")
 	defer releaseDarkbloom()
 
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
-	if yielded {
-		w.Header().Set("X-Cloak-Darkbloom-Yielded", "true")
-	}
 	w.WriteHeader(200)
 	flusher, _ := w.(http.Flusher)
 
@@ -1903,9 +1870,6 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 	var replyBuf strings.Builder
 	emitter := &streamDeltaEmitter{w: w, flusher: flusher, endStream: endStream, replyBuf: &replyBuf}
 	usedFolders := append([]string{}, req.SharedFolderIDs...)
-	if usedFolders == nil {
-		usedFolders = []string{}
-	}
 
 	if cb != nil {
 		meta, err := cb(turnCtx, &req, func(delta string) error {
@@ -1923,22 +1887,23 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if meta != nil {
-			if meta.Route != "" {
-				if !allowedLocalChatRoutes[meta.Route] {
-					writeSSEErr(w, flusher, "chat stream must execute on local route")
-					return
-				}
-				route = meta.Route
+			var metaErr string
+			switch {
+			case meta.Route != "" && !allowedLocalChatRoutes[meta.Route]:
+				metaErr = "chat stream must execute on local route"
+			case meta.SecurityProfile != "" && !allowedSecurityProfiles[meta.SecurityProfile]:
+				metaErr = "invalid security profile"
+			case meta.Model != "" && containsForbiddenLeak(meta.Model):
+				metaErr = errStreamLeakBlocked.Error()
 			}
-			if meta.SecurityProfile != "" && !allowedSecurityProfiles[meta.SecurityProfile] {
-				writeSSEErr(w, flusher, "invalid security profile")
+			if metaErr != "" {
+				writeSSEErr(w, flusher, metaErr)
 				return
 			}
+			if meta.Route != "" {
+				route = meta.Route
+			}
 			if meta.Model != "" {
-				if containsForbiddenLeak(meta.Model) {
-					writeSSEErr(w, flusher, errStreamLeakBlocked.Error())
-					return
-				}
 				model = meta.Model
 			}
 			if meta.UsedFolderIDs != nil {
@@ -2031,12 +1996,8 @@ func (s *server) serveBrokerChatStream(
 			if res.Code != 200 {
 				return fail(fmt.Sprintf("local model returned %d", res.Code))
 			}
-			clean, err := validateChatTurnResponse(res.Body, req.TurnID)
+			resp, err := parseValidatedChatTurnResponse(res.Body, req.TurnID)
 			if err != nil {
-				return fail("local model reply invalid")
-			}
-			var resp chatTurnResponse
-			if err := json.Unmarshal(clean, &resp); err != nil {
 				return fail("local model reply invalid")
 			}
 			if containsForbiddenLeak(resp.Answer) {
@@ -2073,14 +2034,14 @@ func (s *server) serveBrokerChatStream(
 }
 
 func validLoopbackDoorURL(raw string) string {
-	u, ok := parseBareOrigin(strings.TrimRight(strings.TrimSpace(raw), "/"), 256)
+	u, ok := parseBareOrigin(trimSlash(raw), 256)
 	if !ok || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
 	if h := strings.ToLower(u.Hostname()); h != "127.0.0.1" && h != "localhost" && h != "::1" {
 		return ""
 	}
-	return strings.TrimRight(u.String(), "/")
+	return trimSlash(u.String())
 }
 
 func (s *server) doorBaseURL() string {
@@ -2200,12 +2161,7 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(code), code)
 		return
 	}
-	clean, err := normalizeModelsResponse(raw)
-	if err != nil {
-		http.Error(w, "models response invalid", 500)
-		return
-	}
-	writeSignedJSON(w, 200, deviceHash, clean)
+	writeValidatedJSON(w, deviceHash, raw, "models response invalid", normalizeModelsResponse)
 }
 
 func (s *server) serveModelBridge(w http.ResponseWriter, r *http.Request, op string) {
@@ -2228,11 +2184,8 @@ func (s *server) serveModelBridge(w http.ResponseWriter, r *http.Request, op str
 	defer endStream()
 	s.mu.Unlock()
 
-	yielded, releaseDarkbloom := invokeDarkbloomYield(turnCtx, yieldFn, op)
+	yielded, releaseDarkbloom := yieldDarkbloomHeader(w, turnCtx, yieldFn, op)
 	defer releaseDarkbloom()
-	if yielded {
-		w.Header().Set("X-Cloak-Darkbloom-Yielded", "true")
-	}
 
 	code, resp, err := s.callBridge(turnCtx, "POST", op, rawBody, yielded, bridgeCB, door)
 	if err != nil {
@@ -2296,7 +2249,7 @@ func defaultTailscaleProbe(_ context.Context) (string, string, error) {
 	if ip == "" {
 		return "", "", errors.New("tailscale interface not ready")
 	}
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("CLOAK_HANDOFF_TAILSCALE_ORIGIN")), "/"), ip, nil
+	return trimSlash(os.Getenv("CLOAK_HANDOFF_TAILSCALE_ORIGIN")), ip, nil
 }
 
 // ResolveTailscaleOrigin waits cleanly for Tailscale readiness without ever falling back to 0.0.0.0.
@@ -2307,14 +2260,14 @@ func ResolveTailscaleOrigin(ctx context.Context, savedOrigin string, probe Tails
 	if retryInterval <= 0 {
 		retryInterval = time.Second
 	}
-	saved := strings.TrimRight(strings.TrimSpace(savedOrigin), "/")
+	saved := trimSlash(savedOrigin)
 	if !validTailscaleOrigin(saved) {
 		saved = ""
 	}
 	for {
 		if origin, bindIP, err := probe(ctx); err == nil {
 			ip := net.ParseIP(strings.TrimSpace(bindIP))
-			origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+			origin = trimSlash(origin)
 			if origin == "" {
 				origin = saved
 			}
@@ -2333,7 +2286,7 @@ func ResolveTailscaleOrigin(ctx context.Context, savedOrigin string, probe Tails
 }
 
 func (s *server) persistTailscaleOrigin(origin string) error {
-	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+	origin = trimSlash(origin)
 	if origin == "" || !validTailscaleOrigin(origin) {
 		return nil
 	}

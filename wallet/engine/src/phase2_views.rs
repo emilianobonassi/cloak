@@ -265,6 +265,20 @@ fn finish_pool_stats(
     }
 }
 
+async fn read_erc20_u128(
+    provider: &DynProvider,
+    token: Address,
+    owner: Address,
+    at: BlockId,
+) -> u128 {
+    chain::read(provider, token, Erc20::balanceOfCall { owner }, at)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.try_into().ok())
+        .unwrap_or(0)
+}
+
 /// Scans REAL on-chain RAILGUN `Shield` and `Unshield` logs across ALL participants
 /// in the pool via `eth_getLogs`, plus live Pool TVL, per-tree progress, log-scale
 /// size distributions, and exact-amount crowds.
@@ -281,10 +295,8 @@ pub async fn scan_onchain_pool_stats(
     local_activity: &[ActivityEntry],
 ) -> PoolStatsSnapshot {
     let at = BlockId::number(head_block);
-    let weth_tvl: u128 = chain::read(provider, weth, Erc20::balanceOfCall { owner: pool }, at)
-        .await.ok().flatten().and_then(|v| v.try_into().ok()).unwrap_or(0);
-    let usdc_tvl: u128 = chain::read(provider, usdc, Erc20::balanceOfCall { owner: pool }, at)
-        .await.ok().flatten().and_then(|v| v.try_into().ok()).unwrap_or(0);
+    let weth_tvl = read_erc20_u128(provider, weth, pool, at).await;
+    let usdc_tvl = read_erc20_u128(provider, usdc, pool, at).await;
     let mut eth_acc = TokenAcc::new("ETH", 18, format_units_decimal(weth_tvl, 18));
     let mut usdc_acc = TokenAcc::new("USDC", 6, format_units_decimal(usdc_tvl, 6));
 
@@ -314,6 +326,14 @@ pub async fn scan_onchain_pool_stats(
             let age_blks = head_block.saturating_sub(blk);
             let is_24h = age_blks <= day_blocks;
             let is_30d = age_blks <= day_blocks.saturating_mul(30);
+            let mut record_flow = |addr: Address, gross: u128, tree: Option<u32>, leaf_end: Option<u64>, is_dep: bool| {
+                tally_erc20(&mut buckets, addr, usdc, weth, gross, is_dep);
+                if addr == weth {
+                    eth_acc.record(gross, tree, leaf_end, is_dep, is_24h, is_30d);
+                } else if addr == usdc {
+                    usdc_acc.record(gross, tree, leaf_end, is_dep, is_24h, is_30d);
+                }
+            };
             if let Ok(decoded) = RailgunSmartWallet::Shield::decode_log(log.as_ref()) {
                 let tree = decoded.data.treeNumber.try_into().ok();
                 let start_pos: u64 = decoded.data.startPosition.try_into().unwrap_or(0);
@@ -324,24 +344,14 @@ pub async fn scan_onchain_pool_stats(
                     }
                     let fee = decoded.data.fees.get(idx).copied().unwrap_or_default().try_into().unwrap_or(0u128);
                     let gross = c.value.try_into().unwrap_or(0u128).saturating_add(fee);
-                    tally_erc20(&mut buckets, c.token.tokenAddress, usdc, weth, gross, true);
-                    if c.token.tokenAddress == weth {
-                        eth_acc.record(gross, tree, leaf_end, true, is_24h, is_30d);
-                    } else if c.token.tokenAddress == usdc {
-                        usdc_acc.record(gross, tree, leaf_end, true, is_24h, is_30d);
-                    }
+                    record_flow(c.token.tokenAddress, gross, tree, leaf_end, true);
                 }
             } else if let Ok(decoded) = RailgunSmartWallet::Unshield::decode_log(log.as_ref())
                 && decoded.data.token.tokenType == TokenType::ERC20
             {
                 let gross = decoded.data.amount.try_into().unwrap_or(0u128)
                     .saturating_add(decoded.data.fee.try_into().unwrap_or(0u128));
-                tally_erc20(&mut buckets, decoded.data.token.tokenAddress, usdc, weth, gross, false);
-                if decoded.data.token.tokenAddress == weth {
-                    eth_acc.record(gross, None, None, false, is_24h, is_30d);
-                } else if decoded.data.token.tokenAddress == usdc {
-                    usdc_acc.record(gross, None, None, false, is_24h, is_30d);
-                }
+                record_flow(decoded.data.token.tokenAddress, gross, None, None, false);
             }
         }
         if to_block == head_block {
@@ -388,34 +398,22 @@ pub async fn scan_privacy_pools_v2_stats(
     let mut eth_erc20s = Vec::new();
 
     for route in &manifest.asset_routes {
-        match route {
-            AssetRoute::DirectPoolAsset { symbol, pool_asset_address, decimals, .. } => {
-                if pool_asset_address.eq_ignore_ascii_case("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") {
-                    continue;
-                }
-                if let Ok(addr) = pool_asset_address.parse::<Address>() {
-                    let bal: u128 = chain::read(provider, addr, Erc20::balanceOfCall { owner: vault_addr }, at)
-                        .await.ok().flatten().and_then(|v| v.try_into().ok()).unwrap_or(0);
-                    let sym = symbol.to_uppercase();
-                    let entry = token_accs.entry(sym.clone())
-                        .or_insert_with(|| (TokenAcc::new(&sym, *decimals, format_units_decimal(bal, *decimals)), Vec::new()));
-                    entry.1.push(addr);
-                }
-            }
-            AssetRoute::YieldShareWrapped { external_symbol, share_token_address, share_decimals, .. } => {
-                if let Ok(addr) = share_token_address.parse::<Address>() {
-                    let bal: u128 = chain::read(provider, addr, Erc20::balanceOfCall { owner: vault_addr }, at)
-                        .await.ok().flatten().and_then(|v| v.try_into().ok()).unwrap_or(0);
-                    let sym = external_symbol.to_uppercase();
-                    if sym == "ETH" {
-                        eth_tvl_total = eth_tvl_total.saturating_add(bal);
-                        eth_erc20s.push(addr);
-                    } else {
-                        let entry = token_accs.entry(sym.clone())
-                            .or_insert_with(|| (TokenAcc::new(&sym, *share_decimals, format_units_decimal(bal, *share_decimals)), Vec::new()));
-                        entry.1.push(addr);
-                    }
-                }
+        let raw_addr = route.pool_asset_address();
+        if AssetRoute::is_native_eth(raw_addr) {
+            continue;
+        }
+        if let Ok(addr) = raw_addr.parse::<Address>() {
+            let bal = read_erc20_u128(provider, addr, vault_addr, at).await;
+            let sym = route.external_symbol().to_uppercase();
+            if sym == "ETH" {
+                eth_tvl_total = eth_tvl_total.saturating_add(bal);
+                eth_erc20s.push(addr);
+            } else {
+                let dec = route.pool_decimals();
+                let entry = token_accs.entry(sym.clone()).or_insert_with(|| {
+                    (TokenAcc::new(&sym, dec, format_units_decimal(bal, dec)), Vec::new())
+                });
+                entry.1.push(addr);
             }
         }
     }
@@ -569,12 +567,10 @@ pub fn build_notes_snapshot(
                 (sym, format_units_decimal(units, dec), units)
             }
         };
-        *in_flight_units_by_symbol.entry(token_symbol.to_ascii_uppercase()).or_default() =
-            in_flight_units_by_symbol
-                .get(&token_symbol.to_ascii_uppercase())
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(raw_units);
+        let slot = in_flight_units_by_symbol
+            .entry(token_symbol.to_ascii_uppercase())
+            .or_default();
+        *slot = slot.saturating_add(raw_units);
         let prefix = row
             .nullifiers
             .first()

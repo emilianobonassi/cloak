@@ -15,6 +15,7 @@ use sha3::{Digest, Keccak256};
 use crate::{
     InteropError,
     envelope::{LeanPcsProofFrame, PcsOpeningClaim},
+    hex0x,
     spec_profile::{HidingMode, SpecFingerprint},
     traits::{
         EvidenceLevel, HidingAttestation, LocalProofBundle, MembershipProofRequest, ProofClass,
@@ -54,17 +55,9 @@ impl PrototypeKeccakMerkleProver {
         let mut current: [u8; 32] = Keccak256::digest(&leaf_preimage).into();
         let mut idx = leaf_index;
         for level in 0..KECCAK_MERKLE_DEPTH {
-            let mut sh = Keccak256::new();
-            sh.update(b"cloak-synthetic-sibling:");
-            sh.update(seed_tag.to_be_bytes());
-            sh.update([level]);
-            let sibling: [u8; 32] = sh.finalize().into();
+            let sibling = keccak_tagged(b"cloak-synthetic-sibling:", &[&seed_tag.to_be_bytes(), &[level]]);
             siblings.push(sibling);
-            current = if idx & 1 == 0 {
-                keccak_pair(&current, &sibling)
-            } else {
-                keccak_pair(&sibling, &current)
-            };
+            current = merkle_step(&current, &sibling, idx);
             idx >>= 1;
         }
         MembershipProofRequest {
@@ -105,16 +98,7 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
         request: &MembershipProofRequest,
     ) -> Result<LocalProofBundle, InteropError> {
         let compiled = self.compiled_hiding_mode();
-        self.spec.assert_compiled_hiding_mode(compiled)?;
-        // Hard privacy gate: refuse real wallet notes under compiled non-ZK backend.
-        if !compiled.is_zero_knowledge()
-            && request.classification == WitnessClassification::RealWalletNote
-        {
-            return Err(InteropError::NonZkPrototypeGuard(format!(
-                "refused RealWalletNote under compiled non-ZK hiding_mode {:?}; synthetic test fixtures only until audited hiding PCS",
-                compiled
-            )));
-        }
+        enforce_non_zk_guard(&self.spec, compiled, request.classification, "synthetic test fixtures only until audited hiding PCS")?;
         if request.tree_depth == 0 || usize::from(request.tree_depth) != request.siblings.len() {
             return Err(InteropError::InvalidEnvelope(format!(
                 "tree_depth {} does not match siblings length {}",
@@ -132,11 +116,7 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
         trace_layers.push(current);
         let mut idx = request.leaf_index;
         for sibling in &request.siblings {
-            current = if idx & 1 == 0 {
-                keccak_pair(&current, sibling)
-            } else {
-                keccak_pair(sibling, &current)
-            };
+            current = merkle_step(&current, sibling, idx);
             trace_layers.push(current);
             idx >>= 1;
         }
@@ -147,13 +127,7 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
         }
 
         // 2. Build a length-framed Fiat-Shamir PIOP transcript (no raw leaf preimage!).
-        let piop_key: [u8; 32] = {
-            let mut h = Keccak256::new();
-            h.update(b"leanpcs/piop-key/keccak-merkle-d32/v0:");
-            h.update([request.tree_depth]);
-            h.update(request.expected_root);
-            h.finalize().into()
-        };
+        let piop_key = keccak_tagged(b"leanpcs/piop-key/keccak-merkle-d32/v0:", &[&[request.tree_depth], &request.expected_root]);
         let verifier_key =
             LeanPcsProofFrame::expected_verifier_key(&PROTOTYPE_MERKLE_PIOP_ADDRESS, &piop_key);
 
@@ -168,34 +142,19 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
                 h.update(layer);
             }
             let d1: [u8; 32] = h.finalize().into();
-            let mut h2 = Keccak256::new();
-            h2.update(b"leanpcs/proto-gf192-commit-ext/v0:");
-            h2.update(d1);
-            let d2: [u8; 32] = h2.finalize().into();
-            let mut full = Vec::with_capacity(64);
-            full.extend_from_slice(&d1);
-            full.extend_from_slice(&d2);
-            full
+            let d2 = keccak_tagged(b"leanpcs/proto-gf192-commit-ext/v0:", &[&d1]);
+            [d1, d2].concat()
         };
 
         // Derive Fiat-Shamir evaluation coordinates & multilinear evaluation claim.
         let mut eval_point = Vec::with_capacity(4);
-        let mut fs_state: [u8; 32] = {
-            let mut h = Keccak256::new();
-            h.update(b"leanpcs/fs-init/v0:");
-            h.update(verifier_key);
-            h.update(&commitment);
-            h.finalize().into()
-        };
+        let mut fs_state =
+            keccak_tagged(b"leanpcs/fs-init/v0:", &[&verifier_key, &commitment]);
         for round in 0u8..4 {
-            let mut h = Keccak256::new();
-            h.update(b"leanpcs/fs-chal/v0:");
-            h.update([round]);
-            h.update(fs_state);
-            fs_state = h.finalize().into();
+            fs_state = keccak_tagged(b"leanpcs/fs-chal/v0:", &[&[round], &fs_state]);
             eval_point.push(fs_state);
         }
-        let claimed_value: [u8; 32] = {
+        let claimed_value = {
             let mut h = Keccak256::new();
             h.update(b"leanpcs/mle-eval/v0:");
             h.update(&commitment);
@@ -242,8 +201,8 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
         let hiding_attestation = self.compiled_hiding_attestation();
         let evidence = VerificationEvidence::new(
             EvidenceLevel::SyntheticFixture,
-            format!("0x{}", hex::encode(self.spec.canonical_digest())),
-            format!("0x{}", hex::encode(statement)),
+            hex0x(self.spec.canonical_digest()),
+            hex0x(statement),
             hiding_attestation.clone(),
             "Local witness check + synthetic Merkle transcript fixture only (NOT a cryptographic application proof)",
         );
@@ -269,11 +228,53 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
     }
 }
 
-fn keccak_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn enforce_non_zk_guard(
+    spec: &SpecFingerprint,
+    compiled: HidingMode,
+    classification: WitnessClassification,
+    reason: &str,
+) -> Result<(), InteropError> {
+    spec.assert_compiled_hiding_mode(compiled)?;
+    // Hard privacy gate: refuse real wallet notes under compiled non-ZK backend.
+    if !compiled.is_zero_knowledge() && classification == WitnessClassification::RealWalletNote {
+        return Err(InteropError::NonZkPrototypeGuard(format!(
+            "refused RealWalletNote under non-ZK hiding_mode {compiled:?}: {reason}"
+        )));
+    }
+    Ok(())
+}
+
+fn keccak_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    h.update(tag);
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
+fn merkle_step(current: &[u8; 32], sibling: &[u8; 32], idx: u64) -> [u8; 32] {
+    let (left, right) = if idx & 1 == 0 {
+        (current, sibling)
+    } else {
+        (sibling, current)
+    };
     let mut h = Keccak256::new();
     h.update(left);
     h.update(right);
     h.finalize().into()
+}
+
+#[cfg(feature = "leanpcs-whir")]
+pub(crate) fn synthetic_whir_words(n: usize, seed_tag: u64) -> Vec<primitives::field::F64> {
+    (0..(1usize << n))
+        .map(|i| {
+            let v = (i as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(seed_tag);
+            primitives::field::F64(v)
+        })
+        .collect()
 }
 
 /// Real upstream `leanEthereum/leanPCS` WHIR PCS opening telemetry (`pcs_claim` @ `db77697f`).
@@ -339,15 +340,7 @@ pub fn run_upstream_whir_pcs_roundtrip(
     seed_tag: u64,
 ) -> Result<UpstreamWhirProofTelemetry, InteropError> {
     let compiled = UpstreamWhirProver::COMPILED_HIDING_MODE;
-    spec.assert_compiled_hiding_mode(compiled)?;
-    if !compiled.is_zero_knowledge()
-        && classification == WitnessClassification::RealWalletNote
-    {
-        return Err(InteropError::NonZkPrototypeGuard(
-            "upstream leanPCS GF(2^192) WHIR prototype is NOT zero-knowledge; refusing RealWalletNote"
-                .to_string(),
-        ));
-    }
+    enforce_non_zk_guard(spec, compiled, classification, "upstream leanPCS WHIR is not zero-knowledge")?;
     let n = usize::from(num_variables);
     if !(pcs_claim::MIN_VARIABLES..=pcs_claim::MAX_VARIABLES).contains(&n) {
         return Err(InteropError::InvalidEnvelope(format!(
@@ -356,15 +349,8 @@ pub fn run_upstream_whir_pcs_roundtrip(
             pcs_claim::MAX_VARIABLES
         )));
     }
-    let total_words = 1usize << n;
-    let words: Vec<primitives::field::F64> = (0..total_words)
-        .map(|i| {
-            let v = (i as u64)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add(seed_tag);
-            primitives::field::F64(v)
-        })
-        .collect();
+    let words = synthetic_whir_words(n, seed_tag);
+    let total_words = words.len();
 
     let commit_start = Instant::now();
     let committed = pcs_claim::commit(words, true);
@@ -402,7 +388,7 @@ pub fn run_upstream_whir_pcs_roundtrip(
         ));
     }
 
-    let claim_hash_hex = format!("0x{}", hex::encode(claim_hash));
+    let claim_hash_hex = hex0x(claim_hash);
     let hiding_attestation = HidingAttestation::new(
         compiled,
         UPSTREAM_WHIR_BACKEND_ID,
@@ -411,7 +397,7 @@ pub fn run_upstream_whir_pcs_roundtrip(
     );
     let evidence = VerificationEvidence::new(
         EvidenceLevel::PcsOpeningVerified,
-        format!("0x{}", hex::encode(spec.canonical_digest())),
+        hex0x(spec.canonical_digest()),
         claim_hash_hex.clone(),
         hiding_attestation.clone(),
         format!(

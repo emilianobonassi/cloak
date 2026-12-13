@@ -99,7 +99,8 @@ fn eip8250_matches_all_six_official_transaction_hash_vectors() {
     let [vf0, sf] = verify_and_sender_frames(0);
     let [vf200, sf2] = verify_and_sender_frames(200_000);
 
-    let cases: Vec<(&str, Eip8250FrameTx, &str, &str, Vec<&str>, &str, &str, Option<&str>)> = vec![
+    type ConformanceCase<'a> = (&'a str, Eip8250FrameTx, &'a str, &'a str, Vec<&'a str>, &'a str, &'a str, Option<&'a str>);
+    let cases: Vec<ConformanceCase<'_>> = vec![
         (
             "legacy-domain-no-proofs",
             Eip8250FrameTx {

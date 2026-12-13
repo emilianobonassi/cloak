@@ -247,19 +247,12 @@ pub fn compute_deps_hash(
             h_stark.update(b"eip8288/leanstark-deps");
             let mut has_stark = false;
             for d in &sorted {
+                let encoded = crate::daisugi_rlp::encode_dep_triple_96(d);
                 match d.scheme {
-                    0x10 => {
-                        h_sphincs.update([0u8; 31]);
-                        h_sphincs.update([d.scheme]);
-                        h_sphincs.update(d.data_hash);
-                        h_sphincs.update(d.verification_key_hash);
-                    }
+                    0x10 => h_sphincs.update(encoded),
                     0x11 => {
                         has_stark = true;
-                        h_stark.update([0u8; 31]);
-                        h_stark.update([d.scheme]);
-                        h_stark.update(d.data_hash);
-                        h_stark.update(d.verification_key_hash);
+                        h_stark.update(encoded);
                     }
                     other => {
                         return Err(InteropError::InvalidEnvelope(format!(
@@ -283,10 +276,7 @@ pub fn compute_deps_hash(
             // DEPS_HASH(concat(31_zero_bytes || scheme || data_hash || vk_hash))
             let mut h = Keccak256::new();
             for d in &sorted {
-                h.update([0u8; 31]);
-                h.update([d.scheme]);
-                h.update(d.data_hash);
-                h.update(d.verification_key_hash);
+                h.update(crate::daisugi_rlp::encode_dep_triple_96(d));
             }
             Ok(h.finalize().into())
         }

@@ -98,56 +98,43 @@ public final class SafetensorsFile: Sendable {
         return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
     }
 
+    private func readTyped<T>(_ info: TensorInfo, as _: T.Type = T.self) -> [T] {
+        let count = info.byteCount / MemoryLayout<T>.stride
+        return [T](unsafeUninitializedCapacity: count) { buf, initializedCount in
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress, let dst = buf.baseAddress else { return }
+                memcpy(dst, base.advanced(by: info.byteStart), count * MemoryLayout<T>.stride)
+            }
+            initializedCount = count
+        }
+    }
+
+    private static func bf16ToFloat(_ bits: UInt16) -> Float {
+        Float(bitPattern: UInt32(bits) << 16)
+    }
+
     /// Reads raw bytes of a tensor into a typed host array.
     public func readBytes(_ key: String) throws -> [UInt8] {
-        let t = try info(for: key)
-        var out = [UInt8](repeating: 0, count: t.byteCount)
-        data.copyBytes(to: &out, from: t.byteStart ..< t.byteEnd)
-        return out
+        readTyped(try info(for: key))
     }
 
     public func readUInt16s(_ key: String) throws -> [UInt16] {
-        let t = try info(for: key)
-        let count = t.byteCount / 2
-        return [UInt16](unsafeUninitializedCapacity: count) { buf, initializedCount in
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                memcpy(buf.baseAddress!, base.advanced(by: t.byteStart), count * 2)
-            }
-            initializedCount = count
-        }
+        readTyped(try info(for: key))
     }
 
     public func readInt32s(_ key: String) throws -> [Int32] {
-        let t = try info(for: key)
-        let count = t.byteCount / 4
-        return [Int32](unsafeUninitializedCapacity: count) { buf, initializedCount in
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                memcpy(buf.baseAddress!, base.advanced(by: t.byteStart), count * 4)
-            }
-            initializedCount = count
-        }
+        readTyped(try info(for: key))
     }
 
     public func readFloats(_ key: String) throws -> [Float] {
         let t = try info(for: key)
         switch t.dtype {
         case "F32":
-            let count = t.elementCount
-            return [Float](unsafeUninitializedCapacity: count) { buf, initializedCount in
-                data.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    memcpy(buf.baseAddress!, base.advanced(by: t.byteStart), count * 4)
-                }
-                initializedCount = count
-            }
+            return readTyped(t)
         case "F16":
-            let u16 = try readUInt16s(key)
-            return u16.map { Float(Float16(bitPattern: $0)) }
+            return readTyped(t, as: UInt16.self).map { Float(Float16(bitPattern: $0)) }
         case "BF16":
-            let u16 = try readUInt16s(key)
-            return u16.map { Float(bitPattern: UInt32($0) << 16) }
+            return readTyped(t, as: UInt16.self).map(Self.bf16ToFloat)
         default:
             throw MajoranaLoadError.unsupportedDType(key, t.dtype)
         }
@@ -157,17 +144,9 @@ public final class SafetensorsFile: Sendable {
         let t = try info(for: key)
         switch t.dtype {
         case "F16":
-            let count = t.elementCount
-            return [Float16](unsafeUninitializedCapacity: count) { buf, initializedCount in
-                data.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    memcpy(buf.baseAddress!, base.advanced(by: t.byteStart), count * 2)
-                }
-                initializedCount = count
-            }
+            return readTyped(t)
         case "BF16":
-            let u16 = try readUInt16s(key)
-            return u16.map { Float16(Float(bitPattern: UInt32($0) << 16)) }
+            return readTyped(t, as: UInt16.self).map { Float16(Self.bf16ToFloat($0)) }
         case "F32":
             return try readFloats(key).map(Float16.init)
         default:
@@ -190,9 +169,7 @@ public final class SafetensorsFile: Sendable {
             return MLXArray(floats, shape)
         case "U8":
             return MLXArray(slice, shape, type: UInt8.self)
-        case "I16":
-            return MLXArray(slice, shape, type: UInt16.self)
-        case "U16":
+        case "I16", "U16":
             return MLXArray(slice, shape, type: UInt16.self)
         case "I32":
             return MLXArray(slice, shape, type: Int32.self)
@@ -341,20 +318,17 @@ public enum MajoranaBitCodec {
                 let oBase = dRow + b * 16
                 for k in 0 ..< 8 {
                     let byte = Int(codesU8[pBase + k])
-                    let lo = byte & 0x0F
-                    let hi = (byte >> 4) & 0x0F
-                    var v0 = fp4[lo & 7] * sc
-                    if (lo & 8) != 0 { v0 = -v0 }
-                    var v1 = fp4[hi & 7] * sc
-                    if (hi & 8) != 0 { v1 = -v1 }
-                    if let mult {
-                        let m0 = mult.count == 1 ? mult[0] : (mult.count == rows ? mult[r] : mult[oBase + k * 2])
-                        let m1 = mult.count == 1 ? mult[0] : (mult.count == rows ? mult[r] : mult[oBase + k * 2 + 1])
-                        v0 = Float(Float16(v0)) * m0
-                        v1 = Float(Float16(v1)) * m1
+                    for half in 0 ..< 2 {
+                        let nibble = (byte >> (half * 4)) & 0x0F
+                        var v = fp4[nibble & 7] * sc
+                        if (nibble & 8) != 0 { v = -v }
+                        let outIdx = oBase + k * 2 + half
+                        if let mult {
+                            let m = mult.count == 1 ? mult[0] : (mult.count == rows ? mult[r] : mult[outIdx])
+                            v = Float(Float16(v)) * m
+                        }
+                        out[outIdx] = Float16(v)
                     }
-                    out[oBase + k * 2] = Float16(v0)
-                    out[oBase + k * 2 + 1] = Float16(v1)
                 }
             }
         }

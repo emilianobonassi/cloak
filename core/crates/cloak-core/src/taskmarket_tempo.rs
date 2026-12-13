@@ -121,19 +121,40 @@ pub fn parse_csv_row(line: &str) -> Vec<String> {
     fields.push(cur.trim().to_string());
     fields
 }
-// ---- Presigned Upload URL SSRF / Scheme Guard (Bug 5.6) ----
-fn is_non_public_ip(ip: IpAddr) -> bool {
+// ---- Shared Hex & URL/IP SSRF Helpers (Bug 5.6) ----
+pub(crate) fn strip_hex_prefix(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t)
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    matches!(clean.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+#[allow(deprecated)]
+pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_broadcast() || v4.is_documentation() || v4.is_unspecified() || v4.is_multicast()
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64) // CGNAT 100.64/10
                 || v4 == Ipv4Addr::new(169, 254, 169, 254)
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4))) || v6 == Ipv6Addr::LOCALHOST
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                || v6.to_ipv4().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                || v6 == Ipv6Addr::LOCALHOST
         }
     }
 }
@@ -142,11 +163,13 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
 pub fn validate_presigned_upload_url(raw_url: &str) -> Result<(), TaskmarketError> {
     let parsed = reqwest::Url::parse(raw_url).map_err(|e| TaskmarketError::Http(format!("invalid presigned uploadUrl: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() { return Err(TaskmarketError::Http( "refusing presigned uploadUrl containing embedded credentials".into(), )); }
-    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned uploadUrl missing host".into()))?; let host_low = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase(); let is_loopback_host = matches!(host_low.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned uploadUrl missing host".into()))?;
+    let host_low = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
+    let loopback = is_loopback_host(&host_low);
     match parsed.scheme() {
-        "http" => { if is_loopback_host { Ok(()) } else { Err(TaskmarketError::Http(format!( "refusing non-HTTPS presigned uploadUrl host '{host}'" ))) } }
+        "http" => { if loopback { Ok(()) } else { Err(TaskmarketError::Http(format!( "refusing non-HTTPS presigned uploadUrl host '{host}'" ))) } }
         "https" => {
-            if is_loopback_host || host_low.ends_with(".local") || host_low.ends_with(".internal") { return Err(TaskmarketError::Http(format!("refusing internal/loopback HTTPS presigned uploadUrl host '{host}'"))); }
+            if loopback || host_low.ends_with(".local") || host_low.ends_with(".internal") { return Err(TaskmarketError::Http(format!("refusing internal/loopback HTTPS presigned uploadUrl host '{host}'"))); }
             if let Ok(ip) = host_low.parse::<IpAddr>() && is_non_public_ip(ip) { return Err(TaskmarketError::Http(format!( "refusing non-public IP presigned uploadUrl host '{host}'" ))); }
             Ok(())
         }

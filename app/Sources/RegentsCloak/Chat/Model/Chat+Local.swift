@@ -1,4 +1,5 @@
 import CloakChat
+import CloakControl
 import CloakFFI
 import CloakSupervisor
 import Foundation
@@ -46,13 +47,8 @@ extension Chat {
         let external = settings.externalLocalSelection, builtInModel = answerDownload?.model
         guard external != nil || builtInModel != nil else { return }
         let supportsImages = localModelSupportsImages
-        let priorSlice: ArraySlice<Turn>
-        if let throughID = conversation.compactedThroughTurnID,
-           let throughIdx = conversation.turns[..<index].firstIndex(where: { $0.id == throughID }) {
-            priorSlice = conversation.turns[(throughIdx + 1)..<index]
-        } else {
-            priorSlice = conversation.turns[..<index]
-        }
+        let startIdx = min(activeStartIndex(in: conversation), index)
+        let priorSlice = conversation.turns[startIdx..<index]
         let compactedHeader: [LocalMessage] = {
             guard let summary = conversation.compactedSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty else { return [] }
             let count = conversation.compactedTurnCount ?? 0
@@ -107,47 +103,25 @@ extension Chat {
             let messages = priorMessages + [.user(LocalContextBuilder.inject(localContext, into: promptText), images: currentImages)]
             let partialCoalescer = self.localPartials(in: id, requestID: requestID)
             defer { partialCoalescer.cancel() }
-            let result: Result<LocalAnswer, AnswerStop>
-            if let external {
-                do {
-                    let raw = try await Self.completeExternal(external, messages: messages, reasoningEffort: reasoningEffort, includeRich: true, onPartial: { partialCoalescer.push($0) })
-                    try Task.checkCancellation()
-                    if let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                       let choices = root["choices"] as? [[String: Any]],
-                       let msg = choices.first?["message"] as? [String: Any],
-                       let content = msg["content"] as? String {
-                        let thinking = msg["reasoning_content"] as? String
-                        result = content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? .failure(choices.first?["finish_reason"] as? String == "length" ? .thinkingLimit : .emptyAnswer)
-                            : .success(LocalAnswer(text: content, thinking: thinking))
-                    } else { result = .failure(.failed(.workerUnavailable)) }
-                } catch is CancellationError {
-                    result = .failure(.stopped)
-                } catch let ffi as CloakFFIError where ffi.code == "local_thinking_limit" {
-                    result = .failure(.thinkingLimit)
-                } catch let ffi as CloakFFIError where ffi.code == "local_empty_reply" {
-                    result = .failure(.emptyAnswer)
-                } catch {
-                    self.logger.error("external local server failed: \(String(describing: error), privacy: .public)")
-                    result = .failure(.failed(.workerUnavailable))
-                }
-            } else if let model = builtInModel {
-                do throws(AnswerStop) {
-                    result = .success(try await self.supervisor.answer(
-                        messages, with: model, lora: lora, reasoningEffort: reasoningEffort,
-                        onStage: { [weak self] stage in
-                            Task { @MainActor [weak self] in
-                                guard let self, var current = self.answering[id], current.requestID == requestID else { return }
-                                current.stage = stage
-                                if stage == .startingModel { current.didColdStart = true }
-                                self.answering[id] = current
-                            }
-                        },
-                        onPartial: { partialCoalescer.push($0) }))
-                } catch { result = .failure(error) }
-            } else {
-                result = .failure(.failed(.modelMissing))
-            }
+            let result = await self.runLocalAnswer(
+                external: external,
+                builtIn: builtInModel,
+                lora: lora,
+                messages: messages,
+                reasoningEffort: reasoningEffort,
+                includeRich: true,
+                overrideThinking: nil,
+                logContext: "external local server failed",
+                onStage: { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        guard let self, var current = self.answering[id], current.requestID == requestID else { return }
+                        current.stage = stage
+                        if stage == .startingModel { current.didColdStart = true }
+                        self.answering[id] = current
+                    }
+                },
+                onPartial: { partialCoalescer.push($0) }
+            )
             guard self.answering[id]?.requestID == requestID else { return }
             self.answered(turn, in: id, Task.isCancelled ? .failure(.stopped) : result, model: modelName)
         }
@@ -171,34 +145,85 @@ extension Chat {
             guard let self else { return }
             let partialCoalescer = self.localPartials(in: id, requestID: requestID)
             defer { partialCoalescer.cancel() }
-            let result: Result<LocalAnswer, AnswerStop>
-            if let external {
-                do {
-                    let raw = try await Self.completeExternal(external, messages: [.user(prompt)], reasoningEffort: .fast, includeRich: false, onPartial: { partialCoalescer.push($0) })
-                    try Task.checkCancellation()
-                    let txt = ((try? JSONSerialization.jsonObject(with: raw) as? [String: Any])?["choices"] as? [[String: Any]])?.first
-                        .flatMap { ($0["message"] as? [String: Any])?["content"] as? String } ?? ""
-                    result = txt.isEmpty ? .failure(.emptyAnswer) : .success(LocalAnswer(text: txt, thinking: active.partial))
-                } catch is CancellationError {
-                    result = .failure(.stopped)
-                } catch let ffi as CloakFFIError where ffi.code == "local_thinking_limit" {
-                    result = .failure(.thinkingLimit)
-                } catch let ffi as CloakFFIError where ffi.code == "local_empty_reply" {
-                    result = .failure(.emptyAnswer)
-                } catch {
-                    self.logger.error("external local server failed during cut-thinking: \(String(describing: error), privacy: .public)")
-                    result = .failure(.failed(.workerUnavailable))
-                }
-            } else if let model = builtIn {
-                do throws(AnswerStop) {
-                    let ans = try await self.supervisor.answer([.user(prompt)], with: model, lora: lora, reasoningEffort: .fast, onStage: { _ in }, onPartial: { partialCoalescer.push($0) })
-                    result = .success(LocalAnswer(text: ans.text, thinking: active.partial))
-                } catch { result = .failure(error) }
-            } else { result = .failure(.failed(.modelMissing)) }
+            let result = await self.runLocalAnswer(
+                external: external,
+                builtIn: builtIn,
+                lora: lora,
+                messages: [.user(prompt)],
+                reasoningEffort: .fast,
+                includeRich: false,
+                overrideThinking: active.partial,
+                logContext: "external local server failed during cut-thinking",
+                onStage: { _ in },
+                onPartial: { partialCoalescer.push($0) }
+            )
             guard self.answering[id]?.requestID == requestID else { return }
             self.answered(turn.id, in: id, Task.isCancelled ? .failure(.stopped) : result, model: modelName)
         }
         answering[id] = Answering(requestID: requestID, turn: turn.id, started: .now, stage: .answering, didColdStart: false, partial: "", task: task)
+    }
+
+    private func runLocalAnswer(
+        external: AppSettings.ExternalLocalSelection?,
+        builtIn: Manifest.Model?,
+        lora: Manifest.Model.Adapter?,
+        messages: [LocalMessage],
+        reasoningEffort: LocalReasoningEffort,
+        includeRich: Bool,
+        overrideThinking: String?,
+        logContext: String,
+        onStage: @escaping @Sendable (LocalAnswerStage) -> Void,
+        onPartial: @escaping @Sendable (String) -> Void
+    ) async -> Result<LocalAnswer, AnswerStop> {
+        if let external {
+            do {
+                let raw = try await Self.completeExternal(
+                    external, messages: messages, reasoningEffort: reasoningEffort,
+                    includeRich: includeRich, onPartial: onPartial
+                )
+                try Task.checkCancellation()
+                guard let parsed = Self.parseExternalCompletion(raw) else {
+                    return .failure(overrideThinking != nil ? .emptyAnswer : .failed(.workerUnavailable))
+                }
+                if parsed.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return .failure(overrideThinking == nil && parsed.finishReason == "length" ? .thinkingLimit : .emptyAnswer)
+                }
+                return .success(LocalAnswer(text: parsed.content, thinking: overrideThinking ?? parsed.thinking))
+            } catch is CancellationError {
+                return .failure(.stopped)
+            } catch let ffi as CloakFFIError where ffi.code == "local_thinking_limit" {
+                return .failure(.thinkingLimit)
+            } catch let ffi as CloakFFIError where ffi.code == "local_empty_reply" {
+                return .failure(.emptyAnswer)
+            } catch {
+                self.logger.error("\(logContext, privacy: .public): \(String(describing: error), privacy: .public)")
+                return .failure(.failed(.workerUnavailable))
+            }
+        }
+        guard let model = builtIn else { return .failure(.failed(.modelMissing)) }
+        do throws(AnswerStop) {
+            let ans = try await self.supervisor.answer(
+                messages, with: model, lora: lora, reasoningEffort: reasoningEffort,
+                onStage: onStage, onPartial: onPartial
+            )
+            return .success(LocalAnswer(text: ans.text, thinking: overrideThinking ?? ans.thinking))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func parseExternalCompletion(_ raw: Data) -> (content: String, thinking: String?, finishReason: String?)? {
+        guard let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let first = (root["choices"] as? [[String: Any]])?.first,
+              let msg = first["message"] as? [String: Any],
+              let content = msg["content"] as? String else { return nil }
+        return (content, msg["reasoning_content"] as? String, first["finish_reason"] as? String)
+    }
+
+    private func activeStartIndex(in conversation: Conversation) -> Int {
+        guard let throughID = conversation.compactedThroughTurnID,
+              let idx = conversation.turns.firstIndex(where: { $0.id == throughID }) else { return 0 }
+        return min(idx + 1, conversation.turns.count)
     }
 
     func answerRemotePhoneTurn(
@@ -222,9 +247,7 @@ extension Chat {
         if let external {
             let raw = try await Self.completeExternal(
                 external, messages: messages, reasoningEffort: reasoningEffort, includeRich: false, maxTokens: request.maxTokens)
-            guard let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                  let choices = root["choices"] as? [[String: Any]],
-                  let content = (choices.first?["message"] as? [String: Any])?["content"] as? String,
+            guard let content = Self.parseExternalCompletion(raw)?.content,
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw PhoneHandoff.Failure("Local model server returned an empty response.")
             }
@@ -238,11 +261,10 @@ extension Chat {
         }
         let elapsed = started.duration(to: .now)
         let latencyMs = Int64(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
-        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime]
         return CloakRemoteChatTurnResponse(
             turnID: request.turnID, threadID: request.threadID, answer: answerText, model: modelName,
             route: "cloak_mac_local", securityProfile: settings.securityProfile,
-            groundedFolderNames: authorizedFolders.map(\.name), latencyMs: max(0, latencyMs), completedAt: iso.string(from: .now))
+            groundedFolderNames: authorizedFolders.map(\.name), latencyMs: max(0, latencyMs), completedAt: CloakISO8601.string())
     }
 
     private func localPartials(in id: UUID, requestID: UUID) -> PartialTokenCoalescer {
@@ -321,11 +343,7 @@ extension Chat {
 
     func localContextBudget(for conversation: Conversation) -> ContextBudgetReportDTO? {
         guard conversation.isLlama else { return nil }
-        let startIdx: Int = {
-            guard let throughID = conversation.compactedThroughTurnID,
-                  let idx = conversation.turns.firstIndex(where: { $0.id == throughID }) else { return 0 }
-            return min(idx + 1, conversation.turns.count)
-        }()
+        let startIdx = activeStartIndex(in: conversation)
         let activeTurns = conversation.turns[startIdx...].map { CompactionTurnInputDTO(user: $0.original, assistant: $0.answer) }
         let sysText = loadedGroundingByConversation[conversation.id]?.injectedSystemBlock ?? ""
         return try? CloakFFI.estimateLocalContextBudget(
@@ -338,11 +356,7 @@ extension Chat {
     func compactLocalConversation(_ id: UUID, keepRecent: Int = 2) {
         guard compactingConversationID == nil,
               let conv = conversations.first(where: { $0.id == id && $0.isLlama }) else { return }
-        let startIdx: Int = {
-            guard let throughID = conv.compactedThroughTurnID,
-                  let idx = conv.turns.firstIndex(where: { $0.id == throughID }) else { return 0 }
-            return min(idx + 1, conv.turns.count)
-        }()
+        let startIdx = activeStartIndex(in: conv)
         let answeredCount = conv.turns[startIdx...].filter { $0.answer != nil }.count
         guard answeredCount > keepRecent else { return }
         let compactCount = answeredCount - keepRecent
@@ -360,11 +374,9 @@ extension Chat {
             if let prompt = try? CloakFFI.buildCompactionPrompt(turns: inputs, priorSummary: prior) {
                 if let external {
                     if let raw = try? await Self.completeExternal(external, messages: [.user(prompt)], reasoningEffort: .fast, includeRich: false, maxTokens: 450),
-                       let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                       let choices = root["choices"] as? [[String: Any]],
-                       let text = (choices.first?["message"] as? [String: Any])?["content"] as? String,
-                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        summary = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                       let text = Self.parseExternalCompletion(raw)?.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !text.isEmpty {
+                        summary = text
                     }
                 } else if let model = builtIn, self.supervisor.isLocalModelWarm(model, lora: lora) {
                     if let ans = try? await self.supervisor.answer([.user(prompt)], with: model, lora: lora, reasoningEffort: .fast, onStage: { _ in }, onPartial: { _ in }),

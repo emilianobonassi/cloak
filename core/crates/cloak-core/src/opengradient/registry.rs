@@ -101,20 +101,10 @@ pub async fn fetch_active_tees(
 ) -> Result<Vec<ResolvedTee>, OpenGradientError> {
     let valid_url = validate_registry_rpc_url(rpc_url)?;
     let payload = build_get_active_tees_rpc(registry_address, OG_TEE_TYPE_LLM_PROXY);
-    let resp = client
-        .post(valid_url)
-        .json(&payload)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| OpenGradientError::Registry(format!("TEE registry RPC failed: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(OpenGradientError::Registry(format!("TEE registry HTTP {}", resp.status())));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| OpenGradientError::Registry(format!("invalid JSON from TEE registry: {e}")))?;
+    let body: Value = super::x402::post_json_rpc(
+        client, valid_url.as_str(), &payload, 15, "TEE registry RPC", OpenGradientError::Registry,
+    )
+    .await?;
     parse_active_tees_rpc(&body, excluded_ids)
 }
 

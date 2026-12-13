@@ -141,23 +141,11 @@ public struct NearStop: Error, Sendable, Equatable {
 }
 
 public enum NearKeychain {
-    static let service = KeychainStore.service("sh.regents.cloak.near")
-    private static var item: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "near"] }
-
-    @concurrent public static func has() async throws(Keychain.Failure) -> Bool {
-        let r = KeychainStore.readAttributes(matching: item); if r.status == errSecItemNotFound { return false }
-        guard r.status == errSecSuccess else { throw Keychain.Failure(status: r.status) }; return true
-    }
-    public static func key() throws(Keychain.Failure) -> String {
-        let r = KeychainStore.readData(matching: item, migrationLabel: "Regents Cloak NEAR key")
-        guard r.status == errSecSuccess, let d = r.data, let k = String(data: d, encoding: .utf8) else { throw Keychain.Failure(status: r.status) }; return k
-    }
-    @concurrent public static func store(_ key: String) async throws(Keychain.Failure) {
-        let s = KeychainStore.upsert(base: item, label: "Regents Cloak NEAR key", data: Data(key.utf8)); guard s == errSecSuccess else { throw Keychain.Failure(status: s) }
-    }
-    @concurrent public static func remove() async throws(Keychain.Failure) {
-        let s = KeychainStore.delete(matching: item); guard s == errSecSuccess || s == errSecItemNotFound else { throw Keychain.Failure(status: s) }
-    }
+    static var service: String { ProviderKeychain.near.service }
+    @concurrent public static func has() async throws(Keychain.Failure) -> Bool { try await ProviderKeychain.near.has() }
+    public static func key() throws(Keychain.Failure) -> String { try ProviderKeychain.near.key() }
+    @concurrent public static func store(_ key: String) async throws(Keychain.Failure) { try await ProviderKeychain.near.store(key) }
+    @concurrent public static func remove() async throws(Keychain.Failure) { try await ProviderKeychain.near.remove() }
 }
 
 public actor Near {

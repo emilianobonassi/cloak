@@ -68,18 +68,14 @@ impl Keys {
                 "stealth view_only",
             )
         })?;
-        let mut spend_mac = <Hmac<Sha256> as Mac>::new_from_slice(root.as_slice())
-            .expect("HMAC-SHA256 accepts 32-byte key");
-        spend_mac.update(b"cloak-erc5564-scheme1:spending:v1");
-        let mut spend_raw = Zeroizing::new([0u8; 32]);
-        spend_raw.copy_from_slice(&spend_mac.finalize().into_bytes());
-
-        let mut view_mac = <Hmac<Sha256> as Mac>::new_from_slice(root.as_slice())
-            .expect("HMAC-SHA256 accepts 32-byte key");
-        view_mac.update(b"cloak-erc5564-scheme1:viewing:v1");
-        let mut view_raw = Zeroizing::new([0u8; 32]);
-        view_raw.copy_from_slice(&view_mac.finalize().into_bytes());
-
+        let spend_raw = crate::state::csw2::derive_hmac_domain_key(
+            root,
+            b"cloak-erc5564-scheme1:spending:v1",
+        );
+        let view_raw = crate::state::csw2::derive_hmac_domain_key(
+            root,
+            b"cloak-erc5564-scheme1:viewing:v1",
+        );
         crate::stealth::StealthKeySet::from_raw_keys(spend_raw, view_raw)
     }
 }
@@ -96,10 +92,20 @@ pub fn new_phrase() -> Result<Zeroizing<String>, rand::rngs::SysError> {
     Ok(Zeroizing::new(mnemonic.to_phrase()))
 }
 
+fn bip39_seed(phrase: &str) -> Result<Zeroizing<[u8; 64]>, InvalidSecret> {
+    let mnemonic = Mnemonic::<English>::new_from_phrase(phrase).map_err(|_| InvalidSecret)?;
+    let raw = Zeroizing::new(mnemonic.to_seed(None).map_err(|_| InvalidSecret)?);
+    let mut out = Zeroizing::new([0u8; 64]);
+    out.copy_from_slice(&raw[..64]);
+    Ok(out)
+}
+
 /// Keys for a wallet restored from its recovery phrase.
 pub fn from_phrase(phrase: &str) -> Result<Keys, InvalidSecret> {
     let phrase = normalize(phrase)?;
-    let (spending, viewing) = railgun_keys(&phrase)?;
+    let erc8499_seed = bip39_seed(&phrase)?;
+    let spending = SpendingKey::from_bytes(*derive(erc8499_seed.as_ref(), SPENDING_PATH));
+    let viewing = ViewingKey::from_bytes(*derive(erc8499_seed.as_ref(), VIEWING_PATH));
     let public = MnemonicBuilder::<English>::default()
         .phrase(phrase.as_str())
         .build()
@@ -110,10 +116,6 @@ pub fn from_phrase(phrase: &str) -> Result<Keys, InvalidSecret> {
     eph_hash.update(viewing.as_bytes());
     let mut eph_root = Zeroizing::new([0u8; 32]);
     eph_root.copy_from_slice(&eph_hash.finalize());
-    let mnemonic = Mnemonic::<English>::new_from_phrase(&phrase).map_err(|_| InvalidSecret)?;
-    let bip39_seed = Zeroizing::new(mnemonic.to_seed(None).map_err(|_| InvalidSecret)?);
-    let mut erc8499_seed = Zeroizing::new([0u8; 64]);
-    erc8499_seed.copy_from_slice(&bip39_seed[..64]);
     Ok(Keys {
         wallet_id: wallet_id(&viewing, &spending.public_key()),
         railgun: signer::PrivateKeySigner::new(spending, viewing, ChainId::All),
@@ -191,8 +193,7 @@ fn normalize(phrase: &str) -> Result<Zeroizing<String>, InvalidSecret> {
 
 /// The RAILGUN spending and viewing keys at index 0, derived as the official engine does.
 pub fn railgun_keys(phrase: &str) -> Result<(SpendingKey, ViewingKey), InvalidSecret> {
-    let mnemonic = Mnemonic::<English>::new_from_phrase(phrase).map_err(|_| InvalidSecret)?;
-    let seed = Zeroizing::new(mnemonic.to_seed(None).map_err(|_| InvalidSecret)?);
+    let seed = bip39_seed(phrase)?;
     let spending = SpendingKey::from_bytes(*derive(seed.as_ref(), SPENDING_PATH));
     let viewing = ViewingKey::from_bytes(*derive(seed.as_ref(), VIEWING_PATH));
     Ok((spending, viewing))

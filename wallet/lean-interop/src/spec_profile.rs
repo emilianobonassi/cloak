@@ -98,12 +98,9 @@ impl UpstreamPins {
     pub fn dec_10_2026_eip8182_snapshot() -> Self {
         Self {
             checked_date_utc: "2026-12-10".to_string(),
-            lean_pcs_rev: "db77697f4c3308ff182c6b7ee11f7b525db2f937".to_string(),
-            lean_vm_rev: "5e77be1c5fc2d4dbade2092993260b10bae593ae".to_string(),
             eels_rev: "cd005b0".to_string(), // forks/bogota base for hegota-devnet-0 (EELS #4128/#4069)
-            daisugi_spec_rev: "abc42c6527e77abca7b601b770322fea0e7f16cb".to_string(),
-            ethrex_rev: "efe722b2ee37951106fdbaf63c712e84a9510eba".to_string(),
             eips_rev: Some("da5347cd".to_string()),
+            ..Self::dec_2026_snapshot()
         }
     }
 }
@@ -145,6 +142,48 @@ pub struct SpecFingerprint {
 }
 
 impl SpecFingerprint {
+    fn base_profile(
+        profile_id: &str,
+        dialect: ProtocolDialect,
+        chain_id: u64,
+        verifier_id_hex: &str,
+        artifact_manifest_digest: &str,
+    ) -> Self {
+        Self {
+            profile_id: profile_id.to_string(),
+            dialect,
+            chain_id,
+            el_genesis_block_hash: None,
+            upstream_pins: UpstreamPins::dec_2026_snapshot(),
+            hiding_mode: HidingMode::NonZkPrototypeGf192,
+            auth_param_set: "eip-8288/leanSPHINCS-leanvm-v0".to_string(),
+            interoperating_execution_clients: 0,
+            frame_tx_type: 0x06,
+            submission_rpc_method: "eth_sendProofWrapper".to_string(),
+            pq_sig_scheme: 0x10,
+            proof_scheme: 0x11,
+            verifier_id_hex: Some(verifier_id_hex.to_string()),
+            max_statements_per_tx: 4,
+            max_statements_per_wrapper: 1024,
+            statement_gas_budget: 60_000,
+            artifact_manifest_digest: artifact_manifest_digest.to_string(),
+        }
+    }
+
+    /// Resolves a profile name or pinned `profile_id` prefix into its [`SpecFingerprint`].
+    pub fn from_profile_name(profile: Option<&str>, chain_id: u64) -> Self {
+        let name = profile.unwrap_or("leanpcs-draft-pr15");
+        if name.starts_with("daisugi") {
+            Self::daisugi_devnet_0()
+        } else if name.starts_with("ethrex") {
+            Self::ethrex_eip8288_candidate(chain_id)
+        } else if name.starts_with("eip8182") {
+            Self::eip8182_draft(chain_id)
+        } else {
+            Self::leanpcs_draft_pr15(chain_id)
+        }
+    }
+
     /// Separately pinned `ethpandaops/daisugi-devnets` `devnet-0` profile.
     ///
     /// Verified verbatim from `docs/daisugi-devnet-0-spec.md @ abc42c65`:
@@ -154,75 +193,48 @@ impl SpecFingerprint {
     /// - Schemes: `leanSPHINCS = 0x10`, `leanSTARK = 0x11` (`eip8288/leanstark-deps`)
     pub fn daisugi_devnet_0() -> Self {
         Self {
-            profile_id: "daisugi-devnet-0-abc42c65".to_string(),
-            dialect: ProtocolDialect::DaisugiDevnet0,
-            chain_id: 701_563_864,
             el_genesis_block_hash: Some(
                 "0x3c3a46744395b7beae03e0f994ec80c46d1b8d7646aced7e7b0501dcded7765d".to_string(),
             ),
-            upstream_pins: UpstreamPins::dec_2026_snapshot(),
             hiding_mode: HidingMode::SignatureAggregationOnly,
             auth_param_set: "eip-8288/leanSPHINCS-leanvm-daisugi-devnet0".to_string(),
             interoperating_execution_clients: 1, // Nethermind only as of Dec 6, 2026
-            frame_tx_type: 0x06,
-            submission_rpc_method: "eth_sendProofWrapper".to_string(),
-            pq_sig_scheme: 0x10,
-            proof_scheme: 0x11,
-            verifier_id_hex: Some("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf".to_string()),
-            max_statements_per_tx: 4,
-            max_statements_per_wrapper: 1024,
             statement_gas_budget: 500_000, // --TxPool.FrameTxMaxVerifyGas=500000
-            artifact_manifest_digest:
-                "keccak256:daisugi-devnet-0-nethermind-af50ed19-lighthouse-4b0a11e".to_string(),
+            ..Self::base_profile(
+                "daisugi-devnet-0-abc42c65",
+                ProtocolDialect::DaisugiDevnet0,
+                701_563_864,
+                EIP8141_EXPIRY_VERIFIER,
+                "keccak256:daisugi-devnet-0-nethermind-af50ed19-lighthouse-4b0a11e",
+            )
         }
     }
 
     /// Separately pinned `leanEthereum/leanPCS` PR #15 draft profile (`GF(2^192)` non-ZK prototype).
     pub fn leanpcs_draft_pr15(chain_id: u64) -> Self {
         Self {
-            profile_id: "leanpcs-draft-20261206-pr15-db77697f".to_string(),
-            dialect: ProtocolDialect::LeanPcsDraftPr15,
-            chain_id,
-            el_genesis_block_hash: None,
-            upstream_pins: UpstreamPins::dec_2026_snapshot(),
-            hiding_mode: HidingMode::NonZkPrototypeGf192,
-            auth_param_set: "eip-8288/leanSPHINCS-leanvm-v0".to_string(),
-            interoperating_execution_clients: 0, // Prototype draft PR #15; EELS/ethrex experimental
-            frame_tx_type: 0x06,
-            submission_rpc_method: "eth_sendProofWrapper".to_string(),
             pq_sig_scheme: 0x13, // provisional PCS_SIG_SCHEME / EIP-8288 PQ sig
-            proof_scheme: 0x11,  // PR #15 maps leanPCS statements to LEANSTARK_SCHEME
-            verifier_id_hex: Some(
-                "0x0000000000000000000000000000000000008288".to_string(), // provisional LEANPCS_VERIFIER
-            ),
-            max_statements_per_tx: 4,
-            max_statements_per_wrapper: 1024,
-            statement_gas_budget: 60_000,
-            artifact_manifest_digest: "keccak256:leanpcs-pr15-db77697f-gf192-nonzk-proto"
-                .to_string(),
+            ..Self::base_profile(
+                "leanpcs-draft-20261206-pr15-db77697f",
+                ProtocolDialect::LeanPcsDraftPr15,
+                chain_id,
+                "0x0000000000000000000000000000000000008288",
+                "keccak256:leanpcs-pr15-db77697f-gf192-nonzk-proto",
+            )
         }
     }
 
     /// Separately pinned `lambdaclass/ethrex` candidate EIP-8141/8288 builder-aggregation profile.
     pub fn ethrex_eip8288_candidate(chain_id: u64) -> Self {
         Self {
-            profile_id: "ethrex-eip8288-candidate-efe722b2".to_string(),
-            dialect: ProtocolDialect::EthrexEip8288Candidate,
-            chain_id,
-            el_genesis_block_hash: None,
-            upstream_pins: UpstreamPins::dec_2026_snapshot(),
-            hiding_mode: HidingMode::NonZkPrototypeGf192,
-            auth_param_set: "eip-8288/leanSPHINCS-leanvm-v0".to_string(),
             interoperating_execution_clients: 1, // ethrex candidate branch
-            frame_tx_type: 0x06,
-            submission_rpc_method: "eth_sendProofWrapper".to_string(),
-            pq_sig_scheme: 0x10,
-            proof_scheme: 0x11,
-            verifier_id_hex: Some("0x0000000000000000000000000000000000008288".to_string()),
-            max_statements_per_tx: 4,
-            max_statements_per_wrapper: 1024,
-            statement_gas_budget: 60_000,
-            artifact_manifest_digest: "keccak256:ethrex-efe722b2-eels-95094cfe".to_string(),
+            ..Self::base_profile(
+                "ethrex-eip8288-candidate-efe722b2",
+                ProtocolDialect::EthrexEip8288Candidate,
+                chain_id,
+                "0x0000000000000000000000000000000000008288",
+                "keccak256:ethrex-efe722b2-eels-95094cfe",
+            )
         }
     }
 
@@ -234,24 +246,16 @@ impl SpecFingerprint {
     /// over `GF(2^128)`) and a zero-knowledge outer PIOP are specified and audited.
     pub fn eip8182_draft(chain_id: u64) -> Self {
         Self {
-            profile_id: "eip8182-draft-20261210-da5347cd".to_string(),
-            dialect: ProtocolDialect::Eip8182Draft,
-            chain_id,
-            el_genesis_block_hash: None,
             upstream_pins: UpstreamPins::dec_10_2026_eip8182_snapshot(),
-            hiding_mode: HidingMode::NonZkPrototypeGf192,
             auth_param_set: "eip-8182/rule-leanSPHINCS-keccak256-v0".to_string(),
-            interoperating_execution_clients: 0, // No EIP-8182 EL devnet live yet; EIP-8250/8272 in EELS #4128
-            frame_tx_type: 0x06,
-            submission_rpc_method: "eth_sendProofWrapper".to_string(),
-            pq_sig_scheme: 0x10,
-            proof_scheme: 0x11,
-            verifier_id_hex: Some(EIP8182_PROVISIONAL_SHIELDED_POOL.to_string()),
-            max_statements_per_tx: 4,
-            max_statements_per_wrapper: 1024,
             statement_gas_budget: 100_000, // EIP-8141 MAX_VERIFY_GAS prefix cap (EIP-8182 §6.5)
-            artifact_manifest_digest:
-                "keccak256:eip8182-draft-da5347cd-eip8250-8f987970-eip8272-5e32ce9a".to_string(),
+            ..Self::base_profile(
+                "eip8182-draft-20261210-da5347cd",
+                ProtocolDialect::Eip8182Draft,
+                chain_id,
+                EIP8182_PROVISIONAL_SHIELDED_POOL,
+                "keccak256:eip8182-draft-da5347cd-eip8250-8f987970-eip8272-5e32ce9a",
+            )
         }
     }
 

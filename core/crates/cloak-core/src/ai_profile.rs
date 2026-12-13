@@ -1,15 +1,14 @@
 //! Portable AI Profile (`<data_dir>/profile/profile.json`, owner-only `0600`).
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 use crate::privacy_shield::PrivacyShield;
-use crate::storage::{self, make_owner_only_dir, write_owner_only_atomically};
+use crate::storage::SyncedJsonStore;
 
 pub const MAX_PROFILE_IMPORT_BYTES: usize = 250 * 1024 * 1024;
 const MAX_ENTRY_CHARS: usize = 1_200;
@@ -58,60 +57,24 @@ impl Default for AiProfileData {
 }
 
 pub struct AiProfileStore {
-    file_path: PathBuf, data: AiProfileData, disk_stamp: Option<(std::time::SystemTime, u64)>,
-    corrupt_reason: Option<String>, quarantined_path: Option<PathBuf>,
-}
-
-fn load_profile_file(path: &Path) -> (AiProfileData, Option<String>, Option<PathBuf>) {
-    match fs::read(path) {
-        Ok(b) => match serde_json::from_slice(&b) {
-            Ok(data) => (data, None, None),
-            Err(e) => (AiProfileData::default(), Some(format!("unparseable AI Profile JSON: {e}")), storage::quarantine_corrupt_file(path, &b, "ai-profile")),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (AiProfileData::default(), None, None),
-        Err(e) => (AiProfileData::default(), Some(format!("unreadable AI Profile file: {e}")), None),
-    }
+    store: SyncedJsonStore<AiProfileData>,
 }
 
 impl AiProfileStore {
     pub fn open(data_dir: &Path) -> Self {
-        let file_path = data_dir.join("profile").join("profile.json");
-        let (data, corrupt_reason, quarantined_path) = load_profile_file(&file_path);
-        Self { disk_stamp: storage::file_stamp(&file_path), file_path, data, corrupt_reason, quarantined_path }
+        let path = data_dir.join("profile").join("profile.json");
+        Self { store: SyncedJsonStore::open(path, "AI Profile", "ai-profile") }
     }
-    pub fn is_corrupted(&self) -> bool { self.corrupt_reason.is_some() }
-    pub fn corrupt_reason(&self) -> Option<&str> { self.corrupt_reason.as_deref() }
-    pub fn quarantined_path(&self) -> Option<&Path> { self.quarantined_path.as_deref() }
-    pub fn acknowledge_corrupt_reset(&mut self) -> Result<(), AiProfileError> { self.corrupt_reason = None; self.data = AiProfileData::default(); self.persist() }
-    fn reload_if_changed(&mut self) {
-        let cur = storage::file_stamp(&self.file_path);
-        if cur != self.disk_stamp {
-            let (data, corrupt_reason, q) = load_profile_file(&self.file_path);
-            self.data = data; self.corrupt_reason = corrupt_reason;
-            if q.is_some() { self.quarantined_path = q; }
-            self.disk_stamp = cur;
-        }
-    }
+    pub fn is_corrupted(&self) -> bool { self.store.is_corrupted() }
+    pub fn corrupt_reason(&self) -> Option<&str> { self.store.corrupt_reason() }
+    pub fn quarantined_path(&self) -> Option<&Path> { self.store.quarantined_path() }
+    pub fn acknowledge_corrupt_reset(&mut self) -> Result<(), AiProfileError> { Ok(self.store.reset_corrupt()?) }
     fn mutate<R>(&mut self, f: impl FnOnce(&mut AiProfileData) -> Result<R, AiProfileError>) -> Result<R, AiProfileError> {
-        let path = self.file_path.clone();
-        storage::with_file_lock::<R, AiProfileError>(&path, || {
-            self.reload_if_changed();
-            if let Some(ref reason) = self.corrupt_reason { return Err(AiProfileError::Corrupted(reason.clone())); }
-            let out = f(&mut self.data)?;
-            self.persist()?;
-            Ok(out)
-        })
+        self.store.mutate_locked(AiProfileError::Corrupted, f)
     }
-    fn fresh_data(&self) -> AiProfileData {
-        if storage::file_stamp(&self.file_path) != self.disk_stamp { load_profile_file(&self.file_path).0 } else { self.data.clone() }
-    }
-    pub fn snapshot(&self) -> AiProfileData { self.fresh_data() }
-    pub fn serialize_state(&self) -> Result<Vec<u8>, AiProfileError> { Ok(serde_json::to_vec_pretty(&self.fresh_data())?) }
-    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), AiProfileError> {
-        let parsed: AiProfileData = serde_json::from_slice(bytes)?;
-        let path = self.file_path.clone();
-        storage::with_file_lock::<(), AiProfileError>(&path, || { self.corrupt_reason = None; self.data = parsed; self.persist() })
-    }
+    pub fn snapshot(&self) -> AiProfileData { self.store.fresh() }
+    pub fn serialize_state(&self) -> Result<Vec<u8>, AiProfileError> { Ok(serde_json::to_vec_pretty(&self.store.fresh())?) }
+    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), AiProfileError> { self.store.restore_locked(bytes) }
     pub fn add_manual_entry(&mut self, category: AiProfileCategory, text: String) -> Result<AiProfileEntry, AiProfileError> {
         self.insert_entry(category, text, AiProfileEntryStatus::Approved, "manual")
     }
@@ -140,7 +103,7 @@ impl AiProfileStore {
         self.mutate(|d| { if enabled { d.enabled_categories.insert(category); } else { d.enabled_categories.remove(&category); } Ok(d.clone()) })
     }
     pub fn approved_entries(&self, allowed_categories: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> {
-        let d = self.fresh_data();
+        let d = self.store.fresh();
         d.entries.into_iter().filter(|e| e.status == AiProfileEntryStatus::Approved)
             .filter(|e| allowed_categories.map_or_else(|| d.enabled_categories.contains(&e.category), |c| c.contains(&e.category)))
             .collect()
@@ -155,20 +118,13 @@ impl AiProfileStore {
         Ok(extract_candidates_from_export(raw).into_iter().take(40).filter_map(|(c, t)| self.stage_candidate(c, t, source_label).ok()).collect())
     }
     pub fn export_markdown(&self) -> String {
-        let approved: Vec<AiProfileEntry> = self.fresh_data().entries.into_iter().filter(|e| e.status == AiProfileEntryStatus::Approved).collect();
+        let approved: Vec<AiProfileEntry> = self.store.fresh().entries.into_iter().filter(|e| e.status == AiProfileEntryStatus::Approved).collect();
         let sections = format_sections(&approved);
         if sections.is_empty() { "# Portable AI Profile\n\n".into() } else { format!("# Portable AI Profile\n\n{}\n\n", sections.join("\n\n")) }
     }
     pub fn export_json(&self) -> Result<String, AiProfileError> {
-        let d = self.fresh_data();
+        let d = self.store.fresh();
         Ok(serde_json::to_string_pretty(&json!({ "schema": "regents-cloak.portable-ai-profile.v1", "exportedAt": Utc::now().to_rfc3339(), "enabledCategories": d.enabled_categories, "entries": self.approved_entries(None) }))?)
-    }
-    fn persist(&mut self) -> Result<(), AiProfileError> {
-        if let Some(ref reason) = self.corrupt_reason { return Err(AiProfileError::Corrupted(reason.clone())); }
-        if let Some(parent) = self.file_path.parent() { make_owner_only_dir(parent)?; }
-        write_owner_only_atomically(&self.file_path, &serde_json::to_vec_pretty(&self.data)?)?;
-        self.disk_stamp = storage::file_stamp(&self.file_path);
-        Ok(())
     }
 }
 
@@ -204,6 +160,7 @@ fn extract_candidates_from_export(raw: &[u8]) -> Vec<(AiProfileCategory, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn profile_keeps_pending_separate_and_scrubs_secrets_on_import() {
         let dir = tempfile::tempdir().unwrap();

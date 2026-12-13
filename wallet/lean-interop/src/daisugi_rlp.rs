@@ -82,41 +82,90 @@ pub fn encode_dep_triple_96(dep: &DependencyTriple) -> [u8; DEPENDENCY_TRIPLE_LE
 pub const LEAN_SPHINCS_VERIFICATION_GAS: u64 = 3_000;
 pub const LEAN_STARK_VERIFICATION_GAS: u64 = 30_000;
 
+pub(crate) fn encode_dep_verify_payload(triples: &[DependencyTriple], include_scheme_12: bool) -> (Vec<u8>, u64) {
+    let mut data = Vec::with_capacity(triples.len() * DEPENDENCY_TRIPLE_LEN);
+    let mut exec_gas = 0u64;
+    for t in triples {
+        data.extend_from_slice(&encode_dep_triple_96(t));
+        exec_gas = exec_gas.saturating_add(match t.scheme {
+            0x10 => LEAN_SPHINCS_VERIFICATION_GAS,
+            0x11 => LEAN_STARK_VERIFICATION_GAS,
+            0x12 if include_scheme_12 => LEAN_STARK_VERIFICATION_GAS,
+            _ => 0,
+        });
+    }
+    (data, exec_gas)
+}
+
 impl DaisugiFrame {
     /// Computes the exact EIP-8288 `DepVerifyFrameMode` gas limit required by Nethermind:
     /// sum of per-scheme verification gas (`3_000` for `0x10`, `30_000` for `0x11`).
     pub fn expected_dep_verify_gas(triples: &[DependencyTriple]) -> u64 {
-        triples
-            .iter()
-            .map(|t| match t.scheme {
-                0x10 => LEAN_SPHINCS_VERIFICATION_GAS,
-                0x11 => LEAN_STARK_VERIFICATION_GAS,
-                _ => 0,
-            })
-            .sum()
+        encode_dep_verify_payload(triples, false).1
     }
 
     /// Builds a `DEP_VERIFY_FRAME_MODE` (`mode = 4`) frame carrying one or more 96-byte triples
     /// with the exact EIP-8288 per-scheme verification gas sum.
     pub fn dep_verify(triples: &[DependencyTriple]) -> Self {
-        let mut data = Vec::with_capacity(triples.len() * DEPENDENCY_TRIPLE_LEN);
-        for t in triples {
-            data.extend_from_slice(&encode_dep_triple_96(t));
-        }
+        let (data, execution_gas_limit) = encode_dep_verify_payload(triples, false);
         Self {
             mode: DEP_VERIFY_FRAME_MODE,
             flags: 0,
             target: None,
-            execution_gas_limit: Self::expected_dep_verify_gas(triples),
+            execution_gas_limit,
             state_gas_limit: 0,
             value_wei: 0,
             data,
         }
     }
 
+    /// Builds a `DEP_VERIFY_FRAME_MODE` (`mode = 4`) frame for a single `leanSPHINCS` (`0x10`)
+    /// signature dependency whose `data_hash` resolves to `compute_sig_hash(tx)`.
+    pub fn dep_verify_lean_sphincs(pk: [u8; 32]) -> Self {
+        Self::dep_verify(&[DependencyTriple {
+            scheme: 0x10,
+            data_hash: [0u8; 32],
+            verification_key_hash: pk,
+        }])
+    }
+
     pub fn rlp_encode(&self) -> Vec<u8> {
         rlp_encode_frame_tuple(self.mode, self.flags, self.target, self.execution_gas_limit, self.state_gas_limit, self.value_wei, rlp_bytes(&self.data))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_eip2718_frame_envelope(
+    chain_id: u64,
+    nonce_keys: Option<&[[u8; 32]]>,
+    nonce: u64,
+    sender: &[u8; 20],
+    frames_rlp: Vec<Vec<u8>>,
+    sigs_rlp: Option<Vec<Vec<u8>>>,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    blob_versioned_hashes: &[[u8; 32]],
+) -> Vec<u8> {
+    let mut fields = Vec::with_capacity(8);
+    fields.push(rlp_u64(chain_id));
+    if let Some(keys) = nonce_keys {
+        let keys_rlp: Vec<Vec<u8>> = keys.iter().map(rlp_u256_be).collect();
+        fields.push(rlp_list(&keys_rlp));
+    }
+    fields.push(rlp_u64(nonce));
+    fields.push(rlp_bytes(sender));
+    fields.push(rlp_list(&frames_rlp));
+    if let Some(sigs) = sigs_rlp {
+        fields.push(rlp_list(&sigs));
+    }
+    fields.push(rlp_list(&[rlp_u128(max_fee_per_gas), rlp_u128(max_priority_fee_per_gas)]));
+    let blobs_rlp: Vec<Vec<u8>> = blob_versioned_hashes.iter().map(|h| rlp_bytes(h)).collect();
+    fields.push(rlp_list(&blobs_rlp));
+    let body = rlp_list(&fields);
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(FRAME_TX_TYPE);
+    out.extend_from_slice(&body);
+    out
 }
 
 pub(crate) fn rlp_encode_frame_tuple(mode: u8, flags: u8, target: Option<[u8; 20]>, exec_gas: u64, state_gas: u64, value_wei: u128, data_rlp: Vec<u8>) -> Vec<u8> {
@@ -150,40 +199,19 @@ impl DaisugiFrameSignature {
 impl DaisugiFrameTx {
     /// Encodes `0x06 || RLP([chain_id, nonce_keys?, nonce_seq, sender, frames, signatures, fees, blob_versioned_hashes])`.
     pub fn encode_eip2718(&self, for_signing: bool) -> Vec<u8> {
-        let frames_rlp: Vec<Vec<u8>> = self.frames.iter().map(|f| f.rlp_encode()).collect();
-        let sigs_rlp: Vec<Vec<u8>> = self
-            .signatures
-            .iter()
-            .map(|s| s.rlp_encode(for_signing))
-            .collect();
-        let fees_rlp = rlp_list(&[
-            rlp_u128(self.max_fee_per_gas),
-            rlp_u128(self.max_priority_fee_per_gas),
-        ]);
-        let blobs_rlp: Vec<Vec<u8>> = self
-            .blob_versioned_hashes
-            .iter()
-            .map(|h| rlp_bytes(h))
-            .collect();
-
-        let mut fields = Vec::with_capacity(8);
-        fields.push(rlp_u64(self.chain_id));
-        if let Some(ref keys) = self.nonce_keys {
-            let keys_rlp: Vec<Vec<u8>> = keys.iter().map(rlp_u256_be).collect();
-            fields.push(rlp_list(&keys_rlp));
-        }
-        fields.push(rlp_u64(self.nonce));
-        fields.push(rlp_bytes(&self.sender));
-        fields.push(rlp_list(&frames_rlp));
-        fields.push(rlp_list(&sigs_rlp));
-        fields.push(fees_rlp);
-        fields.push(rlp_list(&blobs_rlp));
-
-        let body = rlp_list(&fields);
-        let mut out = Vec::with_capacity(1 + body.len());
-        out.push(FRAME_TX_TYPE);
-        out.extend_from_slice(&body);
-        out
+        let frames_rlp = self.frames.iter().map(DaisugiFrame::rlp_encode).collect();
+        let sigs_rlp = self.signatures.iter().map(|s| s.rlp_encode(for_signing)).collect();
+        encode_eip2718_frame_envelope(
+            self.chain_id,
+            self.nonce_keys.as_deref(),
+            self.nonce,
+            &self.sender,
+            frames_rlp,
+            Some(sigs_rlp),
+            self.max_fee_per_gas,
+            self.max_priority_fee_per_gas,
+            &self.blob_versioned_hashes,
+        )
     }
 
     /// Consensus transaction hash: `keccak256(0x06 || rlp_payload)`.
@@ -217,6 +245,27 @@ pub struct DaisugiMempoolWrapper {
 }
 
 impl DaisugiMempoolWrapper {
+    /// Builds a `ModeDirect` wrapper for a single `leanSPHINCS` (`0x10`) signed frame tx.
+    pub fn single_direct_witness(
+        tx: DaisugiFrameTx,
+        sig_hash: [u8; 32],
+        pk: [u8; 32],
+        signature: &[u8],
+    ) -> Self {
+        let mut witness = Vec::with_capacity(32 + signature.len());
+        witness.extend_from_slice(&pk);
+        witness.extend_from_slice(signature);
+        Self {
+            transactions: vec![tx],
+            deps: vec![DependencyTriple {
+                scheme: 0x10,
+                data_hash: sig_hash,
+                verification_key_hash: pk,
+            }],
+            content: DaisugiWrapperContent::DirectWitnesses(vec![witness]),
+        }
+    }
+
     pub fn encode_rlp(&self) -> Result<Vec<u8>, InteropError> {
         if self.transactions.is_empty() {
             return Err(InteropError::InvalidEnvelope(
@@ -303,30 +352,24 @@ pub fn rlp_bytes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn rlp_u64(val: u64) -> Vec<u8> {
-    if val == 0 {
-        return vec![0x80];
-    }
-    let be = val.to_be_bytes();
-    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(7);
-    rlp_bytes(&be[first_nz..])
-}
-
-pub fn rlp_u128(val: u128) -> Vec<u8> {
-    if val == 0 {
-        return vec![0x80];
-    }
-    let be = val.to_be_bytes();
-    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(15);
-    rlp_bytes(&be[first_nz..])
-}
-
-/// Canonical RLP encoding of a 256-bit unsigned integer (big-endian minimal bytes).
-pub fn rlp_u256_be(be: &[u8; 32]) -> Vec<u8> {
+fn rlp_be_uint(be: &[u8]) -> Vec<u8> {
     match be.iter().position(|&b| b != 0) {
         None => vec![0x80],
         Some(first_nz) => rlp_bytes(&be[first_nz..]),
     }
+}
+
+pub fn rlp_u64(val: u64) -> Vec<u8> {
+    rlp_be_uint(&val.to_be_bytes())
+}
+
+pub fn rlp_u128(val: u128) -> Vec<u8> {
+    rlp_be_uint(&val.to_be_bytes())
+}
+
+/// Canonical RLP encoding of a 256-bit unsigned integer (big-endian minimal bytes).
+pub fn rlp_u256_be(be: &[u8; 32]) -> Vec<u8> {
+    rlp_be_uint(be)
 }
 
 pub fn rlp_list(encoded_items: &[Vec<u8>]) -> Vec<u8> {

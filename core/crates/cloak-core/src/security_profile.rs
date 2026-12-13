@@ -51,6 +51,24 @@ pub enum DoorRoute {
     Phala,
 }
 
+type RouteMeta = (
+    &'static str, // as_str
+    &'static str, // provider_name
+    &'static str, // short_title
+    &'static str, // title
+    &'static str, // display_name
+    &'static str, // destination_host
+    bool,         // rewords
+    &'static str, // spending label
+    &'static str, // spending detail
+);
+
+const LOCAL_PROVIDER: (&str, &str) = match PlatformKind::current() {
+    PlatformKind::Windows => ("On this PC", "On this PC (Local · $0)"),
+    PlatformKind::Macos => ("On this Mac", "On this Mac (Local · $0)"),
+    PlatformKind::Linux => ("On this device", "On this device (Local · $0)"),
+};
+
 impl DoorRoute {
     pub const ALL: [Self; 17] = [
         Self::Local, Self::Near, Self::Venice, Self::Tempo, Self::Surplus, Self::Zkapi,
@@ -59,152 +77,99 @@ impl DoorRoute {
         Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala,
     ];
 
+    const fn meta(self) -> RouteMeta {
+        match self {
+            Self::Local => (
+                "local", LOCAL_PROVIDER.0, LOCAL_PROVIDER.0, LOCAL_PROVIDER.1, "Local AI", "This PC", false,
+                "None", "Answered on this PC.",
+            ),
+            Self::Near => (
+                "near", "NEAR", "NEAR (E2EE v3)", "NEAR · Hardware TEE (E2EE v3)", "NEAR TEE", "cloud-api.near.ai", false,
+                "NEAR key", "Billed to your NEAR AI account.",
+            ),
+            Self::Venice => (
+                "venice", "Venice", "Venice", "Venice · Base USDC / Key", "Direct Venice", "api.venice.ai", true,
+                "Venice key", "Billed to your Venice key.",
+            ),
+            Self::Tempo => (
+                "tempo", "Boundless", "Boundless", "Boundless · Tempo USDC.e", "Boundless Tempo", "api.boundless.computer", true,
+                "Tempo wallet", "Paid per message in USDC.e from your Tempo wallet.",
+            ),
+            Self::Surplus => (
+                "surplus", "Surplus", "Surplus", "Surplus · x402 Base USDC", "Surplus", "api.surplusintelligence.ai", true,
+                "Surplus Base USDC", "Paid per message in USDC on Base from your isolated Surplus wallet (or Surplus API key).",
+            ),
+            Self::Zkapi => (
+                "zkapi", "zkAPI", "zkAPI", "zkAPI · Unlinkable ETH", "zkAPI", "zkapi.regents.sh", true,
+                "zkAPI deposit", "Each message uses a fresh one-time key from your zkAPI deposit.",
+            ),
+            Self::PrimeInference => (
+                "prime_inference", "Prime Inference", "Prime", "Prime Inference · API Key", "Prime Inference", "api.pinference.ai", true,
+                "Prime API key", "Billed to your Prime Intellect account. Cloak-side local spending cap only.",
+            ),
+            Self::OpenRouter => (
+                "openrouter", "OpenRouter", "OpenRouter", "OpenRouter · API Key / PKCE", "OpenRouter", "openrouter.ai", true,
+                "OpenRouter key", "Billed to your OpenRouter account (Cloak-side cap + key cap inspection).",
+            ),
+            Self::Engy => (
+                "engy", "Engy", "Engy (SN53)", "Engy SN53 · Direct ZDR / TOPLOC", "Engy (SN53)", "api.engy.ai", true,
+                "Engy API key", "Billed to your Engy account credits (no TAO wallet required).",
+            ),
+            Self::DeepInfra => (
+                "deepinfra", "DeepInfra", "DeepInfra", "DeepInfra · Direct Open-Model Key", "DeepInfra", "api.deepinfra.com", true,
+                "DeepInfra API key", "Billed directly to your DeepInfra account.",
+            ),
+            Self::AkashMl => (
+                "akashml", "AkashML", "AkashML", "AkashML · Managed Direct Key", "AkashML", "api.akashml.com", true,
+                "AkashML API key", "Billed to your managed AkashML credits (no AKT wallet required).",
+            ),
+            Self::Chutes => (
+                "chutes", "Chutes", "Chutes (SN64)", "Chutes SN64 · Standard HTTPS", "Chutes (SN64)", "llm.chutes.ai", true,
+                "Chutes API key", "Billed to your Chutes account (gateway sees billing & routing metadata).",
+            ),
+            Self::OrbioIncognito => (
+                "orbio_incognito", "Orbio Incognito", "Orbio (Incognito)", "Orbio Incognito · Attested Private Text",
+                "Orbio Incognito", "api.orbio.so", false,
+                "Orbio account", "Billed to your Orbio balance (Cloak local cap; attested encrypted private text).",
+            ),
+            Self::OrbioGateway => (
+                "orbio_gateway", "Orbio Gateway", "Orbio", "Orbio Gateway · Standard Cloud (OAuth)",
+                "Orbio Gateway", "api.orbio.so", true,
+                "Orbio account", "Billed to your Orbio balance (standard gateway; plaintext seen by gateway & serving host).",
+            ),
+            Self::OpenGradientPrivate => (
+                "opengradient_private", "OpenGradient Private", "OpenGradient (OHTTP)", "OpenGradient Private · Confidential OHTTP",
+                "OpenGradient Private (OHTTP)", "chat-api.memchat.io", false,
+                "OpenGradient account", "Billed to your OpenGradient account via OHTTP relay (no user wallet).",
+            ),
+            Self::OpenGradientVerified => (
+                "opengradient_verified", "OpenGradient Verified", "OpenGradient ($OPG)", "OpenGradient Verified · Direct $OPG x402",
+                "OpenGradient Verified ($OPG)", "ogevmdevnet.opengradient.ai (Registry TEE)", true,
+                "OpenGradient Base $OPG", "Paid per message in $OPG on Base via Permit2 x402 from your isolated OpenGradient wallet.",
+            ),
+            Self::Phala => (
+                "phala", "Phala", "Phala", "Phala · Hardware TEE", "Phala", "inference.phala.com", true,
+                "Phala key", "Billed to your Phala account balance.",
+            ),
+        }
+    }
+
     pub const fn is_cloud(self) -> bool { !matches!(self, Self::Local) }
-
-    pub const fn provider_name(self) -> &'static str {
-        match self {
-            Self::Local => match PlatformKind::current() {
-                PlatformKind::Windows => "On this PC",
-                PlatformKind::Macos => "On this Mac",
-                PlatformKind::Linux => "On this device",
-            },
-            Self::Near => "NEAR",
-            Self::Venice => "Venice",
-            Self::Tempo => "Boundless",
-            Self::Surplus => "Surplus",
-            Self::Zkapi => "zkAPI",
-            Self::PrimeInference => "Prime Inference",
-            Self::OpenRouter => "OpenRouter",
-            Self::Engy => "Engy",
-            Self::DeepInfra => "DeepInfra",
-            Self::AkashMl => "AkashML",
-            Self::Chutes => "Chutes",
-            Self::OrbioIncognito => "Orbio Incognito",
-            Self::OrbioGateway => "Orbio Gateway",
-            Self::OpenGradientPrivate => "OpenGradient Private",
-            Self::OpenGradientVerified => "OpenGradient Verified",
-            Self::Phala => "Phala",
-        }
-    }
-
-    pub const fn short_title(self) -> &'static str {
-        match self {
-            Self::Local => self.provider_name(),
-            Self::Near => "NEAR (E2EE v3)",
-            Self::Venice => "Venice",
-            Self::Tempo => "Boundless",
-            Self::Surplus => "Surplus",
-            Self::Zkapi => "zkAPI",
-            Self::PrimeInference => "Prime",
-            Self::OpenRouter => "OpenRouter",
-            Self::Engy => "Engy (SN53)",
-            Self::DeepInfra => "DeepInfra",
-            Self::AkashMl => "AkashML",
-            Self::Chutes => "Chutes (SN64)",
-            Self::OrbioIncognito => "Orbio (Incognito)",
-            Self::OrbioGateway => "Orbio",
-            Self::OpenGradientPrivate => "OpenGradient (OHTTP)",
-            Self::OpenGradientVerified => "OpenGradient ($OPG)",
-            Self::Phala => "Phala",
-        }
-    }
-
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Local => match PlatformKind::current() {
-                PlatformKind::Windows => "On this PC (Local · $0)",
-                PlatformKind::Macos => "On this Mac (Local · $0)",
-                PlatformKind::Linux => "On this device (Local · $0)",
-            },
-            Self::Near => "NEAR · Hardware TEE (E2EE v3)",
-            Self::Venice => "Venice · Base USDC / Key",
-            Self::Tempo => "Boundless · Tempo USDC.e",
-            Self::Surplus => "Surplus · x402 Base USDC",
-            Self::Zkapi => "zkAPI · Unlinkable ETH",
-            Self::PrimeInference => "Prime Inference · API Key",
-            Self::OpenRouter => "OpenRouter · API Key / PKCE",
-            Self::Engy => "Engy SN53 · Direct ZDR / TOPLOC",
-            Self::DeepInfra => "DeepInfra · Direct Open-Model Key",
-            Self::AkashMl => "AkashML · Managed Direct Key",
-            Self::Chutes => "Chutes SN64 · Standard HTTPS",
-            Self::OrbioIncognito => "Orbio Incognito · Attested Private Text",
-            Self::OrbioGateway => "Orbio Gateway · Standard Cloud (OAuth)",
-            Self::OpenGradientPrivate => "OpenGradient Private · Confidential OHTTP",
-            Self::OpenGradientVerified => "OpenGradient Verified · Direct $OPG x402",
-            Self::Phala => "Phala · Hardware TEE",
-        }
-    }
-
-    pub const fn rewords(self) -> bool {
-        matches!(self, Self::Venice | Self::Tempo | Self::Surplus | Self::Zkapi | Self::PrimeInference | Self::OpenRouter | Self::Engy | Self::DeepInfra | Self::AkashMl | Self::Chutes | Self::OrbioGateway | Self::OpenGradientVerified | Self::Phala)
-    }
-
+    pub const fn provider_name(self) -> &'static str { self.meta().1 }
+    pub const fn short_title(self) -> &'static str { self.meta().2 }
+    pub const fn title(self) -> &'static str { self.meta().3 }
+    pub const fn rewords(self) -> bool { self.meta().6 }
     pub const fn uses_spend_ledger(self) -> bool { !matches!(self, Self::Local) }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local", Self::Near => "near", Self::Venice => "venice",
-            Self::Tempo => "tempo", Self::Surplus => "surplus", Self::Zkapi => "zkapi",
-            Self::PrimeInference => "prime_inference", Self::OpenRouter => "openrouter",
-            Self::Engy => "engy", Self::DeepInfra => "deepinfra",
-            Self::AkashMl => "akashml", Self::Chutes => "chutes",
-            Self::OrbioIncognito => "orbio_incognito", Self::OrbioGateway => "orbio_gateway",
-            Self::OpenGradientPrivate => "opengradient_private",
-            Self::OpenGradientVerified => "opengradient_verified", Self::Phala => "phala",
-        }
-    }
-
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Local => "Local AI", Self::Near => "NEAR TEE", Self::Venice => "Direct Venice",
-            Self::Tempo => "Boundless Tempo", Self::Surplus => "Surplus", Self::Zkapi => "zkAPI",
-            Self::PrimeInference => "Prime Inference", Self::OpenRouter => "OpenRouter",
-            Self::Engy => "Engy (SN53)", Self::DeepInfra => "DeepInfra",
-            Self::AkashMl => "AkashML", Self::Chutes => "Chutes (SN64)",
-            Self::OrbioIncognito => "Orbio Incognito", Self::OrbioGateway => "Orbio Gateway",
-            Self::OpenGradientPrivate => "OpenGradient Private (OHTTP)",
-            Self::OpenGradientVerified => "OpenGradient Verified ($OPG)", Self::Phala => "Phala",
-        }
-    }
-
-    pub const fn destination_host(self) -> &'static str {
-        match self {
-            Self::Local => "This PC", Self::Near => "cloud-api.near.ai", Self::Venice => "api.venice.ai",
-            Self::Tempo => "api.boundless.computer", Self::Surplus => "api.surplusintelligence.ai",
-            Self::Zkapi => "zkapi.regents.sh", Self::PrimeInference => "api.pinference.ai",
-            Self::OpenRouter => "openrouter.ai", Self::Engy => "api.engy.ai",
-            Self::DeepInfra => "api.deepinfra.com", Self::AkashMl => "api.akashml.com",
-            Self::Chutes => "llm.chutes.ai",
-            Self::OrbioIncognito | Self::OrbioGateway => "api.orbio.so",
-            Self::OpenGradientPrivate => "chat-api.memchat.io",
-            Self::OpenGradientVerified => "ogevmdevnet.opengradient.ai (Registry TEE)",
-            Self::Phala => "inference.phala.com",
-        }
-    }
+    pub const fn as_str(self) -> &'static str { self.meta().0 }
+    pub const fn display_name(self) -> &'static str { self.meta().4 }
+    pub const fn destination_host(self) -> &'static str { self.meta().5 }
 
     pub const fn spending(self, venice: crate::state::VenicePays) -> (&'static str, &'static str) {
-        match self {
-            Self::Local => ("None", "Answered on this PC."),
-            Self::Near => ("NEAR key", "Billed to your NEAR AI account."),
-            Self::Venice => match venice {
-                crate::state::VenicePays::Key => ("Venice key", "Billed to your Venice key."),
-                crate::state::VenicePays::Wallet => ("Venice wallet", "Paid per message in USDC from your Venice wallet on Base."),
-            },
-            Self::Tempo => ("Tempo wallet", "Paid per message in USDC.e from your Tempo wallet."),
-            Self::Surplus => ("Surplus Base USDC", "Paid per message in USDC on Base from your isolated Surplus wallet (or Surplus API key)."),
-            Self::Zkapi => ("zkAPI deposit", "Each message uses a fresh one-time key from your zkAPI deposit."),
-            Self::PrimeInference => ("Prime API key", "Billed to your Prime Intellect account. Cloak-side local spending cap only."),
-            Self::OpenRouter => ("OpenRouter key", "Billed to your OpenRouter account (Cloak-side cap + key cap inspection)."),
-            Self::Engy => ("Engy API key", "Billed to your Engy account credits (no TAO wallet required)."),
-            Self::DeepInfra => ("DeepInfra API key", "Billed directly to your DeepInfra account."),
-            Self::AkashMl => ("AkashML API key", "Billed to your managed AkashML credits (no AKT wallet required)."),
-            Self::Chutes => ("Chutes API key", "Billed to your Chutes account (gateway sees billing & routing metadata)."),
-            Self::OrbioIncognito => ("Orbio account", "Billed to your Orbio balance (Cloak local cap; attested encrypted private text)."),
-            Self::OrbioGateway => ("Orbio account", "Billed to your Orbio balance (standard gateway; plaintext seen by gateway & serving host)."),
-            Self::OpenGradientPrivate => ("OpenGradient account", "Billed to your OpenGradient account via OHTTP relay (no user wallet)."),
-            Self::OpenGradientVerified => ("OpenGradient Base $OPG", "Paid per message in $OPG on Base via Permit2 x402 from your isolated OpenGradient wallet."),
-            Self::Phala => ("Phala key", "Billed to your Phala account balance."),
+        if matches!(self, Self::Venice) && matches!(venice, crate::state::VenicePays::Wallet) {
+            return ("Venice wallet", "Paid per message in USDC from your Venice wallet on Base.");
         }
+        let m = self.meta();
+        (m.7, m.8)
     }
 }
 

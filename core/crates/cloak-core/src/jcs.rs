@@ -48,7 +48,7 @@ pub fn parse_strict_json_no_dups(input: &[u8]) -> Result<Value, JcsError> {
 pub fn canonical_jcs_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, JcsError> {
     let v = serde_json::to_value(value).map_err(|e| JcsError::Serialize(e.to_string()))?;
     let mut out = String::new();
-    write_jcs_value(&v, &mut out)?;
+    write_canonical_value(&v, CanonicalJsonStyle::Jcs, &mut out)?;
     Ok(out.into_bytes())
 }
 
@@ -62,11 +62,22 @@ pub fn sha256_prefixed_jcs<T: Serialize>(value: &T) -> Result<String, JcsError> 
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
 }
 
-fn cmp_utf16_keys(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+/// Emits exact Python `json.dumps(value, sort_keys=True)` output: `", "` and `": "` separators,
+/// ASCII-escaped `\uXXXX` (including surrogate pairs), and lexicographically sorted object keys.
+pub(crate) fn python_json_dumps_sorted(v: &Value) -> String {
+    let mut out = String::new();
+    let _ = write_canonical_value(v, CanonicalJsonStyle::PythonSorted, &mut out);
+    out
 }
 
-fn write_jcs_string(s: &str, out: &mut String) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanonicalJsonStyle {
+    Jcs,
+    PythonSorted,
+}
+
+fn write_canonical_string(s: &str, ascii_only: bool, out: &mut String) {
+    use std::fmt::Write as _;
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -78,61 +89,100 @@ fn write_jcs_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
-            c => out.push(c),
+            c if !ascii_only || (c as u32) <= 0x7f => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "\\u{:04x}", u);
+                }
+            }
         }
     }
     out.push('"');
 }
 
-fn write_jcs_value(v: &Value, out: &mut String) -> Result<(), JcsError> {
+fn write_canonical_number(
+    n: &serde_json::Number,
+    style: CanonicalJsonStyle,
+    out: &mut String,
+) -> Result<(), JcsError> {
+    let strict_jcs = style == CanonicalJsonStyle::Jcs;
+    if let Some(u) = n.as_u64() {
+        if strict_jcs && u > MAX_JS_SAFE_INTEGER as u64 {
+            return Err(JcsError::UnsupportedNumber);
+        }
+        out.push_str(&u.to_string());
+    } else if let Some(i) = n.as_i64() {
+        if strict_jcs && !(-MAX_JS_SAFE_INTEGER..=MAX_JS_SAFE_INTEGER).contains(&i) {
+            return Err(JcsError::UnsupportedNumber);
+        }
+        out.push_str(&i.to_string());
+    } else if let Some(f) = n.as_f64() {
+        if strict_jcs {
+            if !f.is_finite() {
+                return Err(JcsError::UnsupportedNumber);
+            }
+            if f == 0.0 {
+                out.push('0');
+            } else {
+                let s = serde_json::to_string(&f).map_err(|_| JcsError::UnsupportedNumber)?;
+                out.push_str(&s);
+            }
+        } else {
+            let s = format!("{f}");
+            out.push_str(&s);
+            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                out.push_str(".0");
+            }
+        }
+    } else if strict_jcs {
+        return Err(JcsError::UnsupportedNumber);
+    }
+    Ok(())
+}
+
+fn write_canonical_value(
+    v: &Value,
+    style: CanonicalJsonStyle,
+    out: &mut String,
+) -> Result<(), JcsError> {
+    let ascii_only = style == CanonicalJsonStyle::PythonSorted;
+    let (item_sep, kv_sep) = if ascii_only { (", ", ": ") } else { (",", ":") };
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                if u > MAX_JS_SAFE_INTEGER as u64 {
-                    return Err(JcsError::UnsupportedNumber);
-                }
-                out.push_str(&u.to_string());
-            } else if let Some(i) = n.as_i64() {
-                if !(-MAX_JS_SAFE_INTEGER..=MAX_JS_SAFE_INTEGER).contains(&i) {
-                    return Err(JcsError::UnsupportedNumber);
-                }
-                out.push_str(&i.to_string());
-            } else if let Some(f) = n.as_f64() {
-                if !f.is_finite() {
-                    return Err(JcsError::UnsupportedNumber);
-                }
-                if f == 0.0 {
-                    out.push('0');
-                } else {
-                    out.push_str(&serde_json::to_string(&f).map_err(|_| JcsError::UnsupportedNumber)?);
-                }
-            } else {
-                return Err(JcsError::UnsupportedNumber);
-            }
-        }
-        Value::String(s) => write_jcs_string(s, out),
+        Value::Number(n) => write_canonical_number(n, style, out)?,
+        Value::String(s) => write_canonical_string(s, ascii_only, out),
         Value::Array(arr) => {
             out.push('[');
             for (i, item) in arr.iter().enumerate() {
-                if i > 0 { out.push(','); }
-                write_jcs_value(item, out)?;
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                write_canonical_value(item, style, out)?;
             }
             out.push(']');
         }
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|(ka, _), (kb, _)| cmp_utf16_keys(ka, kb));
+            match style {
+                CanonicalJsonStyle::Jcs => {
+                    entries.sort_by(|(ka, _), (kb, _)| ka.encode_utf16().cmp(kb.encode_utf16()));
+                }
+                CanonicalJsonStyle::PythonSorted => {
+                    entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+                }
+            }
             out.push('{');
             for (i, (k, val)) in entries.into_iter().enumerate() {
-                if i > 0 { out.push(','); }
-                write_jcs_string(k, out);
-                out.push(':');
-                write_jcs_value(val, out)?;
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                write_canonical_string(k, ascii_only, out);
+                out.push_str(kv_sep);
+                write_canonical_value(val, style, out)?;
             }
             out.push('}');
         }

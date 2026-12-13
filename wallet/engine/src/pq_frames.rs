@@ -16,7 +16,7 @@ use alloy::{
     signers::{SignerSync, local::PrivateKeySigner},
 };
 use cloak_lean_interop::{
-    daisugi_rlp::{rlp_bytes, rlp_list, rlp_u64, rlp_u128, rlp_u256_be},
+    daisugi_rlp::{encode_eip2718_frame_envelope, rlp_bytes, rlp_list, rlp_u64, rlp_u256_be},
     spec_profile,
 };
 use rand::{TryRng, rngs::SysRng};
@@ -686,93 +686,87 @@ pub struct Eip8141FrameTx {
     pub blob_versioned_hashes: Vec<[u8; 32]>,
 }
 
+fn reject_if(bad: bool, msg: &'static str, place: &'static str) -> Result<(), Failure> {
+    if bad {
+        return Err(Failure::rejected(msg, place));
+    }
+    Ok(())
+}
+
 impl Eip8141FrameTx {
     pub fn validate_static(&self) -> Result<(), Failure> {
-        if self.frames.is_empty() {
-            return Err(Failure::rejected(
-                "EIP-8141 frame transaction must contain at least one frame.",
-                "frames empty",
-            ));
-        }
-        if self.max_fee_per_gas < self.max_priority_fee_per_gas {
-            return Err(Failure::rejected(
-                "EIP-8141 max_fee_per_gas must be >= max_priority_fee_per_gas.",
-                "frames invalid_fees",
-            ));
-        }
+        reject_if(
+            self.frames.is_empty(),
+            "EIP-8141 frame transaction must contain at least one frame.",
+            "frames empty",
+        )?;
+        reject_if(
+            self.max_fee_per_gas < self.max_priority_fee_per_gas,
+            "EIP-8141 max_fee_per_gas must be >= max_priority_fee_per_gas.",
+            "frames invalid_fees",
+        )?;
 
         for (i, frame) in self.frames.iter().enumerate() {
-            if frame.flags & EIP8141_RESERVED_FLAG_MASK != 0 {
-                return Err(Failure::rejected(
-                    "Reserved EIP-8141 frame flag bits (4..) must be zero.",
-                    "frames reserved_flags",
-                ));
-            }
-            if frame.mode != FrameMode::Sender && !frame.value.is_zero() {
-                return Err(Failure::rejected(
-                    "Only SENDER frames may carry non-zero ETH value.",
-                    "frames invalid_value",
-                ));
-            }
             let atomic_batch = (frame.flags & EIP8141_ATOMIC_BATCH_FLAG) != 0;
             let proof_commit = (frame.flags & EIP8141_PROOF_COMMIT_FLAG) != 0;
+            reject_if(
+                frame.flags & EIP8141_RESERVED_FLAG_MASK != 0,
+                "Reserved EIP-8141 frame flag bits (4..) must be zero.",
+                "frames reserved_flags",
+            )?;
+            reject_if(
+                frame.mode != FrameMode::Sender && !frame.value.is_zero(),
+                "Only SENDER frames may carry non-zero ETH value.",
+                "frames invalid_value",
+            )?;
             if atomic_batch {
-                if !matches!(frame.mode, FrameMode::Default | FrameMode::Sender) {
-                    return Err(Failure::rejected(
-                        "ATOMIC_BATCH_FLAG is only valid on DEFAULT or SENDER frames.",
-                        "frames invalid_batch_flag",
-                    ));
-                }
-                if self.frames.get(i + 1).is_some_and(|n| n.mode == FrameMode::Verify) {
-                    return Err(Failure::rejected(
-                        "Atomic frame batches must never contain VERIFY frames.",
-                        "frames batch_contains_verify",
-                    ));
-                }
+                reject_if(
+                    !matches!(frame.mode, FrameMode::Default | FrameMode::Sender),
+                    "ATOMIC_BATCH_FLAG is only valid on DEFAULT or SENDER frames.",
+                    "frames invalid_batch_flag",
+                )?;
+                reject_if(
+                    self.frames.get(i + 1).is_some_and(|n| n.mode == FrameMode::Verify),
+                    "Atomic frame batches must never contain VERIFY frames.",
+                    "frames batch_contains_verify",
+                )?;
             }
-            if proof_commit && frame.mode != FrameMode::Proof {
-                return Err(Failure::rejected(
-                    "PROOF_COMMIT_FLAG is only valid on PROOF frames.",
-                    "frames invalid_proof_commit_flag",
-                ));
-            }
+            reject_if(
+                proof_commit && frame.mode != FrameMode::Proof,
+                "PROOF_COMMIT_FLAG is only valid on PROOF frames.",
+                "frames invalid_proof_commit_flag",
+            )?;
             if frame.mode == FrameMode::Proof {
-                if frame.flags & 0x03 != 0 {
-                    return Err(Failure::rejected(
-                        "Approval scope flags are invalid on PROOF frames.",
-                        "frames proof_approval_scope",
-                    ));
-                }
-                if i > 0 && self.frames[i - 1].mode != FrameMode::Proof {
-                    return Err(Failure::rejected(
-                        "All EIP-8141 PROOF frames must be leading frames.",
-                        "frames proof_not_leading",
-                    ));
-                }
-                if frame.limits.state != 0 {
-                    return Err(Failure::rejected(
-                        "EIP-8141 PROOF frames must have zero state gas limit.",
-                        "frames proof_state_limit",
-                    ));
-                }
-                if frame.data.len() < 64 {
-                    return Err(Failure::rejected(
-                        "EIP-8141 PROOF frame data must carry 32-byte key || 32-byte msg || proof.",
-                        "frames proof_data_short",
-                    ));
-                }
-                if frame.data[0..32].iter().all(|&b| b == 0) {
-                    return Err(Failure::rejected(
-                        "EIP-8141 PROOF frame key must be non-zero.",
-                        "frames proof_zero_key",
-                    ));
-                }
-                if proof_commit && frame.data[32..64].iter().all(|&b| b == 0) {
-                    return Err(Failure::rejected(
-                        "PROOF_COMMIT_FLAG requires an explicit non-zero 32-byte msg.",
-                        "frames proof_commit_zero_msg",
-                    ));
-                }
+                reject_if(
+                    frame.flags & 0x03 != 0,
+                    "Approval scope flags are invalid on PROOF frames.",
+                    "frames proof_approval_scope",
+                )?;
+                reject_if(
+                    i > 0 && self.frames[i - 1].mode != FrameMode::Proof,
+                    "All EIP-8141 PROOF frames must be leading frames.",
+                    "frames proof_not_leading",
+                )?;
+                reject_if(
+                    frame.limits.state != 0,
+                    "EIP-8141 PROOF frames must have zero state gas limit.",
+                    "frames proof_state_limit",
+                )?;
+                reject_if(
+                    frame.data.len() < 64,
+                    "EIP-8141 PROOF frame data must carry 32-byte key || 32-byte msg || proof.",
+                    "frames proof_data_short",
+                )?;
+                reject_if(
+                    frame.data[0..32].iter().all(|&b| b == 0),
+                    "EIP-8141 PROOF frame key must be non-zero.",
+                    "frames proof_zero_key",
+                )?;
+                reject_if(
+                    proof_commit && frame.data[32..64].iter().all(|&b| b == 0),
+                    "PROOF_COMMIT_FLAG requires an explicit non-zero 32-byte msg.",
+                    "frames proof_commit_zero_msg",
+                )?;
             }
         }
         Ok(())
@@ -780,11 +774,41 @@ impl Eip8141FrameTx {
 
     fn encode_typed(&self, elide_proofs: bool) -> Result<Vec<u8>, Failure> {
         self.validate_static()?;
-        let rlp_payload = self.rlp_encode_payload(elide_proofs);
-        let mut out = Vec::with_capacity(1 + rlp_payload.len());
-        out.push(EIP8141_FRAME_TX_TYPE);
-        out.extend_from_slice(&rlp_payload);
-        Ok(out)
+        let frames_rlp: Vec<Vec<u8>> = self
+            .frames
+            .iter()
+            .map(|f| {
+                let data_field = if elide_proofs && f.mode == FrameMode::Proof {
+                    let (claim, proof) = f.data.split_at(64);
+                    let mut items = vec![rlp_bytes(claim), rlp_u64(proof.len() as u64)];
+                    if (f.flags & EIP8141_PROOF_COMMIT_FLAG) != 0 {
+                        items.push(rlp_bytes(keccak256(proof).as_slice()));
+                    }
+                    rlp_list(&items)
+                } else {
+                    rlp_bytes(&f.data)
+                };
+                rlp_list(&[
+                    rlp_u64(f.mode as u64),
+                    rlp_u64(u64::from(f.flags)),
+                    rlp_bytes(f.target.as_slice()),
+                    rlp_list(&[rlp_u64(f.limits.execution), rlp_u64(f.limits.state)]),
+                    rlp_u256_be(&f.value.to_be_bytes()),
+                    data_field,
+                ])
+            })
+            .collect();
+        Ok(encode_eip2718_frame_envelope(
+            self.chain_id,
+            None,
+            self.nonce,
+            self.sender.as_ref(),
+            frames_rlp,
+            None,
+            self.max_fee_per_gas,
+            self.max_priority_fee_per_gas,
+            &self.blob_versioned_hashes,
+        ))
     }
 
     pub fn encode_eip2718(&self) -> Result<Vec<u8>, Failure> {
@@ -812,54 +836,6 @@ impl Eip8141FrameTx {
         preimage.push(EIP8141_FRAME_TX_TYPE);
         preimage.extend_from_slice(&pair_rlp);
         Ok(keccak256(&preimage))
-    }
-
-    fn rlp_encode_payload(&self, elide_proofs: bool) -> Vec<u8> {
-        let frames_rlp: Vec<Vec<u8>> = self
-            .frames
-            .iter()
-            .map(|f| {
-                let data_field = if elide_proofs && f.mode == FrameMode::Proof {
-                    let (claim, proof) = f.data.split_at(64);
-                    if (f.flags & EIP8141_PROOF_COMMIT_FLAG) != 0 {
-                        let digest = keccak256(proof);
-                        rlp_list(&[
-                            rlp_bytes(claim),
-                            rlp_u64(proof.len() as u64),
-                            rlp_bytes(digest.as_slice()),
-                        ])
-                    } else {
-                        rlp_list(&[rlp_bytes(claim), rlp_u64(proof.len() as u64)])
-                    }
-                } else {
-                    rlp_bytes(&f.data)
-                };
-                rlp_list(&[
-                    rlp_u64(f.mode as u64),
-                    rlp_u64(u64::from(f.flags)),
-                    rlp_bytes(f.target.as_slice()),
-                    rlp_list(&[rlp_u64(f.limits.execution), rlp_u64(f.limits.state)]),
-                    rlp_u256_be(&f.value.to_be_bytes()),
-                    data_field,
-                ])
-            })
-            .collect();
-        let blob_hashes_rlp: Vec<Vec<u8>> = self
-            .blob_versioned_hashes
-            .iter()
-            .map(|h| rlp_bytes(h.as_slice()))
-            .collect();
-        rlp_list(&[
-            rlp_u64(self.chain_id),
-            rlp_u64(self.nonce),
-            rlp_bytes(self.sender.as_slice()),
-            rlp_list(&frames_rlp),
-            rlp_list(&[
-                rlp_u128(self.max_fee_per_gas),
-                rlp_u128(self.max_priority_fee_per_gas),
-            ]),
-            rlp_list(&blob_hashes_rlp),
-        ])
     }
 }
 
@@ -1264,6 +1240,26 @@ mod tests {
         );
     }
 
+    fn reserve_daisugi(
+        journal: &mut PqTxJournal,
+        op_id: &str,
+        routing: &str,
+        nonce: u64,
+        intent: &str,
+        now: i64,
+    ) -> Result<(), Failure> {
+        journal.reserve_nonce(
+            op_id,
+            DAISUGI_DEVNET_CHAIN_ID,
+            FramesProfile::DaisugiDemo,
+            PINNED_LEAN_VM_PROTOCOL_VERSION,
+            routing,
+            nonce,
+            intent,
+            now,
+        )
+    }
+
     #[test]
     fn csw2_keystore_and_pq_journal_enforce_nonce_reservation_intent_pinning_and_tamper_detection()
     {
@@ -1288,31 +1284,25 @@ mod tests {
         assert_eq!(ks.save(&bad_rec).unwrap_err().place, "pq signer protocol_mismatch");
 
         let mut journal = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
-        journal
-            .reserve_nonce(
-                "pq-op-1",
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                &rec.predicted_routing_address,
-                0,
-                "intent-sha-aaa",
-                1_765_000_000,
-            )
-            .unwrap();
+        reserve_daisugi(
+            &mut journal,
+            "pq-op-1",
+            &rec.predicted_routing_address,
+            0,
+            "intent-sha-aaa",
+            1_765_000_000,
+        )
+        .unwrap();
 
-        let dup_err = journal
-            .reserve_nonce(
-                "pq-op-2",
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                &rec.predicted_routing_address,
-                0,
-                "intent-sha-bbb",
-                1_765_000_001,
-            )
-            .unwrap_err();
+        let dup_err = reserve_daisugi(
+            &mut journal,
+            "pq-op-2",
+            &rec.predicted_routing_address,
+            0,
+            "intent-sha-bbb",
+            1_765_000_001,
+        )
+        .unwrap_err();
         assert_eq!(dup_err.place, "pq journal nonce_reserved");
 
         let drift_err = journal
@@ -1381,17 +1371,7 @@ mod tests {
         let routing = "0x3333333333333333333333333333333333333333";
 
         let mut journal = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
-        journal
-            .reserve_nonce(
-                "pq-abort-1",
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                routing,
-                7,
-                "intent-sha-1",
-                1_765_000_100,
-            )
+        reserve_daisugi(&mut journal, "pq-abort-1", routing, 7, "intent-sha-1", 1_765_000_100)
             .unwrap();
         journal.abort_rejected("pq-abort-1").unwrap();
         assert_eq!(journal.get("pq-abort-1").unwrap().status, PqJournalEntryStatus::Aborted);
@@ -1399,34 +1379,15 @@ mod tests {
 
         let mut reopened = PqTxJournal::open(&dir, DAISUGI_DEVNET_CHAIN_ID, &secret_key).unwrap();
         assert_eq!(reopened.get("pq-abort-1").unwrap().status, PqJournalEntryStatus::Aborted);
-        reopened
-            .reserve_nonce(
-                "pq-abort-2",
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                routing,
-                7,
-                "intent-sha-2",
-                1_765_000_101,
-            )
+        reserve_daisugi(&mut reopened, "pq-abort-2", routing, 7, "intent-sha-2", 1_765_000_101)
             .unwrap();
         assert_eq!(reopened.get("pq-abort-2").unwrap().status, PqJournalEntryStatus::Reserved);
 
         // Strict state-machine transition guards:
         // 1) Duplicate active op_id cannot overwrite an existing entry.
-        let dup_id_err = reopened
-            .reserve_nonce(
-                "pq-abort-2",
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                routing,
-                8,
-                "intent-sha-3",
-                1_765_000_102,
-            )
-            .unwrap_err();
+        let dup_id_err =
+            reserve_daisugi(&mut reopened, "pq-abort-2", routing, 8, "intent-sha-3", 1_765_000_102)
+                .unwrap_err();
         assert_eq!(dup_id_err.place, "pq journal duplicate_op_id");
 
         // 2) Cannot reconcile a Reserved entry before submission.

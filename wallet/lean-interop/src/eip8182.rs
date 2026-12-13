@@ -16,14 +16,14 @@ use sha3::{Digest, Keccak256};
 
 use crate::{
     InteropError,
-    clear_sign::{HumanReadableIntent, assert_zero_witness_egress},
+    clear_sign::{HumanReadableIntent, assert_zero_witness_egress, validate_intent_header},
     daisugi_rlp::{
         DEP_VERIFY_FRAME_MODE, DEPENDENCY_TRIPLE_LEN, FRAME_MODE_DEFAULT, FRAME_MODE_SENDER,
-        FRAME_MODE_VERIFY, FRAME_TX_TYPE, LEAN_SPHINCS_VERIFICATION_GAS,
-        LEAN_STARK_VERIFICATION_GAS, encode_dep_triple_96, rlp_bytes, rlp_list, rlp_u64,
-        rlp_u128, rlp_u256_be,
+        FRAME_MODE_VERIFY, FRAME_TX_TYPE, encode_dep_verify_payload,
+        encode_eip2718_frame_envelope, rlp_bytes, rlp_list, rlp_u64, rlp_u256_be,
     },
     envelope::{DependencyTriple, compute_deps_hash},
+    hex0x,
     spec_profile::{HidingMode, ProtocolDialect, SpecFingerprint},
     traits::{EvidenceLevel, HidingAttestation, VerificationEvidence},
 };
@@ -228,21 +228,12 @@ impl Eip8250Frame {
                 "duplicate EIP-8288 triples in DEP_VERIFY frame".to_string(),
             ));
         }
-        let mut data = Vec::with_capacity(sorted.len() * DEPENDENCY_TRIPLE_LEN);
-        let mut exec_gas = 0u64;
-        for t in &sorted {
-            data.extend_from_slice(&encode_dep_triple_96(t));
-            exec_gas = exec_gas.saturating_add(match t.scheme {
-                0x10 => LEAN_SPHINCS_VERIFICATION_GAS,
-                0x11 | 0x12 => LEAN_STARK_VERIFICATION_GAS,
-                _ => 0,
-            });
-        }
+        let (data, execution_gas_limit) = encode_dep_verify_payload(&sorted, true);
         Ok(Self {
             mode: DEP_VERIFY_FRAME_MODE,
             flags: APPROVE_NONE,
             target: None,
-            execution_gas_limit: exec_gas,
+            execution_gas_limit,
             state_gas_limit: 0,
             value_wei: 0,
             data,
@@ -278,33 +269,22 @@ impl Eip8250FrameTx {
                 "max_priority_fee_per_gas cannot exceed max_fee_per_gas".to_string(),
             ));
         }
-        let keys_rlp: Vec<Vec<u8>> = self.nonce_keys.iter().map(rlp_u256_be).collect();
-        let mut frames_rlp = Vec::with_capacity(self.frames.len());
-        for frame in &self.frames {
-            frames_rlp.push(frame.rlp_encode(elide_proofs)?);
-        }
-        let fees_rlp = rlp_list(&[
-            rlp_u128(self.max_fee_per_gas),
-            rlp_u128(self.max_priority_fee_per_gas),
-        ]);
-        let blobs_rlp: Vec<Vec<u8>> = self
-            .blob_versioned_hashes
+        let frames_rlp = self
+            .frames
             .iter()
-            .map(|h| rlp_bytes(h))
-            .collect();
-        let body = rlp_list(&[
-            rlp_u64(self.chain_id),
-            rlp_list(&keys_rlp),
-            rlp_u64(self.nonce_seq),
-            rlp_bytes(&self.sender),
-            rlp_list(&frames_rlp),
-            fees_rlp,
-            rlp_list(&blobs_rlp),
-        ]);
-        let mut out = Vec::with_capacity(1 + body.len());
-        out.push(FRAME_TX_TYPE);
-        out.extend_from_slice(&body);
-        Ok(out)
+            .map(|f| f.rlp_encode(elide_proofs))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(encode_eip2718_frame_envelope(
+            self.chain_id,
+            Some(&self.nonce_keys),
+            self.nonce_seq,
+            &self.sender,
+            frames_rlp,
+            None,
+            self.max_fee_per_gas,
+            self.max_priority_fee_per_gas,
+            &self.blob_versioned_hashes,
+        ))
     }
 
     /// Exact EIP-2718 raw transaction bytes (`0x06 || rlp_payload`).
@@ -478,7 +458,7 @@ pub fn eip8272_encode_verify_calldata(tuples: &[RecentRootTuple]) -> Result<Vec<
 
 /// Decodes EIP-8272 validation calldata, rejecting empty, unaligned, or >16-tuple inputs.
 pub fn eip8272_decode_verify_calldata(data: &[u8]) -> Result<Vec<RecentRootTuple>, InteropError> {
-    if data.is_empty() || data.len() % RECENT_ROOT_TUPLE_BYTES != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(RECENT_ROOT_TUPLE_BYTES) {
         return Err(InteropError::InvalidEnvelope(format!(
             "EIP-8272 validation data length {} must be a nonzero multiple of {RECENT_ROOT_TUPLE_BYTES}",
             data.len()
@@ -495,6 +475,37 @@ pub fn eip8272_decode_verify_calldata(data: &[u8]) -> Result<Vec<RecentRootTuple
         .collect()
 }
 
+fn canonical_verify_frame(
+    target: [u8; 20],
+    execution_gas_limit: u64,
+    data: Vec<u8>,
+) -> Eip8250Frame {
+    Eip8250Frame {
+        mode: FRAME_MODE_VERIFY,
+        flags: APPROVE_NONE,
+        target: Some(target),
+        execution_gas_limit,
+        state_gas_limit: 0,
+        value_wei: 0,
+        data,
+    }
+}
+
+fn check_canonical_verify_frame(
+    frame: &Eip8250Frame,
+    target: [u8; 20],
+    err_msg: &str,
+) -> Result<(), InteropError> {
+    precheck(
+        frame.mode == FRAME_MODE_VERIFY
+            && frame.target == Some(target)
+            && frame.flags == APPROVE_NONE
+            && frame.value_wei == 0
+            && frame.state_gas_limit == 0,
+        err_msg,
+    )
+}
+
 /// Builds a canonical EIP-8272 `recent_root_verify` frame.
 pub fn eip8272_recent_root_frame(
     tuples: &[RecentRootTuple],
@@ -505,15 +516,11 @@ pub fn eip8272_recent_root_frame(
             "recent_root_verify execution_gas_limit must be non-zero".to_string(),
         ));
     }
-    Ok(Eip8250Frame {
-        mode: FRAME_MODE_VERIFY,
-        flags: APPROVE_NONE,
-        target: Some(RECENT_ROOT_ADDR),
+    Ok(canonical_verify_frame(
+        RECENT_ROOT_ADDR,
         execution_gas_limit,
-        state_gas_limit: 0,
-        value_wei: 0,
-        data: eip8272_encode_verify_calldata(tuples)?,
-    })
+        eip8272_encode_verify_calldata(tuples)?,
+    ))
 }
 
 /// Validates a canonical EIP-8272 `recent_root_verify` frame shape and optional slot window.
@@ -521,16 +528,11 @@ pub fn eip8272_validate_recent_root_frame(
     frame: &Eip8250Frame,
     current_slot: Option<u64>,
 ) -> Result<Vec<RecentRootTuple>, InteropError> {
-    if frame.mode != FRAME_MODE_VERIFY
-        || frame.target != Some(RECENT_ROOT_ADDR)
-        || frame.flags != APPROVE_NONE
-        || frame.value_wei != 0
-        || frame.state_gas_limit != 0
-    {
-        return Err(InteropError::VerifierPrecheckFailed(
-            "recent_root_verify frame violates EIP-8272 canonical shape".to_string(),
-        ));
-    }
+    check_canonical_verify_frame(
+        frame,
+        RECENT_ROOT_ADDR,
+        "recent_root_verify frame violates EIP-8272 canonical shape",
+    )?;
     let tuples = eip8272_decode_verify_calldata(&frame.data)?;
     if let Some(slot_now) = current_slot {
         for t in &tuples {
@@ -542,30 +544,24 @@ pub fn eip8272_validate_recent_root_frame(
 
 /// Builds an EIP-8141 canonical `expiry_verify` frame (`8`-byte BE `frame_expiry`).
 pub fn eip8141_expiry_verify_frame(frame_expiry: u64, execution_gas_limit: u64) -> Eip8250Frame {
-    Eip8250Frame {
-        mode: FRAME_MODE_VERIFY,
-        flags: APPROVE_NONE,
-        target: Some(EXPIRY_VERIFIER_ADDR),
+    canonical_verify_frame(
+        EXPIRY_VERIFIER_ADDR,
         execution_gas_limit,
-        state_gas_limit: 0,
-        value_wei: 0,
-        data: frame_expiry.to_be_bytes().to_vec(),
-    }
+        frame_expiry.to_be_bytes().to_vec(),
+    )
 }
 
 /// Validates an EIP-8141 canonical `expiry_verify` frame and returns `frame_expiry`.
 pub fn eip8141_validate_expiry_frame(frame: &Eip8250Frame) -> Result<u64, InteropError> {
-    if frame.mode != FRAME_MODE_VERIFY
-        || frame.target != Some(EXPIRY_VERIFIER_ADDR)
-        || frame.flags != APPROVE_NONE
-        || frame.value_wei != 0
-        || frame.state_gas_limit != 0
-        || frame.data.len() != EXPIRY_DATA_LENGTH
-    {
-        return Err(InteropError::VerifierPrecheckFailed(
-            "expiry_verify frame violates EIP-8141 canonical shape".to_string(),
-        ));
-    }
+    check_canonical_verify_frame(
+        frame,
+        EXPIRY_VERIFIER_ADDR,
+        "expiry_verify frame violates EIP-8141 canonical shape",
+    )?;
+    precheck(
+        frame.data.len() == EXPIRY_DATA_LENGTH,
+        "expiry_verify frame violates EIP-8141 canonical shape",
+    )?;
     Ok(u64::from_be_bytes(frame.data.as_slice().try_into().unwrap()))
 }
 
@@ -769,12 +765,7 @@ pub fn compute_eip8182_envelope_hash(
 
 /// Builds and self-validates a canonical 6-frame (`0..5+`) EIP-8182 draft private spend tx.
 pub fn build_eip8182_spend_tx(params: &Eip8182SpendParams) -> Result<Eip8182SpendTx, InteropError> {
-    if params.spec.dialect != ProtocolDialect::Eip8182Draft {
-        return Err(InteropError::SpecMismatch {
-            expected: "eip8182_draft".to_string(),
-            actual: format!("{:?}", params.spec.dialect),
-        });
-    }
+    require_eip8182_dialect(&params.spec)?;
     params.public_withdrawal.validate()?;
     let nonce_keys = eip8250_single_use_nullifier_keys(&params.nullifiers)?;
     let nonce_gas = eip8250_nonce_gas(&nonce_keys, MAX_NONCE_SEQ)?;
@@ -872,18 +863,31 @@ pub fn build_eip8182_spend_tx(params: &Eip8182SpendParams) -> Result<Eip8182Spen
     })
 }
 
+fn precheck(cond: bool, msg: impl Into<String>) -> Result<(), InteropError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(InteropError::VerifierPrecheckFailed(msg.into()))
+    }
+}
+
+fn require_eip8182_dialect(spec: &SpecFingerprint) -> Result<(), InteropError> {
+    if spec.dialect != ProtocolDialect::Eip8182Draft {
+        return Err(InteropError::SpecMismatch {
+            expected: "eip8182_draft".to_string(),
+            actual: format!("{:?}", spec.dialect),
+        });
+    }
+    Ok(())
+}
+
 /// Fail-closed validator enforcing all EIP-8182 §5.2 frame-grammar, root-freshness,
 /// EIP-8250 3-nullifier single-use, EIP-8272 recent-root, and public-mempool gas invariants.
 pub fn validate_eip8182_spend_tx(
     tx: &Eip8250FrameTx,
     ctx: &Eip8182ValidationContext,
 ) -> Result<Eip8182ValidatedSummary, InteropError> {
-    if ctx.spec.dialect != ProtocolDialect::Eip8182Draft {
-        return Err(InteropError::SpecMismatch {
-            expected: "eip8182_draft".to_string(),
-            actual: format!("{:?}", ctx.spec.dialect),
-        });
-    }
+    require_eip8182_dialect(&ctx.spec)?;
     if tx.chain_id != ctx.spec.chain_id {
         return Err(InteropError::SpecMismatch {
             expected: format!("chain_id={}", ctx.spec.chain_id),
@@ -891,159 +895,100 @@ pub fn validate_eip8182_spend_tx(
         });
     }
     if !tx.blob_versioned_hashes.is_empty() {
-        return Err(InteropError::InvalidEnvelope(
-            "EIP-8182 spend transactions forbid blobs".to_string(),
-        ));
+        return Err(InteropError::InvalidEnvelope("EIP-8182 spend transactions forbid blobs".to_string()));
     }
-    if tx.sender != ctx.shielded_pool {
-        return Err(InteropError::VerifierPrecheckFailed(
-            "EIP-8182 tx.sender must equal SHIELDED_POOL_ADDRESS".to_string(),
-        ));
-    }
-    if tx.nonce_seq != MAX_NONCE_SEQ || tx.nonce_keys.len() != EIP8182_NOTE_ARITY {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 requires {EIP8182_NOTE_ARITY} single-use EIP-8250 nullifier keys with nonce_seq == MAX_NONCE_SEQ"
-        )));
-    }
+    precheck(tx.sender == ctx.shielded_pool, "EIP-8182 tx.sender must equal SHIELDED_POOL_ADDRESS")?;
+    precheck(
+        tx.nonce_seq == MAX_NONCE_SEQ && tx.nonce_keys.len() == EIP8182_NOTE_ARITY,
+        format!("EIP-8182 requires {EIP8182_NOTE_ARITY} single-use EIP-8250 nullifier keys with nonce_seq == MAX_NONCE_SEQ"),
+    )?;
     eip8250_validate_nonce_set(&tx.nonce_keys, tx.nonce_seq)?;
     ctx.public_withdrawal.validate()?;
-    if ctx.public_gas_fee_wei < ctx.max_tx_fee_wei {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 publicGasFee ({}) < tx.max_fee ({})",
-            ctx.public_gas_fee_wei, ctx.max_tx_fee_wei
-        )));
-    }
+    precheck(
+        ctx.public_gas_fee_wei >= ctx.max_tx_fee_wei,
+        format!("EIP-8182 publicGasFee ({}) < tx.max_fee ({})", ctx.public_gas_fee_wei, ctx.max_tx_fee_wei),
+    )?;
     if tx.frames.len() < 5 {
         return Err(InteropError::InvalidEnvelope(
-            "EIP-8182 spend tx requires frames 0..=4 (expiry, recent_root, pool_verify, pool_settle, dep_verify)"
-                .to_string(),
+            "EIP-8182 spend tx requires frames 0..=4 (expiry, recent_root, pool_verify, pool_settle, dep_verify)".to_string(),
         ));
     }
 
     // Frame 0: expiry_verify + root freshness bounds
     let frame_expiry = eip8141_validate_expiry_frame(&tx.frames[0])?;
     let pub_ts = ctx.state_root_preimage.published_timestamp;
-    if frame_expiry < pub_ts {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 frameExpiry ({frame_expiry}) < publishedTimestamp ({pub_ts})"
-        )));
-    }
-    if frame_expiry > ctx.valid_until {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 frameExpiry ({frame_expiry}) > signed validUntil ({})",
-            ctx.valid_until
-        )));
-    }
     let max_expiry = pub_ts.saturating_add(ctx.max_root_age_secs);
-    if frame_expiry > max_expiry {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 frameExpiry ({frame_expiry}) exceeds publishedTimestamp + MAX_ROOT_AGE ({max_expiry})"
-        )));
-    }
+    precheck(frame_expiry >= pub_ts, format!("EIP-8182 frameExpiry ({frame_expiry}) < publishedTimestamp ({pub_ts})"))?;
+    precheck(frame_expiry <= ctx.valid_until, format!("EIP-8182 frameExpiry ({frame_expiry}) > signed validUntil ({})", ctx.valid_until))?;
+    precheck(frame_expiry <= max_expiry, format!("EIP-8182 frameExpiry ({frame_expiry}) exceeds publishedTimestamp + MAX_ROOT_AGE ({max_expiry})"))?;
 
     // Frame 1: recent_root_verify (exact single pool tuple)
     let tuples = eip8272_validate_recent_root_frame(&tx.frames[1], ctx.current_slot)?;
-    if tuples.len() != 1 {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 recent_root_verify must declare exactly 1 pool tuple, got {}",
-            tuples.len()
-        )));
-    }
+    precheck(tuples.len() == 1, format!("EIP-8182 recent_root_verify must declare exactly 1 pool tuple, got {}", tuples.len()))?;
     let expected_source_id = eip8272_source_id(&ctx.shielded_pool, &ctx.pool_source_salt);
     let expected_state_root = ctx.state_root_preimage.provisional_state_root();
-    if tuples[0].source_id != expected_source_id || tuples[0].root != expected_state_root {
-        return Err(InteropError::VerifierPrecheckFailed(
-            "EIP-8182 recent_root_verify tuple does not match pool source_id and stateRoot"
-                .to_string(),
-        ));
-    }
+    precheck(
+        tuples[0].source_id == expected_source_id && tuples[0].root == expected_state_root,
+        "EIP-8182 recent_root_verify tuple does not match pool source_id and stateRoot",
+    )?;
 
     // Frame 2: pool_verify
     let f2 = &tx.frames[2];
-    let f2_targets_pool = f2.target.is_none() || f2.target == Some(ctx.shielded_pool);
     let min_nullifier_state_gas = (EIP8182_NOTE_ARITY as u64) * KEYED_NONCE_FIRST_USE_STATE_GAS;
-    if f2.mode != FRAME_MODE_VERIFY
-        || !f2_targets_pool
-        || f2.flags != APPROVE_EXECUTION_AND_PAYMENT
-        || f2.value_wei != 0
-        || f2.state_gas_limit < min_nullifier_state_gas
-    {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 pool_verify frame invalid (requires VERIFY on pool, flags=0x03, value=0, state_gas>={min_nullifier_state_gas})"
-        )));
-    }
+    precheck(
+        f2.mode == FRAME_MODE_VERIFY
+            && (f2.target.is_none() || f2.target == Some(ctx.shielded_pool))
+            && f2.flags == APPROVE_EXECUTION_AND_PAYMENT
+            && f2.value_wei == 0
+            && f2.state_gas_limit >= min_nullifier_state_gas,
+        format!("EIP-8182 pool_verify frame invalid (requires VERIFY on pool, flags=0x03, value=0, state_gas>={min_nullifier_state_gas})"),
+    )?;
 
     // Validation-prefix gas caps (EIP-8141 MAX_VERIFY_GAS & MAX_VERIFY_STATE_GAS)
-    let prefix_exec = tx.frames[0]
-        .execution_gas_limit
-        .saturating_add(tx.frames[1].execution_gas_limit)
-        .saturating_add(f2.execution_gas_limit);
-    let prefix_state = tx.frames[0]
-        .state_gas_limit
-        .saturating_add(tx.frames[1].state_gas_limit)
-        .saturating_add(f2.state_gas_limit);
-    if prefix_exec > MAX_VERIFY_GAS {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "validation prefix execution gas {prefix_exec} exceeds MAX_VERIFY_GAS ({MAX_VERIFY_GAS})"
-        )));
-    }
-    if prefix_state > MAX_VERIFY_STATE_GAS {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "validation prefix state gas {prefix_state} exceeds MAX_VERIFY_STATE_GAS ({MAX_VERIFY_STATE_GAS})"
-        )));
-    }
+    let prefix_exec = tx.frames[..3].iter().fold(0u64, |acc, f| acc.saturating_add(f.execution_gas_limit));
+    let prefix_state = tx.frames[..3].iter().fold(0u64, |acc, f| acc.saturating_add(f.state_gas_limit));
+    precheck(prefix_exec <= MAX_VERIFY_GAS, format!("validation prefix execution gas {prefix_exec} exceeds MAX_VERIFY_GAS ({MAX_VERIFY_GAS})"))?;
+    precheck(prefix_state <= MAX_VERIFY_STATE_GAS, format!("validation prefix state gas {prefix_state} exceeds MAX_VERIFY_STATE_GAS ({MAX_VERIFY_STATE_GAS})"))?;
 
     // Frame 3: pool_settle (ONLY SENDER frame in the entire tx; outside any atomic batch)
     let f3 = &tx.frames[3];
-    let f3_targets_pool = f3.target.is_none() || f3.target == Some(ctx.shielded_pool);
-    if f3.mode != FRAME_MODE_SENDER
-        || !f3_targets_pool
-        || (f3.flags & ATOMIC_BATCH_FLAG) != 0
-        || f3.flags != APPROVE_NONE
-        || f3.value_wei != 0
-        || f3.execution_gas_limit == 0
-    {
-        return Err(InteropError::VerifierPrecheckFailed(
-            "EIP-8182 pool_settle must be non-batched zero-value SENDER frame targeting ShieldedPool"
-                .to_string(),
-        ));
-    }
+    precheck(
+        f3.mode == FRAME_MODE_SENDER
+            && (f3.target.is_none() || f3.target == Some(ctx.shielded_pool))
+            && (f3.flags & ATOMIC_BATCH_FLAG) == 0
+            && f3.flags == APPROVE_NONE
+            && f3.value_wei == 0
+            && f3.execution_gas_limit > 0,
+        "EIP-8182 pool_settle must be non-batched zero-value SENDER frame targeting ShieldedPool",
+    )?;
 
     // Frame 4: dep_verify (EIP-8288 leanPCS claims)
     let f4 = &tx.frames[4];
-    if f4.mode != DEP_VERIFY_FRAME_MODE
-        || f4.flags != APPROVE_NONE
-        || f4.target.is_some()
-        || f4.value_wei != 0
-        || f4.state_gas_limit != 0
-        || f4.data.is_empty()
-        || f4.data.len() % DEPENDENCY_TRIPLE_LEN != 0
-    {
-        return Err(InteropError::VerifierPrecheckFailed(
-            "EIP-8182 dep_verify frame violates EIP-8288 DEP_VERIFY_FRAME_MODE layout".to_string(),
-        ));
-    }
+    precheck(
+        f4.mode == DEP_VERIFY_FRAME_MODE
+            && f4.flags == APPROVE_NONE
+            && f4.target.is_none()
+            && f4.value_wei == 0
+            && f4.state_gas_limit == 0
+            && !f4.data.is_empty()
+            && f4.data.len().is_multiple_of(DEPENDENCY_TRIPLE_LEN),
+        "EIP-8182 dep_verify frame violates EIP-8288 DEP_VERIFY_FRAME_MODE layout",
+    )?;
     let dep_count = f4.data.len() / DEPENDENCY_TRIPLE_LEN;
-    if dep_count > usize::from(ctx.spec.max_statements_per_tx) {
-        return Err(InteropError::VerifierPrecheckFailed(format!(
-            "EIP-8182 dep_verify claim count {dep_count} exceeds max_statements_per_tx ({})",
-            ctx.spec.max_statements_per_tx
-        )));
-    }
+    precheck(
+        dep_count <= usize::from(ctx.spec.max_statements_per_tx),
+        format!("EIP-8182 dep_verify claim count {dep_count} exceeds max_statements_per_tx ({})", ctx.spec.max_statements_per_tx),
+    )?;
     let mut triples = Vec::with_capacity(dep_count);
     for chunk in f4.data.chunks_exact(DEPENDENCY_TRIPLE_LEN) {
         if !chunk[..31].iter().all(|&b| b == 0) {
-            return Err(InteropError::InvalidEnvelope(
-                "EIP-8288 triple missing 31-byte zero prefix".to_string(),
-            ));
+            return Err(InteropError::InvalidEnvelope("EIP-8288 triple missing 31-byte zero prefix".to_string()));
         }
         let scheme = chunk[31];
-        if scheme != ctx.spec.proof_scheme {
-            return Err(InteropError::VerifierPrecheckFailed(format!(
-                "EIP-8182 dep_verify scheme 0x{scheme:02x} != expected proof_scheme 0x{:02x}",
-                ctx.spec.proof_scheme
-            )));
-        }
+        precheck(
+            scheme == ctx.spec.proof_scheme,
+            format!("EIP-8182 dep_verify scheme 0x{scheme:02x} != expected proof_scheme 0x{:02x}", ctx.spec.proof_scheme),
+        )?;
         triples.push(DependencyTriple {
             scheme,
             data_hash: chunk[32..64].try_into().unwrap(),
@@ -1054,21 +999,16 @@ pub fn validate_eip8182_spend_tx(
 
     // Frame 5+: ONLY zero-value DEFAULT frames (no extra SENDER/VERIFY/DEP_VERIFY/PROOF frames)
     for (idx, f) in tx.frames[5..].iter().enumerate() {
-        if f.mode != FRAME_MODE_DEFAULT || f.value_wei != 0 {
-            return Err(InteropError::VerifierPrecheckFailed(format!(
-                "EIP-8182 trailing frame {} must be zero-value DEFAULT (got mode={}, value={})",
-                5 + idx,
-                f.mode,
-                f.value_wei
-            )));
-        }
+        precheck(
+            f.mode == FRAME_MODE_DEFAULT && f.value_wei == 0,
+            format!("EIP-8182 trailing frame {} must be zero-value DEFAULT (got mode={}, value={})", 5 + idx, f.mode, f.value_wei),
+        )?;
     }
 
     let tx_sig_hash = tx.compute_sig_hash()?;
     let tx_hash = tx.compute_tx_hash()?;
     let envelope_hash = compute_eip8182_envelope_hash(tx, frame_expiry)?;
     let nonce_keys_hash = eip8250_nonce_keys_hash(&tx.nonce_keys)?;
-    let spec_digest_hex = format!("0x{}", hex::encode(ctx.spec.canonical_digest()));
     let hiding = HidingAttestation::new(
         HidingMode::NonZkPrototypeGf192,
         "eip8182-draft-grammar-validator",
@@ -1077,8 +1017,8 @@ pub fn validate_eip8182_spend_tx(
     );
     let evidence = VerificationEvidence::new(
         EvidenceLevel::StructurallyValid,
-        spec_digest_hex,
-        format!("0x{}", hex::encode(tx_sig_hash)),
+        hex0x(ctx.spec.canonical_digest()),
+        hex0x(tx_sig_hash),
         hiding,
         "EIP-8182/8250/8272 frame grammar & static invariants checked (no ZK proof verified)",
     );
@@ -1109,18 +1049,9 @@ pub fn verify_eip8182_clear_signing(
     ctx: &Eip8182ValidationContext,
     forbidden_raw_witnesses: &[&[u8]],
 ) -> Result<[u8; 32], InteropError> {
-    if intent.chain_id != spend.tx.chain_id {
-        return Err(InteropError::ReviewMutationDetected(format!(
-            "reviewed chain_id {} != tx chain_id {}",
-            intent.chain_id, spend.tx.chain_id
-        )));
-    }
-    if intent.protocol_profile_id != ctx.spec.profile_id {
-        return Err(InteropError::ReviewMutationDetected(format!(
-            "reviewed profile {} != {}",
-            intent.protocol_profile_id, ctx.spec.profile_id
-        )));
-    }
+    let expected_recipient = (!ctx.public_withdrawal.is_zero_amount())
+        .then_some(&ctx.public_withdrawal.recipient_address);
+    validate_intent_header(intent, spend.tx.chain_id, &ctx.spec.profile_id, expected_recipient)?;
     let reviewed_fee = intent.max_network_fee_wei.trim().parse::<u128>().map_err(|_| {
         InteropError::ReviewMutationDetected("malformed max_network_fee_wei".to_string())
     })?;
@@ -1129,19 +1060,6 @@ pub fn verify_eip8182_clear_signing(
             "reviewed publicGasFee ({reviewed_fee}) != spend public_gas_fee_wei ({})",
             ctx.public_gas_fee_wei
         )));
-    }
-    if !ctx.public_withdrawal.is_zero_amount() {
-        let expected_recipient = format!("0x{}", hex::encode(ctx.public_withdrawal.recipient_address));
-        if !intent
-            .recipient_display
-            .trim()
-            .eq_ignore_ascii_case(&expected_recipient)
-        {
-            return Err(InteropError::ReviewMutationDetected(format!(
-                "reviewed withdrawal recipient {} != {expected_recipient}",
-                intent.recipient_display
-            )));
-        }
     }
     assert_zero_witness_egress(&spend.raw_eip2718, forbidden_raw_witnesses)?;
     Ok(crate::clear_sign::compute_local_clear_signing_digest(

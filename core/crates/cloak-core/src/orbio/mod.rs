@@ -293,13 +293,21 @@ pub enum OrbioServingProvider {
 impl OrbioServingProvider {
     pub const ALL: [Self; 3] = [Self::Phala, Self::Near, Self::OrbioPrivate];
 
-    pub const fn as_str(self) -> &'static str {
+    const fn meta(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Phala => "phala",
-            Self::Near => "near",
-            Self::OrbioPrivate => "orbio-private",
+            Self::Phala => ("phala", "Phala (Attested Gateway)", "Phala E2EE v2 (Gateway Attested)"),
+            Self::Near => ("near", "NEAR (Model Enclave)", "NEAR E2EE v3 (TDX + NVIDIA GPU)"),
+            Self::OrbioPrivate => (
+                "orbio-private",
+                "Orbio-Private (Pinned Enclave)",
+                "Orbio-Private E2EE v3 (Compose-Pinned)",
+            ),
         }
     }
+
+    pub const fn as_str(self) -> &'static str { self.meta().0 }
+    pub const fn display_name(self) -> &'static str { self.meta().1 }
+    pub const fn protocol_label(self) -> &'static str { self.meta().2 }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -307,22 +315,6 @@ impl OrbioServingProvider {
             "near" => Some(Self::Near),
             "orbio-private" | "orbio_private" | "orbioprivate" => Some(Self::OrbioPrivate),
             _ => None,
-        }
-    }
-
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Phala => "Phala (Attested Gateway)",
-            Self::Near => "NEAR (Model Enclave)",
-            Self::OrbioPrivate => "Orbio-Private (Pinned Enclave)",
-        }
-    }
-
-    pub const fn protocol_label(self) -> &'static str {
-        match self {
-            Self::Phala => "Phala E2EE v2 (Gateway Attested)",
-            Self::Near => "NEAR E2EE v3 (TDX + NVIDIA GPU)",
-            Self::OrbioPrivate => "Orbio-Private E2EE v3 (Compose-Pinned)",
         }
     }
 }
@@ -544,6 +536,57 @@ pub struct OrbioSuiteStatus {
     pub unresolved_operations: usize,
 }
 
+pub(super) fn require_private_cloud(
+    profile: crate::security_profile::SecurityProfile,
+    feature: &str,
+) -> Result<(), OrbioError> {
+    if profile != crate::security_profile::SecurityProfile::PrivateCloud {
+        return Err(OrbioError::ProfileBlocked(profile.refusal_message(feature)));
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_orbio_max_cost(req_cap: Option<u64>, body_cap: Option<u64>, default: u64) -> u64 {
+    req_cap.into_iter().chain(body_cap).max().unwrap_or(default)
+}
+
+pub(super) fn transition_orbio_journal(
+    journal: &std::sync::Mutex<crate::task_grant::OperationJournal>,
+    op_id: Uuid,
+    state: crate::task_grant::OperationState,
+    cost: Option<CostStatus>,
+) {
+    if let Ok(mut j) = journal.lock() {
+        let _ = j.transition(op_id, state, cost, Utc::now());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_orbio_journal(
+    journal: &std::sync::Mutex<crate::task_grant::OperationJournal>,
+    grant_id: Option<Uuid>,
+    provider: crate::provider_registry::ProviderId,
+    reservation_id: Option<Uuid>,
+    input_hash: String,
+    now: DateTime<Utc>,
+    spend_sink: &dyn OrbioSpendSink,
+    err_fn: impl FnOnce(String) -> OrbioError,
+) -> Result<Uuid, OrbioError> {
+    let res = journal
+        .lock()
+        .map_err(|_| OrbioError::WorkerUnavailable("journal lock poisoned".into()))
+        .and_then(|mut j| j.begin(grant_id, provider, reservation_id, input_hash, now).map_err(err_fn));
+    match res {
+        Ok(rec) => Ok(rec.operation_id),
+        Err(e) => {
+            if let Some(rid) = reservation_id {
+                spend_sink.release(rid, true);
+            }
+            Err(e)
+        }
+    }
+}
+
 pub(super) fn validate_tool_name<'a>(name: &'a str, kind: &str) -> Result<&'a str, OrbioError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
@@ -602,6 +645,31 @@ pub(super) fn extract_upstream_error(status: u16, parsed: &Value, default_code: 
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn broker_exchange_raw(
+    profile: crate::security_profile::SecurityProfile,
+    broker: &broker::OrbioNetworkBroker,
+    api_v1_base: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: std::collections::BTreeMap<String, String>,
+    body: Option<&[u8]>,
+    token: Option<&str>,
+    via_tor: bool,
+) -> Result<(u16, Vec<u8>), OrbioError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
+    let suffix = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    let req = broker::WorkerHttpRequest {
+        method: method.to_ascii_uppercase(),
+        url: format!("{base}{suffix}"),
+        headers,
+        body_base64: body.map(|b| BASE64.encode(b)),
+    };
+    let resp = broker.execute_worker_request(profile, &req, token, via_tor).await?;
+    Ok((resp.status, BASE64.decode(&resp.body_base64).unwrap_or_default()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn worker_request_bytes(
     profile: crate::security_profile::SecurityProfile,
     feature: &str,
@@ -616,25 +684,22 @@ pub(super) async fn worker_request_bytes(
     err_code: &str,
     via_tor: bool,
 ) -> Result<Vec<u8>, OrbioError> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    if profile != crate::security_profile::SecurityProfile::PrivateCloud {
-        return Err(OrbioError::ProfileBlocked(profile.refusal_message(feature)));
-    }
+    require_private_cloud(profile, feature)?;
     let token = match oauth.access_token(profile, via_tor, Utc::now()).await {
         Ok(t) => Some(t),
         Err(e) if require_auth => return Err(e),
         Err(_) => None,
     };
-    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
-    let suffix = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
-    let req = broker::WorkerHttpRequest {
-        method: method.to_ascii_uppercase(), url: format!("{base}{suffix}"), headers, body_base64: body.map(|b| BASE64.encode(b)),
-    };
-    let resp = broker.execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor).await?;
-    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-    if !(200..300).contains(&resp.status) {
+    let (status, bytes) = broker_exchange_raw(
+        profile, broker, api_v1_base, method, path, headers, body,
+        token.as_deref().map(String::as_str), via_tor,
+    ).await?;
+    if !(200..300).contains(&status) {
         return Err(OrbioError::UpstreamError {
-            status: resp.status, code: err_code.into(), message: String::from_utf8_lossy(&bytes).into_owned(), retryable: resp.status >= 500,
+            status,
+            code: err_code.into(),
+            message: String::from_utf8_lossy(&bytes).into_owned(),
+            retryable: status >= 500,
         });
     }
     Ok(bytes)
@@ -719,22 +784,15 @@ pub(super) async fn post_orbio_tool_json(
     token: &str,
     via_tor: bool,
 ) -> Result<(u16, Value), OrbioError> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
     let mut headers = std::collections::BTreeMap::new();
     headers.insert("content-type".into(), "application/json".into());
     headers.insert("idempotency-key".into(), idempotency_key.to_string());
-    let http_req = broker::WorkerHttpRequest {
-        method: "POST".into(),
-        url: format!("{base}{path}"),
-        headers,
-        body_base64: Some(BASE64.encode(payload)),
-    };
-    let resp = broker.execute_worker_request(profile, &http_req, Some(token), via_tor).await?;
-    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
+    let (status, bytes) = broker_exchange_raw(
+        profile, broker, api_v1_base, "POST", path, headers, Some(payload), Some(token), via_tor,
+    ).await?;
     let parsed: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
-    Ok((resp.status, parsed))
+    Ok((status, parsed))
 }
 
 pub(super) struct TempLedgerSink<'a> {

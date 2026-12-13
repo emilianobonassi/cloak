@@ -368,10 +368,31 @@ public final class MajoranaAttnLinear {
     public init(file: SafetensorsFile, spec: EntrySpec, codebooks: MajoranaCodebooks, mode: MajoranaAttentionMode) throws {
         self.m = spec.m
         self.n = spec.n
-        let rb = m / 16
-        let cb = n / 16
-        let pfx = spec.pfx
+        switch mode {
+        case .purePacked:
+            let c = try Self.loadPackedComponents(file: file, spec: spec)
+            let inArr = MLXArray(c.inSc.map(Float16.init), [n])
+            let outArr = MLXArray(c.outSc.map(Float16.init), [m])
+            let desc = MLXArray([UInt32(0), UInt32(0), UInt32(64), UInt32(1 | (4 << 4) | (3 << 12))])
+            eval(c.trellis, c.wg, inArr, outArr, desc)
+            self.storage = .packed(
+                trellis: c.trellis, wg: c.wg, gmap: c.gmap, desc: desc,
+                inSc: inArr, outSc: outArr, rotIn: spec.rot_in, rotOut: spec.rot_out, waveStride: c.wg.dim(1)
+            )
+        case .hybridQ8:
+            // GPU-decode v1_400 matrix in ~1 ms, apply rot_in/rot_out + inSc/outSc, quantize to lossless MLX q8!
+            let wF16 = try Self.loadDequantizedWeight(file: file, spec: spec, codebooks: codebooks).asType(.float16)
+            let (wq, scales, biases) = quantized(wF16, groupSize: 64, bits: 8)
+            eval(wq, scales)
+            if let biases { eval(biases) }
+            self.storage = .quantized8(wq: wq, scales: scales, biases: biases)
+        }
+    }
 
+    static func loadPackedComponents(
+        file: SafetensorsFile, spec: EntrySpec
+    ) throws -> (trellis: MLXArray, wg: MLXArray, gmap: MLXArray, inSc: [Float], outSc: [Float]) {
+        let m = spec.m, n = spec.n, pfx = spec.pfx
         let suRaw = MajoranaBitCodec.unpackSigns(try file.readBytes("\(pfx).su_bits"), rows: 1, dim: n)
         let svRaw = MajoranaBitCodec.unpackSigns(try file.readBytes("\(pfx).sv_bits"), rows: 1, dim: m)
         let ws = try file.readFloats("\(pfx).wscale")[0]
@@ -379,12 +400,16 @@ public final class MajoranaAttnLinear {
         var outSc = svRaw.map { Float(Float16($0 * ws)) }
 
         if spec.has_rc == true {
-            let rLo = try file.readFloats("\(pfx).r_lo")[0]
-            let rHi = try file.readFloats("\(pfx).r_hi")[0]
-            let rQ = MajoranaBitCodec.dequantU8(try file.readBytes("\(pfx).r_u8"), lo: rLo, hi: rHi)
-            let cLo = try file.readFloats("\(pfx).c_lo")[0]
-            let cHi = try file.readFloats("\(pfx).c_hi")[0]
-            let cQ = MajoranaBitCodec.dequantU8(try file.readBytes("\(pfx).c_u8"), lo: cLo, hi: cHi)
+            let rQ = MajoranaBitCodec.dequantU8(
+                try file.readBytes("\(pfx).r_u8"),
+                lo: try file.readFloats("\(pfx).r_lo")[0],
+                hi: try file.readFloats("\(pfx).r_hi")[0]
+            )
+            let cQ = MajoranaBitCodec.dequantU8(
+                try file.readBytes("\(pfx).c_u8"),
+                lo: try file.readFloats("\(pfx).c_lo")[0],
+                hi: try file.readFloats("\(pfx).c_hi")[0]
+            )
             for j in 0 ..< n { inSc[j] *= cQ[j >> 4] }
             for i in 0 ..< m { outSc[i] *= rQ[i] }
         }
@@ -392,33 +417,20 @@ public final class MajoranaAttnLinear {
         let trellisU16 = try file.readUInt16s("\(pfx).trellis")
         let trellis = MLXArray(trellisU16, [trellisU16.count])
         let wg = try file.readMLXArray("\(pfx).wave_gamma")
-        let gmap = MajoranaKernels.waveMapU16(rb: rb, cb: cb)
+        let gmap = MajoranaKernels.waveMapU16(rb: m / 16, cb: n / 16)
+        return (trellis, wg, gmap, inSc, outSc)
+    }
 
-        switch mode {
-        case .purePacked:
-            let inArr = MLXArray(inSc.map(Float16.init), [n])
-            let outArr = MLXArray(outSc.map(Float16.init), [m])
-            let desc = MLXArray([UInt32(0), UInt32(0), UInt32(64), UInt32(1 | (4 << 4) | (3 << 12))])
-            eval(trellis, wg, inArr, outArr, desc)
-            self.storage = .packed(
-                trellis: trellis, wg: wg, gmap: gmap, desc: desc,
-                inSc: inArr, outSc: outArr, rotIn: spec.rot_in, rotOut: spec.rot_out, waveStride: wg.dim(1)
-            )
-        case .hybridQ8:
-            // GPU-decode v1_400 matrix in ~1 ms, apply rot_in/rot_out + inSc/outSc, quantize to lossless MLX q8!
-            let hatR = MajoranaKernels.dequantV1400HatR(
-                trellis: trellis, waveGamma: wg, gmap: gmap, v1STFull: codebooks.v1STFull, rb: rb, cb: cb
-            )
-            let inArr = MLXArray(inSc, [1, n])
-            let outArr = MLXArray(outSc, [m, 1])
-            let h1 = MajoranaKernels.rotBlock(hatR, block: spec.rot_in) * inArr
-            let h2 = MajoranaKernels.rotBlock(h1.T, block: spec.rot_out).T * outArr
-            let wF16 = h2.asType(.float16)
-            let (wq, scales, biases) = quantized(wF16, groupSize: 64, bits: 8)
-            eval(wq, scales)
-            if let biases { eval(biases) }
-            self.storage = .quantized8(wq: wq, scales: scales, biases: biases)
-        }
+    static func loadDequantizedWeight(
+        file: SafetensorsFile, spec: EntrySpec, codebooks: MajoranaCodebooks
+    ) throws -> MLXArray {
+        let c = try loadPackedComponents(file: file, spec: spec)
+        let hatR = MajoranaKernels.dequantV1400HatR(
+            trellis: c.trellis, waveGamma: c.wg, gmap: c.gmap,
+            v1STFull: codebooks.v1STFull, rb: spec.m / 16, cb: spec.n / 16
+        )
+        let h1 = MajoranaKernels.rotBlock(hatR, block: spec.rot_in) * MLXArray(c.inSc, [1, spec.n])
+        return MajoranaKernels.rotBlock(h1.T, block: spec.rot_out).T * MLXArray(c.outSc, [spec.m, 1])
     }
 
     public func callAsFunction(_ x: MLXArray, codebooks: MajoranaCodebooks) -> MLXArray {
@@ -539,11 +551,7 @@ public final class MajoranaExpertBank {
                             pcfg: pcfg
                         )
                     } else {
-                        let off = totalSlabU16 + UInt64(i) * perExpU16
-                        descArr[e * 4 + 0] = UInt32(off & 0xFFFF_FFFF)
-                        descArr[e * 4 + 1] = UInt32((off >> 32) & 0xFFFF_FFFF)
-                        descArr[e * 4 + 2] = UInt32(wpt)
-                        descArr[e * 4 + 3] = pcfg
+                        Self.writeDesc(&descArr, slot: e, offset: totalSlabU16 + UInt64(i) * perExpU16, wpt: UInt32(wpt), pcfg: pcfg)
                     }
                 }
                 if coldFlashSplit {
@@ -620,18 +628,12 @@ public final class MajoranaExpertBank {
             xIn = repeated(x, count: nSlots / x.dim(0), axis: 0)
         }
 
-        let xRot: MLXArray
-        if rotIn == 384 || rotIn == 768 {
-            xRot = MajoranaKernels.fwht12Scale(x: xIn, scaleBank: su, expertIds: expertIds, block: rotIn, preScale: true)
-        } else {
-            xRot = MajoranaKernels.rotBlock(xIn.asType(.float32) * su.take(expertIds, axis: 0).asType(.float32), block: rotIn)
-        }
+        let xRot = Self.scaledRot(x: xIn, scaleBank: su, expertIds: expertIds, block: rotIn, preScale: true)
 
-        let z: MLXArray
+        let (slab, wg, descArr, ids): (MLXArray, MLXArray, MLXArray, MLXArray)
         if isColdFlashSplit, let coldFile {
             let idsHost = expertIds.asArray(UInt32.self)
-            var totalU16 = 0
-            for rawID in idsHost { totalU16 += coldSlots[Int(rawID)].u16Count }
+            let totalU16 = idsHost.reduce(0) { $0 + coldSlots[Int($1)].u16Count }
             var ephemSlab = [UInt16](unsafeUninitializedCapacity: max(totalU16, 1)) { buf, initCount in
                 coldFile.data.withUnsafeBytes { raw in
                     guard let base = raw.baseAddress else { initCount = 0; return }
@@ -651,35 +653,24 @@ public final class MajoranaExpertBank {
             var offsetU16: UInt64 = 0
             for (s, rawID) in idsHost.enumerated() {
                 let meta = coldSlots[Int(rawID)]
-                localDesc[s * 4 + 0] = UInt32(offsetU16 & 0xFFFF_FFFF)
-                localDesc[s * 4 + 1] = UInt32((offsetU16 >> 32) & 0xFFFF_FFFF)
-                localDesc[s * 4 + 2] = meta.wpt
-                localDesc[s * 4 + 3] = meta.pcfg
+                Self.writeDesc(&localDesc, slot: s, offset: offsetU16, wpt: meta.wpt, pcfg: meta.pcfg)
                 offsetU16 += UInt64(meta.u16Count)
             }
-            let localIds = MLXArray(Array(0 ..< UInt32(nSlots)))
-            let localWG = waveGamma.take(expertIds, axis: 0)
-            let ephemArr = MLXArray(ephemSlab, [ephemSlab.count])
+            slab = MLXArray(ephemSlab, [ephemSlab.count])
             ephemSlab.removeAll()
-            z = MajoranaKernels.trellisMatvec(
-                xRot: xRot, trellisSlab: ephemArr, waveGamma: localWG, gmap: gmap,
-                v4Luts: codebooks.v4Luts, v1TFull: codebooks.v1ETFull, desc: MLXArray(localDesc, [localDesc.count]),
-                expertIds: localIds, rb: m / 16, cb: n / 16, nSlots: nSlots, waveStride: waveStride, xDiv: 1
-            )
+            wg = waveGamma.take(expertIds, axis: 0)
+            descArr = MLXArray(localDesc, [localDesc.count])
+            ids = MLXArray(Array(0 ..< UInt32(nSlots)))
         } else {
-            z = MajoranaKernels.trellisMatvec(
-                xRot: xRot, trellisSlab: trellisSlab!, waveGamma: waveGamma, gmap: gmap,
-                v4Luts: codebooks.v4Luts, v1TFull: codebooks.v1ETFull, desc: desc!, expertIds: expertIds,
-                rb: m / 16, cb: n / 16, nSlots: nSlots, waveStride: waveStride, xDiv: 1
-            )
+            (slab, wg, descArr, ids) = (trellisSlab!, waveGamma, desc!, expertIds)
         }
+        let z = MajoranaKernels.trellisMatvec(
+            xRot: xRot, trellisSlab: slab, waveGamma: wg, gmap: gmap,
+            v4Luts: codebooks.v4Luts, v1TFull: codebooks.v1ETFull, desc: descArr, expertIds: ids,
+            rb: m / 16, cb: n / 16, nSlots: nSlots, waveStride: waveStride, xDiv: 1
+        )
 
-        var y: MLXArray
-        if rotOut == 384 || rotOut == 768 {
-            y = MajoranaKernels.fwht12Scale(x: z, scaleBank: svWs, expertIds: expertIds, block: rotOut, preScale: false)
-        } else {
-            y = MajoranaKernels.rotBlock(z, block: rotOut) * svWs.take(expertIds, axis: 0).asType(.float32)
-        }
+        var y = Self.scaledRot(x: z, scaleBank: svWs, expertIds: expertIds, block: rotOut, preScale: false)
 
         if !fp4Weights.isEmpty {
             let xF16 = xIn.asType(.float16)
@@ -690,6 +681,29 @@ public final class MajoranaExpertBank {
             }
         }
         return y
+    }
+
+    private static func writeDesc(_ arr: inout [UInt32], slot: Int, offset: UInt64, wpt: UInt32, pcfg: UInt32) {
+        let base = slot * 4
+        arr[base] = UInt32(offset & 0xFFFF_FFFF)
+        arr[base + 1] = UInt32((offset >> 32) & 0xFFFF_FFFF)
+        arr[base + 2] = wpt
+        arr[base + 3] = pcfg
+    }
+
+    private static func scaledRot(
+        x: MLXArray, scaleBank: MLXArray, expertIds: MLXArray, block: Int, preScale: Bool
+    ) -> MLXArray {
+        if block == 384 || block == 768 {
+            return MajoranaKernels.fwht12Scale(
+                x: x, scaleBank: scaleBank, expertIds: expertIds, block: block, preScale: preScale
+            )
+        }
+        let scale = scaleBank.take(expertIds, axis: 0).asType(.float32)
+        if preScale {
+            return MajoranaKernels.rotBlock(x.asType(.float32) * scale, block: block)
+        }
+        return MajoranaKernels.rotBlock(x, block: block) * scale
     }
 }
 
@@ -912,9 +926,7 @@ public final class MajoranaLayer {
         let fh = try SafetensorsFile(url: lp)
         let groups = try fh.decodeMetadataJSON([MajoranaExpertBank.GroupSpec].self, key: "groups")
         let rotBlocks = try fh.decodeMetadataJSON([String: [Int]].self, key: "rot_blocks")
-        let fp4List: [MajoranaExpertBank.FP4Spec] = fh.metadata["fp4"].flatMap {
-            try? JSONDecoder().decode([MajoranaExpertBank.FP4Spec].self, from: Data($0.utf8))
-        } ?? []
+        let fp4List = (try? fh.decodeMetadataJSON([MajoranaExpertBank.FP4Spec].self, key: "fp4")) ?? []
 
         let gRot = rotBlocks["gate"]!
         let dRot = rotBlocks["down"]!
@@ -939,37 +951,34 @@ public final class MajoranaLayer {
     }
 
     private func shortConv(_ x: MLXArray, w: MLXArray, cache: MajoranaCache, slot: Int, idx: Int) -> MLXArray {
-        let K = w.dim(0)
-        let xf = x.asType(.float32)
+        let K = w.dim(0), xf = x.asType(.float32), T = xf.dim(1)
         let ctx = cache.updateConv(slot: slot, idx: idx, x: xf, kernelSize: K)
-        let T = xf.dim(1)
         if K == 4 && T == 1 {
             return MajoranaOps.shortConv1(ctx, w: w, xf: xf, invS: invSqrt5Arr)
         }
         let invS = Float(1.0 / Double(K + 1).squareRoot())
-        let c0 = ctx[0..., 0 ..< T, 0...] * w[0 ..< 1, 0...].expandedDimensions(axis: 0)
-        let c1 = ctx[0..., 1 ..< (T + 1), 0...] * w[1 ..< 2, 0...].expandedDimensions(axis: 0)
-        let c2 = ctx[0..., 2 ..< (T + 2), 0...] * w[2 ..< 3, 0...].expandedDimensions(axis: 0)
-        let c3 = ctx[0..., 3 ..< (T + 3), 0...] * w[3 ..< 4, 0...].expandedDimensions(axis: 0)
-        return (c0 + c1 + c2 + c3 + xf) * invS
+        var sum = xf
+        for k in 0 ..< K {
+            sum = sum + ctx[0..., k ..< (T + k), 0...] * w[k ..< (k + 1), 0...].expandedDimensions(axis: 0)
+        }
+        return sum * invS
     }
 
     private func dynShortConv(
         _ x: MLXArray, dynIn: MLXArray, st: MLXArray, prT: MLXArray, nH: Int,
         cache: MajoranaCache, slot: Int, idx: Int
     ) -> MLXArray {
-        let B = x.dim(0), T = x.dim(1), C = x.dim(2)
-        let K = st.dim(4), hD = C / nH
+        let B = x.dim(0), T = x.dim(1), C = x.dim(2), K = st.dim(4), hD = C / nH
         let xf = x.asType(.float32)
         let ctx = cache.updateConv(slot: slot, idx: idx, x: xf, kernelSize: K)
         let invS = Float(1.0 / Double(2 * K + 1).squareRoot())
-        let dyn = matmul(dynIn.asType(.float32), prT).reshaped(B, T, nH, 1, K)
-        let w = st + dyn
-        let c0 = ctx[0..., 3 ..< (T + 3), 0...].reshaped(B, T, nH, hD) * w[0..., 0..., 0..., 0..., 0]
-        let c1 = ctx[0..., 2 ..< (T + 2), 0...].reshaped(B, T, nH, hD) * w[0..., 0..., 0..., 0..., 1]
-        let c2 = ctx[0..., 1 ..< (T + 1), 0...].reshaped(B, T, nH, hD) * w[0..., 0..., 0..., 0..., 2]
-        let c3 = ctx[0..., 0 ..< T, 0...].reshaped(B, T, nH, hD) * w[0..., 0..., 0..., 0..., 3]
-        return ((c0 + c1 + c2 + c3).reshaped(B, T, C) + xf) * invS
+        let w = st + matmul(dynIn.asType(.float32), prT).reshaped(B, T, nH, 1, K)
+        var acc = ctx[0..., (K - 1) ..< (T + K - 1), 0...].reshaped(B, T, nH, hD) * w[0..., 0..., 0..., 0..., 0]
+        for k in 1 ..< K {
+            let off = K - 1 - k
+            acc = acc + ctx[0..., off ..< (T + off), 0...].reshaped(B, T, nH, hD) * w[0..., 0..., 0..., 0..., k]
+        }
+        return (acc.reshaped(B, T, C) + xf) * invS
     }
 
     public final class StepProfile {
@@ -989,13 +998,16 @@ public final class MajoranaLayer {
         let resIn = h
         let tA0 = profile != nil ? CFAbsoluteTimeGetCurrent() : 0
 
+        let applyGate: (MLXArray, MLXArray, (MLXArray, MLXArray, MLXArray)) -> MLXArray = { x, m, c in
+            MajoranaOps.messageGate(x, msg: m, downWT: c.0, forgetWT: c.1, gainWT: c.2)
+        }
         let qIn, kIn, vIn: MLXArray
         if isSliding {
             let x0 = attnInQ.map { MajoranaOps.blockAttnRes(query: $0, blockStates: blockStates, partial: h)[0] } ?? h
             if let msgs, let qc = qCtrl, let kc = kCtrl, let vc = vCtrl {
-                qIn = MajoranaOps.rmsNorm(MajoranaOps.messageGate(x0, msg: msgs[0], downWT: qc.0, forgetWT: qc.1, gainWT: qc.2), weight: inLn!)
-                kIn = MajoranaOps.rmsNorm(MajoranaOps.messageGate(x0, msg: msgs[1], downWT: kc.0, forgetWT: kc.1, gainWT: kc.2), weight: inLn!)
-                vIn = MajoranaOps.rmsNorm(MajoranaOps.messageGate(x0, msg: msgs[2], downWT: vc.0, forgetWT: vc.1, gainWT: vc.2), weight: inLn!)
+                qIn = MajoranaOps.rmsNorm(applyGate(x0, msgs[0], qc), weight: inLn!)
+                kIn = MajoranaOps.rmsNorm(applyGate(x0, msgs[1], kc), weight: inLn!)
+                vIn = MajoranaOps.rmsNorm(applyGate(x0, msgs[2], vc), weight: inLn!)
             } else {
                 let normed = MajoranaOps.rmsNorm(x0, weight: inLn!)
                 qIn = normed; kIn = normed; vIn = normed
@@ -1004,9 +1016,9 @@ public final class MajoranaLayer {
             let trio = MajoranaOps.blockAttnRes(query: attnInQ!, blockStates: blockStates, partial: h)
             var qH = trio[0], kH = trio[1], vH = trio[2]
             if let msgs, let qc = qCtrl, let kc = kCtrl, let vc = vCtrl {
-                qH = MajoranaOps.messageGate(qH, msg: msgs[0], downWT: qc.0, forgetWT: qc.1, gainWT: qc.2)
-                kH = MajoranaOps.messageGate(kH, msg: msgs[1], downWT: kc.0, forgetWT: kc.1, gainWT: kc.2)
-                vH = MajoranaOps.messageGate(vH, msg: msgs[2], downWT: vc.0, forgetWT: vc.1, gainWT: vc.2)
+                qH = applyGate(qH, msgs[0], qc)
+                kH = applyGate(kH, msgs[1], kc)
+                vH = applyGate(vH, msgs[2], vc)
             }
             qIn = MajoranaOps.rmsNorm(qH, weight: qInLn!)
             kIn = MajoranaOps.rmsNorm(kH, weight: kInLn!)
@@ -1058,28 +1070,29 @@ public final class MajoranaLayer {
         let kg = kAll.asType(.float32).expandedDimensions(axis: 2)
         let vg = vAll.asType(.float32).expandedDimensions(axis: 2)
         let sinks = matmul(qIn, sinkWT).transposed(0, 2, 1).expandedDimensions(axis: -1)
-        var scores: MLXArray
+        let posBias: MLXArray
+        var allowedMask: MLXArray? = nil
         if T == 1 {
             // Exact T==1 fast path: relDist = [kvLen-1, ..., 0], allowed is identically all-true!
-            let posBias: MLXArray
             if kvLen <= cfg.relExtent {
                 posBias = relLogits[0..., 0..., 0..., 0 ..< kvLen][0..., 0..., 0..., .stride(by: -1)]
             } else {
                 let pad = MLXArray.zeros([B, nQ, 1, kvLen - cfg.relExtent], dtype: .float32)
                 posBias = concatenated([pad, relLogits[0..., 0..., 0..., .stride(by: -1)]], axis: -1)
             }
-            scores = matmul(qg, kg.transposed(0, 1, 2, 4, 3)) * Float(1.0 / Double(D).squareRoot()) + posBias.reshaped(B, nKV, nRep, 1, kvLen)
         } else {
-            let qPos = posIds[0]
             let kvEnd = cache.seqLen + T
             let kvPos = MLXArray(Int32(kvEnd - kvLen) ..< Int32(kvEnd))
-            let relDist = qPos.expandedDimensions(axis: 1) - kvPos.expandedDimensions(axis: 0)
+            let relDist = posIds[0].expandedDimensions(axis: 1) - kvPos.expandedDimensions(axis: 0)
             let validRel = (relDist .>= 0) .&& (relDist .< Int32(cfg.relExtent))
             let gIdx = broadcast(clip(relDist, min: 0, max: cfg.relExtent - 1).reshaped(1, 1, T, kvLen), to: [B, nQ, T, kvLen])
-            let posBias = which(validRel.reshaped(1, 1, T, kvLen), takeAlong(relLogits, gIdx, axis: -1), MLXArray(Float(0.0)))
-            let allowed = isSliding ? ((relDist .>= 0) .&& (relDist .< Int32(cfg.slidingWindowSize))) : (relDist .>= 0)
-            scores = matmul(qg, kg.transposed(0, 1, 2, 4, 3)) * Float(1.0 / Double(D).squareRoot()) + posBias.reshaped(B, nKV, nRep, T, kvLen)
-            scores = which(allowed.reshaped(1, 1, 1, T, kvLen), scores, MLXArray(Float(-1e9)))
+            posBias = which(validRel.reshaped(1, 1, T, kvLen), takeAlong(relLogits, gIdx, axis: -1), MLXArray(Float(0.0)))
+            allowedMask = isSliding ? ((relDist .>= 0) .&& (relDist .< Int32(cfg.slidingWindowSize))) : (relDist .>= 0)
+        }
+        var scores = matmul(qg, kg.transposed(0, 1, 2, 4, 3)) * Float(1.0 / Double(D).squareRoot())
+            + posBias.reshaped(B, nKV, nRep, T, kvLen)
+        if let allowedMask {
+            scores = which(allowedMask.reshaped(1, 1, 1, T, kvLen), scores, MLXArray(Float(-1e9)))
         }
         let probs = softmax(concatenated([scores, sinks.reshaped(B, nKV, nRep, T, 1)], axis: -1), axis: -1)[0..., 0..., 0..., 0..., ..<kvLen]
         var attnOut = matmul(probs, vg).reshaped(B, nQ, T, D).transposed(0, 2, 1, 3).reshaped(B, T, nQ * D)
@@ -1202,22 +1215,9 @@ public final class MajoranaModel {
         let spineTrellisSpecs = try spineFile.decodeMetadataJSON([MajoranaAttnLinear.EntrySpec].self, key: "trellis")
         var spineTrellis: [String: MLXArray] = [:]
         for spec in spineTrellisSpecs {
-            let pfx = spec.pfx
-            let rb = spec.m / 16, cb = spec.n / 16
-            let trellisU16 = try spineFile.readUInt16s("\(pfx).trellis")
-            let trellis = MLXArray(trellisU16, [trellisU16.count])
-            let wg = try spineFile.readMLXArray("\(pfx).wave_gamma")
-            let gmap = MajoranaKernels.waveMapU16(rb: rb, cb: cb)
-            let hatR = MajoranaKernels.dequantV1400HatR(
-                trellis: trellis, waveGamma: wg, gmap: gmap, v1STFull: codebooks.v1STFull, rb: rb, cb: cb
+            spineTrellis[spec.key] = try MajoranaAttnLinear.loadDequantizedWeight(
+                file: spineFile, spec: spec, codebooks: codebooks
             )
-            let su = MajoranaBitCodec.unpackSigns(try spineFile.readBytes("\(pfx).su_bits"), rows: 1, dim: spec.n).map { Float(Float16($0)) }
-            let sv = MajoranaBitCodec.unpackSigns(try spineFile.readBytes("\(pfx).sv_bits"), rows: 1, dim: spec.m)
-            let ws = try spineFile.readFloats("\(pfx).wscale")[0]
-            let outSc = sv.map { Float(Float16($0 * ws)) }
-            let h1 = MajoranaKernels.rotBlock(hatR, block: spec.rot_in) * MLXArray(su, [1, spec.n])
-            let w = MajoranaKernels.rotBlock(h1.T, block: spec.rot_out).T * MLXArray(outSc, [spec.m, 1])
-            spineTrellis[spec.key] = w
         }
         eval(Array(spineMXFP8.values) + Array(spineTrellis.values))
 
@@ -1277,22 +1277,22 @@ public final class MajoranaModel {
         let lStart = cfg.loopConfig.coreStart, lEnd = cfg.loopConfig.coreEnd
         let nLoop = lEnd - lStart
 
-        for i in 0 ..< lStart {
+        func runLayer(_ i: Int, slot: Int, msgs: [MLXArray]? = nil) {
             let L = layers[i]
-            let nextH = L(h, blockStates: blockStates, posIds: posIds, cache: cache, slot: i, codebooks: codebooks, profile: profile)
+            let nextH = L(
+                h, blockStates: blockStates, posIds: posIds,
+                cache: cache, slot: slot, codebooks: codebooks, msgs: msgs, profile: profile
+            )
             if L.isBoundary { blockStates.append(h.asType(.float32)) }
             h = nextH
         }
+
+        for i in 0 ..< lStart { runLayer(i, slot: i) }
         let preH = h
         let preBlocks = blockStates
         let numPre = preBlocks.count
 
-        for i in lStart ..< lEnd {
-            let L = layers[i]
-            let nextH = L(h, blockStates: blockStates, posIds: posIds, cache: cache, slot: i, codebooks: codebooks, profile: profile)
-            if L.isBoundary { blockStates.append(h.asType(.float32)) }
-            h = nextH
-        }
+        for i in lStart ..< lEnd { runLayer(i, slot: i) }
 
         for pIdx in 1 ..< cfg.loopConfig.numPasses {
             let prevBlocks = Array(blockStates.dropFirst(numPre + 1))
@@ -1301,26 +1301,20 @@ public final class MajoranaModel {
             blockStates = preBlocks
             let cacheOff = cfg.numHiddenLayers + (pIdx - 1) * nLoop - lStart
             for (li, i) in (lStart ..< lEnd).enumerated() {
-                let L = layers[i]
                 let qMsg = crossQ[(2 * li) ..< (2 * li + 1)]
                 let mMsg = crossQ[(2 * li + 1) ..< (2 * li + 2)]
                 let kMsg = crossKVQ[(2 * li) ..< (2 * li + 1)]
                 let vMsg = crossKVQ[(2 * li + 1) ..< (2 * li + 2)]
                 let msgs = MajoranaOps.blockAttnRes(
-                    query: concatenated([qMsg, kMsg, vMsg, mMsg], axis: 0), blockStates: prevBlocks, partial: prevH
+                    query: concatenated([qMsg, kMsg, vMsg, mMsg], axis: 0),
+                    blockStates: prevBlocks,
+                    partial: prevH
                 )
-                let nextH = L(h, blockStates: blockStates, posIds: posIds, cache: cache, slot: i + cacheOff, codebooks: codebooks, msgs: msgs, profile: profile)
-                if L.isBoundary { blockStates.append(h.asType(.float32)) }
-                h = nextH
+                runLayer(i, slot: i + cacheOff, msgs: msgs)
             }
         }
 
-        for i in lEnd ..< cfg.numHiddenLayers {
-            let L = layers[i]
-            let nextH = L(h, blockStates: blockStates, posIds: posIds, cache: cache, slot: i, codebooks: codebooks, profile: profile)
-            if L.isBoundary { blockStates.append(h.asType(.float32)) }
-            h = nextH
-        }
+        for i in lEnd ..< cfg.numHiddenLayers { runLayer(i, slot: i) }
 
         h = MajoranaOps.blockAttnRes(query: finalInQ, blockStates: blockStates, partial: h)[0]
         h = MajoranaOps.rmsNorm(h, weight: finalNormW, eps: cfg.rmsNormEps)

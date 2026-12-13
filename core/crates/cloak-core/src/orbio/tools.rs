@@ -15,8 +15,8 @@ use super::{
     OrbioToolCallResult, OrbioToolSpec, ReservationDropGuard, authorize_orbio_spend,
     broker::OrbioNetworkBroker, extract_upstream_error, format_micro_usd_credit,
     oauth::OrbioOAuthManager, parse_credit_to_micro_usd, parse_json_items,
-    parse_object_args_and_max_cost, post_orbio_tool_json, settle_tool_cost, validate_tool_name,
-    worker_get_bytes,
+    parse_object_args_and_max_cost, post_orbio_tool_json, require_private_cloud,
+    resolve_orbio_max_cost, settle_tool_cost, validate_tool_name, worker_get_bytes,
 };
 use crate::{
     security_profile::SecurityProfile,
@@ -121,16 +121,10 @@ pub async fn call_tool_with_sink(
     spend_policy: &SpendPolicy,
     spend_sink: &dyn OrbioSpendSink,
 ) -> Result<OrbioToolCallResult, OrbioError> {
-    if profile != SecurityProfile::PrivateCloud {
-        return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Tools")));
-    }
+    require_private_cloud(profile, "Orbio Tools")?;
     let tool_name = validate_tool_name(&req.tool_name, "Orbio tool")?;
     let requires_publish = is_publish_tool(tool_name);
-    let required_scope = if requires_social_oauth_scope(tool_name) {
-        ORBIO_SCOPE_SOCIAL
-    } else {
-        ORBIO_SCOPE_TOOLS
-    };
+    let required_scope = if requires_social_oauth_scope(tool_name) { ORBIO_SCOPE_SOCIAL } else { ORBIO_SCOPE_TOOLS };
     if !oauth.has_scope(required_scope) {
         return Err(OrbioError::ScopeRequired(required_scope.into()));
     }
@@ -150,12 +144,7 @@ pub async fn call_tool_with_sink(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("orbio-tool-{operation_id}"));
-    let max_micro_usd = match (req.max_cost_micro_usd, body_max_micro_usd) {
-        (Some(r), Some(b)) => r.max(b),
-        (Some(r), None) => r,
-        (None, Some(b)) => b,
-        (None, None) => 50_000,
-    };
+    let max_micro_usd = resolve_orbio_max_cost(req.max_cost_micro_usd, body_max_micro_usd, 50_000);
 
     let reservation_id = authorize_orbio_spend(
         spend_sink,

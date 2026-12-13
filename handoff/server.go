@@ -96,6 +96,14 @@ func decode(w http.ResponseWriter, r *http.Request, to any) bool {
 	return true
 }
 
+func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (*T, bool) {
+	var v T
+	if !decode(w, r, &v) {
+		return nil, false
+	}
+	return &v, true
+}
+
 func reply(w http.ResponseWriter, code int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -378,11 +386,11 @@ func (s *server) control(c command) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		lan := strings.TrimRight(c.LAN, "/")
+		lan := trimSlash(c.LAN)
 		if s.tlsSPKIPin != "" && strings.HasPrefix(lan, "http://") {
 			lan = "https://" + strings.TrimPrefix(lan, "http://")
 		}
-		ts := strings.TrimRight(c.Server, "/")
+		ts := trimSlash(c.Server)
 		if ts != "" && ts != db.TailscaleOrigin {
 			db.TailscaleOrigin = ts
 			if err := s.store.save(db); err != nil {
@@ -467,7 +475,7 @@ func (s *server) control(c command) (any, error) {
 		if c.Server != "" && !validTailscaleOrigin(c.Server) {
 			return nil, errors.New("enter the desktop’s HTTPS Tailscale address")
 		}
-		db.TailscaleOrigin = strings.TrimRight(c.Server, "/")
+		db.TailscaleOrigin = trimSlash(c.Server)
 	case "mesh-lock":
 		s.meshLocked = true
 		s.cancelActiveStreamsLocked()

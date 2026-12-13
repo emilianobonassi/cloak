@@ -10,9 +10,9 @@ use alloy::primitives::{Address, B256, U256, keccak256};
 use cloak_lean_interop::{
     daisugi_rlp::{
         DaisugiFrame, DaisugiFrameSignature, DaisugiFrameTx, DaisugiMempoolWrapper,
-        DaisugiWrapperContent, FRAME_MODE_DEFAULT, FRAME_MODE_SENDER, FRAME_MODE_VERIFY,
+        FRAME_MODE_DEFAULT, FRAME_MODE_SENDER, FRAME_MODE_VERIFY,
     },
-    envelope::DependencyTriple,
+    hex0x,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -206,18 +206,13 @@ impl FramesAccountAdapter {
         &mut self,
         req: &PrepareFramesRequest,
     ) -> Result<PreparedFramesPlan, Failure> {
-        validate_op_id(&req.op_id)?;
-        AccountCapabilityRegistry::validate_frames_activation(
+        validate_plan_inputs(
+            &req.op_id,
             self.chain_id,
             self.frames_profile,
             self.signer.scheme(),
+            &req.calls,
         )?;
-        if req.calls.is_empty() {
-            return Err(Failure::invalid_request(
-                "Frames intent must include at least one sender call.",
-                "frames empty_calls",
-            ));
-        }
 
         let routing_hex = self.signer.routing_address().to_checksum(None);
         let code_hex = self
@@ -563,45 +558,43 @@ impl FramesAccountAdapter {
     /// Unified Daisugi `devnet-0` (`Nethermind af50ed19`) EIP-8141 + EIP-8250 `nonce_keys` +
     /// EIP-8288 `MempoolWrapper` builder & brokered submitter (`eth_sendProofWrapper`).
     pub async fn submit_daisugi_proof_wrapper(
-        &mut self, plan: &PreparedFramesPlan, auth: &OwnerFramesAuthorization, nonce_keys: Vec<[u8; 32]>,
+        &mut self,
+        plan: &PreparedFramesPlan,
+        auth: &OwnerFramesAuthorization,
+        nonce_keys: Vec<[u8; 32]>,
     ) -> Result<SubmittedFramesTx, Failure> {
-        let total_gas: u128 = plan.unsigned_tx.frames.iter().map(|f| u128::from(f.limits.execution).saturating_add(u128::from(f.limits.state))).sum();
-        let computed_total_fee = total_gas.saturating_mul(plan.max_fee_per_gas_wei);
-        let (recomputed_intent, _) = self.prepare_daisugi_fee_and_reserve(plan, auth, &nonce_keys, computed_total_fee, true, "Daisugi proof wrapper")?;
+        let computed_total_fee =
+            total_frame_gas(&plan.unsigned_tx.frames).saturating_mul(plan.max_fee_per_gas_wei);
+        let (recomputed_intent, _) = self.prepare_daisugi_fee_and_reserve(
+            plan, auth, &nonce_keys, computed_total_fee, true, "Daisugi proof wrapper",
+        )?;
         let sender_arr: [u8; 20] = *self.signer.routing_address().as_ref();
         let pk_bytes = self.signer.public_key().0;
         let (exec_frames, _) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, false);
-        let frame_dep_triple = DependencyTriple { scheme: 0x10, data_hash: [0u8; 32], verification_key_hash: pk_bytes };
         let mut all_frames = Vec::with_capacity(exec_frames.len() + 1);
-        all_frames.push(DaisugiFrame::dep_verify(std::slice::from_ref(&frame_dep_triple)));
+        all_frames.push(DaisugiFrame::dep_verify_lean_sphincs(pk_bytes));
         all_frames.extend(exec_frames);
         let daisugi_tx = DaisugiFrameTx {
-            chain_id: plan.chain_id, nonce_keys: Some(nonce_keys), nonce: plan.nonce, sender: sender_arr, frames: all_frames,
-            signatures: Vec::new(), max_fee_per_gas: plan.max_fee_per_gas_wei, max_priority_fee_per_gas: plan.max_priority_fee_per_gas_wei, blob_versioned_hashes: Vec::new(),
+            chain_id: plan.chain_id, nonce_keys: Some(nonce_keys), nonce: plan.nonce,
+            sender: sender_arr, frames: all_frames, signatures: Vec::new(),
+            max_fee_per_gas: plan.max_fee_per_gas_wei,
+            max_priority_fee_per_gas: plan.max_priority_fee_per_gas_wei,
+            blob_versioned_hashes: Vec::new(),
         };
         let daisugi_sig_hash = daisugi_tx.compute_sig_hash();
         let tagged = self.sign_and_verify_or_abort(&plan.op_id, &daisugi_sig_hash)?;
-        let mut direct_witness = Vec::with_capacity(32 + tagged.signature_bytes.len());
-        direct_witness.extend_from_slice(&pk_bytes);
-        direct_witness.extend_from_slice(&tagged.signature_bytes);
-        let inner_tx_hash = format!("0x{}", hex::encode(daisugi_tx.tx_hash()));
-        let wrapper = DaisugiMempoolWrapper {
-            transactions: vec![daisugi_tx],
-            deps: vec![DependencyTriple { scheme: 0x10, data_hash: daisugi_sig_hash, verification_key_hash: pk_bytes }],
-            content: DaisugiWrapperContent::DirectWitnesses(vec![direct_witness]),
-        };
-        let wrapper_rlp = self.abort_on_err(&plan.op_id, wrapper.encode_rlp().map_err(|_| Failure::internal("daisugi mempool wrapper encode")))?;
-
+        let inner_tx_hash = hex0x(daisugi_tx.tx_hash());
+        let wrapper = DaisugiMempoolWrapper::single_direct_witness(
+            daisugi_tx, daisugi_sig_hash, pk_bytes, &tagged.signature_bytes,
+        );
+        let wrapper_rlp = self.abort_on_err(
+            &plan.op_id,
+            wrapper.encode_rlp().map_err(|_| Failure::internal("daisugi mempool wrapper encode")),
+        )?;
         self.broadcast_and_record(
-            plan,
-            &recomputed_intent,
-            "wrap",
-            "eth_sendProofWrapper",
-            format!("0x{}", hex::encode(&wrapper_rlp)),
-            format!("{:#x}", keccak256(&wrapper_rlp)),
-            Some(&inner_tx_hash),
-            format!("0x{}", hex::encode(daisugi_sig_hash)),
-            tagged.signature_bytes.len(),
+            plan, &recomputed_intent, "wrap", "eth_sendProofWrapper",
+            hex0x(&wrapper_rlp), format!("{:#x}", keccak256(&wrapper_rlp)),
+            Some(&inner_tx_hash), hex0x(daisugi_sig_hash), tagged.signature_bytes.len(),
         )
         .await
     }
@@ -773,18 +766,13 @@ pub struct PqFramesPlanPreviewRequest {
 pub fn build_dev_plan_preview(
     req: &PqFramesPlanPreviewRequest,
 ) -> Result<PreparedFramesPlan, Failure> {
-    validate_op_id(&req.op_id)?;
-    AccountCapabilityRegistry::validate_frames_activation(
+    validate_plan_inputs(
+        &req.op_id,
         req.chain_id,
         req.frames_profile,
         SignatureScheme::pinned_lean_sphincs(),
+        &req.calls,
     )?;
-    if req.calls.is_empty() {
-        return Err(Failure::invalid_request(
-            "Frames preview must include at least one sender call.",
-            "frames empty_calls",
-        ));
-    }
     let pk = PqPublicKey32(decode_hex_32(&req.authorized_pq_pubkey_hex)?);
     let verifier: Address = DAISUGI_NATIVE_VERIFIER.parse().expect("pinned verifier address");
     let factory: Address = DAISUGI_NATIVE_FACTORY.parse().expect("pinned factory address");
@@ -922,11 +910,7 @@ fn build_frames_plan(
         );
     }
 
-    let total_gas: u128 = frames
-        .iter()
-        .map(|f| u128::from(f.limits.execution).saturating_add(u128::from(f.limits.state)))
-        .sum();
-    let estimated_fee_ceiling_wei = total_gas.saturating_mul(max_fee_per_gas);
+    let estimated_fee_ceiling_wei = total_frame_gas(&frames).saturating_mul(max_fee_per_gas);
     if estimated_fee_ceiling_wei > max_fee_ceiling_wei {
         return Err(Failure::rejected(
             "Estimated PQ Frames fee ceiling exceeds caller maximum fee budget.",
@@ -1028,13 +1012,33 @@ fn parse_frame_receipt_statuses(receipt: &Value) -> Result<Vec<FrameReceiptStatu
         .collect()
 }
 
+fn validate_plan_inputs(
+    op_id: &str,
+    chain_id: u64,
+    profile: FramesProfile,
+    scheme: SignatureScheme,
+    calls: &[FramesActionCall],
+) -> Result<(), Failure> {
+    validate_op_id(op_id)?;
+    AccountCapabilityRegistry::validate_frames_activation(chain_id, profile, scheme)?;
+    if calls.is_empty() {
+        return Err(Failure::invalid_request(
+            "Frames intent must include at least one sender call.",
+            "frames empty_calls",
+        ));
+    }
+    Ok(())
+}
+
+fn total_frame_gas(frames: &[Eip8141Frame]) -> u128 {
+    frames
+        .iter()
+        .map(|f| u128::from(f.limits.execution).saturating_add(u128::from(f.limits.state)))
+        .sum()
+}
+
 fn validate_op_id(op_id: &str) -> Result<(), Failure> {
-    if op_id.trim().is_empty()
-        || op_id.len() > 54
-        || !op_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !crate::privacy_pools::is_valid_op_id(op_id, 54) {
         return Err(Failure::invalid_request(
             "Invalid PQ Frames operation ID (must be 1..=54 ASCII [A-Za-z0-9_-]).",
             "frames invalid_op_id",
@@ -1165,65 +1169,52 @@ mod tests {
         policy.allow_url(BrokerRole::PpRpc, &primary_rpc).unwrap();
         policy.allow_url(BrokerRole::PpRpc, &secondary_null_rpc).unwrap();
         policy.allow_url(BrokerRole::PpRpc, &already_known_rpc).unwrap();
-        let mut journal = PqTxJournal::open(&dir.join("dual"), DAISUGI_DEVNET_CHAIN_ID, &vault_key).unwrap();
+        let make_adapter = |rpc_url: String, subdir: &str, policy: BrokerPolicy| {
+            let journal = PqTxJournal::open(&dir.join(subdir), DAISUGI_DEVNET_CHAIN_ID, &vault_key)
+                .unwrap();
+            let signer = LeanSphincsAccountSigner::from_seed(
+                [0x42u8; 32],
+                factory,
+                B256::repeat_byte(0x22),
+            );
+            FramesAccountAdapter {
+                chain_id: DAISUGI_DEVNET_CHAIN_ID,
+                frames_profile: FramesProfile::DaisugiDemo,
+                rpc_url,
+                verifier_address: verifier,
+                factory_address: factory,
+                signer,
+                journal,
+                broker: PrivacyPoolsBroker::new(policy),
+            }
+        };
         let routing_hex = signer.routing_address().to_checksum(None);
-        journal
-            .reserve_nonce(
-                "op_dual",
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                &routing_hex,
-                0,
-                "intent_1",
-                1_700_000_000,
-            )
-            .unwrap();
-        journal
+        let reserve_op = |adapter: &mut FramesAccountAdapter, op_id: &str, intent: &str| {
+            adapter
+                .journal
+                .reserve_nonce(
+                    op_id, DAISUGI_DEVNET_CHAIN_ID, FramesProfile::DaisugiDemo,
+                    PINNED_LEAN_VM_PROTOCOL_VERSION, &routing_hex, 0, intent, 1_700_000_000,
+                )
+                .unwrap();
+        };
+        let mut adapter = make_adapter(primary_rpc, "dual", policy.clone());
+        reserve_op(&mut adapter, "op_dual", "intent_1");
+        adapter
+            .journal
             .record_attempt(
                 "op_dual",
                 "intent_1",
                 "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             )
             .unwrap();
-        let mut adapter = FramesAccountAdapter {
-            chain_id: DAISUGI_DEVNET_CHAIN_ID,
-            frames_profile: FramesProfile::DaisugiDemo,
-            rpc_url: primary_rpc,
-            verifier_address: verifier,
-            factory_address: factory,
-            signer,
-            journal,
-            broker: PrivacyPoolsBroker::new(policy.clone()),
-        };
         let rec = adapter.reconcile_dual("op_dual", Some(&secondary_null_rpc)).await.unwrap();
         assert!(rec.outcome.is_none());
         assert_eq!(rec.journal_status, PqJournalEntryStatus::Submitted);
 
         // "already known" RPC response must NOT abort the Submitted journal entry.
-        let mut adapter2 = FramesAccountAdapter {
-            chain_id: DAISUGI_DEVNET_CHAIN_ID,
-            frames_profile: FramesProfile::DaisugiDemo,
-            rpc_url: already_known_rpc,
-            verifier_address: verifier,
-            factory_address: factory,
-            signer: LeanSphincsAccountSigner::from_seed([0x42u8; 32], factory, B256::repeat_byte(0x22)),
-            journal: PqTxJournal::open(&dir.join("ak"), DAISUGI_DEVNET_CHAIN_ID, &vault_key).unwrap(),
-            broker: PrivacyPoolsBroker::new(policy),
-        };
-        adapter2
-            .journal
-            .reserve_nonce(
-                &plan.op_id,
-                DAISUGI_DEVNET_CHAIN_ID,
-                FramesProfile::DaisugiDemo,
-                PINNED_LEAN_VM_PROTOCOL_VERSION,
-                &routing_hex,
-                0,
-                &plan.approved_intent_sha256,
-                1_700_000_000,
-            )
-            .unwrap();
+        let mut adapter2 = make_adapter(already_known_rpc, "ak", policy);
+        reserve_op(&mut adapter2, &plan.op_id, &plan.approved_intent_sha256);
         let err = adapter2
             .broadcast_and_record(
                 &plan,

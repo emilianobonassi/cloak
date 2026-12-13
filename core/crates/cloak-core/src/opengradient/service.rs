@@ -5,7 +5,6 @@
 //! Plus pre-dispatch `OperationJournal`, `OpenGradientPaymentGuard`, and serialized refresh authority.
 
 use std::{
-    fs,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -44,7 +43,10 @@ use crate::{
     security_profile::SecurityProfile,
     spend_guard::{PaymentNetworkId, SpendCostSource, SpendDecision, SpendFundingKind, SpendPolicy, SpendQuote},
     state::sha256,
-    storage::{ReceiptHistory, SecretStore, read_json_opt, write_owner_only_atomically},
+    storage::{
+        ReceiptHistory, SecretStore, read_json_opt, remove_file_if_exists,
+        write_json_pretty_atomically,
+    },
     surplus::parse_decimal_uint256_be,
     task_grant::{CostStatus, OperationJournal, OperationState},
 };
@@ -180,10 +182,8 @@ impl OpenGradientService {
     }
 
     fn save_settings(&self, s: &OpenGradientSettings) -> Result<(), OpenGradientError> {
-        let bytes = serde_json::to_vec_pretty(s).map_err(|e| OpenGradientError::Registry(e.to_string()))?;
-        write_owner_only_atomically(&self.data_dir.join(SETTINGS_FILENAME), &bytes)
-            .map_err(|e| OpenGradientError::Registry(e.to_string()))?;
-        Ok(())
+        write_json_pretty_atomically(&self.data_dir.join(SETTINGS_FILENAME), s)
+            .map_err(|e| OpenGradientError::Registry(e.to_string()))
     }
 
     fn load_auth(&self) -> SealedOpenGradientAuth {
@@ -203,8 +203,7 @@ impl OpenGradientService {
     }
 
     pub fn disconnect(&self) -> Result<(), OpenGradientError> {
-        let path = self.data_dir.join(SECRETS_FILENAME);
-        if path.exists() { let _ = fs::remove_file(path); }
+        let _ = remove_file_if_exists(&self.data_dir.join(SECRETS_FILENAME));
         Ok(())
     }
 
@@ -234,7 +233,7 @@ impl OpenGradientService {
 
     fn clear_guard_locked(&self, g: &mut Option<OpenGradientPaymentGuard>) {
         *g = None;
-        let _ = fs::remove_file(self.data_dir.join(GUARD_FILENAME));
+        let _ = remove_file_if_exists(&self.data_dir.join(GUARD_FILENAME));
     }
 
     pub fn clear_expired_or_reconciled_guard(&self) {
@@ -244,9 +243,7 @@ impl OpenGradientService {
     fn set_payment_guard(&self, guard: Option<OpenGradientPaymentGuard>) {
         let mut g = self.payment_guard.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = guard {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&rec) {
-                let _ = write_owner_only_atomically(&self.data_dir.join(GUARD_FILENAME), &bytes);
-            }
+            let _ = write_json_pretty_atomically(&self.data_dir.join(GUARD_FILENAME), &rec);
             *g = Some(rec);
         } else {
             self.clear_guard_locked(&mut g);
@@ -448,6 +445,13 @@ impl OpenGradientService {
         self.save_auth(&auth)
     }
 
+    fn chat_relay_url(auth: &SealedOpenGradientAuth, s: &OpenGradientSettings) -> String {
+        auth.chat_api_base_url
+            .as_deref()
+            .map(|b| format!("{}{}", b.trim_end_matches('/'), OG_CHAT_OHTTP_PATH))
+            .unwrap_or_else(|| s.relay_url.clone())
+    }
+
     fn build_standard_http_client(&self, via_tor: bool) -> Result<reqwest::Client, OpenGradientError> {
         self.tor.build_http_client(
             via_tor,
@@ -457,12 +461,6 @@ impl OpenGradientService {
             OpenGradientError::TorNotQualified,
             OpenGradientError::Crypto,
         )
-    }
-
-    fn chat_relay_url(auth: &SealedOpenGradientAuth, s: &OpenGradientSettings) -> String {
-        auth.chat_api_base_url.as_deref()
-            .map(|b| format!("{}{}", b.trim_end_matches('/'), OG_CHAT_OHTTP_PATH))
-            .unwrap_or_else(|| s.relay_url.clone())
     }
 
     async fn resolve_bearer_and_relay(&self, via_tor: bool) -> Result<(String, String), OpenGradientError> {
@@ -1060,21 +1058,13 @@ impl OpenGradientService {
         ctx: &OpenGradientDispatchCtx<'_>,
     ) -> Result<Option<Value>, OpenGradientError> {
         let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
-        let via_tor = if ctx.allow_param_via_tor {
-            params.get("viaTor").and_then(Value::as_bool).unwrap_or(ctx.via_tor)
-        } else {
-            ctx.via_tor
-        };
-        let eff_policy = || -> SpendPolicy {
-            if ctx.allow_param_spend_policy {
-                params
-                    .get("spendPolicy")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_else(|| ctx.spend_policy.clone())
-            } else {
-                ctx.spend_policy.clone()
-            }
-        };
+        let via_tor = crate::storage::resolve_param_override(ctx.allow_param_via_tor, params, "viaTor", ctx.via_tor);
+        let eff_policy = || crate::storage::resolve_param_override(
+            ctx.allow_param_spend_policy,
+            params,
+            "spendPolicy",
+            ctx.spend_policy.clone(),
+        );
         let resolve_wallet_addr = |param_key: &str| -> Option<String> {
             if ctx.allow_param_wallet {
                 str_opt(param_key).map(str::to_string).or_else(|| ctx.wallet_address.map(str::to_string))
@@ -1132,22 +1122,18 @@ impl OpenGradientService {
                 self.doctor(ctx.profile, addr.as_deref(), via_tor).await?
             }
             "run_private_chat" => {
-                let body = params
-                    .get("body")
-                    .cloned()
+                let body = params.get("body")
                     .ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
                 let pol = eff_policy();
-                og_to_val(self.run_private_ohttp(ctx.profile, &body, via_tor, &pol, ctx.spend_sink).await?)?
+                og_to_val(self.run_private_ohttp(ctx.profile, body, via_tor, &pol, ctx.spend_sink).await?)?
             }
             "run_verified_chat" => {
-                let body = params
-                    .get("body")
-                    .cloned()
+                let body = params.get("body")
                     .ok_or_else(|| OpenGradientError::UnsupportedRequest("body JSON is required".into()))?;
                 let (addr, key) = resolve_wallet_pair("walletAddress")?;
                 let sm = str_opt("settlementMode").and_then(OpenGradientSettlementMode::parse);
                 let pol = eff_policy();
-                og_to_val(self.run_verified_x402(ctx.profile, &body, &key, &addr, sm, via_tor, &pol, ctx.spend_sink).await?)?
+                og_to_val(self.run_verified_x402(ctx.profile, body, &key, &addr, sm, via_tor, &pol, ctx.spend_sink).await?)?
             }
             "recent_receipts" => og_to_val(self.recent_receipts())?,
             "clear_payment_guard" => {
@@ -1163,6 +1149,7 @@ impl OpenGradientService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::SpendLedger;
     use crate::opengradient::{
         OG_BASE_NETWORK, OG_BASE_OPG_ADDRESS,

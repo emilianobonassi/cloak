@@ -196,6 +196,30 @@ impl SandboxedOrbioWorker {
         }
     }
 
+    async fn race_cancel<T, Fut>(
+        &mut self,
+        cancel: Option<(&AtomicBool, &Arc<Notify>)>,
+        target_cmd_id: Option<u64>,
+        fut: Fut,
+    ) -> Result<T, OrbioError>
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        if let Some((flag, notify)) = cancel {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            if flag.load(Ordering::SeqCst) {
+                return Err(self.cancel_and_terminate(None));
+            }
+            tokio::select! {
+                _ = &mut notified => Err(self.cancel_and_terminate(target_cmd_id)),
+                res = fut => Ok(res),
+            }
+        } else {
+            Ok(fut.await)
+        }
+    }
+
     /// Executes a command in the zero-network Node worker with optional cooperative + hard
     /// cancellation via `(cancelled_flag, notify)`.
     #[allow(clippy::too_many_arguments)]
@@ -219,12 +243,7 @@ impl SandboxedOrbioWorker {
 
         let cmd_id = self.next_cmd_id;
         self.next_cmd_id += 1;
-        self.write_json_line(&json!({
-            "type": "cmd",
-            "id": cmd_id,
-            "op": op,
-            "params": params,
-        }))?;
+        self.write_json_line(&json!({ "type": "cmd", "id": cmd_id, "op": op, "params": params }))?;
 
         loop {
             if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
@@ -235,29 +254,16 @@ impl SandboxedOrbioWorker {
                 .stdout
                 .take()
                 .ok_or_else(|| OrbioError::WorkerUnavailable("worker stdout closed".into()))?;
-            let mut read_future = tokio::task::spawn_blocking(move || {
+            let read_future = tokio::task::spawn_blocking(move || {
                 let mut raw = Vec::new();
-                let res = stdout
-                    .by_ref()
-                    .take((MAX_IPC_LINE_BYTES as u64) + 1)
-                    .read_until(b'\n', &mut raw);
+                let res = stdout.by_ref().take((MAX_IPC_LINE_BYTES as u64) + 1).read_until(b'\n', &mut raw);
                 (stdout, raw, res)
             });
 
-            let (stdout, raw, read_res) = if let Some((flag, notify)) = cancel {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                if flag.load(Ordering::SeqCst) {
-                    return Err(self.cancel_and_terminate(None));
-                }
-                tokio::select! {
-                    _ = &mut notified => return Err(self.cancel_and_terminate(Some(cmd_id))),
-                    res = tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, &mut read_future) => self.unwrap_read_timeout(res)?,
-                }
-            } else {
-                let res = tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, read_future).await;
-                self.unwrap_read_timeout(res)?
-            };
+            let read_res_outer = self
+                .race_cancel(cancel, Some(cmd_id), tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, read_future))
+                .await?;
+            let (stdout, raw, read_res) = self.unwrap_read_timeout(read_res_outer)?;
             self.stdout = Some(stdout);
 
             if read_res? == 0 {
@@ -269,9 +275,7 @@ impl SandboxedOrbioWorker {
             }
             if raw.len() > MAX_IPC_LINE_BYTES {
                 self.terminate();
-                return Err(OrbioError::BrokerBlocked(
-                    "Orbio worker IPC message exceeded 16 MiB limit.".into(),
-                ));
+                return Err(OrbioError::BrokerBlocked("Orbio worker IPC message exceeded 16 MiB limit.".into()));
             }
             let line = std::str::from_utf8(&raw)
                 .map_err(|_| OrbioError::WorkerUnavailable("worker emitted non-UTF-8 IPC".into()))?;
@@ -280,11 +284,7 @@ impl SandboxedOrbioWorker {
 
             match msg.get("type").and_then(Value::as_str) {
                 Some("stage") => {
-                    if let Some(st) = msg
-                        .get("stage")
-                        .and_then(Value::as_str)
-                        .and_then(OrbioProgressStage::parse)
-                    {
+                    if let Some(st) = msg.get("stage").and_then(Value::as_str).and_then(OrbioProgressStage::parse) {
                         on_stage(st);
                     }
                 }
@@ -292,19 +292,9 @@ impl SandboxedOrbioWorker {
                     let req_id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
                     let req: WorkerHttpRequest = serde_json::from_value(msg.clone())
                         .map_err(|e| OrbioError::BrokerBlocked(format!("bad broker_http: {e}")))?;
-                    let exec_res = if let Some((flag, notify)) = cancel {
-                        let notified = notify.notified();
-                        tokio::pin!(notified);
-                        if flag.load(Ordering::SeqCst) {
-                            return Err(self.cancel_and_terminate(None));
-                        }
-                        tokio::select! {
-                            _ = &mut notified => return Err(self.cancel_and_terminate(None)),
-                            r = broker.execute_worker_request(profile, &req, access_token, via_tor) => r,
-                        }
-                    } else {
-                        broker.execute_worker_request(profile, &req, access_token, via_tor).await
-                    };
+                    let exec_res = self
+                        .race_cancel(cancel, None, broker.execute_worker_request(profile, &req, access_token, via_tor))
+                        .await?;
                     let reply = match exec_res {
                         Ok(ok) => json!({ "type": "broker_http_reply", "id": req_id, "ok": ok }),
                         Err(err) => json!({
@@ -369,60 +359,54 @@ fn map_worker_error(code: &str, message: &str) -> OrbioError {
 /// Discovers a suitable pinned Node runtime (>= 22.15) and `workers/orbio-incognito/src/worker.mjs`
 /// across Cloak's RuntimePacks (`runtime-packs/` and legacy `packs/`), app bundle resources, or dev checkout.
 pub fn locate_incognito_worker(data_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut node_candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_node) = std::env::var("CLOAK_ORBIO_NODE_BIN")
-        && !env_node.trim().is_empty()
-    {
-        node_candidates.push(PathBuf::from(env_node));
-    }
-    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
-    // Shared standalone Node binary from RuntimePack `orbio_incognito` or `anon_funds_ppv2`.
-    for root in ["runtime-packs", "packs"] {
-        for pack in ["orbio_incognito", "anon_funds_ppv2"] {
-            node_candidates.push(data_dir.join(root).join(pack).join(node_name));
-            node_candidates.push(data_dir.join(root).join(pack).join("bin").join(node_name));
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let push_env = |list: &mut Vec<PathBuf>, var: &str| {
+        if let Ok(v) = std::env::var(var) && !v.trim().is_empty() {
+            list.push(PathBuf::from(v));
         }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        for pack in ["orbio_incognito", "anon_funds_ppv2"] {
-            node_candidates.push(exe_dir.join("../Resources").join(pack).join(node_name));
-            node_candidates.push(exe_dir.join(pack).join(node_name));
+    };
+
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let mut node_cands = Vec::new();
+    push_env(&mut node_cands, "CLOAK_ORBIO_NODE_BIN");
+    // Shared standalone Node binary from RuntimePack `orbio_incognito` or `anon_funds_ppv2`.
+    for pack in ["orbio_incognito", "anon_funds_ppv2"] {
+        for root in ["runtime-packs", "packs"] {
+            node_cands.push(data_dir.join(root).join(pack).join(node_name));
+            node_cands.push(data_dir.join(root).join(pack).join("bin").join(node_name));
+        }
+        if let Some(ref d) = exe_dir {
+            node_cands.push(d.join("../Resources").join(pack).join(node_name));
+            node_cands.push(d.join(pack).join(node_name));
         }
     }
     if let Some(home) = crate::storage::user_home_dir() {
-        node_candidates.push(home.join(".local/bin").join(node_name));
+        node_cands.push(home.join(".local/bin").join(node_name));
     }
     if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            node_candidates.push(dir.join(node_name));
+        node_cands.extend(std::env::split_paths(&path_env).map(|d| d.join(node_name)));
+    }
+
+    let mut script_cands = Vec::new();
+    push_env(&mut script_cands, "CLOAK_ORBIO_WORKER_SCRIPT");
+    for root in ["runtime-packs", "packs"] {
+        for rel in ["orbio_incognito/worker/src/worker.mjs", "orbio_incognito/src/worker.mjs"] {
+            script_cands.push(data_dir.join(root).join(rel));
         }
     }
-    let node_bin = node_candidates.into_iter().find(|p| p.is_file());
-
-    let mut script_candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_script) = std::env::var("CLOAK_ORBIO_WORKER_SCRIPT")
-        && !env_script.trim().is_empty()
-    {
-        script_candidates.push(PathBuf::from(env_script));
-    }
-    for root in ["runtime-packs", "packs"] {
-        script_candidates.push(data_dir.join(root).join("orbio_incognito/worker/src/worker.mjs"));
-        script_candidates.push(data_dir.join(root).join("orbio_incognito/src/worker.mjs"));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        script_candidates.push(exe_dir.join("../Resources/orbio_incognito/worker/src/worker.mjs"));
-        script_candidates.push(exe_dir.join("../Resources/workers/orbio-incognito/src/worker.mjs"));
-        script_candidates.push(exe_dir.join("orbio_incognito/worker/src/worker.mjs"));
-        script_candidates.push(exe_dir.join("workers/orbio-incognito/src/worker.mjs"));
+    if let Some(ref d) = exe_dir {
+        for rel in [
+            "../Resources/orbio_incognito/worker/src/worker.mjs",
+            "../Resources/workers/orbio-incognito/src/worker.mjs",
+            "orbio_incognito/worker/src/worker.mjs",
+            "workers/orbio-incognito/src/worker.mjs",
+        ] {
+            script_cands.push(d.join(rel));
+        }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        script_candidates.push(cwd.join("workers/orbio-incognito/src/worker.mjs"));
-        script_candidates.push(cwd.join("../workers/orbio-incognito/src/worker.mjs"));
+        script_cands.push(cwd.join("workers/orbio-incognito/src/worker.mjs"));
+        script_cands.push(cwd.join("../workers/orbio-incognito/src/worker.mjs"));
     }
-    let worker_script = script_candidates.into_iter().find(|p| p.is_file());
-    (node_bin, worker_script)
+    (node_cands.into_iter().find(|p| p.is_file()), script_cands.into_iter().find(|p| p.is_file()))
 }

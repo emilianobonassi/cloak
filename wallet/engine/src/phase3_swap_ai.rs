@@ -56,17 +56,22 @@ pub fn clamp_quote_expiry_unix(now_unix: i64, upstream_valid_until: Option<i64>)
 
 /// Computes adverse price impact in basis points against the Chainlink reference expectation.
 pub fn compute_swap_price_impact_bps(expected_e8: u128, oracle_expected_e8: u128) -> u32 {
-    if oracle_expected_e8 == 0 || expected_e8 >= oracle_expected_e8 { return 0; }
+    if oracle_expected_e8 == 0 || expected_e8 >= oracle_expected_e8 {
+        return 0;
+    }
     ((oracle_expected_e8 - expected_e8).saturating_mul(10_000) / oracle_expected_e8)
         .min(u128::from(u32::MAX)) as u32
+}
+
+fn invalid_amount(msg: &str, place: &'static str) -> Failure {
+    Failure::new(Code::InvalidAmount, msg, place)
 }
 
 /// Exact base-unit decimal parser (POSIX `.`, zero floating-point drift).
 pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Failure::new(
-            Code::InvalidAmount,
+        return Err(invalid_amount(
             "The amount must be more than zero.",
             "decimal parse",
         ));
@@ -79,15 +84,13 @@ pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> 
         || !whole.bytes().all(|b| b.is_ascii_digit())
         || !frac.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(Failure::new(
-            Code::InvalidAmount,
+        return Err(invalid_amount(
             "That amount is not a valid decimal number.",
             "decimal parse",
         ));
     }
     if frac.len() > usize::from(decimals) {
-        return Err(Failure::new(
-            Code::InvalidAmount,
+        return Err(invalid_amount(
             "That amount has too many decimal places.",
             "decimal precision",
         ));
@@ -95,16 +98,10 @@ pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> 
     let mut digits = String::with_capacity(whole.len() + usize::from(decimals));
     digits.push_str(whole);
     digits.push_str(frac);
-    for _ in 0..(usize::from(decimals) - frac.len()) {
-        digits.push('0');
-    }
-    digits.parse::<u128>().map_err(|_| {
-        Failure::new(
-            Code::InvalidAmount,
-            "That amount is out of range.",
-            "decimal overflow",
-        )
-    })
+    digits.extend(std::iter::repeat_n('0', usize::from(decimals) - frac.len()));
+    digits
+        .parse::<u128>()
+        .map_err(|_| invalid_amount("That amount is out of range.", "decimal overflow"))
 }
 
 /// Formats base units into a canonical trimmed POSIX decimal string (`100`, `0.25`).
@@ -136,10 +133,26 @@ fn opt_lower(v: &Option<String>) -> String {
     v.as_deref().unwrap_or("").to_lowercase()
 }
 
+fn oracle_fields(o: &ChainlinkOracleReference) -> [String; 6] {
+    [
+        o.feed_address.to_lowercase(),
+        o.pair_label.clone(),
+        o.reference_rate_decimal.trim().to_owned(),
+        o.updated_at_unix.to_string(),
+        o.heartbeat_seconds.to_string(),
+        o.round_id.clone().unwrap_or_default(),
+    ]
+}
+
+/// Applies a basis-point slippage tolerance to a base-unit amount (`amount * (10000 - bps) / 10000`).
+pub fn apply_slippage_bps(amount: u128, slippage_bps: u32) -> u128 {
+    amount.saturating_mul(10_000u128.saturating_sub(u128::from(slippage_bps))) / 10_000
+}
+
 /// Canonical SHA-256 digest for `PrivateSwapQuote` (`cloak.private_swap_quote.v1`),
 /// matching `ShieldedWalletMultiChain.swift::PrivateSwapQuote.canonicalDigest` byte-for-byte.
 pub fn compute_swap_quote_sha256(quote: &PrivateSwapQuote) -> String {
-    let fields: [String; 25] = [
+    let mut fields = vec![
         "cloak.private_swap_quote.v1".to_owned(),
         quote.quote_id.clone(),
         quote.rail.clone(),
@@ -155,24 +168,21 @@ pub fn compute_swap_quote_sha256(quote: &PrivateSwapQuote) -> String {
         quote.fee_decimal.trim().to_owned(),
         quote.slippage_bps.to_string(),
         quote.price_impact_bps.to_string(),
-        quote.chainlink_oracle.feed_address.to_lowercase(),
-        quote.chainlink_oracle.pair_label.clone(),
-        quote.chainlink_oracle.reference_rate_decimal.trim().to_owned(),
-        quote.chainlink_oracle.updated_at_unix.to_string(),
-        quote.chainlink_oracle.heartbeat_seconds.to_string(),
-        quote.chainlink_oracle.round_id.clone().unwrap_or_default(),
+    ];
+    fields.extend(oracle_fields(&quote.chainlink_oracle));
+    fields.extend([
         quote.isolated_tor_circuit_id.clone().unwrap_or_default(),
         opt_lower(&quote.router_address),
         opt_lower(&quote.recipient_address),
         quote.expires_at_unix.to_string(),
-    ];
+    ]);
     hex::encode(Sha256::digest(fields.join("\u{001F}").as_bytes()))
 }
 
 /// Canonical SHA-256 digest for `PrivateAIFundingQuote` (`cloak.private_ai_fund_quote.v1`),
 /// matching `ShieldedWalletPrivateAIFund.swift::PrivateAIFundingQuote.canonicalDigest` byte-for-byte.
 pub fn compute_ai_fund_quote_sha256(quote: &PrivateAIFundingQuote) -> String {
-    let mut fields: Vec<String> = vec![
+    let mut fields = vec![
         "cloak.private_ai_fund_quote.v1".to_owned(),
         quote.quote_id.clone(),
         quote.target.clone(),
@@ -190,14 +200,9 @@ pub fn compute_ai_fund_quote_sha256(quote: &PrivateAIFundingQuote) -> String {
         quote.min_received_decimal.trim().to_owned(),
         quote.fee_decimal.trim().to_owned(),
         quote.chainlink_reference_rate_decimal.trim().to_owned(),
-        quote.chainlink_oracle.feed_address.to_lowercase(),
-        quote.chainlink_oracle.pair_label.clone(),
-        quote.chainlink_oracle.reference_rate_decimal.trim().to_owned(),
-        quote.chainlink_oracle.updated_at_unix.to_string(),
-        quote.chainlink_oracle.heartbeat_seconds.to_string(),
-        quote.chainlink_oracle.round_id.clone().unwrap_or_default(),
-        quote.expires_at_unix.to_string(),
     ];
+    fields.extend(oracle_fields(&quote.chainlink_oracle));
+    fields.push(quote.expires_at_unix.to_string());
     if let Some(dest) = quote.destination_deposit_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         fields.push(dest.to_lowercase());
     }
@@ -256,29 +261,26 @@ pub fn verify_oracle_reference(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_quote_ttl_and_replay(
+fn verify_quote_window_and_oracle(
     expires_at_unix: i64,
     now_unix: i64,
     canonical_sha: &str,
     consumed_hashes: &[String],
-    exp_msg: &str,
-    exp_place: &'static str,
-    ttl_msg: &str,
-    ttl_place: &'static str,
-    replay_msg: &str,
-    replay_place: &'static str,
+    oracle: &ChainlinkOracleReference,
+    kind: (&str, &str),
+    places: (&'static str, &'static str, &'static str),
 ) -> Result<(), Failure> {
+    let (lower, title) = kind;
     if expires_at_unix <= now_unix {
-        return Err(Failure::rejected(exp_msg, exp_place));
+        return Err(Failure::rejected(format!("This {lower} quote has expired. Request a fresh quote."), places.0));
     }
     if expires_at_unix.saturating_sub(now_unix) > MAX_QUOTE_LIFETIME_SECS {
-        return Err(Failure::rejected(ttl_msg, ttl_place));
+        return Err(Failure::rejected(format!("{title} quote lifetime exceeds the maximum 30-minute safety ceiling."), places.1));
     }
     if consumed_hashes.iter().any(|h| h.eq_ignore_ascii_case(canonical_sha)) {
-        return Err(Failure::rejected(replay_msg, replay_place));
+        return Err(Failure::rejected(format!("This {lower} quote was already executed. Request a fresh quote."), places.2));
     }
-    Ok(())
+    verify_oracle_reference(oracle, now_unix)
 }
 
 /// Fail-closed verification of a `PrivateSwapQuote` against request terms, Chainlink
@@ -313,19 +315,11 @@ pub fn verify_swap_quote(
     if !quote.exact_quote_sha256.eq_ignore_ascii_case(&expected_sha) {
         return Err(Failure::rejected("Swap quote digest does not match the quoted terms.", "swap sha256"));
     }
-    check_quote_ttl_and_replay(
-        quote.expires_at_unix,
-        now_unix,
-        &expected_sha,
-        consumed_hashes,
-        "This swap quote has expired. Request a fresh quote.",
-        "swap expired",
-        "Swap quote lifetime exceeds the maximum 30-minute safety ceiling.",
-        "swap ttl ceiling",
-        "This swap quote was already executed. Request a fresh quote.",
-        "swap replay",
+    verify_quote_window_and_oracle(
+        quote.expires_at_unix, now_unix, &expected_sha, consumed_hashes,
+        &quote.chainlink_oracle, ("swap", "Swap"),
+        ("swap expired", "swap ttl ceiling", "swap replay"),
     )?;
-    verify_oracle_reference(&quote.chainlink_oracle, now_unix)?;
 
     let sell_e8 = parse_decimal_to_units(&quote.sell_amount_decimal, 8)?;
     let expected_e8 = parse_decimal_to_units(&quote.expected_buy_amount_decimal, 8)?;
@@ -334,7 +328,7 @@ pub fn verify_swap_quote(
     if sell_e8 == 0 || expected_e8 == 0 || min_buy_e8 == 0 {
         return Err(Failure::rejected("Swap quote amounts must be strictly positive.", "swap zero"));
     }
-    if min_buy_e8 < expected_e8.saturating_mul(10_000 - u128::from(quote.slippage_bps)) / 10_000 {
+    if min_buy_e8 < apply_slippage_bps(expected_e8, quote.slippage_bps) {
         return Err(Failure::rejected("Minimum buy amount is below the declared slippage floor.", "swap floor"));
     }
     let oracle_expected_e8 = sell_e8.saturating_mul(oracle_rate_e8) / 100_000_000;
@@ -361,19 +355,11 @@ pub fn verify_swap_execute(
     if !req.exact_quote_sha256.eq_ignore_ascii_case(&canonical) {
         return Err(Failure::rejected("Swap execute digest does not match the reviewed quote.", "swap execute sha256"));
     }
-    check_quote_ttl_and_replay(
-        quote.expires_at_unix,
-        now_unix,
-        &canonical,
-        consumed_hashes,
-        "This swap quote has expired. Request a fresh quote.",
-        "swap execute expired",
-        "Swap quote lifetime exceeds the maximum 30-minute safety ceiling.",
-        "swap execute ttl ceiling",
-        "This swap quote was already executed.",
-        "swap execute replay",
-    )?;
-    verify_oracle_reference(&quote.chainlink_oracle, now_unix)
+    verify_quote_window_and_oracle(
+        quote.expires_at_unix, now_unix, &canonical, consumed_hashes,
+        &quote.chainlink_oracle, ("swap", "Swap"),
+        ("swap execute expired", "swap execute ttl ceiling", "swap execute replay"),
+    )
 }
 
 /// Fail-closed verification before executing a 1-click Private AI funding quote.
@@ -406,17 +392,10 @@ pub fn verify_ai_fund_execute(
     if used_ephemerals.iter().any(|u| u.eq_ignore_ascii_case(&lower_ephemeral)) {
         return Err(Failure::rejected("That ephemeral funding address was already used. Request a fresh quote.", "ai execute addr reuse"));
     }
-    check_quote_ttl_and_replay(
-        quote.expires_at_unix,
-        now_unix,
-        &canonical,
-        consumed_hashes,
-        "This Private AI funding quote has expired. Request a fresh quote.",
-        "ai execute expired",
-        "Private AI funding quote lifetime exceeds the maximum 30-minute safety ceiling.",
-        "ai execute ttl ceiling",
-        "This Private AI funding quote was already executed.",
-        "ai execute replay",
+    verify_quote_window_and_oracle(
+        quote.expires_at_unix, now_unix, &canonical, consumed_hashes,
+        &quote.chainlink_oracle, ("Private AI funding", "Private AI funding"),
+        ("ai execute expired", "ai execute ttl ceiling", "ai execute replay"),
     )?;
     if let Some(dest_raw) = quote.destination_deposit_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let dest = require_eip55_address(dest_raw, "ai destination")?;
@@ -427,8 +406,13 @@ pub fn verify_ai_fund_execute(
             return Err(Failure::rejected("Destination deposit address must be distinct from the ephemeral hop address.", "ai dest eq eph"));
         }
     }
-    verify_oracle_reference(&quote.chainlink_oracle, now_unix)?;
     Ok(ephemeral)
+}
+
+fn scaled_rate_e8(num: u128, den: u128) -> Result<u128, Failure> {
+    num.saturating_mul(100_000_000)
+        .checked_div(den)
+        .ok_or_else(|| Failure::new(Code::Rejected, "Oracle rate is zero.", "rate"))
 }
 
 /// Computes buy-per-sell reference rate scaled to 8 decimals from Chainlink USD readings.
@@ -440,25 +424,11 @@ pub fn compute_pair_rate_e8(
 ) -> Result<(u128, String, Address), Failure> {
     let eth_e8 = rescale_u256_to_e8(eth_usd.answer, eth_usd.decimals)?;
     let usdc_e8 = rescale_u256_to_e8(usdc_usd.answer, usdc_usd.decimals)?;
-    let sell = normalize_token_sym(sell_symbol);
-    let buy = normalize_token_sym(buy_symbol);
-    match (sell, buy) {
-        ("USDC", "ETH") => {
-            // 1 USDC in ETH = usdc_usd / eth_usd
-            let rate = usdc_e8
-                .saturating_mul(100_000_000)
-                .checked_div(eth_e8)
-                .ok_or_else(|| Failure::new(Code::Rejected, "Oracle rate is zero.", "rate"))?;
-            Ok((rate, "USDC/ETH".to_owned(), eth_usd.feed))
-        }
-        ("ETH", "USDC") => {
-            // 1 ETH in USDC = eth_usd / usdc_usd
-            let rate = eth_e8
-                .saturating_mul(100_000_000)
-                .checked_div(usdc_e8)
-                .ok_or_else(|| Failure::new(Code::Rejected, "Oracle rate is zero.", "rate"))?;
-            Ok((rate, "ETH/USDC".to_owned(), eth_usd.feed))
-        }
+    match (normalize_token_sym(sell_symbol), normalize_token_sym(buy_symbol)) {
+        // 1 USDC in ETH = usdc_usd / eth_usd
+        ("USDC", "ETH") => Ok((scaled_rate_e8(usdc_e8, eth_e8)?, "USDC/ETH".to_owned(), eth_usd.feed)),
+        // 1 ETH in USDC = eth_usd / usdc_usd
+        ("ETH", "USDC") => Ok((scaled_rate_e8(eth_e8, usdc_e8)?, "ETH/USDC".to_owned(), eth_usd.feed)),
         ("USDC", "USDC") => Ok((100_000_000, "USDC/USD".to_owned(), usdc_usd.feed)),
         ("ETH", "ETH") => Ok((100_000_000, "ETH/USD".to_owned(), eth_usd.feed)),
         _ => Err(Failure::invalid_request(
@@ -468,7 +438,7 @@ pub fn compute_pair_rate_e8(
     }
 }
 
-fn normalize_token_sym(sym: &str) -> &'static str {
+pub(crate) fn normalize_token_sym(sym: &str) -> &'static str {
     let upper = sym.trim().to_ascii_uppercase();
     match upper.as_str() {
         "USDC" | "USDC.E" => "USDC",
@@ -715,12 +685,7 @@ mod tests {
         assert!(verify_swap_quote(&req, &bad_rate, now, &[]).is_err());
     }
 
-    #[test]
-    fn ai_fund_execute_blocks_eoa_linkage_ephemeral_reuse_and_replay() {
-        let now = 1_765_000_000;
-        let main_eoa = address!("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
-        let fresh = "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359";
-
+    fn sample_ai_quote(now: i64, fresh: &str) -> PrivateAIFundingQuote {
         let mut quote = PrivateAIFundingQuote {
             quote_id: "ai-q1".to_owned(),
             target: "veniceBaseUsdc".to_owned(),
@@ -753,13 +718,25 @@ mod tests {
             residual_risks: vec!["Amount/timing correlation on public bridge exit".to_owned()],
         };
         quote.exact_quote_sha256 = compute_ai_fund_quote_sha256(&quote);
+        quote
+    }
 
-        let exec_req = PrivateAIFundingExecuteRequest {
+    fn ai_exec_req(quote: &PrivateAIFundingQuote) -> PrivateAIFundingExecuteRequest {
+        PrivateAIFundingExecuteRequest {
             quote_id: quote.quote_id.clone(),
             exact_quote_sha256: quote.exact_quote_sha256.clone(),
-            fresh_ephemeral_address: fresh.to_owned(),
+            fresh_ephemeral_address: quote.fresh_ephemeral_address.clone(),
             isolated_tor_circuit_id: quote.isolated_tor_circuit_id.clone(),
-        };
+        }
+    }
+
+    #[test]
+    fn ai_fund_execute_blocks_eoa_linkage_ephemeral_reuse_and_replay() {
+        let now = 1_765_000_000;
+        let main_eoa = address!("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
+        let fresh = "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359";
+        let quote = sample_ai_quote(now, fresh);
+        let exec_req = ai_exec_req(&quote);
 
         assert!(verify_ai_fund_execute(&exec_req, &quote, Some(main_eoa), &[], &[], now).is_ok());
 
@@ -780,12 +757,7 @@ mod tests {
         let mut linked_quote = quote.clone();
         linked_quote.fresh_ephemeral_address = main_eoa.to_checksum(None);
         linked_quote.exact_quote_sha256 = compute_ai_fund_quote_sha256(&linked_quote);
-        let linked_req = PrivateAIFundingExecuteRequest {
-            quote_id: linked_quote.quote_id.clone(),
-            exact_quote_sha256: linked_quote.exact_quote_sha256.clone(),
-            fresh_ephemeral_address: linked_quote.fresh_ephemeral_address.clone(),
-            isolated_tor_circuit_id: linked_quote.isolated_tor_circuit_id.clone(),
-        };
+        let linked_req = ai_exec_req(&linked_quote);
         assert!(
             verify_ai_fund_execute(&linked_req, &linked_quote, Some(main_eoa), &[], &[], now)
                 .is_err()
@@ -798,74 +770,35 @@ mod tests {
     #[test]
     fn golden_sha256_vectors_match_cross_language_contract() {
         let fixed_now: i64 = 1_760_000_000;
-        let swap = PrivateSwapQuote {
-            quote_id: "golden-swap-1".to_owned(),
-            rail: "cow".to_owned(),
-            source_chain_id: 1,
-            destination_chain_id: 1,
-            sell_token_symbol: "USDC".to_owned(),
-            sell_token_address: Some("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".to_owned()),
-            buy_token_symbol: "ETH".to_owned(),
-            buy_token_address: None,
-            sell_amount_decimal: "100".to_owned(),
-            expected_buy_amount_decimal: "0.03988".to_owned(),
-            min_buy_amount_decimal: "0.0396806".to_owned(),
-            fee_decimal: "0.3".to_owned(),
-            slippage_bps: 50,
-            price_impact_bps: 10,
-            chainlink_oracle: ChainlinkOracleReference {
-                feed_address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419".to_owned(),
-                pair_label: "USDC/ETH".to_owned(),
-                reference_rate_decimal: "0.0004".to_owned(),
-                updated_at_unix: fixed_now - 30,
-                heartbeat_seconds: 3_600,
-                round_id: Some("18446744073709561299".to_owned()),
-            },
-            isolated_tor_circuit_id: Some("cloak-swap-golden-01".to_owned()),
-            router_address: Some("0xC92E8bdf79f0507f65a392b0ab4667716BFE0110".to_owned()),
-            recipient_address: Some("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed".to_owned()),
-            expires_at_unix: fixed_now + 180,
-            exact_quote_sha256: String::new(),
-        };
+        let mut swap = sample_swap_quote(fixed_now);
+        swap.quote_id = "golden-swap-1".to_owned();
+        swap.sell_amount_decimal = "100".to_owned();
+        swap.expected_buy_amount_decimal = "0.03988".to_owned();
+        swap.min_buy_amount_decimal = "0.0396806".to_owned();
+        swap.fee_decimal = "0.3".to_owned();
+        swap.price_impact_bps = 10;
+        swap.chainlink_oracle.round_id = Some("18446744073709561299".to_owned());
+        swap.isolated_tor_circuit_id = Some("cloak-swap-golden-01".to_owned());
+        swap.expires_at_unix = fixed_now + 180;
         let swap_hash = compute_swap_quote_sha256(&swap);
         assert_eq!(
             swap_hash,
             "ae0a8fce32962a07d75413c9cf5eafb7ccd52b6ca2811034bab70402fbc6eed4"
         );
 
-        let ai = PrivateAIFundingQuote {
-            quote_id: "golden-ai-1".to_owned(),
-            target: "veniceBaseUsdc".to_owned(),
-            source_chain_id: 1,
-            destination_chain_id: 8_453,
-            source_token_symbol: "USDC".to_owned(),
-            source_token_address: Some("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".to_owned()),
-            source_amount_decimal: "25".to_owned(),
-            destination_token_symbol: "USDC".to_owned(),
-            fresh_ephemeral_address: "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359".to_owned(),
-            destination_deposit_address: None,
-            address_index: 0,
-            isolated_tor_circuit_id: "cloak-ai-golden-01".to_owned(),
-            route_summary:
-                "Shielded USDC -> Across -> fresh one-time USDC ephemeral address (index #0)"
-                    .to_owned(),
-            estimated_ai_credits_usd: "24.875".to_owned(),
-            min_received_decimal: "24.750625".to_owned(),
-            fee_decimal: "0.125".to_owned(),
-            chainlink_reference_rate_decimal: "1".to_owned(),
-            chainlink_oracle: ChainlinkOracleReference {
-                feed_address: "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6".to_owned(),
-                pair_label: "USDC/USD".to_owned(),
-                reference_rate_decimal: "1".to_owned(),
-                updated_at_unix: fixed_now - 30,
-                heartbeat_seconds: 3_600,
-                round_id: Some("18446744073709561299".to_owned()),
-            },
-            expires_at_unix: fixed_now + 180,
-            exact_quote_sha256: String::new(),
-            privacy_guarantees: vec![],
-            residual_risks: vec![],
-        };
+        let mut ai = sample_ai_quote(fixed_now, "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359");
+        ai.quote_id = "golden-ai-1".to_owned();
+        ai.isolated_tor_circuit_id = "cloak-ai-golden-01".to_owned();
+        ai.route_summary =
+            "Shielded USDC -> Across -> fresh one-time USDC ephemeral address (index #0)".to_owned();
+        ai.estimated_ai_credits_usd = "24.875".to_owned();
+        ai.min_received_decimal = "24.750625".to_owned();
+        ai.fee_decimal = "0.125".to_owned();
+        ai.chainlink_oracle.updated_at_unix = fixed_now - 30;
+        ai.chainlink_oracle.round_id = Some("18446744073709561299".to_owned());
+        ai.expires_at_unix = fixed_now + 180;
+        ai.privacy_guarantees = vec![];
+        ai.residual_risks = vec![];
         let ai_hash = compute_ai_fund_quote_sha256(&ai);
         assert_eq!(
             ai_hash,

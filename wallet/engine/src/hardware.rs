@@ -655,99 +655,60 @@ mod tests {
         format!("0x{}", hex::encode(raw))
     }
 
-    #[test]
-    fn blocks_bluetooth_unsafe_versions_eol_nano_s_and_unacknowledged_disclosure() {
-        let signer = PrivateKeySigner::random();
-        let sig = sign_challenge(&signer, 0);
-        let addr = signer.address().to_checksum(None);
-
-        // 1. Bluetooth / BLE transport MUST fail closed.
-        let ble_req = HardwareDeriveWalletRequest {
+    fn sample_ledger_req(signer: &PrivateKeySigner) -> HardwareDeriveWalletRequest {
+        HardwareDeriveWalletRequest {
             vendor: "ledger".to_owned(),
             model: "nano_x".to_owned(),
-            transport: "bluetooth".to_owned(),
+            transport: "usb_hid".to_owned(),
             firmware_version: "2.2.4".to_owned(),
             app_version: Some("1.12.0".to_owned()),
             account_index: 0,
-            device_address: addr.clone(),
-            signature_hex: sig.clone(),
+            device_address: signer.address().to_checksum(None),
+            signature_hex: sign_challenge(signer, 0),
             disclosure_acknowledged: true,
-        };
-        assert!(hardware_derive_wallet(&ble_req).is_err());
+        }
+    }
 
-        // 2. Known unsafe Ledger Ethereum app version (< 1.11.0) MUST fail closed.
-        let old_app_req = HardwareDeriveWalletRequest {
-            transport: "usb_hid".to_owned(),
-            app_version: Some("1.10.4".to_owned()),
-            ..ble_req.clone()
-        };
-        assert!(hardware_derive_wallet(&old_app_req).is_err());
-
-        // 3. Outdated Ledger Nano X firmware (< 2.2.3) MUST fail closed.
-        let old_fw_req = HardwareDeriveWalletRequest {
-            transport: "usb_hid".to_owned(),
-            firmware_version: "2.1.0".to_owned(),
-            app_version: Some("1.12.0".to_owned()),
-            ..ble_req.clone()
-        };
-        assert!(hardware_derive_wallet(&old_fw_req).is_err());
-
-        // 4. Discontinued EOL Ledger Nano S MUST fail closed.
-        let eol_req = HardwareDeriveWalletRequest {
-            transport: "usb_hid".to_owned(),
-            model: "nano_s".to_owned(),
-            firmware_version: "2.1.0".to_owned(),
-            app_version: Some("1.12.0".to_owned()),
-            ..ble_req.clone()
-        };
-        assert!(hardware_derive_wallet(&eol_req).is_err());
-
-        // 5. Outdated Trezor Safe 3 firmware (< 2.7.0) MUST fail closed.
-        let old_trezor_req = HardwareDeriveWalletRequest {
-            vendor: "trezor".to_owned(),
-            model: "trezor_safe_3".to_owned(),
-            transport: "usb_hid".to_owned(),
-            firmware_version: "2.6.9".to_owned(),
-            app_version: None,
-            ..ble_req.clone()
-        };
-        assert!(hardware_derive_wallet(&old_trezor_req).is_err());
-
-        // 6. Unacknowledged disclosure MUST fail closed.
-        let no_disc_req = HardwareDeriveWalletRequest {
-            transport: "usb_hid".to_owned(),
-            disclosure_acknowledged: false,
-            ..ble_req.clone()
-        };
-        assert!(hardware_derive_wallet(&no_disc_req).is_err());
-
-        // 7. Tampered / mismatched hardware signature MUST fail closed.
+    #[test]
+    fn blocks_bluetooth_unsafe_versions_eol_nano_s_and_unacknowledged_disclosure() {
+        let signer = PrivateKeySigner::random();
+        let base = sample_ledger_req(&signer);
         let other = PrivateKeySigner::random();
-        let bad_sig_req = HardwareDeriveWalletRequest {
-            transport: "usb_hid".to_owned(),
-            device_address: other.address().to_checksum(None),
-            ..ble_req
-        };
-        assert!(hardware_derive_wallet(&bad_sig_req).is_err());
+
+        // 1. Bluetooth / BLE, 2. unsafe Ledger app (< 1.11.0), 3. outdated Nano X fw (< 2.2.3),
+        // 4. EOL Nano S, 5. outdated Trezor Safe 3 fw (< 2.7.0), 6. unacknowledged disclosure,
+        // 7. tampered / mismatched hardware signature MUST all fail closed.
+        let cases = [
+            HardwareDeriveWalletRequest { transport: "bluetooth".to_owned(), ..base.clone() },
+            HardwareDeriveWalletRequest { app_version: Some("1.10.4".to_owned()), ..base.clone() },
+            HardwareDeriveWalletRequest { firmware_version: "2.1.0".to_owned(), ..base.clone() },
+            HardwareDeriveWalletRequest {
+                model: "nano_s".to_owned(),
+                firmware_version: "2.1.0".to_owned(),
+                ..base.clone()
+            },
+            HardwareDeriveWalletRequest {
+                vendor: "trezor".to_owned(),
+                model: "trezor_safe_3".to_owned(),
+                firmware_version: "2.6.9".to_owned(),
+                app_version: None,
+                ..base.clone()
+            },
+            HardwareDeriveWalletRequest { disclosure_acknowledged: false, ..base.clone() },
+            HardwareDeriveWalletRequest {
+                device_address: other.address().to_checksum(None),
+                ..base
+            },
+        ];
+        for req in &cases {
+            assert!(hardware_derive_wallet(req).is_err());
+        }
     }
 
     #[test]
     fn usb_ledger_and_trezor_deterministically_derive_verified_railgun_wallets() {
         let signer = PrivateKeySigner::random();
-        let sig = sign_challenge(&signer, 0);
-        let addr = signer.address().to_checksum(None);
-
-        let ledger_req = HardwareDeriveWalletRequest {
-            vendor: "ledger".to_owned(),
-            model: "nano_x".to_owned(),
-            transport: "usb_hid".to_owned(),
-            firmware_version: "2.2.4".to_owned(),
-            app_version: Some("1.12.0".to_owned()),
-            account_index: 0,
-            device_address: addr.clone(),
-            signature_hex: sig.clone(),
-            disclosure_acknowledged: true,
-        };
+        let ledger_req = sample_ledger_req(&signer);
         let d1 = hardware_derive_wallet(&ledger_req).expect("safe USB Ledger derives cleanly");
         assert_eq!(d1.custody_model, "hardware_derived_software");
         assert!(d1.private_address.starts_with("0zk"));
@@ -768,13 +729,9 @@ mod tests {
         let trezor_req = HardwareDeriveWalletRequest {
             vendor: "trezor".to_owned(),
             model: "trezor_safe_3".to_owned(),
-            transport: "usb_hid".to_owned(),
             firmware_version: "2.8.0".to_owned(),
             app_version: None,
-            account_index: 0,
-            device_address: addr,
-            signature_hex: sig,
-            disclosure_acknowledged: true,
+            ..ledger_req
         };
         let d3 = hardware_derive_wallet(&trezor_req).expect("safe USB Trezor derives cleanly");
         assert!(d3.private_address.starts_with("0zk"));

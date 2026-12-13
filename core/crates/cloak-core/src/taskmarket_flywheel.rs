@@ -23,9 +23,9 @@ use crate::taskmarket::{
 };
 use crate::taskmarket_tempo::with_taskmarket_lock;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use uuid::Uuid;
 
 pub const DEFAULT_LORA_FLYWHEEL_THRESHOLD: usize = 5;
@@ -91,21 +91,33 @@ pub struct PromoteAdapterRequest {
     pub adapter_tps: f64,
 }
 
-fn promoted_adapters_path(tm_dir: &Path) -> PathBuf { tm_dir.join("promoted_adapters.json") }
-
-pub fn load_promoted_adapters(tm_dir: &Path) -> BTreeMap<String, PromotedCategoryAdapter> {
-    std::fs::read(promoted_adapters_path(tm_dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn load_tm_json<T: DeserializeOwned + Default>(tm_dir: &Path, file: &str) -> T {
+    storage::read_json_opt(&tm_dir.join(file)).unwrap_or_default()
 }
 
-fn save_promoted_adapters(tm_dir: &Path, map: &BTreeMap<String, PromotedCategoryAdapter>) -> Result<(), TaskmarketError> {
-    let raw = serde_json::to_vec_pretty(map).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
+fn update_tm_json_locked<T: Serialize + DeserializeOwned + Default, R>(
+    tm_dir: &Path,
+    file: &str,
+    mutate: impl FnOnce(&mut T) -> Result<(R, bool), TaskmarketError>,
+) -> Result<R, TaskmarketError> {
     with_taskmarket_lock(tm_dir, || {
-        storage::write_owner_only_atomically(&promoted_adapters_path(tm_dir), &raw)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write promoted_adapters: {e}")))
+        let path = tm_dir.join(file);
+        let mut data: T = storage::read_json_opt(&path).unwrap_or_default();
+        let (out, dirty) = mutate(&mut data)?;
+        if dirty {
+            storage::write_json_pretty_atomically(&path, &data)
+                .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write {file}: {e}")))?;
+        }
+        Ok(out)
     })
+}
+
+fn scrub_and_truncate(raw: &str, max_chars: usize) -> String {
+    PrivacyShield::scrub_secrets(raw.trim()).0.chars().take(max_chars).collect()
+}
+
+pub fn load_promoted_adapters(tm_dir: &Path) -> BTreeMap<String, PromotedCategoryAdapter> {
+    load_tm_json(tm_dir, "promoted_adapters.json")
 }
 
 pub fn detect_lora_flywheel_candidates(
@@ -247,18 +259,19 @@ pub fn promote_category_specialist_adapter(
         speed_ratio: decision.speed_ratio,
         promoted_at: Utc::now(),
     };
-    let mut map = load_promoted_adapters(tm_dir);
-    map.insert(cat, record.clone());
-    save_promoted_adapters(tm_dir, &map)?;
+    update_tm_json_locked(tm_dir, "promoted_adapters.json", |map: &mut BTreeMap<String, PromotedCategoryAdapter>| {
+        map.insert(cat, record.clone());
+        Ok(((), true))
+    })?;
     Ok((decision, Some(record)))
 }
 
 pub fn rollback_category_specialist_adapter(tm_dir: &Path, category: &str) -> Result<bool, TaskmarketError> {
     let cat = category.trim().to_ascii_lowercase();
-    let mut map = load_promoted_adapters(tm_dir);
-    let removed = map.remove(&cat).is_some();
-    if removed { save_promoted_adapters(tm_dir, &map)?; }
-    Ok(removed)
+    update_tm_json_locked(tm_dir, "promoted_adapters.json", |map: &mut BTreeMap<String, PromotedCategoryAdapter>| {
+        let removed = map.remove(&cat).is_some();
+        Ok((removed, removed))
+    })
 }
 
 /// Recommends a local model for a Taskmarket task, preferring (1) a verified promoted specialist
@@ -280,15 +293,14 @@ pub fn recommend_model_for_task_with_flywheel(
     for key in cat_keys {
         if let Some(pa) = promoted.get(&key) {
             return ModelRecommendation {
-                category: base.category,
                 model_id: pa.base_model_id.clone(),
                 adapter_id: Some(pa.adapter_id.clone()),
                 rationale: format!("Promoted specialist LoRA `{}` on `{}` ({:+.1}% holdout eval, {:.2}x speed, $0 local compute).", pa.adapter_id, pa.base_model_id, pa.quality_delta_pct, pa.speed_ratio),
                 estimated_compute_cost_usd: 0.0,
-                estimated_latency_secs: base.estimated_latency_secs,
                 fits_hardware: true,
                 installed: true,
                 missing_capability: None,
+                ..base
             };
         }
     }
@@ -525,27 +537,26 @@ pub fn classify_economy_turn(input: &EconomyRouteInput) -> EconomyRouteDecision 
         && !input.app_local_only
         && input.cloud_available;
 
+    let mk = |decision, prefer_local_first, reason: String| EconomyRouteDecision {
+        decision, prefer_local_first, complexity_score, reason,
+    };
+
     if !cloud_permitted {
         let why = if input.security_profile == SecurityProfile::LocalOnly || input.offline_enforced || input.app_local_only {
             "Local-only policy enforced — staying on $0 Local AI (cloud escalation disabled)."
         } else {
             "No Private Cloud route configured — staying on $0 Local AI."
         };
-        return EconomyRouteDecision {
-            decision: if input.local_available { EconomyDecisionKind::LocalZeroCost } else { EconomyDecisionKind::LocalFallbackCloudBlocked },
-            prefer_local_first: true,
-            complexity_score,
-            reason: why.into(),
-        };
+        let kind = if input.local_available { EconomyDecisionKind::LocalZeroCost } else { EconomyDecisionKind::LocalFallbackCloudBlocked };
+        return mk(kind, true, why.into());
     }
 
     if !input.task_margin_allows_cloud {
-        return EconomyRouteDecision {
-            decision: EconomyDecisionKind::LocalFallbackCloudBlocked,
-            prefer_local_first: true,
-            complexity_score,
-            reason: "Taskmarket Margin Guard cap reached — staying on $0 Local AI to preserve profit.".into(),
-        };
+        return mk(
+            EconomyDecisionKind::LocalFallbackCloudBlocked,
+            true,
+            "Taskmarket Margin Guard cap reached — staying on $0 Local AI to preserve profit.".into(),
+        );
     }
 
     let local_ctx = input.local_serving_context.unwrap_or(16_384);
@@ -568,15 +579,13 @@ pub fn classify_economy_turn(input: &EconomyRouteInput) -> EconomyRouteDecision 
         None
     };
 
-    if let Some(reason) = escalate_reason {
-        EconomyRouteDecision { decision: EconomyDecisionKind::EscalatePrivateCloud, prefer_local_first: false, complexity_score, reason }
-    } else {
-        EconomyRouteDecision {
-            decision: EconomyDecisionKind::LocalZeroCost,
-            prefer_local_first: true,
-            complexity_score,
-            reason: format!("Routine turn (score {complexity_score}/100, ~{} tok) fits $0 Local AI — zero cloud spend.", input.estimated_prompt_tokens),
-        }
+    match escalate_reason {
+        Some(reason) => mk(EconomyDecisionKind::EscalatePrivateCloud, false, reason),
+        None => mk(
+            EconomyDecisionKind::LocalZeroCost,
+            true,
+            format!("Routine turn (score {complexity_score}/100, ~{} tok) fits $0 Local AI — zero cloud spend.", input.estimated_prompt_tokens),
+        ),
     }
 }
 
@@ -670,26 +679,20 @@ pub struct PlaybookMemorySearchResult {
     pub known_dead_ends: Vec<DeadEndRecord>,
 }
 
-fn dead_ends_path(tm_dir: &Path) -> PathBuf { tm_dir.join("dead_ends.json") }
-
 pub fn load_dead_ends(tm_dir: &Path) -> Vec<DeadEndRecord> {
-    std::fs::read(dead_ends_path(tm_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    load_tm_json(tm_dir, "dead_ends.json")
 }
 
 pub fn record_dead_end(tm_dir: &Path, input: RecordDeadEndInput, caller_label: Option<&str>) -> Result<DeadEndRecord, TaskmarketError> {
-    let clean = |s: &str, cap: usize| -> String {
-        let (scrubbed, _) = PrivacyShield::scrub_secrets(s.trim());
-        scrubbed.chars().take(cap).collect()
-    };
-    let scope = clean(&input.scope, 80);
-    let title = clean(&input.title, 140);
-    let attempted_approach = clean(&input.attempted_approach, 800);
-    let failure_symptom = clean(&input.failure_symptom, 800);
-    let avoidance_rule = clean(&input.avoidance_rule, 600);
+    let scope = scrub_and_truncate(&input.scope, 80);
+    let title = scrub_and_truncate(&input.title, 140);
+    let attempted_approach = scrub_and_truncate(&input.attempted_approach, 800);
+    let failure_symptom = scrub_and_truncate(&input.failure_symptom, 800);
+    let avoidance_rule = scrub_and_truncate(&input.avoidance_rule, 600);
     if scope.is_empty() || title.is_empty() || avoidance_rule.is_empty() {
         return Err(TaskmarketError::InvalidState("scope, title, and avoidanceRule are required to record a dead-end.".into()));
     }
-    let tags: Vec<String> = input.tags.into_iter().map(|t| clean(&t, 40)).filter(|t| !t.is_empty()).take(12).collect();
+    let tags: Vec<String> = input.tags.into_iter().map(|t| scrub_and_truncate(&t, 40)).filter(|t| !t.is_empty()).take(12).collect();
     let rec = DeadEndRecord {
         id: format!("de-{}", &Uuid::new_v4().to_string()[..10]),
         scope, title, attempted_approach, failure_symptom, avoidance_rule, tags,
@@ -697,14 +700,11 @@ pub fn record_dead_end(tm_dir: &Path, input: RecordDeadEndInput, caller_label: O
         model_id: input.model_id,
         created_at: Utc::now(),
     };
-    with_taskmarket_lock(tm_dir, || {
-        let mut all = load_dead_ends(tm_dir);
-        all.retain(|existing| !(existing.scope.eq_ignore_ascii_case(&rec.scope) && existing.title.eq_ignore_ascii_case(&rec.title)));
+    update_tm_json_locked(tm_dir, "dead_ends.json", |all: &mut Vec<DeadEndRecord>| {
+        all.retain(|e| !(e.scope.eq_ignore_ascii_case(&rec.scope) && e.title.eq_ignore_ascii_case(&rec.title)));
         all.insert(0, rec.clone());
         all.truncate(MAX_DEAD_ENDS);
-        let raw = serde_json::to_vec_pretty(&all).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-        storage::write_owner_only_atomically(&dead_ends_path(tm_dir), &raw)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write dead_ends: {e}")))
+        Ok(((), true))
     })?;
     Ok(rec)
 }
@@ -722,26 +722,25 @@ pub fn search_playbooks_and_dead_ends(
     let q_words: Vec<String> = query.unwrap_or("").split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
         .map(|s| s.to_ascii_lowercase()).filter(|s| s.len() >= 3).take(12).collect();
     let tag_set: BTreeSet<String> = tags.iter().map(|t| t.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    let score = |scope_ok: bool, item_tags: &[String], hay: &str| -> Option<usize> {
+        let mut sc = if scope_ok { 10 } else { 0 };
+        sc += item_tags.iter().filter(|t| tag_set.contains(&t.to_ascii_lowercase())).count() * 4;
+        sc += q_words.iter().filter(|w| hay.contains(w.as_str())).count() * 3;
+        (sc > 0 || (scope_l.is_empty() && q_words.is_empty() && tag_set.is_empty())).then_some(sc)
+    };
 
     let mut scored_wins: Vec<(usize, &TaskPlaybookEntry)> = playbook.iter().filter(|e| e.accepted).filter_map(|e| {
-        let mut sc = 0usize;
-        if !scope_l.is_empty() && e.category.eq_ignore_ascii_case(&scope_l) { sc += 10; }
-        sc += e.tags.iter().filter(|t| tag_set.contains(&t.to_ascii_lowercase())).count() * 4;
+        let scope_ok = !scope_l.is_empty() && e.category.eq_ignore_ascii_case(&scope_l);
         let hay = format!("{} {} {}", e.category, e.tags.join(" "), e.winning_notes).to_ascii_lowercase();
-        sc += q_words.iter().filter(|w| hay.contains(w.as_str())).count() * 3;
-        if sc > 0 || (scope_l.is_empty() && q_words.is_empty() && tag_set.is_empty()) { Some((sc, e)) } else { None }
+        score(scope_ok, &e.tags, &hay).map(|sc| (sc, e))
     }).collect();
     scored_wins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.rating.cmp(&a.1.rating)));
     let winning_hints = scored_wins.into_iter().take(lim).map(|(_, e)| e.clone()).collect();
 
-    let all_dead = load_dead_ends(tm_dir);
-    let mut scored_dead: Vec<(usize, DeadEndRecord)> = all_dead.into_iter().filter_map(|d| {
-        let mut sc = 0usize;
-        if !scope_l.is_empty() && (d.scope.eq_ignore_ascii_case(&scope_l) || d.scope.to_ascii_lowercase().contains(&scope_l)) { sc += 10; }
-        sc += d.tags.iter().filter(|t| tag_set.contains(&t.to_ascii_lowercase())).count() * 4;
+    let mut scored_dead: Vec<(usize, DeadEndRecord)> = load_dead_ends(tm_dir).into_iter().filter_map(|d| {
+        let scope_ok = !scope_l.is_empty() && (d.scope.eq_ignore_ascii_case(&scope_l) || d.scope.to_ascii_lowercase().contains(&scope_l));
         let hay = format!("{} {} {} {} {}", d.scope, d.title, d.attempted_approach, d.failure_symptom, d.avoidance_rule).to_ascii_lowercase();
-        sc += q_words.iter().filter(|w| hay.contains(w.as_str())).count() * 3;
-        if sc > 0 || (scope_l.is_empty() && q_words.is_empty() && tag_set.is_empty()) { Some((sc, d)) } else { None }
+        score(scope_ok, &d.tags, &hay).map(|sc| (sc, d))
     }).collect();
     scored_dead.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.created_at.cmp(&a.1.created_at)));
     let known_dead_ends = scored_dead.into_iter().take(lim).map(|(_, d)| d).collect();
@@ -768,10 +767,8 @@ pub struct ScoutMatchAlert {
     pub created_at: DateTime<Utc>,
 }
 
-fn scout_alerts_path(tm_dir: &Path) -> PathBuf { tm_dir.join("scout_alerts.json") }
-
 pub fn load_scout_alerts(tm_dir: &Path) -> Vec<ScoutMatchAlert> {
-    std::fs::read(scout_alerts_path(tm_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    load_tm_json(tm_dir, "scout_alerts.json")
 }
 
 pub fn record_verified_scout_alert(
@@ -782,13 +779,13 @@ pub fn record_verified_scout_alert(
     estimated_fit: Option<&str>,
 ) -> Result<(ScoutMatchAlert, bool), TaskmarketError> {
     let now = Utc::now();
-    let (clean_reason, _) = PrivacyShield::scrub_secrets(scout_reason.trim());
-    let clean_reason: String = clean_reason.chars().take(320).collect();
-    let clean_fit = estimated_fit.map(|f| { let (s, _) = PrivacyShield::scrub_secrets(f.trim()); s.chars().take(120).collect::<String>() }).filter(|s| !s.is_empty());
-    with_taskmarket_lock(tm_dir, || {
-        let mut all = load_scout_alerts(tm_dir);
-        if let Some(existing) = all.iter().find(|a| a.task_id == detail.summary.id && (now - a.created_at).num_seconds() < SCOUT_DEDUPE_SECS) {
-            return Ok((existing.clone(), false));
+    let clean_reason = scrub_and_truncate(scout_reason, 320);
+    let clean_fit = estimated_fit.map(|f| scrub_and_truncate(f, 120)).filter(|s| !s.is_empty());
+    update_tm_json_locked(tm_dir, "scout_alerts.json", |all: &mut Vec<ScoutMatchAlert>| {
+        if let Some(existing) = all.iter().find(|a| {
+            a.task_id == detail.summary.id && (now - a.created_at).num_seconds() < SCOUT_DEDUPE_SECS
+        }) {
+            return Ok(((existing.clone(), false), false));
         }
         let alert = ScoutMatchAlert {
             alert_id: format!("sc-{}", &Uuid::new_v4().to_string()[..10]),
@@ -808,26 +805,20 @@ pub fn record_verified_scout_alert(
         all.retain(|a| a.task_id != alert.task_id);
         all.insert(0, alert.clone());
         all.truncate(MAX_SCOUT_ALERTS);
-        let raw = serde_json::to_vec_pretty(&all).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-        storage::write_owner_only_atomically(&scout_alerts_path(tm_dir), &raw)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write scout_alerts: {e}")))?;
-        Ok((alert, true))
+        Ok(((alert, true), true))
     })
 }
 
 pub fn dismiss_scout_alert(tm_dir: &Path, alert_id: &str) -> Result<bool, TaskmarketError> {
     let needle = alert_id.trim();
-    with_taskmarket_lock(tm_dir, || {
-        let mut all = load_scout_alerts(tm_dir);
+    update_tm_json_locked(tm_dir, "scout_alerts.json", |all: &mut Vec<ScoutMatchAlert>| {
         let mut changed = false;
-        for a in &mut all {
-            if a.alert_id == needle || a.task_id == needle { a.dismissed = true; changed = true; }
+        for a in all {
+            if a.alert_id == needle || a.task_id == needle {
+                a.dismissed = true;
+                changed = true;
+            }
         }
-        if changed {
-            let raw = serde_json::to_vec_pretty(&all).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-            storage::write_owner_only_atomically(&scout_alerts_path(tm_dir), &raw)
-                .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write scout_alerts: {e}")))?;
-        }
-        Ok(changed)
+        Ok((changed, changed))
     })
 }

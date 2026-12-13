@@ -32,13 +32,8 @@ struct CloakVmlxWorkerMain {
         // Keep MLX buffer cache and RAM-only paged KV pool tight across all RAM tiers
         // so active Local Chat stays lean and never crowds out macOS memory headroom.
         let physRAM = ProcessInfo.processInfo.physicalMemory
-        if physRAM < (12 << 30) {
-            Memory.cacheLimit = 64 * 1024 * 1024
-        } else if physRAM < (24 << 30) {
-            Memory.cacheLimit = 96 * 1024 * 1024
-        } else {
-            Memory.cacheLimit = 128 * 1024 * 1024
-        }
+        let ramTier = physRAM < (12 << 30) ? 64 : (physRAM < (24 << 30) ? 96 : 128)
+        Memory.cacheLimit = ramTier * 1024 * 1024
 
         let tokenizerLoader = CloakTokenizerLoader(inner: #huggingFaceTokenizerLoader())
 
@@ -80,24 +75,15 @@ struct CloakVmlxWorkerMain {
         let visionModelTypes = await VLMModelFactory.shared.typeRegistry.registeredModelTypes
         let visionLoaderBuildsType = modelType.map(visionModelTypes.contains) ?? false
 
+        let useVLM = requiresVLMFactory || (isVisionBundle && hasVisionProcessor && visionLoaderBuildsType)
         let container: ModelContainer
-        let supportsImages: Bool
+        let supportsImages = useVLM && hasVisionProcessor
         do {
-            if requiresVLMFactory {
-                // Qwen3.8-Flash-Next (`qwen4_exp`) is registered exclusively in VLMModelFactory
-                // (which also configures the read-only file-backed PLE n-gram table and vision tower).
-                container = try await VLMModelFactory.shared.loadContainer(
-                    from: directory, using: tokenizerLoader)
-                supportsImages = hasVisionProcessor
-            } else if isVisionBundle && hasVisionProcessor && visionLoaderBuildsType {
-                // Fail closed when a vision-capable bundle fails to load its vision projector.
-                container = try await VLMModelFactory.shared.loadContainer(
-                    from: directory, using: tokenizerLoader)
-                supportsImages = true
+            // Qwen3.8-Flash-Next (`qwen4_exp`) uses VLMModelFactory; vision bundles fail closed on projector load.
+            container = if useVLM {
+                try await VLMModelFactory.shared.loadContainer(from: directory, using: tokenizerLoader)
             } else {
-                container = try await LLMModelFactory.shared.loadContainer(
-                    from: directory, using: tokenizerLoader)
-                supportsImages = false
+                try await LLMModelFactory.shared.loadContainer(from: directory, using: tokenizerLoader)
             }
         } catch {
             stop("cannot load \(name): \(error)", status: modelUnreadable)
@@ -106,19 +92,11 @@ struct CloakVmlxWorkerMain {
         // Enable strictly in-memory (RAM-only, zero SSD writes) paged KV prefix caching
         // so multi-turn conversations and coding-agent loops reuse prompt prefixes ~12-15x faster
         // without ever persisting prompts or KV tensors to disk.
-        let maxCacheBlocks: Int
-        if physRAM < (12 << 30) {
-            maxCacheBlocks = 64
-        } else if physRAM < (24 << 30) {
-            maxCacheBlocks = 96
-        } else {
-            maxCacheBlocks = 128
-        }
         let cacheConfig = CacheCoordinatorConfig(
             usePagedCache: true,
             enableDiskCache: false,
             pagedBlockSize: 64,
-            maxCacheBlocks: maxCacheBlocks,
+            maxCacheBlocks: ramTier,
             modelKey: name)
         await container.enableCachingAsync(config: cacheConfig)
         let maxBatchSize = physRAM >= (16 << 30) ? 4 : 1

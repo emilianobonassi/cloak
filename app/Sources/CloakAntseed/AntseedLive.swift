@@ -1,3 +1,4 @@
+import CloakControl
 import Foundation
 import Synchronization
 
@@ -38,11 +39,7 @@ public enum Antseed {
         return .ready(Tool(binary: binary, version: version, path: path))
     }
 
-    private static func release(_ text: String) -> [Int]? {
-        let p = text.split(separator: ".", omittingEmptySubsequences: false)
-        let n = p.compactMap { $0.allSatisfy { $0.isASCII && $0.isNumber } ? Int($0) : nil }
-        return p.count == 3 && n.count == 3 ? n : nil
-    }
+    private static func release(_ text: String) -> [Int]? { CloakSemver.release(text) }
 
     public static func environment(path: String) -> [String: String] {
         let mine = ProcessInfo.processInfo.environment
@@ -152,34 +149,30 @@ public enum Antseed {
 
     @concurrent public static func fetchMarket() async throws(AntseedFailure) -> AntseedMarket {
         var req = URLRequest(url: marketEndpoint); req.timeoutInterval = 20; req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let cfg = URLSessionConfiguration.ephemeral; cfg.urlCache = nil; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false
-        let session = URLSession(configuration: cfg, delegate: NoRedirect(), delegateQueue: nil); defer { session.invalidateAndCancel() }
+        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 20, resourceTimeout: 30); defer { session.invalidateAndCancel() }
         do {
-            let (bytes, resp) = try await session.bytes(for: req), status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else { throw AntseedFailure("Market unavailable", detail: "Antscan answered \(status).") }
-            var data = Data()
-            for try await byte in bytes {
-                guard data.count < 16 << 20 else { throw AntseedFailure("Market unavailable", detail: "Antscan sent more than 16 MiB.") }
-                data.append(byte)
+            let (data, _) = try await session.cloakBoundedData(for: req, maxBytes: (16 << 20) - 1) { http in
+                guard http.statusCode == 200 else {
+                    throw AntseedFailure("Market unavailable", detail: "Antscan answered \(http.statusCode).")
+                }
             }
             return try JSONDecoder().decode(AntseedMarket.self, from: data)
-        } catch let failure as AntseedFailure { throw failure } catch { throw AntseedFailure("Market unavailable", detail: error.localizedDescription) }
+        } catch let failure as AntseedFailure {
+            throw failure
+        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
+            throw AntseedFailure("Market unavailable", detail: "Antscan sent more than 16 MiB.")
+        } catch {
+            throw AntseedFailure("Market unavailable", detail: error.localizedDescription)
+        }
     }
 
-    private static let loopback = {
-        let cfg = URLSessionConfiguration.ephemeral; cfg.urlCache = nil; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false; cfg.connectionProxyDictionary = [:]
-        return URLSession(configuration: cfg, delegate: NoRedirect(), delegateQueue: nil)
-    }()
+    private static let loopback = URLSession.cloakEphemeralNoRedirect(bypassProxies: true)
 
     @concurrent public static func local(_ path: String, body: Data? = nil) async throws(AntseedFailure) -> (status: Int, data: Data) {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(buyerPort)\(path)")!); req.timeoutInterval = body == nil ? 5 : 120
         if let body { req.httpMethod = "POST"; req.httpBody = body; req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         do { let (data, resp) = try await loopback.data(for: req); return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data) }
         catch { throw AntseedFailure("Not answering", detail: error.localizedDescription) }
-    }
-
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest: URLRequest) async -> URLRequest? { nil }
     }
 
     public static func start(_ tool: Tool, _ arguments: [String], extraEnvironment: [String: String] = [:], onLine: @escaping @Sendable (String) -> Void, onExit: @escaping @Sendable (Int32) -> Void) throws(AntseedFailure) -> AntseedProcess {

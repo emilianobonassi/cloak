@@ -1,15 +1,14 @@
 //! Personal Permission Center (`<data_dir>/permissions/{grants,audit}.json`, owner-only `0600`).
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ai_profile::AiProfileCategory;
-use crate::storage::{self, make_owner_only_dir, quarantine_corrupt_file, write_owner_only_atomically};
+use crate::storage::{self, SyncedJsonStore};
 use crate::task_grant::{GrantDecision, GrantEvaluationRequest, TaskGrant};
 
 const MAX_PERMISSION_AUDIT_ENTRIES: usize = 300;
@@ -84,29 +83,6 @@ pub struct PermissionAuditEntry { pub id: Uuid, pub timestamp: DateTime<Utc>, pu
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionCheckOutcome { Allowed { grant: PermissionGrant }, HardBlocked { reason: String }, NeedsPrompt }
 
-fn load_json_fail_closed<T: DeserializeOwned + Default>(path: &Path, label: &str) -> (T, Option<String>) {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(val) => (val, None),
-            Err(e) => {
-                let quarantined = quarantine_corrupt_file(path, &bytes, label);
-                let q_note = quarantined.as_ref().map(|p| format!(" (quarantined to {})", p.display())).unwrap_or_default();
-                (T::default(), Some(format!("corrupt {label}: {e}{q_note}")))
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (T::default(), None),
-        Err(e) => (T::default(), Some(format!("failed reading {label} ({}): {e}", path.display()))),
-    }
-}
-
-fn persist_json<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        make_owner_only_dir(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    let bytes = serde_json::to_vec_pretty(val).map_err(|e| format!("serialize {}: {e}", path.display()))?;
-    write_owner_only_atomically(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct BudgetHold {
     app_id: Uuid,
@@ -115,46 +91,28 @@ struct BudgetHold {
 }
 
 pub struct PermissionCenter {
-    grants_path: PathBuf,
-    task_grants_path: PathBuf,
-    audit_path: PathBuf,
-    grants: Vec<PermissionGrant>,
-    task_grants: Vec<TaskGrant>,
-    audit: Vec<PermissionAuditEntry>,
-    grants_stamp: Option<(std::time::SystemTime, u64)>,
-    task_grants_stamp: Option<(std::time::SystemTime, u64)>,
-    audit_stamp: Option<(std::time::SystemTime, u64)>,
+    grants: SyncedJsonStore<Vec<PermissionGrant>>,
+    task_grants: SyncedJsonStore<Vec<TaskGrant>>,
+    audit: SyncedJsonStore<Vec<PermissionAuditEntry>>,
     active_budget_holds: HashMap<Uuid, BudgetHold>,
-    corrupt_grants_error: Option<String>,
-    corrupt_task_grants_error: Option<String>,
     last_persistence_error: Option<String>,
 }
 
 impl PermissionCenter {
     pub fn open(data_dir: &Path) -> Self {
         let dir = data_dir.join("permissions");
-        let (grants_path, task_grants_path, audit_path) = (dir.join("grants.json"), dir.join("task-grants.json"), dir.join("audit.json"));
-        let (grants, corrupt_grants_error) = load_json_fail_closed(&grants_path, "permission-grants");
-        let (task_grants, corrupt_task_grants_error) = load_json_fail_closed(&task_grants_path, "task-grants");
-        let (audit, audit_err) = load_json_fail_closed(&audit_path, "permission-audit");
-        if let Some(ref e) = corrupt_grants_error { eprintln!("PermissionCenter fail-closed: {e}"); }
-        if let Some(ref e) = corrupt_task_grants_error { eprintln!("PermissionCenter fail-closed: {e}"); }
-        if let Some(ref e) = audit_err { eprintln!("PermissionCenter audit warning: {e}"); }
-        Self {
-            grants_stamp: storage::file_stamp(&grants_path),
-            task_grants_stamp: storage::file_stamp(&task_grants_path),
-            audit_stamp: storage::file_stamp(&audit_path),
-            grants_path, task_grants_path, audit_path, grants, task_grants, audit,
-            active_budget_holds: HashMap::new(),
-            corrupt_grants_error,
-            corrupt_task_grants_error,
-            last_persistence_error: None,
-        }
+        let grants = SyncedJsonStore::open(dir.join("grants.json"), "permission-grants", "permission-grants");
+        let task_grants = SyncedJsonStore::open(dir.join("task-grants.json"), "task-grants", "task-grants");
+        let audit = SyncedJsonStore::open(dir.join("audit.json"), "permission-audit", "permission-audit");
+        if let Some(e) = grants.corrupt_reason() { eprintln!("PermissionCenter fail-closed: {e}"); }
+        if let Some(e) = task_grants.corrupt_reason() { eprintln!("PermissionCenter fail-closed: {e}"); }
+        if let Some(e) = audit.corrupt_reason() { eprintln!("PermissionCenter audit warning: {e}"); }
+        Self { grants, task_grants, audit, active_budget_holds: HashMap::new(), last_persistence_error: None }
     }
 
-    pub fn is_corrupted(&self) -> bool { self.corrupt_grants_error.is_some() || self.corrupt_task_grants_error.is_some() }
-    pub fn is_grants_corrupted(&self) -> bool { self.corrupt_grants_error.is_some() }
-    pub fn corrupt_grants_error(&self) -> Option<&str> { self.corrupt_grants_error.as_deref() }
+    pub fn is_corrupted(&self) -> bool { self.grants.is_corrupted() || self.task_grants.is_corrupted() }
+    pub fn is_grants_corrupted(&self) -> bool { self.grants.is_corrupted() }
+    pub fn corrupt_grants_error(&self) -> Option<&str> { self.grants.corrupt_reason() }
     pub fn last_persistence_error(&self) -> Option<&str> { self.last_persistence_error.as_deref() }
 
     fn record_persist(&mut self, res: Result<(), String>) -> Result<(), String> {
@@ -167,54 +125,30 @@ impl PermissionCenter {
         res
     }
 
-    fn sync_grants(&mut self) {
-        let cur = storage::file_stamp(&self.grants_path);
-        if cur != self.grants_stamp {
-            let (g, corrupt) = load_json_fail_closed(&self.grants_path, "permission-grants");
-            self.grants = g;
-            self.corrupt_grants_error = corrupt;
-            self.grants_stamp = cur;
-        }
-    }
-    fn sync_task_grants(&mut self) {
-        let cur = storage::file_stamp(&self.task_grants_path);
-        if cur != self.task_grants_stamp {
-            let (tg, corrupt) = load_json_fail_closed(&self.task_grants_path, "task-grants");
-            self.task_grants = tg;
-            self.corrupt_task_grants_error = corrupt;
-            self.task_grants_stamp = cur;
-        }
-    }
     fn save_grants(&mut self) -> Result<(), String> {
-        if let Some(ref err) = self.corrupt_grants_error {
-            return Err(format!("Permission grant store is corrupted ({err}); failing closed."));
-        }
-        let res = persist_json(&self.grants_path, &self.grants);
-        if res.is_ok() { self.grants_stamp = storage::file_stamp(&self.grants_path); }
+        let res = self.grants.save_checked("Permission grant store", true);
         self.record_persist(res)
     }
+
     fn save_task_grants(&mut self) -> Result<(), String> {
-        if let Some(ref err) = self.corrupt_task_grants_error {
-            return Err(format!("Task grant store is corrupted ({err}); failing closed."));
-        }
-        let res = persist_json(&self.task_grants_path, &self.task_grants);
-        if res.is_ok() { self.task_grants_stamp = storage::file_stamp(&self.task_grants_path); }
+        let res = self.task_grants.save_checked("Task grant store", true);
         self.record_persist(res)
     }
+
     fn with_grants_lock<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let p = self.grants_path.clone();
+        let p = self.grants.path.clone();
         let mut slot = Some(f);
-        storage::with_file_lock::<R, std::io::Error>(&p, || { self.sync_grants(); Ok((slot.take().unwrap())(self)) })
-            .unwrap_or_else(|_| { self.sync_grants(); (slot.take().unwrap())(self) })
+        storage::with_file_lock::<R, std::io::Error>(&p, || { self.grants.sync(); Ok((slot.take().unwrap())(self)) })
+            .unwrap_or_else(|_| { self.grants.sync(); (slot.take().unwrap())(self) })
     }
 
     pub fn register_task_grant(&mut self, grant: TaskGrant) -> TaskGrant {
-        let p = self.task_grants_path.clone();
+        let p = self.task_grants.path.clone();
         let g = grant.clone();
         let _ = storage::with_file_lock::<(), std::io::Error>(&p, || {
-            self.sync_task_grants();
-            self.task_grants.retain(|x| x.grant_id != g.grant_id);
-            self.task_grants.insert(0, g.clone());
+            self.task_grants.sync();
+            self.task_grants.data.retain(|x| x.grant_id != g.grant_id);
+            self.task_grants.data.insert(0, g.clone());
             let _ = self.save_task_grants();
             Ok(())
         });
@@ -222,20 +156,16 @@ impl PermissionCenter {
     }
 
     pub fn list_task_grants(&self, now: DateTime<Utc>) -> Vec<TaskGrant> {
-        let (list, corrupt) = if storage::file_stamp(&self.task_grants_path) != self.task_grants_stamp {
-            load_json_fail_closed::<Vec<TaskGrant>>(&self.task_grants_path, "task-grants")
-        } else {
-            (self.task_grants.clone(), self.corrupt_task_grants_error.clone())
-        };
+        let (list, corrupt) = self.task_grants.snapshot();
         if corrupt.is_some() { return Vec::new(); }
         list.into_iter().filter(|g| g.is_active(now)).collect()
     }
 
     pub fn revoke_task_grant(&mut self, grant_id: Uuid, now: DateTime<Utc>) -> bool {
-        let p = self.task_grants_path.clone();
+        let p = self.task_grants.path.clone();
         storage::with_file_lock::<bool, std::io::Error>(&p, || {
-            self.sync_task_grants();
-            let Some(g) = self.task_grants.iter_mut().find(|g| g.grant_id == grant_id) else { return Ok(false) };
+            self.task_grants.sync();
+            let Some(g) = self.task_grants.data.iter_mut().find(|g| g.grant_id == grant_id) else { return Ok(false) };
             g.revoked_at = Some(now);
             let _ = self.save_task_grants();
             Ok(true)
@@ -243,11 +173,7 @@ impl PermissionCenter {
     }
 
     pub fn evaluate_task_grant(&self, grant_id: Uuid, req: &GrantEvaluationRequest, now: DateTime<Utc>) -> GrantDecision {
-        let (list, corrupt) = if storage::file_stamp(&self.task_grants_path) != self.task_grants_stamp {
-            load_json_fail_closed::<Vec<TaskGrant>>(&self.task_grants_path, "task-grants")
-        } else {
-            (self.task_grants.clone(), self.corrupt_task_grants_error.clone())
-        };
+        let (list, corrupt) = self.task_grants.snapshot();
         if let Some(err) = corrupt {
             return GrantDecision::Denied { code: "grant_store_corrupted".into(), reason: format!("Task grant store corrupted ({err}); failing closed.") };
         }
@@ -259,26 +185,23 @@ impl PermissionCenter {
 
     pub fn list_active_grants(&mut self, now: DateTime<Utc>) -> Vec<PermissionGrant> {
         self.with_grants_lock(|s| {
-            if s.corrupt_grants_error.is_some() { return Vec::new(); }
-            let before = s.grants.len();
+            if s.grants.corrupt_error.is_some() { return Vec::new(); }
+            let before = s.grants.data.len();
             // CRS-10: Keep exhausted-budget grants retained until expiry so zero remaining budget stays enforced.
-            s.grants.retain(|g| g.is_retained(now));
-            if s.grants.len() != before { let _ = s.save_grants(); }
-            s.grants.iter().filter(|g| g.is_active(now)).cloned().collect()
+            s.grants.data.retain(|g| g.is_retained(now));
+            if s.grants.data.len() != before { let _ = s.save_grants(); }
+            s.grants.data.iter().filter(|g| g.is_active(now)).cloned().collect()
         })
     }
 
     pub fn list_audit(&self) -> Vec<PermissionAuditEntry> {
-        let mut out = if storage::file_stamp(&self.audit_path) != self.audit_stamp {
-            load_json_fail_closed::<Vec<PermissionAuditEntry>>(&self.audit_path, "permission-audit").0
-        } else { self.audit.clone() };
+        let mut out = self.audit.snapshot().0;
         out.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
         out
     }
 
     pub fn check_and_consume(&mut self, app_id: Uuid, app_name: &str, scope: ContextPermissionScope, now: DateTime<Utc>) -> PermissionCheckOutcome {
-        if let Some(ref err) = self.corrupt_grants_error {
-            let reason = format!("Permission grant store is corrupted ({err}); failing closed.");
+        if let Some(reason) = self.grants.corrupt_msg("Permission grant store") {
             return PermissionCheckOutcome::HardBlocked { reason };
         }
         if scope.is_hard_blocked() {
@@ -287,18 +210,18 @@ impl PermissionCenter {
             return PermissionCheckOutcome::HardBlocked { reason };
         }
         let outcome = self.with_grants_lock(|s| {
-            if s.corrupt_grants_error.is_some() { return None; }
-            let before = s.grants.len();
-            s.grants.retain(|g| g.is_retained(now));
-            if s.grants.len() != before { let _ = s.save_grants(); }
-            if let Some(pos) = s.grants.iter().position(|g| g.app_id == app_id && g.scope == scope && g.is_active(now)) {
-                let grant = s.grants[pos].clone();
-                if let Some(rem) = s.grants[pos].remaining_uses {
+            if s.grants.corrupt_error.is_some() { return None; }
+            let before = s.grants.data.len();
+            s.grants.data.retain(|g| g.is_retained(now));
+            if s.grants.data.len() != before { let _ = s.save_grants(); }
+            if let Some(pos) = s.grants.data.iter().position(|g| g.app_id == app_id && g.scope == scope && g.is_active(now)) {
+                let grant = s.grants.data[pos].clone();
+                if let Some(rem) = s.grants.data[pos].remaining_uses {
                     if rem <= 1 {
-                        let removed = s.grants.remove(pos);
+                        let removed = s.grants.data.remove(pos);
                         s.active_budget_holds.retain(|_, h| h.grant_id != removed.id);
                     } else {
-                        s.grants[pos].remaining_uses = Some(rem - 1);
+                        s.grants.data[pos].remaining_uses = Some(rem - 1);
                     }
                     let _ = s.save_grants();
                 }
@@ -306,8 +229,7 @@ impl PermissionCenter {
             }
             None
         });
-        if let Some(ref err) = self.corrupt_grants_error {
-            let reason = format!("Permission grant store is corrupted ({err}); failing closed.");
+        if let Some(reason) = self.grants.corrupt_msg("Permission grant store") {
             return PermissionCheckOutcome::HardBlocked { reason };
         }
         if let Some(grant) = outcome {
@@ -332,8 +254,8 @@ impl PermissionCenter {
         inference_budget_micro_usd: Option<u64>,
         now: DateTime<Utc>,
     ) -> Result<PermissionGrant, String> {
-        if let Some(ref err) = self.corrupt_grants_error {
-            return Err(format!("Permission grant store is corrupted ({err}); failing closed."));
+        if let Some(msg) = self.grants.corrupt_msg("Permission grant store") {
+            return Err(msg);
         }
         if scope.is_hard_blocked() {
             return Err(format!("{} is hard-blocked and can never be granted.", scope.title()));
@@ -351,18 +273,18 @@ impl PermissionCenter {
             inference_budget_micro_usd: inference_budget_micro_usd.filter(|&v| v > 0), inference_spent_micro_usd: 0,
         };
         self.with_grants_lock(|s| {
-            if let Some(ref err) = s.corrupt_grants_error {
-                return Err(format!("Permission grant store is corrupted ({err}); failing closed."));
+            if let Some(msg) = s.grants.corrupt_msg("Permission grant store") {
+                return Err(msg);
             }
-            let prev_grants = s.grants.clone();
-            let replaced_ids: Vec<Uuid> = s.grants.iter()
+            let prev_grants = s.grants.data.clone();
+            let replaced_ids: Vec<Uuid> = s.grants.data.iter()
                 .filter(|g| g.app_id == app_id && g.scope == scope)
                 .map(|g| g.id)
                 .collect();
-            s.grants.retain(|g| !(g.app_id == app_id && g.scope == scope));
-            s.grants.push(grant.clone());
+            s.grants.data.retain(|g| !(g.app_id == app_id && g.scope == scope));
+            s.grants.data.push(grant.clone());
             if let Err(err) = s.save_grants() {
-                s.grants = prev_grants;
+                s.grants.data = prev_grants;
                 return Err(format!("Failed to persist permission grant: {err}"));
             }
             if !replaced_ids.is_empty() {
@@ -393,15 +315,11 @@ impl PermissionCenter {
     }
 
     fn constraining_budget_grant(&self, app_id: Uuid, now: DateTime<Utc>) -> Option<(Uuid, u64)> {
-        self.constraining_budget_grant_in(&self.grants, app_id, now)
+        self.constraining_budget_grant_in(&self.grants.data, app_id, now)
     }
 
     pub fn active_inference_budget_remaining_micro_usd(&self, app_id: Uuid, now: DateTime<Utc>) -> Option<u64> {
-        let (grants, corrupt) = if storage::file_stamp(&self.grants_path) != self.grants_stamp {
-            load_json_fail_closed::<Vec<PermissionGrant>>(&self.grants_path, "permission-grants")
-        } else {
-            (self.grants.clone(), self.corrupt_grants_error.clone())
-        };
+        let (grants, corrupt) = self.grants.snapshot();
         if corrupt.is_some() {
             return Some(0);
         }
@@ -417,9 +335,9 @@ impl PermissionCenter {
         max_micro_usd: u64,
         now: DateTime<Utc>,
     ) -> Result<Option<Uuid>, String> {
-        self.sync_grants();
-        if let Some(ref err) = self.corrupt_grants_error {
-            return Err(format!("Permission grant store is corrupted ({err}); failing closed."));
+        self.grants.sync();
+        if let Some(msg) = self.grants.corrupt_msg("Permission grant store") {
+            return Err(msg);
         }
         let Some((grant_id, remaining)) = self.constraining_budget_grant(app_id, now) else {
             return Ok(None);
@@ -435,7 +353,7 @@ impl PermissionCenter {
     fn record_inference_spend_for_grant(&mut self, grant_id: Uuid, app_id: Uuid, micro_usd: u64, now: DateTime<Utc>) {
         if micro_usd == 0 { return; }
         let matched = self.with_grants_lock(|s| {
-            if let Some(g) = s.grants.iter_mut().find(|g| g.id == grant_id && g.inference_budget_micro_usd.is_some()) {
+            if let Some(g) = s.grants.data.iter_mut().find(|g| g.id == grant_id && g.inference_budget_micro_usd.is_some()) {
                 g.inference_spent_micro_usd = g.inference_spent_micro_usd.saturating_add(micro_usd);
                 let _ = s.save_grants();
                 true
@@ -468,7 +386,7 @@ impl PermissionCenter {
         self.with_grants_lock(|s| {
             let target_id = s.constraining_budget_grant(app_id, now).map(|(id, _)| id);
             if let Some(gid) = target_id
-                && let Some(g) = s.grants.iter_mut().find(|g| g.id == gid)
+                && let Some(g) = s.grants.data.iter_mut().find(|g| g.id == gid)
             {
                 g.inference_spent_micro_usd = g.inference_spent_micro_usd.saturating_add(micro_usd);
                 let _ = s.save_grants();
@@ -478,8 +396,8 @@ impl PermissionCenter {
 
     pub fn revoke(&mut self, grant_id: Uuid) -> bool {
         let removed = self.with_grants_lock(|s| {
-            let pos = s.grants.iter().position(|g| g.id == grant_id)?;
-            let r = s.grants.remove(pos);
+            let pos = s.grants.data.iter().position(|g| g.id == grant_id)?;
+            let r = s.grants.data.remove(pos);
             s.active_budget_holds.retain(|_, h| h.grant_id != grant_id);
             let _ = s.save_grants();
             Some(r)
@@ -491,22 +409,21 @@ impl PermissionCenter {
 
     pub fn revoke_all(&mut self) {
         self.with_grants_lock(|s| {
-            s.grants.clear();
+            s.grants.data.clear();
             s.active_budget_holds.clear();
             let _ = s.save_grants();
         });
     }
 
     pub fn record_audit(&mut self, app_id: Uuid, app_name: &str, scope: ContextPermissionScope, decision: &str, detail: &str) {
-        let p = self.audit_path.clone();
+        let p = self.audit.path.clone();
         let entry = PermissionAuditEntry { id: Uuid::new_v4(), timestamp: Utc::now(), app_id, app_name: app_name.into(), scope, decision: decision.into(), detail: detail.into() };
         let _ = storage::with_file_lock::<(), std::io::Error>(&p, || {
-            if storage::file_stamp(&p) != self.audit_stamp { self.audit = load_json_fail_closed(&p, "permission-audit").0; }
-            self.audit.insert(0, entry);
-            self.audit.truncate(MAX_PERMISSION_AUDIT_ENTRIES);
-            let res = persist_json(&p, &self.audit);
+            self.audit.sync();
+            self.audit.data.insert(0, entry);
+            self.audit.data.truncate(MAX_PERMISSION_AUDIT_ENTRIES);
+            let res = self.audit.save_checked("Permission audit store", false);
             let _ = self.record_persist(res);
-            self.audit_stamp = storage::file_stamp(&p);
             Ok(())
         });
     }
@@ -515,6 +432,7 @@ impl PermissionCenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn hard_blocks_financial_and_publish_and_consumes_once_grant() {

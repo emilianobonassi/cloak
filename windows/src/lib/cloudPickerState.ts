@@ -55,181 +55,163 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
 export const cloudTabForRoute = (route: CloudRoute): Exclude<CloudProviderTab, "wallets"> =>
   CLOUD_PROVIDERS.find((p) => p.route === route)?.tab ?? "near";
 
+const mk = (
+  isReady: boolean, actionLabel: string, creditsText: string, detail: string,
+): CloudProviderItemState => ({ isReady, actionLabel, creditsText, detail });
+const creditsOff = (what: string) =>
+  mk(true, "Configure", "Credits off", `Turn on Show Credits to check ${what}`);
+const apiKeyState = (has: boolean | undefined, name: string) =>
+  has ? mk(true, "Configure", "API key", `${name} API key saved`)
+    : mk(false, "Add key", "No key", `Add a ${name} API key in Cloud AI`);
+const chainCheck = (c: ChainBalanceSummaryDto["chains"][number] | undefined, errMsg: string) =>
+  c?.unavailable ? mk(false, "Configure", "Check failed", c.error ?? errMsg)
+    : c?.hasBalance ? mk(true, "Configure", c.amountText, `Ready · ${c.amountText}`) : null;
+
 export function evaluateCloudProviderState(
   route: CloudRoute,
   ctx: {
     state: Pick<AppStateSnapshot, "platform" | "venicePays">;
-    credentialsStatus: ProviderCredentialsStatusDto | null;
-    phase3Status: Phase3RuntimeStatusDto | null;
-    balances: ChainBalanceSummaryDto | null;
-    veniceCredit: VeniceCreditBalanceDto | null;
-    orbio: OrbioSuiteStatusDto | null;
-    og: OgStatusLite | null;
-    ogOpg: OgOpgLite | null;
+    credentialsStatus: ProviderCredentialsStatusDto | null; phase3Status: Phase3RuntimeStatusDto | null;
+    balances: ChainBalanceSummaryDto | null; veniceCredit: VeniceCreditBalanceDto | null;
+    orbio: OrbioSuiteStatusDto | null; og: OgStatusLite | null; ogOpg: OgOpgLite | null;
     showCredits?: boolean;
   },
 ): CloudProviderItemState {
-  const { state, credentialsStatus: creds, phase3Status: p3, balances, veniceCredit, orbio, og, ogOpg, showCredits = true } = ctx;
-  const creditsHidden = showCredits === false;
-  const findChain = (pred: (id: string, name: string) => boolean) =>
-    balances?.chains.find((c) => pred(c.id.toLowerCase(), c.name.toLowerCase()));
+  const { state, credentialsStatus: creds, phase3Status: p3, balances, veniceCredit, orbio, og, ogOpg } = ctx;
+  const creditsHidden = ctx.showCredits === false;
+  const findChain = (...terms: string[]) =>
+    balances?.chains.find((c) =>
+      terms.some((t) => c.id.toLowerCase().includes(t) || c.name.toLowerCase().includes(t)),
+    );
 
   switch (route) {
     case "zkapi": {
       if (state.platform === "linux" || p3?.zkapiSupported === false) {
-        return { isReady: false, actionLabel: "Configure", creditsText: "Unavailable", detail: "Sealed VM / zkAPI is not available on this platform yet" };
+        return mk(
+          false, "Configure", "Unavailable", "Sealed VM / zkAPI is not available on this platform yet",
+        );
       }
-      if (creditsHidden && !balances) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check zkAPI ETH deposit balance" };
-      }
-      const ethChain = findChain((id, name) => id.includes("zkapi") || id.includes("eth") || name.includes("zkapi"));
-      if (ethChain?.unavailable) {
-        return { isReady: false, actionLabel: "Configure", creditsText: "Check failed", detail: ethChain.error ?? "Could not check zkAPI deposit" };
-      }
-      if (ethChain?.hasBalance) {
-        return { isReady: true, actionLabel: "Configure", creditsText: ethChain.amountText, detail: `Ready · ${ethChain.amountText}` };
-      }
-      const text = balances?.totalEthText ?? ethChain?.amountText ?? "0 ETH";
-      return { isReady: false, actionLabel: "Deposit", creditsText: text, detail: "Deposit ETH in Cloud AI to use Anon Inference" };
+      if (creditsHidden && !balances) return creditsOff("zkAPI ETH deposit balance");
+      const chain = findChain("zkapi", "eth");
+      const hit = chainCheck(chain, "Could not check zkAPI deposit");
+      if (hit) return hit;
+      const text = balances?.totalEthText ?? chain?.amountText ?? "0 ETH";
+      return mk(false, "Deposit", text, "Deposit ETH in Cloud AI to use Anon Inference");
     }
-    case "near": {
-      if (creds?.hasNearKey) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "NEAR AI API key saved" };
-      }
-      return { isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a NEAR AI API key in Cloud AI" };
-    }
+    case "near":
+      return apiKeyState(creds?.hasNearKey, "NEAR AI");
     case "tempo": {
-      if (creditsHidden && !balances) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Tempo USDC.e balance" };
-      }
-      const chain = findChain((id, name) => id.includes("tempo") || id.includes("boundless") || name.includes("tempo") || name.includes("boundless"));
-      if (chain?.unavailable) {
-        return { isReady: false, actionLabel: "Configure", creditsText: "Check failed", detail: chain.error ?? "Could not read Boundless balance" };
-      }
-      if (chain?.hasBalance) {
-        return { isReady: true, actionLabel: "Configure", creditsText: chain.amountText, detail: `Ready · ${chain.amountText}` };
-      }
+      if (creditsHidden && !balances) return creditsOff("Tempo USDC.e balance");
+      const chain = findChain("tempo", "boundless");
+      const hit = chainCheck(chain, "Could not read Boundless balance");
+      if (hit) return hit;
       if (chain && !chain.address) {
-        return { isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create a Tempo wallet in Cloud AI" };
+        return mk(false, "Add wallet", "No wallet", "Create a Tempo wallet in Cloud AI");
       }
-      return { isReady: false, actionLabel: "Fund", creditsText: chain?.amountText ?? "$0.00", detail: "Add Tempo USDC.e to use Boundless" };
+      return mk(false, "Fund", chain?.amountText ?? "$0.00", "Add Tempo USDC.e to use Boundless");
     }
     case "venice": {
       if (state.venicePays === "key") {
-        if (!creds?.hasVeniceKey) {
-          return { isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a Venice API key in Cloud AI" };
-        }
-        if (veniceCredit?.apiKeyStop) {
-          return { isReady: false, actionLabel: "Fix key", creditsText: "Key error", detail: veniceCredit.apiKeyStop };
-        }
-        if (veniceCredit && veniceCredit.apiKeyCanSpend === false) {
-          return { isReady: false, actionLabel: "Fix key", creditsText: "Denied", detail: "Venice API key cannot spend" };
+        if (!creds?.hasVeniceKey) return apiKeyState(false, "Venice");
+        if (veniceCredit?.apiKeyStop) return mk(false, "Fix key", "Key error", veniceCredit.apiKeyStop);
+        if (veniceCredit?.apiKeyCanSpend === false) {
+          return mk(false, "Fix key", "Denied", "Venice API key cannot spend");
         }
         const diem = veniceCredit?.apiKeyDiem ?? 0;
         const usd = veniceCredit?.apiKeyUsd ?? 0;
         const bundled = veniceCredit?.apiKeyBundledCredits ?? 0;
-        if (veniceCredit && veniceCredit.apiKeyDiem !== null && veniceCredit.apiKeyUsd !== null && diem <= 0 && usd <= 0 && bundled <= 0) {
-          return { isReady: false, actionLabel: "Top up", creditsText: "$0.00", detail: "Venice account has 0 credits" };
-        }
-        const parts: string[] = [];
-        if (diem > 0) parts.push(`${diem.toFixed(2)} DIEM`);
-        if (usd > 0) parts.push(USD_FMT.format(usd));
-        else if (bundled > 0 && parts.length === 0) parts.push(USD_FMT.format(bundled));
+        const zeroKey = veniceCredit && veniceCredit.apiKeyDiem !== null
+          && veniceCredit.apiKeyUsd !== null && diem <= 0 && usd <= 0 && bundled <= 0;
+        if (zeroKey) return mk(false, "Top up", "$0.00", "Venice account has 0 credits");
+        const parts = [
+          diem > 0 ? `${diem.toFixed(2)} DIEM` : null,
+          usd > 0 ? USD_FMT.format(usd) : bundled > 0 && diem <= 0 ? USD_FMT.format(bundled) : null,
+        ].filter(Boolean) as string[];
         const creditsText = parts.length > 0 ? parts.join(" · ") : "API key";
-        return { isReady: true, actionLabel: "Configure", creditsText, detail: `Ready · ${creditsText}` };
+        return mk(true, "Configure", creditsText, `Ready · ${creditsText}`);
       }
-      if (creditsHidden && !veniceCredit && !balances) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Venice wallet balance" };
-      }
+      if (creditsHidden && !veniceCredit && !balances) return creditsOff("Venice wallet balance");
       const walletUsd = veniceCredit?.walletCreditUsd ?? 0;
       const baseMicro = veniceCredit?.walletBaseUsdcMicro ?? 0;
-      const chain = findChain((id, name) => id.includes("venice") || name.includes("venice"));
+      const chain = findChain("venice");
       if (walletUsd > 0) {
         const text = USD_FMT.format(walletUsd);
-        return { isReady: true, actionLabel: "Configure", creditsText: text, detail: `Ready · ${text} Venice credit` };
+        return mk(true, "Configure", text, `Ready · ${text} Venice credit`);
       }
       if (baseMicro > 0) {
         const text = `${USD_FMT.format(baseMicro / 1_000_000)} Base`;
-        return { isReady: true, actionLabel: "Top up", creditsText: text, detail: `${text} ready to top up Venice` };
+        return mk(true, "Top up", text, `${text} ready to top up Venice`);
       }
-      if (chain?.hasBalance) {
-        return { isReady: true, actionLabel: "Configure", creditsText: chain.amountText, detail: `Ready · ${chain.amountText}` };
-      }
+      if (chain?.hasBalance) return mk(true, "Configure", chain.amountText, `Ready · ${chain.amountText}`);
       if (chain && !chain.address) {
-        return { isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create a Venice Base wallet in Cloud AI" };
+        return mk(false, "Add wallet", "No wallet", "Create a Venice Base wallet in Cloud AI");
       }
-      return { isReady: false, actionLabel: "Fund", creditsText: chain?.amountText ?? "$0.00", detail: "Add Venice credit or Base USDC" };
+      return mk(false, "Fund", chain?.amountText ?? "$0.00", "Add Venice credit or Base USDC");
     }
     case "surplus": {
-      if (creds?.hasSurplusKey) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "Surplus API key saved" };
-      }
-      if (creditsHidden && !balances) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Surplus Base USDC balance" };
-      }
-      const chain = findChain((id, name) => id.includes("surplus") || name.includes("surplus"));
-      if (chain?.hasBalance) {
-        return { isReady: true, actionLabel: "Configure", creditsText: chain.amountText, detail: `Ready · ${chain.amountText}` };
-      }
-      return { isReady: false, actionLabel: "Add key", creditsText: chain?.amountText ?? "No key", detail: "Add a Surplus API key or fund Base USDC in Cloud AI" };
+      if (creds?.hasSurplusKey) return apiKeyState(true, "Surplus");
+      if (creditsHidden && !balances) return creditsOff("Surplus Base USDC balance");
+      const chain = findChain("surplus");
+      if (chain?.hasBalance) return mk(true, "Configure", chain.amountText, `Ready · ${chain.amountText}`);
+      return mk(
+        false, "Add key", chain?.amountText ?? "No key",
+        "Add a Surplus API key or fund Base USDC in Cloud AI",
+      );
     }
     case "orbio_incognito":
     case "orbio_gateway": {
       const conn = orbio?.connection;
       if (conn?.state === "connected") {
         const bal = conn.keyInfo?.balanceUsd;
-        const creditsText = typeof bal === "number" && Number.isFinite(bal) ? USD_FMT.format(bal) : "Connected";
-        const funded = bal == null || (Number.isFinite(bal) && bal > 0);
-        const workerReady = route === "orbio_gateway" || orbio?.incognitoWorkerReady !== false;
-        if (!funded) return { isReady: false, actionLabel: "Fund", creditsText, detail: "Orbio account balance is $0.00" };
-        if (!workerReady) return { isReady: false, actionLabel: "Configure", creditsText, detail: orbio?.incognitoWorkerDetail ?? "Orbio Incognito worker not ready" };
-        return { isReady: true, actionLabel: "Configure", creditsText, detail: `Ready · ${creditsText}` };
+        const text = typeof bal === "number" && Number.isFinite(bal) ? USD_FMT.format(bal) : "Connected";
+        if (bal != null && (!Number.isFinite(bal) || bal <= 0)) {
+          return mk(false, "Fund", text, "Orbio account balance is $0.00");
+        }
+        if (route === "orbio_incognito" && orbio?.incognitoWorkerReady === false) {
+          const detail = orbio.incognitoWorkerDetail ?? "Orbio Incognito worker not ready";
+          return mk(false, "Configure", text, detail);
+        }
+        return mk(true, "Configure", text, `Ready · ${text}`);
       }
       if (conn?.state === "refreshUncertain") {
-        return { isReady: false, actionLabel: "Reconnect", creditsText: "Reconnect", detail: "Orbio session needs reconnection" };
+        return mk(false, "Reconnect", "Reconnect", "Orbio session needs reconnection");
       }
-      const configured = creds?.configuredProviders?.includes(route);
-      if (configured) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "Connected", detail: "Orbio account connected" };
+      if (creds?.configuredProviders?.includes(route)) {
+        return mk(true, "Configure", "Connected", "Orbio account connected");
       }
-      return { isReady: false, actionLabel: "Sign in", creditsText: "Not signed in", detail: "Sign in to Orbio in Cloud AI" };
+      return mk(false, "Sign in", "Not signed in", "Sign in to Orbio in Cloud AI");
     }
     case "opengradient_private": {
-      const configured = og ? (og.authKind === "developerApiKey" || og.authKind === "chatSession") : Boolean(creds?.configuredProviders?.includes(route));
-      if (configured) {
-        const text = og?.authKind === "chatSession" ? "Signed in" : "API key";
-        return { isReady: true, actionLabel: "Configure", creditsText: text, detail: `OpenGradient Private ready (${text})` };
-      }
-      return { isReady: false, actionLabel: "Sign in", creditsText: "Not signed in", detail: "Sign in or add an OpenGradient key in Cloud AI" };
+      const ok = og
+        ? og.authKind === "developerApiKey" || og.authKind === "chatSession"
+        : Boolean(creds?.configuredProviders?.includes(route));
+      if (!ok) return mk(false, "Sign in", "Not signed in", "Sign in or add an OpenGradient key in Cloud AI");
+      const text = og?.authKind === "chatSession" ? "Signed in" : "API key";
+      return mk(true, "Configure", text, `OpenGradient Private ready (${text})`);
     }
     case "opengradient_verified": {
-      const hasWallet = Boolean(og?.walletAddress) || Boolean(creds?.configuredProviders?.includes(route));
-      if (!hasWallet) {
-        return { isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create an OpenGradient Base $OPG wallet in Cloud AI" };
+      if (!og?.walletAddress && !creds?.configuredProviders?.includes(route)) {
+        return mk(
+          false, "Add wallet", "No wallet", "Create an OpenGradient Base $OPG wallet in Cloud AI",
+        );
       }
       if (og?.paymentUncertainPending) {
-        return { isReady: false, actionLabel: "Configure", creditsText: ogOpg?.opgBalanceDisplay ?? "Pending", detail: "Pending $OPG payment guard needs review" };
+        const disp = ogOpg?.opgBalanceDisplay ?? "Pending";
+        return mk(false, "Configure", disp, "Pending $OPG payment guard needs review");
       }
       if (ogOpg) {
         const numeric = Number.parseFloat(ogOpg.opgBalanceDisplay.replaceAll(",", ""));
-        const funded = Number.isFinite(numeric) ? numeric > 0 : Boolean(ogOpg.opgBalanceWei && ogOpg.opgBalanceWei !== "0");
+        const funded = Number.isFinite(numeric)
+          ? numeric > 0 : Boolean(ogOpg.opgBalanceWei && ogOpg.opgBalanceWei !== "0");
         const disp = ogOpg.opgBalanceDisplay || "0 OPG";
-        if (funded && ogOpg.hasMinimumGas) {
-          return { isReady: true, actionLabel: "Configure", creditsText: disp, detail: `Ready · ${disp}` };
-        }
-        return { isReady: false, actionLabel: "Fund", creditsText: disp, detail: funded ? "Needs Base ETH for Permit2 gas" : "Fund Base $OPG wallet in Cloud AI" };
+        if (funded && ogOpg.hasMinimumGas) return mk(true, "Configure", disp, `Ready · ${disp}`);
+        const msg = funded ? "Needs Base ETH for Permit2 gas" : "Fund Base $OPG wallet in Cloud AI";
+        return mk(false, "Fund", disp, msg);
       }
-      if (creditsHidden) {
-        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Base $OPG balance" };
-      }
-      return { isReady: false, actionLabel: "Configure", creditsText: "Wallet ready", detail: "Check Base $OPG balance in Cloud AI" };
+      if (creditsHidden) return creditsOff("Base $OPG balance");
+      return mk(false, "Configure", "Wallet ready", "Check Base $OPG balance in Cloud AI");
     }
-    default: {
-      const hasKey = Boolean(creds?.configuredProviders?.includes(route));
-      const title = DOOR_ROUTE_META[route].shortLabel;
-      return hasKey
-        ? { isReady: true, actionLabel: "Configure", creditsText: "API key", detail: `${title} API key saved` }
-        : { isReady: false, actionLabel: "Add key", creditsText: "No key", detail: `Add a ${title} API key in Cloud AI` };
-    }
+    default:
+      return apiKeyState(creds?.configuredProviders?.includes(route), DOOR_ROUTE_META[route].shortLabel);
   }
 }

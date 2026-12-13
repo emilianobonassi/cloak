@@ -25,22 +25,19 @@ extension Chat {
             let targetNearModel = resolvedNearModelID(for: conversation)
             if conversation.nearModel == nil { conversation.nearModel = targetNearModel; update(conversation) }
             guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
-            sendTasks[turn] = Task {
-                defer { sendTasks[turn] = nil }
+            runSendTask(turn) {
                 do throws(NearStop) {
-                    let answer = try await nearMode.send(turn, in: shielded.wire, route: route, model: targetNearModel)
-                    let restored = restoreAnswer(answer.text, turn: turn, using: shielded.map)
-                    if let signature = answer.signature { sentCloudReceipts[turn]?.nearSignature = signature }
-                    let modelMeta = nearMode.models.first { $0.id == targetNearModel } ?? NearModel.defaultCatalog.first { $0.id == targetNearModel }
+                    let answer = try await self.nearMode.send(turn, in: shielded.wire, route: route, model: targetNearModel)
+                    if let signature = answer.signature { self.sentCloudReceipts[turn]?.nearSignature = signature }
+                    let modelMeta = self.nearMode.models.first { $0.id == targetNearModel } ?? NearModel.defaultCatalog.first { $0.id == targetNearModel }
                     let usage = CloudUsageReceipt.forNearCompletion(
                         promptTokens: answer.tokens?.input, answerTokens: answer.tokens?.output,
                         inputPerMillionUSD: modelMeta?.inputPricePerMillion.map { Decimal($0) },
                         outputPerMillionUSD: modelMeta?.outputPricePerMillion.map { Decimal($0) })
-                    applyUsageReceipt(usage, for: turn)
-                    finish(turn, in: id, .success(restored), tokens: answer.tokens, nearSignature: answer.signature, cloudUsage: usage)
+                    self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: shielded.map, tokens: answer.tokens, nearSignature: answer.signature, usage: usage)
                 } catch {
-                    if error.sent { applyUsageReceipt(.unresolvedNear(reason: error.kind.rawValue), for: turn) }
-                    finish(turn, in: id, .failure(.near(error)))
+                    if error.sent { self.applyUsageReceipt(.unresolvedNear(reason: error.kind.rawValue), for: turn) }
+                    self.finish(turn, in: id, .failure(.near(error)))
                 }
             }
             return
@@ -117,18 +114,17 @@ extension Chat {
                 stampTokenProvider(.surplus, on: &conversation)
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 let identity = identity(of: id)
-                sendTasks[turn] = Task { [weak self] in
-                    guard let self else { return }
-                    defer { self.sendTasks[turn] = nil }
+                runSendTask(turn) {
                     do throws(SurplusStop) {
                         let answer = try await self.surplusMode.send(turn, in: shielded.wire, chat: chatConfig, identity: identity)
-                        let tokens: Tokens? = if let i = answer.promptTokens, let o = answer.answerTokens { Tokens(input: i, output: o) } else { nil }
+                        let tokens = Self.makeTokens(prompt: answer.promptTokens, answer: answer.answerTokens)
                         let matchedModel = self.surplusMode.models?.first { $0.id == chatConfig.model }
-                        let usage = CloudUsageReceipt.forSurplusCompletion(pays: chatConfig.pays, buyerCostMicro: answer.receipt.buyerCostMicro, promptTokens: answer.promptTokens, answerTokens: answer.answerTokens, inputPerMillionUSD: matchedModel?.inputPerMillion, outputPerMillionUSD: matchedModel?.outputPerMillion)
-                        self.applyUsageReceipt(usage, for: turn)
-                        let restored = self.restoreAnswer(answer.text, turn: turn, using: shielded.map)
+                        let usage = CloudUsageReceipt.forSurplusCompletion(
+                            pays: chatConfig.pays, buyerCostMicro: answer.receipt.buyerCostMicro,
+                            promptTokens: answer.promptTokens, answerTokens: answer.answerTokens,
+                            inputPerMillionUSD: matchedModel?.inputPerMillion, outputPerMillionUSD: matchedModel?.outputPerMillion)
                         self.sentCloudReceipts[turn]?.surplusReceipt = answer.receipt
-                        self.finish(turn, in: id, .success(restored), tokens: tokens, cloudUsage: usage, surplusReceipt: answer.receipt)
+                        self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: shielded.map, tokens: tokens, usage: usage, surplusReceipt: answer.receipt)
                     } catch {
                         let unresolved: CloudUsageReceipt? = error.sent ? .unresolvedSurplus(pays: chatConfig.pays, reason: error.kind.rawValue) : nil
                         if let unresolved { self.applyUsageReceipt(unresolved, for: turn) }
@@ -142,30 +138,23 @@ extension Chat {
                 stampTokenProvider(.boundless, on: &conversation)
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 let identity = identity(of: id), (model, exchange) = (wallet.model, wallet.exchange), attributeCloak = settings.boundlessAttribution
-                sendTasks[turn] = Task {
-                    defer { sendTasks[turn] = nil }
-                    let result: Result<String, SendStop.Reason>
-                    var tokens: Tokens?
-                    var usageReceipt: CloudUsageReceipt?
+                runSendTask(turn) {
                     do throws(RemoteStop) {
                         let answer = try await Remote.sendWithReceipt(
                             turn, in: shielded.wire, model: model, identity: identity,
                             key: { try WalletKeychain.key() }, deposits: deposits, exchange: exchange, attributeCloak: attributeCloak)
-                        let pricing = wallet.look?.models.first { $0.id == model }?.pricing
+                        let pricing = self.wallet.look?.models.first { $0.id == model }?.pricing
                         let usage = CloudUsageReceipt.forBoundlessCompletion(
                             voucherDeltaMicroUSD: answer.voucherDeltaMicroUSD,
                             promptTokens: answer.tokens?.input, answerTokens: answer.tokens?.output,
                             inputPerMillionUSD: pricing.map { Decimal($0.input) },
                             outputPerMillionUSD: pricing.map { Decimal($0.output) })
-                        applyUsageReceipt(usage, for: turn)
-                        tokens = answer.tokens; usageReceipt = usage
-                        result = .success(restoreAnswer(answer.text, turn: turn, using: shielded.map))
+                        self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: shielded.map, tokens: answer.tokens, usage: usage)
                     } catch {
-                        if error.code == .answerRefused { applyUsageReceipt(.unresolvedBoundless(reason: error.code.rawValue), for: turn) }
-                        result = .failure(.tempo(error))
+                        if error.code == .answerRefused { self.applyUsageReceipt(.unresolvedBoundless(reason: error.code.rawValue), for: turn) }
+                        self.finish(turn, in: id, .failure(.tempo(error)))
                     }
-                    finish(turn, in: id, result, tokens: tokens, cloudUsage: usageReceipt)
-                    await wallet.refresh()
+                    await self.wallet.refresh()
                 }
                 return
 
@@ -173,18 +162,15 @@ extension Chat {
                 let modelID = settings.compatModel(for: .phala), route = phalaMode.route
                 stampTokenProvider(.phala, on: &conversation)
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
-                let msgs = CloudRequestInspector.wireMessages(from: shielded.wire, targetTurn: turn).map { ["role": $0.role, "content": $0.content] }
-                sendTasks[turn] = Task { [weak self] in
-                    guard let self else { return }
-                    defer { self.sendTasks[turn] = nil }
+                runSendTask(turn) {
                     do {
-                        let body = try JSONSerialization.data(withJSONObject: ["model": modelID, "messages": msgs])
+                        let body = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: nil)
                         guard let route else { throw NearStop(kind: .connect, sent: false, text: "Tor is not running") }
                         let answer = try await self.phalaMode.send(body, route: route)
                         let (rawText, tokens) = Self.parseCompatCompletion(answer.reply)
                         guard !rawText.isEmpty else { throw NearStop(kind: .reply, sent: true, text: "Phala's reply carried no text") }
                         self.sentCloudReceipts[turn]?.phala = answer.evidence
-                        self.finish(turn, in: id, .success(self.restoreAnswer(rawText, turn: turn, using: shielded.map)), tokens: tokens)
+                        self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens)
                     } catch {
                         let stop = error as? NearStop ?? NearStop(kind: .request, sent: false, text: error.localizedDescription)
                         if stop.sent { self.applyUsageReceipt(.unresolvedProvider(rail: "Phala account (API key)", reason: stop.kind.rawValue), for: turn) }
@@ -197,19 +183,16 @@ extension Chat {
                 let provider = settings.payProvider, modelID = settings.compatModel(for: provider)
                 stampTokenProvider(provider, on: &conversation)
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
-                let msgs = CloudRequestInspector.wireMessages(from: shielded.wire, targetTurn: turn).map { ["role": $0.role, "content": $0.content] }
-                sendTasks[turn] = Task { [weak self] in
-                    guard let self else { return }
-                    defer { self.sendTasks[turn] = nil }
+                runSendTask(turn) {
                     do {
-                        let reqData = try JSONSerialization.data(withJSONObject: ["model": modelID, "messages": msgs, "stream": false])
+                        let reqData = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: false)
                         let resData = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
                         let (rawText, tokens) = Self.parseCompatCompletion(resData)
                         guard !rawText.isEmpty else {
-                            self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "\(provider.shortTitle) returned an empty response.", sent: true))); return
+                            self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "\(provider.shortTitle) returned an empty response.", sent: true)))
+                            return
                         }
-                        let restored = self.restoreAnswer(rawText, turn: turn, using: shielded.map)
-                        self.finish(turn, in: id, .success(restored), tokens: tokens)
+                        self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens)
                     } catch {
                         let msg = (error as? CloakDoor.Failure)?.message ?? error.localizedDescription
                         self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: msg, sent: false)))
@@ -221,29 +204,51 @@ extension Chat {
 
         guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
         let identity = identity(of: id)
-        sendTasks[turn] = Task {
-            defer { sendTasks[turn] = nil }
-            let result: Result<String, SendStop.Reason>
-            var tokens: Tokens?
-            var usageReceipt: CloudUsageReceipt?
+        runSendTask(turn) {
             do throws(PayStop) {
-                let answer = try await payer.sendWithReceipt(turn, in: shielded.wire, identity: identity)
-                let rates = payer.prices?[answer.model]?.perMillion
+                let answer = try await self.payer.sendWithReceipt(turn, in: shielded.wire, identity: identity)
+                let rates = self.payer.prices?[answer.model]?.perMillion
                 let usage = CloudUsageReceipt.forZkAPICompletion(
                     promptTokens: answer.tokens?.input, answerTokens: answer.tokens?.output,
                     inputPerMillionUSD: rates?.input, outputPerMillionUSD: rates?.output)
-                applyUsageReceipt(usage, for: turn)
-                tokens = answer.tokens; usageReceipt = usage
-                result = .success(restoreAnswer(answer.text, turn: turn, using: shielded.map))
+                self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: shielded.map, tokens: answer.tokens, usage: usage)
             } catch {
                 if [.providerFailed, .answerRefused, .timedOut, .ended].contains(error.code) {
-                    applyUsageReceipt(.unresolvedZkAPI(reason: error.code.rawValue), for: turn)
+                    self.applyUsageReceipt(.unresolvedZkAPI(reason: error.code.rawValue), for: turn)
                 }
-                result = .failure(.zkapi(error))
+                self.finish(turn, in: id, .failure(.zkapi(error)))
             }
-            finish(turn, in: id, result, tokens: tokens, cloudUsage: usageReceipt)
-            payer.follow()
+            self.payer.follow()
         }
+    }
+
+    private func runSendTask(_ turn: UUID, _ work: @escaping @MainActor () async -> Void) {
+        sendTasks[turn] = Task { [weak self] in
+            defer { self?.sendTasks[turn] = nil }
+            await work()
+        }
+    }
+
+    private func completeTurn(
+        _ turn: UUID, in id: UUID, rawText: String, restoreMap: RedactionMap,
+        tokens: Tokens? = nil, nearSignature: NearResponseSignature? = nil,
+        usage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil
+    ) {
+        if let usage { applyUsageReceipt(usage, for: turn) }
+        let restored = restoreAnswer(rawText, turn: turn, using: restoreMap)
+        finish(turn, in: id, .success(restored), tokens: tokens, nearSignature: nearSignature, cloudUsage: usage, surplusReceipt: surplusReceipt)
+    }
+
+    private static func makeTokens(prompt: Int?, answer: Int?) -> Tokens? {
+        guard let prompt, let answer else { return nil }
+        return Tokens(input: prompt, output: answer)
+    }
+
+    private static func compatRequestBody(from wire: Conversation, turn: UUID, modelID: String, stream: Bool?) throws -> Data {
+        let msgs = CloudRequestInspector.wireMessages(from: wire, targetTurn: turn).map { ["role": $0.role, "content": $0.content] }
+        var obj: [String: Any] = ["model": modelID, "messages": msgs]
+        if let stream { obj["stream"] = stream }
+        return try JSONSerialization.data(withJSONObject: obj)
     }
 
     private func stampTokenProvider(_ provider: PayProvider, on conversation: inout Conversation) {
@@ -281,15 +286,13 @@ extension Chat {
             guard let self else { return }
             switch result {
             case .success(let answer):
-                let tokens: Tokens? = if let i = answer.promptTokens, let o = answer.answerTokens { Tokens(input: i, output: o) } else { nil }
+                let tokens = Self.makeTokens(prompt: answer.promptTokens, answer: answer.answerTokens)
                 let matchedModel = modelID.flatMap { target in self.veniceMode.models?.first { $0.id == target } }
                 let usage = CloudUsageReceipt.forVeniceCompletion(
                     pays: pays, usageCost: answer.usageCost,
                     promptTokens: answer.promptTokens, answerTokens: answer.answerTokens,
                     inputPerMillionUSD: matchedModel?.input, outputPerMillionUSD: matchedModel?.output)
-                self.applyUsageReceipt(usage, for: turn)
-                let restored = self.restoreAnswer(answer.text, turn: turn, using: restoreMap)
-                self.finish(turn, in: id, .success(restored), tokens: tokens, cloudUsage: usage)
+                self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: restoreMap, tokens: tokens, usage: usage)
             case .failure(let stop):
                 if stop.sent { self.applyUsageReceipt(.unresolvedVenice(pays: pays, reason: stop.kind.title), for: turn) }
                 self.finish(turn, in: id, .failure(.venice(stop)))

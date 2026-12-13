@@ -1,13 +1,12 @@
 //! Private Inbox (`<data_dir>/private-inbox/items.json`, owner-only `0600`).
 //! Captures local notes/documents/transcripts while hard-refusing `.env` and key files.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
-use crate::storage::{self, make_owner_only_dir, write_owner_only_atomically};
+use crate::storage::SyncedJsonStore;
 
 const MAX_INBOX_ITEM_CHARS: usize = 64_000;
 const MAX_INBOX_TITLE_CHARS: usize = 200;
@@ -59,61 +58,25 @@ pub fn safe_library_slug(title: &str) -> String {
 }
 
 pub struct PrivateInboxStore {
-    file_path: PathBuf, items: Vec<PrivateInboxItem>, disk_stamp: Option<(std::time::SystemTime, u64)>,
-    corrupt_reason: Option<String>, quarantined_path: Option<PathBuf>,
-}
-
-fn load_inbox_file(path: &Path) -> (Vec<PrivateInboxItem>, Option<String>, Option<PathBuf>) {
-    match fs::read(path) {
-        Ok(b) => match serde_json::from_slice(&b) {
-            Ok(items) => (items, None, None),
-            Err(e) => (Vec::new(), Some(format!("unparseable Private Inbox JSON: {e}")), storage::quarantine_corrupt_file(path, &b, "private-inbox")),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None, None),
-        Err(e) => (Vec::new(), Some(format!("unreadable Private Inbox file: {e}")), None),
-    }
+    store: SyncedJsonStore<Vec<PrivateInboxItem>>,
 }
 
 impl PrivateInboxStore {
     pub fn open(data_dir: &Path) -> Self {
-        let file_path = data_dir.join("private-inbox").join("items.json");
-        let (items, corrupt_reason, quarantined_path) = load_inbox_file(&file_path);
-        Self { disk_stamp: storage::file_stamp(&file_path), file_path, items, corrupt_reason, quarantined_path }
+        let path = data_dir.join("private-inbox").join("items.json");
+        Self { store: SyncedJsonStore::open(path, "Private Inbox", "private-inbox") }
     }
-    pub fn is_corrupted(&self) -> bool { self.corrupt_reason.is_some() }
-    pub fn corrupt_reason(&self) -> Option<&str> { self.corrupt_reason.as_deref() }
-    pub fn quarantined_path(&self) -> Option<&Path> { self.quarantined_path.as_deref() }
-    pub fn acknowledge_corrupt_reset(&mut self) -> Result<(), PrivateInboxError> { self.corrupt_reason = None; self.items.clear(); self.persist() }
-    fn reload_if_changed(&mut self) {
-        let cur = storage::file_stamp(&self.file_path);
-        if cur != self.disk_stamp {
-            let (items, corrupt_reason, q) = load_inbox_file(&self.file_path);
-            self.items = items; self.corrupt_reason = corrupt_reason;
-            if q.is_some() { self.quarantined_path = q; }
-            self.disk_stamp = cur;
-        }
-    }
+    pub fn is_corrupted(&self) -> bool { self.store.is_corrupted() }
+    pub fn corrupt_reason(&self) -> Option<&str> { self.store.corrupt_reason() }
+    pub fn quarantined_path(&self) -> Option<&Path> { self.store.quarantined_path() }
+    pub fn acknowledge_corrupt_reset(&mut self) -> Result<(), PrivateInboxError> { Ok(self.store.reset_corrupt()?) }
     fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<PrivateInboxItem>) -> Result<R, PrivateInboxError>) -> Result<R, PrivateInboxError> {
-        let path = self.file_path.clone();
-        storage::with_file_lock::<R, PrivateInboxError>(&path, || {
-            self.reload_if_changed();
-            if let Some(ref reason) = self.corrupt_reason { return Err(PrivateInboxError::Corrupted(reason.clone())); }
-            let out = f(&mut self.items)?;
-            self.persist()?;
-            Ok(out)
-        })
+        self.store.mutate_locked(PrivateInboxError::Corrupted, f)
     }
-    fn fresh_items(&self) -> Vec<PrivateInboxItem> {
-        if storage::file_stamp(&self.file_path) != self.disk_stamp { load_inbox_file(&self.file_path).0 } else { self.items.clone() }
-    }
-    pub fn list(&self) -> Vec<PrivateInboxItem> { let mut out = self.fresh_items(); out.sort_by_key(|i| std::cmp::Reverse(i.created_at)); out }
-    pub fn get(&self, id: Uuid) -> Option<&PrivateInboxItem> { self.items.iter().find(|i| i.id == id) }
-    pub fn serialize_state(&self) -> Result<Vec<u8>, PrivateInboxError> { Ok(serde_json::to_vec_pretty(&self.fresh_items())?) }
-    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), PrivateInboxError> {
-        let parsed: Vec<PrivateInboxItem> = serde_json::from_slice(bytes)?;
-        let path = self.file_path.clone();
-        storage::with_file_lock::<(), PrivateInboxError>(&path, || { self.corrupt_reason = None; self.items = parsed; self.persist() })
-    }
+    pub fn list(&self) -> Vec<PrivateInboxItem> { let mut out = self.store.fresh(); out.sort_by_key(|i| std::cmp::Reverse(i.created_at)); out }
+    pub fn get(&self, id: Uuid) -> Option<&PrivateInboxItem> { self.store.data.iter().find(|i| i.id == id) }
+    pub fn serialize_state(&self) -> Result<Vec<u8>, PrivateInboxError> { Ok(serde_json::to_vec_pretty(&self.store.fresh())?) }
+    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<(), PrivateInboxError> { self.store.restore_locked(bytes) }
     pub fn add_item(&mut self, title: Option<String>, content: String, source: PrivateInboxSource, source_label: Option<String>) -> Result<PrivateInboxItem, PrivateInboxError> {
         if let Some(ref label) = source_label && matches!(source, PrivateInboxSource::File | PrivateInboxSource::Pdf | PrivateInboxSource::ImageOcr) && is_refused_secret_file(Path::new(label)) {
             return Err(PrivateInboxError::RefusedSecretFile(label.clone()));
@@ -144,18 +107,12 @@ impl PrivateInboxStore {
     pub fn delete(&mut self, id: Uuid) -> Result<(), PrivateInboxError> {
         self.mutate(|items| { let before = items.len(); items.retain(|i| i.id != id); if items.len() == before { Err(PrivateInboxError::NotFound) } else { Ok(()) } })
     }
-    fn persist(&mut self) -> Result<(), PrivateInboxError> {
-        if let Some(ref reason) = self.corrupt_reason { return Err(PrivateInboxError::Corrupted(reason.clone())); }
-        if let Some(parent) = self.file_path.parent() { make_owner_only_dir(parent)?; }
-        write_owner_only_atomically(&self.file_path, &serde_json::to_vec_pretty(&self.items)?)?;
-        self.disk_stamp = storage::file_stamp(&self.file_path);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn refuses_secret_files_and_persists_promotions() {
         for p in ["/app/.env", ".env.production", "server.pem", "private.key", "backup.cloakvault"] { assert!(is_refused_secret_file(Path::new(p)), "{p}"); }

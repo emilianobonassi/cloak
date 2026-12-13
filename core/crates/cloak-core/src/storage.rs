@@ -25,6 +25,147 @@ pub(crate) fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Option<T> {
     fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
+/// Serializes `val` as pretty JSON and writes it atomically with owner-only permissions.
+pub(crate) fn write_json_pretty_atomically<T: Serialize + ?Sized>(
+    path: &Path,
+    val: &T,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(val)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_owner_only_atomically(path, &bytes)
+}
+
+/// Removes `path` if it exists, treating `NotFound` as success.
+pub(crate) fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves an optional JSON param override when explicitly permitted by host policy; otherwise uses `default`.
+pub(crate) fn resolve_param_override<T: DeserializeOwned>(
+    allow: bool,
+    params: &serde_json::Value,
+    key: &str,
+    default: T,
+) -> T {
+    if allow {
+        params.get(key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(default)
+    } else {
+        default
+    }
+}
+
+fn load_synced_json<T: DeserializeOwned + Default>(
+    path: &Path,
+    label: &str,
+    quarantine_stem: &str,
+) -> (T, Option<String>, Option<PathBuf>) {
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(val) => (val, None, None),
+            Err(e) => {
+                let q = quarantine_corrupt_file(path, &bytes, quarantine_stem);
+                let note = q.as_ref().map(|p| format!(" (quarantined to {})", p.display())).unwrap_or_default();
+                (T::default(), Some(format!("unparseable {label} JSON: {e}{note}")), q)
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (T::default(), None, None),
+        Err(e) => (T::default(), Some(format!("unreadable {label} file ({}): {e}", path.display())), None),
+    }
+}
+
+/// Stamp-synced, file-locked, fail-closed JSON store with corrupt-file quarantine.
+pub(crate) struct SyncedJsonStore<T> {
+    pub(crate) path: PathBuf,
+    label: &'static str,
+    quarantine_stem: &'static str,
+    pub(crate) data: T,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    pub(crate) corrupt_error: Option<String>,
+    quarantined_path: Option<PathBuf>,
+}
+
+impl<T: Serialize + DeserializeOwned + Default + Clone> SyncedJsonStore<T> {
+    pub(crate) fn open(path: PathBuf, label: &'static str, quarantine_stem: &'static str) -> Self {
+        let (data, corrupt_error, quarantined_path) = load_synced_json(&path, label, quarantine_stem);
+        let stamp = file_stamp(&path);
+        Self { path, label, quarantine_stem, data, stamp, corrupt_error, quarantined_path }
+    }
+    pub(crate) fn is_corrupted(&self) -> bool { self.corrupt_error.is_some() }
+    pub(crate) fn corrupt_reason(&self) -> Option<&str> { self.corrupt_error.as_deref() }
+    pub(crate) fn quarantined_path(&self) -> Option<&Path> { self.quarantined_path.as_deref() }
+    pub(crate) fn corrupt_msg(&self, store_name: &str) -> Option<String> {
+        self.corrupt_error.as_ref().map(|e| format!("{store_name} is corrupted ({e}); failing closed."))
+    }
+    pub(crate) fn sync(&mut self) {
+        let cur = file_stamp(&self.path);
+        if cur != self.stamp {
+            let (data, corrupt, q) = load_synced_json(&self.path, self.label, self.quarantine_stem);
+            self.data = data;
+            self.corrupt_error = corrupt;
+            if q.is_some() { self.quarantined_path = q; }
+            self.stamp = cur;
+        }
+    }
+    pub(crate) fn snapshot(&self) -> (T, Option<String>) {
+        if file_stamp(&self.path) != self.stamp {
+            let (data, corrupt, _) = load_synced_json(&self.path, self.label, self.quarantine_stem);
+            (data, corrupt)
+        } else {
+            (self.data.clone(), self.corrupt_error.clone())
+        }
+    }
+    pub(crate) fn fresh(&self) -> T { self.snapshot().0 }
+    fn save_io(&mut self) -> io::Result<()> {
+        write_json_pretty_atomically(&self.path, &self.data)?;
+        self.stamp = file_stamp(&self.path);
+        Ok(())
+    }
+    pub(crate) fn save_checked(&mut self, store_name: &str, enforce_corrupt: bool) -> Result<(), String> {
+        if enforce_corrupt && let Some(msg) = self.corrupt_msg(store_name) {
+            return Err(msg);
+        }
+        self.save_io().map_err(|e| format!("write {}: {e}", self.path.display()))
+    }
+    pub(crate) fn reset_corrupt(&mut self) -> io::Result<()> {
+        self.corrupt_error = None;
+        self.data = T::default();
+        self.save_io()
+    }
+    pub(crate) fn mutate_locked<R, E: From<io::Error>>(
+        &mut self,
+        on_corrupt: impl FnOnce(String) -> E,
+        f: impl FnOnce(&mut T) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let path = self.path.clone();
+        with_file_lock::<R, E>(&path, || {
+            self.sync();
+            if let Some(ref reason) = self.corrupt_error {
+                return Err(on_corrupt(reason.clone()));
+            }
+            let out = f(&mut self.data)?;
+            self.save_io()?;
+            Ok(out)
+        })
+    }
+    pub(crate) fn restore_locked<E: From<io::Error> + From<serde_json::Error>>(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), E> {
+        let parsed: T = serde_json::from_slice(bytes)?;
+        let path = self.path.clone();
+        with_file_lock::<(), E>(&path, || {
+            self.corrupt_error = None;
+            self.data = parsed;
+            self.save_io()?;
+            Ok(())
+        })
+    }
+}
+
 /// Bounded newest-first persisted receipt history (owner-only atomic JSON).
 pub(crate) struct ReceiptHistory<T> {
     path: PathBuf,
@@ -43,9 +184,7 @@ impl<T: Clone + Serialize + DeserializeOwned> ReceiptHistory<T> {
         if let Ok(mut g) = self.items.lock() {
             g.insert(0, item);
             g.truncate(self.max);
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*g) {
-                let _ = write_owner_only_atomically(&self.path, &bytes);
-            }
+            let _ = write_json_pretty_atomically(&self.path, &*g);
         }
     }
 }

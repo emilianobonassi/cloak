@@ -38,6 +38,136 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
     func isAllowed(in profile: SecurityProfile) -> Bool {
         switch self { case .zkapi: profile.allowsZkAPI; case .near: profile.allowsNear; default: profile.allowsTokenInference }
     }
+
+    static func from(kind: Chat.Kind, payProvider: PayProvider) -> Self? {
+        switch kind {
+        case .llama: nil
+        case .near: .near
+        case .v: .zkapi
+        case .token: allCases.first { $0.payProvider == payProvider } ?? .boundless
+        }
+    }
+
+    struct ModelEntry: Identifiable {
+        let id: String
+        let name: String
+        let detail: String
+        let selected: Bool
+        var section: String? = nil
+    }
+
+    static func priceText(_ input: Decimal, _ output: Decimal) -> String {
+        let fmt = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
+        return "\(input.formatted(fmt)) / \(output.formatted(fmt)) per 1M"
+    }
+
+    @MainActor
+    func modelEntries(chat: Chat, conversation: Conversation?, isActive: Bool) -> [ModelEntry] {
+        switch self {
+        case .near:
+            let sel = chat.resolvedNearModelID(for: conversation)
+            let standard = chat.nearMode.standardModels.map {
+                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel)
+            }
+            let red = chat.nearMode.redTeamModels.map {
+                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel, section: "NEAR AI Red")
+            }
+            return standard + red
+        case .phala:
+            let sel = chat.phalaMode.selectedModelID
+            let make: (PhalaModel, String?) -> ModelEntry = { m, section in
+                let price = m.inputPerMillion.flatMap { i in m.outputPerMillion.map { Self.priceText(i, $0) } }
+                return ModelEntry(id: m.id, name: m.name, detail: price ?? "Verified TEE", selected: isActive && m.id == sel, section: section)
+            }
+            return chat.phalaMode.standardModels.map { make($0, nil) } + chat.phalaMode.uncensoredModels.map { make($0, "") }
+        case .venice:
+            let sel = conversation?.venice?.model ?? chat.veniceMode.effectiveChoice?.id
+            return chat.veniceMode.offered.filter { !$0.offline }.map {
+                ModelEntry(id: $0.id, name: $0.name, detail: "\($0.tier.name) · \(Self.priceText($0.input, $0.output))", selected: isActive && $0.id == sel)
+            }
+        case .surplus:
+            let sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
+            return chat.surplusMode.offered.map {
+                let disc = $0.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
+                return ModelEntry(id: $0.id, name: $0.name, detail: "\(disc)\($0.provider) · \(Self.priceText($0.inputPerMillion, $0.outputPerMillion))", selected: isActive && $0.id == sel)
+            }
+        case .boundless:
+            return (chat.wallet.look?.models ?? []).sorted { $0.pricing.output < $1.pricing.output }.map {
+                ModelEntry(id: $0.id, name: Chat.shortModelName($0.id), detail: Self.priceText(Decimal($0.pricing.input), Decimal($0.pricing.output)), selected: isActive && $0.id == chat.wallet.model)
+            }
+        case .zkapi:
+            let models = chat.payer.models ?? []
+            let rec = Payer.recommendedModels.compactMap { id in models.first { $0.id == id } }
+            return (rec + models.filter { !Payer.recommendedModels.contains($0.id) }).map { m in
+                let hold = Money.dollars(microUSD: m.cap)
+                let det = chat.payer.prices?[m.id]?.perMillion.map { "\(Self.priceText($0.input, $0.output)) · \(hold) hold" } ?? "\(hold) temporary hold"
+                return ModelEntry(id: m.id, name: Chat.shortModelName(m.id), detail: det, selected: isActive && m.id == chat.payer.model)
+            }
+        default:
+            guard let pay = payProvider else { return [] }
+            let sel = chat.settings.compatModel(for: pay)
+            return (chat.compatModels[pay] ?? []).map { m in
+                let price = (m.inputPerMillion != nil && m.outputPerMillion != nil) ? Self.priceText(m.inputPerMillion!, m.outputPerMillion!) : nil
+                let det = [m.subtitle, price].compactMap { $0 }.joined(separator: " · ")
+                return ModelEntry(id: m.id, name: m.name, detail: det, selected: isActive && m.id == sel)
+            }
+        }
+    }
+
+    @MainActor
+    func isLoadingModels(chat: Chat) -> Bool {
+        if self == .phala { return chat.phalaMode.loadingModels }
+        return payProvider.map { $0.isCompat && chat.compatLoading.contains($0) } ?? false
+    }
+
+    @MainActor
+    func emptyModelHint(chat: Chat, filter: String) -> String {
+        if let pay = payProvider, pay.isCompat, let err = chat.compatErrors[pay] { return err }
+        if !filter.isEmpty { return "No models match “\(filter)”." }
+        return switch self {
+        case .zkapi: "Start Tor to load Anon Inference models."
+        case .boundless: "Load Boundless in Cloud AI to view live pricing."
+        case .venice: "Venice models appear once Cloak can reach Venice."
+        case .phala: chat.phalaMode.modelsError ?? "Phala models appear once Cloak can reach Phala."
+        case .surplus: chat.surplusMode.listStop?.message ?? "Surplus models appear once Cloak can reach Surplus."
+        default: "Configure \(title) in Cloud AI or tap Refresh to load its model catalog."
+        }
+    }
+
+    @MainActor
+    func applyModelChoice(id modelID: String, displayName: String, chat: Chat) {
+        switch self {
+        case .near: chat.settings.nearModel = modelID
+        case .zkapi: chat.settings.vModel = modelID
+        case .boundless: chat.wallet.model = modelID
+        case .venice:
+            if let m = chat.veniceMode.offered.first(where: { $0.id == modelID }) {
+                chat.settings.veniceModel = VeniceChoice(id: m.id, name: m.name, tier: m.tier)
+            }
+        case .surplus:
+            chat.settings.surplusModel = SurplusChoice(id: modelID, name: displayName)
+        default:
+            if let pay = payProvider { chat.settings.setCompatModel(modelID, for: pay) }
+        }
+    }
+
+    @MainActor
+    func loadModels(chat: Chat, force: Bool = false) async {
+        switch self {
+        case .near: if force || chat.nearMode.models.isEmpty { await chat.nearMode.refreshModels(force: force) }
+        case .venice: if force || chat.veniceMode.models == nil { await chat.veniceMode.refreshModels() }
+        case .phala: await chat.phalaMode.refreshModels(force: force)
+        case .surplus: if force || chat.surplusMode.models == nil { await chat.surplusMode.refreshModels(force: force) }
+        case .boundless: if force || chat.wallet.look == nil { await chat.wallet.refresh() }
+        case .zkapi:
+            if chat.supervisor.phase == .running {
+                if force || chat.payer.models == nil { try? await chat.payer.loadModels() }
+                if force || chat.payer.prices == nil { try? await chat.payer.loadPrices() }
+            }
+        default:
+            if let pay = payProvider { await chat.loadCompatModels(for: pay, force: force) }
+        }
+    }
 }
 
 struct TitlebarModePill: View {
@@ -55,10 +185,7 @@ struct TitlebarModePill: View {
     private var modelLabel: String { (kind == .llama ? chat.settings.externalLocalSelection?.displayName : nil) ?? chat.activeModelName(for: kind, conversation: target) }
     private var hasTurnsLocked: Bool { target.map { chat.separatesModes(for: $0) } ?? false }
     private var activeCloudProvider: CloudPickerProvider? {
-        switch kind {
-        case .llama: nil; case .near: .near; case .v: .zkapi
-        case .token: CloudPickerProvider.allCases.first { $0.payProvider == chat.activePayProvider(for: target) } ?? .boundless
-        }
+        CloudPickerProvider.from(kind: kind, payProvider: chat.activePayProvider(for: target))
     }
 
     var body: some View {
@@ -295,14 +422,14 @@ struct TitlebarModePill: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
-                    if entries.isEmpty, p == .phala ? chat.phalaMode.loadingModels : (p.payProvider.map { $0.isCompat && chat.compatLoading.contains($0) } ?? false) {
+                    if entries.isEmpty, p.isLoadingModels(chat: chat) {
                         HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading \(p.title) models…").font(.caption).foregroundStyle(.secondary) }.padding(8)
                     } else if filtered.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(emptyModelHint(for: p)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(p.emptyModelHint(chat: chat, filter: modelFilter)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 8) {
                                 Button("Use \(p.title)") { pickCloud(p.chatKind, provider: p.payProvider) }.buttonStyle(.cloakProminent).controlSize(.small)
-                                Button("Refresh") { Task { await loadModels(for: p, force: true) } }.controlSize(.small)
+                                Button("Refresh") { Task { await p.loadModels(chat: chat, force: true) } }.controlSize(.small)
                             }
                         }.padding(6)
                     } else {
@@ -328,107 +455,20 @@ struct TitlebarModePill: View {
         }.padding(12)
     }
 
-    private struct SublistModel: Identifiable { let id, name, detail: String; let selected: Bool }
-
-    private func modelEntries(for p: CloudPickerProvider) -> [SublistModel] {
-        let onThis = activeCloudProvider == p
-        switch p {
-        case .near:
-            let sel = chat.resolvedNearModelID(for: target)
-            return (chat.nearMode.standardModels + chat.nearMode.redTeamModels).map {
-                SublistModel(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: onThis && $0.id == sel)
-            }
-        case .phala:
-            let sel = chat.phalaMode.selectedModelID
-            return (chat.phalaMode.standardModels + chat.phalaMode.uncensoredModels).map { m in
-                let price = m.inputPerMillion.flatMap { i in m.outputPerMillion.map { Self.priceText(i, $0) } }
-                return SublistModel(id: m.id, name: m.name, detail: price ?? "Verified TEE", selected: onThis && m.id == sel)
-            }
-        case .venice:
-            let sel = target?.venice?.model ?? chat.veniceMode.effectiveChoice?.id
-            return chat.veniceMode.offered.filter { !$0.offline }.map {
-                SublistModel(id: $0.id, name: $0.name, detail: "\($0.tier.name) · \(Self.priceText($0.input, $0.output))", selected: onThis && $0.id == sel)
-            }
-        case .surplus:
-            let sel = target?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
-            return chat.surplusMode.offered.map {
-                let disc = $0.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
-                return SublistModel(id: $0.id, name: $0.name, detail: "\(disc)\($0.provider) · \(Self.priceText($0.inputPerMillion, $0.outputPerMillion))", selected: onThis && $0.id == sel)
-            }
-        case .boundless:
-            return (chat.wallet.look?.models ?? []).sorted { $0.pricing.output < $1.pricing.output }.map {
-                SublistModel(id: $0.id, name: Chat.shortModelName($0.id), detail: Self.priceText(Decimal($0.pricing.input), Decimal($0.pricing.output)), selected: onThis && $0.id == chat.wallet.model)
-            }
-        case .zkapi:
-            let models = chat.payer.models ?? []
-            let rec = Payer.recommendedModels.compactMap { id in models.first { $0.id == id } }
-            return (rec + models.filter { !Payer.recommendedModels.contains($0.id) }).map { m in
-                let hold = Money.dollars(microUSD: m.cap)
-                let det = chat.payer.prices?[m.id]?.perMillion.map { "\(Self.priceText($0.input, $0.output)) · \(hold) hold" } ?? "\(hold) temporary hold"
-                return SublistModel(id: m.id, name: Chat.shortModelName(m.id), detail: det, selected: onThis && m.id == chat.payer.model)
-            }
-        default:
-            guard let pay = p.payProvider else { return [] }
-            let sel = chat.settings.compatModel(for: pay)
-            return (chat.compatModels[pay] ?? []).map { m in
-                let price = (m.inputPerMillion != nil && m.outputPerMillion != nil) ? Self.priceText(m.inputPerMillion!, m.outputPerMillion!) : nil
-                let det = [m.subtitle, price].compactMap { $0 }.joined(separator: " · ")
-                return SublistModel(id: m.id, name: m.name, detail: det, selected: onThis && m.id == sel)
-            }
-        }
-    }
-
-    private func emptyModelHint(for p: CloudPickerProvider) -> String {
-        if let pay = p.payProvider, pay.isCompat, let err = chat.compatErrors[pay] { return err }
-        if !modelFilter.isEmpty { return "No models match “\(modelFilter)”." }
-        return switch p {
-        case .zkapi: "Start Tor to load Anon Inference models."
-        case .boundless: "Load Boundless in Cloud AI to view live pricing."
-        case .venice: "Venice models appear once Cloak can reach Venice."
-        case .phala: chat.phalaMode.modelsError ?? "Phala models appear once Cloak can reach Phala."
-        case .surplus: chat.surplusMode.listStop?.message ?? "Surplus models appear once Cloak can reach Surplus."
-        default: "Configure \(p.title) in Cloud AI or tap Refresh to load its model catalog."
-        }
+    private func modelEntries(for p: CloudPickerProvider) -> [CloudPickerProvider.ModelEntry] {
+        p.modelEntries(chat: chat, conversation: target, isActive: activeCloudProvider == p)
     }
 
     private func selectModel(_ modelID: String, displayName: String, on p: CloudPickerProvider) {
         chat.agentOn = false
-        switch p {
-        case .near: chat.settings.nearModel = modelID; chat.selectMode(.near, inPopout: isPopout)
-        case .zkapi: chat.settings.vModel = modelID; chat.selectMode(.v, inPopout: isPopout)
-        case .boundless: chat.wallet.model = modelID; chat.selectMode(.token, inPopout: isPopout); chat.selectPayProvider(.boundless)
-        case .venice:
-            if let m = chat.veniceMode.offered.first(where: { $0.id == modelID }) { chat.settings.veniceModel = VeniceChoice(id: m.id, name: m.name, tier: m.tier) }
-            chat.selectMode(.token, inPopout: isPopout); chat.selectPayProvider(.venice)
-        case .surplus:
-            chat.settings.surplusModel = SurplusChoice(id: modelID, name: displayName)
-            chat.selectMode(.token, inPopout: isPopout); chat.selectPayProvider(.surplus)
-        default:
-            if let pay = p.payProvider { chat.settings.setCompatModel(modelID, for: pay); chat.selectMode(.token, inPopout: isPopout); chat.selectPayProvider(pay) }
-        }
+        p.applyModelChoice(id: modelID, displayName: displayName, chat: chat)
+        chat.selectMode(p.chatKind, inPopout: isPopout)
+        if let pay = p.payProvider { chat.selectPayProvider(pay) }
         chat.showingModelPicker = false
     }
 
     private func loadModels(for p: CloudPickerProvider, force: Bool = false) async {
-        switch p {
-        case .near: if force || chat.nearMode.models.isEmpty { await chat.nearMode.refreshModels(force: force) }
-        case .venice: if force || chat.veniceMode.models == nil { await chat.veniceMode.refreshModels() }
-        case .phala: await chat.phalaMode.refreshModels(force: force)
-        case .surplus: if force || chat.surplusMode.models == nil { await chat.surplusMode.refreshModels(force: force) }
-        case .boundless: if force || chat.wallet.look == nil { await chat.wallet.refresh() }
-        case .zkapi:
-            if chat.supervisor.phase == .running {
-                if force || chat.payer.models == nil { try? await chat.payer.loadModels() }
-                if force || chat.payer.prices == nil { try? await chat.payer.loadPrices() }
-            }
-        default:
-            if let pay = p.payProvider { await chat.loadCompatModels(for: pay, force: force) }
-        }
-    }
-
-    private static func priceText(_ input: Decimal, _ output: Decimal) -> String {
-        let fmt = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
-        return "\(input.formatted(fmt)) / \(output.formatted(fmt)) per 1M"
+        await p.loadModels(chat: chat, force: force)
     }
 
     private func pickCloud(_ mode: Chat.Kind, provider: PayProvider? = nil) {

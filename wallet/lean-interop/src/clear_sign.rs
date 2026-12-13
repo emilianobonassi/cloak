@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
-use crate::{CryptoPosture, InteropError, envelope::DependencyEnvelope};
+use crate::{CryptoPosture, InteropError, envelope::DependencyEnvelope, hex0x};
 
 /// Plain-language review intent presented to the user before authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,33 +73,46 @@ impl ClearSigningRecord {
     }
 }
 
+pub(crate) fn validate_intent_header(
+    intent: &HumanReadableIntent,
+    chain_id: u64,
+    profile_id: &str,
+    expected_recipient: Option<&[u8; 20]>,
+) -> Result<(), InteropError> {
+    if intent.chain_id != chain_id {
+        return Err(InteropError::ReviewMutationDetected(format!(
+            "reviewed chain_id {} != tx chain_id {chain_id}",
+            intent.chain_id
+        )));
+    }
+    if intent.protocol_profile_id != profile_id {
+        return Err(InteropError::ReviewMutationDetected(format!(
+            "reviewed profile {} != {profile_id}",
+            intent.protocol_profile_id
+        )));
+    }
+    if let Some(recipient) = expected_recipient {
+        let expected = hex0x(recipient);
+        if !intent.recipient_display.trim().eq_ignore_ascii_case(&expected) {
+            return Err(InteropError::ReviewMutationDetected(format!(
+                "reviewed recipient {} != {expected}",
+                intent.recipient_display
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_intent_matches_envelope(
     intent: &HumanReadableIntent,
     envelope: &DependencyEnvelope,
 ) -> Result<(), InteropError> {
-    if intent.chain_id != envelope.tx.chain_id {
-        return Err(InteropError::ReviewMutationDetected(format!(
-            "reviewed chain_id {} != envelope chain_id {}",
-            intent.chain_id, envelope.tx.chain_id
-        )));
-    }
-    if intent.protocol_profile_id != envelope.spec.profile_id {
-        return Err(InteropError::ReviewMutationDetected(format!(
-            "reviewed profile {} != envelope profile {}",
-            intent.protocol_profile_id, envelope.spec.profile_id
-        )));
-    }
-    let expected_recipient = format!("0x{}", hex::encode(envelope.tx.recipient));
-    if !intent
-        .recipient_display
-        .trim()
-        .eq_ignore_ascii_case(&expected_recipient)
-    {
-        return Err(InteropError::ReviewMutationDetected(format!(
-            "reviewed recipient {} != envelope recipient {expected_recipient}",
-            intent.recipient_display
-        )));
-    }
+    validate_intent_header(
+        intent,
+        envelope.tx.chain_id,
+        &envelope.spec.profile_id,
+        Some(&envelope.tx.recipient),
+    )?;
     let tx_wei = envelope.tx.value_wei.trim().parse::<u128>().map_err(|_| {
         InteropError::ReviewMutationDetected("malformed envelope tx.value_wei".to_string())
     })?;

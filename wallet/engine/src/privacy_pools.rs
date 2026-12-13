@@ -504,6 +504,14 @@ const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 const WORKER_IPC_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MACOS_WORKER_SEATBELT_PROFILE: &str = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
+pub(crate) fn is_valid_op_id(op_id: &str, max_len: usize) -> bool {
+    !op_id.trim().is_empty()
+        && op_id.len() <= max_len
+        && op_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl BrokerPolicy {
     pub fn new(timeout: Duration) -> Self {
         Self {
@@ -525,13 +533,7 @@ impl BrokerPolicy {
     }
 
     pub fn validate(&self, req: &BrokerHttpRequest) -> Result<Url, Failure> {
-        if req.op_id.trim().is_empty()
-            || req.op_id.len() > 64
-            || !req
-                .op_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !is_valid_op_id(&req.op_id, 64) {
             return Err(Failure::invalid_request(
                 "Invalid Privacy Pools operation scope ID.",
                 "pp broker op_id",
@@ -770,6 +772,19 @@ impl PrivacyPoolsBroker {
         });
     }
 
+    fn trace_err(
+        &mut self,
+        req: &BrokerHttpRequest,
+        scope_tag: String,
+        host: String,
+        path: String,
+        outcome: impl Into<String>,
+        err: Failure,
+    ) -> Failure {
+        self.record_trace(req, scope_tag, host, path, outcome);
+        err
+    }
+
     pub async fn fetch_verified_artifact_bytes(
         &mut self,
         op_id: &str,
@@ -841,21 +856,18 @@ impl PrivacyPoolsBroker {
             "GET" => Method::GET,
             "POST" => Method::POST,
             _ => {
-                self.record_trace(req, scope_tag, host, path, "blocked:method");
-                return Err(Failure::invalid_request(
-                    "Privacy Pools broker only allows GET and POST.",
-                    "pp broker method",
+                return Err(self.trace_err(
+                    req, scope_tag, host, path, "blocked:method",
+                    Failure::invalid_request("Privacy Pools broker only allows GET and POST.", "pp broker method"),
                 ));
             }
         };
 
         if !self.policy.allow_loopback_http_for_tests {
-            let proxy_present = std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.trim().is_empty());
-            if !proxy_present {
-                self.record_trace(req, scope_tag, host, path, "blocked:pp broker proxy_required");
-                return Err(Failure::rejected(
-                    "Privacy Pools broker requires HTTPS_PROXY to be configured (fail-closed).",
-                    "pp broker proxy_required",
+            if !std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.trim().is_empty()) {
+                return Err(self.trace_err(
+                    req, scope_tag, host, path, "blocked:pp broker proxy_required",
+                    Failure::rejected("Privacy Pools broker requires HTTPS_PROXY to be configured (fail-closed).", "pp broker proxy_required"),
                 ));
             }
             if let Ok(bypass) = std::env::var("CLOAK_WALLET_NO_PROXY") {
@@ -869,10 +881,9 @@ impl PrivacyPoolsBroker {
                         !is_loopback_host(eh) || eh.eq_ignore_ascii_case(&target_host_lower)
                     });
                 if invalid_bypass {
-                    self.record_trace(req, scope_tag, host, path, "blocked:pp broker no_proxy_bypass");
-                    return Err(Failure::rejected(
-                        "Privacy Pools broker refuses CLOAK_WALLET_NO_PROXY bypass.",
-                        "pp broker no_proxy_bypass",
+                    return Err(self.trace_err(
+                        req, scope_tag, host, path, "blocked:pp broker no_proxy_bypass",
+                        Failure::rejected("Privacy Pools broker refuses CLOAK_WALLET_NO_PROXY bypass.", "pp broker no_proxy_bypass"),
                     ));
                 }
             }
@@ -911,39 +922,26 @@ impl PrivacyPoolsBroker {
                     self.record_trace(req, used_scope.clone(), host.clone(), path.clone(), "retry:tor_circuit_network");
                     continue;
                 }
-                self.record_trace(req, used_scope, host, path, "failed:network");
-                return Err(Failure::network("pp broker send"));
+                return Err(self.trace_err(req, used_scope, host, path, "failed:network", Failure::network("pp broker send")));
             };
 
             status = resp.status().as_u16();
             if (300..400).contains(&status) {
-                self.record_trace(req, used_scope, host, path, format!("blocked:redirect_{status}"));
-                return Err(Failure::rejected(
-                    "Privacy Pools broker refuses HTTP redirects to prevent host-allowlist or Tor scope escape.",
-                    "pp broker redirect",
+                return Err(self.trace_err(
+                    req, used_scope, host, path, format!("blocked:redirect_{status}"),
+                    Failure::rejected("Privacy Pools broker refuses HTTP redirects to prevent host-allowlist or Tor scope escape.", "pp broker redirect"),
                 ));
             }
+            let too_large = || Failure::rejected("Privacy Pools broker response exceeded maximum allowed size.", "response_too_large");
             if resp.content_length().is_some_and(|len| len > max_response_bytes as u64) {
-                self.record_trace(req, used_scope, host, path, "blocked:response_too_large");
-                return Err(Failure::rejected(
-                    "Privacy Pools broker response exceeded maximum allowed size.",
-                    "response_too_large",
-                ));
+                return Err(self.trace_err(req, used_scope, host, path, "blocked:response_too_large", too_large()));
             }
 
             let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             bytes.clear();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|_| Failure::network("pp broker read"))?
-            {
+            while let Some(chunk) = resp.chunk().await.map_err(|_| Failure::network("pp broker read"))? {
                 if bytes.len().saturating_add(chunk.len()) > max_response_bytes {
-                    self.record_trace(req, used_scope, host, path, "blocked:response_too_large");
-                    return Err(Failure::rejected(
-                        "Privacy Pools broker response exceeded maximum allowed size.",
-                        "response_too_large",
-                    ));
+                    return Err(self.trace_err(req, used_scope, host, path, "blocked:response_too_large", too_large()));
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -961,24 +959,21 @@ impl PrivacyPoolsBroker {
             let Some(expected_sha) = artifact_path_segment(&url)
                 .and_then(|seg| self.policy.expected_artifact_sha256.get(seg))
             else {
-                self.record_trace(req, scope_tag, host, path, "blocked:artifact_unpinned");
-                return Err(Failure::rejected(
-                    "Unpinned Privacy Pools circuit artifact download blocked; pin an exact SHA-256 first.",
-                    "artifact_unpinned",
+                return Err(self.trace_err(
+                    req, scope_tag, host, path, "blocked:artifact_unpinned",
+                    Failure::rejected("Unpinned Privacy Pools circuit artifact download blocked; pin an exact SHA-256 first.", "artifact_unpinned"),
                 ));
             };
             if !sha256_hex.eq_ignore_ascii_case(expected_sha) {
-                self.record_trace(req, scope_tag, host, path, "blocked:artifact_sha256_mismatch");
-                return Err(Failure::rejected(
-                    "Downloaded Privacy Pools circuit artifact failed SHA-256 verification.",
-                    "pp artifact sha256",
+                return Err(self.trace_err(
+                    req, scope_tag, host, path, "blocked:artifact_sha256_mismatch",
+                    Failure::rejected("Downloaded Privacy Pools circuit artifact failed SHA-256 verification.", "pp artifact sha256"),
                 ));
             }
         }
 
         if status >= 400 {
-            self.record_trace(req, scope_tag, host, path, format!("failed:http_{status}"));
-            return Err(Failure::network("pp broker http status"));
+            return Err(self.trace_err(req, scope_tag, host, path, format!("failed:http_{status}"), Failure::network("pp broker http status")));
         }
 
         self.record_trace(req, scope_tag, host, path, format!("ok:http_{status}"));
@@ -1338,14 +1333,11 @@ impl SandboxedPrivacyPoolsWorker {
                 match tokio::time::timeout(WORKER_IPC_READ_TIMEOUT, read_future).await {
                     Ok(Ok(tuple)) => tuple,
                     Ok(Err(_)) => {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
+                        self.terminate();
                         return Err(Failure::internal("pp worker read join"));
                     }
                     Err(_) => {
-                        drop(self.stdin.take());
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
+                        self.terminate();
                         return Err(Failure::new(
                             Code::Network,
                             "Privacy Pools worker timed out while waiting for an IPC response.",
@@ -1397,6 +1389,12 @@ impl SandboxedPrivacyPoolsWorker {
         }
     }
 
+    fn terminate(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     pub fn shutdown(mut self) {
         drop(self.stdin.take());
         let _ = self.child.wait();
@@ -1405,9 +1403,7 @@ impl SandboxedPrivacyPoolsWorker {
 
 impl Drop for SandboxedPrivacyPoolsWorker {
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
     }
 }
 

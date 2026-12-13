@@ -95,6 +95,26 @@ pub(crate) mod csw2 {
         Ok(out)
     }
 
+    pub fn decrypt_raw<T: for<'de> Deserialize<'de>>(
+        enc_key: &[u8; 32],
+        aad: &[u8],
+        nonce_and_ct: &[u8],
+        place: &'static str,
+    ) -> Result<T, Failure> {
+        if nonce_and_ct.len() < NONCE_LEN {
+            return Err(Failure::state_unreadable(place));
+        }
+        let (nonce, ciphertext) = nonce_and_ct.split_at(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("12-byte nonce");
+        let cipher = Aes256Gcm::new_from_slice(enc_key).expect("32-byte AES-256 key");
+        let plain = Zeroizing::new(
+            cipher
+                .decrypt(&Nonce::from(nonce), Payload { msg: ciphertext, aad })
+                .map_err(|_| Failure::state_unreadable(place))?,
+        );
+        rmp_serde::from_slice(&plain).map_err(|_| Failure::state_unreadable(place))
+    }
+
     pub fn decrypt<T: for<'de> Deserialize<'de>>(
         enc_key: &[u8; 32],
         aad: &[u8],
@@ -104,21 +124,7 @@ pub(crate) mod csw2 {
         if sealed.len() <= MAGIC.len() + NONCE_LEN || &sealed[..4] != MAGIC {
             return Err(Failure::state_unreadable(place));
         }
-        let (nonce, ciphertext) = sealed[4..].split_at(NONCE_LEN);
-        let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("12-byte nonce");
-        let cipher = Aes256Gcm::new_from_slice(enc_key).expect("32-byte AES-256 key");
-        let plain = Zeroizing::new(
-            cipher
-                .decrypt(
-                    &Nonce::from(nonce),
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| Failure::state_unreadable(place))?,
-        );
-        rmp_serde::from_slice(&plain).map_err(|_| Failure::state_unreadable(place))
+        decrypt_raw(enc_key, aad, &sealed[4..], place)
     }
 
     pub fn write_atomic(path: &Path, sealed: &[u8], place: &'static str) -> Result<(), Failure> {
@@ -418,20 +424,7 @@ impl StateFile {
     }
 
     fn decrypt_v1(&self, sealed: &[u8]) -> Result<Option<Saved>, Failure> {
-        if sealed.len() < csw2::NONCE_LEN {
-            return Err(Failure::state_unreadable("state length"));
-        }
-        let (nonce, ciphertext) = sealed.split_at(csw2::NONCE_LEN);
-        let nonce: [u8; csw2::NONCE_LEN] = nonce.try_into().expect("split at the nonce length");
-        let cipher = Aes256Gcm::new_from_slice(self.enc_key.as_slice()).expect("the key is 32 bytes");
-        let plain = Zeroizing::new(
-            cipher
-                .decrypt(&Nonce::from(nonce), ciphertext)
-                .map_err(|_| Failure::state_unreadable("state decrypt"))?,
-        );
-        rmp_serde::from_slice(&plain)
-            .map(Some)
-            .map_err(|_| Failure::state_unreadable("state decode"))
+        csw2::decrypt_raw(&self.enc_key, b"", sealed, "state decrypt").map(Some)
     }
 
     pub fn path(&self) -> &Path {
@@ -453,12 +446,11 @@ fn derive_key(label: &[u8], viewing: &ViewingKey) -> Zeroizing<[u8; 32]> {
 }
 
 fn opaque_tag(mac_key: &[u8; 32], chain_id: u64, instance: &str) -> String {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(mac_key).expect("HMAC accepts 32-byte key");
-    mac.update(b"cloak-state-file-v2:");
-    mac.update(&chain_id.to_be_bytes());
-    mac.update(b":");
-    mac.update(instance.as_bytes());
-    hex::encode(&mac.finalize().into_bytes()[..16])
+    let mut payload = Vec::with_capacity(9 + instance.len());
+    payload.extend_from_slice(&chain_id.to_be_bytes());
+    payload.push(b':');
+    payload.extend_from_slice(instance.as_bytes());
+    csw2::hmac_tag(mac_key, b"cloak-state-file-v2", &payload)
 }
 
 /// Creates the folder and enforces strict `0o700` owner-only permissions on Unix.

@@ -5,8 +5,7 @@ import os
 /// Apple Silicon fused zero-spill Metal kernels and Sylvester/Paley-12 Block-FWHT
 /// for `SyzygyResearch/Majorana-1` (`inkling_packed_v1`, 1.716 bpw Inkling-2-Mini).
 public enum MajoranaKernels {
-    private struct CachedArray: @unchecked Sendable { let value: MLXArray }
-    private struct CachedKernel: @unchecked Sendable { let value: MLXFast.MLXFastKernel }
+    private struct SendableBox<T>: @unchecked Sendable { let value: T }
 
     public struct FWHTFactors: @unchecked Sendable {
         public let aScaled: MLXArray
@@ -17,31 +16,38 @@ public enum MajoranaKernels {
 
     private struct WaveMapKey: Hashable { let rb: Int; let cb: Int }
 
-    private static let fwhtCache = OSAllocatedUnfairLock(initialState: [Int: FWHTFactors]())
-    private static let waveCache = OSAllocatedUnfairLock(initialState: [WaveMapKey: CachedArray]())
-    private static let metaCache = OSAllocatedUnfairLock(initialState: [[UInt32]: CachedArray]())
-    private static let kernelCache = OSAllocatedUnfairLock(initialState: [String: CachedKernel]())
+    private static let fwhtCache = OSAllocatedUnfairLock(initialState: [Int: SendableBox<FWHTFactors>]())
+    private static let waveCache = OSAllocatedUnfairLock(initialState: [WaveMapKey: SendableBox<MLXArray>]())
+    private static let metaCache = OSAllocatedUnfairLock(initialState: [[UInt32]: SendableBox<MLXArray>]())
+    private static let kernelCache = OSAllocatedUnfairLock(initialState: [String: SendableBox<MLXFast.MLXFastKernel>]())
+
+    private static func cached<K: Hashable & Sendable, V>(
+        _ lock: OSAllocatedUnfairLock<[K: SendableBox<V>]>,
+        key: K,
+        make: () -> V
+    ) -> V {
+        if let hit = lock.withLock({ $0[key] }) { return hit.value }
+        let box = SendableBox(value: make())
+        lock.withLock { $0[key] = box }
+        return box.value
+    }
 
     // MARK: - Cached Metadata & Wave Maps
 
     static func metaU32(_ values: [UInt32]) -> MLXArray {
-        if let hit = metaCache.withLock({ $0[values] }) { return hit.value }
-        let arr = MLXArray(values)
-        eval(arr)
-        let box = CachedArray(value: arr)
-        metaCache.withLock { $0[values] = box }
-        return arr
+        cached(metaCache, key: values) {
+            let arr = MLXArray(values)
+            eval(arr)
+            return arr
+        }
     }
 
     public static func waveMapU16(rb: Int, cb: Int) -> MLXArray {
-        let key = WaveMapKey(rb: rb, cb: cb)
-        if let hit = waveCache.withLock({ $0[key] }) { return hit.value }
-        let raw = MajoranaBitCodec.buildWaveMapU16(rb: rb, cb: cb)
-        let arr = MLXArray(raw, [rb, cb])
-        eval(arr)
-        let box = CachedArray(value: arr)
-        waveCache.withLock { $0[key] = box }
-        return arr
+        cached(waveCache, key: WaveMapKey(rb: rb, cb: cb)) {
+            let arr = MLXArray(MajoranaBitCodec.buildWaveMapU16(rb: rb, cb: cb), [rb, cb])
+            eval(arr)
+            return arr
+        }
     }
 
     // MARK: - Symmetric Orthogonal Block-FWHT (Sylvester + Paley-12)
@@ -99,33 +105,31 @@ public enum MajoranaKernels {
     }
 
     public static func fwhtFactors(block: Int) -> FWHTFactors {
-        if let hit = fwhtCache.withLock({ $0[block] }) { return hit }
-        let aDim: Int
-        let bDim: Int
-        let aVals: [Float]
-        let bVals: [Float]
-        if (block & (block - 1)) == 0 {
-            let bits = Int(round(log2(Double(block))))
-            aDim = 1 << (bits / 2)
-            bDim = 1 << (bits - bits / 2)
-            aVals = sylvesterMatrix(size: aDim)
-            bVals = sylvesterMatrix(size: bDim)
-        } else if block % 12 == 0, ((block / 12) & ((block / 12) - 1)) == 0 {
-            aDim = 12
-            bDim = block / 12
-            aVals = hadamard12Matrix()
-            bVals = sylvesterMatrix(size: bDim)
-        } else {
-            preconditionFailure("Unsupported Majorana-1 FWHT block size: \(block)")
+        cached(fwhtCache, key: block) {
+            let aDim: Int
+            let bDim: Int
+            let aVals: [Float]
+            let bVals: [Float]
+            if (block & (block - 1)) == 0 {
+                let bits = Int(round(log2(Double(block))))
+                aDim = 1 << (bits / 2)
+                bDim = 1 << (bits - bits / 2)
+                aVals = sylvesterMatrix(size: aDim)
+                bVals = sylvesterMatrix(size: bDim)
+            } else if block % 12 == 0, ((block / 12) & ((block / 12) - 1)) == 0 {
+                aDim = 12
+                bDim = block / 12
+                aVals = hadamard12Matrix()
+                bVals = sylvesterMatrix(size: bDim)
+            } else {
+                preconditionFailure("Unsupported Majorana-1 FWHT block size: \(block)")
+            }
+            let invSqrt = Float(1.0 / Double(block).squareRoot())
+            let aScaled = MLXArray(aVals.map { $0 * invSqrt }, [aDim, aDim])
+            let bT = contiguous(MLXArray(bVals, [bDim, bDim]).T)
+            eval(aScaled, bT)
+            return FWHTFactors(aScaled: aScaled, bT: bT, aDim: aDim, bDim: bDim)
         }
-        let invSqrt = Float(1.0 / Double(block).squareRoot())
-        let aScaled = MLXArray(aVals.map { $0 * invSqrt }, [aDim, aDim])
-        let b = MLXArray(bVals, [bDim, bDim])
-        let bT = contiguous(b.T)
-        eval(aScaled, bT)
-        let factors = FWHTFactors(aScaled: aScaled, bT: bT, aDim: aDim, bDim: bDim)
-        fwhtCache.withLock { $0[block] = factors }
-        return factors
     }
 
     /// Exact symmetric orthogonal block-FWHT along the last axis (`H = H^T`), with `1/sqrt(block)` folded into `aScaled`.
@@ -138,6 +142,71 @@ public enum MajoranaKernels {
         let y = matmul(matmul(f.aScaled, xf), f.bT)
         return y.reshaped(orig)
     }
+
+    // MARK: - Shared Trellis Metal Helpers
+
+    private static let trellisMetalHeader = #"""
+        inline void tg_load_half(
+            threadgroup half* dst, const device half* src, uint tid, uint count, uint stride
+        ) {
+            for (uint i = tid; i < count; i += stride) { dst[i] = src[i]; }
+        }
+
+        inline uint v1_idx(uint st, uint a0, uint a1) {
+            return (((st * a0) & 0xFFFFu) >> 10) + (((st * a1) & 0xFFFFu) >> 10);
+        }
+
+        inline float v4_fma4(half4 w, float xl, uint base_half, uint off, float td) {
+            td = fma((float)w.x, simd_shuffle(xl, base_half | (off + 0u)), td);
+            td = fma((float)w.y, simd_shuffle(xl, base_half | (off + 1u)), td);
+            td = fma((float)w.z, simd_shuffle(xl, base_half | (off + 2u)), td);
+            return fma((float)w.w, simd_shuffle(xl, base_half | (off + 3u)), td);
+        }
+
+        inline float v1_dot_chunk(
+            ulong bits, uint shift, uint a0, uint a1, uint n, uint j0,
+            float xl, uint base_half, const threadgroup half* tfull, float td
+        ) {
+            #pragma unroll
+            for (uint i = 0u; i < n; i++) {
+                const uint st = (uint)(bits >> 48);
+                bits <<= shift;
+                td = fma((float)tfull[v1_idx(st, a0, a1)], simd_shuffle(xl, base_half | (j0 + i)), td);
+            }
+            return td;
+        }
+
+        inline float v1_dot_row(
+            uint k, const device ushort* tw, uint ws, uint ww,
+            float xl, uint base_half, const threadgroup half* tfull
+        ) {
+            if (k == 2u) {
+                ulong b = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ww] << 16);
+                return v1_dot_chunk(b, 2u, 0x7AE6u, 0xC8B3u, 16u, 0u, xl, base_half, tfull, 0.0f);
+            }
+            if (k == 3u) {
+                ulong b = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32)
+                    | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ww];
+                return v1_dot_chunk(b, 3u, 0x7474u, 0xAB1Du, 16u, 0u, xl, base_half, tfull, 0.0f);
+            }
+            ulong hi = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32)
+                | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ws + 3u];
+            float td = v1_dot_chunk(hi, 4u, 0x6A78u, 0x85CFu, 12u, 0u, xl, base_half, tfull, 0.0f);
+            ulong tail = ((ulong)tw[ws + 3u] << 48) | ((ulong)tw[ww] << 32);
+            return v1_dot_chunk(tail, 4u, 0x6A78u, 0x85CFu, 4u, 12u, xl, base_half, tfull, td);
+        }
+
+        inline void v1_dequant_k4_chunk(
+            ulong bits, uint n, const threadgroup half* tg_tfull, float gamma, device float* out
+        ) {
+            #pragma unroll
+            for (uint j = 0u; j < n; j++) {
+                const uint st = (uint)(bits >> 48);
+                bits <<= 4;
+                out[j] = (float)tg_tfull[v1_idx(st, 0x6A78u, 0x85CFu)] * gamma;
+            }
+        }
+    """#
 
     // MARK: - Kernel 1: Zero-Spill Scalar `ulong` Unified Mixed-Rate Trellis Matvec
 
@@ -157,9 +226,7 @@ public enum MajoranaKernels {
         const uint x_div = meta[4];
 
         threadgroup half tg_v1[512];
-        for (uint i = tid; i < 512u; i += 128u) {
-            tg_v1[i] = v1_tfull[i];
-        }
+        tg_load_half(tg_v1, v1_tfull, tid, 512u, 128u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint item = tg * 4u + simd;
@@ -197,112 +264,35 @@ public enum MajoranaKernels {
             const device half4* lut4 = (const device half4*)(v4_luts + (ulong)lut_idx * 262144u);
             const uint b0 = (lr * 4u) * tbits;
             const uint ws = b0 >> 4;
-            const uint bo0 = b0 & 15u;
+            const uint sh0 = 48u - (b0 & 15u);
             const uint i1 = (ws + 1u < wpt) ? (ws + 1u) : (ws + 1u - wpt);
             const uint i2 = (ws + 2u < wpt) ? (ws + 2u) : (ws + 2u - wpt);
             const uint i3 = (ws + 3u < wpt) ? (ws + 3u) : (ws + 3u - wpt);
-            const uint sh0 = 48u - bo0;
-            const uint sh1 = sh0 - tbits;
-            const uint sh2 = sh1 - tbits;
-            const uint sh3 = sh2 - tbits;
 
             for (uint c = half_id; c < cb_total; c += 2u) {
                 const float xl = x_ptr[c * 16u + lr];
                 const float gamma = (float)e_wg[gm_row[c]];
                 const device ushort* tw = e_trellis + ((ulong)rb * cb_total + c) * wpt;
-
                 const ulong bits64 =
                     ((ulong)tw[ws] << 48) | ((ulong)tw[i1] << 32) |
                     ((ulong)tw[i2] << 16) |  (ulong)tw[i3];
-
-                const half4 w0 = lut4[(uint)((bits64 >> sh0) & 0xFFFFul)];
-                const half4 w1 = lut4[(uint)((bits64 >> sh1) & 0xFFFFul)];
-                const half4 w2 = lut4[(uint)((bits64 >> sh2) & 0xFFFFul)];
-                const half4 w3 = lut4[(uint)((bits64 >> sh3) & 0xFFFFul)];
-
-                float td = 0.0f;
-                td = fma((float)w0.x, simd_shuffle(xl, base_half |  0u), td);
-                td = fma((float)w0.y, simd_shuffle(xl, base_half |  1u), td);
-                td = fma((float)w0.z, simd_shuffle(xl, base_half |  2u), td);
-                td = fma((float)w0.w, simd_shuffle(xl, base_half |  3u), td);
-                td = fma((float)w1.x, simd_shuffle(xl, base_half |  4u), td);
-                td = fma((float)w1.y, simd_shuffle(xl, base_half |  5u), td);
-                td = fma((float)w1.z, simd_shuffle(xl, base_half |  6u), td);
-                td = fma((float)w1.w, simd_shuffle(xl, base_half |  7u), td);
-                td = fma((float)w2.x, simd_shuffle(xl, base_half |  8u), td);
-                td = fma((float)w2.y, simd_shuffle(xl, base_half |  9u), td);
-                td = fma((float)w2.z, simd_shuffle(xl, base_half | 10u), td);
-                td = fma((float)w2.w, simd_shuffle(xl, base_half | 11u), td);
-                td = fma((float)w3.x, simd_shuffle(xl, base_half | 12u), td);
-                td = fma((float)w3.y, simd_shuffle(xl, base_half | 13u), td);
-                td = fma((float)w3.z, simd_shuffle(xl, base_half | 14u), td);
-                td = fma((float)w3.w, simd_shuffle(xl, base_half | 15u), td);
-                acc = fma(td, gamma, acc);
-            }
-        } else if (tbits == 2u) {
-            const threadgroup half* tfull = tg_v1 + lut_idx * 128u;
-            const uint ws = lr * 2u;
-            const uint ww = (ws + 2u == wpt) ? 0u : (ws + 2u);
-            for (uint c = half_id; c < cb_total; c += 2u) {
-                const float xl = x_ptr[c * 16u + lr];
-                const float gamma = (float)e_wg[gm_row[c]];
-                const device ushort* tw = e_trellis + ((ulong)rb * cb_total + c) * wpt;
-                ulong b64 = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ww] << 16);
                 float td = 0.0f;
                 #pragma unroll
-                for (uint j = 0u; j < 16u; j++) {
-                    const uint st = (uint)(b64 >> 48);
-                    b64 <<= 2;
-                    const uint idx = (((st * 0x7AE6u) & 0xFFFFu) >> 10) + (((st * 0xC8B3u) & 0xFFFFu) >> 10);
-                    td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                }
-                acc = fma(td, gamma, acc);
-            }
-        } else if (tbits == 3u) {
-            const threadgroup half* tfull = tg_v1 + lut_idx * 128u;
-            const uint ws = lr * 3u;
-            const uint ww = (ws + 3u == wpt) ? 0u : (ws + 3u);
-            for (uint c = half_id; c < cb_total; c += 2u) {
-                const float xl = x_ptr[c * 16u + lr];
-                const float gamma = (float)e_wg[gm_row[c]];
-                const device ushort* tw = e_trellis + ((ulong)rb * cb_total + c) * wpt;
-                ulong b64 = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ww];
-                float td = 0.0f;
-                #pragma unroll
-                for (uint j = 0u; j < 16u; j++) {
-                    const uint st = (uint)(b64 >> 48);
-                    b64 <<= 3;
-                    const uint idx = (((st * 0x7474u) & 0xFFFFu) >> 10) + (((st * 0xAB1Du) & 0xFFFFu) >> 10);
-                    td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
+                for (uint i = 0u; i < 4u; i++) {
+                    const half4 w = lut4[(uint)((bits64 >> (sh0 - i * tbits)) & 0xFFFFul)];
+                    td = v4_fma4(w, xl, base_half, i * 4u, td);
                 }
                 acc = fma(td, gamma, acc);
             }
         } else {
             const threadgroup half* tfull = tg_v1 + lut_idx * 128u;
-            const uint ws = lr * 4u;
-            const uint ww = (ws + 4u == wpt) ? 0u : (ws + 4u);
+            const uint ws = lr * tbits;
+            const uint ww = (ws + tbits == wpt) ? 0u : (ws + tbits);
             for (uint c = half_id; c < cb_total; c += 2u) {
                 const float xl = x_ptr[c * 16u + lr];
                 const float gamma = (float)e_wg[gm_row[c]];
                 const device ushort* tw = e_trellis + ((ulong)rb * cb_total + c) * wpt;
-                ulong hi = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ws + 3u];
-                ulong lo = (ulong)tw[ww];
-                float td = 0.0f;
-                #pragma unroll
-                for (uint j = 0u; j < 12u; j++) {
-                    const uint st = (uint)(hi >> 48);
-                    hi <<= 4;
-                    const uint idx = (((st * 0x6A78u) & 0xFFFFu) >> 10) + (((st * 0x85CFu) & 0xFFFFu) >> 10);
-                    td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                }
-                hi |= (lo << 32);
-                #pragma unroll
-                for (uint j = 12u; j < 16u; j++) {
-                    const uint st = (uint)(hi >> 48);
-                    hi <<= 4;
-                    const uint idx = (((st * 0x6A78u) & 0xFFFFu) >> 10) + (((st * 0x85CFu) & 0xFFFFu) >> 10);
-                    td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                }
+                const float td = v1_dot_row(tbits, tw, ws, ww, xl, base_half, tfull);
                 acc = fma(td, gamma, acc);
             }
         }
@@ -339,25 +329,13 @@ public enum MajoranaKernels {
 
         const uint ws = lr * 4u;
         const uint ww = (ws + 4u == 64u) ? 0u : (ws + 4u);
-        ulong hi = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ws + 3u];
-        ulong lo = (ulong)tw[ww];
+        const ulong hi = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32)
+            | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ws + 3u];
+        const ulong tail = ((ulong)tw[ws + 3u] << 48) | ((ulong)tw[ww] << 32);
 
         device float* out_row = hat_r + (ulong)(rb * 16u + lr) * N + cb * 16u;
-        #pragma unroll
-        for (uint j = 0u; j < 12u; j++) {
-            const uint st = (uint)(hi >> 48);
-            hi <<= 4;
-            const uint idx = (((st * 0x6A78u) & 0xFFFFu) >> 10) + (((st * 0x85CFu) & 0xFFFFu) >> 10);
-            out_row[j] = (float)tg_tfull[idx] * gamma;
-        }
-        hi |= (lo << 32);
-        #pragma unroll
-        for (uint j = 12u; j < 16u; j++) {
-            const uint st = (uint)(hi >> 48);
-            hi <<= 4;
-            const uint idx = (((st * 0x6A78u) & 0xFFFFu) >> 10) + (((st * 0x85CFu) & 0xFFFFu) >> 10);
-            out_row[j] = (float)tg_tfull[idx] * gamma;
-        }
+        v1_dequant_k4_chunk(hi, 12u, tg_tfull, gamma, out_row);
+        v1_dequant_k4_chunk(tail, 4u, tg_tfull, gamma, out_row + 12u);
     """#
 
     // MARK: - Kernel 3: Single-Launch Unified Packed LM Head (200,000 Rows, Zero Multi-Pass Add!)
@@ -375,13 +353,9 @@ public enum MajoranaKernels {
 
         // Cache v1_s_tfull [4, 128] (1 KB) + col_gammas [3, 144] (864 bytes) in threadgroup SRAM!
         threadgroup half tg_tfull[512];
-        for (uint i = tid; i < 512u; i += 128u) {
-            tg_tfull[i] = v1_s_tfull[i];
-        }
         threadgroup half tg_cg[432];
-        for (uint i = tid; i < 432u; i += 128u) {
-            tg_cg[i] = col_gammas[i];
-        }
+        tg_load_half(tg_tfull, v1_s_tfull, tid, 512u, 128u);
+        tg_load_half(tg_cg, col_gammas, tid, 432u, 128u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint gi = tg * 4u + simd;
@@ -415,45 +389,7 @@ public enum MajoranaKernels {
                 const float xl = x_rot[c * 16u + lr];
                 const float cg = max((float)cg_row[c], 1e-7f);
                 const device ushort* tw = grp_pk + (ulong)c * wpt;
-                float td = 0.0f;
-
-                if (K == 2u) {
-                    ulong b64 = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ww] << 16);
-                    #pragma unroll
-                    for (uint j = 0u; j < 16u; j++) {
-                        const uint st = (uint)(b64 >> 48);
-                        b64 <<= 2;
-                        const uint idx = (((st * 0x7AE6u) & 0xFFFFu) >> 10) + (((st * 0xC8B3u) & 0xFFFFu) >> 10);
-                        td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                    }
-                } else if (K == 3u) {
-                    ulong b64 = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ww];
-                    #pragma unroll
-                    for (uint j = 0u; j < 16u; j++) {
-                        const uint st = (uint)(b64 >> 48);
-                        b64 <<= 3;
-                        const uint idx = (((st * 0x7474u) & 0xFFFFu) >> 10) + (((st * 0xAB1Du) & 0xFFFFu) >> 10);
-                        td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                    }
-                } else {
-                    ulong hi = ((ulong)tw[ws] << 48) | ((ulong)tw[ws + 1u] << 32) | ((ulong)tw[ws + 2u] << 16) | (ulong)tw[ws + 3u];
-                    ulong lo = (ulong)tw[ww];
-                    #pragma unroll
-                    for (uint j = 0u; j < 12u; j++) {
-                        const uint st = (uint)(hi >> 48);
-                        hi <<= 4;
-                        const uint idx = (((st * 0x6A78u) & 0xFFFFu) >> 10) + (((st * 0x85CFu) & 0xFFFFu) >> 10);
-                        td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                    }
-                    hi |= (lo << 32);
-                    #pragma unroll
-                    for (uint j = 12u; j < 16u; j++) {
-                        const uint st = (uint)(hi >> 48);
-                        hi <<= 4;
-                        const uint idx = (((st * 0x6A78u) & 0xFFFFu) >> 10) + (((st * 0x85CFu) & 0xFFFFu) >> 10);
-                        td = fma((float)tfull[idx], simd_shuffle(xl, base_half | j), td);
-                    }
-                }
+                const float td = v1_dot_row(K, tw, ws, ww, xl, base_half, tfull);
                 blk_acc = fma(td, cg, blk_acc);
             }
             blk_acc += simd_shuffle_xor(blk_acc, 16u);
@@ -550,12 +486,21 @@ public enum MajoranaKernels {
         }
     """#
 
-    private static func getOrCreateKernel(_ name: String, factory: () -> MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel {
-        if let hit = kernelCache.withLock({ $0[name] }) { return hit.value }
-        let kern = factory()
-        let box = CachedKernel(value: kern)
-        kernelCache.withLock { $0[name] = box }
-        return kern
+    private static func runF32Kernel(
+        name: String, inputNames: [String], outputName: String,
+        source: String, header: String = "", inputs: [MLXArray],
+        gridX: Int, tgX: Int, shape: [Int]
+    ) -> MLXArray {
+        let kern = cached(kernelCache, key: name) {
+            MLXFast.metalKernel(
+                name: name, inputNames: inputNames, outputNames: [outputName],
+                source: source, header: header
+            )
+        }
+        return kern(
+            inputs, grid: (gridX, 1, 1), threadGroup: (tgX, 1, 1),
+            outputShapes: [shape], outputDTypes: [.float32]
+        )[0]
     }
 
     static func trellisMatvec(
@@ -563,46 +508,28 @@ public enum MajoranaKernels {
         v4Luts: MLXArray, v1TFull: MLXArray, desc: MLXArray, expertIds: MLXArray,
         rb: Int, cb: Int, nSlots: Int, waveStride: Int, xDiv: Int = 1
     ) -> MLXArray {
-        let kern = getOrCreateKernel("majorana_trellis_matvec_v3") {
-            MLXFast.metalKernel(
-                name: "majorana_trellis_matvec_v3",
-                inputNames: ["x_rot", "trellis_slab", "wave_gamma", "gmap", "v4_luts", "v1_tfull", "desc", "expert_ids", "meta"],
-                outputNames: ["y"],
-                source: trellisMatvecV3Source
-            )
-        }
         let meta = metaU32([UInt32(rb), UInt32(cb), UInt32(nSlots), UInt32(waveStride), UInt32(xDiv)])
-        let nTG = (nSlots * rb + 3) / 4
-        return kern(
-            [xRot, trellisSlab, waveGamma, gmap, v4Luts, v1TFull, desc, expertIds, meta],
-            grid: (nTG * 128, 1, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[nSlots, rb * 16]],
-            outputDTypes: [.float32]
-        )[0]
+        return runF32Kernel(
+            name: "majorana_trellis_matvec_v3",
+            inputNames: ["x_rot", "trellis_slab", "wave_gamma", "gmap", "v4_luts", "v1_tfull", "desc", "expert_ids", "meta"],
+            outputName: "y", source: trellisMatvecV3Source, header: trellisMetalHeader,
+            inputs: [xRot, trellisSlab, waveGamma, gmap, v4Luts, v1TFull, desc, expertIds, meta],
+            gridX: ((nSlots * rb + 3) / 4) * 128, tgX: 128, shape: [nSlots, rb * 16]
+        )
     }
 
     /// Decodes a `v1_400` attention/spine trellis matrix directly on Apple GPU into `[M, N]` Float32.
     static func dequantV1400HatR(
         trellis: MLXArray, waveGamma: MLXArray, gmap: MLXArray, v1STFull: MLXArray, rb: Int, cb: Int
     ) -> MLXArray {
-        let kern = getOrCreateKernel("majorana_dequant_v1_400") {
-            MLXFast.metalKernel(
-                name: "majorana_dequant_v1_400",
-                inputNames: ["trellis", "wave_gamma", "gmap", "v1_s_tfull", "meta"],
-                outputNames: ["hat_r"],
-                source: dequantV1400Source
-            )
-        }
         let meta = metaU32([UInt32(rb), UInt32(cb)])
-        let numTiles = rb * cb
-        return kern(
-            [trellis, waveGamma.reshaped(-1), gmap.reshaped(-1), v1STFull, meta],
-            grid: (numTiles * 128, 1, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[rb * 16, cb * 16]],
-            outputDTypes: [.float32]
-        )[0]
+        return runF32Kernel(
+            name: "majorana_dequant_v1_400",
+            inputNames: ["trellis", "wave_gamma", "gmap", "v1_s_tfull", "meta"],
+            outputName: "hat_r", source: dequantV1400Source, header: trellisMetalHeader,
+            inputs: [trellis, waveGamma.reshaped(-1), gmap.reshaped(-1), v1STFull, meta],
+            gridX: rb * cb * 128, tgX: 128, shape: [rb * 16, cb * 16]
+        )
     }
 
     /// Runs the entire 200,000-row packed LM head in ONE single Metal dispatch (zero multi-buffer adds!).
@@ -611,23 +538,14 @@ public enum MajoranaKernels {
         activeOrder: MLXArray, svF16: MLXArray, hgsU8: MLXArray, hgsLo: MLXArray, hgsHi: MLXArray,
         v1STFull: MLXArray, nGroups: Int, vocabBase: Int
     ) -> MLXArray {
-        let kern = getOrCreateKernel("majorana_lm_head_unified") {
-            MLXFast.metalKernel(
-                name: "majorana_lm_head_unified",
-                inputNames: ["x_rot", "pk_slab", "col_gammas", "group_desc", "active_order", "sv_f16", "hgs_u8", "hgs_lo", "hgs_hi", "v1_s_tfull", "meta"],
-                outputNames: ["out_logits"],
-                source: lmHeadUnifiedSource
-            )
-        }
         let meta = metaU32([UInt32(nGroups)])
-        let nTG = (nGroups + 3) / 4
-        return kern(
-            [xRot, pkSlab, colGammas, groupDesc, activeOrder, svF16, hgsU8, hgsLo, hgsHi, v1STFull, meta],
-            grid: (nTG * 128, 1, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[vocabBase]],
-            outputDTypes: [.float32]
-        )[0]
+        return runF32Kernel(
+            name: "majorana_lm_head_unified",
+            inputNames: ["x_rot", "pk_slab", "col_gammas", "group_desc", "active_order", "sv_f16", "hgs_u8", "hgs_lo", "hgs_hi", "v1_s_tfull", "meta"],
+            outputName: "out_logits", source: lmHeadUnifiedSource, header: trellisMetalHeader,
+            inputs: [xRot, pkSlab, colGammas, groupDesc, activeOrder, svF16, hgsU8, hgsLo, hgsHi, v1STFull, meta],
+            gridX: ((nGroups + 3) / 4) * 128, tgX: 128, shape: [vocabBase]
+        )
     }
 
     /// Fused scale + Paley-12 Block-FWHT (`block` = 384 or 768) in 1 Metal dispatch!
@@ -637,27 +555,15 @@ public enum MajoranaKernels {
         x: MLXArray, scaleBank: MLXArray, expertIds: MLXArray, block: Int, preScale: Bool
     ) -> MLXArray {
         precondition(block == 384 || block == 768, "fwht12Scale supports block=384 or 768")
-        let kern = getOrCreateKernel("majorana_fwht12_scale") {
-            MLXFast.metalKernel(
-                name: "majorana_fwht12_scale",
-                inputNames: ["x", "scale_bank", "expert_ids", "h12_scaled", "meta"],
-                outputNames: ["out"],
-                source: fwht12ScaleSource
-            )
-        }
-        let nSlots = expertIds.dim(0)
-        let xRows = x.dim(0)
-        let d = x.dim(1)
-        let bDim = block / 12 // 32 or 64
-        let nBlk = d / block
+        let nSlots = expertIds.dim(0), d = x.dim(1), bDim = block / 12, nBlk = d / block
         let f = fwhtFactors(block: block)
-        let meta = metaU32([UInt32(nSlots), UInt32(xRows), UInt32(d), UInt32(bDim), UInt32(nBlk), preScale ? 1 : 0])
-        return kern(
-            [x.asType(.float32), scaleBank, expertIds, f.aScaled.reshaped(-1), meta],
-            grid: (nSlots * nBlk * bDim, 1, 1),
-            threadGroup: (bDim, 1, 1),
-            outputShapes: [[nSlots, d]],
-            outputDTypes: [.float32]
-        )[0]
+        let meta = metaU32([UInt32(nSlots), UInt32(x.dim(0)), UInt32(d), UInt32(bDim), UInt32(nBlk), preScale ? 1 : 0])
+        return runF32Kernel(
+            name: "majorana_fwht12_scale",
+            inputNames: ["x", "scale_bank", "expert_ids", "h12_scaled", "meta"],
+            outputName: "out", source: fwht12ScaleSource,
+            inputs: [x.asType(.float32), scaleBank, expertIds, f.aScaled.reshaped(-1), meta],
+            gridX: nSlots * nBlk * bDim, tgX: bDim, shape: [nSlots, d]
+        )
     }
 }

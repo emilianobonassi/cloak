@@ -53,6 +53,11 @@ pub struct CryptoPosture {
     pub recovery_and_upgrade_authority: String,
 }
 
+/// Formats bytes as a lowercase `0x`-prefixed hex string.
+pub fn hex0x(bytes: impl AsRef<[u8]>) -> String {
+    format!("0x{}", hex::encode(bytes))
+}
+
 impl CryptoPosture {
     /// Honest posture for Cloak's existing Kohaku/RAILGUN rail paired with experimental
     /// `leanSPHINCS` account authorization on a frame devnet.

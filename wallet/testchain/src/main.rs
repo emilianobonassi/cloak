@@ -203,6 +203,12 @@ async fn bad_req(stream: &mut TcpStream, msg: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+fn has_quote_exec_fields(payload: &serde_json::Value) -> bool {
+    payload["quoteId"].as_str().is_some_and(|s| !s.is_empty())
+        && payload["exactQuoteSha256"].as_str().is_some_and(|s| s.len() == 64)
+        && payload["isolatedTorCircuitId"].as_str().is_some_and(|s| !s.is_empty())
+}
+
 async fn handle_broadcaster_conn(
     mut stream: TcpStream,
     provider: DynProvider,
@@ -277,13 +283,10 @@ async fn handle_broadcaster_conn(
                 write_json(&mut stream, "400 Bad Request", r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing proof wrapper fields"}}"#).await?;
                 return Ok(());
             }
-            let spec = if profile_id.starts_with("daisugi") {
-                cloak_lean_interop::spec_profile::SpecFingerprint::daisugi_devnet_0()
-            } else if profile_id.starts_with("ethrex") {
-                cloak_lean_interop::spec_profile::SpecFingerprint::ethrex_eip8288_candidate(expected_chain_id)
-            } else {
-                cloak_lean_interop::spec_profile::SpecFingerprint::leanpcs_draft_pr15(expected_chain_id)
-            };
+            let spec = cloak_lean_interop::spec_profile::SpecFingerprint::from_profile_name(
+                Some(profile_id),
+                expected_chain_id,
+            );
             let (ack_profile, ack_spec, returned_agg, covered) = match route {
                 "aggregate-ack-only" => (profile_id.to_string(), spec_digest.to_string(), serde_json::Value::Null, serde_json::json!([])),
                 "aggregate-corrupt" => (profile_id.to_string(), spec_digest.to_string(), serde_json::json!(format!("0x{}", hex::encode([0xeeu8; 64]))), serde_json::json!([deps_hash])),
@@ -335,9 +338,7 @@ async fn handle_broadcaster_conn(
             }
         }
         "execute" => {
-            let valid = payload["quoteId"].as_str().is_some_and(|s| !s.is_empty())
-                && payload["exactQuoteSha256"].as_str().is_some_and(|s| s.len() == 64)
-                && payload["isolatedTorCircuitId"].as_str().is_some_and(|s| !s.is_empty());
+            let valid = has_quote_exec_fields(&payload);
             let Some(tx_hash) = payload["txHash"].as_str().and_then(|s| s.parse::<B256>().ok()) else {
                 return bad_req(&mut stream, "invalid txHash").await;
             };
@@ -380,10 +381,8 @@ async fn handle_broadcaster_conn(
             }
         }
         "credit" => {
-            let valid = payload["quoteId"].as_str().is_some_and(|s| !s.is_empty())
-                && payload["exactQuoteSha256"].as_str().is_some_and(|s| s.len() == 64)
-                && payload["txHash"].as_str().is_some_and(|s| s.starts_with("0x"))
-                && payload["isolatedTorCircuitId"].as_str().is_some_and(|s| !s.is_empty());
+            let valid = has_quote_exec_fields(&payload)
+                && payload["txHash"].as_str().is_some_and(|s| s.starts_with("0x"));
             if !valid {
                 return bad_req(&mut stream, "missing execution fields").await;
             }

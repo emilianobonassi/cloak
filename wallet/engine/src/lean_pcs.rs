@@ -268,15 +268,16 @@ mod enabled {
     use alloy::primitives::keccak256;
     use cloak_lean_interop::{
         CryptoPosture, InteropError,
-        aggregator::{AggregationLifecycle, AggregationStage, HttpAggregatorClient},
+        aggregator::{AggregationLifecycle, HttpAggregatorClient},
         auth_pq::LeanSphincsProvider,
         clear_sign::{ClearSigningRecord, HumanReadableIntent},
-        daisugi_rlp::{DaisugiFrame, DaisugiFrameTx, DaisugiMempoolWrapper, DaisugiWrapperContent},
+        daisugi_rlp::{DaisugiFrame, DaisugiFrameTx, DaisugiMempoolWrapper},
         derivation::{DerivationProfile, Erc8499Root},
         envelope::{
             DependencyEnvelope, DependencyTriple, FrameTransactionPayload, LeanPcsProofFrame,
             WrapperProofMode, compute_canonical_signing_hash, compute_deps_hash,
         },
+        hex0x,
         prover::{
             PROTOTYPE_MERKLE_PIOP_ADDRESS, PrototypeKeccakMerkleProver, current_peak_rss_bytes,
             run_upstream_whir_pcs_roundtrip,
@@ -285,10 +286,6 @@ mod enabled {
         traits::{AuthorizationProvider, ProofProvider, WitnessClassification},
         verifier::LocalVerifier,
     };
-
-    fn hex0x(bytes: impl AsRef<[u8]>) -> String {
-        format!("0x{}", hex::encode(bytes))
-    }
 
     fn parse_classification(s: &str) -> WitnessClassification {
         match s {
@@ -306,15 +303,6 @@ mod enabled {
             _ => Code::Rejected,
         };
         Failure::new(code, err.to_string(), "lean_pcs")
-    }
-
-    fn resolve_spec(profile: Option<&str>, chain_id: u64) -> SpecFingerprint {
-        match profile.unwrap_or("leanpcs-draft-pr15") {
-            "daisugi-devnet-0" | "daisugi" => SpecFingerprint::daisugi_devnet_0(),
-            "ethrex-eip8288" | "ethrex" => SpecFingerprint::ethrex_eip8288_candidate(chain_id),
-            "eip8182-draft" | "eip8182" => SpecFingerprint::eip8182_draft(chain_id),
-            _ => SpecFingerprint::leanpcs_draft_pr15(chain_id),
-        }
     }
 
     fn map_posture(p: CryptoPosture) -> CryptoPostureDto {
@@ -342,7 +330,7 @@ mod enabled {
         chain_id: u64,
         req: &LeanPcsStatusRequest,
     ) -> Result<LeanPcsStatusResponse, Failure> {
-        let spec = resolve_spec(req.profile.as_deref(), chain_id);
+        let spec = SpecFingerprint::from_profile_name(req.profile.as_deref(), chain_id);
         let deriv = DerivationProfile::erc8499_leansphincs_primary();
         let pq_public_key_hex = signer_from_keys(keys).ok().map(|(s, _, _)| hex0x(s.public_key_bytes()));
         let posture = CryptoPosture::railgun_with_experimental_pq_auth(&deriv.derivation_profile_id);
@@ -432,7 +420,7 @@ mod enabled {
         req: &LeanPcsBuildEnvelopeRequest,
     ) -> Result<LeanPcsBuildEnvelopeResponse, Failure> {
         ensure_recovery_complete(recovery_complete)?;
-        let spec = resolve_spec(req.profile.as_deref(), chain_id);
+        let spec = SpecFingerprint::from_profile_name(req.profile.as_deref(), chain_id);
         let (mut signer, deriv, _) = signer_from_keys(keys)?;
 
         let (mut frames, mut deps, mut forbidden_witness) = (Vec::new(), Vec::new(), None);
@@ -538,14 +526,7 @@ mod enabled {
             lifecycle.submit_and_verify_response(&verifier, &verified_deps, url, &ack).map_err(map_err)?;
         }
 
-        let stage_label = match &lifecycle.stage {
-            AggregationStage::LocalAuthAndProofVerified { .. } => "local_auth_and_proof_verified",
-            AggregationStage::SubmittedToAggregator { .. } => "submitted_to_aggregator",
-            AggregationStage::ReturnedMetadataOpeningVerified { .. } => "returned_metadata_opening_verified",
-            AggregationStage::ReturnedAggregateVerified { .. } => "returned_aggregate_verified",
-            AggregationStage::IncludedInBlock { .. } => "included_in_block",
-            AggregationStage::FinalizedUnderChainPolicy { .. } => "finalized_under_chain_policy",
-        };
+        let stage_label = lifecycle.stage.as_str();
 
         let daisugi_wrapper_rlp_hex = if spec.dialect == ProtocolDialect::DaisugiDevnet0 {
             let pk_arr: [u8; 32] = envelope.authorization_public_key.clone().try_into().unwrap_or([0u8; 32]);
@@ -554,11 +535,7 @@ mod enabled {
                 nonce_keys: Some(vec![]),
                 nonce: 0,
                 sender: sender_bytes,
-                frames: vec![DaisugiFrame::dep_verify(&[DependencyTriple {
-                    scheme: 0x10,
-                    data_hash: [0u8; 32],
-                    verification_key_hash: pk_arr,
-                }])],
+                frames: vec![DaisugiFrame::dep_verify_lean_sphincs(pk_arr)],
                 signatures: vec![],
                 max_fee_per_gas: 2_000_000_000,
                 max_priority_fee_per_gas: 1_000_000_000,
@@ -566,17 +543,10 @@ mod enabled {
             };
             let dsig_hash = dtx.compute_sig_hash();
             let dauth = signer.authorize_canonical_hash(&dsig_hash).map_err(map_err)?;
-            let mut witness = Vec::with_capacity(32 + dauth.signature_bytes.len());
-            witness.extend_from_slice(&pk_arr);
-            witness.extend_from_slice(&dauth.signature_bytes);
-            DaisugiMempoolWrapper {
-                transactions: vec![dtx],
-                deps: vec![DependencyTriple { scheme: 0x10, data_hash: dsig_hash, verification_key_hash: pk_arr }],
-                content: DaisugiWrapperContent::DirectWitnesses(vec![witness]),
-            }
-            .encode_rlp()
-            .ok()
-            .map(hex0x)
+            DaisugiMempoolWrapper::single_direct_witness(dtx, dsig_hash, pk_arr, &dauth.signature_bytes)
+                .encode_rlp()
+                .ok()
+                .map(hex0x)
         } else {
             None
         };

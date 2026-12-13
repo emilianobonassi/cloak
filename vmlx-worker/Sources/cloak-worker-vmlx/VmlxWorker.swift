@@ -16,17 +16,6 @@ import os
 /// Never serves `R` (rewrite) frames: prompt rewriting stays strictly on the
 /// zero-HTTP `llama-worker` under Cloak's pinned GBNF grammars.
 final class VmlxWorker: @unchecked Sendable {
-    private enum State {
-        case idle
-        case answering(Task<Void, Never>)
-    }
-
-    /// Visible answer token budget for one Local chat turn (Decision R7).
-    static let answerTokens = 4_096
-    /// Separate thinking token budget for reasoning models like Inkling 2 Mini
-    /// so long internal reasoning never starves the visible answer.
-    static let thinkingTokens = 8_192
-
     let pin: ModelPin
     let directory: URL
     let container: ModelContainer
@@ -42,7 +31,7 @@ final class VmlxWorker: @unchecked Sendable {
     let supportsImages: Bool
     /// Ephemeral session cache chain key rotated on disconnect/lock to prevent cross-session KV reuse.
     private let cacheChainId = Mutex("cloak-local-\(UUID().uuidString)")
-    private let state = Mutex(State.idle)
+    private let host: ConversationFrameHost
 
     init(
         pin: ModelPin,
@@ -56,6 +45,7 @@ final class VmlxWorker: @unchecked Sendable {
         self.container = container
         self.batchEngine = batchEngine
         self.supportsImages = supportsImages
+        self.host = ConversationFrameHost(workerLabel: "vmlx", pin: pin)
         // DSpark MTP speculative decoding is Inkling-specific (JANGH2 / mtp.safetensors) on >=24 GB Macs.
         let hasDSparkWeights = pin.name.contains("inkling")
             && (FileManager.default.fileExists(atPath: directory.appending(path: "jang_config.json").path)
@@ -88,14 +78,8 @@ final class VmlxWorker: @unchecked Sendable {
     }
 
     func receive(_ frame: Frames.Incoming) throws(ProtocolFault) {
-        switch frame.kind {
-        case .request, .conversation:
-            try state.withLock { state throws(ProtocolFault) in
-                guard case .idle = state else { throw ProtocolFault("request while busy") }
-                state = .answering(Task { await self.answer(frame) })
-            }
-        case .cancel:
-            _ = cancel()
+        try host.receive(frame) { [self] conversation, answers, started in
+            await self.respond(to: conversation, answers: answers, started: started)
         }
     }
 
@@ -107,67 +91,23 @@ final class VmlxWorker: @unchecked Sendable {
     }
 
     func finish() async {
-        await cancel()?.value
-        resetPrefixCacheSession()
+        await host.finish { self.resetPrefixCacheSession() }
     }
 
-    private func cancel() -> Task<Void, Never>? {
-        state.withLock { state in
-            guard case .answering(let task) = state else { return nil }
-            task.cancel()
-            return task
-        }
-    }
-
-    private func answer(_ frame: Frames.Incoming) async {
-        let (status, reply): (UInt16, Data)
-        switch frame.kind {
-        case .conversation:
-            (status, reply) = await respond(toConversation: frame.payload)
-        case .request, .cancel:
-            log.info("rejected non-conversation frame on vmlx worker")
-            (status, reply) = (400, Reply.error("invalid request"))
-        }
-        state.withLock { $0 = .idle }
-        // Reclaim temporary Metal/MLX activation buffers immediately after every turn.
-        Memory.clearCache()
-        if !Frames.answer(status: status, body: reply) {
-            log.info("supervisor channel closed while writing answer")
-        }
-    }
-
-    private func respond(toConversation body: Data) async -> (UInt16, Data) {
-        guard let answers = pin.answers, let conversation = try? JSONDecoder().decode(Conversation.self, from: body) else {
-            log.info("rejected invalid conversation frame on vmlx worker")
-            return (400, Reply.error("invalid request"))
-        }
-
+    private func respond(
+        to conversation: Conversation,
+        answers: ModelPin.Answers,
+        started: ContinuousClock.Instant
+    ) async -> ConversationFrameHost.FrameReply {
         let maxContext = Int(answers.contextTokens)
         let rawMessages = conversation.messages
         if !supportsImages, rawMessages.contains(where: { !($0.images ?? []).isEmpty }) {
             log.error("rejected image-attached request on non-vision vmlx worker \(self.pin.name, privacy: .public)")
-            return (400, Reply.error("vision is not loaded for \(pin.name); cannot process attached images"))
+            return host.error(400, "vision is not loaded for \(pin.name); cannot process attached images")
         }
         let reasoningEffort = conversation.reasoningEffort ?? "medium"
         let toolSpecs = Self.parseToolSpecs(from: conversation.toolsJSON)
 
-        enum Outcome: Sendable {
-            case ok(
-                text: String,
-                reasoning: String?,
-                toolCalls: [Conversation.ToolCallWire],
-                promptTokens: Int,
-                completionTokens: Int,
-                finishReason: String
-            )
-            case tooLong
-            case thinkingExhausted
-            case cancelled
-            case failed(String)
-        }
-
-        let started = ContinuousClock.now
-        let outcome: Outcome
         do {
             let lmInput: LMInput = try await container.perform { context in
                 let chatMessages: [Chat.Message] = try rawMessages.map { msg in
@@ -211,163 +151,118 @@ final class VmlxWorker: @unchecked Sendable {
                 let userInput = UserInput(
                     chat: chatMessages,
                     tools: toolSpecs,
-                    additionalContext: additionalContext)
+                    additionalContext: additionalContext
+                )
                 return try await context.processor.prepare(input: userInput)
             }
             let promptCount = lmInput.text.tokens.size
-            if promptCount + Self.answerTokens > maxContext {
-                outcome = .tooLong
-            } else {
-                let availableTokens = maxContext - promptCount
-                let effortThinkingCap: Int = switch reasoningEffort {
-                case "none", "minimal", "low": 1_536
-                case "medium": 4_096
-                default: Self.thinkingTokens
-                }
-                let effectiveThinkingTokens = min(effortThinkingCap, max(0, availableTokens - Self.answerTokens))
-                let effectiveMaxTokens = min(Self.answerTokens + effectiveThinkingTokens, availableTokens)
-                var params = GenerateParameters(
-                    maxTokens: effectiveMaxTokens,
-                    temperature: 0.7,
-                    topP: 0.95
-                )
-                params.cacheChainId = cacheChainId.withLock { $0 }
-                if let defaultDraftStrategy {
-                    params.draftStrategy = defaultDraftStrategy
-                }
-                let generateParams = params
+            let effortThinkingCap: Int = switch reasoningEffort {
+            case "none", "minimal", "low": 1_536
+            case "medium": 4_096
+            default: LocalAnswerBudget.thinkingTokens
+            }
+            guard let budget = LocalAnswerBudget.compute(
+                promptTokens: promptCount,
+                maxContext: maxContext,
+                thinkingCap: effortThinkingCap
+            ) else {
+                return host.error(413, "conversation too long", logInfo: "answer too long for pinned context")
+            }
 
-                let stream = await batchEngine.generate(input: lmInput, parameters: generateParams)
-                var visible = ""
-                var reasoning = ""
-                var emittedToolCalls: [Conversation.ToolCallWire] = []
-                var lastEmitted = ""
-                var lastEmit = ContinuousClock.now
-                var thinkingChunks = 0
-                var answerChunks = 0
-                var info: GenerateCompletionInfo?
-                var stoppedByBudget = false
-                var channelClosed = false
+            var params = GenerateParameters(
+                maxTokens: budget.maxTotalTokens,
+                temperature: 0.7,
+                topP: 0.95
+            )
+            params.cacheChainId = cacheChainId.withLock { $0 }
+            if let defaultDraftStrategy {
+                params.draftStrategy = defaultDraftStrategy
+            }
 
-                streamLoop: for await item in stream {
-                    if Task.isCancelled {
+            let stream = await batchEngine.generate(input: lmInput, parameters: params)
+            var visible = ""
+            var reasoning = ""
+            var emittedToolCalls: [Conversation.ToolCallWire] = []
+            var emitter = PartialFrameEmitter()
+            var thinkingChunks = 0
+            var answerChunks = 0
+            var info: GenerateCompletionInfo?
+            var stoppedByBudget = false
+            var channelClosed = false
+
+            streamLoop: for await item in stream {
+                if Task.isCancelled {
+                    break streamLoop
+                }
+                switch item {
+                case .chunk(let text):
+                    guard !text.isEmpty else { continue }
+                    visible += text
+                    answerChunks += 1
+                    if !emitter.emitIfDue(visible, count: answerChunks) {
+                        channelClosed = true
+                        stoppedByBudget = false
+                        visible = ""
                         break streamLoop
                     }
-                    switch item {
-                    case .chunk(let text):
-                        guard !text.isEmpty else { continue }
-                        visible += text
-                        answerChunks += 1
-                        let now = ContinuousClock.now
-                        if visible != lastEmitted,
-                            answerChunks % 4 == 0 || lastEmit.duration(to: now) >= .milliseconds(60)
-                        {
-                            lastEmitted = visible
-                            lastEmit = now
-                            if !Frames.partial(Data(lastEmitted.utf8)) {
-                                channelClosed = true
-                                stoppedByBudget = false
-                                visible = ""
-                                break streamLoop
-                            }
-                        }
-                        if answerChunks >= Self.answerTokens {
-                            stoppedByBudget = true
-                            break streamLoop
-                        }
-                    case .reasoning(let text):
-                        guard !text.isEmpty else { continue }
-                        reasoning += text
-                        thinkingChunks += 1
-                        if visible.isEmpty && emittedToolCalls.isEmpty && thinkingChunks >= effectiveThinkingTokens {
-                            break streamLoop
-                        }
-                    case .info(let completionInfo):
-                        info = completionInfo
-                    case .toolCall(let call):
-                        let callID = "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
-                        let argsJSON = Self.encodeToolArguments(call.function.arguments)
-                        emittedToolCalls.append(
-                            Conversation.ToolCallWire(
-                                id: callID,
-                                function: .init(name: call.function.name, arguments: argsJSON)
-                            )
-                        )
-                    case .prefillProgress, .toolCallProgress:
-                        break
-                    @unknown default:
-                        break
+                    if answerChunks >= LocalAnswerBudget.answerTokens {
+                        stoppedByBudget = true
+                        break streamLoop
                     }
-                }
-
-                if Task.isCancelled || channelClosed {
-                    outcome = .cancelled
-                } else if visible.isEmpty && emittedToolCalls.isEmpty && thinkingChunks >= effectiveThinkingTokens {
-                    outcome = .thinkingExhausted
-                } else {
-                    let trimmed = visible.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty && emittedToolCalls.isEmpty {
-                        outcome = thinkingChunks > 0 ? .thinkingExhausted : .failed("empty answer")
-                    } else {
-                        if !visible.isEmpty, visible != lastEmitted {
-                            _ = Frames.partial(Data(visible.utf8))
-                        }
-                        let completionTokens = info?.generationTokenCount ?? (thinkingChunks + answerChunks)
-                        let promptTokens = info?.promptTokenCount ?? promptCount
-                        let finishReason: String
-                        if !emittedToolCalls.isEmpty {
-                            finishReason = "tool_calls"
-                        } else if stoppedByBudget {
-                            finishReason = "length"
-                        } else {
-                            finishReason = "stop"
-                        }
-                        outcome = .ok(
-                            text: visible,
-                            reasoning: reasoning.isEmpty ? nil : reasoning,
-                            toolCalls: emittedToolCalls,
-                            promptTokens: promptTokens,
-                            completionTokens: completionTokens,
-                            finishReason: finishReason
-                        )
+                case .reasoning(let text):
+                    guard !text.isEmpty else { continue }
+                    reasoning += text
+                    thinkingChunks += 1
+                    if visible.isEmpty && emittedToolCalls.isEmpty && thinkingChunks >= budget.thinkingTokens {
+                        break streamLoop
                     }
+                case .info(let completionInfo):
+                    info = completionInfo
+                case .toolCall(let call):
+                    let callID = "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+                    let argsJSON = Self.encodeToolArguments(call.function.arguments)
+                    emittedToolCalls.append(
+                        Conversation.ToolCallWire(
+                            id: callID,
+                            function: .init(name: call.function.name, arguments: argsJSON)
+                        )
+                    )
+                case .prefillProgress, .toolCallProgress:
+                    break
+                @unknown default:
+                    break
                 }
             }
-        } catch is CancellationError {
-            outcome = .cancelled
-        } catch {
-            outcome = .failed(String(describing: error))
-        }
 
-        switch outcome {
-        case .ok(let text, let reasoning, let toolCalls, let promptTokens, let completionTokens, let finishReason):
-            let elapsed = started.duration(to: .now)
-            log.info(
-                "vmlx answer \(finishReason, privacy: .public): \(promptTokens) prompt tokens, \(completionTokens) generated, \(toolCalls.count) tool_calls in \(elapsed, privacy: .public); active \(Memory.activeMemory) bytes"
+            if Task.isCancelled || channelClosed {
+                return host.error(499, "cancelled", logInfo: "answer cancelled")
+            }
+            if visible.isEmpty && emittedToolCalls.isEmpty && thinkingChunks >= budget.thinkingTokens {
+                return host.error(422, "thinking limit reached", logInfo: "answer exhausted thinking budget")
+            }
+            let trimmed = visible.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty && emittedToolCalls.isEmpty {
+                return thinkingChunks > 0
+                    ? host.error(422, "thinking limit reached", logInfo: "answer exhausted thinking budget")
+                    : host.failed("answer failed", detail: "empty answer")
+            }
+            emitter.flush(visible)
+            let completionTokens = info?.generationTokenCount ?? (thinkingChunks + answerChunks)
+            let promptTokens = info?.promptTokenCount ?? promptCount
+            let finishReason = !emittedToolCalls.isEmpty ? "tool_calls" : (stoppedByBudget ? "length" : "stop")
+            return host.ok(
+                started: started,
+                text: visible,
+                reasoning: reasoning.isEmpty ? nil : reasoning,
+                toolCalls: emittedToolCalls,
+                promptTokens: promptTokens,
+                completionTokens: completionTokens,
+                finishReason: finishReason
             )
-            return (
-                200,
-                Reply.completion(
-                    model: pin.name,
-                    text: text,
-                    reasoning: reasoning,
-                    toolCalls: toolCalls.isEmpty ? nil : toolCalls,
-                    promptTokens: promptTokens,
-                    completionTokens: completionTokens,
-                    finishReason: finishReason)
-            )
-        case .tooLong:
-            log.info("vmlx answer too long for pinned context")
-            return (413, Reply.error("conversation too long"))
-        case .thinkingExhausted:
-            log.info("vmlx answer exhausted thinking budget")
-            return (422, Reply.error("thinking limit reached"))
-        case .cancelled:
-            log.info("vmlx answer cancelled")
-            return (499, Reply.error("cancelled"))
-        case .failed(let detail):
-            log.error("vmlx answer failed: \(detail, privacy: .public)")
-            return (500, Reply.error("answer failed"))
+        } catch is CancellationError {
+            return host.error(499, "cancelled", logInfo: "answer cancelled")
+        } catch {
+            return host.failed("answer failed", detail: String(describing: error))
         }
     }
 

@@ -48,7 +48,8 @@ use zeroize::Zeroizing;
 use crate::security_profile::SecurityProfile;
 use crate::storage::{
     SecretBacking, SecretStore, StorageError, append_owner_only_line, make_owner_only_dir,
-    with_file_lock, write_owner_only_atomically,
+    remove_file_if_exists, with_file_lock, write_json_pretty_atomically,
+    write_owner_only_atomically,
 };
 use crate::task_grant::GrantCaller;
 
@@ -259,59 +260,51 @@ impl SiwaActionGrant {
             reason: reason.to_string(),
         };
 
-        match agent.status {
-            SiwaAgentStatus::Paused => {
-                return deny(
-                    "agent_paused",
-                    "Agent signing is paused on this device; resume the agent before signing.",
-                );
-            }
-            SiwaAgentStatus::Revoked => {
-                return deny(
-                    "agent_revoked",
-                    "Agent identity was permanently revoked on this device.",
-                );
-            }
-            SiwaAgentStatus::Active => {}
-        }
-
-        if self.agent_id != agent.agent_id {
-            return deny(
+        let norm_origin = normalize_origin(origin);
+        let rules = [
+            (
+                agent.status == SiwaAgentStatus::Paused,
+                "agent_paused",
+                "Agent signing is paused on this device; resume the agent before signing.",
+            ),
+            (
+                agent.status == SiwaAgentStatus::Revoked,
+                "agent_revoked",
+                "Agent identity was permanently revoked on this device.",
+            ),
+            (
+                self.agent_id != agent.agent_id,
                 "agent_mismatch",
                 "Grant is bound to a different Cloak SIWA agent identity.",
-            );
-        }
-        if self.revoked_at.is_some() {
-            return deny("grant_revoked", "SIWA action grant has been revoked.");
-        }
-        if self.expires_at.is_some_and(|exp| now >= exp) {
-            return deny("grant_expired", "SIWA action grant has expired.");
-        }
-        if self.authenticated_caller != caller {
-            return deny(
+            ),
+            (
+                self.revoked_at.is_some(),
+                "grant_revoked",
+                "SIWA action grant has been revoked.",
+            ),
+            (
+                self.expires_at.is_some_and(|exp| now >= exp),
+                "grant_expired",
+                "SIWA action grant has expired.",
+            ),
+            (
+                self.authenticated_caller != caller,
                 "caller_mismatch",
                 "Grant is bound to a different authenticated local caller.",
-            );
-        }
-        if !self
-            .service_audience
-            .eq_ignore_ascii_case(action.service_audience())
-        {
-            return deny(
+            ),
+            (
+                !self.service_audience.eq_ignore_ascii_case(action.service_audience()),
                 "audience_mismatch",
                 "Action's target service audience is outside this grant.",
-            );
-        }
-        let norm_origin = normalize_origin(origin);
-        if !self
-            .allowed_origins
-            .iter()
-            .any(|allowed| normalize_origin(allowed) == norm_origin)
-        {
-            return deny(
+            ),
+            (
+                !self.allowed_origins.iter().any(|a| normalize_origin(a) == norm_origin),
                 "origin_not_allowed",
                 "Target service origin is not in this grant's allowlist.",
-            );
+            ),
+        ];
+        if let Some((_, code, reason)) = rules.into_iter().find(|(failed, _, _)| *failed) {
+            return deny(code, reason);
         }
         if !self.allowed_actions.contains(&action) {
             return deny(
@@ -323,10 +316,7 @@ impl SiwaActionGrant {
             );
         }
         if self.used_calls >= self.max_calls {
-            return deny(
-                "max_calls_exceeded",
-                "SIWA action grant call limit has been reached.",
-            );
+            return deny("max_calls_exceeded", "SIWA action grant call limit has been reached.");
         }
         SiwaGrantDecision::Allowed
     }
@@ -515,9 +505,7 @@ impl SiwaIdentityManager {
     fn save_state(&self, state: &SiwaPersistedState) -> Result<(), SiwaError> {
         let mut s = state.clone();
         s.version = 1;
-        let bytes = serde_json::to_vec_pretty(&s)
-            .map_err(|e| SiwaError::Storage(StorageError::Crypto(e.to_string())))?;
-        write_owner_only_atomically(&self.state_path(), &bytes)?;
+        write_json_pretty_atomically(&self.state_path(), &s)?;
         Ok(())
     }
 
@@ -668,10 +656,7 @@ impl SiwaIdentityManager {
                 }
             }
             state.receipts.retain(|r| r.agent_id != agent_id);
-            let key_path = self.key_path(agent_id);
-            if key_path.exists() {
-                let _ = fs::remove_file(&key_path);
-            }
+            let _ = remove_file_if_exists(&self.key_path(agent_id));
             Ok(out)
         })
     }
@@ -987,14 +972,8 @@ impl SiwaIdentityManager {
             &json!({ "wallet_address": agent.address, "chain_id": agent.chain_id, "audience": audience }),
         ).await?;
 
-        let nonce = nonce_body
-            .pointer("/data/nonce")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SiwaError::Protocol(nonce_url.clone(), "missing data.nonce".into()))?;
-        let message = nonce_body
-            .pointer("/data/message")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SiwaError::Protocol(nonce_url.clone(), "missing data.message".into()))?;
+        let nonce = req_json_str(&nonce_body, "/data/nonce", &nonce_url)?;
+        let message = req_json_str(&nonce_body, "/data/message", &nonce_url)?;
 
         // 2. Sign nonce message with EIP-191 personal_sign using sealed key
         let signing_key = self.load_signing_key(agent.agent_id)?;
@@ -1010,13 +989,10 @@ impl SiwaIdentityManager {
                 "wallet_address": agent.address, "chain_id": agent.chain_id,
                 "audience": audience, "nonce": nonce, "message": message, "signature": sig_hex,
             }),
-        ).await?;
+        )
+        .await?;
 
-        let receipt_tok = verify_body
-            .pointer("/data/receipt")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SiwaError::Protocol(verify_url.clone(), "missing data.receipt".into()))?
-            .to_string();
+        let receipt_tok = req_json_str(&verify_body, "/data/receipt", &verify_url)?.to_string();
         let key_id = verify_body
             .pointer("/data/keyId")
             .and_then(Value::as_str)
@@ -1126,18 +1102,23 @@ pub fn enforce_network_profile(profile: SecurityProfile) -> Result<(), SiwaError
     }
 }
 
+fn req_json_str<'a>(body: &'a Value, ptr: &str, url: &str) -> Result<&'a str, SiwaError> {
+    body.pointer(ptr).and_then(Value::as_str).ok_or_else(|| {
+        let field = ptr.trim_start_matches('/').replace('/', ".");
+        SiwaError::Protocol(url.to_string(), format!("missing {field}"))
+    })
+}
+
 fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<Url, SiwaError> {
     let url = Url::parse(raw.trim())
         .map_err(|e| SiwaError::InvalidEndpoint(raw.to_string(), e.to_string()))?;
     match url.scheme() {
         "https" => Ok(url),
-        "http" if allow_loopback_http && is_loopback_host(url.host_str()) => Ok(url),
+        "http" if allow_loopback_http && url.host_str().is_some_and(crate::taskmarket_tempo::is_loopback_host) => {
+            Ok(url)
+        }
         _ => Err(SiwaError::HttpsRequired),
     }
-}
-
-fn is_loopback_host(host: Option<&str>) -> bool {
-    matches!(host, Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]"))
 }
 
 fn extract_authority(raw_url: &str) -> Result<String, SiwaError> {
@@ -1228,65 +1209,45 @@ pub fn build_rfc9421_signed_headers(
         }
     };
 
-    let mut headers = BTreeMap::new();
-    headers.insert("x-siwa-receipt".to_string(), receipt.to_string());
-    headers.insert("x-key-id".to_string(), key_id.to_string());
-    headers.insert("x-timestamp".to_string(), created.to_string());
-    headers.insert(
-        "x-agent-wallet-address".to_string(),
-        wallet_address.to_string(),
-    );
-    headers.insert("x-agent-chain-id".to_string(), chain_id.to_string());
-
-    let mut components: Vec<&str> = vec![
-        "@method",
-        "@path",
-        "@authority",
-        "x-siwa-receipt",
-        "x-key-id",
-        "x-timestamp",
-        "x-agent-wallet-address",
-        "x-agent-chain-id",
+    let base_headers = [
+        ("x-siwa-receipt", receipt.to_string()),
+        ("x-key-id", key_id.to_string()),
+        ("x-timestamp", created.to_string()),
+        ("x-agent-wallet-address", wallet_address.to_string()),
+        ("x-agent-chain-id", chain_id.to_string()),
     ];
+    let mut components: Vec<&str> = vec!["@method", "@path", "@authority"];
+    let mut headers = BTreeMap::new();
+    for (k, v) in base_headers {
+        components.push(k);
+        headers.insert(k.to_string(), v);
+    }
 
-    if let Some(b) = body
-        && !b.is_empty()
-    {
-        let digest_b64 = B64_STD.encode(Sha256::digest(b));
-        headers.insert("content-digest".to_string(), format!("sha-256=:{digest_b64}:"));
+    if let Some(b) = body && !b.is_empty() {
+        headers.insert("content-digest".to_string(), format!("sha-256=:{}:", B64_STD.encode(Sha256::digest(b))));
         components.push("content-digest");
     }
 
-    let comp_list = components
-        .iter()
-        .map(|c| format!("\"{c}\""))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let comp_list = components.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(" ");
     let sig_params =
         format!("({comp_list});created={created};expires={expires};nonce=\"{nonce}\";keyid=\"{key_id}\"");
 
-    let mut base_lines = Vec::with_capacity(components.len() + 1);
-    for comp in &components {
-        let val = match *comp {
-            "@method" => method.to_ascii_lowercase(),
-            "@path" => path.to_string(),
-            "@authority" => authority.to_ascii_lowercase(),
-            hdr => headers.get(hdr).cloned().unwrap_or_default(),
-        };
-        base_lines.push(format!("\"{comp}\": {val}"));
-    }
+    let mut base_lines: Vec<String> = components
+        .iter()
+        .map(|comp| {
+            let val = match *comp {
+                "@method" => method.to_ascii_lowercase(),
+                "@path" => path.to_string(),
+                "@authority" => authority.to_ascii_lowercase(),
+                hdr => headers.get(hdr).cloned().unwrap_or_default(),
+            };
+            format!("\"{comp}\": {val}")
+        })
+        .collect();
     base_lines.push(format!("\"@signature-params\": {sig_params}"));
-    let signing_base = base_lines.join("\n");
-
-    let sig_bytes = sign_eip191(signing_key, &signing_base)?;
-    headers.insert(
-        "x-siwa-signature-input".to_string(),
-        format!("sig1={sig_params}"),
-    );
-    headers.insert(
-        "x-siwa-signature".to_string(),
-        format!("sig1=:{}:", B64_STD.encode(sig_bytes)),
-    );
+    let sig_bytes = sign_eip191(signing_key, &base_lines.join("\n"))?;
+    headers.insert("x-siwa-signature-input".to_string(), format!("sig1={sig_params}"));
+    headers.insert("x-siwa-signature".to_string(), format!("sig1=:{}:", B64_STD.encode(sig_bytes)));
     Ok(headers)
 }
 

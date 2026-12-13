@@ -261,23 +261,24 @@ impl SealedIndexSpec {
         Ok(tm_dir.join(self.subdir).join(format!("{}.seal", safe_id_segment(id)?)))
     }
     fn list<S: serde::de::DeserializeOwned>(&self, tm_dir: &Path) -> Vec<S> {
-        std::fs::read(self.index_path(tm_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        storage::read_json_opt(&self.index_path(tm_dir)).unwrap_or_default()
     }
     fn save<F: Serialize, S: Serialize + serde::de::DeserializeOwned>(
         &self, tm_dir: &Path, id: &str, full: &F, summary: S, same_id: impl Fn(&S) -> bool,
     ) -> Result<(), TaskmarketError> {
         let dir = tm_dir.join(self.subdir);
-        storage::make_owner_only_dir(&dir).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("{} dir: {e}", self.subdir)))?;
+        storage::make_owner_only_dir(&dir)
+            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("{} dir: {e}", self.subdir)))?;
         let seal_path = self.seal_path(tm_dir, id)?;
         with_taskmarket_lock(tm_dir, || {
-            storage::SecretStore::new(tm_dir).save_sealed_json(&seal_path, full, self.aad)
+            storage::SecretStore::new(tm_dir)
+                .save_sealed_json(&seal_path, full, self.aad)
                 .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal {}: {e}", self.label)))?;
             let mut idx: Vec<S> = self.list(tm_dir);
             idx.retain(|s| !same_id(s));
             idx.insert(0, summary);
             idx.truncate(100);
-            let raw = serde_json::to_vec_pretty(&idx).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-            storage::write_owner_only_atomically(&self.index_path(tm_dir), &raw)
+            storage::write_json_pretty_atomically(&self.index_path(tm_dir), &idx)
                 .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write {} index: {e}", self.label)))
         })
     }
@@ -488,11 +489,8 @@ pub fn deabstract_submission_in(
         }
         let manifest = build_staged_diff_manifest(&session)
             .map_err(|e| TaskmarketError::InvalidState(format!("build staged diff manifest: {e}")))?;
-        let sess_dir = tm_dir.join("reintegrate-sessions");
-        storage::make_owner_only_dir(&sess_dir).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("reintegrate-sessions dir: {e}")))?;
         let sess_path = reintegration_session_path(tm_dir, &session.session_id)?;
-        let raw_sess = serde_json::to_vec_pretty(&session).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-        storage::write_owner_only_atomically(&sess_path, &raw_sess)
+        storage::write_json_pretty_atomically(&sess_path, &session)
             .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("persist staging session: {e}")))?;
         staged_session_id = Some(session.session_id);
         staged_diff_manifest = Some(manifest);
@@ -671,49 +669,41 @@ fn read_csv_cell(bytes: &[u8], row_1based: usize, column: &str) -> Result<String
     target.get(col_idx).map(|s| s.trim().to_string()).ok_or_else(|| format!("CSV row {row_1based} missing column index {col_idx}"))
 }
 
+fn check_bounds<T: PartialOrd + std::fmt::Display + std::fmt::Debug>(
+    label: &str, val: T, min: Option<T>, max: Option<T>,
+) -> (CheckStatus, String) {
+    let ok = min.as_ref().is_none_or(|lo| &val >= lo) && max.as_ref().is_none_or(|hi| &val <= hi);
+    let verb = if ok { "within" } else { "outside" };
+    (if ok { CheckStatus::Passed } else { CheckStatus::Failed }, format!("{label} {val} {verb} [{min:?}, {max:?}]."))
+}
+
+fn eval_json_ptr(bytes: &[u8], pointer: &str, f: impl FnOnce(&str, Option<&Value>) -> (CheckStatus, String)) -> (CheckStatus, String) {
+    let ptr = normalize_json_pointer(pointer);
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(v) => f(&ptr, v.pointer(&ptr)),
+        Err(e) => (CheckStatus::Failed, format!("Invalid JSON: {e}")),
+    }
+}
+
 fn evaluate_single_holdout(spec: &HoldoutCheckSpec, bytes: &[u8]) -> (CheckStatus, String) {
     match spec {
         HoldoutCheckSpec::SandboxedCommand { .. } => (
             CheckStatus::Unsupported,
             "SandboxedCommand holdout checks fail closed until a qualified OS/microVM execution sandbox is active (never falls back to host shell).".into(),
         ),
-        HoldoutCheckSpec::JsonPointerEquals { pointer, expected } => {
-            let ptr = normalize_json_pointer(pointer);
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(v) => match v.pointer(&ptr) {
-                    Some(actual) if actual == expected => (CheckStatus::Passed, format!("JSON pointer '{ptr}' matched expected value.")),
-                    Some(actual) => (CheckStatus::Failed, format!("JSON pointer '{ptr}' mismatch: got {actual}, expected {expected}.")),
-                    None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' not found.")),
-                },
-                Err(e) => (CheckStatus::Failed, format!("Invalid JSON: {e}")),
-            }
-        }
-        HoldoutCheckSpec::JsonNumericRange { pointer, min, max } => {
-            let ptr = normalize_json_pointer(pointer);
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(v) => match v.pointer(&ptr).and_then(Value::as_f64) {
-                    Some(val) if min.is_none_or(|lo| val >= lo) && max.is_none_or(|hi| val <= hi) => {
-                        (CheckStatus::Passed, format!("JSON pointer '{ptr}' = {val} within [{:?}, {:?}].", min, max))
-                    }
-                    Some(val) => (CheckStatus::Failed, format!("JSON pointer '{ptr}' = {val} outside [{:?}, {:?}].", min, max)),
-                    None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' missing or not numeric.")),
-                },
-                Err(e) => (CheckStatus::Failed, format!("Invalid JSON: {e}")),
-            }
-        }
-        HoldoutCheckSpec::JsonArrayLength { pointer, min, max } => {
-            let ptr = normalize_json_pointer(pointer);
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(v) => match v.pointer(&ptr).and_then(Value::as_array) {
-                    Some(arr) if min.is_none_or(|lo| arr.len() >= lo) && max.is_none_or(|hi| arr.len() <= hi) => {
-                        (CheckStatus::Passed, format!("JSON array '{ptr}' len {} within [{:?}, {:?}].", arr.len(), min, max))
-                    }
-                    Some(arr) => (CheckStatus::Failed, format!("JSON array '{ptr}' len {} outside [{:?}, {:?}].", arr.len(), min, max)),
-                    None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' missing or not an array.")),
-                },
-                Err(e) => (CheckStatus::Failed, format!("Invalid JSON: {e}")),
-            }
-        }
+        HoldoutCheckSpec::JsonPointerEquals { pointer, expected } => eval_json_ptr(bytes, pointer, |ptr, got| match got {
+            Some(a) if a == expected => (CheckStatus::Passed, format!("JSON pointer '{ptr}' matched expected value.")),
+            Some(a) => (CheckStatus::Failed, format!("JSON pointer '{ptr}' mismatch: got {a}, expected {expected}.")),
+            None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' not found.")),
+        }),
+        HoldoutCheckSpec::JsonNumericRange { pointer, min, max } => eval_json_ptr(bytes, pointer, |ptr, got| match got.and_then(Value::as_f64) {
+            Some(val) => check_bounds(&format!("JSON pointer '{ptr}' ="), val, *min, *max),
+            None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' missing or not numeric.")),
+        }),
+        HoldoutCheckSpec::JsonArrayLength { pointer, min, max } => eval_json_ptr(bytes, pointer, |ptr, got| match got.and_then(Value::as_array) {
+            Some(arr) => check_bounds(&format!("JSON array '{ptr}' len"), arr.len(), *min, *max),
+            None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' missing or not an array.")),
+        }),
         HoldoutCheckSpec::CsvCellEquals { row, column, expected } => match read_csv_cell(bytes, *row, column) {
             Ok(val) if val == expected.trim() => (CheckStatus::Passed, format!("CSV row {row} col '{column}' matched.")),
             Ok(val) => (CheckStatus::Failed, format!("CSV row {row} col '{column}' = '{val}', expected '{}'.", expected.trim())),
@@ -721,10 +711,7 @@ fn evaluate_single_holdout(spec: &HoldoutCheckSpec, bytes: &[u8]) -> (CheckStatu
         },
         HoldoutCheckSpec::CsvNumericRange { row, column, min, max } => match read_csv_cell(bytes, *row, column) {
             Ok(raw) => match raw.parse::<f64>() {
-                Ok(val) if min.is_none_or(|lo| val >= lo) && max.is_none_or(|hi| val <= hi) => {
-                    (CheckStatus::Passed, format!("CSV row {row} col '{column}' = {val} within [{:?}, {:?}].", min, max))
-                }
-                Ok(val) => (CheckStatus::Failed, format!("CSV row {row} col '{column}' = {val} outside [{:?}, {:?}].", min, max)),
+                Ok(val) => check_bounds(&format!("CSV row {row} col '{column}' ="), val, *min, *max),
                 Err(_) => (CheckStatus::Failed, format!("CSV row {row} col '{column}' = '{raw}' is not numeric.")),
             },
             Err(e) => (CheckStatus::Failed, e),

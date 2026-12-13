@@ -17,9 +17,10 @@ use uuid::Uuid;
 use super::{
     AMBIGUOUS_CHARGE_NOTICE, ORBIO_SCOPE_INFRA, OrbioError, OrbioInfraCallRequest,
     OrbioInfraCallResult, OrbioInfraToolSpec, OrbioSpendSink, ReservationDropGuard,
-    authorize_orbio_spend, broker::OrbioNetworkBroker, extract_upstream_error,
+    authorize_orbio_spend, begin_orbio_journal, broker::OrbioNetworkBroker, extract_upstream_error,
     format_micro_usd_credit, oauth::OrbioOAuthManager, parse_json_items,
-    parse_object_args_and_max_cost, post_orbio_tool_json, settle_tool_cost, validate_tool_name,
+    parse_object_args_and_max_cost, post_orbio_tool_json, require_private_cloud,
+    resolve_orbio_max_cost, settle_tool_cost, transition_orbio_journal, validate_tool_name,
     worker_get_bytes,
 };
 use crate::{
@@ -141,9 +142,7 @@ pub async fn call_infra_tool_with_sink(
     spend_sink: &dyn OrbioSpendSink,
     cached_mutates_override: Option<bool>,
 ) -> Result<OrbioInfraCallResult, OrbioError> {
-    if profile != SecurityProfile::PrivateCloud {
-        return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Infrastructure")));
-    }
+    require_private_cloud(profile, "Orbio Infrastructure")?;
     let tool_name = validate_tool_name(&req.tool_name, "Orbio infra tool")?;
     if !oauth.has_scope(ORBIO_SCOPE_INFRA) {
         return Err(OrbioError::ScopeRequired(ORBIO_SCOPE_INFRA.into()));
@@ -175,12 +174,7 @@ pub async fn call_infra_tool_with_sink(
     let idempotency_key = req_idem
         .or(body_idem)
         .unwrap_or_else(|| format!("orbio-infra-{}", Uuid::new_v4()));
-    let max_micro_usd = match (req.max_cost_micro_usd, body_max_micro_usd) {
-        (Some(r), Some(b)) => r.max(b),
-        (Some(r), None) => r,
-        (None, Some(b)) => b,
-        (None, None) => 250_000,
-    };
+    let max_micro_usd = resolve_orbio_max_cost(req.max_cost_micro_usd, body_max_micro_usd, 250_000);
 
     // Unconditionally stamp the single canonical `idempotency_key` and SpendLedger-authorized `max_cost`.
     if mutates && let Some(obj) = body_val.as_object_mut() {
@@ -208,30 +202,22 @@ pub async fn call_infra_tool_with_sink(
     };
 
     // Persist pre-dispatch operation record BEFORE hitting network (lock never held across .await).
-    let op_rec = match journal
-        .lock()
-        .map_err(|_| OrbioError::WorkerUnavailable("journal lock poisoned".into()))
-        .and_then(|mut j| {
-            j.begin(None, ProviderId::OrbioGateway, reservation_id, args_sha, now)
-                .map_err(|e| OrbioError::BrokerBlocked(format!("operation journal persist failed: {e}")))
-        }) {
-        Ok(r) => r,
-        Err(e) => {
-            if let Some(rid) = reservation_id {
-                spend_sink.release(rid, true);
-            }
-            return Err(e);
-        }
-    };
+    let op_id = begin_orbio_journal(
+        journal,
+        None,
+        ProviderId::OrbioGateway,
+        reservation_id,
+        args_sha,
+        now,
+        spend_sink,
+        |e| OrbioError::BrokerBlocked(format!("operation journal persist failed: {e}")),
+    )?;
 
-    let mut drop_guard = ReservationDropGuard::new(Some((journal, op_rec.operation_id)), spend_sink, reservation_id);
-
+    let mut drop_guard = ReservationDropGuard::new(Some((journal, op_id)), spend_sink, reservation_id);
     let token = oauth.access_token(profile, req.via_tor, now).await?;
 
     // Mark Accepted before dispatching funded mutation so crash/disconnect leaves OutcomeUnknown.
-    if let Ok(mut j) = journal.lock() {
-        let _ = j.transition(op_rec.operation_id, OperationState::Accepted, Some(CostStatus::CostPending), Utc::now());
-    }
+    transition_orbio_journal(journal, op_id, OperationState::Accepted, Some(CostStatus::CostPending));
     drop_guard.mark_dispatched();
 
     let (status, parsed) = match post_orbio_tool_json(
@@ -242,14 +228,12 @@ pub async fn call_infra_tool_with_sink(
         Ok(r) => r,
         Err(e) => {
             drop_guard.disarm();
-            if let Ok(mut j) = journal.lock() {
-                let _ = j.transition(op_rec.operation_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending), Utc::now());
-            }
+            transition_orbio_journal(journal, op_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending));
             if let Some(rid) = reservation_id { spend_sink.mark_ambiguous(rid, None); }
             return Err(OrbioError::ChargeStatusPending {
                 notice: AMBIGUOUS_CHARGE_NOTICE.into(),
                 detail: format!("Orbio infra '{tool_name}' response lost ({e}). Reconcile via `operation.get` before retrying."),
-                operation_id: op_rec.operation_id,
+                operation_id: op_id,
             });
         }
     };
@@ -261,7 +245,7 @@ pub async fn call_infra_tool_with_sink(
         } else {
             (OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
         };
-        if let Ok(mut j) = journal.lock() { let _ = j.transition(op_rec.operation_id, st, cost, Utc::now()); }
+        transition_orbio_journal(journal, op_id, st, cost);
         if let Some(rid) = reservation_id {
             if status < 500 { spend_sink.release(rid, true); } else { spend_sink.mark_ambiguous(rid, None); }
         }
@@ -271,13 +255,10 @@ pub async fn call_infra_tool_with_sink(
     let cost_status = reservation_id
         .map(|rid| settle_tool_cost(spend_sink, rid, &parsed, req.max_cost_micro_usd, None))
         .unwrap_or(CostStatus::Settled);
-
-    if let Ok(mut j) = journal.lock() {
-        let _ = j.transition(op_rec.operation_id, OperationState::Completed, Some(cost_status), Utc::now());
-    }
+    transition_orbio_journal(journal, op_id, OperationState::Completed, Some(cost_status));
 
     Ok(OrbioInfraCallResult {
-        operation_id: op_rec.operation_id,
+        operation_id: op_id,
         tool_name: tool_name.to_string(),
         idempotency_key,
         result: parsed.get("result").cloned().unwrap_or(parsed),

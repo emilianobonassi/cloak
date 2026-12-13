@@ -228,73 +228,7 @@ fn is_truthy(v: &Value) -> bool {
 /// Emits exact Python `json.dumps(value, sort_keys=True)` output: `", "` and `": "` separators,
 /// ASCII-escaped `\uXXXX` (including surrogate pairs), and lexicographically sorted object keys.
 pub fn python_json_dumps_sorted(v: &Value) -> String {
-    let mut out = String::new();
-    write_py_json(v, &mut out);
-    out
-}
-
-fn write_py_json(v: &Value, out: &mut String) {
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
-            } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
-            } else if let Some(f) = n.as_f64() {
-                let s = format!("{f}");
-                out.push_str(&s);
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                    out.push_str(".0");
-                }
-            }
-        }
-        Value::String(s) => write_py_escaped_str(s, out),
-        Value::Array(arr) => {
-            out.push('[');
-            for (i, item) in arr.iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
-                write_py_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
-            out.push('{');
-            for (i, (k, val)) in sorted.into_iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
-                write_py_escaped_str(k, out);
-                out.push_str(": ");
-                write_py_json(val, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn write_py_escaped_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if (c as u32) <= 0x7f => out.push(c),
-            c => {
-                let mut buf = [0u16; 2];
-                for u in c.encode_utf16(&mut buf) {
-                    out.push_str(&format!("\\u{:04x}", u));
-                }
-            }
-        }
-    }
-    out.push('"');
+    crate::jcs::python_json_dumps_sorted(v)
 }
 
 pub fn response_content_for_hash(response_body: &Value) -> String {
@@ -321,48 +255,57 @@ pub fn flatten_content(content: Option<&Value>) -> String {
     }
 }
 
+fn verify_err(msg: impl Into<String>) -> OpenGradientError {
+    OpenGradientError::VerificationFailed(msg.into())
+}
+
 /// Extracts raw `RSAPublicKey` DER SEQUENCE from an ASN.1 SubjectPublicKeyInfo (SPKI) DER blob.
 pub fn extract_rsa_pubkey_from_spki(spki_der: &[u8]) -> Result<&[u8], OpenGradientError> {
     let (tag, body, rem) = read_der_tlv(spki_der)?;
     if tag != 0x30 || !rem.is_empty() {
-        return Err(OpenGradientError::VerificationFailed("SPKI outer tag is not SEQUENCE".into()));
+        return Err(verify_err("SPKI outer tag is not SEQUENCE"));
     }
     // First element: AlgorithmIdentifier SEQUENCE
     let (alg_tag, _, rest) = read_der_tlv(body)?;
     if alg_tag != 0x30 {
-        return Err(OpenGradientError::VerificationFailed("SPKI missing AlgorithmIdentifier".into()));
+        return Err(verify_err("SPKI missing AlgorithmIdentifier"));
     }
     // Second element: BIT STRING (leading 0x00 unused-bits byte + RSAPublicKey SEQUENCE)
     let (bs_tag, bs_val, trailing) = read_der_tlv(rest)?;
     if bs_tag != 0x03 || !trailing.is_empty() || bs_val.len() < 2 || bs_val[0] != 0x00 {
-        return Err(OpenGradientError::VerificationFailed("SPKI missing valid subjectPublicKey BIT STRING".into()));
+        return Err(verify_err("SPKI missing valid subjectPublicKey BIT STRING"));
     }
     Ok(&bs_val[1..])
 }
 
 fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), OpenGradientError> {
-    let &tag = input.first().ok_or_else(|| OpenGradientError::VerificationFailed("truncated DER tag".into()))?;
-    let &len_byte = input.get(1).ok_or_else(|| OpenGradientError::VerificationFailed("truncated DER length".into()))?;
+    let &tag = input.first().ok_or_else(|| verify_err("truncated DER tag"))?;
+    let &len_byte = input.get(1).ok_or_else(|| verify_err("truncated DER length"))?;
     let (len, hdr_len) = if len_byte & 0x80 == 0 {
         (usize::from(len_byte), 2)
     } else {
         let count = usize::from(len_byte & 0x7f);
         if count == 0 || count > 4 || input.len() < 2 + count {
-            return Err(OpenGradientError::VerificationFailed("invalid DER length encoding".into()));
+            return Err(verify_err("invalid DER length encoding"));
         }
-        let mut l = 0usize;
-        for &b in &input[2..2 + count] {
-            l = (l << 8) | usize::from(b);
-        }
+        let l = input[2..2 + count].iter().fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
         (l, 2 + count)
     };
-    let end = hdr_len.checked_add(len).ok_or_else(|| OpenGradientError::VerificationFailed("DER length overflow".into()))?;
-    let val = input.get(hdr_len..end).ok_or_else(|| OpenGradientError::VerificationFailed("DER value truncated".into()))?;
+    let end = hdr_len.checked_add(len).ok_or_else(|| verify_err("DER length overflow"))?;
+    let val = input.get(hdr_len..end).ok_or_else(|| verify_err("DER value truncated"))?;
     Ok((tag, val, &input[end..]))
 }
 
 fn norm_hex(s: &str) -> String {
-    s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim()).to_ascii_lowercase()
+    let t = s.trim();
+    t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t).to_ascii_lowercase()
+}
+
+fn check_hex_eq(actual: &str, expected: &str, err_msg: impl FnOnce() -> String) -> Result<(), OpenGradientError> {
+    if norm_hex(actual) != norm_hex(expected) {
+        return Err(verify_err(err_msg()));
+    }
+    Ok(())
 }
 
 /// Cryptographically verifies a decrypted TEE response against the on-chain registry key.
@@ -374,9 +317,10 @@ pub fn verify_tee_response(
     expected_tee_id: &str,
 ) -> Result<VerifiedTeeProof, OpenGradientError> {
     let req_str = |k: &str| -> Result<&str, OpenGradientError> {
-        response_body.get(k).and_then(Value::as_str).ok_or_else(|| {
-            OpenGradientError::VerificationFailed(format!("response missing required string '{k}'"))
-        })
+        response_body
+            .get(k)
+            .and_then(Value::as_str)
+            .ok_or_else(|| verify_err(format!("response missing required string '{k}'")))
     };
     let signature_b64 = req_str("tee_signature")?;
     let reported_req_hash = req_str("tee_request_hash")?;
@@ -387,36 +331,27 @@ pub fn verify_tee_response(
         Some(Value::String(s)) => s.parse::<u64>().ok(),
         _ => None,
     }
-    .ok_or_else(|| OpenGradientError::VerificationFailed("response missing integer 'tee_timestamp'".into()))?;
+    .ok_or_else(|| verify_err("response missing integer 'tee_timestamp'"))?;
 
     let key_tee_id = tee_id_for_der(signing_key_spki_der);
-    if norm_hex(reported_tee_id) != norm_hex(&key_tee_id) {
-        return Err(OpenGradientError::VerificationFailed(format!(
-            "tee_id mismatch: response claims {reported_tee_id}, registry signing key is {key_tee_id}"
-        )));
-    }
-    if norm_hex(reported_tee_id) != norm_hex(expected_tee_id) {
-        return Err(OpenGradientError::VerificationFailed(format!(
-            "tee_id mismatch: response claims {reported_tee_id}, request was sealed to {expected_tee_id}"
-        )));
-    }
+    check_hex_eq(reported_tee_id, &key_tee_id, || {
+        format!("tee_id mismatch: response claims {reported_tee_id}, registry signing key is {key_tee_id}")
+    })?;
+    check_hex_eq(reported_tee_id, expected_tee_id, || {
+        format!("tee_id mismatch: response claims {reported_tee_id}, request was sealed to {expected_tee_id}")
+    })?;
 
-    let canon_json = python_json_dumps_sorted(canonical_request);
-    let computed_req = keccak256(canon_json.as_bytes());
+    let computed_req = keccak256(python_json_dumps_sorted(canonical_request).as_bytes());
     let computed_req_hex = hex::encode(computed_req);
-    if computed_req_hex != norm_hex(reported_req_hash) {
-        return Err(OpenGradientError::VerificationFailed(format!(
-            "request hash mismatch (computed {computed_req_hex}, signed {reported_req_hash})"
-        )));
-    }
+    check_hex_eq(&computed_req_hex, reported_req_hash, || {
+        format!("request hash mismatch (computed {computed_req_hex}, signed {reported_req_hash})")
+    })?;
 
     let computed_out = keccak256(response_content.as_bytes());
     let computed_out_hex = hex::encode(computed_out);
-    if computed_out_hex != norm_hex(reported_out_hash) {
-        return Err(OpenGradientError::VerificationFailed(format!(
-            "output hash mismatch (computed {computed_out_hex}, signed {reported_out_hash})"
-        )));
-    }
+    check_hex_eq(&computed_out_hex, reported_out_hash, || {
+        format!("output hash mismatch (computed {computed_out_hex}, signed {reported_out_hash})")
+    })?;
 
     let mut preimage = [0u8; 96];
     preimage[0..32].copy_from_slice(&computed_req);
@@ -426,12 +361,12 @@ pub fn verify_tee_response(
 
     let sig_bytes = BASE64
         .decode(signature_b64.trim())
-        .map_err(|_| OpenGradientError::VerificationFailed("tee_signature is not valid base64".into()))?;
+        .map_err(|_| verify_err("tee_signature is not valid base64"))?;
     let rsa_der = extract_rsa_pubkey_from_spki(signing_key_spki_der)?;
     let verifier = signature::UnparsedPublicKey::new(&signature::RSA_PSS_2048_8192_SHA256, rsa_der);
     verifier
         .verify(&msg_hash, &sig_bytes)
-        .map_err(|_| OpenGradientError::VerificationFailed("RSA-PSS-SHA256 enclave signature verification failed".into()))?;
+        .map_err(|_| verify_err("RSA-PSS-SHA256 enclave signature verification failed"))?;
 
     Ok(VerifiedTeeProof {
         tee_id: reported_tee_id.to_string(),

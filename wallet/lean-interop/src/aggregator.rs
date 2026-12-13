@@ -16,6 +16,7 @@ use crate::{
     InteropError,
     clear_sign::ClearSigningRecord,
     envelope::DependencyEnvelope,
+    hex0x,
     spec_profile::SpecFingerprint,
     traits::{AggregatorAck, EvidenceLevel, SyncAggregatorTransport, VerificationEvidence, VerifiedProperties},
     verifier::{AggregateVerificationOutcome, LocalVerifier},
@@ -70,6 +71,17 @@ impl AggregationStage {
             Self::FinalizedUnderChainPolicy { .. } => EvidenceLevel::Finalized,
         }
     }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalAuthAndProofVerified { .. } => "local_auth_and_proof_verified",
+            Self::SubmittedToAggregator { .. } => "submitted_to_aggregator",
+            Self::ReturnedMetadataOpeningVerified { .. } => "returned_metadata_opening_verified",
+            Self::ReturnedAggregateVerified { .. } => "returned_aggregate_verified",
+            Self::IncludedInBlock { .. } => "included_in_block",
+            Self::FinalizedUnderChainPolicy { .. } => "finalized_under_chain_policy",
+        }
+    }
 }
 
 /// Stateful tracker enforcing monotonic, orthogonal property-gated transitions (Serialize-only).
@@ -105,17 +117,13 @@ impl AggregationLifecycle {
         )?;
         evidence.require(EvidenceLevel::SignatureVerified)?;
         let stage = AggregationStage::LocalAuthAndProofVerified {
-            canonical_signing_hash_hex: format!(
-                "0x{}",
-                hex::encode(envelope.canonical_signing_hash)
-            ),
-            deps_hash_hex: format!("0x{}", hex::encode(deps_hash)),
-            local_audit_digest_hex: clear_sign
-                .map(|c| format!("0x{}", hex::encode(c.local_clear_signing_digest))),
+            canonical_signing_hash_hex: hex0x(envelope.canonical_signing_hash),
+            deps_hash_hex: hex0x(deps_hash),
+            local_audit_digest_hex: clear_sign.map(|c| hex0x(c.local_clear_signing_digest)),
         };
         let lifecycle = Self {
             profile_id: envelope.spec.profile_id.clone(),
-            spec_digest_hex: format!("0x{}", hex::encode(envelope.spec.canonical_digest())),
+            spec_digest_hex: hex0x(envelope.spec.canonical_digest()),
             evidence_level: stage.evidence_level(),
             verified_properties: evidence.properties(),
             last_evidence: Some(evidence),
@@ -299,7 +307,7 @@ pub fn build_whir_aggregate_proof_hex(spec: &SpecFingerprint, covered_deps_hashe
     for d in &sorted { seed_h.update(d.as_bytes()); }
     seed_h.update(seed_bytes);
     let seed_u64 = u64::from_be_bytes(seed_h.finalize()[..8].try_into().unwrap());
-    let words: Vec<primitives::field::F64> = (0..(1usize << n)).map(|i| primitives::field::F64((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(seed_u64))).collect();
+    let words = crate::prover::synthetic_whir_words(n, seed_u64);
     let committed = pcs_claim::commit(words, true);
     let claim = committed.claim_at(derive_whir_binding_point(n, &spec_digest, &sorted, &committed.commitment.root));
     let claim_bytes = claim.encode();

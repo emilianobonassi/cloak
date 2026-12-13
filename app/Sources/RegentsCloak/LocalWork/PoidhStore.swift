@@ -1,62 +1,6 @@
+import CloakControl
 import Foundation
 import Observation
-import Synchronization
-
-private final class BoundedJSONDelegate: NSObject, URLSessionDataDelegate, Sendable {
-    private let limit: Int
-    private let missingOn404: Bool
-    private let state: Mutex<(data: Data, continuation: CheckedContinuation<Data, any Error>?)>
-
-    init(limit: Int, missingOn404: Bool, continuation: CheckedContinuation<Data, any Error>) {
-        self.limit = limit; self.missingOn404 = missingOn404
-        self.state = Mutex((Data(), continuation))
-    }
-
-    func finish(_ result: Result<Data, any Error>) {
-        let cont = state.withLock { s -> CheckedContinuation<Data, any Error>? in
-            defer { s.continuation = nil; s.data = Data() }
-            return s.continuation
-        }
-        cont?.resume(with: result)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else { finish(.failure(PoidhError.unavailable)); completionHandler(.cancel); return }
-        if missingOn404 && http.statusCode == 404 { finish(.failure(PoidhError.missing)); completionHandler(.cancel); return }
-        guard http.statusCode == 200 else { finish(.failure(PoidhError.unavailable)); completionHandler(.cancel); return }
-        guard http.mimeType == "application/json" else { finish(.failure(PoidhError.invalid)); completionHandler(.cancel); return }
-        if response.expectedContentLength >= Int64(limit) { finish(.failure(PoidhError.oversized)); completionHandler(.cancel); return }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        let exceeded = state.withLock { s -> Bool in
-            guard s.continuation != nil else { return false }
-            if s.data.count + chunk.count >= limit { return true }
-            s.data.append(chunk)
-            return false
-        }
-        if exceeded { dataTask.cancel(); finish(.failure(PoidhError.oversized)) }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        if let error {
-            finish(.failure((error as? URLError)?.code == .cancelled ? CancellationError() : error))
-        } else {
-            let done = state.withLock { s -> (Data, CheckedContinuation<Data, any Error>?) in
-                defer { s.continuation = nil; s.data = Data() }
-                return (s.data, s.continuation)
-            }
-            done.1?.resume(returning: done.0)
-        }
-    }
-}
 
 enum PoidhRead: Hashable, Sendable {
     case recent
@@ -83,22 +27,18 @@ enum PoidhRead: Hashable, Sendable {
         var request = URLRequest(url: url, timeoutInterval: 12)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let isDetail: Bool = if case .detail = self { true } else { false }
-        let taskBox = Mutex<URLSessionDataTask?>(nil)
-        let data = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, any Error>) in
-                let delegate = BoundedJSONDelegate(limit: 2_000_000, missingOn404: isDetail, continuation: cont)
-                let task = session.dataTask(with: request)
-                task.delegate = delegate
-                taskBox.withLock { $0 = task }
-                if Task.isCancelled {
-                    task.cancel()
-                    delegate.finish(.failure(CancellationError()))
-                    return
-                }
-                task.resume()
+        let data: Data
+        do {
+            let (raw, _) = try await session.cloakBoundedData(for: request, maxBytes: 1_999_999) { http in
+                if isDetail && http.statusCode == 404 { throw PoidhError.missing }
+                guard http.statusCode == 200 else { throw PoidhError.unavailable }
+                guard http.mimeType == "application/json" else { throw PoidhError.invalid }
             }
-        } onCancel: {
-            taskBox.withLock { $0 }?.cancel()
+            data = raw
+        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
+            throw PoidhError.oversized
+        } catch let urlErr as URLError where urlErr.code == .badServerResponse {
+            throw PoidhError.unavailable
         }
         try Task.checkCancellation()
         let decoder = JSONDecoder()
