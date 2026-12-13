@@ -1,6 +1,7 @@
 use cloak_core::{
-    CloudPrivacyTag, PlaintextAccess, PlatformKind, ProviderRegistry, RetentionPolicyKind,
-    RuntimePrivacyContext, VerificationStatus, provider_matches_tags, zkapi_supported_on_platform,
+    CloudPrivacyTag, PlaintextAccess, PlatformKind, ProviderOverlayEntry, ProviderRegistry,
+    RetentionPolicyKind, RuntimePrivacyContext, SecurityProfile, SignedCatalogOverlay,
+    VerificationStatus, provider_matches_tags, zkapi_supported_on_platform,
 };
 
 #[test]
@@ -144,4 +145,41 @@ fn chutes_https_and_zkapi_tor_and_platform_gates_hold() {
     } else {
         assert!(anon.enforced_tags.is_empty());
     }
+}
+
+#[test]
+fn validate_url_enforces_path_boundaries_and_overlay_persists_narrowing() {
+    let mut reg = ProviderRegistry::bundled().clone();
+
+    // Path prefix boundary: `/v1/models` must accept `/v1/models` and `/v1/models/...`, never `/v1/models_evil`.
+    assert!(reg.validate_url("phala", "https://inference.phala.com/v1/models").is_ok());
+    assert!(reg.validate_url("phala", "https://inference.phala.com/v1/models/qwen").is_ok());
+    assert!(reg.validate_url("phala", "https://inference.phala.com/v1/models_evil").is_err());
+
+    // Validated overlay narrowing persists `allowed_origins` and raised `required_profile`.
+    let overlay = SignedCatalogOverlay {
+        catalog_revision: "2026-12-13.1".into(),
+        providers: vec![
+            ProviderOverlayEntry {
+                id: "orbio_incognito".into(),
+                display_name: None,
+                allowed_origins: Some(vec!["https://api.orbio.so".into()]),
+                required_profile: None,
+                capabilities: None,
+                privacy_matrix: None,
+            },
+            ProviderOverlayEntry {
+                id: "zkapi".into(),
+                display_name: None,
+                allowed_origins: None,
+                required_profile: Some(SecurityProfile::PrivateCloud),
+                capabilities: None,
+                privacy_matrix: None,
+            },
+        ],
+    };
+    reg.apply_overlay(&overlay).expect("valid narrowing overlay should apply");
+    assert_eq!(reg.get("orbio_incognito").unwrap().allowed_origins, vec!["https://api.orbio.so"]);
+    assert!(reg.validate_url("orbio_incognito", "https://www.orbio.so/api/v1/models").is_err());
+    assert_eq!(reg.get("zkapi").unwrap().required_profile, SecurityProfile::PrivateCloud);
 }

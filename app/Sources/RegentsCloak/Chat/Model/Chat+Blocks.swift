@@ -76,11 +76,26 @@ extension Chat {
             }
             if provider.isCompat {
                 if tokenUsesTor(for: target) && !runningOrCanAutoStart { return "Start Tor to send." }
+                if provider == .orbioIncognito, let conv = target, !conv.turns.isEmpty {
+                    return "Orbio Incognito accepts a single prompt per chat. Start a new chat or switch to Orbio Gateway."
+                }
+                if provider == .chutes && settings.chutesE2EEEnabled {
+                    return "Chutes Attested E2EE is not yet available (blocked 501). Turn off E2EE in Cloud AI → Chutes to use Standard HTTPS."
+                }
                 if !compatIsReady(provider) {
                     return switch provider {
-                    case .orbioIncognito, .orbioGateway: "Connect Orbio in Cloud AI to send."
+                    case .orbioIncognito:
+                        AppDelegate.current?.orbioMode.isConnected == true
+                            ? "Orbio Incognito worker is unavailable. Check Cloud AI → Orbio."
+                            : "Connect Orbio in Cloud AI to send."
+                    case .orbioGateway: "Connect Orbio in Cloud AI to send."
                     case .openGradientPrivate: "Sign in or save an OpenGradient key in Cloud AI to send."
-                    case .openGradientVerified: "Create an OpenGradient Base wallet in Cloud AI to send."
+                    case .openGradientVerified:
+                        !settings.walletTermsAccepted
+                            ? "Accept Beta Wallet Terms in Settings → Cloud to send."
+                            : (AppDelegate.current?.openGradientMode.status?.paymentUncertainPending == true
+                                ? "An earlier OpenGradient Base $OPG payment is pending confirmation."
+                                : "Create an OpenGradient Base wallet in Cloud AI to send.")
                     default: "Save a \(provider.shortTitle) API key in Cloud AI to send."
                     }
                 }

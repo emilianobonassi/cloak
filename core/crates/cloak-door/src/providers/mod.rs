@@ -72,25 +72,24 @@ impl CompatProviderHooks {
     }
 }
 
+macro_rules! delegate_compat_hooks {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Self::Prime(h) => h.$method($($arg),*), Self::OpenRouter(h) => h.$method($($arg),*),
+            Self::Engy(h) => h.$method($($arg),*), Self::DeepInfra(h) => h.$method($($arg),*),
+            Self::AkashMl(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
+            Self::OrbioGateway(h) => h.$method($($arg),*),
+        }
+    };
+}
+
 impl OpenAiCompatHooks for CompatProviderHooks {
-    fn provider_id(&self) -> &'static str {
-        match self { Self::Prime(h) => h.provider_id(), Self::OpenRouter(h) => h.provider_id(), Self::Engy(h) => h.provider_id(), Self::DeepInfra(h) => h.provider_id(), Self::AkashMl(h) => h.provider_id(), Self::Chutes(h) => h.provider_id(), Self::OrbioGateway(h) => h.provider_id() }
-    }
-    fn base_url(&self) -> String {
-        match self { Self::Prime(h) => h.base_url(), Self::OpenRouter(h) => h.base_url(), Self::Engy(h) => h.base_url(), Self::DeepInfra(h) => h.base_url(), Self::AkashMl(h) => h.base_url(), Self::Chutes(h) => h.base_url(), Self::OrbioGateway(h) => h.base_url() }
-    }
-    fn extra_headers(&self) -> std::collections::BTreeMap<String, String> {
-        match self { Self::Prime(h) => h.extra_headers(), Self::OpenRouter(h) => h.extra_headers(), Self::Engy(h) => h.extra_headers(), Self::DeepInfra(h) => h.extra_headers(), Self::AkashMl(h) => h.extra_headers(), Self::Chutes(h) => h.extra_headers(), Self::OrbioGateway(h) => h.extra_headers() }
-    }
-    fn prepare_chat_body(&self, body: &mut serde_json::Value) -> Result<(), DoorFailure> {
-        match self { Self::Prime(h) => h.prepare_chat_body(body), Self::OpenRouter(h) => h.prepare_chat_body(body), Self::Engy(h) => h.prepare_chat_body(body), Self::DeepInfra(h) => h.prepare_chat_body(body), Self::AkashMl(h) => h.prepare_chat_body(body), Self::Chutes(h) => h.prepare_chat_body(body), Self::OrbioGateway(h) => h.prepare_chat_body(body) }
-    }
-    fn normalize_models(&self, body: Vec<u8>) -> Result<Vec<u8>, DoorFailure> {
-        match self { Self::Prime(h) => h.normalize_models(body), Self::OpenRouter(h) => h.normalize_models(body), Self::Engy(h) => h.normalize_models(body), Self::DeepInfra(h) => h.normalize_models(body), Self::AkashMl(h) => h.normalize_models(body), Self::Chutes(h) => h.normalize_models(body), Self::OrbioGateway(h) => h.normalize_models(body) }
-    }
-    fn map_http_error(&self, status: u16, body: &[u8]) -> DoorFailure {
-        match self { Self::Prime(h) => h.map_http_error(status, body), Self::OpenRouter(h) => h.map_http_error(status, body), Self::Engy(h) => h.map_http_error(status, body), Self::DeepInfra(h) => h.map_http_error(status, body), Self::AkashMl(h) => h.map_http_error(status, body), Self::Chutes(h) => h.map_http_error(status, body), Self::OrbioGateway(h) => h.map_http_error(status, body) }
-    }
+    fn provider_id(&self) -> &'static str { delegate_compat_hooks!(self, provider_id) }
+    fn base_url(&self) -> String { delegate_compat_hooks!(self, base_url) }
+    fn extra_headers(&self) -> std::collections::BTreeMap<String, String> { delegate_compat_hooks!(self, extra_headers) }
+    fn prepare_chat_body(&self, body: &mut serde_json::Value) -> Result<(), DoorFailure> { delegate_compat_hooks!(self, prepare_chat_body, body) }
+    fn normalize_models(&self, body: Vec<u8>) -> Result<Vec<u8>, DoorFailure> { delegate_compat_hooks!(self, normalize_models, body) }
+    fn map_http_error(&self, status: u16, body: &[u8]) -> DoorFailure { delegate_compat_hooks!(self, map_http_error, status, body) }
 }
 
 #[derive(Debug, Clone, serde::Serialize)] #[serde(rename_all = "camelCase")]
@@ -120,9 +119,28 @@ pub fn compat_prepare_request(
 pub fn compat_postprocess(
     route: DoorRoute, s: &CloudRouteSettings, status: u16, is_models: bool, resp_body: &[u8],
 ) -> Result<Vec<u8>, DoorFailure> {
+    compat_postprocess_with_evidence(route, s, status, is_models, &std::collections::BTreeMap::new(), resp_body).map(|(b, _)| b)
+}
+
+/// Variant of [`compat_postprocess`] that also extracts provider proof metadata (such as Engy
+/// TOPLOC proofs, always tagged `EvidenceStatus::ProofReceivedUnverified`) from response headers/body.
+pub fn compat_postprocess_with_evidence(
+    route: DoorRoute, s: &CloudRouteSettings, status: u16, is_models: bool,
+    resp_headers: &std::collections::BTreeMap<String, String>, resp_body: &[u8],
+) -> Result<(Vec<u8>, cloak_core::EvidenceStatus), DoorFailure> {
     let hooks = CompatProviderHooks::for_route(route, s, !is_models)?;
     if !(200..300).contains(&status) { return Err(hooks.map_http_error(status, resp_body)); }
-    if is_models { hooks.normalize_models(resp_body.to_vec()) } else { Ok(resp_body.to_vec()) }
+    let out = if is_models {
+        hooks.normalize_models(resp_body.to_vec())?
+    } else {
+        resp_body.to_vec()
+    };
+    let evidence = if !is_models && route == DoorRoute::Engy {
+        extract_toploc_evidence(resp_headers, &out)
+    } else {
+        cloak_core::EvidenceStatus::None
+    };
+    Ok((out, evidence))
 }
 
 pub async fn compat_list_models(route: DoorRoute, s: &CloudRouteSettings, api_key: Option<&str>, transport: CompatTransport) -> Result<Vec<u8>, DoorFailure> {

@@ -21,7 +21,11 @@ struct SurplusFundsSections: View {
                 Picker("Pay with", selection: $settings.surplusPays) { payChoices }.pickerStyle(.segmented)
                 Picker("Pay with", selection: $settings.surplusPays) { payChoices }.pickerStyle(.menu)
             }
-            if settings.surplusPays == .wallet { walletSectionRows } else { apiKeySectionRows }
+            if settings.surplusPays == .wallet {
+                if settings.walletTermsAccepted { walletSectionRows } else {
+                    Text("Accept Beta Wallet Terms in Cloud AI → Overview to create or spend from a Base USDC wallet.").font(.callout).foregroundStyle(.secondary)
+                }
+            } else { apiKeySectionRows }
         } header: { Text("Payment") } footer: {
             Text(settings.surplusPays == .wallet
                 ? "Gasless x402 v2 (`exact` EIP-3009 Base USDC, zero Base ETH needed) works out of the box. Enable optional Permit2 `upto` below to pay only actual token cost instead of the quoted turn ceiling. Dedicated wallet isolated from Venice and Tempo."

@@ -5,9 +5,16 @@ import CloakSupervisor
 import SwiftUI
 
 struct PrivateCloudDisabledPane: View {
-    let profile: SecurityProfile; let showGeneral: () -> Void
+    let profile: SecurityProfile; var offlineSession: Bool = false; let showGeneral: () -> Void
     var body: some View {
-        LocalOnlyDisabledPane(title: "Cloud", message: "\(profile.title) turns off every cloud provider and wallet.", profile: profile, showGeneral: showGeneral)
+        LocalOnlyDisabledPane(
+            title: "Cloud",
+            message: offlineSession
+                ? "Strict Offline Session is active — all cloud providers and wallets are paused until you end the offline session."
+                : "\(profile.title) turns off every cloud provider and wallet.",
+            profile: offlineSession ? .localOnly : profile,
+            showGeneral: showGeneral
+        )
     }
 }
 
@@ -18,6 +25,9 @@ struct PrivateCloudPane: View {
     let supervisor: Supervisor; let download: ModelDownload; let showFunds, showGeneral, showStatus: () -> Void
     @State private var confirmingDisableTraces = false; @State private var showProviderAdvanced = false
     @State private var copiedTracesPath = false; @State private var pendingExternalURL: URL?
+    @State private var primeTeamDraft = ""
+    @State private var engyRegionsDraft = ""
+    @State private var routingWarning: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var allowedProviders: [SettingsView.CloudProviderTab] { SettingsView.CloudProviderTab.allCases.filter { $0.isAllowed(in: settings.securityProfile) } }
@@ -26,8 +36,8 @@ struct PrivateCloudPane: View {
     var body: some View {
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running, traces = nearMode.traces
         Group {
-            if !settings.securityProfile.allowsAnyCloud {
-                PrivateCloudDisabledPane(profile: settings.securityProfile, showGeneral: showGeneral)
+            if !settings.securityProfile.allowsAnyCloud || settings.offlineSessionEnforced {
+                PrivateCloudDisabledPane(profile: settings.securityProfile, offlineSession: settings.offlineSessionEnforced, showGeneral: showGeneral)
             } else {
                 ScrollViewReader { proxy in
                     Form {
@@ -44,20 +54,16 @@ struct PrivateCloudPane: View {
                         case .wallets: EmptyView()
                         case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: wallet, running: tokenReady) }
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                        case .surplus: tokenRail(.surplus, ready: tokenReady) { SurplusFundsSections(surplus: BreakUIStore.shared.cloudSurplusMode(supervisor: supervisor, settings: settings) ?? surplusMode, settings: settings, running: tokenReady) }
-                        case .venice: tokenRail(.venice, ready: tokenReady) { VeniceFundsSections(venice: BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) ?? veniceMode, settings: settings, running: tokenReady) }
+                        case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: BreakUIStore.shared.cloudSurplusMode(supervisor: supervisor, settings: settings) ?? surplusMode, settings: settings, running: tokenReady) }
+                        case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) ?? veniceMode, settings: settings, running: tokenReady) }
                         #else
-                        case .surplus: tokenRail(.surplus, ready: tokenReady) { SurplusFundsSections(surplus: surplusMode, settings: settings, running: tokenReady) }
-                        case .venice: tokenRail(.venice, ready: tokenReady) { VeniceFundsSections(venice: veniceMode, settings: settings, running: tokenReady) }
+                        case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: surplusMode, settings: settings, running: tokenReady) }
+                        case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: veniceMode, settings: settings, running: tokenReady) }
                         #endif
                         case .near: nearSections
                         case .phala: if let phala = AppDelegate.current?.phalaMode { phalaSections(phala) }
-                        case .primeInference: compatSections(providerID: "prime_inference", keychain: .prime, running: running, note: "Prime Hosted vs Prime Gateway provenance is kept separate. Local spend caps apply on this Mac only.")
-                        case .openRouter: compatSections(providerID: "openrouter", keychain: .openrouter, running: running, note: "Hard provider allowlist (allow_fallbacks: false), plugins disabled by default, zero attribution headers by default.")
-                        case .engy: compatSections(providerID: "engy", keychain: .engy, running: running, note: "Independent Certified ZDR, region, and TOPLOC proof toggles. Fails closed on 503; TOPLOC checks model math, not TEE privacy.")
-                        case .deepInfra: compatSections(providerID: "deepinfra", keychain: .deepinfra, running: running, note: "Direct OpenAI-compatible serving host. Direct-host ZDR excludes third-party models.")
-                        case .akashMl: compatSections(providerID: "akashml", keychain: .akashml, running: running, note: "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none.")
-                        case .chutes: compatSections(providerID: "chutes", keychain: .chutes, running: running, note: settings.chutesE2EEEnabled ? "Attested ML-KEM-768 E2EE is required — Standard HTTPS fallback is blocked (HTTP 501) until live E2EE session negotiation ships." : "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback.")
+                        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes:
+                            if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .orbio: if let orb = BreakUIStore.shared.cloudOrbioMode ?? AppDelegate.current?.orbioMode { OrbioPane(orbio: orb, settings: settings, supervisor: supervisor) }
                         case .openGradient: if let og = BreakUIStore.shared.cloudOpenGradientMode ?? AppDelegate.current?.openGradientMode { OpenGradientPane(og: og, settings: settings) }
@@ -80,10 +86,16 @@ struct PrivateCloudPane: View {
                 }
             }
         }
-        .onAppear { if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
-        .onChange(of: selectedProvider) { _, _ in showProviderAdvanced = false }
+        .onAppear {
+            if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first }
+            syncRoutingDrafts()
+        }
+        .onChange(of: selectedProvider) { _, _ in
+            showProviderAdvanced = false
+            syncRoutingDrafts()
+        }
         .onChange(of: settings.securityProfile) { _, _ in if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
-        .task(id: "\(activeProvider.rawValue)-\(settings.walletTermsAccepted)-\(running)-\(tokenReady)") { refreshActiveProvider() }
+        .task(id: "\(activeProvider.rawValue)-\(settings.walletTermsAccepted)-\(settings.offlineSessionEnforced)-\(running)-\(tokenReady)") { refreshActiveProvider() }
         .alert("Remove \(traces.exportedCount) exported \(traces.exportedCount == 1 ? "trace" : "traces")", isPresented: $confirmingDisableTraces) {
             Button("Remove Traces", role: .destructive) { traces.setEnabled(false, deleteFiles: true) }; Button("Cancel", role: .cancel) {}
         } message: { Text("The copies in Cloak's Traces folder are deleted. Traces already sent stay with Trace Commons until you withdraw them there.") }
@@ -92,9 +104,9 @@ struct PrivateCloudPane: View {
         }
     }
 
-    @ViewBuilder private func tokenRail<Content: View>(_ spec: IntegrationCardSpec, ready: Bool, @ViewBuilder content: () -> Content) -> some View {
+    @ViewBuilder private func tokenRail<Content: View>(_ spec: IntegrationCardSpec, ready: Bool, requiresWalletTerms: Bool = true, @ViewBuilder content: () -> Content) -> some View {
         PrivateCloudBrandHeader(spec: spec, showFunds: showFunds)
-        if !settings.walletTermsAccepted { Section { walletTermsPrompt } }
+        if requiresWalletTerms && !settings.walletTermsAccepted { Section { walletTermsPrompt } }
         else {
             if !ready { Section { StartRow(supervisor: supervisor, download: download, showDetails: showStatus) } }
             content()
@@ -108,7 +120,7 @@ struct PrivateCloudPane: View {
         if settings.nearTor && supervisor.torSocket == nil {
             Section { InlineStartTorBanner(message: "NEAR AI is configured to route through Tor. Start Tor or turn off Tor for NEAR below.", supervisor: supervisor, settings: settings) }
         }
-        Section { Row("Key", note: "Your API key from cloud.near.ai, kept in macOS Keychain. NEAR ties requests to your account.") { KeyRow(mode: nearMode, name: "NEAR AI") } }
+        Section { Row("Key", note: "Your API key from cloud.near.ai, kept in macOS Keychain. NEAR ties requests to your account.") { CloudAPIKeyRow(ops: .forMode(nearMode, id: "near", label: "NEAR AI")) } }
             footer: { if nearMode.hasKey != true { Text("Get a free or paid key at [cloud.near.ai](https://cloud.near.ai).") } }
         Section {
             Row("Share traces", note: "Saves the NEAR AI chats you choose to Cloak's Traces folder, to hand on at gateway.near.ai.") {
@@ -146,7 +158,7 @@ struct PrivateCloudPane: View {
             }
             if let err = nearMode.modelsError {
                 HStack(spacing: 8) {
-                    Text(err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
                     Button(nearMode.loadingModels ? "Retrying…" : "Try Again") { Task { await nearMode.refreshModels(force: true) } }
                         .controlSize(.small).fixedSize().disabled(nearMode.loadingModels || nearMode.route == nil)
                         .tip(nearMode.route == nil ? "Start Tor to connect over Tor, or turn off Tor for NEAR below." : "Retry fetching the live NEAR AI model catalog.")
@@ -155,6 +167,7 @@ struct PrivateCloudPane: View {
             SettingsDisclosureButton(title: "Connection · \(settings.nearTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced)
             if showProviderAdvanced {
                 Row("Route through Tor", note: "Hides your IP from the cloud provider, but causes slower requests (~30s hardware check).") { Switch("Route through Tor", isOn: $settings.nearTor) }
+                Row("Require response signature", note: "Verifies NEAR's Ed25519 signature over every reply and withholds unsigned responses.") { Switch("Require response signature", isOn: $settings.nearRequireSignature) }
                 Row("Encryption", note: "Cloak encrypts your whole request on this Mac, including your messages and request settings. Only the protected NEAR model servers holding the verified key can open it. NEAR encrypts the whole reply, and Cloak checks and opens it on this Mac.") { Text(Near.encryptionLabel).foregroundStyle(.secondary) }
             }
         } footer: {
@@ -170,7 +183,8 @@ struct PrivateCloudPane: View {
         if settings.tokenTor && supervisor.torSocket == nil {
             Section { InlineStartTorBanner(message: "Phala goes through Tor, and Tor isn't running.", supervisor: supervisor, settings: settings) }
         }
-        Section { Row("Key", note: "Your Phala API key, kept in macOS Keychain. Phala ties requests to your account.") { KeyRow(mode: phala, name: "Phala") } }
+        Section { PrivacyFactMatrixView(providerID: "phala", context: SettingsView.CloudPrivacyTaxonomy.Context(settings: settings, torRunning: supervisor.phase == .running)) }
+        Section { Row("Key", note: "Your Phala API key, kept in macOS Keychain. Phala ties requests to your account.") { CloudAPIKeyRow(ops: .forMode(phala, id: "phala", label: "Phala")) } }
             footer: { if phala.hasKey != true { Text("Get a key at [cloud.phala.com](https://cloud.phala.com).") } }
         Section {
             HStack(spacing: 6) {
@@ -186,7 +200,7 @@ struct PrivateCloudPane: View {
             }
             if let err = phala.modelsError {
                 HStack(spacing: 8) {
-                    Text(err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
                     Button(phala.loadingModels ? "Retrying…" : "Try Again") { Task { await phala.refreshModels(force: true) } }
                         .controlSize(.small).fixedSize().disabled(phala.loadingModels || phala.route == nil)
                 }
@@ -200,10 +214,10 @@ struct PrivateCloudPane: View {
                 }
             }
             if let proof = phala.proof {
-                Text("dstack KMS verified · compose \(proof.composeSha256.prefix(12))… · keyset \(proof.keysetDigest.prefix(12))…")
+                Text(verbatim: "dstack KMS verified · compose \(proof.composeSha256.prefix(12))… · keyset \(proof.keysetDigest.prefix(12))…")
                     .font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if let stop = phala.checkStop {
-                Text(PhalaMode.words(for: stop, viaTor: settings.tokenTor)).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: PhalaMode.words(for: stop, viaTor: settings.tokenTor)).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             TokenTorToggleRow(settings: settings)
         } footer: { Text("Phala's hardware check proves the gateway and its public code, not the model.") }
@@ -218,30 +232,45 @@ struct PrivateCloudPane: View {
     }
 
     private func refreshActiveProvider() {
-        guard settings.securityProfile.allowsAnyCloud else { return }
+        guard settings.securityProfile.allowsAnyCloud && !settings.offlineSessionEnforced else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
         case .wallets, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
         case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }
         case .phala: if let phala = AppDelegate.current?.phalaMode { Task { await phala.refreshModels() } }
-        case .surplus: if settings.walletTermsAccepted && tokenReady { Task { await surplusMode.refresh() } }
-        case .venice: if settings.walletTermsAccepted && tokenReady { Task { await veniceMode.refresh() } }
+        case .surplus: if (settings.surplusPays == .key || settings.walletTermsAccepted) && tokenReady { Task { await surplusMode.refresh() } }
+        case .venice: if (settings.venicePays == .key || settings.walletTermsAccepted) && tokenReady { Task { await veniceMode.refresh() } }
         case .zkapi: if settings.walletTermsAccepted && running { payer.follow() }
         case .orbio: AppDelegate.current?.orbioMode.refreshStatusAsync()
         case .openGradient: AppDelegate.current?.openGradientMode.refreshAll()
         }
     }
 
-    @ViewBuilder private func compatSections(providerID: String, keychain: ProviderKeychain, running: Bool, note: String) -> some View {
+    private func syncRoutingDrafts() {
+        primeTeamDraft = settings.primeTeamID
+        engyRegionsDraft = settings.engyAllowedRegions.joined(separator: ", ")
+        routingWarning = nil
+    }
+
+    private static let compatMeta: [SettingsView.CloudProviderTab: (id: String, kc: ProviderKeychain, route: Door.MacRoute, note: String)] = [
+        .primeInference: ("prime_inference", .prime, .primeInference, "Prime Hosted vs Prime Gateway provenance is kept separate. Local spend caps apply on this Mac only."),
+        .openRouter: ("openrouter", .openrouter, .openRouter, "Hard provider allowlist (allow_fallbacks: false), plugins disabled by default, zero attribution headers by default."),
+        .engy: ("engy", .engy, .engy, "Independent Certified ZDR, region, and TOPLOC proof toggles. Fails closed on 503; TOPLOC checks model math, not TEE privacy."),
+        .deepInfra: ("deepinfra", .deepinfra, .deepInfra, "Direct OpenAI-compatible serving host. Direct-host ZDR excludes third-party models."),
+        .akashMl: ("akashml", .akashml, .akashMl, "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none."),
+        .chutes: ("chutes", .chutes, .chutes, "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback."),
+    ]
+
+    @ViewBuilder private func compatSections(providerID: String, keychain: ProviderKeychain, route: Door.MacRoute, running: Bool, note: String) -> some View {
         let ctx = SettingsView.CloudPrivacyTaxonomy.Context(settings: settings, torRunning: running)
         Section {
             HStack(spacing: 10) {
                 CloudProviderLogo(provider: activeProvider, size: 20).frame(width: 32, height: 32).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) { Text(activeProvider.title).font(.headline); if let host = activeProvider.websiteURL?.host() { Text(host).font(.caption).foregroundStyle(.secondary) } }
+                VStack(alignment: .leading, spacing: 2) { Text(verbatim: activeProvider.title).font(.headline); if let host = activeProvider.websiteURL?.host() { Text(verbatim: host).font(.caption).foregroundStyle(.secondary) } }
                 Spacer()
                 if let url = activeProvider.websiteURL {
-                    Button { pendingExternalURL = url } label: { HStack(spacing: 4) { Text(url.host() ?? "Website").font(.caption); Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)) } }
+                    Button { pendingExternalURL = url } label: { HStack(spacing: 4) { Text(verbatim: url.host() ?? "Website").font(.caption); Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)) } }
                         .buttonStyle(.bordered).controlSize(.small).accessibilityLabel("Open \(activeProvider.title) website")
                 }
             }
@@ -250,7 +279,9 @@ struct PrivateCloudPane: View {
             Section { InlineStartTorBanner(message: "Prime Inference is set to route through Tor, and Tor isn't running.", supervisor: supervisor, settings: settings) }
         }
         Section { PrivacyFactMatrixView(providerID: providerID, context: ctx) }
-        Section { CompatKeyRow(providerID: providerID, keychain: keychain, providerLabel: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference, torBlocked: providerID == "prime_inference" && settings.primeTor && !running, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled) } footer: { Text(note) }
+        Section {
+            CloudAPIKeyRow(ops: .forCompat(id: providerID, keychain: keychain, route: route, label: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference && !settings.offlineSessionEnforced, torBlocked: providerID == "prime_inference" && settings.primeTor && !running, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled))
+        } footer: { Text(providerID == "chutes" && settings.chutesE2EEEnabled ? "Attested ML-KEM-768 E2EE is required — chat sends fail closed with HTTP 501 until E2EE session negotiation is wired." : note) }
         compatRoutingSection(providerID: providerID)
     }
 
@@ -260,12 +291,22 @@ struct PrivateCloudPane: View {
         }
         switch providerID {
         case "prime_inference":
-            let teamInvalid = settings.primeTeamID.trimmingCharacters(in: .whitespacesAndNewlines).contains(where: \.isWhitespace)
             Section("Routing") {
                 Toggle("Route Prime through Tor (experimental)", isOn: $settings.primeTor)
                 Toggle("Show Prime Gateway models", isOn: $settings.primeShowGatewayModels)
-                LabeledContent("Team ID") { TextField("", text: Binding(get: { settings.primeTeamID }, set: { settings.primeTeamID = $0.trimmingCharacters(in: .whitespacesAndNewlines) }), prompt: Text("Optional X-Prime-Team-ID")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220) }
-                if teamInvalid { Text("Team ID cannot contain spaces.").font(.caption).foregroundStyle(.orange) }
+                LabeledContent("Team ID") {
+                    TextField("", text: Binding(get: { primeTeamDraft }, set: { raw in
+                        primeTeamDraft = raw
+                        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if t.contains(where: \.isWhitespace) {
+                            routingWarning = "Team ID cannot contain spaces (not saved)."
+                        } else {
+                            settings.primeTeamID = t
+                            routingWarning = nil
+                        }
+                    }), prompt: Text("Optional X-Prime-Team-ID")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220)
+                }
+                if let routingWarning { Text(verbatim: routingWarning).font(.caption).foregroundStyle(.orange) }
             }
         case "openrouter":
             Section {
@@ -274,15 +315,26 @@ struct PrivateCloudPane: View {
                 Toggle("Send Cloak attribution headers", isOn: $settings.openrouterAttribution)
             } header: { Text("Routing & ZDR") } footer: { Text("Always disables plugins by default. Verify Safety Retention is off at [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy) for strict ZDR.") }
         case "engy":
-            let badRegions = settings.engyAllowedRegions.filter { $0.wholeMatch(of: /^[A-Za-z]{2}(-[A-Za-z0-9]+)*$/) == nil }
             Section {
                 Toggle("Require Certified ZDR (fail-closed 503)", isOn: $settings.engyRequireZDR); Toggle("Request TOPLOC proof (unverified)", isOn: $settings.engyRequestTOPLOC)
-                LabeledContent("Allowed regions") { TextField("", text: csv({ settings.engyAllowedRegions }, { settings.engyAllowedRegions = $0 }), prompt: Text("e.g. eu, us")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220) }
-                if !badRegions.isEmpty { Text("Unrecognized region code(s): \(badRegions.joined(separator: ", ")). Use codes like eu, us, or eu-west.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                LabeledContent("Allowed regions") {
+                    TextField("", text: Binding(get: { engyRegionsDraft }, set: { raw in
+                        engyRegionsDraft = raw
+                        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                        let bad = parts.filter { $0.wholeMatch(of: /^[A-Za-z]{2}(-[A-Za-z0-9]+)*$/) == nil }
+                        if bad.isEmpty {
+                            settings.engyAllowedRegions = parts
+                            routingWarning = nil
+                        } else {
+                            routingWarning = "Invalid region code(s) not saved: \(bad.joined(separator: ", ")). Use codes like eu, us, or eu-west."
+                        }
+                    }), prompt: Text("e.g. eu, us")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220)
+                }
+                if let routingWarning { Text(verbatim: routingWarning).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             } header: { Text("Routing & ZDR") } footer: { Text("Sends provider.{zdr, regions, require_proof} and fails closed on HTTP 503 if no eligible worker exists.") }
         case "akashml":
             Section("Default Model") {
-                LabeledContent("Chat model") { Text(settings.compatModel(for: .akashMl)).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+                LabeledContent("Chat model") { Text(verbatim: settings.compatModel(for: .akashMl)).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
             }
         case "chutes":
             Section { Toggle("Require Attested ML-KEM-768 E2EE (fail-closed)", isOn: $settings.chutesE2EEEnabled) }
@@ -294,46 +346,160 @@ struct PrivateCloudPane: View {
 
 private struct CompatExternalURL: Identifiable { let url: URL; var id: String { url.absoluteString } }
 
-private struct CompatKeyRow: View {
-    let providerID: String; let keychain: ProviderKeychain; let providerLabel: String; let allowNetwork: Bool; var torBlocked: Bool = false; var chutesE2EE: Bool = false
-    @State private var hasKey = false; @State private var draft = ""; @State private var busy = false; @State private var testing = false
-    @State private var errorMessage: String?; @State private var testStatus: (ok: Bool, text: String)?
+@MainActor private protocol KeyMode: AnyObject {
+    var hasKey: Bool? { get }
+    func find() async throws(Keychain.Failure); func save(_ key: String) async throws(Keychain.Failure); func remove() async throws(Keychain.Failure)
+}
+extension NearMode: KeyMode {}
+extension PhalaMode: KeyMode {}
+
+private struct CloudAPIKeyRow: View {
+    @MainActor
+    struct Ops {
+        let id: String
+        let label: String
+        let inlineLabel: Bool
+        let confirmRemove: Bool
+        let route: Door.MacRoute?
+        let allowNetwork: Bool
+        let torBlocked: Bool
+        let chutesE2EE: Bool
+        let load: @MainActor () async throws -> Bool
+        let save: @MainActor (String) async throws -> Void
+        let remove: @MainActor () async throws -> Void
+
+        static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
+            Ops(
+                id: id,
+                label: label,
+                inlineLabel: false,
+                confirmRemove: true,
+                route: nil,
+                allowNetwork: false,
+                torBlocked: false,
+                chutesE2EE: false,
+                load: {
+                    try await mode.find()
+                    return mode.hasKey == true
+                },
+                save: { try await mode.save($0) },
+                remove: { try await mode.remove() }
+            )
+        }
+
+        static func forCompat(
+            id: String,
+            keychain: ProviderKeychain,
+            route: Door.MacRoute,
+            label: String,
+            allowNetwork: Bool,
+            torBlocked: Bool,
+            chutesE2EE: Bool
+        ) -> Ops {
+            Ops(
+                id: id,
+                label: label,
+                inlineLabel: true,
+                confirmRemove: false,
+                route: route,
+                allowNetwork: allowNetwork,
+                torBlocked: torBlocked,
+                chutesE2EE: chutesE2EE,
+                load: { try await keychain.has() },
+                save: { try await keychain.store($0) },
+                remove: { try await keychain.remove() }
+            )
+        }
+    }
+
+    let ops: Ops
+    @State private var loaded = false
+    @State private var readFailed = false
+    @State private var hasKey = false
+    @State private var replacing = false
+    @State private var draft = ""
+    @State private var busy = false
+    @State private var testing = false
+    @State private var confirmingRemove = false
+    @State private var errorMessage: String?
+    @State private var testStatus: (ok: Bool, text: String)?
     @FocusState private var keyFocused: Bool
 
-    private var doorRoute: Door.MacRoute? {
-        switch providerID {
-        case "prime_inference": .primeInference; case "openrouter": .openRouter; case "engy": .engy
-        case "deepinfra": .deepInfra; case "akashml": .akashMl; case "chutes": .chutes; default: nil
+    private func loadStatus() async {
+        loaded = false
+        readFailed = false
+        errorMessage = nil
+        testStatus = nil
+        do {
+            hasKey = try await ops.load()
+            loaded = true
+        } catch {
+            hasKey = false
+            readFailed = true
+            loaded = true
+            errorMessage = "Couldn't read Keychain status."
         }
     }
 
     private func saveKey() {
-        let k = draft.trimmingCharacters(in: .whitespacesAndNewlines); guard !k.isEmpty, !busy else { return }
-        busy = true; errorMessage = nil; testStatus = nil
-        Task { defer { busy = false }; do { try await keychain.store(k); draft = ""; hasKey = true } catch { errorMessage = "Couldn't save key to Keychain." } }
+        let k = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, !busy else { return }
+        busy = true
+        errorMessage = nil
+        testStatus = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await ops.save(k)
+                draft = ""
+                hasKey = true
+                replacing = false
+            } catch {
+                errorMessage = "Couldn't save the key."
+            }
+        }
+    }
+
+    private func removeKey() {
+        busy = true
+        errorMessage = nil
+        testStatus = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await ops.remove()
+                hasKey = false
+                replacing = false
+            } catch {
+                errorMessage = "Couldn't remove the key."
+            }
+        }
     }
 
     private func testConnection() {
-        guard let route = doorRoute, !testing else { return }
-        testing = true; testStatus = nil; errorMessage = nil
+        guard let route = ops.route, !testing else { return }
+        testing = true
+        testStatus = nil
+        errorMessage = nil
         let started = ContinuousClock.now
         Task {
             defer { testing = false }
             do {
-                let data = try await AppDelegate.compatDoorHTTP(route: route, suffix: "/models", method: "GET", body: nil)
-                let ms = Int((started.duration(to: .now).components.seconds * 1000) + (started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000))
+                let data = try await AppDelegate.compatDoorHTTP(
+                    route: route,
+                    suffix: "/models",
+                    method: "GET",
+                    body: nil
+                )
+                let elapsed = started.duration(to: .now).components
+                let ms = max(1, Int((elapsed.seconds * 1000) + (elapsed.attoseconds / 1_000_000_000_000_000)))
                 let root = try? JSONSerialization.jsonObject(with: data)
                 let list = ((root as? [String: Any])?["data"] as? [Any]) ?? (root as? [Any])
                 let count = list?.count ?? 0
-                let firstModel = (list?.first as? [String: Any])?["id"] as? String
-                let preview = firstModel.map { " · e.g. \($0)" } ?? ""
-                if chutesE2EE {
-                    testStatus = (false, "E2EE required (chat blocked 501) · HTTPS catalog only (\(max(1, ms)) ms · \(count) models)")
-                } else if count == 0 {
-                    testStatus = (false, "Catalog reachable · \(max(1, ms)) ms · 0 models returned")
-                } else {
-                    testStatus = (true, "Catalog reachable · \(max(1, ms)) ms · \(count) \(count == 1 ? "model" : "models")\(preview)")
-                }
+                let preview = ((list?.first as? [String: Any])?["id"] as? String).map { " · e.g. \($0)" } ?? ""
+                testStatus = ops.chutesE2EE
+                    ? (false, "E2EE required (chat blocked 501) · HTTPS catalog only (\(ms) ms · \(count) models)")
+                    : (count > 0, "Catalog reachable · \(ms) ms · \(count) \(count == 1 ? "model" : "models")\(preview)")
             } catch {
                 testStatus = (false, error.localizedDescription)
             }
@@ -342,91 +508,130 @@ private struct CompatKeyRow: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            if hasKey && draft.isEmpty {
+            if !loaded {
+                ProgressView().controlSize(.small).accessibilityLabel("Checking")
+            } else if readFailed && !ops.inlineLabel {
+                HStack(spacing: 4) {
+                    StatusPill("Couldn't check", .attention)
+                    SymbolButton("Try Again", symbol: "arrow.clockwise") {
+                        Task { await loadStatus() }
+                    }.overhanging()
+                }
+            } else if hasKey && !replacing && draft.isEmpty {
                 HStack(spacing: 8) {
-                    Text("\(providerLabel) API Key").lineLimit(1); Spacer(minLength: 8)
-                    StatusPill(chutesE2EE ? "E2EE blocked (501)" : "Saved", chutesE2EE ? .attention : .ready).fixedSize()
-                    if doorRoute != nil {
+                    if ops.inlineLabel {
+                        Text(verbatim: "\(ops.label) API Key").lineLimit(1)
+                        Spacer(minLength: 8)
+                    }
+                    StatusPill(
+                        ops.chutesE2EE ? "E2EE blocked (501)" : "Saved",
+                        ops.chutesE2EE ? .attention : .ready
+                    ).fixedSize()
+                    if ops.route != nil {
                         Button(testing ? "Testing…" : "Test", action: testConnection)
-                            .controlSize(.small).fixedSize().disabled(busy || testing || !allowNetwork || torBlocked)
-                            .tip(!allowNetwork ? "Switch Connections to All modes to test this provider." : (torBlocked ? "Start Tor to test while Tor routing is enabled." : "Check live API key, transport policy, and model catalog."))
+                            .controlSize(.small)
+                            .fixedSize()
+                            .disabled(busy || testing || !ops.allowNetwork || ops.torBlocked)
+                            .tip(
+                                !ops.allowNetwork
+                                    ? "Switch Connections to All modes to test this provider."
+                                    : (ops.torBlocked
+                                        ? "Start Tor to test while Tor routing is enabled."
+                                        : "Check live API key, transport policy, and model catalog.")
+                            )
+                    }
+                    if !ops.inlineLabel {
+                        SymbolButton("Replace", symbol: "pencil") {
+                            replacing = true
+                            keyFocused = true
+                        }.overhanging()
                     }
                     Button("Remove", role: .destructive) {
-                        busy = true; errorMessage = nil; testStatus = nil
-                        Task { defer { busy = false }; do { try await keychain.remove(); hasKey = false } catch { errorMessage = "Couldn't remove key from Keychain." } }
-                    }.controlSize(.small).fixedSize().disabled(busy || testing)
+                        if ops.confirmRemove { confirmingRemove = true } else { removeKey() }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(busy || testing)
                 }
             } else {
-                let field = SecureField("Paste key", text: $draft, prompt: Text("Paste key")).labelsHidden().textFieldStyle(.roundedBorder).focused($keyFocused).onSubmit(saveKey).disabled(busy)
-                let saveBtn = Button("Save", action: saveKey).controlSize(.small).fixedSize().disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        HStack(spacing: 0) { Text("\(providerLabel) API Key").fixedSize(); Spacer(minLength: 8) }.contentShape(Rectangle()).onTapGesture { if !busy { keyFocused = true } }
-                        field.frame(minWidth: 120, maxWidth: 200); saveBtn
+                let field = SecureField(
+                    "Paste key",
+                    text: $draft,
+                    prompt: Text(ops.inlineLabel ? "Paste key" : "\(ops.label) key")
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("\(ops.label) API key")
+                .focused($keyFocused)
+                .onSubmit(saveKey)
+                .disabled(busy)
+                let btns = HStack(spacing: 6) {
+                    if hasKey && replacing {
+                        Button("Cancel") {
+                            draft = ""
+                            replacing = false
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("\(providerLabel) API Key").onTapGesture { if !busy { keyFocused = true } }
-                        HStack(spacing: 8) { field; saveBtn }
+                    Button("Save", action: saveKey)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if ops.inlineLabel {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 0) {
+                                Text(verbatim: "\(ops.label) API Key").fixedSize()
+                                Spacer(minLength: 8)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture { if !busy { keyFocused = true } }
+                            field.frame(minWidth: 120, maxWidth: 200)
+                            btns
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(verbatim: "\(ops.label) API Key")
+                                .onTapGesture { if !busy { keyFocused = true } }
+                            HStack(spacing: 8) {
+                                field
+                                btns
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        field.frame(minWidth: 110, maxWidth: 220)
+                        btns
                     }
                 }
             }
             if let testStatus {
                 HStack(spacing: 4) {
-                    Image(systemName: testStatus.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").font(.caption2)
-                    Text(testStatus.text).font(.caption).fixedSize(horizontal: false, vertical: true)
-                }.foregroundStyle(testStatus.ok ? .green : .orange).frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: testStatus.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                    Text(verbatim: testStatus.text)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(testStatus.ok ? .green : .orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.red) }
-        }.task(id: providerID) { errorMessage = nil; testStatus = nil; do { hasKey = try await keychain.has() } catch { hasKey = false; errorMessage = "Couldn't read Keychain status." } }
-    }
-}
-
-@MainActor private protocol KeyMode: AnyObject {
-    var hasKey: Bool? { get }
-    func find() async throws(Keychain.Failure); func save(_ key: String) async throws(Keychain.Failure); func remove() async throws(Keychain.Failure)
-}
-extension NearMode: KeyMode {}
-extension PhalaMode: KeyMode {}
-
-private struct KeyRow<Mode: KeyMode>: View {
-    let mode: Mode; let name: String
-    @State private var stage = Stage.reading; @State private var key = ""; @State private var confirmingRemove = false
-    enum Stage: Equatable { case reading, unread, shown, replacing, saving, notSaved, removing, notRemoved }
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            switch stage {
-            case .reading: ProgressView().controlSize(.small).accessibilityLabel("Checking")
-            case .unread: HStack(spacing: 2) { StatusPill("Couldn't check", .attention); SymbolButton("Try Again", symbol: "arrow.clockwise") { Task { await read() } }.overhanging() }
-            case .shown where mode.hasKey == true, .removing, .notRemoved: saved
-            case .shown, .replacing, .saving, .notSaved: field
+            if let errorMessage {
+                Text(verbatim: errorMessage).font(.caption).foregroundStyle(.red)
             }
-            if let stop { Text(stop).font(.caption).foregroundStyle(.red) }
         }
-        .task { await read() }
-        .onChange(of: key) { if stage == .notSaved { stage = mode.hasKey == true ? .replacing : .shown } }
-        .alert("Remove Key", isPresented: $confirmingRemove) { Button("Remove", role: .destructive, action: remove); Button("Cancel", role: .cancel) {} }
-            message: { Text("\(name) chats can't send until you save a key again.") }
-    }
-
-    private var saved: some View {
-        HStack(spacing: 2) {
-            StatusPill("Saved", .ready)
-            if stage == .removing { ProgressView().controlSize(.small).accessibilityLabel("Removing") }
-            else { SymbolButton("Replace", symbol: "pencil") { stage = .replacing }.overhanging(); SymbolButton("Remove", symbol: "trash") { confirmingRemove = true }.overhanging() }
+        .task(id: ops.id) {
+            replacing = false
+            draft = ""
+            await loadStatus()
+        }
+        .alert("Remove Key", isPresented: $confirmingRemove) {
+            Button("Remove", role: .destructive, action: removeKey)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(ops.label) chats can't send until you save a key again.")
         }
     }
-
-    private var field: some View {
-        HStack(spacing: 6) {
-            SecureField("\(name) key", text: $key, prompt: Text("\(name) key")).labelsHidden().textFieldStyle(.roundedBorder).accessibilityLabel("\(name) API key").frame(minWidth: 110, maxWidth: 220).onSubmit(save).disabled(stage == .saving)
-            if stage == .saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
-            else { if mode.hasKey == true { Button("Cancel") { key = ""; stage = .shown }.fixedSize() }; Button("Save", action: save).fixedSize().disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
-        }
-    }
-
-    private var stop: String? { stage == .notSaved ? "Couldn't save the key." : (stage == .notRemoved ? "Couldn't remove the key." : nil) }
-    private func read() async { stage = .reading; do { try await mode.find(); stage = .shown } catch { stage = .unread } }
-    private func save() { let typed = key.trimmingCharacters(in: .whitespacesAndNewlines); guard !typed.isEmpty else { return }; stage = .saving; Task { do { try await mode.save(typed); key = ""; stage = .shown } catch { stage = .notSaved } } }
-    private func remove() { stage = .removing; Task { do { try await mode.remove(); stage = .shown } catch { stage = .notRemoved } } }
 }

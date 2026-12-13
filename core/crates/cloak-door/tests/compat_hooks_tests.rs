@@ -1,5 +1,9 @@
-use cloak_core::DoorRoute;
-use cloak_door::{CloudRouteSettings, compat_postprocess, compat_prepare_request};
+use std::collections::BTreeMap;
+use cloak_core::{DoorRoute, EvidenceStatus, SecurityProfile};
+use cloak_door::{
+    CloudRouteSettings, compat_postprocess, compat_postprocess_with_evidence,
+    compat_prepare_request,
+};
 use serde_json::json;
 
 #[test]
@@ -46,4 +50,35 @@ fn compat_hooks_enforce_openrouter_engy_prime_and_chutes_fail_closed() {
     let chutes_cfg = CloudRouteSettings { chutes_e2ee_enabled: true, ..Default::default() };
     let err = compat_prepare_request(DoorRoute::Chutes, &chutes_cfg, "/chat/completions", "POST", Some(json!({}))).unwrap_err();
     assert_eq!(err.code, "chutes_e2ee_not_configured");
+}
+
+#[test]
+fn compat_postprocess_extracts_engy_toploc_and_openrouter_respects_security_profile() {
+    let engy_cfg = CloudRouteSettings { engy_request_toploc: true, ..Default::default() };
+    let hdrs = BTreeMap::from([("x-engy-toploc-proof".into(), "proof-hex".into())]);
+    let (_, ev) = compat_postprocess_with_evidence(DoorRoute::Engy, &engy_cfg, 200, false, &hdrs, b"{}").unwrap();
+    assert!(matches!(ev, EvidenceStatus::ProofReceivedUnverified { ref kind, .. } if kind == "toploc"));
+
+    let (_, none_ev) = compat_postprocess_with_evidence(DoorRoute::Engy, &engy_cfg, 200, false, &BTreeMap::new(), b"{}").unwrap();
+    assert_eq!(none_ev, EvidenceStatus::None);
+
+    // OpenRouter attribution headers must NOT leak outside PrivateCloud.
+    let mut anon_or = CloudRouteSettings {
+        openrouter_attribution: true,
+        security_profile: SecurityProfile::AnonCloud,
+        ..Default::default()
+    };
+    let req_anon = compat_prepare_request(
+        DoorRoute::OpenRouter, &anon_or, "/chat/completions", "POST",
+        Some(json!({ "model": "anthropic/claude-sonnet-4", "messages": [] })),
+    ).unwrap();
+    assert!(!req_anon.headers.contains_key("http-referer"));
+    assert!(!req_anon.headers.contains_key("x-title"));
+
+    anon_or.security_profile = SecurityProfile::PrivateCloud;
+    let req_cloud = compat_prepare_request(
+        DoorRoute::OpenRouter, &anon_or, "/chat/completions", "POST",
+        Some(json!({ "model": "anthropic/claude-sonnet-4", "messages": [] })),
+    ).unwrap();
+    assert_eq!(req_cloud.headers.get("x-title").map(String::as_str), Some("Regents Cloak"));
 }

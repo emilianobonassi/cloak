@@ -64,9 +64,24 @@ struct OpenGradientPane: View {
                 .frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
         }
 
-        if let notice = og.status?.profileNotice { Section { Label(notice, systemImage: "lock.shield").foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true) } }
+        if let notice = og.status?.profileNotice {
+            Section {
+                Label { Text(verbatim: notice) } icon: { Image(systemName: "lock.shield") }
+                    .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+        }
         if settings.tokenTor && Launch.supervisor.torSocket == nil { Section { InlineStartTorBanner(message: "OpenGradient requires Tor while Tor routing is enabled.", settings: settings) } }
-        if let busy = og.busyMessage { Section { HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } } }
+        if let busy = og.busyMessage {
+            Section {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(verbatim: busy)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
         if let err = og.errorMessage {
             Section {
                 Label {
@@ -235,7 +250,7 @@ struct OpenGradientPane: View {
                     ForEach(visible) { tee in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(tee.endpoint)
+                                Text(verbatim: tee.endpoint)
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1).truncationMode(.middle)
                                     .help(tee.endpoint)
@@ -263,7 +278,7 @@ struct OpenGradientPane: View {
                 ForEach(visible) { r in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 8) {
-                            Text("\(r.model) · \(r.mode)")
+                            Text(verbatim: "\(r.model) · \(r.mode)")
                                 .font(.callout.weight(.medium))
                                 .lineLimit(1).truncationMode(.middle)
                                 .help("\(r.model) · \(r.mode)")
