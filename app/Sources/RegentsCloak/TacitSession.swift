@@ -53,7 +53,7 @@ final class TacitPreviewSession {
     private(set) var payDraft: TacitPayDraft?
     private(set) var payError: String?
 
-    @ObservationIgnored private var proverTask: Task<Void, Never>?
+    @ObservationIgnored private var proverTask, archiveTask: Task<Void, Never>?
 
     private init() {
         PrivateFundsLifecycle.shared.registerAdapter(.init(
@@ -73,6 +73,7 @@ final class TacitPreviewSession {
 
     func teardownVolatileState() {
         proverTask?.cancel(); proverTask = nil
+        archiveTask?.cancel(); archiveTask = nil
         archiveInput = ""; archiveFilter = ""; archiveReport = nil; archiveError = nil; verifyingArchive = false
         payAmount = ""; payMemo = ""; payDraft = nil; payError = nil
         ceremonyTransportOptIn = false; probingProver = false
@@ -85,12 +86,15 @@ final class TacitPreviewSession {
     }
 
     func verifyArchive() {
+        archiveTask?.cancel()
         let raw = archiveInput; archiveError = nil; archiveReport = nil; verifyingArchive = true
         struct Req: Encodable, Sendable { let rawJson: String }
-        Task {
-            defer { verifyingArchive = false }
-            do { archiveReport = try await CloakFFI.invokeDetached("starfish.verify_archive", params: Req(rawJson: raw)) }
-            catch { archiveError = error.localizedDescription }
+        archiveTask = Task { [weak self] in
+            defer { self?.verifyingArchive = false }
+            do {
+                let r: StarfishArchiveReportDTO = try await CloakFFI.invokeDetached("starfish.verify_archive", params: Req(rawJson: raw))
+                if !Task.isCancelled { self?.archiveReport = r }
+            } catch { if !Task.isCancelled { self?.archiveError = error.localizedDescription } }
         }
     }
 
