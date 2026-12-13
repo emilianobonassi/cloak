@@ -36,7 +36,22 @@ final class SecretsBrokerService {
     var opCLIPath: String?; var onePasswordAgentAvailable = false; var biometricsLabel = "Touch ID / Password"; var localCLIInstalled = false
     var remoteHost: String { didSet { UserDefaults.standard.set(remoteHost, forKey: Self.remoteHostKey) } }
     var tunnelState: TunnelState = .stopped; var busyMessage: String?; var statusMessage: String?; var errorMessage: String?
-    private var tunnelTask: Task<Void, Never>?; private var tunnelProcess: Process?; private var profileWatcherTask: Task<Void, Never>?
+    private var tunnelTask: Task<Void, Never>?
+    private var tunnelProcess: Process?
+    private var profileWatcherTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
+
+    private var remoteAllowed: Bool {
+        AppSettings.standard.securityProfile.allowsCloudIntegrations && !AppSettings.standard.offlineSessionEnforced
+    }
+
+    private func remoteRefusalMessage(for action: String) -> String {
+        if AppSettings.standard.offlineSessionEnforced {
+            return "\(action) is disabled while Offline Session is enabled."
+        }
+        return "\(action) requires \(SecurityProfile.privateCloud.title) in Settings → General."
+    }
 
     private init() {
         self.remoteHost = UserDefaults.standard.string(forKey: Self.remoteHostKey) ?? ""
@@ -44,26 +59,85 @@ final class SecretsBrokerService {
         Task { @MainActor [weak self] in self?.refresh() }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { SecretsBrokerService.ifInitialized?.shutdownAll() } }
         profileWatcherTask = Task { [weak self] in
-            for await allowsCloud in Observations({ AppSettings.standard.securityProfile.allowsAnyCloud }) {
-                if !allowsCloud, let self, self.tunnelState.isActive {
-                    self.stopTunnel(); self.statusMessage = "Remote SSH tunnel stopped because Security Profile switched to Local-only."
+            for await (allowsIntegrations, offline) in Observations({
+                (AppSettings.standard.securityProfile.allowsCloudIntegrations, AppSettings.standard.offlineSessionEnforced)
+            }) {
+                if (!allowsIntegrations || offline), let self, self.tunnelState.isActive {
+                    self.stopTunnel()
+                    self.statusMessage = offline
+                        ? "Remote SSH tunnel stopped because Offline Session was enabled."
+                        : "Remote SSH tunnel stopped because Security Profile restricts cloud integrations."
                 }
             }
         }
     }
 
+    private struct RefreshSnapshot: Sendable {
+        let isRunning: Bool
+        let policy: SecretsBrokerPolicy
+        let knownHosts: [SecretsBrokerKnownHost]
+        let activeApprovals: [SecretsBrokerApprovalSnapshot]
+        let recentAudit: [SecretsBrokerAuditEntry]
+        let opCLIPath: String?
+        let onePasswordAgentAvailable: Bool
+        let localCLIInstalled: Bool
+        let biometricsLabel: String
+    }
+
     func refresh() {
-        isRunning = broker.isRunning
-        policy = FileManager.default.fileExists(atPath: broker.policyURL.path) ? broker.loadPolicy() : .starter(hostLabel: remoteHost.isEmpty ? "devbox" : remoteHost)
-        knownHosts = broker.listKnownHosts(); activeApprovals = broker.activeTimedApprovals(); recentAudit = broker.recentAuditEntries(limit: 16)
-        opCLIPath = SecretsBroker.resolveOpPath(configured: policy.opPath)
-        onePasswordAgentAvailable = FileManager.default.fileExists(atPath: broker.upstreamAgentPath)
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        localCLIInstalled = FileManager.default.isExecutableFile(atPath: home.appending(path: ".local/bin/op-remote").path) && FileManager.default.isExecutableFile(atPath: home.appending(path: ".local/bin/git-ssh-sign").path)
-        let ctx = LAContext(); var err: NSError?
-        if ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) { biometricsLabel = ctx.biometryType == .touchID ? "Touch ID" : "Biometrics" }
-        else if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) { biometricsLabel = "Login Password" }
-        else { biometricsLabel = "Unavailable" }
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        let broker = self.broker
+        let fallbackHostLabel = remoteHost.isEmpty ? "devbox" : remoteHost
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            let snap = await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                let running = broker.isRunning
+                let policy = fm.fileExists(atPath: broker.policyURL.path)
+                    ? broker.loadPolicy()
+                    : .starter(hostLabel: fallbackHostLabel)
+                let knownHosts = broker.listKnownHosts()
+                let approvals = broker.activeTimedApprovals()
+                let audit = broker.recentAuditEntries(limit: 16)
+                let opPath = SecretsBroker.resolveOpPath(configured: policy.opPath)
+                let agentAvail = fm.fileExists(atPath: broker.upstreamAgentPath)
+                let home = fm.homeDirectoryForCurrentUser
+                let localInstalled = fm.isExecutableFile(atPath: home.appending(path: ".local/bin/op-remote").path)
+                    && fm.isExecutableFile(atPath: home.appending(path: ".local/bin/git-ssh-sign").path)
+                let ctx = LAContext()
+                var err: NSError?
+                let bio: String
+                if ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) {
+                    bio = ctx.biometryType == .touchID ? "Touch ID" : "Biometrics"
+                } else if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
+                    bio = "Login Password"
+                } else {
+                    bio = "Unavailable"
+                }
+                return RefreshSnapshot(
+                    isRunning: running,
+                    policy: policy,
+                    knownHosts: knownHosts,
+                    activeApprovals: approvals,
+                    recentAudit: audit,
+                    opCLIPath: opPath,
+                    onePasswordAgentAvailable: agentAvail,
+                    localCLIInstalled: localInstalled,
+                    biometricsLabel: bio
+                )
+            }.value
+            guard !Task.isCancelled, let self, self.refreshGeneration == gen else { return }
+            self.isRunning = snap.isRunning
+            self.policy = snap.policy
+            self.knownHosts = snap.knownHosts
+            self.activeApprovals = snap.activeApprovals
+            self.recentAudit = snap.recentAudit
+            self.opCLIPath = snap.opCLIPath
+            self.onePasswordAgentAvailable = snap.onePasswordAgentAvailable
+            self.localCLIInstalled = snap.localCLIInstalled
+            self.biometricsLabel = snap.biometricsLabel
+        }
     }
 
     func startBroker() {
@@ -78,8 +152,25 @@ final class SecretsBrokerService {
     func savePolicy(_ next: SecretsBrokerPolicy) { errorMessage = nil; do { try broker.savePolicy(next); refresh() } catch { errorMessage = error.localizedDescription } }
     func revokeAllApprovals() { broker.revokeAllApprovals(); statusMessage = "Revoked all active approvals."; refresh() }
     func revokeApproval(id: String) { _ = broker.revokeApproval(id: id); refresh() }
-    func openPolicyInEditor() { try? broker.ensureStateFiles(starterHostLabel: remoteHost.isEmpty ? "devbox" : remoteHost); NSWorkspace.shared.open(broker.policyURL) }
-    func openAuditLog() { try? broker.ensureStateFiles(starterHostLabel: remoteHost.isEmpty ? "devbox" : remoteHost); NSWorkspace.shared.open(broker.auditURL) }
+    func openPolicyInEditor() {
+        errorMessage = nil
+        do {
+            try broker.ensureStateFiles(starterHostLabel: remoteHost.isEmpty ? "devbox" : remoteHost)
+            NSWorkspace.shared.open(broker.policyURL)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func openAuditLog() {
+        errorMessage = nil
+        do {
+            try broker.ensureStateFiles(starterHostLabel: remoteHost.isEmpty ? "devbox" : remoteHost)
+            NSWorkspace.shared.open(broker.auditURL)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
 
     private func linkLocalCompatSockets() {
         let fm = FileManager.default, opBrokerDir = fm.homeDirectoryForCurrentUser.appending(path: ".op-broker", directoryHint: .isDirectory)
@@ -102,14 +193,18 @@ final class SecretsBrokerService {
     }
 
     func installOnRemoteHost(_ rawHost: String) {
-        guard AppSettings.standard.securityProfile.allowsAnyCloud else { errorMessage = "Remote host install is disabled in Local-only mode."; return }
+        guard remoteAllowed else { errorMessage = remoteRefusalMessage(for: "Remote host install"); return }
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, !host.hasPrefix("-") else { errorMessage = "Enter a valid SSH host alias from ~/.ssh/config."; return }
+        guard !host.isEmpty, !host.hasPrefix("-"), !host.contains(where: \.isWhitespace) else {
+            errorMessage = "Enter a valid SSH host alias from ~/.ssh/config."
+            return
+        }
         let scripts: SecretsBroker.ClientScripts
         do { scripts = try SecretsBroker.clientScripts() }
         catch { errorMessage = "Remote install aborted: \(error.localizedDescription)"; return }
         errorMessage = nil; statusMessage = nil; busyMessage = "Installing op-remote on \(host)…"
         let opRemoteB64 = Data(scripts.opRemote.utf8).base64EncodedString(), gitSignB64 = Data(scripts.gitSshSign.utf8).base64EncodedString()
+        let upstreamAgent = broker.upstreamAgentPath
         Task.detached(priority: .userInitiated) {
             let remoteScript = """
             set -eu
@@ -121,7 +216,7 @@ final class SecretsBrokerService {
             if [ ! -e "$HOME/.local/bin/op" ] || [ -L "$HOME/.local/bin/op" ]; then ln -sfn op-remote "$HOME/.local/bin/op"; fi
             echo "Installed op-remote & git-ssh-sign in $HOME/.local/bin"
             """
-            let res = Self.runCommand("/usr/bin/ssh", args: Self.sshSafeOpts + [host, remoteScript], env: Self.tunnelEnv())
+            let res = Self.runCommand("/usr/bin/ssh", args: Self.sshSafeOpts + [host, remoteScript], env: Self.tunnelEnv(upstreamAgentPath: upstreamAgent))
             await MainActor.run {
                 self.busyMessage = nil
                 if res.code == 0 { self.statusMessage = res.stdout.isEmpty ? "Installed op-remote & git-ssh-sign on \(host)." : res.stdout }
@@ -131,18 +226,34 @@ final class SecretsBrokerService {
     }
 
     func addKnownHost(alias rawAlias: String, address rawAddr: String, port rawPort: String, replace: Bool) {
-        guard AppSettings.standard.securityProfile.allowsAnyCloud || rawAddr == "127.0.0.1" || rawAddr == "localhost" else {
-            errorMessage = "Scanning remote SSH host keys is disabled in Local-only mode."; return
+        let alias = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addr = rawAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard remoteAllowed || addr == "127.0.0.1" || addr == "localhost" else {
+            errorMessage = remoteRefusalMessage(for: "Scanning remote SSH host keys")
+            return
         }
-        let alias = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines), addr = rawAddr.trimmingCharacters(in: .whitespacesAndNewlines), port = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard alias.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil, !addr.isEmpty, !addr.hasPrefix("-") else {
-            errorMessage = "Enter a valid host alias (letters/digits/._-) and address."; return
+        guard alias.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil,
+              !addr.isEmpty, !addr.hasPrefix("-"), !addr.contains(where: \.isWhitespace) else {
+            errorMessage = "Enter a valid host alias (letters/digits/._-) and address."
+            return
+        }
+        let parsedPort: Int?
+        if port.isEmpty {
+            parsedPort = nil
+        } else if let p = Int(port), (1...65535).contains(p) {
+            parsedPort = p
+        } else {
+            errorMessage = "Enter a valid TCP port between 1 and 65535."
+            return
         }
         if !replace, knownHosts.contains(where: { $0.allNames.contains(alias) }) { errorMessage = "'\(alias)' is already pinned. Delete it first or enable Replace."; return }
         errorMessage = nil; statusMessage = nil; busyMessage = "Scanning ED25519 host key for \(alias)…"
-        let knownHostsURL = broker.knownHostsURL, baseDir = broker.baseDir
+        let broker = self.broker
         Task.detached(priority: .userInitiated) {
-            var args = ["-t", "ed25519"]; if !port.isEmpty, let p = Int(port), (1...65535).contains(p) { args += ["-p", "\(p)"] }; args.append(addr)
+            var args = ["-t", "ed25519"]
+            if let parsedPort { args += ["-p", "\(parsedPort)"] }
+            args.append(addr)
             let res = Self.runCommand("/usr/bin/ssh-keyscan", args: args, env: nil)
             let matchLine = res.stdout.split(separator: "\n").compactMap { raw -> String? in
                 let parts = raw.split(whereSeparator: \.isWhitespace)
@@ -153,14 +264,7 @@ final class SecretsBrokerService {
             }
             let fp = SecretsBroker.fingerprint(keyBlob)
             do {
-                try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                var lines = ((try? String(contentsOf: knownHostsURL, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
-                if replace { lines.removeAll { l in let p = l.split(whereSeparator: \.isWhitespace); return p.count >= 3 && !p[0].hasPrefix("#") && p[0].split(separator: ",").contains { String($0) == alias } } }
-                lines.append(line)
-                let tmp = baseDir.appending(path: "known_hosts.tmp.\(UUID().uuidString)"), fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-                guard fd >= 0 else { throw SecretsBroker.SecretsBrokerError("Could not write known_hosts") }
-                let bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
-                _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }; Darwin.close(fd); _ = rename(tmp.path, knownHostsURL.path)
+                try broker.addKnownHostLine(alias: alias, line: line, replace: replace)
                 await MainActor.run { self.busyMessage = nil; self.statusMessage = "Pinned \(alias) (\(fp)). Verify this fingerprint against the host."; self.refresh() }
             } catch { await MainActor.run { self.busyMessage = nil; self.errorMessage = error.localizedDescription } }
         }
@@ -169,22 +273,26 @@ final class SecretsBrokerService {
     func removeKnownHost(alias: String) { errorMessage = nil; do { try broker.removeKnownHost(alias: alias); refresh() } catch { errorMessage = error.localizedDescription } }
 
     func startTunnel() {
-        guard AppSettings.standard.securityProfile.allowsAnyCloud else { errorMessage = "Remote SSH tunnels are disabled in Local-only mode."; return }
+        guard remoteAllowed else { errorMessage = remoteRefusalMessage(for: "Remote SSH tunnels"); return }
         let host = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, !host.hasPrefix("-") else { errorMessage = "Enter a remote SSH host alias from ~/.ssh/config first."; return }
+        guard !host.isEmpty, !host.hasPrefix("-"), !host.contains(where: \.isWhitespace) else {
+            errorMessage = "Enter a remote SSH host alias from ~/.ssh/config first."
+            return
+        }
         if !broker.isRunning { startBroker() }
         guard broker.isRunning else { return }
         stopTunnel(); errorMessage = nil; statusMessage = nil; tunnelState = .connecting(host)
         let secretsSock = broker.secretsSocketURL.path, agentSock = broker.agentSocketURL.path
+        let upstreamAgent = broker.upstreamAgentPath
         tunnelTask = Task { [weak self] in
             var backoff: UInt64 = 5, resolvedRDir: String?
             while !Task.isCancelled {
                 guard let self else { break }
                 if resolvedRDir == nil {
-                    let r = await Task.detached(priority: .utility) { Self.runCommand("/usr/bin/ssh", args: Self.sshSafeOpts + [host, #"mkdir -p "$HOME/.op-broker" && chmod 700 "$HOME/.op-broker" && printf "%s/.op-broker\n" "$HOME""#], env: Self.tunnelEnv()) }.value
+                    let r = await Task.detached(priority: .utility) { Self.runCommand("/usr/bin/ssh", args: Self.sshSafeOpts + [host, #"mkdir -p "$HOME/.op-broker" && chmod 700 "$HOME/.op-broker" && printf "%s/.op-broker\n" "$HOME""#], env: Self.tunnelEnv(upstreamAgentPath: upstreamAgent)) }.value
                     if Task.isCancelled { break }
                     let dir = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if r.code != 0 || dir.isEmpty || !dir.hasPrefix("/") {
+                    if r.code != 0 || dir.isEmpty || !dir.hasPrefix("/") || dir.contains(":") || dir.contains(where: { $0.isWhitespace || $0.isNewline }) {
                         self.tunnelState = .retrying(host: host, detail: "Cannot reach \(host); retrying in \(backoff)s")
                         try? await Task.sleep(for: .seconds(backoff)); backoff = min(backoff * 2, 300); continue
                     }
@@ -195,7 +303,7 @@ final class SecretsBrokerService {
                 let remoteCmd = "cd -- \(qRdir) && ln -sfn 'secrets-\(id).sock' secrets.sock && ln -sfn 'agent-\(id).sock' ssh-agent.sock && find . -maxdepth 1 -type s ! -name '*-\(id).sock' -delete && { exec sleep infinity 2>/dev/null || while :; do sleep 3600; done; }"
                 let args = Self.sshSafeOpts + ["-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-R", "\(rdir)/secrets-\(id).sock:\(secretsSock)", "-R", "\(rdir)/agent-\(id).sock:\(agentSock)", host, remoteCmd]
                 let startTime = Date(), proc = Process(), errPipe = Pipe()
-                proc.executableURL = URL(filePath: "/usr/bin/ssh"); proc.arguments = args; proc.environment = Self.tunnelEnv(); proc.standardOutput = FileHandle.nullDevice; proc.standardError = errPipe
+                proc.executableURL = URL(filePath: "/usr/bin/ssh"); proc.arguments = args; proc.environment = Self.tunnelEnv(upstreamAgentPath: upstreamAgent); proc.standardOutput = FileHandle.nullDevice; proc.standardError = errPipe
                 do {
                     try proc.run(); self.tunnelProcess = proc; self.tunnelState = .running(host: host, id: id)
                     let exitCode: Int32 = await Task.detached(priority: .utility) { proc.waitUntilExit(); return proc.terminationStatus }.value
@@ -229,9 +337,11 @@ final class SecretsBrokerService {
         box.lock.lock(); defer { box.lock.unlock() }; return (box.ok, box.detail)
     }
 
-    private nonisolated static func tunnelEnv() -> [String: String] {
+    private nonisolated static func tunnelEnv(upstreamAgentPath: String = SecretsBroker.defaultUpstreamAgentPath) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        if FileManager.default.fileExists(atPath: SecretsBroker.defaultUpstreamAgentPath) { env["SSH_AUTH_SOCK"] = SecretsBroker.defaultUpstreamAgentPath }
+        if !upstreamAgentPath.isEmpty, FileManager.default.fileExists(atPath: upstreamAgentPath) {
+            env["SSH_AUTH_SOCK"] = upstreamAgentPath
+        }
         return env
     }
     private nonisolated static func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }

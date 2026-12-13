@@ -1,7 +1,9 @@
 import CloakControl
+import Darwin
 import Foundation
 
 public enum NearTraceExporter {
+    public static let maxTraceReadBytes = 64 * 1024 * 1024
     public enum Failure: Error, Equatable, Sendable { case notNearChat, noAnsweredTurns, io(String) }
 
     public struct ExportedFile: Sendable, Equatable {
@@ -89,23 +91,57 @@ public enum NearTraceExporter {
 
     public static func scan(in folder: URL) -> [UUID: ExportedFile] {
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles]
+            at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
         ) else { return [:] }
         var found: [UUID: ExportedFile] = [:]
         for item in items where item.pathExtension.lowercased() == "json" {
             guard let id = UUID(uuidString: item.deletingPathExtension().lastPathComponent) else { continue }
-            let vals = try? item.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            guard let loaded = readBoundedRegularTrace(at: item) else { continue }
             found[id] = ExportedFile(
-                conversationID: id, url: item, bytes: vals?.fileSize ?? 0,
-                modifiedAt: vals?.contentModificationDate ?? .distantPast, turnCount: exportedTurnCount(at: item))
+                conversationID: id,
+                url: item,
+                bytes: loaded.bytes,
+                modifiedAt: loaded.modifiedAt,
+                turnCount: loaded.turnCount
+            )
         }
         return found
     }
 
     public static func estimatedBytes(for conversation: Conversation) -> Int { (try? encode(conversation).count) ?? 0 }
 
-    private static func exportedTurnCount(at url: URL) -> Int {
-        guard let data = try? Data(contentsOf: url), let records = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return 0 }
-        return records.count { ($0["role"] as? String) == "assistant" }
+    private static func readBoundedRegularTrace(at url: URL) -> (bytes: Int, modifiedAt: Date, turnCount: Int)? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= Int64(maxTraceReadBytes) else {
+            return nil
+        }
+        let expectedBytes = Int(st.st_size)
+        var data = Data()
+        data.reserveCapacity(expectedBytes)
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { buf in
+                Darwin.read(fd, buf.baseAddress, buf.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            if data.count + n > maxTraceReadBytes { return nil }
+            data.append(chunk, count: n)
+        }
+        let modifiedAt = Date(
+            timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        )
+        let turnCount = (try? JSONSerialization.jsonObject(with: data) as? [[String: Any]])?
+            .count { ($0["role"] as? String) == "assistant" } ?? 0
+        return (bytes: data.count, modifiedAt: modifiedAt, turnCount: turnCount)
     }
 }

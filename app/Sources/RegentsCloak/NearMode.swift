@@ -8,6 +8,7 @@ import os
 @MainActor
 protocol NearKeyedMode: AnyObject {
     var supervisor: Supervisor { get }
+    var settings: AppSettings { get }
     var hasKey: Bool? { get set }
     var keyGeneration: UInt64 { get set }
     var serviceIdentity: String { get set }
@@ -27,7 +28,7 @@ extension NearKeyedMode {
         if useTor, [.fetch, .connect, .send, .status].contains(stop.kind) { rotateTorIdentities() }
     }
     func resolveRoute(allowed: Bool, useTor: Bool) -> NearRoute? {
-        guard allowed else { return nil }
+        guard allowed, !settings.offlineSessionEnforced else { return nil }
         guard useTor else { return .direct }
         return supervisor.torSocket.map { .tor(socket: $0, service: serviceIdentity, intel: intelIdentity) }
     }
@@ -137,6 +138,7 @@ final class NearMode: NearKeyedMode {
     }
 
     var sendBlock: String? {
+        if settings.offlineSessionEnforced { return "NEAR AI is disabled while Offline Session is enabled." }
         if !settings.securityProfile.allowsNear { return settings.securityProfile.refusalMessage(for: "NEAR AI") }
         if hasKey == nil { return "Checking NEAR key…" }
         if hasKey == false { return "Add your NEAR key to send." }
@@ -163,6 +165,9 @@ final class NearMode: NearKeyedMode {
     }
 
     func send(_ turn: UUID, in conversation: Conversation, route: NearRoute, model: String? = nil) async throws(NearStop) -> (text: String, tokens: Tokens?, signature: NearResponseSignature?) {
+        guard !settings.offlineSessionEnforced else {
+            throw NearStop(kind: .request, sent: false, text: "NEAR AI is disabled while Offline Session is enabled.")
+        }
         guard settings.securityProfile.allowsNear else { throw NearStop(kind: .request, sent: false, text: settings.securityProfile.refusalMessage(for: "NEAR AI")) }
         let target = model ?? conversation.nearModel ?? selectedModelID, gen = checkGeneration
         do throws(NearStop) {

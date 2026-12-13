@@ -40,20 +40,41 @@ final class PhalaMode: NearKeyedMode {
     var route: NearRoute? { resolveRoute(allowed: settings.securityProfile.allowsTokenInference, useTor: settings.tokenTor) }
 
     var sendBlock: String? {
+        if settings.offlineSessionEnforced { return "Phala is disabled while Offline Session is enabled." }
         if !settings.securityProfile.allowsTokenInference { return settings.securityProfile.refusalMessage(for: "Phala") }
         if hasKey == nil { return "Checking Phala key…" }
         return hasKey == false ? "Add your Phala key to send." : nil
     }
 
+    func clearSensitiveState() {
+        checkGeneration += 1
+        proof = nil
+        checkStop = nil
+        models = []
+        modelsError = nil
+    }
+
+    func didSaveKey() {
+        checkGeneration += 1
+        rotateTorIdentities()
+        checkStop = nil
+    }
+
+    func didRemoveKey() {
+        clearSensitiveState()
+        rotateTorIdentities()
+    }
+
     func refreshModels(force: Bool = false) async {
         guard let route, !loadingModels, models.isEmpty || force else { return }
+        let gen = checkGeneration
         loadingModels = true; modelsError = nil; defer { loadingModels = false }
         do throws(NearStop) {
             let live = try await near.phalaModels(route: route)
-            guard !Task.isCancelled else { return }
+            guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
             models = live
         } catch {
-            guard !Task.isCancelled else { return }
+            guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
             modeLogger.error("Phala model list stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
             rotateTorIfNeeded(after: error, useTor: settings.tokenTor); modelsError = "Couldn't load Phala's models."
         }
@@ -76,12 +97,24 @@ final class PhalaMode: NearKeyedMode {
     }
 
     func send(_ body: Data, route: NearRoute) async throws(NearStop) -> (reply: Data, evidence: PhalaEvidence) {
+        guard !settings.offlineSessionEnforced else {
+            throw NearStop(kind: .request, sent: false, text: "Phala is disabled while Offline Session is enabled.")
+        }
         guard settings.securityProfile.allowsTokenInference else { throw NearStop(kind: .request, sent: false, text: settings.securityProfile.refusalMessage(for: "Phala")) }
+        let gen = checkGeneration
         do throws(NearStop) {
             let answer = try await near.phalaAsk(route: route, proofAge: settings.proofFreshness, key: { try ProviderKeychain.phala.key() }, body: body)
-            proof = answer.proof; checkStop = nil
+            if self.route == route && checkGeneration == gen {
+                proof = answer.proof
+                checkStop = nil
+            }
             return (answer.reply, PhalaEvidence(proof: answer.proof, receipt: answer.receipt))
-        } catch { rotateTorIfNeeded(after: error, useTor: settings.tokenTor); throw error }
+        } catch {
+            if self.route == route && checkGeneration == gen {
+                rotateTorIfNeeded(after: error, useTor: settings.tokenTor)
+            }
+            throw error
+        }
     }
 
     /// What a stopped Phala send tells the person, including whether the message went out.

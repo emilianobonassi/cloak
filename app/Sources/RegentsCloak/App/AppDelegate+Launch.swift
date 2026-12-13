@@ -255,7 +255,8 @@ extension AppDelegate {
         NSApp.servicesProvider = servicesProvider
         Task { [unowned self, supervisor] in
             var wasLocalOnly = false
-            for await profile in Observations({ AppSettings.standard.securityProfile }) {
+            for await (rawProfile, offline) in Observations({ (AppSettings.standard.securityProfile, AppSettings.standard.offlineSessionEnforced) }) {
+                let profile: SecurityProfile = offline ? .localOnly : rawProfile
                 if !profile.allowsAnyCloud,
                    supervisor.phase == .running || supervisor.phase.state == .preparing || supervisor.phase == .stopping(.restart) {
                     _ = supervisor.send(.pause)
@@ -265,6 +266,7 @@ extension AppDelegate {
                     self.madeChat?.veniceMode.clearSensitiveState()
                     self.madeChat?.surplusMode.clearSensitiveState()
                     self.madeChat?.wallet.clearSensitiveState()
+                    self.madeChat?.phalaMode.clearSensitiveState()
                 }
                 if !profile.allowsNear { self.madeChat?.nearMode.clearSensitiveState(); self.near.stop() }
                 if profile != .privateCloud {
@@ -272,6 +274,9 @@ extension AppDelegate {
                     self.madeChat?.arcMode.clearSensitiveState()
                 } else if AppSettings.standard.walletTermsAccepted {
                     Task { await self.madeChat?.arcMode.refresh() }
+                }
+                if !profile.allowsCloudIntegrations {
+                    SecretsBrokerService.ifInitialized?.stopTunnel()
                 }
                 if let antseed = self.madeAntseedMode { Task { await antseed.enforce(allowsCloud: profile.allowsCloudIntegrations, allowsServing: profile.allowsNetworkServing) } }
                 #if DARKBLOOM

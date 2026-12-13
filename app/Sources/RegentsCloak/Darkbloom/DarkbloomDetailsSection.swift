@@ -38,7 +38,7 @@ struct DarkbloomLocalAPISection: View {
     private var key: some View {
         HStack(spacing: 4) {
             if let key = mode.shownKey {
-                Text(key).font(.body.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: key).font(.body.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                 SymbolButton("Hide Key", symbol: "eye.slash") { mode.hideKey() }.overhanging()
             } else {
                 Text("••••••••••••").foregroundStyle(.secondary).accessibilityLabel("Hidden")
@@ -94,7 +94,7 @@ struct DarkbloomDetailsSection: View {
     ]
 
     var body: some View {
-        let downloadedModels = mode.eligibleModels.filter(\.downloaded)
+        let downloadedModels = mode.snapshot?.models.filter(\.downloaded) ?? []
         Section {
             DisclosureHeader("Troubleshooting", isExpanded: $more)
             if more {
@@ -113,7 +113,7 @@ struct DarkbloomDetailsSection: View {
                             CopyButton(text: output)
                             Button("Clear") { mode.clearDiagnostic() }.buttonStyle(.borderless).font(.caption).foregroundStyle(.secondary)
                         }
-                        ScrollView { Text(output).font(.system(.subheadline, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                        ScrollView { Text(verbatim: output).font(.system(.subheadline, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                             .frame(maxHeight: 200).padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                     }.padding(.vertical, 2)
                 }

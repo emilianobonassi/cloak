@@ -266,6 +266,17 @@ public final class SecretsBroker: @unchecked Sendable {
         _ = try wrapError { try handle.call("remove_known_host", params: Req(alias: alias)) as OkRes }
     }
 
+    public func addKnownHostLine(alias: String, line: String, replace: Bool = false) throws {
+        struct Req: Encodable {
+            let alias: String
+            let line: String
+            let replace: Bool
+        }
+        _ = try wrapError {
+            try handle.call("add_known_host_line", params: Req(alias: alias, line: line, replace: replace)) as OkRes
+        }
+    }
+
     public func recentAuditEntries(limit: Int = 20) -> [SecretsBrokerAuditEntry] {
         struct Req: Encodable { let limit: Int }
         return (try? handle.call("recent_audit_entries", params: Req(limit: limit))) ?? []

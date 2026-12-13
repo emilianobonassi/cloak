@@ -535,12 +535,36 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     use std::{fs::{self, Permissions}, io, os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}, path::Path, sync::atomic::{AtomicBool, Ordering}, time::Duration};
     pub type BrokerStream = UnixStream; pub type UpstreamAgent = UnixStream;
     pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
-        if path.exists() { if UnixStream::connect(path).is_ok() { return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active")); } let _ = fs::remove_file(path); }
-        let l = UnixListener::bind(path)?; fs::set_permissions(path, Permissions::from_mode(0o600))?; l.set_nonblocking(true)?; Ok(l)
+        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+            let _ = crate::storage::make_owner_only_dir(parent);
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            if UnixStream::connect(path).is_ok() {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, "socket already active"));
+            }
+            let _ = fs::remove_file(path);
+        }
+        let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let l = UnixListener::bind(&tmp)?;
+        if let Err(e) = fs::set_permissions(&tmp, Permissions::from_mode(0o600)).and_then(|()| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        l.set_nonblocking(true)?;
+        Ok(l)
     }
     pub fn accept_loop(l: UnixListener, running: &AtomicBool, serve: impl Fn(BrokerStream)) {
         while running.load(Ordering::SeqCst) {
-            match l.accept() { Ok((s, _)) => { let _ = s.set_nonblocking(false); if verify_peer_uid(&s) { serve(s); } } Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(60)), Err(_) => break }
+            match l.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    if verify_peer_uid(&s) { serve(s); }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(60)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
     }
     #[cfg(target_os = "linux")] fn verify_peer_uid(s: &UnixStream) -> bool {

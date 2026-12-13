@@ -220,7 +220,7 @@ final class PhoneHandoff {
             case .downloading: ("starting", "Downloading Darkbloom model", false)
             case .stopping: ("stopping", "Draining active requests", false)
             case .stopped: (dm.pausedByQoS ? "paused_qos" : "stopped", dm.pausedByQoS ? "Paused by battery, thermal, or Quiet Hours QoS" : "Ready to serve when idle", settings.securityProfile.allowsNetworkServing)
-            case .notSetUp, .noModel, .needsUpdate, .notConnected, .installing: ("not_set_up", "Finish Darkbloom setup in Cloak Desktop", false)
+            case .notSetUp, .noModel, .needsUpdate, .notConnected: ("not_set_up", "Finish Darkbloom setup in Cloak Desktop", false)
             case .unsupported: ("unavailable", "Requires macOS 27+ Apple silicon", false)
             case .failed(let f): ("error", CloakCompanionRedactor.containsForbiddenLeak(f.words) ? "Darkbloom needs attention" : f.words, settings.securityProfile.allowsNetworkServing)
             }
@@ -317,8 +317,8 @@ final class PhoneHandoff {
         guard AppSettings.standard.effectiveRemoteControlEnabled else { return .failure(.init(code: 403, error: "remote_control_disabled", message: "Remote Control is disabled in Cloak Settings → General.")) }
         if request.provider == "taskmarket" { return handleControlTaskmarket(.init(action: request.action, autoAccept: nil)) }
         guard request.provider == "darkbloom" else { return .failure(.init(code: 501, error: "provider_not_enabled", message: "Antseed runs from Work in Cloak on your Mac. Phone control is not available yet.")) }
-        if request.action == "start", !AppSettings.standard.securityProfile.allowsNetworkServing {
-            return .failure(.init(code: 403, error: "security_profile_blocked", message: "Switch Cloak Desktop to All modes before starting idle compute earning."))
+        if request.action == "start", !AppSettings.standard.securityProfile.allowsNetworkServing || AppSettings.standard.offlineSessionEnforced {
+            return .failure(.init(code: 403, error: "security_profile_blocked", message: AppSettings.standard.offlineSessionEnforced ? "Turn off Offline Session in Cloak Desktop before starting idle compute earning." : "Switch Cloak Desktop to All modes before starting idle compute earning."))
         }
         #if DARKBLOOM
         guard let delegate = AppDelegate.current else { return .failure(.init(code: 503, error: "unavailable", message: "Cloak Desktop is unavailable.")) }
@@ -326,7 +326,7 @@ final class PhoneHandoff {
         if request.action == "stop" { dm.setServingMode(.off); delegate.publishWidgetSnapshot(); return .success(buildControlStatus()) }
         switch dm.state {
         case .unsupported: return .failure(.init(code: 409, error: "darkbloom_unsupported", message: "Darkbloom requires macOS 27+ on Apple silicon."))
-        case .notSetUp, .noModel, .needsUpdate, .notConnected, .installing, .looking, .failed:
+        case .notSetUp, .noModel, .needsUpdate, .notConnected, .looking, .failed:
             return .failure(.init(code: 409, error: "darkbloom_not_ready", message: "Darkbloom is not ready on Cloak Desktop. Finish setup or reconnect Darkbloom before starting remotely."))
         case .connecting, .downloading, .loading, .serving, .stopping, .stopped:
             dm.setServingMode(.network); delegate.publishWidgetSnapshot(); return .success(buildControlStatus())

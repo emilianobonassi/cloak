@@ -75,7 +75,7 @@ final class NearTraces {
     func isExported(_ conversationID: UUID) -> Bool { exported[conversationID] != nil }
     func estimatedBytes(for conversationID: UUID) -> Int? { estimates[conversationID]?.bytes }
     func eligibleTurnCount(for conversation: Conversation) -> Int {
-        estimates[conversation.id]?.eligibleTurns ?? conversation.turns.count { $0.answer != nil }
+        estimates[conversation.id]?.eligibleTurns ?? NearTraceExporter.eligibleTurns(in: conversation).count
     }
 
     func hasNewTurns(for conversation: Conversation) -> Bool {
@@ -84,7 +84,7 @@ final class NearTraces {
             guard est.eligibleTurns > 0 else { return false }
             return est.eligibleTurns != file.turnCount || est.bytes != file.bytes
         }
-        let answered = conversation.turns.count { $0.answer != nil }
+        let answered = NearTraceExporter.eligibleTurns(in: conversation).count
         return answered > 0 && answered != file.turnCount
     }
 
@@ -124,7 +124,7 @@ final class NearTraces {
         }
     }
 
-    private func cancelExportAll() {
+    func cancelExportAll() {
         exportGeneration &+= 1
         exportAllTask?.cancel(); exportAllTask = nil
         isExportingAll = false; exportProgress = nil

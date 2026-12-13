@@ -335,6 +335,7 @@ impl ProviderRegistry {
         items.push(entry("local_models", IntegrationSphere::Local, "Inference", "Local Models", "Offline GGUF and Apple Silicon MLX inference on device.", None, false, false, ALL_PLATFORMS, &["llama", "mlx", "gguf", "offline"]));
         items.push(entry("local_library", IntegrationSphere::Local, "Knowledge", "Local Library & RAG", "Private local folder indexing and retrieval without cloud upload.", None, false, false, ALL_PLATFORMS, &["rag", "folders", "notes", "documents"]));
         items.push(entry("local_voice", IntegrationSphere::Local, "Audio", "Voice & Transcription", "Offline Whisper speech-to-text and Kokoro/Supertonic voice synthesis.", None, false, false, ALL_PLATFORMS, &["whisper", "kokoro", "tts", "voice"]));
+        items.push(entry("secrets_broker", IntegrationSphere::Local, "Connected Tools", "1Password · Secrets & SSH Broker", "Touch ID / owner-approved 1Password secrets, hostbound SSH keys, and Git signing via nearai/op-broker.", Some("https://github.com/nearai/op-broker"), false, false, ALL_PLATFORMS, &["1password", "op-broker", "ssh", "git", "secrets", "broker"]));
 
         for def in self.providers.values().filter(|d| d.id != "local") {
             let category = match def.protocol {
@@ -364,7 +365,7 @@ impl ProviderRegistry {
         items.push(entry("zcash_orchard", IntegrationSphere::Private, "Shielded Chains", "Zcash Shielded", "Orchard shielded ZEC wallet with lightwalletd sync over Tor.", Some("https://z.cash"), true, true, MACOS_ONLY, &["zcash", "zec", "orchard", "shielded"]));
         items.push(entry("stealth_erc5564", IntegrationSphere::Private, "Stealth Transfers", "ERC-5564 Stealth", "One-time stealth addresses for unlinkable EVM payouts.", None, true, true, ALL_PLATFORMS, &["stealth", "erc5564", "fluidkey", "receive"]));
 
-        items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.ai"), true, true, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
+        items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.dev"), true, true, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
         items.push(entry("antseed", IntegrationSphere::Work, "Earn & Compute", "Antseed", "Peer-to-peer Colony inference marketplace for buying and selling compute.", Some("https://antseed.ai"), true, true, ALL_PLATFORMS, &["colony", "p2p", "seller", "compute"]));
         items.push(entry("taskmarket", IntegrationSphere::Work, "Markets & Bounties", "Taskmarket", "Claim, execute, and post verifiable USDC agent tasks via Daydreams.", Some("https://daydreams.systems"), true, true, ALL_PLATFORMS, &["daydreams", "bounties", "usdc", "agents"]));
         items.push(entry("poidh", IntegrationSphere::Work, "Markets & Bounties", "POIDH", "Pics or it didn't happen on-chain bounties with isolated chat drafting.", Some("https://poidh.xyz"), true, true, MACOS_ONLY, &["bounty", "bounties", "proof", "poidh"]));

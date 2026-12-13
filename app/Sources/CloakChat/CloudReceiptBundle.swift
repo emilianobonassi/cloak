@@ -32,6 +32,33 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
         }
     }
 
+    public struct PhalaSummary: Codable, Equatable, Sendable {
+        public let passedAt: Date
+        public let keysetDigest, appId, composeSha256, repoUrl, repoCommit: String
+        public let receiptId: String
+        public let servedAt: Date
+        public let keyId, requestSha256, responseSha256: String
+        public let upstreamHosts: [String]
+        public let tlsProtocol, tlsKeyExchange: String?
+
+        public init(from evidence: PhalaEvidence) {
+            passedAt = evidence.proof.passedAt
+            keysetDigest = evidence.proof.keysetDigest
+            appId = evidence.proof.appId
+            composeSha256 = evidence.proof.composeSha256
+            repoUrl = evidence.proof.repoUrl
+            repoCommit = evidence.proof.repoCommit
+            receiptId = evidence.receipt.id
+            servedAt = evidence.receipt.servedAt
+            keyId = evidence.receipt.keyId
+            requestSha256 = evidence.receipt.requestSha256
+            responseSha256 = evidence.receipt.responseSha256
+            upstreamHosts = evidence.receipt.upstream.map(\.host)
+            tlsProtocol = evidence.proof.tlsProtocol
+            tlsKeyExchange = evidence.proof.tlsKeyExchange
+        }
+    }
+
     public struct Entry: Codable, Equatable, Identifiable, Sendable {
         public var id: UUID { receiptID }
         public let receiptID: UUID; public let sentAt: Date
@@ -39,7 +66,7 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
         public let replacementCount: Int; public let replacedKinds: [String]; public let restoredPlaceholderCount: Int
         public let outgoingTextSHA256: String; public let priorTurnCount: Int
         public let spendingMethod, spendingDetail: String; public let degradedNotice: String?
-        public let nearSignature: SignatureSummary?; public let usage: CloudUsageReceipt?
+        public let nearSignature: SignatureSummary?; public let phala: PhalaSummary?; public let usage: CloudUsageReceipt?
 
         public init(from receipt: SentCloudReceipt) {
             receiptID = receipt.turnID; sentAt = receipt.sentAt; providerName = receipt.providerName
@@ -50,7 +77,10 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
             outgoingTextSHA256 = CloudReceiptBundleExporter.sha256Hex(receipt.outgoingText)
             priorTurnCount = receipt.includedContext.priorTurnCount
             spendingMethod = receipt.spending.method; spendingDetail = receipt.spending.detail
-            degradedNotice = receipt.degradedNotice; nearSignature = receipt.nearSignature.map(SignatureSummary.init(from:)); usage = receipt.usage
+            degradedNotice = receipt.degradedNotice
+            nearSignature = receipt.nearSignature.map(SignatureSummary.init(from:))
+            phala = receipt.phala.map(PhalaSummary.init(from:))
+            usage = receipt.usage
         }
     }
 

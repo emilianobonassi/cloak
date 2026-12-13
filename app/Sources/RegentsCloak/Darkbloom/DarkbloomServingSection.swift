@@ -9,7 +9,13 @@ struct DarkbloomServingSection: View {
     let mode: DarkbloomMode
     @Bindable var settings: AppSettings = .standard
     let onSelectMode: (DarkbloomMode.ServingMode) -> Void
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var showSendToPrivate = false
+    #endif
+
+    private var networkServingAllowed: Bool {
+        settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced
+    }
 
     private static let dashboard = URL(string: "https://console.darkbloom.dev/")!
     private static let networkBullets = [
@@ -36,11 +42,14 @@ struct DarkbloomServingSection: View {
                         InfoButton("About Serving Mode", hint: Self.networkBullets.joined(separator: " ")) { BulletNote("Darkbloom Serving Modes", bullets: Self.networkBullets) }
                     }
                     Spacer(minLength: 8)
-                    ServingModeControl(selection: mode.servingMode, canServeNetwork: mode.canAlsoServe && AppSettings.standard.securityProfile.allowsNetworkServing, disabled: mode.state == .stopping, onSelect: onSelectMode)
+                    ServingModeControl(selection: mode.servingMode, canServeNetwork: mode.canAlsoServe && networkServingAllowed, disabled: mode.state == .stopping, onSelect: onSelectMode)
                 }
                 Text(servingModeSubtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if !AppSettings.standard.securityProfile.allowsNetworkServing {
-                    Label("\(AppSettings.standard.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: AppSettings.standard.securityProfile.symbol)
+                if settings.offlineSessionEnforced {
+                    Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                } else if !settings.securityProfile.allowsNetworkServing {
+                    Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }.padding(.vertical, 2)
@@ -82,18 +91,18 @@ struct DarkbloomServingSection: View {
 
             if let snapshot = mode.snapshot {
                 if let link = mode.linking {
-                    LabeledContent("Sign-in Code") { Text(link.code).font(.title3.monospaced()).textSelection(.enabled) }
+                    LabeledContent("Sign-in Code") { Text(verbatim: link.code).font(.title3.monospaced()).textSelection(.enabled) }
                     HStack { Spacer(); Button("Continue in Browser") { mode.continueInBrowser() }.buttonStyle(.cloakProminent).controlSize(.small) }
                 }
                 LabeledContent("Earning As") {
                     if let identity = snapshot.account?.identity {
                         VStack(alignment: .trailing, spacing: 1) {
-                            Label(identity, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                            if let provider = snapshot.providerName, provider != identity { Text("Provider: \(provider)").font(.caption2.monospaced()).foregroundStyle(.secondary) }
+                            Label { Text(verbatim: identity) } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
+                            if let provider = snapshot.providerName, provider != identity { Text(verbatim: "Provider: \(provider)").font(.caption2.monospaced()).foregroundStyle(.secondary) }
                         }
                     } else if snapshot.linked {
                         VStack(alignment: .trailing, spacing: 1) {
-                            Label(snapshot.providerName ?? "Linked", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                            Label { Text(verbatim: snapshot.providerName ?? "Linked") } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
                             Text("Linked · email shows in the Darkbloom console").font(.caption2).foregroundStyle(.secondary)
                         }
                     } else if snapshot.operations.contains(where: { $0.state == "running" && ($0.action == "link" || $0.action == "account-signin") }) {
@@ -133,7 +142,7 @@ struct DarkbloomServingSection: View {
             } else if let err = mode.cloudEarningsError, mode.snapshot?.linked == true {
                 LabeledContent("Account Earnings") {
                     HStack(spacing: 8) {
-                        Text(err).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                        Text(verbatim: err).font(.caption).foregroundStyle(.orange).lineLimit(1)
                         Button("Sign In") { mode.signInAccount() }.controlSize(.small)
                     }
                 }
@@ -144,17 +153,25 @@ struct DarkbloomServingSection: View {
                     if mode.snapshot?.linked == true, mode.snapshot?.account?.signedIn == false, mode.linking == nil {
                         Button("Sign In") { mode.signInAccount() }.controlSize(.small).tip("Sign into your Darkbloom dashboard account to keep email and earnings synced.")
                     }
+                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                     Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small)
+                    #endif
                     Button { NSWorkspace.shared.open(Self.dashboard) } label: { Label("Dashboard & Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Earnings & Payouts")
+                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                     Text("Accrue to your linked console.darkbloom.dev account — 2-step deposit into Cloak Private Funds (Step 1: withdraw to fresh 0x staging address → Step 2: shield into PPv2 or RAILGUN over Tor).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    #else
+                    Text("Accrue to your linked console.darkbloom.dev account and are managed on the Darkbloom dashboard.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    #endif
                 }
             }
         }
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom) }
+        #endif
     }
 
     @ViewBuilder private var status: some View {
@@ -166,7 +183,7 @@ struct DarkbloomServingSection: View {
         case .noModel: StatusPill("No model", .attention)
         case .downloading(let p): StatusPill(p.map { "Downloading \($0.formatted(.percent.precision(.fractionLength(0))))" } ?? "Downloading", .working)
         case .failed(let f): DarkbloomFailureBadge(failure: f)
-        case .unsupported, .looking, .notSetUp, .needsUpdate, .installing, .notConnected, .connecting: StatusPill("Connecting", .working)
+        case .unsupported, .looking, .notSetUp, .needsUpdate, .notConnected, .connecting: StatusPill("Connecting", .working)
         }
     }
 
@@ -231,6 +248,8 @@ private struct ServingModeControl: View {
         .padding(3).background(Color.primary.opacity(0.06), in: Capsule())
         .overlay(Capsule().strokeBorder(containerStroke, lineWidth: 1))
         .animation(reduceMotion ? nil : Motion.quick, value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Serving Mode")
     }
 }
 #endif

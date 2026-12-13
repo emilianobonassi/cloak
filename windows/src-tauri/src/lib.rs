@@ -1439,8 +1439,12 @@ async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime:
     let _ = cloak_model_share::runtime::global_share_runtime()
         .sync_policy(&runtime.data_dir, updated.security_profile(), updated.offline_session_enforced)
         .await;
+    if !updated.security_profile().allows_cloud_integrations()
+        && let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>()
+    {
+        sb.on_profile_changed(false);
+    }
     if !updated.security_profile().allows_any_cloud() {
-        if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.on_profile_changed(false); }
         if let Some(c) = app.try_state::<Arc<Control>>() { c.force_local_only().await; return Ok(runtime.snapshot()); }
         let rt = Arc::clone(&runtime);
         let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_tor_daemon_internal(); let _ = rt.stop_zkapi_vm_internal(); }).await;
@@ -1548,6 +1552,11 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     if check_updates { tauri::async_runtime::spawn(look_for_update(app.clone())); }
     if patch.offline_session_enforced.is_some() {
         let cfg = runtime.door_state.config();
+        if cfg.offline_session_enforced
+            && let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>()
+        {
+            sb.on_profile_changed(false);
+        }
         let data_dir = runtime.data_dir.clone();
         tauri::async_runtime::spawn(async move {
             let _ = cloak_model_share::runtime::global_share_runtime()
@@ -2754,6 +2763,9 @@ rt_cmds! { async
     };
     verify_near_tee(model: Option<String>) -> NearAttestationResultDto, |rt| {
         let cfg = rt.door_state.config();
+        if cfg.offline_session_enforced {
+            return Err(AppError::SecurityProfileBlocked("NEAR hardware checks are disabled while Offline Session is enabled.".into()));
+        }
         if let Some(refusal) = cfg.security_profile().route_refusal(DoorRoute::Near) { return Err(AppError::SecurityProfileBlocked(refusal)); }
         let target = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && m != "cloak-local")
             .or_else(|| cfg.chat_models.get(&DoorRoute::Near).map(|m| m.trim().to_string()).filter(|m| !m.is_empty())).unwrap_or_else(|| DEFAULT_NEAR_MODEL.into());
@@ -2771,6 +2783,9 @@ rt_cmds! { async
     };
     verify_phala() -> PhalaCheckResultDto, |rt| {
         let cfg = rt.door_state.config();
+        if cfg.offline_session_enforced {
+            return Err(AppError::SecurityProfileBlocked("Phala hardware checks are disabled while Offline Session is enabled.".into()));
+        }
         if let Some(refusal) = cfg.security_profile().route_refusal(DoorRoute::Phala) { return Err(AppError::SecurityProfileBlocked(refusal)); }
         let failed = |summary: String| PhalaCheckResultDto { ok: false, summary, proof: None };
         let Some(via) = NearRoute::pick(cfg.firewall_snapshot.token_tor, rt.tor_manager.socks_addr()) else { return Ok(failed("Tor is stopped. Start Tor to check Phala through Tor, or turn off Tor for cloud providers.".into())); };

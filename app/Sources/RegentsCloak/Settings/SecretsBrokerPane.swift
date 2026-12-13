@@ -18,8 +18,19 @@ struct SecretsBrokerPane: View {
     @State private var hostReplace = false
     @State private var copiedSnippet = false
     @State private var showSockets = false
+    @State private var hostLabelDraft = ""
+    @FocusState private var hostLabelFocused: Bool
 
-    private var remoteAllowed: Bool { settings.securityProfile.allowsAnyCloud }
+    private var remoteAllowed: Bool {
+        settings.securityProfile.allowsCloudIntegrations && !settings.offlineSessionEnforced
+    }
+
+    private var remoteBlockedReason: String {
+        if settings.offlineSessionEnforced {
+            return "Disabled while Offline Session is enabled."
+        }
+        return "Requires \(SecurityProfile.privateCloud.title) in Settings → General."
+    }
 
     var body: some View {
         Form {
@@ -30,8 +41,20 @@ struct SecretsBrokerPane: View {
             approvalsSection
             auditSection
         }
-        .onAppear { service.refresh() }
-        .onReturn { service.refresh() }
+        .onAppear {
+            service.refresh()
+            hostLabelDraft = service.policy.hostLabel
+        }
+        .onReturn {
+            service.refresh()
+            if !hostLabelFocused { hostLabelDraft = service.policy.hostLabel }
+        }
+        .onChange(of: service.policy.hostLabel) { _, next in
+            if !hostLabelFocused { hostLabelDraft = next }
+        }
+        .onChange(of: hostLabelFocused) { _, focused in
+            if !focused { commitHostLabel() }
+        }
     }
 
     private var statusSection: some View {
@@ -86,10 +109,10 @@ struct SecretsBrokerPane: View {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.caption).foregroundStyle(.secondary) }
             }
             if let msg = service.statusMessage {
-                Text(msg).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: msg).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
             }
             if let err = service.errorMessage {
-                Text(err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
 
             DisclosureGroup("Local Socket Paths & Directory", isExpanded: $showSockets) {
@@ -144,28 +167,28 @@ struct SecretsBrokerPane: View {
                         Button("Start Tunnel") { service.startTunnel() }
                             .buttonStyle(.cloakProminent).controlSize(.small)
                             .disabled(!remoteAllowed || trimmedHost.isEmpty || hostInvalid || noPrereq)
-                            .tip(!remoteAllowed ? "Disabled in Local-only mode." : (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : (noPrereq ? "Install 1Password CLI or enable the 1Password SSH Agent first." : "Opens a hardened reverse SSH tunnel forwarding only secrets.sock and agent.sock.")))
+                            .tip(!remoteAllowed ? remoteBlockedReason : (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : (noPrereq ? "Install 1Password CLI or enable the 1Password SSH Agent first." : "Opens a hardened reverse SSH tunnel forwarding only secrets.sock and agent.sock.")))
                     }
                     Button("Install Remote CLI…") { service.installOnRemoteHost(service.remoteHost) }
                         .controlSize(.small)
                         .disabled(!remoteAllowed || service.busyMessage != nil || trimmedHost.isEmpty || hostInvalid)
-                        .tip(hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : "Installs op-remote, op symlink, and git-ssh-sign into ~/.local/bin on the remote host.")
+                        .tip(!remoteAllowed ? remoteBlockedReason : (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : "Installs op-remote, op symlink, and git-ssh-sign into ~/.local/bin on the remote host."))
                 }
                 if hostInvalid {
                     Text("SSH host alias cannot start with '-' or contain spaces.").font(.caption).foregroundStyle(.orange)
                 }
                 switch service.tunnelState {
                 case .running(let host, _):
-                    Text("SSH started for \(host). Cloak hasn’t verified the connection.").font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: "SSH started for \(host). Cloak hasn’t verified the connection.").font(.caption).foregroundStyle(.secondary)
                 case .retrying(let host, let detail):
-                    Text("\(host): \(detail)").font(.caption).foregroundStyle(.orange)
+                    Text(verbatim: "\(host): \(detail)").font(.caption).foregroundStyle(.orange)
                 case .error(let msg):
-                    Text(msg).font(.caption).foregroundStyle(.orange)
+                    Text(verbatim: msg).font(.caption).foregroundStyle(.orange)
                 case .connecting(let host):
-                    Text("Connecting hardened SSH tunnel to \(host)…").font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: "Connecting hardened SSH tunnel to \(host)…").font(.caption).foregroundStyle(.secondary)
                 case .stopped:
                     if !remoteAllowed {
-                        Text("Remote SSH tunnels pause in Local-only mode. Local agents on this Mac remain available.").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: "Remote SSH tunnels are paused. \(remoteBlockedReason) Local agents on this Mac remain available.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -175,10 +198,12 @@ struct SecretsBrokerPane: View {
     private var policySection: some View {
         Section {
             LabeledContent("Host label in prompts") {
-                TextField("Host label", text: Binding(
-                    get: { service.policy.hostLabel },
-                    set: { var p = service.policy; p.hostLabel = SecretsBroker.clean($0, limit: 40); if !p.hostLabel.isEmpty { service.savePolicy(p) } }
-                ), prompt: Text("devbox")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 180)
+                TextField("Host label", text: $hostLabelDraft, prompt: Text("devbox"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 180)
+                    .focused($hostLabelFocused)
+                    .onSubmit(commitHostLabel)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -192,7 +217,7 @@ struct SecretsBrokerPane: View {
                     TMFlowLayout(spacing: 6) {
                         ForEach(service.policy.allowedVaults, id: \.self) { vault in
                             HStack(spacing: 4) {
-                                Text(vault).font(.caption.monospaced())
+                                Text(verbatim: vault).font(.caption.monospaced())
                                 Button {
                                     var p = service.policy; p.allowedVaults.removeAll { $0 == vault }; service.savePolicy(p)
                                 } label: { Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary) }
@@ -222,7 +247,7 @@ struct SecretsBrokerPane: View {
                         let ks = service.policy.keySettings[keyName] ?? .init()
                         HStack(spacing: 8) {
                             Image(systemName: ks.gitSigningOnly ? "signature" : "key").font(.caption).foregroundStyle(.secondary)
-                            Text(keyName).font(.callout.monospaced()).lineLimit(1)
+                            Text(verbatim: keyName).font(.callout.monospaced()).lineLimit(1)
                             Spacer(minLength: 6)
                             Toggle("Git signing only", isOn: Binding(
                                 get: { ks.gitSigningOnly },
@@ -292,8 +317,8 @@ struct SecretsBrokerPane: View {
                 ForEach(service.knownHosts) { host in
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(host.alias).font(.callout.weight(.medium))
-                            Text("\(host.keyType) · \(host.fingerprint)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            Text(verbatim: host.alias).font(.callout.weight(.medium))
+                            Text(verbatim: "\(host.keyType) · \(host.fingerprint)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength: 6)
                         Button { service.removeKnownHost(alias: host.alias) } label: { Image(systemName: "trash").font(.caption).foregroundStyle(.secondary) }
@@ -327,10 +352,10 @@ struct SecretsBrokerPane: View {
                         HStack(alignment: .top, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text(a.hosts.joined(separator: ", ")).font(.callout.weight(.medium))
+                                    Text(verbatim: a.hosts.joined(separator: ", ")).font(.callout.weight(.medium))
                                     StatusPill("\((a.secondsLeft + 59) / 60) min left", .ready)
                                 }
-                                Text("ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)").font(.caption).foregroundStyle(.secondary)
+                                Text(verbatim: "ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)").font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 6)
                             Button("Revoke", role: .destructive) { service.revokeApproval(id: a.id) }.controlSize(.small)
@@ -350,8 +375,8 @@ struct SecretsBrokerPane: View {
                     HStack(spacing: 8) {
                         StatusPill(e.decision, auditTone(e.decision))
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(e.summary).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-                            Text("\(e.kind) · \(e.host) · \(e.ts)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                            Text(verbatim: e.summary).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                            Text(verbatim: "\(e.kind) · \(e.host) · \(e.ts)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                         }
                         Spacer(minLength: 0)
                     }
@@ -380,6 +405,16 @@ struct SecretsBrokerPane: View {
         if decision == "ended" { return .off }
         if decision.hasPrefix("blocked") { return .blocked }
         return .attention
+    }
+
+    private func commitHostLabel() {
+        let cleaned = SecretsBroker.clean(hostLabelDraft, limit: 40)
+        let nextLabel = cleaned.isEmpty ? "devbox" : cleaned
+        hostLabelDraft = nextLabel
+        guard nextLabel != service.policy.hostLabel else { return }
+        var p = service.policy
+        p.hostLabel = nextLabel
+        service.savePolicy(p)
     }
 
     private func addVault() {

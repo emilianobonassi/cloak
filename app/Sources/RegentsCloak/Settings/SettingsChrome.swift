@@ -246,13 +246,17 @@ enum SettingsSearchIndex {
                 keywords: tab.searchKeywords + ["work", tab.category.rawValue.lowercased()]
             )
         }
+        let cloudExtras: [SettingsSearchEntry] = [
+            .init(id: "cloud.dstack", title: "Dstack Hardware Enclaves", subtitle: "Verify NEAR AI and Phala Intel TDX gateway attestation and signed receipts", destination: .cloud(.phala), keywords: ["dstack", "tdx", "tee", "enclave", "attestation", "phala", "near", "hardware"]),
+            .init(id: "cloud.trace_commons", title: "Trace Commons (Local Export)", subtitle: "Opt-in local Letta Trajectory v1 JSON export for NEAR AI Gateway", destination: .cloud(.near), keywords: ["trace", "commons", "letta", "trajectory", "export", "near", "gateway"]),
+        ]
         let privateFunds: [SettingsSearchEntry] = [
             .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
             .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet", subtitle: "Private ERC-20 and ETH balances with local ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "0zk", "erc20", "private", "shield"]),
             .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds, keywords: ["zcash", "zec", "orchard", "shielded"]),
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
         ]
-        return cloud + work + privateFunds
+        return cloud + cloudExtras + work + privateFunds
     }()
 
     static let all: [SettingsSearchEntry] = settingsEntries + integrationEntries

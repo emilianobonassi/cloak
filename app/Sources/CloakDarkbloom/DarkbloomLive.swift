@@ -259,7 +259,11 @@ public struct DarkbloomControl: Sendable {
 
     public func state() async throws(DarkbloomError) -> DarkbloomSnapshot { try await send(request("state")) }
     public func cloud() async throws(DarkbloomError) -> DarkbloomCloudEarnings { try await send(request("cloud")) }
-    public func endpointKey() async throws(DarkbloomError) -> String? { struct Key: Decodable { let key: String }; let k: Key? = try await send(request("endpoint-key")); return k?.key }
+    public func endpointKey() async throws(DarkbloomError) -> String? {
+        struct Key: Decodable { let key: String? }
+        let k: Key = try await send(request("endpoint-key"))
+        return k.key
+    }
 
     public func act(_ action: DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation {
         var req = request("actions"); req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = action.body

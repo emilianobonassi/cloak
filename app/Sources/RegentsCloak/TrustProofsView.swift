@@ -389,11 +389,16 @@ struct TrustProofsSheet: View {
             ForEach(receipts.prefix(5)) { receipt in
                 let subtitle = receiptSubtitle(receipt)
                 let info = VStack(alignment: .leading, spacing: 2) {
-                    Text(receiptTitle(receipt)).font(.caption.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    Text(subtitle).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(subtitle)
+                    Text(verbatim: receiptTitle(receipt)).font(.caption.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: subtitle).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(subtitle)
                 }
                 let controls = HStack(spacing: 6) {
                     if let sig = receipt.nearSignature { StatusPill(sig.badgeLabel, sig.isVerified ? .ready : .attention).fixedSize() }
+                    if let phala = receipt.phala {
+                        StatusPill("Phala ACI · \(phala.proof.commit)", .ready)
+                            .fixedSize()
+                            .tip("Verified Phala gateway attestation (\(phala.proof.appId)) and signed receipt \(phala.receipt.id).")
+                    }
                     Button("Inspect") { inspectedReceipt = receipt }.controlSize(.mini).fixedSize()
                 }
                 ViewThatFits(in: .horizontal) {

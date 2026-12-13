@@ -50,7 +50,11 @@ impl SecretsBrokerManager {
     fn local_cli_installed(&self) -> bool { let b = self.local_bin_dir(); if cfg!(windows) { b.join("op-remote.cmd").is_file() && b.join("git-ssh-sign.cmd").is_file() } else { b.join("op-remote").is_file() && b.join("git-ssh-sign").is_file() } }
     fn auth_label(&self) -> &'static str {
         #[cfg(windows)] { "Windows Hello" }
-        #[cfg(target_os = "linux")] { if find_in_path("pkcheck").is_some() { "Linux Polkit" } else { "Unavailable" } }
+        #[cfg(target_os = "linux")] {
+            if find_in_path("pkcheck").is_none() { "Unavailable" }
+            else if Path::new("/usr/share/polkit-1/actions/sh.regents.cloak.policy").is_file() { "Linux Polkit" }
+            else { "Polkit policy missing" }
+        }
         #[cfg(not(any(windows, target_os = "linux")))] { "Owner Auth" }
     }
     pub fn snapshot(&self) -> Value {
@@ -81,8 +85,11 @@ impl SecretsBrokerManager {
         }
     }
     fn start_tunnel(&self, rt: &CloakRuntime) -> Result<(), AppError> {
-        if !rt.door_state.config().security_profile().allows_any_cloud() { return Err(AppError::SecurityProfileBlocked("Remote SSH tunnels are disabled in Local-only mode.".into())); }
-        let host = self.remote_host(); if host.is_empty() || host.starts_with('-') { return Err(AppError::InvalidInput("Enter a valid SSH host alias from ~/.ssh/config first.".into())); }
+        require_remote_allowed(&rt.door_state.config(), "Remote SSH tunnels")?;
+        let host = self.remote_host();
+        if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
+            return Err(AppError::InvalidInput("Enter a valid SSH host alias from ~/.ssh/config first.".into()));
+        }
         if !self.broker.is_running() { self.broker.start(&host).map_err(AppError::Runtime)?; self.link_local_compat(); }
         let (tx, rx) = watch::channel(TunnelStateDto { state: "connecting".into(), host: Some(host.clone()), id: None, detail: None });
         *self.tunnel.lock().map_err(|_| AppError::Runtime("Tunnel status unavailable.".into()))? = Some(rx);
@@ -95,7 +102,12 @@ impl SecretsBrokerManager {
                     cmd.kill_on_drop(true);
                     let output = tokio::select! { _ = tx.closed() => break, result = cmd.output() => result };
                     if tx.is_closed() { break; }
-                    if let Ok(o) = output && o.status.success() { let d = String::from_utf8_lossy(&o.stdout).trim().to_string(); if d.starts_with('/') { rdir = Some(d); } }
+                    if let Ok(o) = output && o.status.success() {
+                        let d = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if d.starts_with('/') && !d.contains(':') && !d.chars().any(char::is_whitespace) {
+                            rdir = Some(d);
+                        }
+                    }
                     if rdir.is_none() {
                         tx.send_replace(TunnelStateDto { state: "retrying".into(), host: Some(host.clone()), id: None, detail: Some(format!("Cannot reach {host}; retrying in {backoff}s")) });
                         tokio::select! { _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}, _ = tx.closed() => break }
@@ -127,8 +139,23 @@ impl SecretsBrokerManager {
         }); Ok(())
     }
 }
+fn require_remote_allowed(cfg: &cloak_core::CloakConfig, action: &str) -> Result<(), AppError> {
+    if cfg.offline_session_enforced {
+        return Err(AppError::SecurityProfileBlocked(format!("{action} is disabled while Offline Session is enabled.")));
+    }
+    if !cfg.security_profile().allows_cloud_integrations() {
+        return Err(AppError::SecurityProfileBlocked(format!("{action} requires Cloud allowed in Settings → General.")));
+    }
+    Ok(())
+}
+
 fn ssh_cmd(up: &str) -> tokio::process::Command { let mut c = tokio::process::Command::new(if cfg!(windows) { "ssh.exe" } else { "ssh" }); if !up.is_empty() && Path::new(up).exists() { c.env("SSH_AUTH_SOCK", up); } platform_io::configure_hidden_tokio(&mut c); c }
-#[cfg(target_os = "linux")] fn find_in_path(bin: &str) -> Option<PathBuf> { std::env::var("PATH").unwrap_or_default().split(':').map(|d| PathBuf::from(d).join(bin)).find(|p| p.is_file()) }
+#[cfg(target_os = "linux")] fn find_in_path(bin: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    ["/usr/bin", "/bin", "/usr/local/bin"].into_iter().map(|d| PathBuf::from(d).join(bin)).find(is_exec)
+        .or_else(|| std::env::var_os("PATH").into_iter().flat_map(|v| std::env::split_paths(&v).collect::<Vec<_>>()).map(|d| d.join(bin)).find(is_exec))
+}
 
 #[tauri::command]
 pub async fn secrets_broker_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, mgr: State<'_, Arc<SecretsBrokerManager>>) -> Result<Value, AppError> {
@@ -143,8 +170,11 @@ pub async fn secrets_broker_action(action: String, params: Value, app: AppHandle
         "revoke_approval" => { let _ = mgr.broker.revoke_approval(&sp("id")); }
         "install_local_cli" => msg = Some(mgr.install_local_cli()?),
         "install_remote_cli" => {
-            if !runtime.door_state.config().security_profile().allows_any_cloud() { return Err(AppError::SecurityProfileBlocked("Remote host install is disabled in Local-only mode.".into())); }
-            let host = sp("host"); if host.is_empty() || host.starts_with('-') { return Err(AppError::InvalidInput("Enter a valid SSH host alias from ~/.ssh/config.".into())); }
+            require_remote_allowed(&runtime.door_state.config(), "Remote host install")?;
+            let host = sp("host");
+            if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
+                return Err(AppError::InvalidInput("Enter a valid SSH host alias from ~/.ssh/config.".into()));
+            }
             mgr.set_remote_host(&host);
             let script = format!("set -eu\nmkdir -p \"$HOME/.local/bin\" \"$HOME/.op-broker\"\nchmod 700 \"$HOME/.op-broker\"\nprintf '%s' '{}' | base64 -d > \"$HOME/.local/bin/op-remote\"\nprintf '%s' '{}' | base64 -d > \"$HOME/.local/bin/git-ssh-sign\"\nchmod 755 \"$HOME/.local/bin/op-remote\" \"$HOME/.local/bin/git-ssh-sign\"\nif [ ! -e \"$HOME/.local/bin/op\" ] || [ -L \"$HOME/.local/bin/op\" ]; then ln -sfn op-remote \"$HOME/.local/bin/op\"; fi\necho \"Installed op-remote & git-ssh-sign in $HOME/.local/bin\"\n", B64.encode(OP_REMOTE_SCRIPT), B64.encode(GIT_SSH_SIGN_SCRIPT));
             let mut cmd = ssh_cmd(&mgr.broker.upstream_agent_path); cmd.args(SSH_SAFE_OPTS).arg(&host).arg(script);
@@ -156,22 +186,41 @@ pub async fn secrets_broker_action(action: String, params: Value, app: AppHandle
         "stop_tunnel" => mgr.stop_tunnel(),
         "add_known_host" => {
             let (alias, addr, port, replace) = (sp("alias"), sp("address"), sp("port"), params.get("replace").and_then(Value::as_bool).unwrap_or(false));
-            if !runtime.door_state.config().security_profile().allows_any_cloud() && addr != "127.0.0.1" && addr != "localhost" { return Err(AppError::SecurityProfileBlocked("Scanning remote SSH host keys is disabled in Local-only mode.".into())); }
-            if alias.is_empty() || !alias.bytes().enumerate().all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'.' | b'_' | b'-'))) || addr.is_empty() || addr.starts_with('-') { return Err(AppError::InvalidInput("Enter a valid host alias (letters/digits/._-) and address.".into())); }
+            if addr != "127.0.0.1" && addr != "localhost" {
+                require_remote_allowed(&runtime.door_state.config(), "Scanning remote SSH host keys")?;
+            }
+            if alias.is_empty() || !alias.bytes().enumerate().all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'.' | b'_' | b'-'))) || addr.is_empty() || addr.starts_with('-') || addr.chars().any(char::is_whitespace) {
+                return Err(AppError::InvalidInput("Enter a valid host alias (letters/digits/._-) and address.".into()));
+            }
+            let parsed_port = if port.is_empty() {
+                None
+            } else {
+                let p = port.parse::<u16>().ok().filter(|&p| p >= 1)
+                    .ok_or_else(|| AppError::InvalidInput("Enter a valid TCP port between 1 and 65535.".into()))?;
+                Some(p)
+            };
             if !replace && mgr.broker.list_known_hosts().iter().any(|h| h.all_names.contains(&alias)) { return Err(AppError::InvalidInput(format!("'{alias}' is already pinned. Delete it first or enable Replace."))); }
             let mut cmd = tokio::process::Command::new(if cfg!(windows) { "ssh-keyscan.exe" } else { "ssh-keyscan" });
-            cmd.args(["-t", "ed25519"]); if let Ok(p) = port.parse::<u16>() && p >= 1 { cmd.args(["-p", &p.to_string()]); } cmd.arg(&addr); platform_io::configure_hidden_tokio(&mut cmd);
+            cmd.args(["-t", "ed25519"]);
+            if let Some(p) = parsed_port { cmd.args(["-p", &p.to_string()]); }
+            cmd.arg(&addr); platform_io::configure_hidden_tokio(&mut cmd);
             let out = cmd.output().await.map_err(|e| AppError::Runtime(format!("Failed to run ssh-keyscan: {e}")))?;
             let Some((line, fp)) = String::from_utf8_lossy(&out.stdout).lines().find_map(|r| { let p: Vec<&str> = r.split_whitespace().collect(); if p.len() < 3 || p[0].starts_with('#') { return None; } Some((format!("{alias} {} {}", p[1], p[2..].join(" ")), secrets_broker::fingerprint(&B64.decode(p[2]).ok()?))) }) else { return Err(AppError::Runtime(format!("Could not fetch an ssh-ed25519 host key from {addr}."))); };
             mgr.broker.add_known_host_line(&alias, &line, replace).map_err(|e| AppError::Storage(e.to_string()))?; msg = Some(format!("Pinned {alias} ({fp}). Verify this fingerprint against the host."));
         }
         "remove_known_host" => mgr.broker.remove_known_host(&sp("alias")).map_err(|e| AppError::Storage(e.to_string()))?,
         "open_policy" | "open_audit" => {
-            let rh = mgr.remote_host(); let _ = mgr.broker.ensure_state_files(if rh.is_empty() { "devbox" } else { &rh });
+            let rh = mgr.remote_host();
+            mgr.broker.ensure_state_files(if rh.is_empty() { "devbox" } else { &rh }).map_err(|e| AppError::Storage(e.to_string()))?;
             let path = if action == "open_policy" { mgr.broker.policy_path() } else { mgr.broker.audit_path() };
             app.opener().open_path(path.to_string_lossy().into_owned(), None::<&str>).map_err(|e| AppError::Runtime(e.to_string()))?;
         }
         _ => return Err(AppError::InvalidInput(format!("Unknown secrets_broker_action: {action}"))),
     }
-    let mut snap = mgr.snapshot(); if let Some(m) = msg { snap["statusMessage"] = json!(m); } Ok(snap)
+    let mgr_snap = Arc::clone(&mgr);
+    let mut snap = tokio::task::spawn_blocking(move || mgr_snap.snapshot())
+        .await
+        .map_err(|e| AppError::Runtime(format!("secrets broker snapshot join error: {e}")))?;
+    if let Some(m) = msg { snap["statusMessage"] = json!(m); }
+    Ok(snap)
 }

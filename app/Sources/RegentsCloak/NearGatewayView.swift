@@ -174,7 +174,7 @@ struct NearGatewayTracesView: View {
     private var chatsSection: some View {
         SectionGroup("Chats") {
             if traces.isExportingAll {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ProgressView().controlSize(.mini)
                     if let p = traces.exportProgress {
                         Text("Exporting \(p.done.formatted()) / \(p.total.formatted())…")
@@ -182,6 +182,8 @@ struct NearGatewayTracesView: View {
                     } else {
                         Text("Exporting…").font(.caption).foregroundStyle(.secondary)
                     }
+                    Button("Cancel") { traces.cancelExportAll() }
+                        .controlSize(.small)
                 }.fixedSize()
             } else if !pendingExportChats.isEmpty, chat.settings.nearShareTraces {
                 Button("Export All (\(pendingExportChats.count.formatted()))") { traces.exportAll(pendingExportChats) }

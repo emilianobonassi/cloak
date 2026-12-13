@@ -44,10 +44,15 @@ struct DarkbloomView: View {
                         }
                     }
                     DarkbloomBrandHeader()
-                    if !settings.securityProfile.allowsNetworkServing && !mode.connected {
+                    if (!settings.securityProfile.allowsNetworkServing || settings.offlineSessionEnforced) && !mode.connected {
                         Section {
-                            Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
-                                .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            if settings.offlineSessionEnforced {
+                                Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
+                                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
+                                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                     if mode.connected {
@@ -142,12 +147,6 @@ private struct DarkbloomSetupSection: View {
                     HStack(spacing: 8) {
                         StatusPill("Update needed", .attention).tip("Darkbloom \(version) is installed; Cloak requires 0.10.16 or later.")
                         Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small)
-                    }
-                case .installing(let step):
-                    HStack(spacing: 8) {
-                        ProgressView(value: Double(step), total: 5).frame(width: 110)
-                            .accessibilityLabel(mode.installingUpdate ? "Updating" : "Installing").accessibilityValue("Step \(step) of 5")
-                        Text(step == 0 ? "Starting…" : "Step \(step)/5").font(.callout).foregroundStyle(.secondary).monospacedDigit()
                     }
                 case .notConnected:
                     HStack(spacing: 6) {
@@ -363,7 +362,9 @@ private struct DarkbloomQoSSection: View {
 }
 
 private struct DarkbloomNetworksSection: View {
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var showSendToPrivate = false
+    #endif
     var body: some View {
         Section("Networks") {
             ForEach(ServingNetworkDescriptor.catalog) { network in
@@ -373,16 +374,20 @@ private struct DarkbloomNetworksSection: View {
                         StatusPill(network.status.rawValue, network.status == .active ? .ready : .off)
                         Spacer(minLength: 0)
                         Text(network.settlement).font(.caption).foregroundStyle(.secondary)
+                        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         if network.depositsToPrivateFunds {
                             Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }
                                 .controlSize(.mini).tip("2-step deposit of \(network.name) earnings into Cloak Private Funds (Step 1: public staging transfer → Step 2: shield into pool over Tor).")
                         }
+                        #endif
                     }
                     Text(network.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.vertical, 2)
             }
         }
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom) }
+        #endif
     }
 }
 #endif
