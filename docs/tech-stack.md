@@ -1,5 +1,7 @@
 # Regents Cloak — Architecture & Tech Stack Reference
 
+**Mac 0.11.0 Beta · pending.** Taskmarket checks the selected ID, active network and brief before calling the workspace writer. File creation, copying a command and asking macOS to open a tool have separate outcomes.
+
 **Windows and Linux 0.11.0-beta.1 · pending.** Taskmarket opens a separate editable Local Chat draft. The conversation keeps its origin when a user reviews a cloud model and returns to Local.
 
 **Mac 0.10.10 (919).** Local Model Studio retains a pin’s settings on GGUF reimport only when the existing installation, location and files still match. A late evaluation cannot recreate a deleted pin.

@@ -266,12 +266,12 @@ extension Chat {
             question: question, localAnswerExcerpt: includeLocalAnswer ? pending.sourceTurn.answer : nil,
             sourceConversation: source, sourceTurn: pending.sourceTurn)
         guard !Self.isBlank(built.draft) else { return }
-        resetLocalAttachments()
+        // Select first so the source keeps its unsent files before changing modes.
+        conversations.insert(built.conversation, at: 0)
+        selection = built.conversation.id
         agentOn = false
         if targetMode == .token, let payProvider { settings.payProvider = payProvider }
         kind = targetMode
-        conversations.insert(built.conversation, at: 0)
-        selection = built.conversation.id
         draft = built.draft
         // Defer presenting the cloud review sheet until CloudContinuationSheet finishes dismissing
         // so AppKit never drops a same-tick sibling sheet swap.

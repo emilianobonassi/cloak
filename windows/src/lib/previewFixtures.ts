@@ -2,6 +2,7 @@
 // Unifies the general Break-UI dataset engine (`breakUiFixtures.ts`) with the rich Taskmarket v0.1 presets (`taskmarketBreakUiFixtures.ts`).
 import type * as T from "../types/cloak";
 import {
+  defined,
   getPreviewConfig,
   previewRpc as basePreviewRpc,
   setPreviewConfig,
@@ -20,12 +21,8 @@ export {
   type PreviewOs,
 } from "./breakUiFixtures";
 
-function taskmarketPreset({ dataset, os }: PreviewConfig) {
-  const bundle = buildTaskmarketFixtureBundle(dataset, os);
-  return { ...bundle, snapshot: structuredClone(bundle.snapshot) };
-}
-
-let tmBundle = taskmarketPreset(getPreviewConfig());
+const initial = getPreviewConfig();
+let tmBundle = buildTaskmarketFixtureBundle(initial.dataset, initial.os);
 
 export function setUnifiedPreviewConfig(patch: Partial<PreviewConfig> & { platform?: PreviewOs }): PreviewConfig {
   const current = getPreviewConfig();
@@ -35,7 +32,7 @@ export function setUnifiedPreviewConfig(patch: Partial<PreviewConfig> & { platfo
     dir: patch.dir ?? current.dir,
   };
   setPreviewConfig(next);
-  tmBundle = taskmarketPreset(next);
+  tmBundle = buildTaskmarketFixtureBundle(next.dataset, next.os);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("cloak-break-ui-preset-changed", {
       detail: { dataset: next.dataset === "huge" ? "1000" : next.dataset, platform: next.os, dir: next.dir },
@@ -43,9 +40,6 @@ export function setUnifiedPreviewConfig(patch: Partial<PreviewConfig> & { platfo
   }
   return next;
 }
-
-const defined = (o: Record<string, unknown>, skip?: Set<string>) =>
-  Object.fromEntries(Object.entries(o).filter(([k, v]) => v !== undefined && !skip?.has(k)));
 
 function handleTaskmarket(action: string, p: Record<string, unknown>, securityProfile: T.SecurityProfile, platform: PreviewOs): unknown {
   const tmSnap = tmBundle.snapshot;

@@ -55,7 +55,10 @@ struct Compose: View {
                 }.padding(.horizontal, 12).padding(.vertical, 6).glassEffect(.regular, in: .capsule).transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             if llama, (!chat.localAttachments.isEmpty || chat.attachingLocalFiles || chat.localAttachmentError != nil) { attachmentsSection }
-            if llama { localSkillAndGroundingBar(conversation: conversation) }
+            if conversation?.taskmarketTitle != nil {
+                Text("Taskmarket · Project notes, memory, skills and folder search are off for this chat.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if llama { localSkillAndGroundingBar(conversation: conversation) }
             voiceBanner
             if !llama, let cloudNotice = chat.cloudComposerNotice {
                 InlineNoticeBanner(cloudNotice, tone: .attention, symbol: "exclamationmark.shield.fill") { chat.cloudComposerNotice = nil }
@@ -204,17 +207,18 @@ struct Compose: View {
         let showModeControls = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id && chat.autoStarting?.conversation != $0.id } ?? false
         let showTokenTor = mode == .token && !agent, showCoverToggle = mode == .v || (mode == .token && (agent || chat.settings.tokenTor))
         let setupReq = ModeSetupRequirement.evaluate(chat: chat, mode: mode, agent: agent, conversation: conversation)
-        let showRow = (showModeControls && chat.kind.hasAgent) || showTokenTor || showCoverToggle || setupReq != nil || llama || near || neverReword
+        let showRow = (showModeControls && mode.hasAgent) || showTokenTor || showCoverToggle || setupReq != nil || llama || near || neverReword
             || (agent && chat.supervisor.phase == .running && (conversation.map(chat.startsFresh) == true || chat.runBlock(in: mode) != nil))
         if showRow {
             HStack(spacing: 8) {
-                if showModeControls && chat.kind.hasAgent {
+                if showModeControls && mode.hasAgent {
                     AgentPill(isOn: Binding(get: { chat.agentOn }, set: { chat.agentOn = $0; showAgentToast(enabled: $0) }))
                 }
                 if llama {
                     TMFlowLayout(spacing: 6) {
                         LocalComposeControls(
-                            activeCount: chat.settings.activeLocalContextSummary.count, supportsReasoningEffort: chat.localModelCapabilities.reasoningEffort,
+                            activeCount: conversation?.taskmarketTitle == nil ? chat.settings.activeLocalContextSummary.count : 0,
+                            supportsReasoningEffort: chat.localModelCapabilities.reasoningEffort,
                             effort: Binding(get: { chat.settings.localReasoningEffort }, set: { chat.settings.localReasoningEffort = $0 }),
                             onAttachFiles: { pickLocalFiles(for: chat) }, onOpenLocalAccess: showLocalAccessSettings)
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV

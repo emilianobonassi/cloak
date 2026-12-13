@@ -6,6 +6,17 @@ All notable changes to Cloak are documented in this file.
 
 - **LM Studio add-on.** The optional [add-on](lmstudio-plugin/README.md) routes text chats through Cloak Incognito on the same computer. Replies arrive in one piece. Only local stand-ins have been exercised.
 
+## v0.11.0 (Mac Beta, pending publication) — 2026-12-12
+
+This is a release candidate. The current [Mac download](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) is 0.10.10 (919).
+
+### Work
+
+- **Taskmarket in Local Chat.** Review the full brief and checks in a separate draft. Your earlier text and attachments stay in their own conversation while Cloak is open. Task chats leave out automatic project notes, memory, skills and folder search. Check the selected server before sending.
+- **Taskmarket.** Before creating a workspace, Cloak checks that the brief matches the task and active network and includes instructions. If the check fails, refresh the list or try the full link again.
+- **Taskmarket tools.** Copy Task JSON reports whether the clipboard changed. If the launch command was copied, run it in your chosen tool. A request to open an app does not confirm that work started.
+- **Taskmarket recovery.** Rollbacks and dismissed alerts keep their own result if refreshing the task list fails.
+
 ## v0.11.0-beta.1 (Windows and Linux, pending publication) — 2026-12-12
 
 This candidate is under review. The [Windows and Linux downloads](README.md#windows-11--linux) are still 0.10.7-beta.1.

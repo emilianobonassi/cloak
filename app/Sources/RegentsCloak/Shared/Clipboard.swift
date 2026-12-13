@@ -4,8 +4,9 @@ import AppKit
 enum Clipboard {
     /// Replaces whatever the pasteboard holds with `text`, so no older item
     /// of another type is pasted in its place.
-    static func copy(_ text: String) {
+    @discardableResult
+    static func copy(_ text: String) -> Bool {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        return NSPasteboard.general.setString(text, forType: .string)
     }
 }

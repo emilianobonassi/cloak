@@ -516,8 +516,7 @@ struct LocalModelStudioSection: View {
         statusText = nil
         do {
             let json = try CloakFFI.exportModelRecipeJSON(artifactID: art.artifactId, sourceDeviceLabel: MacHardwareProfile.current.summaryBadge, dataDir: dataDirPath)
-            NSPasteboard.general.clearContents()
-            let copied = NSPasteboard.general.setString(json, forType: .string)
+            let copied = Clipboard.copy(json)
             errorText = copied ? nil : "Couldn’t copy the recipe. Try Copy Recipe again before changing the pin."
             if copied { statusText = "Paste the recipe for \(art.displayName) into a private file. Check it before saving. It includes one profile and no model files." }
         } catch { errorText = "Couldn’t export the recipe. \(error.localizedDescription)" }

@@ -92,16 +92,35 @@ final class Chat {
     var selection: UUID? {
         didSet {
             guard selection != oldValue else { return }
+            pendingDraftReviewAfterContinuation = false
             Speed.untilDrawn("chat switch")
-            if let oldValue { keepDraft(in: oldValue, async: true); draft = ""; if quickBarOffer?.conversation == oldValue { quickBarOffer = nil } }
-            if let kept = selected?.draft { draft = Self.isBlank(draft) ? kept : kept + "\n\n" + draft }
+            if let oldValue {
+                if let previous = conversations.first(where: { $0.id == oldValue }),
+                   selected?.continuedFromLocalID != nil || selected?.taskmarketTitle != nil || previous.taskmarketTitle != nil,
+                   !localAttachments.isEmpty || (!previous.isLocalTask && previous.turns.isEmpty && !Self.isBlank(draft)) {
+                    suspendedDrafts[oldValue] = (kind(of: previous), agentOn, localAttachments)
+                }
+                keepDraft(in: oldValue, async: true)
+                draft = ""
+                if quickBarOffer?.conversation == oldValue { quickBarOffer = nil }
+            }
             voice.stopAll(); pendingProviderSwitch = nil; picks = DetailPicks()
-            resetLocalAttachments(); askDetails(); giveBack(); giveBackQuestion()
+            resetLocalAttachments()
+            if let selected, let saved = suspendedDrafts.removeValue(forKey: selected.id) {
+                if selected.turns.isEmpty && !selected.isLocalTask {
+                    kind = saved.mode
+                    agentOn = saved.agent
+                }
+                localAttachments = saved.files
+            }
+            if let kept = selected?.draft { draft = Self.isBlank(draft) ? kept : kept + "\n\n" + draft }
+            askDetails(); giveBack(); giveBackQuestion()
         }
     }
     var draft = "" { didSet { guard draft != oldValue else { return }; if Self.isBlank(draft) { picks = DetailPicks() }; askDetails() } }
 
     var localAttachments: [LocalAttachment] = []
+    var suspendedDrafts: [UUID: (mode: Kind, agent: Bool, files: [LocalAttachment])] = [:]
     var localAttachmentError: String?
     var attachingLocalFileCount = 0
     var attachingMediaFiles = false

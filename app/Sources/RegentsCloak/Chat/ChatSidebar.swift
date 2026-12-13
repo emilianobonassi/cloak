@@ -11,8 +11,8 @@ struct Sidebar: View {
 
     var body: some View {
         let selected = chat.conversations.first { $0.id == chat.selection }
-        let isNewChatActive = selected.map { $0.turns.isEmpty && $0.id != chat.rewording?.conversation && $0.id != chat.autoStarting?.conversation && $0.id != chat.waitingQuestion?.conversation } ?? true
-        let visible = chat.conversations.filter { !$0.turns.isEmpty || $0.id == chat.rewording?.conversation || $0.id == chat.autoStarting?.conversation || $0.id == chat.waitingQuestion?.conversation }
+        let isNewChatActive = selected.map { chat.isReusable($0) } ?? true
+        let visible = chat.conversations.filter { !chat.isReusable($0) }
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let shown = words.isEmpty ? visible : visible.filter { Self.holds($0, words) }
         let pins = chat.settings.pinnedChats, pinSet = Set(pins)
@@ -112,12 +112,15 @@ private struct SidebarConversationRow: View {
     @State private var hovering = false
 
     var body: some View {
-        let isEmpty = conversation.turns.isEmpty, agent = chat.isAgent(conversation), mode = chat.kind(of: conversation)
+        let isEmpty = conversation.turns.isEmpty && conversation.taskmarketTitle == nil
+        let agent = chat.isAgent(conversation), mode = chat.kind(of: conversation)
         let unsaved = chat.unsaved.contains(conversation.id), pinWord = pinned ? "Unpin" : "Pin"
         HStack(spacing: 6) {
             if isEmpty {
                 Image(systemName: "plus").imageScale(.small).foregroundStyle(.secondary).accessibilityHidden(true)
-                Text(agent ? "New task" : "New chat").fontWeight(.medium).lineLimit(1); Spacer(minLength: 0)
+                Text(chat.suspendedDrafts[conversation.id] != nil ? "Unsent draft" : (agent ? "New task" : "New chat"))
+                    .fontWeight(.medium).lineLimit(1)
+                Spacer(minLength: 0)
             } else {
                 Text(conversation.title).lineLimit(1); Spacer(minLength: 0)
                 if isPoppedOut {
