@@ -22,6 +22,9 @@ FORBIDDEN_FILENAME_EXACT = {
     "cloak-privacy-pools",
     "cloak-pq-frames",
     "cloak-lean-bench",
+    "cloak-aztec-helper",
+    "bb",
+    "bn254_g1.dat",
     "node",
     "bun",
     "deno",
@@ -41,6 +44,11 @@ FORBIDDEN_PATH_SUBSTRINGS = (
     "lean_interop",
     "lean-pcs",
     "lean_pcs",
+    "anon_funds_aztec",
+    "@aztec-labs",
+    "@aztec-foundation",
+    "barretenberg",
+    "aztec-pxe",
 )
 
 FORBIDDEN_EXTENSIONS = {
@@ -52,7 +60,7 @@ FORBIDDEN_EXTENSIONS = {
 }
 
 FORBIDDEN_DYLIB_RE = re.compile(
-    r"(libnode|libbun|rapidsnark|lean_vm|leansphincs|lean[-_]interop|lean[-_]pcs|pcs_claim)",
+    r"(libnode|libbun|rapidsnark|lean_vm|leansphincs|lean[-_]interop|lean[-_]pcs|pcs_claim|barretenberg)",
     re.IGNORECASE,
 )
 
