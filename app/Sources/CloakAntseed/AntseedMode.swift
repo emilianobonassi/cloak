@@ -307,7 +307,7 @@ public final class AntseedMode {
         sellerStatus = status
         if status?.health?.running == true { seller = child != nil ? .on : .outside }
         else if seller == .outside { seller = .off }
-        else if (seller == .on && status?.health?.running != true) || (seller == .starting && overdue(.seller)) {
+        else if (seller == .on && (status == nil || status?.health?.running == false)) || (seller == .starting && overdue(.seller)) {
             seller = .failed(AntseedFailure("Seller not responding", detail: "Stop the seller and check its log."))
         }
     }
