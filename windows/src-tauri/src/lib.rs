@@ -3547,7 +3547,7 @@ tauri_async_cmd!(toggle_command_wheel(app: AppHandle) -> Result<(), AppError> =>
 tauri_async_cmd!(open_chat_with_draft(app: AppHandle, text: String) -> Result<(), AppError> => { show_main_window(&app); emit_when_ready(&app, "main", EVENT_CHAT_COMPOSE, text); Ok(()) });
 tauri_async_cmd!(open_main_window(app: AppHandle, screen: String) -> Result<(), AppError> => match screen.as_str() {
     "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline"
-    | "cloud" | "zkapi" | "apps" | "activity" | "permissions" | "privateFunds" | "local-work" | "darkbloom" | "taskmarket"
+    | "cloud" | "zkapi" | "apps" | "activity" | "permissions" | "privateFunds" | "local-work" | "darkbloom" | "taskmarket" | "regents"
     | "general" | "settings" | "status" | "advanced" | "feedback" | "trust-proofs" | "tour" | "updates" => { open_screen(&app, &screen); Ok(()) }
     other => Err(AppError::InvalidInput(format!("No screen named {other}."))),
 });

@@ -731,7 +731,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
           const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
           if (antscanFreeOnly && !isFree) return false;
           if (!q) return true;
-          return [o.service, o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? "", o.peerId ?? ""].some((s) => s.toLowerCase().includes(q));
+          return [o.service ?? "", o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? "", o.peerId ?? ""].some((s) => s.toLowerCase().includes(q));
         }).slice(0, 60);
         const ageMins = antscan ? Math.max(0, Math.floor((antscanTick - antscan.fetchedAt) / 60_000)) : 0;
         const stale = Boolean(antscan && (antscanErr || ageMins >= 10));
@@ -743,7 +743,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
               {state.securityProfile !== "privateCloud" && <AlertBanner tone="warn" title="Cloud connections disabled" actions={<Btn primary sm onClick={onOpenGeneral}>Open Settings…</Btn>}><p>Switch Allowed connections to <strong>Cloud allowed</strong> to browse live Antscan offers.</p></AlertBanner>}
               {antscanErr && <AlertBanner tone="err" title="Couldn't refresh Antscan" actions={<Btn sm onClick={() => void loadAntscan()}>Retry</Btn>}><p>{antscanErr}</p></AlertBanner>}
               <div className="flex flex-wrap items-center gap-2">
-                <input type="search" value={antscanQuery} onChange={(e) => setAntscanQuery(e.target.value)} placeholder="Filter by model, provider, or seller…" aria-label="Filter Antscan offers" className="cloak-input min-w-[180px] flex-1" />
+                <input type="search" value={antscanQuery} onChange={(e) => setAntscanQuery(e.target.value)} placeholder="Filter by model, provider, seller, or peer ID…" aria-label="Filter Antscan offers" className="cloak-input min-w-[180px] flex-1" />
                 <label className="inline-flex items-center gap-1.5 text-[12px] cursor-pointer"><input type="checkbox" checked={antscanFreeOnly} onChange={(e) => setAntscanFreeOnly(e.target.checked)} />Free offers only</label>
                 <a href="https://antscan.co/api/marketplace?limit=5000" target="_blank" rel="noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11.5px]">antscan.co <ExternalLink aria-hidden="true" className="h-3 w-3" /></a>
               </div>
@@ -752,11 +752,11 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 : filtered.length === 0 ? <p className="text-[12px] text-sec">{antscan ? "No offers match your filter." : "Click Refresh to fetch live Antscan offers."}</p>
                 : <div className="divide-y divide-hairline max-h-[26rem] overflow-y-auto pr-1">{filtered.map((o) => {
                     const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
-                    const peerId = o.peerId?.trim() ?? "", service = o.service.trim();
+                    const peerId = o.peerId?.trim() ?? "", service = o.service?.trim() ?? "";
                     return (
                       <div key={o.id} className="space-y-1.5 py-2 text-[12px]">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-semibold">{o.serviceDisplayName || o.service}</p><p className="text-[11px] text-sec">{o.sellerName || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{o.maxConcurrency ? ` · Load ${o.currentLoad ?? 0}/${o.maxConcurrency}` : ""}</p></div>
+                          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-semibold">{o.serviceDisplayName || o.service || "Unknown service"}</p><p className="text-[11px] text-sec">{o.sellerName || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{o.maxConcurrency ? ` · Load ${o.currentLoad ?? 0}/${o.maxConcurrency}` : ""}</p></div>
                           <StatusPill tone={isFree ? "green" : "neutral"}>{isFree ? "Free" : `$${(o.inputUsdPerMillion ?? 0).toFixed(2)} / $${(o.outputUsdPerMillion ?? 0).toFixed(2)} per 1M`}</StatusPill>
                         </div>
                         {peerId && service ? (

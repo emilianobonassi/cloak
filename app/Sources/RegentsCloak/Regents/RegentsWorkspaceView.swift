@@ -68,6 +68,7 @@ struct RegentsWorkspaceView: View {
     @State private var prompt = ""
     @State private var choosingFile = false
     @State private var loading: Task<Void, Never>?
+    @State private var loadSeq = 0
     @State private var activeRequestID: String?
     @State private var problem: String?
     @FocusState private var focused: String?
@@ -309,7 +310,7 @@ struct RegentsWorkspaceView: View {
     }
 
     private func cancel() {
-        problem = nil; let cancelID = activeRequestID; activeRequestID = nil
+        problem = nil; loadSeq &+= 1; let cancelID = activeRequestID; activeRequestID = nil
         if let loading { loading.cancel(); self.loading = nil; if let cancelID { _ = try? RegentsWorkCall(settings, "cancel", cancelID, requestID: cancelID).run() } }
     }
     private func leave() { cancel(); session.pages["siwa"] = nil; session.detail["siwa"] = nil }
@@ -317,13 +318,15 @@ struct RegentsWorkspaceView: View {
 
     private func load(_ op: String, _ input: String, detail: Bool = false) {
         cancel()
-        let requestID = UUID().uuidString, call = RegentsWorkCall(settings, op, input, requestID: requestID), target = slug
+        loadSeq &+= 1
+        let seq = loadSeq, requestID = ["catalog", "identities", "defend"].contains(op) ? nil : UUID().uuidString
+        let call = RegentsWorkCall(settings, op, input, requestID: requestID), target = slug
         activeRequestID = requestID
         loading = Task {
-            defer { if activeRequestID == requestID { activeRequestID = nil; loading = nil } }
+            defer { if loadSeq == seq { activeRequestID = nil; loading = nil } }
             do {
                 let page = try await call.read()
-                guard !Task.isCancelled, activeRequestID == requestID, slug == target else { return }
+                guard !Task.isCancelled, loadSeq == seq, slug == target else { return }
                 if detail, let selected = session.detail[target] {
                     let first = page.items.first ?? selected.item
                     let body = page.items.isEmpty ? "No public activity yet." : page.items.map(\.note.text).joined(separator: "\n\n")
@@ -337,7 +340,7 @@ struct RegentsWorkspaceView: View {
                 }
                 AccessibilityNotification.Announcement("\(page.items.count) results").post()
             } catch {
-                if !Task.isCancelled, activeRequestID == requestID { problem = error.localizedDescription; AccessibilityNotification.Announcement(error.localizedDescription).post() }
+                if !Task.isCancelled, loadSeq == seq { problem = error.localizedDescription; AccessibilityNotification.Announcement(error.localizedDescription).post() }
             }
         }
     }

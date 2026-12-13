@@ -7,7 +7,7 @@ use crate::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
+use std::{collections::HashMap, path::Path, sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::oneshot;
 
 #[derive(Deserialize)]
@@ -22,7 +22,7 @@ pub struct Request {
 impl Request {
     pub fn cancel_if_cancel(&self) -> Option<Reply> {
         if self.op != Operation::Cancel { return None; }
-        let target = self.request_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&self.input);
+        let target = self.request_id.as_deref().and_then(valid_key).unwrap_or(&self.input);
         cancel_request(target);
         Some(reply(vec![]))
     }
@@ -115,37 +115,51 @@ pub fn valid_url(url: &str) -> bool {
     }
 }
 
-// Per-request cancellation map: Some((token, tx)) = active, None = early-cancelled tombstone.
-type CancelSlot = Option<(u64, oneshot::Sender<()>)>;
+enum CancelSlot { Active(u64, oneshot::Sender<()>), Tombstone(Instant) }
 static IN_FLIGHT: LazyLock<Mutex<HashMap<String, CancelSlot>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn valid_key(id: &str) -> Option<&str> { let k = id.trim(); (!k.is_empty() && k.len() <= 128).then_some(k) }
+fn prune_tombstones(g: &mut HashMap<String, CancelSlot>, now: Instant) {
+    g.retain(|_, v| !matches!(v, CancelSlot::Tombstone(ts) if now.saturating_duration_since(*ts) > Duration::from_secs(30)));
+}
 
 struct CancelGuard(String, u64);
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(g.get(&self.0), Some(Some((t, _))) if *t == self.1) { g.remove(&self.0); }
+        if matches!(g.get(&self.0), Some(CancelSlot::Active(t, _)) if *t == self.1) { g.remove(&self.0); }
     }
 }
 
 pub fn cancel_request(id: &str) {
-    let key = id.trim();
-    if key.is_empty() { return; }
+    let Some(key) = valid_key(id) else { return; };
     let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
     match g.remove(key) {
-        Some(Some((_, tx))) => { let _ = tx.send(()); }
-        _ => { if g.len() >= 64 { g.retain(|_, v| v.is_some()); } g.insert(key.to_owned(), None); }
+        Some(CancelSlot::Active(_, tx)) => { let _ = tx.send(()); }
+        _ => {
+            let now = Instant::now();
+            prune_tombstones(&mut g, now);
+            let tombstones: Vec<_> = g.iter().filter_map(|(k, v)| match v { CancelSlot::Tombstone(ts) => Some((k.clone(), *ts)), _ => None }).collect();
+            if let Some((k, _)) = tombstones.iter().min_by_key(|(_, ts)| *ts).filter(|_| tombstones.len() >= 64) { g.remove(k); }
+            g.insert(key.to_owned(), CancelSlot::Tombstone(now));
+        }
     }
 }
 
-fn register_request(request_id: Option<&str>) -> Option<(oneshot::Receiver<()>, CancelGuard)> {
+fn register_request(request_id: Option<&str>) -> Result<(oneshot::Receiver<()>, CancelGuard), &'static str> {
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let key = request_id.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or_else(|| format!("anon-{token}"));
+    let key = request_id.and_then(valid_key).map(ToOwned::to_owned).unwrap_or_else(|| format!("anon-{token}"));
     let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(g.get(&key), Some(None)) { g.remove(&key); return None; }
+    prune_tombstones(&mut g, Instant::now());
+    match g.get(&key) {
+        Some(CancelSlot::Tombstone(_)) => { g.remove(&key); return Err("Lookup canceled."); }
+        Some(CancelSlot::Active(_, _)) => return Err("Request already in progress."),
+        None => {}
+    }
     let (tx, rx) = oneshot::channel();
-    g.insert(key.clone(), Some((token, tx)));
-    Some((rx, CancelGuard(key, token)))
+    g.insert(key.clone(), CancelSlot::Active(token, tx));
+    Ok((rx, CancelGuard(key, token)))
 }
 
 pub async fn run(profile: SecurityProfile, offline: bool, via_tor: bool, tor_socks_proxy: Option<&str>, request: Request, data_dir: &Path) -> Result<Reply, String> {
@@ -159,7 +173,7 @@ pub async fn run(profile: SecurityProfile, offline: bool, via_tor: bool, tor_soc
         Identities => identities(data_dir)?,
         _ => {
             if offline || profile != SecurityProfile::PrivateCloud { return Err("Your current connection settings don’t allow public lookups.".into()); }
-            let Some((mut rx, _guard)) = register_request(request_id.as_deref()) else { return Err("Lookup canceled.".into()); };
+            let (mut rx, _guard) = register_request(request_id.as_deref())?;
             tokio::select! { biased; _ = &mut rx => return Err("Lookup canceled.".into()), result = fetch(op, input.trim(), via_tor, tor_socks_proxy) => result? }
         }
     };

@@ -26,6 +26,8 @@ const panel = "rounded-xl border border-hairline bg-card p-5 space-y-3";
 const listRow = "flex w-full items-center gap-3 text-start p-4 cursor-pointer hover:bg-hover rounded-lg";
 type Page = { list: RegentsReply; selected?: number; detail?: RegentsReply };
 type Draft = { title: string; body: string };
+let nextReqSeq = 0;
+const nextRequestId = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `regents-${Date.now()}-${++nextReqSeq}`);
 
 const companion = { unavailable: "Phone companion unavailable in this build.", paired: "Phone paired", unpaired: "No phone paired", idle: "Companion installed. Open phone setup to check pairing." };
 async function localStatus(op: string) {
@@ -75,8 +77,8 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   async function read(op: string, input = "", file?: File) {
     cancel();
     const id = ++request.current;
-    const reqId = `regents-${id}`;
-    activeReqId.current = !local && op !== "catalog" ? reqId : null;
+    const reqId = !local && op !== "catalog" ? nextRequestId() : undefined;
+    activeReqId.current = reqId ?? null;
     setBusy(op); setError("");
     try {
       if (file) {
