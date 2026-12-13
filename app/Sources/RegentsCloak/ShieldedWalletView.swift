@@ -49,7 +49,7 @@ struct ShieldedWalletView: View {
                     case .overview:
                         PrivateFundsOverviewView(onSelect: { rail = $0 })
                     case .tacit:
-                        TacitWorkspacePlaceholderView()
+                        TacitWorkspaceView()
                     #endif
                     }
                 }
@@ -86,12 +86,6 @@ private struct PrivateFundsOverviewView: View {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
-    }
-}
-
-private struct TacitWorkspacePlaceholderView: View {
-    var body: some View {
-        ContentUnavailableView("Tacit & STARFISH Preview", systemImage: "sparkles.rectangle.stack")
     }
 }
 #endif
