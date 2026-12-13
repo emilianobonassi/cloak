@@ -1,0 +1,903 @@
+//! Live Pirate Face (`pirateface.co` / `pirateface/pirateface_cli`) API client,
+//! Spotlight seeding campaigns, multi-quant lookup, `/api/files/by-sha256` reverse lookup,
+//! and verified-first Cloak contract translation.
+//!
+//! Security boundary: Pirate Face community listings do NOT carry OpenFace Ed25519 witness
+//! attestations. Cloak verifies every file's SHA-256 and `.torrent` infohash locally, labels
+//! provenance honestly (`CommunityCatalogSha256Verified` or `OpenFaceWitnessAttested` when
+//! cross-verified in Cloak's local OpenFace snapshot), enforces `disable_upload: true` during
+//! download, runs inside OS Seatbelt/Landlock confinement, and requires permissive SPDX + explicit
+//! consent before any seeding begins.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::Utc;
+use cloak_core::SecurityProfile;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::bencode::{parse_v1_torrent_bytes, validate_safe_relative_path};
+use crate::contracts::{
+    ArtifactContentV1, ArtifactFilePin, ArtifactSourcePin, DiscoveryPolicy, ModelTorrentCompatFile,
+    ModelTorrentCompatManifest, OriginPolicy, RedistributionRightsDecision, RedistributionScope,
+    RuntimeGroupSpec, TorrentPathMappingEntry, TransportBindingV1, TrustBadge,
+    is_permissive_spdx_for_seeding, validate_binding_against_torrent,
+};
+use crate::openface::{
+    MAX_OPENFACE_JSON_BYTES, MAX_OPENFACE_TORRENT_BYTES, OPENFACE_SCHEMA_VERSION,
+    OpenFaceAuditedItem, OpenFaceCatalogEntry, OpenFaceError, OpenFaceFileEntry, OpenFaceManifest,
+    OpenFaceSecurityAudit, OpenFaceVerifiedPackage, build_control_plane_client,
+    check_control_plane_policy, read_bounded_bytes, select_files_for_include_patterns,
+};
+use crate::snapshot::verified_repos_in_local_snapshot;
+
+pub const DEFAULT_PIRATEFACE_API: &str = "https://pirateface.co";
+pub const PIRATEFACE_DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.pirateface.co:6969/announce",
+    "http://tracker.pirateface.co:6969/announce",
+];
+
+/// Pirate Face `PACKING_SPEC.md` piece length formula: power of 2 in `256 KiB..256 MiB`,
+/// choosing the smallest size keeping the torrent at or below 2,000 pieces.
+pub fn canonical_pirateface_piece_length(total_bytes: u64) -> u64 {
+    const MIN_PIECE: u64 = 256 * 1024;
+    const MAX_PIECE: u64 = 256 * 1024 * 1024;
+    let mut piece = MIN_PIECE;
+    while piece < MAX_PIECE && total_bytes.div_ceil(piece) > 2_000 {
+        piece *= 2;
+    }
+    piece
+}
+
+pub fn validate_pirateface_api_url(raw: Option<&str>) -> Result<String, OpenFaceError> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_PIRATEFACE_API);
+    let parsed = Url::parse(trimmed).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
+    let host = parsed.host_str().ok_or_else(|| OpenFaceError::InvalidMirror("missing host".into()))?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => return Err(OpenFaceError::InvalidMirror(format!("Pirate Face API must use https:// (got '{other}://')"))),
+    }
+    if parsed.username() != "" || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OpenFaceError::InvalidMirror("Use the Pirate Face base URL without credentials, query, or fragment.".into()));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawHomeResponse {
+    #[serde(default)] spotlights: Vec<RawSpotlight>,
+    #[serde(default)] needs_seeders: Vec<RawNeedsSeeder>,
+    #[serde(default)] makers: Vec<RawMaker>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSpotlight {
+    repo_id: String,
+    #[serde(default)] infohash: String,
+    #[serde(default)] magnet: String,
+    #[serde(default)] license: Option<String>,
+    #[serde(default)] seeders: u64,
+    #[serde(default)] size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNeedsSeeder {
+    repo_id: String,
+    #[serde(default)] count: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMaker {
+    id: String,
+    #[serde(default)] author: String,
+    #[serde(default)] name: String,
+    #[serde(default)] license: Option<String>,
+    #[serde(default)] param_label: String,
+    #[serde(default)] size_bytes: u64,
+    #[serde(default)] size_label: String,
+    #[serde(default)] format: String,
+    #[serde(default)] revision: String,
+    #[serde(default)] seed: u64,
+    #[serde(default)] leech: u64,
+    #[serde(default)] tracker_seeders: u64,
+    #[serde(default)] dht_seeders: u64,
+    #[serde(default)] hf_backed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceSpotlight {
+    pub repo_id: String,
+    pub infohash: String,
+    pub magnet: String,
+    pub license: Option<String>,
+    pub seeders: u64,
+    pub target_seeders: u64,
+    pub progress_pct: u8,
+    pub size_bytes: u64,
+    pub seeding_eligible: bool,
+    pub openface_witness_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceNeedsSeeder {
+    pub repo_id: String,
+    pub request_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceMakerModel {
+    pub repo_id: String,
+    pub author: String,
+    pub name: String,
+    pub license: Option<String>,
+    pub param_label: String,
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub format: String,
+    pub revision: String,
+    pub seeders: u64,
+    pub leechers: u64,
+    pub tracker_seeders: u64,
+    pub dht_seeders: u64,
+    pub hf_backed: bool,
+    pub openface_witness_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceHomeResponse {
+    pub api_base: String,
+    pub via_tor: bool,
+    pub spotlights: Vec<PirateFaceSpotlight>,
+    pub needs_seeders: Vec<PirateFaceNeedsSeeder>,
+    pub makers: Vec<PirateFaceMakerModel>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceFileRef {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawQuantEntry {
+    quant: String,
+    #[serde(default)] revision: String,
+    #[serde(default)] files: Vec<PirateFaceFileRef>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTorrentLookup {
+    repo_id: String,
+    revision: String,
+    #[serde(default)] source: String,
+    #[serde(default)] status: String,
+    #[serde(default)] license: Option<String>,
+    #[serde(default)] seeders: u64,
+    #[serde(default)] leechers: u64,
+    #[serde(default)] files: Vec<PirateFaceFileRef>,
+    #[serde(default)] hf: bool,
+    #[serde(default)] quant: Option<String>,
+    #[serde(default)] quants: Vec<RawQuantEntry>,
+    #[serde(default)] infohash: String,
+    #[serde(default)] magnet: String,
+    #[serde(default)] torrent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceQuantSummary {
+    pub quant_id: String,
+    pub label: String,
+    pub revision: String,
+    pub file_count: usize,
+    pub weight_files: Vec<String>,
+    pub pickle_warning_files: Vec<String>,
+    pub has_python_code: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceRepoLookup {
+    pub api_base: String,
+    pub repo_id: String,
+    pub revision: String,
+    pub source: String,
+    pub status: String,
+    pub license: Option<String>,
+    pub seeders: u64,
+    pub leechers: u64,
+    pub infohash: String,
+    pub magnet: String,
+    pub torrent_url: Option<String>,
+    pub hf_backed: bool,
+    pub active_quant: Option<String>,
+    pub files: Vec<PirateFaceFileRef>,
+    pub quants: Vec<PirateFaceQuantSummary>,
+    pub pickle_warning_files: Vec<String>,
+    pub has_python_code: bool,
+    pub python_warning_files: Vec<String>,
+    pub seeding_eligible: bool,
+    pub openface_witness_verified: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PirateFaceSha256Hit {
+    pub sha256: String,
+    pub repo_id: String,
+    pub path: String,
+    #[serde(default)] pub revision: Option<String>,
+    #[serde(default)] pub infohash: Option<String>,
+}
+
+fn spotlight_target(seeders: u64) -> (u64, u8) {
+    let target = if seeders < 100 {
+        100
+    } else if seeders < 1_000 {
+        1_000
+    } else {
+        10_000
+    };
+    let pct = ((seeders.saturating_mul(100)) / target).min(100) as u8;
+    (target, pct)
+}
+
+fn is_quant_token(seg: &str) -> bool {
+    let u = seg.to_ascii_uppercase();
+    let b = u.as_bytes();
+    (b.len() >= 2 && b[0] == b'Q' && b[1].is_ascii_digit())
+        || (b.len() >= 3 && u.starts_with("IQ") && b[2].is_ascii_digit())
+        || matches!(u.as_str(), "F16" | "F32" | "BF16" | "FP16" | "FP8")
+        || u.starts_with("MXFP")
+        || u.starts_with("NVFP")
+}
+
+/// Extracts concise quant tags (e.g. `Q4_K_M`, `Q8_0`, `IQ4_XS`) from a file list for UI display.
+pub fn summarize_quant_label(files: &[PirateFaceFileRef]) -> String {
+    let mut tags = BTreeSet::new();
+    for f in files {
+        let lower = f.path.to_ascii_lowercase();
+        if lower.ends_with(".gguf") && !lower.starts_with("mmproj") && !lower.contains("imatrix") {
+            let stem = f.path.rsplit('/').next().unwrap_or(&f.path);
+            let stem = stem
+                .strip_suffix(".gguf")
+                .or_else(|| stem.strip_suffix(".GGUF"))
+                .unwrap_or(stem);
+            let matched = stem
+                .rsplit('-')
+                .find(|seg| is_quant_token(seg))
+                .or_else(|| {
+                    stem.match_indices('_')
+                        .map(|(i, _)| &stem[i + 1..])
+                        .find(|tail| is_quant_token(tail))
+                });
+            if let Some(tag) = matched {
+                tags.insert(tag.to_ascii_uppercase());
+            } else {
+                tags.insert("GGUF".into());
+            }
+        } else if lower.ends_with(".safetensors") {
+            tags.insert("safetensors".into());
+        }
+    }
+    if tags.is_empty() {
+        format!("{} files", files.len())
+    } else {
+        tags.into_iter().take(4).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Fetches live Pirate Face Spotlight seeding campaigns, `needsSeeders` queue, and featured makers.
+pub async fn fetch_pirateface_home(
+    data_dir: Option<&Path>,
+    api_base: Option<&str>,
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+) -> Result<PirateFaceHomeResponse, OpenFaceError> {
+    check_control_plane_policy(profile, offline_session_enforced, via_tor, "Pirate Face Spotlight feed")?;
+    let base = validate_pirateface_api_url(api_base)?;
+    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(if via_tor { 40 } else { 20 }))?;
+    let resp = client
+        .get(format!("{base}/api/home"))
+        .send()
+        .await
+        .map_err(|e| OpenFaceError::Network(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(OpenFaceError::Network(format!("Pirate Face /api/home returned HTTP {}", resp.status())));
+    }
+    let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
+    let raw: RawHomeResponse = serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
+    let openface_verified = data_dir.map(verified_repos_in_local_snapshot).unwrap_or_default();
+
+    let spotlights = raw
+        .spotlights
+        .into_iter()
+        .map(|s| {
+            let (target_seeders, progress_pct) = spotlight_target(s.seeders);
+            let lic = s.license.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
+            let seeding_eligible = lic.as_deref().is_some_and(is_permissive_spdx_for_seeding);
+            let openface_witness_verified = openface_verified.contains(&s.repo_id.to_ascii_lowercase());
+            PirateFaceSpotlight {
+                repo_id: s.repo_id,
+                infohash: s.infohash,
+                magnet: s.magnet,
+                license: lic,
+                seeders: s.seeders,
+                target_seeders,
+                progress_pct,
+                size_bytes: s.size_bytes,
+                seeding_eligible,
+                openface_witness_verified,
+            }
+        })
+        .collect();
+
+    let needs_seeders = raw
+        .needs_seeders
+        .into_iter()
+        .map(|n| PirateFaceNeedsSeeder {
+            repo_id: n.repo_id,
+            request_count: n.count,
+        })
+        .collect();
+
+    let makers = raw
+        .makers
+        .into_iter()
+        .map(|m| {
+            let openface_witness_verified = openface_verified.contains(&m.id.to_ascii_lowercase());
+            PirateFaceMakerModel {
+                repo_id: m.id,
+                author: m.author,
+                name: m.name,
+                license: m.license.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned),
+                param_label: m.param_label,
+                size_bytes: m.size_bytes,
+                size_label: m.size_label,
+                format: m.format,
+                revision: m.revision,
+                seeders: m.seed,
+                leechers: m.leech,
+                tracker_seeders: m.tracker_seeders,
+                dht_seeders: m.dht_seeders,
+                hf_backed: m.hf_backed,
+                openface_witness_verified,
+            }
+        })
+        .collect();
+
+    Ok(PirateFaceHomeResponse {
+        api_base: base,
+        via_tor,
+        spotlights,
+        needs_seeders,
+        makers,
+        note: "Live Pirate Face Spotlight & rescue campaigns. Cloak verifies every SHA-256 inside OS confinement with uploads disabled during download.".into(),
+    })
+}
+
+/// Inspects a Pirate Face repository (`GET /api/torrents?repo=...[&quant=...]`) including its
+/// multi-quant options, file SHA-256 inventory, and pickle/Python security audit.
+#[allow(clippy::too_many_arguments)]
+pub async fn lookup_pirateface_repo(
+    data_dir: Option<&Path>,
+    api_base: Option<&str>,
+    repo_id: &str,
+    quant: Option<&str>,
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+) -> Result<PirateFaceRepoLookup, OpenFaceError> {
+    check_control_plane_policy(profile, offline_session_enforced, via_tor, "Pirate Face repo lookup")?;
+    let base = validate_pirateface_api_url(api_base)?;
+    let repo = repo_id.trim();
+    if repo.is_empty() || !repo.contains('/') || repo.contains("..") {
+        return Err(OpenFaceError::InvalidPayload("Provide a valid Hugging Face repo ID (org/model).".into()));
+    }
+    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(if via_tor { 40 } else { 20 }))?;
+    let mut url = Url::parse(&format!("{base}/api/torrents")).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("repo", repo);
+        if let Some(q) = quant.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("quant", q);
+        }
+    }
+    let resp = client.get(url).send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(OpenFaceError::CatalogChanged);
+    }
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(OpenFaceError::PolicyDenied(
+            "This Pirate Face model requires accepting its license terms before access.".into(),
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(OpenFaceError::Network(format!("Pirate Face lookup returned HTTP {}", resp.status())));
+    }
+    let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
+    let raw: RawTorrentLookup = serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
+    let audit = OpenFaceSecurityAudit::for_local_paths(raw.files.iter().map(|f| f.path.as_str()));
+    let openface_verified = data_dir
+        .map(verified_repos_in_local_snapshot)
+        .is_some_and(|set| set.contains(&raw.repo_id.to_ascii_lowercase()));
+
+    let quants = raw
+        .quants
+        .iter()
+        .map(|q| {
+            let qa = OpenFaceSecurityAudit::for_local_paths(q.files.iter().map(|f| f.path.as_str()));
+            let weight_files: Vec<String> = q
+                .files
+                .iter()
+                .filter(|f| {
+                    let l = f.path.to_ascii_lowercase();
+                    (l.ends_with(".gguf") && !l.starts_with("mmproj")) || l.ends_with(".safetensors")
+                })
+                .map(|f| f.path.clone())
+                .collect();
+            PirateFaceQuantSummary {
+                quant_id: q.quant.clone(),
+                label: summarize_quant_label(&q.files),
+                revision: q.revision.clone(),
+                file_count: q.files.len(),
+                weight_files,
+                pickle_warning_files: qa.pickle_files,
+                has_python_code: qa.has_python_code,
+            }
+        })
+        .collect();
+
+    let torrent_url = raw.torrent.as_deref().and_then(|rel| {
+        if rel.starts_with('/') { Some(format!("{base}{rel}")) } else { None }
+    });
+    let license = raw.license.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
+    let seeding_eligible = license.as_deref().is_some_and(is_permissive_spdx_for_seeding);
+
+    Ok(PirateFaceRepoLookup {
+        api_base: base,
+        repo_id: raw.repo_id,
+        revision: raw.revision,
+        source: raw.source,
+        status: raw.status,
+        license,
+        seeders: raw.seeders,
+        leechers: raw.leechers,
+        infohash: raw.infohash,
+        magnet: raw.magnet,
+        torrent_url,
+        hf_backed: raw.hf,
+        active_quant: raw.quant,
+        files: raw.files,
+        quants,
+        pickle_warning_files: audit.pickle_files,
+        has_python_code: audit.has_python_code,
+        python_warning_files: audit.python_files,
+        seeding_eligible,
+        openface_witness_verified: openface_verified,
+        note: if openface_verified {
+            "Listed on Pirate Face and cross-verified in local OpenFace Ed25519 witness snapshot.".into()
+        } else {
+            "Pirate Face community listing (SHA-256 verified against .torrent; no Ed25519 witness signature).".into()
+        },
+    })
+}
+
+/// Batched reverse SHA-256 lookup (`POST /api/files/by-sha256`, <= 100 digests per call).
+pub async fn lookup_pirateface_by_sha256(
+    api_base: Option<&str>,
+    hashes: &[String],
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+) -> Result<Vec<PirateFaceSha256Hit>, OpenFaceError> {
+    check_control_plane_policy(profile, offline_session_enforced, via_tor, "Pirate Face SHA-256 provenance lookup")?;
+    let base = validate_pirateface_api_url(api_base)?;
+    let mut normalized: Vec<String> = hashes
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    if normalized.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(30))?;
+    let mut hits = Vec::new();
+    for chunk in normalized.chunks(100) {
+        let resp = client
+            .post(format!("{base}/api/files/by-sha256"))
+            .json(&serde_json::json!({ "hashes": chunk }))
+            .send()
+            .await
+            .map_err(|e| OpenFaceError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(OpenFaceError::Network(format!("Pirate Face /api/files/by-sha256 returned HTTP {}", resp.status())));
+        }
+        let body = read_bounded_bytes(resp, MAX_OPENFACE_JSON_BYTES).await?;
+        let map: BTreeMap<String, Vec<serde_json::Value>> =
+            serde_json::from_slice(&body).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
+        for digest in chunk {
+            if let Some(rows) = map.get(digest) {
+                for row in rows {
+                    if let (Some(repo_id), Some(path)) = (
+                        row.get("repoId").and_then(|v| v.as_str()),
+                        row.get("path").and_then(|v| v.as_str()),
+                    ) {
+                        hits.push(PirateFaceSha256Hit {
+                            sha256: digest.clone(),
+                            repo_id: repo_id.to_string(),
+                            path: path.to_string(),
+                            revision: row.get("revision").and_then(|v| v.as_str()).map(str::to_owned),
+                            infohash: row.get("infohash").and_then(|v| v.as_str()).map(str::to_owned),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Downloads a Pirate Face repo lookup + its canonical BEP-52 `.torrent`, verifies exact infohash
+/// and per-file SHA-256 parity, applies optional selective quant `--include` patterns, and builds
+/// an `OpenFaceVerifiedPackage` ready for Cloak's crash-safe coordinator & confined worker.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_pirateface_verified_package(
+    data_dir: Option<&Path>,
+    api_base: Option<&str>,
+    repo_id: &str,
+    quant: Option<&str>,
+    include_patterns: &[String],
+    license_hint: Option<&str>,
+    tor_socks_proxy: Option<&str>,
+    via_tor: bool,
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+) -> Result<(OpenFaceVerifiedPackage, bool), OpenFaceError> {
+    let lookup = lookup_pirateface_repo(
+        data_dir,
+        api_base,
+        repo_id,
+        quant,
+        tor_socks_proxy,
+        via_tor,
+        profile,
+        offline_session_enforced,
+    )
+    .await?;
+    let torrent_url = lookup
+        .torrent_url
+        .as_deref()
+        .ok_or_else(|| OpenFaceError::InvalidPayload("Pirate Face listing has no .torrent file available.".into()))?;
+    let client = build_control_plane_client(tor_socks_proxy, via_tor, Duration::from_secs(if via_tor { 45 } else { 30 }))?;
+    let resp = client
+        .get(torrent_url)
+        .send()
+        .await
+        .map_err(|e| OpenFaceError::Network(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(OpenFaceError::Network(format!("Pirate Face .torrent download returned HTTP {}", resp.status())));
+    }
+    let torrent_bytes = read_bounded_bytes(resp, MAX_OPENFACE_TORRENT_BYTES).await?;
+    let effective_license = lookup
+        .license
+        .as_deref()
+        .or(license_hint)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pkg = build_pirateface_verified_package_from_parts(
+        &lookup,
+        torrent_bytes,
+        include_patterns,
+        effective_license,
+    )?;
+    Ok((pkg, lookup.hf_backed))
+}
+
+pub fn build_pirateface_verified_package_from_parts(
+    lookup: &PirateFaceRepoLookup,
+    torrent_bytes: Vec<u8>,
+    include_patterns: &[String],
+    license_spdx: Option<&str>,
+) -> Result<OpenFaceVerifiedPackage, OpenFaceError> {
+    let parsed = parse_v1_torrent_bytes(&torrent_bytes)
+        .map_err(|e| OpenFaceError::VerificationFailed(format!("invalid Pirate Face .torrent: {e}")))?;
+    if !lookup.infohash.is_empty() && !parsed.infohash_v1.eq_ignore_ascii_case(&lookup.infohash) {
+        return Err(OpenFaceError::VerificationFailed(format!(
+            "Pirate Face torrent infohash_v1 {} != API {}",
+            parsed.infohash_v1, lookup.infohash
+        )));
+    }
+    if lookup.revision.len() != 40 || !lookup.revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OpenFaceError::VerificationFailed("Pirate Face listing lacks a full 40-hex commit revision.".into()));
+    }
+
+    let sha_map: BTreeMap<&str, &str> = lookup
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_str()))
+        .collect();
+    let real_files = parsed.real_files();
+    if real_files.is_empty() {
+        return Err(OpenFaceError::VerificationFailed("Pirate Face .torrent has zero real files.".into()));
+    }
+    let mut manifest_files = Vec::with_capacity(real_files.len());
+    for tf in &real_files {
+        validate_safe_relative_path(&tf.relative_path)
+            .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+        let sha = sha_map.get(tf.relative_path.as_str()).copied().ok_or_else(|| {
+            OpenFaceError::VerificationFailed(format!(
+                "torrent file '{}' missing SHA-256 in Pirate Face API listing",
+                tf.relative_path
+            ))
+        })?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(OpenFaceError::VerificationFailed(format!(
+                "invalid SHA-256 for '{}'",
+                tf.relative_path
+            )));
+        }
+        manifest_files.push(OpenFaceFileEntry {
+            path: tf.relative_path.clone(),
+            size_bytes: tf.length,
+            sha256: sha.to_ascii_lowercase(),
+            pieces_root: String::new(),
+            format: Path::new(&tf.relative_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+        });
+    }
+
+    let all_paths: Vec<String> = real_files.iter().map(|tf| tf.relative_path.clone()).collect();
+    let selected_paths = select_files_for_include_patterns(&all_paths, include_patterns)?;
+    let is_partial = selected_paths.len() < real_files.len();
+
+    let mut art_files = Vec::with_capacity(selected_paths.len());
+    let mut mappings = Vec::with_capacity(selected_paths.len());
+    let mut compat_files = Vec::with_capacity(selected_paths.len());
+    let mut required_paths = Vec::new();
+    let mut notice_paths = Vec::new();
+    let mut selected_indices = Vec::new();
+
+    for (raw_idx, tf) in parsed.files.iter().enumerate() {
+        if tf.is_padding || !selected_paths.contains(&tf.relative_path) {
+            continue;
+        }
+        selected_indices.push(raw_idx);
+        let sha = sha_map[tf.relative_path.as_str()].to_ascii_lowercase();
+        let lower = tf.relative_path.to_ascii_lowercase();
+        let is_notice = lower == "license" || lower.starts_with("license.") || lower == "notice" || lower == "readme.md";
+        if is_notice {
+            notice_paths.push(tf.relative_path.clone());
+        }
+        let role = if lower.ends_with(".gguf") || lower.ends_with(".safetensors") || lower.ends_with(".onnx") {
+            "weights"
+        } else if is_notice {
+            "notice"
+        } else {
+            "config"
+        };
+        required_paths.push(tf.relative_path.clone());
+        art_files.push(ArtifactFilePin {
+            path: tf.relative_path.clone(),
+            size_decimal: tf.length.to_string(),
+            sha256: sha.clone(),
+            role: role.into(),
+        });
+        mappings.push(TorrentPathMappingEntry {
+            torrent_path: tf.relative_path.clone(),
+            artifact_path: tf.relative_path.clone(),
+            length_decimal: tf.length.to_string(),
+        });
+        compat_files.push(ModelTorrentCompatFile {
+            path: tf.relative_path.clone(),
+            size: tf.length,
+            sha256: sha,
+        });
+    }
+    if notice_paths.is_empty() && let Some(first) = required_paths.first() {
+        notice_paths.push(first.clone());
+    }
+
+    let group_id = if is_partial {
+        let mut gh = Sha256::new();
+        for p in &required_paths {
+            gh.update(p.as_bytes());
+            gh.update([0]);
+        }
+        format!("pirateface-selected-{}", &hex::encode(gh.finalize())[..8])
+    } else {
+        "pirateface-snapshot".into()
+    };
+
+    let artifact = ArtifactContentV1 {
+        schema_version: 1,
+        immutable_sources: vec![ArtifactSourcePin {
+            kind: "huggingface".into(),
+            repo_id: lookup.repo_id.clone(),
+            revision_sha: lookup.revision.to_ascii_lowercase(),
+        }],
+        files: art_files,
+        runtime_groups: vec![RuntimeGroupSpec {
+            id: group_id.clone(),
+            required_paths,
+        }],
+        declared_license_and_notice_paths: notice_paths.clone(),
+    };
+    let artifact_id = artifact.artifact_id().map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+    let trackers = if !parsed.announce_urls.is_empty() {
+        parsed.announce_urls.clone()
+    } else {
+        PIRATEFACE_DEFAULT_TRACKERS.iter().map(|t| (*t).to_string()).collect()
+    };
+    let torrent_url = lookup
+        .torrent_url
+        .clone()
+        .unwrap_or_else(|| format!("{}/api/torrents/{}.torrent", lookup.api_base, parsed.infohash_v1));
+    let binding = TransportBindingV1 {
+        schema_version: 1,
+        artifact_id: artifact_id.clone(),
+        group_id,
+        metainfo_sha256: parsed.metainfo_sha256.clone(),
+        metainfo_length_decimal: parsed.metainfo_length.to_string(),
+        raw_info_sha256: parsed.raw_info_sha256.clone(),
+        raw_info_length_decimal: parsed.raw_info_length.to_string(),
+        infohash_v1: parsed.infohash_v1.clone(),
+        torrent_to_artifact_path_mapping: mappings,
+        approved_metadata_urls: vec![torrent_url.clone()],
+        approved_origin_policy: OriginPolicy {
+            allowed_https_origins: vec!["https://huggingface.co".into(), lookup.api_base.clone()],
+            allow_approved_cdn_redirects: true,
+        },
+        allowed_discovery_policy: DiscoveryPolicy {
+            approved_trackers: trackers.clone(),
+            allow_dht: true,
+            allow_pex: true,
+            allow_lsd: false,
+            allow_port_mapping: false,
+        },
+    };
+    validate_binding_against_torrent(&binding, &artifact, &parsed)
+        .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+
+    let spdx = license_spdx.map(str::trim).filter(|s| !s.is_empty());
+    let seeding_eligible = spdx.is_some_and(is_permissive_spdx_for_seeding);
+    let scope = if seeding_eligible {
+        RedistributionScope::CuratedPublicSwarm
+    } else {
+        RedistributionScope::DownloadOnlyNoSeeding
+    };
+    let rights = RedistributionRightsDecision {
+        schema_version: 1,
+        artifact_id,
+        spdx_expression: spdx.unwrap_or("other").to_string(),
+        source_gated: false,
+        evidence_urls_and_revisions: vec![format!("https://huggingface.co/{}/commit/{}", lookup.repo_id, lookup.revision)],
+        required_notice_paths: notice_paths,
+        allowed_scope: scope,
+        reviewer: if lookup.openface_witness_verified {
+            "pirateface+openface-witness-crosscheck".into()
+        } else {
+            "pirateface-community-sha256".into()
+        },
+        decision_revision: 1,
+    };
+
+    let security = OpenFaceSecurityAudit::for_local_paths(manifest_files.iter().map(|f| f.path.as_str()));
+    let infohash_v2 = parsed.infohash_v2.clone().unwrap_or_default();
+    let manifest = OpenFaceManifest {
+        schema_version: OPENFACE_SCHEMA_VERSION.into(),
+        repo_id: lookup.repo_id.clone(),
+        repo_type: "model".into(),
+        revision: lookup.revision.clone(),
+        subset: lookup.active_quant.clone().unwrap_or_default(),
+        include_prefixes: Vec::new(),
+        part_index: 0,
+        part_total: 0,
+        upstream_url: format!("https://huggingface.co/{}", lookup.repo_id),
+        license: spdx.unwrap_or_default().to_string(),
+        tier: 0,
+        tags: Vec::new(),
+        summary: String::new(),
+        total_size_bytes: parsed.total_length,
+        piece_length: parsed.piece_length,
+        infohash_v1: parsed.infohash_v1.clone(),
+        infohash_v2: infohash_v2.clone(),
+        magnet_uri: lookup.magnet.clone(),
+        webseeds: parsed.webseed_urls.clone(),
+        trackers,
+        files: manifest_files,
+        security: security.clone(),
+        attestations: Vec::new(),
+        created_at: Utc::now(),
+    };
+    let trust_badge = if lookup.openface_witness_verified {
+        TrustBadge::OpenFaceWitnessAttested
+    } else {
+        TrustBadge::CommunityCatalogSha256Verified
+    };
+    let audited = OpenFaceAuditedItem {
+        repo_id: lookup.repo_id.clone(),
+        repo_type: "model".into(),
+        revision: lookup.revision.clone(),
+        upstream_url: format!("https://huggingface.co/{}", lookup.repo_id),
+        license: spdx.map(str::to_owned),
+        total_size_bytes: parsed.total_length,
+        file_count: real_files.len(),
+        formats: Vec::new(),
+        infohash_v1: parsed.infohash_v1.clone(),
+        infohash_v2,
+        magnet_uri: lookup.magnet.clone(),
+        seeder_count: lookup.seeders,
+        tracker_seeders: lookup.seeders,
+        tracker_leechers: lookup.leechers,
+        health: if lookup.seeders < 3 { "endangered".into() } else { "healthy".into() },
+        has_torrent_blob: true,
+        locally_verified_witnesses: usize::from(lookup.openface_witness_verified),
+        valid_signature_count: usize::from(lookup.openface_witness_verified),
+        trust_badge,
+        pickle_warning_files: security.pickle_files,
+        has_python_code: security.has_python_code,
+        python_warning_files: security.python_files,
+        verified_witness_labels: Vec::new(),
+        seeding_eligible,
+        seeding_denial_reason: (!seeding_eligible).then(|| "License is not in Cloak's permissive seeding allowlist (download-only)".into()),
+        summary: String::new(),
+        torrent_url,
+    };
+    let entry = OpenFaceCatalogEntry {
+        manifest,
+        seeder_count: lookup.seeders,
+        tracker_seeders: lookup.seeders,
+        tracker_leechers: lookup.leechers,
+        health: audited.health.clone(),
+        verified_witnesses: u64::from(lookup.openface_witness_verified),
+        has_torrent_blob: true,
+    };
+    let compat_manifest = ModelTorrentCompatManifest {
+        version: 1,
+        name: parsed.name.clone(),
+        repo: Some(lookup.repo_id.clone()),
+        revision: Some(lookup.revision.clone()),
+        license: spdx.map(str::to_owned),
+        files: compat_files,
+    };
+    Ok(OpenFaceVerifiedPackage {
+        mirror_url: lookup.api_base.clone(),
+        entry,
+        audited,
+        torrent_bytes,
+        parsed_torrent: parsed,
+        artifact,
+        binding,
+        rights,
+        compat_manifest,
+        selected_file_indices: is_partial.then_some(selected_indices),
+    })
+}
