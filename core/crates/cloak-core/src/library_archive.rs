@@ -359,17 +359,21 @@ fn cipher(password: &str, salt: &[u8]) -> Result<aead::LessSafeKey, String> {
     Ok(aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &*key).map_err(|_| "Could not create archive key.")?))
 }
 
-fn seal_envelope(version: u8, aad: &[u8], password: &str, payload: &impl Serialize, err_msg: &str) -> Result<Vec<u8>, String> {
+pub fn seal_raw_envelope(version: u8, password: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    if version != 1 && version != 2 {
+        return Err(DAMAGED_ERR.into());
+    }
     if password.graphemes(true).count() < 12 {
         return Err("Use a passphrase of at least 12 characters.".into());
     }
     let rng = SystemRandom::new();
     let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
     rng.fill(&mut salt).and_then(|_| rng.fill(&mut nonce)).map_err(|_| "Secure randomness unavailable.")?;
-    let mut ciphertext = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let mut ciphertext = plaintext.to_vec();
+    let aad = if version == 2 { AAD_V2 } else { AAD };
     cipher(password, &salt)?
         .seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad), &mut ciphertext)
-        .map_err(|_| err_msg)?;
+        .map_err(|_| "Could not encrypt archive.")?;
     serde_json::to_vec(&Envelope {
         format: FORMAT.into(),
         version,
@@ -378,6 +382,15 @@ fn seal_envelope(version: u8, aad: &[u8], password: &str, payload: &impl Seriali
         ciphertext: STANDARD.encode(ciphertext),
     })
     .map_err(|e| e.to_string())
+}
+
+pub fn open_raw_envelope(bytes: &[u8], password: &str) -> Result<(u8, Vec<u8>), String> {
+    open_envelope(bytes, password, &[1, 2])
+}
+
+fn seal_envelope(version: u8, _aad: &[u8], password: &str, payload: &impl Serialize, err_msg: &str) -> Result<Vec<u8>, String> {
+    let plaintext = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    seal_raw_envelope(version, password, &plaintext).map_err(|e| if e == "Could not encrypt archive." { err_msg.into() } else { e })
 }
 
 fn open_envelope(bytes: &[u8], password: &str, allowed_versions: &[u8]) -> Result<(u8, Vec<u8>), String> {

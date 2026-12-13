@@ -850,4 +850,55 @@ mod tests {
         assert_eq!((&pinned["strength"], &pinned["keyId"]), (&json!("Pinned"), key_id));
         assert_eq!(call("job_record.check", json!({ "path": path, "manifestPath": path }))["error"]["code"], "invalid_argument");
     }
+
+    #[test]
+    fn secrets_broker_handle_and_library_archive_envelope_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open_h("secrets_broker", json!({ "baseDir": dir.path(), "useHostOpRead": true }));
+        let mut pol = call_h(h, "load_policy", json!({}))["result"].clone();
+        assert!(pol["error"].is_string());
+        pol["host_label"] = json!("devbox");
+        pol["allowed_vaults"] = json!(["Agents"]);
+        pol["error"] = Value::Null;
+        assert_eq!(call_h(h, "save_policy", json!({ "policy": pol }))["ok"], true);
+
+        let responder = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let p = call_h(h, "poll_callback", json!({ "timeoutMs": 200 }));
+                if let Some(cb) = p["result"].get("callback") {
+                    let id = cb["id"].as_u64().unwrap();
+                    let kind = cb["kind"].as_str().unwrap();
+                    let resp = if kind == "approve" {
+                        json!({ "approved": true, "detail": "approved" })
+                    } else {
+                        json!({ "value": "SECRET_42" })
+                    };
+                    let _ = call_h(h, "respond_callback", json!({ "id": id, "response": resp }));
+                }
+                if p["result"]["closed"] == true { break; }
+            }
+        });
+        let req = json!({ "action": "read", "refs": ["op://Agents/Test/tok"] }).to_string();
+        let resp = call_h(h, "process_secrets_request", json!({ "requestJson": req }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        let body: Value = serde_json::from_str(resp["result"]["responseJson"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["values"]["op://Agents/Test/tok"], "SECRET_42");
+        assert_eq!(cloak_ffi_handle_close(h), 1);
+        responder.join().unwrap();
+
+        let sealed = call("library_archive.seal_envelope", json!({
+            "version": 2,
+            "plaintextBase64": b64_encode(br#"{"hello":"world"}"#),
+            "password": "correct-horse-battery-staple"
+        }));
+        assert_eq!(sealed["ok"], true, "{sealed}");
+        let opened = call("library_archive.open_envelope", json!({
+            "archiveBase64": sealed["result"]["archiveBase64"],
+            "password": "correct-horse-battery-staple"
+        }));
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert_eq!(opened["result"]["version"], 2);
+        assert_eq!(b64_decode(opened["result"]["plaintextBase64"].as_str().unwrap()).unwrap(), br#"{"hello":"world"}"#);
+    }
 }

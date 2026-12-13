@@ -1,25 +1,150 @@
 //! Stateful opaque-handle table for `cloak_ffi_handle_{open,invoke,close}`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cloak_core::ai_profile::{AiProfileCategory, AiProfileStore};
-use cloak_core::bridge::{ArcBridgeJournal, BridgeTransferJournal, BridgeTransferRecord, GatewayTransferRecord, PendingCctpBurn};
-use cloak_core::knowledge_history::{KnowledgeHistoryStore, KnowledgeSnapshotKind};
 use cloak_core::mcp_firewall::{MCPFirewallDecision, MCPFirewallEngine, MCPFirewallPolicy};
 use cloak_core::memory_governor::{AuxiliaryRuntimeKind, HeavyModelKind, MemoryGovernor, MemoryPressureLevel};
-use cloak_core::permissions::{ContextPermissionScope, PermissionCenter, PermissionCheckOutcome, PermissionDuration};
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap, StreamingUnscrubber};
-use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStatus, PrivateInboxStore};
 use cloak_core::rag::LocalFolderRagIndex;
+use cloak_core::secrets_broker::{SecretsBroker, SecretsBrokerPolicy};
 use cloak_core::spend_guard::{PaymentNetworkId, SpendCostSource, SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote, SpendRejection};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_timestamp, val};
+
+const MAX_PENDING_BROKER_CALLBACKS: usize = 64;
+
+struct BrokerCallback {
+    id: u64,
+    kind: &'static str,
+    payload: Value,
+}
+
+struct BrokerCallbackState {
+    closed: bool,
+    state_dirty: bool,
+    queue: VecDeque<BrokerCallback>,
+    waiters: HashMap<u64, mpsc::SyncSender<Value>>,
+}
+
+struct BrokerCallbackHub {
+    next_id: AtomicU64,
+    state: Mutex<BrokerCallbackState>,
+    cv: Condvar,
+}
+
+impl BrokerCallbackHub {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(BrokerCallbackState {
+                closed: false,
+                state_dirty: false,
+                queue: VecDeque::new(),
+                waiters: HashMap::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn call_host(&self, kind: &'static str, payload: Value, timeout: Duration) -> Result<Value, &'static str> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Err("broker closed");
+            }
+            if g.queue.len() >= MAX_PENDING_BROKER_CALLBACKS {
+                return Err("approval queue full");
+            }
+            g.waiters.insert(id, tx);
+            g.queue.push_back(BrokerCallback { id, kind, payload });
+            self.cv.notify_all();
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(val) => Ok(val),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.waiters.remove(&id);
+                g.queue.retain(|c| c.id != id);
+                Err("timeout")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("broker closed"),
+        }
+    }
+
+    fn notify_state_change(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.closed {
+            g.state_dirty = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn poll(&self, timeout_ms: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(10, 5_000));
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(cb) = g.queue.pop_front() {
+                return json!({ "closed": false, "callback": { "id": cb.id, "kind": cb.kind, "payload": cb.payload } });
+            }
+            if g.state_dirty {
+                g.state_dirty = false;
+                return json!({ "closed": false, "stateChanged": true });
+            }
+            if g.closed {
+                return json!({ "closed": true });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return json!({ "closed": false });
+            }
+            let (next, _) = self.cv.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+    }
+
+    fn respond(&self, id: u64, response: Value) -> bool {
+        let tx = self.state.lock().unwrap_or_else(|e| e.into_inner()).waiters.remove(&id);
+        tx.is_some_and(|sender| sender.send(response).is_ok())
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        g.queue.clear();
+        g.waiters.clear();
+        self.cv.notify_all();
+    }
+}
+
+struct SecretsBrokerHandle {
+    broker: Arc<SecretsBroker>,
+    hub: Arc<BrokerCallbackHub>,
+    clock_override: Arc<Mutex<Option<(f64, f64)>>>,
+    shutdown_done: AtomicBool,
+}
+
+impl SecretsBrokerHandle {
+    fn shutdown(&self) {
+        if !self.shutdown_done.swap(true, Ordering::SeqCst) {
+            self.hub.close();
+            self.broker.stop();
+        }
+    }
+}
+
+impl Drop for SecretsBrokerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 enum HandleInner {
     LocalTextStream(Box<cloak_door::IncrementalSseTranslator>),
@@ -27,14 +152,9 @@ enum HandleInner {
     StreamingUnscrubber(StreamingUnscrubber),
     Rag(LocalFolderRagIndex),
     SpendLedger(Arc<Mutex<SpendLedger>>),
-    Permissions(PermissionCenter),
-    AiProfile(AiProfileStore),
-    PrivateInbox(PrivateInboxStore),
-    KnowledgeHistory(KnowledgeHistoryStore),
-    BridgeJournal(BridgeTransferJournal),
-    ArcJournal(ArcBridgeJournal),
     McpFirewall(MCPFirewallEngine),
     MemoryGovernor(MemoryGovernor),
+    SecretsBroker(Arc<SecretsBrokerHandle>),
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -86,28 +206,102 @@ pub fn open(kind: &str, config: Value) -> FfiResult<u64> {
             };
             HandleInner::SpendLedger(Arc::new(Mutex::new(ledger)))
         }
-        "permissions" => HandleInner::Permissions(PermissionCenter::open(&ffi_params!(config; data_dir: PathBuf).data_dir)),
-        "ai_profile" => HandleInner::AiProfile(AiProfileStore::open(&ffi_params!(config; data_dir: PathBuf).data_dir)),
-        "private_inbox" => HandleInner::PrivateInbox(PrivateInboxStore::open(&ffi_params!(config; data_dir: PathBuf).data_dir)),
-        "knowledge_history" => HandleInner::KnowledgeHistory(KnowledgeHistoryStore::open(&ffi_params!(config; data_dir: PathBuf).data_dir)),
-        "bridge_journal" => HandleInner::BridgeJournal(BridgeTransferJournal::open(ffi_params!(config; path: PathBuf).path)),
-        "arc_journal" => HandleInner::ArcJournal(ArcBridgeJournal::open(ffi_params!(config; path: PathBuf).path)),
         "mcp_firewall" => {
             let c = ffi_params!(config; policy: MCPFirewallPolicy, server_name: String);
             HandleInner::McpFirewall(MCPFirewallEngine::new(c.policy, &c.server_name))
         }
         "memory_governor" => HandleInner::MemoryGovernor(MemoryGovernor::new(ffi_params!(default config; heavy_idle_timeout_secs: Option<u64>).heavy_idle_timeout_secs.map(Duration::from_secs))),
+        "secrets_broker" => {
+            let c = ffi_params!(default config;
+                base_dir: Option<PathBuf>,
+                upstream_agent_path: Option<String>,
+                user_ssh_config_path: Option<PathBuf>,
+                user_ssh_known_hosts_path: Option<PathBuf>,
+                max_audit_bytes: Option<u64>,
+                use_host_op_read: Option<bool>,
+                initial_wall: Option<f64>,
+                initial_mono: Option<f64>,
+            );
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            let hub = Arc::new(BrokerCallbackHub::new());
+            let clock_override = Arc::new(Mutex::new(c.initial_wall.zip(c.initial_mono)));
+            let approve_hub = Arc::clone(&hub);
+            let approver = Arc::new(move |reason: &str, timeout_secs: usize| {
+                let wait = Duration::from_secs(timeout_secs.max(5) as u64 + 10);
+                match approve_hub.call_host("approve", json!({ "reason": reason, "timeoutSeconds": timeout_secs }), wait) {
+                    Ok(v) => (
+                        v.get("approved").and_then(Value::as_bool).unwrap_or(false),
+                        v.get("detail").and_then(Value::as_str).unwrap_or("denied").to_string(),
+                    ),
+                    Err(detail) => (false, detail.into()),
+                }
+            });
+            let state_hub = Arc::clone(&hub);
+            let mut broker = SecretsBroker::new(&home, approver, Some(Arc::new(move || state_hub.notify_state_change())));
+            if let Some(d) = c.base_dir { broker.base_dir = d; }
+            if let Some(u) = c.upstream_agent_path { broker.upstream_agent_path = u; }
+            if let Some(p) = c.user_ssh_config_path { broker.user_ssh_config_path = p; }
+            if let Some(p) = c.user_ssh_known_hosts_path { broker.user_ssh_known_hosts_path = p; }
+            if let Some(m) = c.max_audit_bytes { broker.max_audit_bytes = m; }
+            if c.use_host_op_read.unwrap_or(false) {
+                let op_hub = Arc::clone(&hub);
+                broker = broker.with_op_read(Arc::new(move |op_path: &str, ref_str: &str| {
+                    let resp = op_hub
+                        .call_host("op_read", json!({ "opPath": op_path, "ref": ref_str }), Duration::from_secs(30))
+                        .map_err(|e| e.to_string())?;
+                    if let Some(v) = resp.get("value").and_then(Value::as_str) {
+                        Ok(v.to_string())
+                    } else {
+                        Err(resp.get("error").and_then(Value::as_str).unwrap_or("op read failed").to_string())
+                    }
+                }));
+            }
+            let (origin, wall_ov, mono_ov) = (Instant::now(), Arc::clone(&clock_override), Arc::clone(&clock_override));
+            broker = broker.with_clocks(
+                Arc::new(move || {
+                    if let Some((w, _)) = *wall_ov.lock().unwrap_or_else(|e| e.into_inner()) {
+                        w
+                    } else {
+                        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+                    }
+                }),
+                Arc::new(move || {
+                    if let Some((_, m)) = *mono_ov.lock().unwrap_or_else(|e| e.into_inner()) {
+                        m
+                    } else {
+                        origin.elapsed().as_secs_f64()
+                    }
+                }),
+            );
+            HandleInner::SecretsBroker(Arc::new(SecretsBrokerHandle {
+                broker: Arc::new(broker),
+                hub,
+                clock_override,
+                shutdown_done: AtomicBool::new(false),
+            }))
+        }
         _ => return Err(FfiError::new("unknown_handle_kind", format!("unsupported kind: {kind}"))),
     };
     Ok(insert_handle(inner))
 }
 
-pub fn close(handle: u64) -> bool { table().lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some() }
+pub fn close(handle: u64) -> bool {
+    let Some(entry) = table().lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) else { return false };
+    if let HandleInner::SecretsBroker(sb) = &*entry.lock().unwrap_or_else(|e| e.into_inner()) {
+        sb.shutdown();
+    }
+    true
+}
 
 pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
     let entry = table().lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()
         .ok_or_else(|| FfiError::new("invalid_handle", format!("handle {handle} not found")))?;
     let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+    if let HandleInner::SecretsBroker(sb) = &*guard {
+        let sb = Arc::clone(sb);
+        drop(guard);
+        return invoke_secrets_broker(&sb, op, params);
+    }
     match (&mut *guard, op) {
         (HandleInner::LocalTextStream(stream), "push") => {
             use cloak_door::StreamEvent;
@@ -222,69 +416,6 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
         }
         (HandleInner::SpendLedger(ledger), "clear_history") => { ledger.lock().unwrap_or_else(|e| e.into_inner()).clear_history(); Ok(json!({ "cleared": true })) }
 
-        // ---- PermissionCenter ----
-        (HandleInner::Permissions(pc), "list_active_grants") => val(pc.list_active_grants(parse_timestamp(ffi_params!(default params; now: Option<String>).now.as_deref())?)),
-        (HandleInner::Permissions(pc), "list_audit") => val(pc.list_audit()),
-        (HandleInner::Permissions(pc), "check_and_consume") => {
-            let p = ffi_params!(params; app_id: Uuid, app_name: String, scope: ContextPermissionScope, now: Option<String>);
-            Ok(match pc.check_and_consume(p.app_id, &p.app_name, p.scope, parse_timestamp(p.now.as_deref())?) {
-                PermissionCheckOutcome::Allowed { grant } => json!({ "kind": "allowed", "grant": grant }),
-                PermissionCheckOutcome::HardBlocked { reason } => json!({ "kind": "hardBlocked", "reason": reason }),
-                PermissionCheckOutcome::NeedsPrompt => json!({ "kind": "needsPrompt" }),
-            })
-        }
-        (HandleInner::Permissions(pc), "grant") => {
-            let p = ffi_params!(params; app_id: Uuid, app_name: String, scope: ContextPermissionScope, duration: PermissionDuration, #[serde(default)] allowed_profile_categories: Vec<AiProfileCategory>, allowed_output_folder: Option<String>, inference_budget_micro_usd: Option<u64>, now: Option<String>);
-            val(pc.grant_with_options(p.app_id, &p.app_name, p.scope, p.duration, p.allowed_profile_categories, p.allowed_output_folder, p.inference_budget_micro_usd, parse_timestamp(p.now.as_deref())?).map_err(|e| FfiError::new("permission_error", e))?)
-        }
-        (HandleInner::Permissions(pc), "revoke") => Ok(json!({ "revoked": pc.revoke(ffi_params!(params; grant_id: Uuid).grant_id) })),
-        (HandleInner::Permissions(pc), "record_inference_spend") => { let p = ffi_params!(params; app_id: Uuid, micro_usd: u64, now: Option<String>); pc.record_inference_spend(p.app_id, p.micro_usd, parse_timestamp(p.now.as_deref())?); Ok(json!({ "recorded": true })) }
-        (HandleInner::Permissions(pc), "active_inference_budget_remaining") => { let p = ffi_params!(params; app_id: Uuid, now: Option<String>); Ok(json!({ "remainingMicroUsd": pc.active_inference_budget_remaining_micro_usd(p.app_id, parse_timestamp(p.now.as_deref())?) })) }
-        (HandleInner::Permissions(pc), "reserve_inference_budget") => {
-            let p = ffi_params!(params; app_id: Uuid, max_micro_usd: u64, now: Option<String>);
-            Ok(json!({ "holdId": pc.reserve_inference_budget(p.app_id, p.max_micro_usd, parse_timestamp(p.now.as_deref())?).map_err(|e| FfiError::new("permission_budget_exhausted", e))? }))
-        }
-        (HandleInner::Permissions(pc), "settle_inference_budget_hold") => { let p = ffi_params!(params; hold_id: Uuid, actual_micro_usd: u64, now: Option<String>); pc.settle_inference_budget_hold(p.hold_id, p.actual_micro_usd, parse_timestamp(p.now.as_deref())?); Ok(json!({ "settled": true })) }
-        (HandleInner::Permissions(pc), "charge_ambiguous_inference_budget_hold") => { let p = ffi_params!(params; hold_id: Uuid, now: Option<String>); pc.charge_ambiguous_inference_budget_hold(p.hold_id, parse_timestamp(p.now.as_deref())?); Ok(json!({ "charged": true })) }
-        (HandleInner::Permissions(pc), "release_inference_budget_hold") => { pc.release_inference_budget_hold(ffi_params!(params; hold_id: Uuid).hold_id); Ok(json!({ "released": true })) }
-        (HandleInner::Permissions(pc), "record_audit") => { let p = ffi_params!(params; app_id: Uuid, app_name: String, scope: ContextPermissionScope, decision: String, detail: String); pc.record_audit(p.app_id, &p.app_name, p.scope, &p.decision, &p.detail); Ok(json!({ "recorded": true })) }
-
-        // ---- AiProfileStore ----
-        (HandleInner::AiProfile(store), "snapshot") => val(store.snapshot()),
-        (HandleInner::AiProfile(store), "add_manual_entry") => { let p = ffi_params!(params; category: AiProfileCategory, text: String); val(store.add_manual_entry(p.category, p.text).map_err(|e| FfiError::failed("ai_profile_error", e))?) }
-        (HandleInner::AiProfile(store), "stage_candidate") => { let p = ffi_params!(params; category: AiProfileCategory, text: String, source_label: String); val(store.stage_candidate(p.category, p.text, &p.source_label).map_err(|e| FfiError::failed("ai_profile_error", e))?) }
-        (HandleInner::AiProfile(store), "approve_entry") => val(store.approve_entry(ffi_params!(params; id: Uuid).id).map_err(|e| FfiError::failed("ai_profile_error", e))?),
-        (HandleInner::AiProfile(store), "update_entry") => { let p = ffi_params!(params; id: Uuid, category: AiProfileCategory, text: String); val(store.update_entry(p.id, p.category, p.text).map_err(|e| FfiError::failed("ai_profile_error", e))?) }
-        (HandleInner::AiProfile(store), "delete_entry") => { store.delete_entry(ffi_params!(params; id: Uuid).id).map_err(|e| FfiError::failed("ai_profile_error", e))?; Ok(json!({ "deleted": true })) }
-        (HandleInner::AiProfile(store), "set_category_enabled") => { let p = ffi_params!(params; category: AiProfileCategory, enabled: bool); store.set_category_enabled(p.category, p.enabled).map_err(|e| FfiError::failed("ai_profile_error", e))?; Ok(json!({ "updated": true })) }
-        (HandleInner::AiProfile(store), "local_prompt_block") => Ok(json!({ "block": store.local_prompt_block() })),
-        (HandleInner::AiProfile(store), "export_markdown") => Ok(json!({ "markdown": store.export_markdown() })),
-        (HandleInner::AiProfile(store), "export_json") => Ok(json!({ "json": store.export_json().map_err(|e| FfiError::failed("ai_profile_error", e))? })),
-        (HandleInner::AiProfile(store), "import_external_bytes") => { let p = ffi_params!(params; bytes_base64: String, source_label: String); val(store.import_external_bytes(&b64_decode(&p.bytes_base64)?, &p.source_label).map_err(|e| FfiError::failed("ai_profile_error", e))?) }
-
-        // ---- PrivateInboxStore & KnowledgeHistoryStore ----
-        (HandleInner::PrivateInbox(store), "list") => val(store.list()),
-        (HandleInner::PrivateInbox(store), "get") => val(store.get(ffi_params!(params; id: Uuid).id)),
-        (HandleInner::PrivateInbox(store), "add_item") => { let p = ffi_params!(params; title: Option<String>, content: String, source: PrivateInboxSource, source_label: Option<String>); val(store.add_item(p.title, p.content, p.source, p.source_label).map_err(|e| FfiError::failed("inbox_error", e))?) }
-        (HandleInner::PrivateInbox(store), "set_status") => { let p = ffi_params!(params; id: Uuid, status: PrivateInboxStatus); val(store.set_status(p.id, p.status).map_err(|e| FfiError::failed("inbox_error", e))?) }
-        (HandleInner::PrivateInbox(store), "record_promotion") => { let p = ffi_params!(params; id: Uuid, promoted_path: String); val(store.record_promotion(p.id, &p.promoted_path).map_err(|e| FfiError::failed("inbox_error", e))?) }
-        (HandleInner::PrivateInbox(store), "delete") => { store.delete(ffi_params!(params; id: Uuid).id).map_err(|e| FfiError::failed("inbox_error", e))?; Ok(json!({ "deleted": true })) }
-        (HandleInner::KnowledgeHistory(store), "list") => val(store.list()),
-        (HandleInner::KnowledgeHistory(store), "get") => val(store.get(ffi_params!(params; id: Uuid).id).map_err(|e| FfiError::failed("history_error", e))?),
-        (HandleInner::KnowledgeHistory(store), "capture") => { let p = ffi_params!(params; kind: KnowledgeSnapshotKind, label: String, payload_utf8: String); val(store.capture(p.kind, p.label, &p.payload_utf8).map_err(|e| FfiError::failed("history_error", e))?) }
-
-        // ---- Bridge & Arc Journals ----
-        (HandleInner::BridgeJournal(j), "status") => Ok(json!({ "isCorrupted": j.is_corrupted(), "corruptionError": j.corruption_error(), "records": j.records() })),
-        (HandleInner::BridgeJournal(j), "record") => { j.record(ffi_params!(params; entry: BridgeTransferRecord).entry).map_err(|e| FfiError::failed("journal_error", e))?; Ok(json!({ "recorded": true })) }
-        (HandleInner::BridgeJournal(j), "update_status") => {
-            let p = ffi_params!(params; request_id: String, status: String, origin_tx_hash: Option<String>, destination_tx_hash: Option<String>);
-            val(j.update_status(&p.request_id, &p.status, p.origin_tx_hash, p.destination_tx_hash).map_err(|e| FfiError::failed("journal_error", e))?)
-        }
-        (HandleInner::ArcJournal(j), "status") => Ok(json!({ "isCorrupted": j.is_corrupted(), "corruptionError": j.corruption_error(), "snapshot": j.snapshot() })),
-        (HandleInner::ArcJournal(j), "record_cctp_burn") => { j.record_cctp_burn(ffi_params!(params; entry: PendingCctpBurn).entry).map_err(|e| FfiError::failed("journal_error", e))?; Ok(json!({ "recorded": true })) }
-        (HandleInner::ArcJournal(j), "remove_cctp_burn") => { j.remove_cctp_burn(&ffi_params!(params; burn_tx_hash: String).burn_tx_hash).map_err(|e| FfiError::failed("journal_error", e))?; Ok(json!({ "removed": true })) }
-        (HandleInner::ArcJournal(j), "record_gateway_transfer") => { j.record_gateway_transfer(ffi_params!(params; entry: GatewayTransferRecord).entry).map_err(|e| FfiError::failed("journal_error", e))?; Ok(json!({ "recorded": true })) }
-
         // ---- MCPFirewallEngine & MemoryGovernor ----
         (HandleInner::McpFirewall(eng), "inspect_client_message") => Ok(encode_mcp_decision(eng.inspect_client_message(&b64_decode(&ffi_params!(params; line_base64: String).line_base64)?))),
         (HandleInner::McpFirewall(eng), "inspect_server_message") => Ok(encode_mcp_decision(eng.inspect_server_message(&b64_decode(&ffi_params!(params; line_base64: String).line_base64)?))),
@@ -323,6 +454,66 @@ fn encode_spend_rejection(rej: &SpendRejection) -> Value {
         SpendRejection::LedgerCorrupted { quarantined_path, reason: r } => json!({ "kind": "rejected", "code": "ledgerCorrupted", "quarantinedPath": quarantined_path, "detail": r, "reason": reason }),
         SpendRejection::ClockRollback { observed, high_water_mark } => json!({ "kind": "rejected", "code": "clockRollback", "observed": observed, "highWaterMark": high_water_mark, "reason": reason }),
         SpendRejection::PersistenceFailed { reason: r } => json!({ "kind": "rejected", "code": "persistenceFailed", "detail": r, "reason": reason }),
+    }
+}
+
+fn invoke_secrets_broker(sb: &SecretsBrokerHandle, op: &str, params: Value) -> FfiResult {
+    match op {
+        "is_running" => Ok(json!({ "running": sb.broker.is_running() })),
+        "ensure_state_files" => {
+            let label = ffi_params!(default params; starter_host_label: Option<String>).starter_host_label.unwrap_or_else(|| "devbox".into());
+            sb.broker.ensure_state_files(&label).map_err(|e| FfiError::failed("secrets_broker_error", e))?;
+            Ok(json!({ "ok": true }))
+        }
+        "start" => {
+            let label = ffi_params!(default params; starter_host_label: Option<String>).starter_host_label.unwrap_or_else(|| "devbox".into());
+            sb.broker.start(&label).map_err(|e| FfiError::new("secrets_broker_error", e))?;
+            Ok(json!({ "running": true }))
+        }
+        "stop" => {
+            sb.broker.stop();
+            Ok(json!({ "running": false }))
+        }
+        "load_policy" => val(sb.broker.load_policy()),
+        "save_policy" => {
+            let policy = ffi_params!(params; policy: SecretsBrokerPolicy).policy;
+            sb.broker.save_policy(&policy).map_err(|e| FfiError::failed("secrets_broker_error", e))?;
+            Ok(json!({ "saved": true }))
+        }
+        "list_known_hosts" => val(sb.broker.list_known_hosts()),
+        "remove_known_host" => {
+            sb.broker.remove_known_host(&ffi_params!(params; alias: String).alias).map_err(|e| FfiError::failed("secrets_broker_error", e))?;
+            Ok(json!({ "removed": true }))
+        }
+        "add_known_host_line" => {
+            let p = ffi_params!(params; alias: String, line: String, #[serde(default)] replace: bool);
+            sb.broker.add_known_host_line(&p.alias, &p.line, p.replace).map_err(|e| FfiError::failed("secrets_broker_error", e))?;
+            Ok(json!({ "added": true }))
+        }
+        "recent_audit_entries" => val(sb.broker.recent_audit_entries(ffi_params!(default params; limit: Option<usize>).limit.unwrap_or(20))),
+        "active_timed_approvals" => val(sb.broker.active_timed_approvals()),
+        "revoke_approval" => Ok(json!({ "revoked": sb.broker.revoke_approval(&ffi_params!(params; id: String).id) })),
+        "revoke_all_approvals" => {
+            sb.broker.revoke_all_approvals();
+            Ok(json!({ "revoked": true }))
+        }
+        "process_secrets_request" => {
+            let p = ffi_params!(params; request_json: String, #[serde(default)] client_hung_up: bool);
+            let req: Value = serde_json::from_str(&p.request_json).map_err(|e| FfiError::invalid(format!("invalid request JSON: {e}")))?;
+            let resp = sb.broker.process_secrets_request(&req, &|| p.client_hung_up);
+            Ok(json!({ "responseJson": resp.to_string() }))
+        }
+        "set_clocks" => {
+            let p = ffi_params!(params; wall: f64, mono: f64);
+            *sb.clock_override.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.wall, p.mono));
+            Ok(json!({ "updated": true }))
+        }
+        "poll_callback" => Ok(sb.hub.poll(ffi_params!(default params; timeout_ms: Option<u64>).timeout_ms.unwrap_or(500))),
+        "respond_callback" => {
+            let p = ffi_params!(params; id: u64, response: Value);
+            Ok(json!({ "delivered": sb.hub.respond(p.id, p.response) }))
+        }
+        _ => Err(FfiError::new("unknown_handle_op", format!("unsupported secrets_broker op '{op}'"))),
     }
 }
 

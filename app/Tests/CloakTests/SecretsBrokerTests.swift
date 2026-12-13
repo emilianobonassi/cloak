@@ -226,4 +226,39 @@ struct SecretsBrokerTests {
         let revResp = broker.processSecretsRequest(["action": "ssh-done", "id": approvalID])
         #expect(revResp["ok"] as? Bool == false)
     }
+
+    @Test("Legacy macOS policy.json, known_hosts, and audit.log upgrade cleanly through Rust-backed broker")
+    func legacyMacStateFilesRoundTrip() throws {
+        let dir = try makeTempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let legacyPolicy = """
+        {
+          "allowed_vaults" : ["Agents", "Work"],
+          "approval_cache_seconds" : 120,
+          "approval_timeout_seconds" : 45,
+          "host_label" : "macbook-legacy",
+          "key_settings" : {
+            "git-sign" : { "cache_seconds" : 600, "git_signing_only" : true }
+          },
+          "op_path" : "",
+          "ssh_approval_max_minutes" : 15,
+          "ssh_keys" : ["dev-ssh", "git-sign"]
+        }
+        """
+        try Data(legacyPolicy.utf8).write(to: dir.appending(path: "policy.json"))
+        let hostKey = Data("ssh-ed25519-legacy-host".utf8)
+        try "prod01,10.0.0.5 ssh-ed25519 \(hostKey.base64EncodedString())\n".write(to: dir.appending(path: "known_hosts"), atomically: true, encoding: .utf8)
+        let legacyAudit = #"{"ts":"2026-12-01T10:00:00Z","kind":"secret","host":"macbook-legacy","refs":["op://Agents/Legacy/key"],"decision":"approved","detail":"approved"}"# + "\n"
+        try Data(legacyAudit.utf8).write(to: dir.appending(path: "audit.log"))
+
+        let broker = SecretsBroker(baseDir: dir, approver: { _, _ in (true, "approved") })
+        let policy = broker.loadPolicy()
+        #expect(policy.error == nil)
+        #expect(policy.hostLabel == "macbook-legacy")
+        #expect(policy.allowedVaults == ["Agents", "Work"])
+        #expect(policy.keySettings["git-sign"]?.gitSigningOnly == true)
+        #expect(policy.keySettings["git-sign"]?.cacheSeconds == 600)
+        #expect(broker.listKnownHosts().first?.alias == "prod01")
+        #expect(broker.listKnownHosts().first?.allNames == ["prod01", "10.0.0.5"])
+        #expect(broker.recentAuditEntries(limit: 5).first?.summary == "op://Agents/Legacy/key")
+    }
 }

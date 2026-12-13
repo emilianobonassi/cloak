@@ -1,5 +1,4 @@
-import CommonCrypto
-import CryptoKit
+import CloakFFI
 import Foundation
 
 public enum LibraryArchive {
@@ -25,9 +24,7 @@ public enum LibraryArchive {
     public struct RestoreOutcome: Sendable { public let version: Int; public let restoredFolder: URL?; public let intelligence: IntelligenceBundle? }
     private struct Payload: Codable { let files: [File] }
     private struct IntelligencePayload: Codable { let files: [File]; let intelligence: IntelligenceBundle }
-    private struct Envelope: Codable { let format: String; let version: Int; let salt, nonce, ciphertext: Data }
 
-    private static let format = "sh.regents.cloak.library", aadV1 = Data("sh.regents.cloak.library/1".utf8), aadV2 = Data("sh.regents.cloak.library/2".utf8)
     public static let byteLimit = 64 * 1024 * 1024, archiveLimit = 128 * 1024 * 1024
 
     private static func components(_ path: String) throws -> [String] {
@@ -57,26 +54,20 @@ public enum LibraryArchive {
         return files
     }
 
-    private static func key(_ password: String, salt: Data) throws -> SymmetricKey {
-        let pass = Array(password.utf8), saltBytes = Array(salt); var derived = [UInt8](repeating: 0, count: 32)
-        let status = pass.withUnsafeBytes { p in
-            CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), p.bindMemory(to: Int8.self).baseAddress, p.count,
-                                 saltBytes, saltBytes.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 600_000, &derived, 32)
-        }
-        guard status == kCCSuccess else { throw Invalid("The archive key could not be created.") }
-        return SymmetricKey(data: derived)
-    }
-
-    private static func sealEnvelope(plain: Data, version: Int, aad: Data, password: String) throws -> Data {
-        let salt = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
-        let box = try AES.GCM.seal(plain, using: key(password, salt: salt), authenticating: aad)
-        return try JSONEncoder().encode(Envelope(format: format, version: version, salt: salt, nonce: Data(box.nonce), ciphertext: box.ciphertext + box.tag))
+    private static func sealEnvelope(plain: Data, version: Int, password: String) throws -> Data {
+        struct Req: Encodable { let version: UInt8; let plaintextBase64, password: String }
+        struct Res: Decodable { let archiveBase64: String }
+        do {
+            let res: Res = try CloakFFI.invoke("library_archive.seal_envelope", params: Req(version: UInt8(version), plaintextBase64: plain.base64EncodedString(), password: password))
+            guard let bytes = Data(base64Encoded: res.archiveBase64) else { throw Invalid("The archive could not be encoded.") }
+            return bytes
+        } catch let e as CloakFFIError { throw Invalid(e.message) }
     }
 
     public static func seal(_ files: [File], password: String) throws -> Data {
         guard password.count >= 12 else { throw Invalid("Use a passphrase of at least 12 characters.") }
         try validate(files, allowEmpty: false)
-        return try sealEnvelope(plain: JSONEncoder().encode(Payload(files: files)), version: 1, aad: aadV1, password: password)
+        return try sealEnvelope(plain: JSONEncoder().encode(Payload(files: files)), version: 1, password: password)
     }
 
     public static func sealIntelligence(_ bundle: IntelligenceBundle, files: [File] = [], password: String) throws -> Data {
@@ -85,7 +76,7 @@ public enum LibraryArchive {
         if !files.isEmpty { try validate(files, allowEmpty: true) }
         let plain = try JSONEncoder().encode(IntelligencePayload(files: files, intelligence: bundle))
         guard plain.count <= byteLimit + 16 * 1024 * 1024 else { throw Invalid("The backup exceeds the local archive size limit.") }
-        return try sealEnvelope(plain: plain, version: 2, aad: aadV2, password: password)
+        return try sealEnvelope(plain: plain, version: 2, password: password)
     }
 
     private static func validate(_ files: [File], allowEmpty: Bool) throws {
@@ -111,14 +102,15 @@ public enum LibraryArchive {
     }
 
     public static func open(_ archive: Data, password: String, into parent: URL? = nil) throws -> RestoreOutcome {
-        guard archive.count <= archiveLimit, let env = try? JSONDecoder().decode(Envelope.self, from: archive),
-              env.format == format, (env.version == 1 || env.version == 2), env.salt.count == 16, env.nonce.count == 12, env.ciphertext.count >= 16
-        else { throw Invalid("Unsupported or damaged Library archive.") }
-        let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: env.nonce), ciphertext: env.ciphertext.dropLast(16), tag: env.ciphertext.suffix(16))
-        guard let plain = try? AES.GCM.open(box, using: key(password, salt: env.salt), authenticating: env.version == 2 ? aadV2 : aadV1) else {
-            throw Invalid("The passphrase is incorrect or the archive was changed.")
-        }
-        if env.version == 1 {
+        guard archive.count <= archiveLimit else { throw Invalid("Unsupported or damaged Library archive.") }
+        struct Req: Encodable { let archiveBase64, password: String }
+        struct Res: Decodable { let version: Int; let plaintextBase64: String }
+        let opened: Res
+        do {
+            opened = try CloakFFI.invoke("library_archive.open_envelope", params: Req(archiveBase64: archive.base64EncodedString(), password: password))
+        } catch let e as CloakFFIError { throw Invalid(e.message) }
+        guard let plain = Data(base64Encoded: opened.plaintextBase64) else { throw Invalid("Unsupported or damaged Library archive.") }
+        if opened.version == 1 {
             let files = try JSONDecoder().decode(Payload.self, from: plain).files; try validate(files, allowEmpty: false)
             guard let parent else { throw Invalid("Choose a destination folder to restore this document collection.") }
             return RestoreOutcome(version: 1, restoredFolder: try writeRestoredFiles(files, into: parent), intelligence: nil)

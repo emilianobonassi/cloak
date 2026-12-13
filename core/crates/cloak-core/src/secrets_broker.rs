@@ -103,6 +103,8 @@ impl SecretsBroker {
             prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()), running: AtomicBool::new(false),
         }
     }
+    pub fn with_op_read(mut self, op_read: OpReadFn) -> Self { self.op_read = op_read; self }
+    pub fn with_clocks(mut self, wall_clock: ClockFn, mono_clock: ClockFn) -> Self { self.wall_clock = wall_clock; self.mono_clock = mono_clock; self }
     pub fn policy_path(&self) -> PathBuf { self.base_dir.join("policy.json") }
     pub fn audit_path(&self) -> PathBuf { self.base_dir.join("audit.log") }
     pub fn known_hosts_path(&self) -> PathBuf { self.base_dir.join("known_hosts") }
@@ -546,7 +548,12 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
         let (mut c, mut len) = (libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, std::mem::size_of::<libc::ucred>() as libc::socklen_t);
         unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut len) == 0 && c.uid == libc::geteuid() }
     }
-    #[cfg(not(target_os = "linux"))] fn verify_peer_uid(_: &UnixStream) -> bool { true }
+    #[cfg(target_os = "macos")] fn verify_peer_uid(s: &UnixStream) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let (mut euid, mut egid) = (0 as libc::uid_t, 0 as libc::gid_t);
+        unsafe { libc::getpeereid(s.as_raw_fd(), &mut euid, &mut egid) == 0 && euid == libc::geteuid() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))] fn verify_peer_uid(_: &UnixStream) -> bool { true }
     pub fn is_hung_up(s: &UnixStream) -> bool {
         #[cfg(target_os = "linux")] { use std::os::unix::io::AsRawFd; let mut b = 0u8; let n = unsafe { libc::recv(s.as_raw_fd(), (&mut b as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) }; n == 0 || (n < 0 && !matches!(io::Error::last_os_error().raw_os_error(), Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK)) }
         #[cfg(not(target_os = "linux"))] { s.peer_addr().is_err() }

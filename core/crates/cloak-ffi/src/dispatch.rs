@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use cloak_core::bridge::{BridgeAsset, CrossRailBridgePolicy};
-use cloak_core::cloud_usage::{ActivityRangeFilter, CloudActivityEvent, CloudSpendAnalytics, VeniceAccountStatus, build_cloud_spend_analytics, compute_tray_credit_glance, csv_formula_safe, estimate_approx_tokens, estimate_cloud_cost, format_cloud_activity_csv, format_cloud_activity_json};
+use cloak_core::cloud_usage::csv_formula_safe;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::encrypted_kv_cache::{DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode};
 use cloak_core::firewall::{FirewallLevel, FirewallPreset, FirewallSettingsSnapshot};
 use cloak_core::firewall_demo::run_secret_firewall_demo;
 use cloak_core::gguf::parse_gguf_header_path;
 use cloak_core::job_record::{self, JobRecord};
-use cloak_core::library_archive::{IntelligenceBundle, open_archive_bytes, seal_intelligence_archive};
+use cloak_core::library_archive::{open_raw_envelope, seal_raw_envelope};
 use cloak_core::local_models_studio::{ConnectedAppModelSpec, ExecutionProfile, HfInspectConfig, ModelArtifact, PinnedArtifactStore, SmokeCheckRequest, inspect_hf_gguf_repo, inspect_hf_mlx_repo, inspect_local_gguf_file, inspect_local_mlx_dir, is_apple_silicon_host, run_loopback_smoke_check, search_hf_gguf_repos, search_hf_mlx_repos};
 use cloak_core::local_models_workflows::{CompareProfilesRequest, EscalationBuildRequest, ExtendedEvalRequest, OfflineReadinessInput, check_offline_readiness, compare_two_profiles, detect_platform_isolation_posture, export_model_recipe_bundle, export_pinned_models_for_mobile_companion, import_model_recipe_bundle, prepare_cloud_escalation_bundle, run_extended_evaluation};
 use cloak_core::mcp_firewall::{MCPFirewallEngine, MCPFirewallPolicy};
@@ -31,13 +31,14 @@ use cloak_core::private_inbox::{is_refused_secret_file, safe_library_slug};
 use cloak_core::rag::{MarkdownNoteMetadata, extract_safe_query_terms, is_allowed_rag_file};
 use cloak_core::regents_account::{canonical_link_poll_message, compute_pkce_s256_challenge, generate_pkce_pair, verify_link_poll_signature};
 use cloak_core::scrub_engine::ScrubEngine;
+use cloak_core::secrets_broker as sb;
 use cloak_core::security_profile::{DoorRoute, SecurityProfile, evaluate_network_policy_verdict};
 use cloak_core::spend_guard::SpendPolicy;
 use cloak_core::state::{DEFAULT_DOOR_PORT, SmartPrivatePreset};
 use cloak_core::storage::default_data_dir;
 use cloak_core::surplus::{SurplusPaymentResponse, SurplusX402Terms};
 use cloak_core::taskmarket::{CallerAuth, DeviceGrantPatch, EvmSecp256k1Signer, TaskmarketConfigPatch, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError, dispatch_taskmarket_action, is_shared_taskmarket_action, taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions};
-use cloak_core::trust_bundle::{AttestationSummary, BuildPosture, ReceiptBundle, ReceiptEntry, formal_verification_catalog, sha256_hex, verify_receipt_bundle_bytes, verify_receipt_bundle_file};
+use cloak_core::trust_bundle::formal_verification_catalog;
 use cloak_core::vault::{VaultEntry, WalletRecoveryVault, derive_evm_address_from_key};
 use cloak_core::{AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeModelProfile, TargetShell};
 use cloak_door::anthropic::AnthropicBridge;
@@ -147,7 +148,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "agents" | "mcp_firewall" | "chat" | "anthropic" | "responses" | "diagnostics" => dispatch_agents_and_bridges(op, params),
         "local_ai" => dispatch_local_ai(op, params),
         "models" | "gguf" => dispatch_models(op, params),
-        "rag" | "library_archive" | "private_inbox" | "regents_account" => dispatch_workspace_and_account(op, params),
+        "rag" | "library_archive" | "private_inbox" | "regents_account" | "secrets_broker" => dispatch_workspace_and_account(op, params),
         "local_server" | "failover" | "neural_pii" | "decisions" | "kv_cache" => dispatch_runtime(op, params),
         "providers" | "prime" | "catalog" | "openrouter" => dispatch_providers(op, params),
         "opengradient" => dispatch_opengradient(op, params),
@@ -276,16 +277,7 @@ fn dispatch_funds_and_cloud(op: &str, params: Value) -> FfiResult {
         "surplus.parse_payment_response" => val(SurplusPaymentResponse::parse_headers(&ffi_params!(params; headers: BTreeMap<String, String>).headers)),
 
         // ---- Trust Bundle ----
-        "trust_bundle.build" => {
-            let p = ffi_params!(params; entries: Vec<ReceiptEntry>, build: BuildPosture, tee_attestation: Option<AttestationSummary>, exported_at: Option<String>);
-            let bundle = ReceiptBundle::build(p.entries, p.build, p.tee_attestation, parse_timestamp(p.exported_at.as_deref())?).map_err(|e| FfiError::failed("trust_bundle_error", e))?;
-            let pretty = bundle.to_mac_pretty_json().map_err(|e| FfiError::failed("trust_bundle_error", e))?;
-            Ok(json!({ "bundle": bundle, "prettyJson": String::from_utf8_lossy(&pretty) }))
-        }
-        "trust_bundle.verify_bytes" => val(verify_receipt_bundle_bytes(&b64_decode(&ffi_params!(params; bytes_base64: String).bytes_base64)?)),
-        "trust_bundle.verify_file" => val(verify_receipt_bundle_file(&ffi_params!(params; path: PathBuf).path)),
         "trust_bundle.formal_catalog" => val(formal_verification_catalog()),
-        "trust_bundle.sha256_hex" => Ok(json!({ "sha256": sha256_hex(&b64_decode(&ffi_params!(params; bytes_base64: String).bytes_base64)?) })),
 
         // ---- Job Records ----
         "job_record.seal" => {
@@ -303,26 +295,7 @@ fn dispatch_funds_and_cloud(op: &str, params: Value) -> FfiResult {
         }
 
         // ---- Cloud Usage & Analytics ----
-        "cloud_usage.estimate_tokens" => Ok(json!({ "tokens": estimate_approx_tokens(&ffi_params!(params; messages: Vec<String>).messages) })),
-        "cloud_usage.estimate_cost" => {
-            let p = ffi_params!(params; route: DoorRoute, model: String, messages: Vec<String>, input_usd_per_mtok: Option<f64>, output_usd_per_mtok: Option<f64>, funding_source_label: String, available_capacity_note: Option<String>, #[serde(default)] is_capacity_warning: bool);
-            val(estimate_cloud_cost(p.route, &p.model, &p.messages, p.input_usd_per_mtok, p.output_usd_per_mtok, p.funding_source_label, p.available_capacity_note, p.is_capacity_warning))
-        }
-        "cloud_usage.build_analytics" => {
-            let p = ffi_params!(params; events: Vec<CloudActivityEvent>, range: ActivityRangeFilter, provider_filter: Option<String>, now: Option<String>);
-            val(build_cloud_spend_analytics(&p.events, p.range, p.provider_filter.as_deref(), parse_timestamp(p.now.as_deref())?))
-        }
         "cloud_usage.csv_formula_safe" => Ok(json!({ "safe": csv_formula_safe(&ffi_params!(params; raw: String).raw) })),
-        "cloud_usage.format_activity_csv" => Ok(json!({ "csv": format_cloud_activity_csv(&ffi_params!(params; events: Vec<CloudActivityEvent>).events) })),
-        "cloud_usage.format_activity_json" => Ok(json!({ "json": format_cloud_activity_json(&ffi_params!(params; analytics: CloudSpendAnalytics).analytics).map_err(|e| FfiError::failed("serialize", e))? })),
-        "cloud_usage.compute_tray_credit_glance" => {
-            let p = ffi_params!(params; deposit_expires_unix: Option<u64>, venice_account: Option<VeniceAccountStatus>, now_unix: u64);
-            val(compute_tray_credit_glance(p.deposit_expires_unix, p.venice_account.as_ref(), p.now_unix))
-        }
-        "cloud_usage.parse_venice_rate_limits" => {
-            let p = ffi_params!(params; body_base64: String, via_tor: bool);
-            val(VeniceAccountStatus::parse_rate_limits_body(&b64_decode(&p.body_base64)?, p.via_tor))
-        }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -793,17 +766,32 @@ fn dispatch_workspace_and_account(op: &str, params: Value) -> FfiResult {
         "rag.parse_markdown_metadata" => val(MarkdownNoteMetadata::parse(&ffi_params!(params; markdown: String).markdown)),
         "rag.is_allowed_file" => Ok(json!({ "allowed": is_allowed_rag_file(Path::new(&ffi_params!(params; path: String).path)) })),
         "rag.extract_safe_query_terms" => val(extract_safe_query_terms(&ffi_params!(params; query: String).query)),
-        "library_archive.seal_intelligence_archive" => {
-            let p = ffi_params!(params; bundle: IntelligenceBundle, password: String);
-            let pass = Zeroizing::new(p.password);
-            let bytes = Zeroizing::new(seal_intelligence_archive(&p.bundle, None, &pass).map_err(|e| FfiError::new("archive_error", e))?);
+        "library_archive.seal_envelope" => {
+            let p = ffi_params!(params; version: u8, plaintext_base64: String, password: String);
+            let (pass, plain) = (Zeroizing::new(p.password), Zeroizing::new(b64_decode(&p.plaintext_base64)?));
+            let bytes = Zeroizing::new(seal_raw_envelope(p.version, &pass, &plain).map_err(|e| FfiError::new("archive_error", e))?);
             Ok(json!({ "archiveBase64": b64_encode(&bytes) }))
         }
-        "library_archive.open_archive_bytes" => {
+        "library_archive.open_envelope" => {
             let p = ffi_params!(params; archive_base64: String, password: String);
             let (pass, bytes) = (Zeroizing::new(p.password), Zeroizing::new(b64_decode(&p.archive_base64)?));
-            let opened = open_archive_bytes(&bytes, &pass).map_err(|e| FfiError::new("archive_error", e))?;
-            Ok(json!({ "version": opened.version, "hasCollection": opened.collection.is_some(), "intelligence": opened.intelligence }))
+            let (version, plain) = open_raw_envelope(&bytes, &pass).map_err(|e| FfiError::new("archive_error", e))?;
+            Ok(json!({ "version": version, "plaintextBase64": b64_encode(&plain) }))
+        }
+        "secrets_broker.clean" => {
+            let p = ffi_params!(params; text: String, limit: usize);
+            Ok(json!({ "text": sb::clean(&p.text, p.limit) }))
+        }
+        "secrets_broker.fingerprint" => Ok(json!({ "fingerprint": sb::fingerprint(&b64_decode(&ffi_params!(params; blob_base64: String).blob_base64)?) })),
+        "secrets_broker.resolve_op_path" => Ok(json!({ "path": sb::resolve_op_path(&ffi_params!(default params; configured: Option<String>).configured.unwrap_or_default()) })),
+        "secrets_broker.parse_known_hosts" => val(sb::parse_known_hosts(Path::new(&ffi_params!(params; path: String).path))),
+        "secrets_broker.sshsig_namespace" => Ok(json!({ "namespace": sb::sshsig_namespace(&b64_decode(&ffi_params!(params; sign_request_base64: String).sign_request_base64)?) })),
+        "secrets_broker.login_target" => {
+            let target = sb::login_target(&b64_decode(&ffi_params!(params; sign_request_base64: String).sign_request_base64)?);
+            Ok(match target {
+                Some((fp, user)) => json!({ "hostFingerprint": fp, "user": user }),
+                None => Value::Null,
+            })
         }
         "private_inbox.is_refused_secret_file" => Ok(json!({ "refused": is_refused_secret_file(Path::new(&ffi_params!(params; path: String).path)) })),
         "private_inbox.safe_library_slug" => Ok(json!({ "slug": safe_library_slug(&ffi_params!(params; title: String).title) })),
