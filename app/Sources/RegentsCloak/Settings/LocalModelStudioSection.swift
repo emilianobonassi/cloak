@@ -154,7 +154,7 @@ struct LocalModelStudioSection: View {
                     }
                     if let p = snap.progress, p.overallTotalBytes > 0 {
                         ProgressView(value: Double(p.overallBytesDownloaded), total: Double(p.overallTotalBytes))
-                        Text("\(formatBytes(p.overallBytesDownloaded)) of \(formatBytes(p.overallTotalBytes)) · \(p.filePath)")
+                        Text("\(CloakByteFormat.string(p.overallBytesDownloaded)) of \(CloakByteFormat.string(p.overallTotalBytes)) · \(p.filePath)")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
@@ -174,9 +174,7 @@ struct LocalModelStudioSection: View {
                             .labelsHidden().textFieldStyle(.roundedBorder).controlSize(.small)
                     }
                     ForEach(filtered.prefix(pinnedLimit)) { art in pinnedArtifactRow(art, store: store) }
-                    if filtered.count > pinnedLimit {
-                        Button("Show more (\((filtered.count - pinnedLimit).formatted()) remaining)") { pinnedLimit += 20 }.controlSize(.small)
-                    }
+                    PagedListFooter(total: filtered.count, visible: $pinnedLimit, step: 20)
                 }.padding(.top, 4)
 
                 DisclosureGroup("Compare Baseline vs. Candidate (Side-by-Side)", isExpanded: $showCompare) {
@@ -273,13 +271,13 @@ struct LocalModelStudioSection: View {
             if let art = insp.selectedArtifact {
                 VStack(alignment: .leading, spacing: 2) {
                     if let bytes = art.resourceEstimate.downloadBytesKnown {
-                        Text("Download size: \(formatBytes(bytes))\(art.resourceEstimate.hasMissingFileSizes ? " (partial sizes)" : "")\(art.splitShardCount > 1 ? " · \(art.splitShardCount) split shards" : "")\(art.hasMmprojSibling ? " + vision mmproj" : "")")
+                        Text("Download size: \(CloakByteFormat.string(bytes))\(art.resourceEstimate.hasMissingFileSizes ? " (partial sizes)" : "")\(art.splitShardCount > 1 ? " · \(art.splitShardCount) split shards" : "")\(art.hasMmprojSibling ? " + vision mmproj" : "")")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
                     Text(art.resourceEstimate.fitSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     Text("Performance: \(art.resourceEstimate.performanceStatus)").font(.caption2).foregroundStyle(.tertiary)
                     if let stats = insp.inspectStats {
-                        Text("Bounded inspection: \(stats.requestsUsed) Range request\(stats.requestsUsed == 1 ? "" : "s") · \(formatBytes(stats.bytesFetched)) read")
+                        Text("Bounded inspection: \(stats.requestsUsed) Range request\(stats.requestsUsed == 1 ? "" : "s") · \(CloakByteFormat.string(stats.bytesFetched)) read")
                             .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
                     }
                     appleSiliconLoraPlanDisclosure(weightBytes: art.resourceEstimate.downloadBytesKnown ?? (4 * 1_073_741_824), contextLen: art.ggufMetadata?.contextLength ?? 4096)
@@ -423,7 +421,7 @@ struct LocalModelStudioSection: View {
             if let reason = insp.compatibility.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
             if let art = insp.artifact {
                 if let bytes = art.resourceEstimate.downloadBytesKnown {
-                    Text("Download size: \(formatBytes(bytes)) · \(art.splitShardCount) shard(s)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    Text("Download size: \(CloakByteFormat.string(bytes)) · \(art.splitShardCount) shard(s)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Text(art.resourceEstimate.fitSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 appleSiliconLoraPlanDisclosure(weightBytes: art.resourceEstimate.downloadBytesKnown ?? (4 * 1_073_741_824), contextLen: art.mlxMetadata?.maxPositionEmbeddings ?? 4096)
@@ -563,8 +561,6 @@ struct LocalModelStudioSection: View {
     private func setActivePin(_ id: String) { let dir = dataDirPath; runStudioTask(clearMessages: false) { try CloakFFI.setActivePinnedArtifact(id: id, dataDir: dir) } onSuccess: { pinnedStore = $0; statusText = "Selected the active pin for Connected Apps setup. Choose your Chat model separately." } }
     private func removePin(_ id: String) { let dir = dataDirPath; runStudioTask(clearMessages: false) { try CloakFFI.removePinnedArtifact(id: id, dataDir: dir) } onSuccess: { pinnedStore = $0 } }
 
-    private func formatBytes(_ bytes: UInt64) -> String { bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file) }
-
     @ViewBuilder
     private func appleSiliconLoraPlanDisclosure(weightBytes: UInt64, contextLen: UInt32) -> some View {
         if let plan = try? CloakFFI.estimateAppleSiliconLoraPlan(
@@ -573,7 +569,7 @@ struct LocalModelStudioSection: View {
             DisclosureGroup("Apple Silicon MLX QLoRA Fit (\(plan.fits ? "Fits" : "Tight"))", isExpanded: $showLoraPlan) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(plan.summary).font(.caption2).foregroundStyle(plan.fits ? Color.secondary : .orange).fixedSize(horizontal: false, vertical: true)
-                    Text("Weights \(formatBytes(plan.baseWeightsBytes)) · LoRA r=\(plan.recommendedRank) \(formatBytes(plan.loraAdaptersBytes)) · AdamW \(formatBytes(plan.optimizerStatesBytes)) · Activations \(formatBytes(plan.activationsKvBytes))")
+                    Text("Weights \(CloakByteFormat.string(plan.baseWeightsBytes)) · LoRA r=\(plan.recommendedRank) \(CloakByteFormat.string(plan.loraAdaptersBytes)) · AdamW \(CloakByteFormat.string(plan.optimizerStatesBytes)) · Activations \(CloakByteFormat.string(plan.activationsKvBytes))")
                         .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
                     HStack(spacing: 6) {
                         Text(plan.mlxCommand).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)

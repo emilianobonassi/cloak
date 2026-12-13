@@ -228,7 +228,7 @@ struct ArcFundsSections: View {
                 }
             }
             if !arc.queuedCCTPBurns.isEmpty {
-                let shownBurns = Array(arc.queuedCCTPBurns.prefix(burnsLimit)), remBurns = arc.queuedCCTPBurns.count - shownBurns.count
+                let shownBurns = Array(arc.queuedCCTPBurns.prefix(burnsLimit))
                 let burnsTitle = Text("Pending CCTP V2 Burns (\(arc.queuedCCTPBurns.count.formatted()))").font(.caption.weight(.semibold)).monospacedDigit()
                 let gasPicker = Picker("Base mint gas wallet", selection: $mintGasWallet) { ForEach(ArcMode.MintGasWallet.allCases) { Text($0.title).tag($0) } }
                     .labelsHidden().controlSize(.small).frame(minWidth: 140, maxWidth: 200)
@@ -261,10 +261,7 @@ struct ArcFundsSections: View {
                             }.padding(8).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
-                    if remBurns > 0 {
-                        Button("Show \(min(50, remBurns)) more (\(remBurns.formatted()) remaining)") { burnsLimit += 50 }
-                            .buttonStyle(.cloakPush).controlSize(.small).frame(maxWidth: .infinity)
-                    }
+                    PagedListFooter(total: arc.queuedCCTPBurns.count, visible: $burnsLimit, style: .pushFullWidth)
                 }.padding(.vertical, 4)
             }
             ForEach(arc.recentGatewayTransfers.prefix(3)) { rec in

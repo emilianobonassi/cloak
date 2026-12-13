@@ -41,13 +41,7 @@ extension AppDelegate {
         return nil
     }
 
-    private func quickBarExchange(useTor: Bool) -> Exchange {
-        { [unowned self] request, keep in
-            useTor
-                ? try await self.supervisor.exchange(request: request, keep: keep)
-                : try await self.supervisor.exchangeDirect(request: request, keep: keep)
-        }
-    }
+    private func quickBarExchange(useTor: Bool) -> Exchange { supervisor.tokenExchange(useTor: useTor) }
 
     func makeQuickPrompt() -> QuickPrompt {
         QuickPrompt(

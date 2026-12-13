@@ -4,7 +4,6 @@ import CloakControl
 import CloakFFI
 import CloakSupervisor
 import Foundation
-import LocalAuthentication
 import Observation
 import SwiftUI
 
@@ -325,11 +324,7 @@ struct SendToPrivateWalletSheet: View {
                         }.padding(8).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                 }
-                if darkbloomVaults.count > vaultsLimit {
-                    let rem = darkbloomVaults.count - vaultsLimit
-                    Button("Show \(min(10, rem).formatted()) more (\(rem.formatted()) left)") { vaultsLimit += 10 }
-                        .buttonStyle(.link).font(.caption).monospacedDigit()
-                }
+                PagedListFooter(total: darkbloomVaults.count, visible: $vaultsLimit, step: 10, suffix: "left", style: .link)
             }
         }
     }
@@ -365,13 +360,13 @@ struct SendToPrivateWalletSheet: View {
     }
     nonisolated private static func loadSourceKeyHex(_ kind: CloakFundedSourceWallet.SourceKind) throws -> String? {
         let data: Data? = switch kind { case .taskmarket, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() }
-        return data.map { "0x" + $0.map { String(format: "%02x", $0) }.joined() }
+        return data.map { "0x" + $0.cloakHexString }
     }
     private func executeTransfer() async {
         guard guardsReady, let src = activeSource, let dest = privateDest, let torSock = supervisor.torSocket else { errorMessage = "Tor and Private Funds prerequisites must all be green before depositing."; return }
         errorMessage = nil; statusMessage = nil; busy = true; defer { busy = false }
         let useRelay = willUseRelayPermit
-        guard (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Deposit \(amountText) \(useRelay ? "USDC" : asset) from \(src.label) to Cloak Private Funds staging address over Tor")) == true else { errorMessage = "Touch ID / password authentication cancelled."; return }
+        guard (try? await OwnerAuth.authenticateForSigning(reason: "Deposit \(amountText) \(useRelay ? "USDC" : asset) from \(src.label) to Cloak Private Funds staging address over Tor", bypassGrace: true)) != nil else { errorMessage = "Touch ID / password authentication cancelled."; return }
         let dir = Launch.layout.support.path, profile = settings.securityProfile.rawValue, selAsset = asset
         let keyHex: String?; do { keyHex = try Self.loadSourceKeyHex(src.kind) } catch { errorMessage = "Could not read \(src.label) key from Keychain."; return }
         if !useRelay {

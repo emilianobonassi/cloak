@@ -7,11 +7,12 @@ import os
 
 @MainActor
 @Observable
-final class SurplusMode {
+final class SurplusMode: EVMWalletMode {
+    typealias WalletNS = SurplusWalletKeychain
     struct Partial { let press: Int; var text: String }
     let supervisor: Supervisor; let settings: AppSettings
 
-    private(set) var presence = WalletPresence.looking
+    var presence = WalletPresence.looking
     private(set) var hasKey: Bool?
     private(set) var models: [SurplusModel]?
     @ObservationIgnored private var modelsFetchedAt: Date?
@@ -71,10 +72,7 @@ final class SurplusMode {
         permit2Stop = nil; listStop = nil; keyAccountStop = nil; probeResult = nil; probeStop = nil
     }
 
-    private var exchange: Exchange {
-        let useTor = settings.tokenTor
-        return { [supervisor] req, keep in useTor ? try await supervisor.exchange(request: req, keep: keep) : try await supervisor.exchangeDirect(request: req, keep: keep) }
-    }
+    private var exchange: Exchange { supervisor.tokenExchange(useTor: settings.tokenTor) }
     func transport(_ identity: String) -> SurplusTransport {
         let useTor = settings.tokenTor
         return Remote.surplusTransport(identity: identity) { [supervisor] in useTor ? try await supervisor.surplus($0) : try await supervisor.surplusDirect($0) }
@@ -147,20 +145,9 @@ final class SurplusMode {
         }
     }
 
-    func findWallet() async {
-        guard presence != .creating, presence.address == nil else { return }
-        presence = .looking
-        do throws(Keychain.Failure) { let addr = try await SurplusWalletKeychain.address(); if presence == .looking { presence = WalletPresence(.success(addr)) } }
-        catch { if presence == .looking { presence = .unreadable } }
-    }
-    private func provisionWallet(_ kind: OfflineWalletProvision) async throws(RemoteStop) {
-        guard presence.create() else { return }; walletStop = nil
-        do throws(RemoteStop) { presence = .held(address: try await SurplusWalletKeychain.provision(kind)); if running { await refreshBalances() } }
-        catch { presence = .absent; walletStop = error; throw error }
-    }
-    func createWallet() async { try? await provisionWallet(.create) }
-    func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
-    func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
+    func willProvisionWallet() { walletStop = nil }
+    func didProvisionWallet() async { if running { await refreshBalances() } }
+    func didFailProvisionWallet(_ error: RemoteStop) { walletStop = error }
     func findKey() async {
         keyGeneration &+= 1; let gen = keyGeneration
         do { let ok = try await ProviderKeychain.surplus.has(); if gen == keyGeneration { hasKey = ok } }

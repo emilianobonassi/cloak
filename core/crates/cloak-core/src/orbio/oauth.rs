@@ -3,11 +3,10 @@
 //! and separate offline `disconnect_local()` vs upstream `revoke_upstream()`.
 
 use std::{
-    collections::HashMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    sync::Arc,
     time::Duration,
 };
 
@@ -43,38 +42,14 @@ const REFRESH_LEAD_SECS: i64 = 60;
 
 const LOOPBACK_CALLBACK_PATH: &str = "/oauth/orbio/callback";
 
-pub(crate) fn canonical_data_dir_key(data_dir: &Path) -> PathBuf {
-    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
-}
-
 fn shared_refresh_lock_for(session_path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let key = session_path
-        .parent()
-        .map(canonical_data_dir_key)
-        .map(|p| p.join(SESSION_FILENAME))
-        .unwrap_or_else(|| session_path.to_path_buf());
-    let mut g = LOCKS
-        .get_or_init(|| StdMutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(g.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    static LOCKS: crate::storage::PathKeyedCache<Mutex<()>> = crate::storage::PathKeyedCache::new();
+    LOCKS.get_or_init(session_path, || Mutex::new(()))
 }
-
-type PendingOAuthMap = HashMap<PathBuf, Arc<Mutex<Option<OrbioPendingOAuth>>>>;
 
 fn shared_pending_for(session_path: &Path) -> Arc<Mutex<Option<OrbioPendingOAuth>>> {
-    static PENDING: OnceLock<StdMutex<PendingOAuthMap>> = OnceLock::new();
-    let key = session_path
-        .parent()
-        .map(canonical_data_dir_key)
-        .map(|p| p.join(SESSION_FILENAME))
-        .unwrap_or_else(|| session_path.to_path_buf());
-    let mut g = PENDING
-        .get_or_init(|| StdMutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(g.entry(key).or_insert_with(|| Arc::new(Mutex::new(None))))
+    static PENDING: crate::storage::PathKeyedCache<Mutex<Option<OrbioPendingOAuth>>> = crate::storage::PathKeyedCache::new();
+    PENDING.get_or_init(session_path, || Mutex::new(None))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +430,11 @@ impl OrbioOAuthManager {
         sess.uncertain_reason = Some("Token refresh interrupted before replacement token was saved.".into());
         self.save_session(&sess)?;
 
+        let fail_uncertain = |sess: &mut SealedOrbioSession, saved_reason: String, err_reason: String| -> OrbioError {
+            sess.uncertain_reason = Some(saved_reason);
+            let _ = self.save_session(sess);
+            OrbioError::RefreshUncertain(err_reason)
+        };
         let token_url = format!("{}/api/oauth/token", self.issuer_base);
         let resp = match client
             .post(&token_url)
@@ -467,21 +447,13 @@ impl OrbioOAuthManager {
             .await
         {
             Ok(r) => r,
-            Err(e) => {
-                sess.uncertain_reason = Some(format!("Network error during refresh: {e}"));
-                let _ = self.save_session(&sess);
-                return Err(OrbioError::RefreshUncertain(format!("network error: {e}")));
-            }
+            Err(e) => return Err(fail_uncertain(&mut sess, format!("Network error during refresh: {e}"), format!("network error: {e}"))),
         };
 
         let status = resp.status().as_u16();
         let body: Value = match resp.json().await {
             Ok(v) => v,
-            Err(e) => {
-                sess.uncertain_reason = Some(format!("Truncated refresh response: {e}"));
-                let _ = self.save_session(&sess);
-                return Err(OrbioError::RefreshUncertain(format!("truncated response: {e}")));
-            }
+            Err(e) => return Err(fail_uncertain(&mut sess, format!("Truncated refresh response: {e}"), format!("truncated response: {e}"))),
         };
 
         if !(200..300).contains(&status) {
@@ -492,34 +464,28 @@ impl OrbioOAuthManager {
                 .and_then(Value::as_str)
                 .unwrap_or("refresh rejected");
             if err_code.eq_ignore_ascii_case("invalid_grant") || status == 401 {
+                let msg = format!("Orbio session revoked (HTTP {status}: {err_msg}). Reconnect your account.");
                 sess.revoked = true;
                 sess.refresh_uncertain = false;
-                sess.uncertain_reason = Some(format!("Orbio session revoked (HTTP {status}: {err_msg}). Reconnect your account."));
+                sess.uncertain_reason = Some(msg.clone());
                 let _ = self.save_session(&sess);
-                return Err(OrbioError::OAuthFailed(format!(
-                    "Orbio session revoked (HTTP {status}: {err_msg}). Reconnect your account."
-                )));
+                return Err(OrbioError::OAuthFailed(msg));
             }
-            sess.uncertain_reason = Some(format!("HTTP {status}: {err_msg}"));
-            let _ = self.save_session(&sess);
-            return Err(OrbioError::RefreshUncertain(format!("HTTP {status}: {err_msg}")));
+            let detail = format!("HTTP {status}: {err_msg}");
+            return Err(fail_uncertain(&mut sess, detail.clone(), detail));
         }
 
         let Some(new_access) = body.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            sess.uncertain_reason = Some("Refresh response missing access_token.".into());
-            let _ = self.save_session(&sess);
-            return Err(OrbioError::RefreshUncertain("refresh response missing access_token".into()));
+            return Err(fail_uncertain(&mut sess, "Refresh response missing access_token.".into(), "refresh response missing access_token".into()));
         };
         let Some(new_refresh) = body
             .get("refresh_token")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty() && *s != old_refresh.as_str())
         else {
-            sess.uncertain_reason = Some(
+            return Err(fail_uncertain(
+                &mut sess,
                 "Refresh response omitted a rotated single-use refresh_token; refusing to retain consumed token.".into(),
-            );
-            let _ = self.save_session(&sess);
-            return Err(OrbioError::RefreshUncertain(
                 "refresh response missing rotated refresh_token".into(),
             ));
         };

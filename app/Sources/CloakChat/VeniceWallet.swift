@@ -1,3 +1,4 @@
+import CloakControl
 import Foundation
 
 public struct VeniceSigner: Sendable {
@@ -132,7 +133,7 @@ enum VeniceWallet {
         return Data(payment.encoded.utf8).base64EncodedString()
     }
 
-    static func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
+    static func hex(_ bytes: [UInt8]) -> String { bytes.cloakHexString }
 }
 
 extension Venice {

@@ -249,9 +249,6 @@ public final class Door {
         let economyDecision, economyReason: String?
     }
     private enum RequestWire: Sendable { case chatCompletions, anthropic, responses }
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest req: URLRequest) async -> URLRequest? { nil }
-    }
 
     private var opened: UInt16?; private var serving: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var access = Access.unread; @ObservationIgnored private var listener: NWListener?; @ObservationIgnored private var openWaiters: [CheckedContinuation<Void, Never>] = []
@@ -512,8 +509,7 @@ public final class Door {
             return ConnectionCheck(ok: false, summary: "Invalid local Cloak Incognito address.")
         }
         var req = URLRequest(url: url); req.httpMethod = "GET"; req.timeoutInterval = 15; req.setValue("Bearer \(pass)", forHTTPHeaderField: "Authorization"); req.setValue("1", forHTTPHeaderField: "X-Cloak-Health-Check")
-        let cfg = URLSessionConfiguration.ephemeral; cfg.connectionProxyDictionary = [:]; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false; cfg.urlCache = nil
-        let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil); defer { session.invalidateAndCancel() }
+        let session = URLSession.cloakEphemeralNoRedirect(bypassProxies: true); defer { session.invalidateAndCancel() }
         let started = ContinuousClock.now
         do {
             let (data, res) = try await session.data(for: req), elapsed = started.duration(to: .now)

@@ -166,22 +166,25 @@ fn expected_sha256_for_sidecar(path: &Path, allow_env: bool) -> Option<String> {
             })
         })
 }
-pub fn verify_sidecar_sha256(path: &Path, expected_hex: Option<&str>) -> Result<VerifiedSidecar, AppError> {
-    let meta = fs::symlink_metadata(path).map_err(|_| AppError::Runtime("cloak-wallet sidecar binary was not found on disk.".into()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() { return Err(AppError::Runtime("Refusing to launch cloak-wallet: binary path is not a regular file.".into())); }
-    let expected = expected_hex.and_then(valid_sha256).ok_or_else(|| AppError::Runtime("Refusing to launch cloak-wallet: missing SHA-256 verification digest.".into()))?;
+pub(crate) fn verify_pinned_sidecar_binary(path: &Path, expected_hex: Option<&str>, name: &str) -> Result<String, AppError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| AppError::Runtime(format!("{name} sidecar binary was not found on disk.")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() { return Err(AppError::Runtime(format!("Refusing to launch {name}: binary path is not a regular file."))); }
+    let expected = expected_hex.and_then(valid_sha256).ok_or_else(|| AppError::Runtime(format!("Refusing to launch {name}: missing SHA-256 verification digest.")))?;
     let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let key = (path.to_path_buf(), meta.len(), mtime_ns);
     type HashCache = Mutex<HashMap<(PathBuf, u64, u128), String>>;
     static HASH_CACHE: OnceLock<HashCache> = OnceLock::new();
     let cache = HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let actual = if let Some(hit) = cache.lock().ok().and_then(|g| g.get(&key).cloned()) { hit } else {
-        let h = sha256_file_hex(path).map_err(|_| AppError::Runtime("Could not read cloak-wallet binary for integrity check.".into()))?;
+        let h = sha256_file_hex(path).map_err(|_| AppError::Runtime(format!("Could not read {name} binary for integrity check.")))?;
         if let Ok(mut g) = cache.lock() { if g.len() > 8 { g.clear(); } g.insert(key, h.clone()); }
         h
     };
-    if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) { return Err(AppError::Runtime("Refusing to launch cloak-wallet: SHA-256 integrity verification failed.".into())); }
-    Ok(VerifiedSidecar { path: path.to_path_buf(), sha256_hex: actual })
+    if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) { return Err(AppError::Runtime(format!("Refusing to launch {name}: SHA-256 integrity verification failed."))); }
+    Ok(actual)
+}
+pub fn verify_sidecar_sha256(path: &Path, expected_hex: Option<&str>) -> Result<VerifiedSidecar, AppError> {
+    Ok(VerifiedSidecar { path: path.to_path_buf(), sha256_hex: verify_pinned_sidecar_binary(path, expected_hex, "cloak-wallet")? })
 }
 
 // --- Loopback Host-Allowlist Tunnel (HTTP CONNECT -> Tor SOCKS5 / Direct) ---
@@ -487,7 +490,32 @@ where F: FnMut(i64, bool) -> Fut + Send + 'static, Fut: Future<Output = ()> + Se
     });
 }
 
-pub struct ChildWalletTransport { child: Child, stdin: Option<ChildStdin>, stdout: BufReader<ChildStdout>, _job: ProcessJobObject, tunnel: Option<ShieldedWalletTunnel> }
+pub(crate) struct ManagedJsonLineChild { child: Child, stdin: Option<ChildStdin>, stdout: BufReader<ChildStdout>, _job: ProcessJobObject, tunnel: Option<ShieldedWalletTunnel> }
+impl ManagedJsonLineChild {
+    pub(crate) fn spawn(cmd: Command, label: &str, tunnel: Option<ShieldedWalletTunnel>) -> Result<Self, AppError> {
+        let (child, stdin, stdout, _job) = spawn_managed_sidecar(cmd, label)?;
+        Ok(Self { child, stdin: Some(stdin), stdout, _job, tunnel })
+    }
+    pub(crate) fn write_line(&mut self, line: Zeroizing<Vec<u8>>) -> bool {
+        let ok = self.stdin.as_mut().is_some_and(|s| s.write_all(&line).is_ok() && s.write_all(b"\n").is_ok() && s.flush().is_ok());
+        drop(line);
+        if !ok { self.stop(); }
+        ok
+    }
+    pub(crate) fn read_line_into(&mut self, buf: &mut Vec<u8>) -> bool {
+        buf.clear();
+        if matches!(self.stdout.read_until(b'\n', buf), Ok(0) | Err(_)) { self.stop(); return false; }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) { buf.pop(); }
+        true
+    }
+    pub(crate) fn is_alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
+    pub(crate) fn stop(&mut self) { stop_managed_sidecar(&mut self.child, &mut self.stdin, &mut self._job, &mut self.tunnel); }
+    pub(crate) fn child_pid(&self) -> Option<u32> { Some(self.child.id()) }
+    pub(crate) fn tunnel_shutdown(&self) -> Option<watch::Sender<bool>> { self.tunnel.as_ref().map(|t| t.shutdown_handle()) }
+}
+impl Drop for ManagedJsonLineChild { fn drop(&mut self) { self.stop(); } }
+
+pub struct ChildWalletTransport(ManagedJsonLineChild);
 impl ChildWalletTransport {
     pub fn spawn(verified: &VerifiedSidecar, tunnel: Option<ShieldedWalletTunnel>, test_chain_port: Option<u16>, data_dir: &Path) -> Result<Self, AppError> {
         let artifact_port = std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|_| AppError::Runtime("Cloak couldn’t reserve a loopback artifact port for the wallet.".into()))?;
@@ -495,20 +523,15 @@ impl ChildWalletTransport {
         cmd.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("CLOAK_APP_SUPPORT_DIR", data_dir);
         #[cfg(unix)] if let Ok(path) = std::env::var("PATH") { cmd.env("PATH", path); }
         for (k, v) in build_sidecar_proxy_env(tunnel.as_ref().map(|t| t.port()), test_chain_port, artifact_port) { cmd.env(k, v); }
-        let (child, stdin, stdout, _job) = spawn_managed_sidecar(cmd, "The wallet engine")?;
-        Ok(Self { child, stdin: Some(stdin), stdout, _job, tunnel })
+        Ok(Self(ManagedJsonLineChild::spawn(cmd, "The wallet engine", tunnel)?))
     }
 }
 impl WalletEngineTransport for ChildWalletTransport {
     fn request(&mut self, request_line: Zeroizing<Vec<u8>>, on_progress: Option<&ProgressSink>) -> Result<Value, EngineCallError> {
-        let Some(stdin) = self.stdin.as_mut() else { return Err(EngineCallError::Transport(WALLET_STOPPED.into())); };
-        if stdin.write_all(&request_line).is_err() || stdin.write_all(b"\n").is_err() || stdin.flush().is_err() { self.stop(); return Err(EngineCallError::Transport(WALLET_STOPPED.into())); }
-        drop(request_line);
+        if !self.0.write_line(request_line) { return Err(EngineCallError::Transport(WALLET_STOPPED.into())); }
         let mut buf = Zeroizing::new(Vec::new());
         loop {
-            buf.clear();
-            if matches!(self.stdout.read_until(b'\n', &mut buf), Ok(0) | Err(_)) { self.stop(); return Err(EngineCallError::Transport(WALLET_STOPPED.into())); }
-            while matches!(buf.last(), Some(b'\n' | b'\r')) { buf.pop(); }
+            if !self.0.read_line_into(&mut buf) { return Err(EngineCallError::Transport(WALLET_STOPPED.into())); }
             let parsed = parse_engine_line(&buf);
             buf.clear();
             match parsed {
@@ -519,12 +542,11 @@ impl WalletEngineTransport for ChildWalletTransport {
             }
         }
     }
-    fn is_alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
-    fn stop(&mut self) { stop_managed_sidecar(&mut self.child, &mut self.stdin, &mut self._job, &mut self.tunnel); }
-    fn child_pid(&self) -> Option<u32> { Some(self.child.id()) }
-    fn tunnel_shutdown(&self) -> Option<watch::Sender<bool>> { self.tunnel.as_ref().map(|t| t.shutdown_handle()) }
+    fn is_alive(&mut self) -> bool { self.0.is_alive() }
+    fn stop(&mut self) { self.0.stop(); }
+    fn child_pid(&self) -> Option<u32> { self.0.child_pid() }
+    fn tunnel_shutdown(&self) -> Option<watch::Sender<bool>> { self.0.tunnel_shutdown() }
 }
-impl Drop for ChildWalletTransport { fn drop(&mut self) { self.stop(); } }
 
 enum EngineLine { Progress(ShieldedProgressEventDto), Ok(Value), Error(EngineFailure) }
 fn parse_engine_line(bytes: &[u8]) -> Result<EngineLine, String> {
@@ -849,13 +871,19 @@ impl ShieldedWalletManager {
         if let Err(e) = self.ensure_open_session(rt, false).await { return Ok(ShieldedEngineClient::unavailable_obj(&e.to_string(), fallback)); }
         match self.with_live_session(label, f).await { Ok(v) => Ok(v), Err(AppError::Runtime(m)) if m == "Wallet session is not open." => Ok(ShieldedEngineClient::unavailable_obj(&m, fallback)), Err(e) => Err(e) }
     }
+    async fn require_owner_stable(&self, app: &AppHandle, prompt: &str, cancel: &str, changed_msg: &str) -> Result<(), AppError> {
+        let (pre_gen, pre_net) = (self.session_generation(), self.current_network());
+        crate::funds::require_owner(app, prompt, cancel).await?;
+        if self.session_generation() != pre_gen || self.current_network() != pre_net { return Err(AppError::InvalidInput(changed_msg.into())); }
+        Ok(())
+    }
     async fn run_offline_engine<T: Send + 'static>(&self, rt: &CloakRuntime, label: &str, f: impl FnOnce(&mut ShieldedEngineClient) -> Result<T, AppError> + Send + 'static) -> Result<T, AppError> {
         let (mut client, _) = self.spawn_engine_for_network(rt, None, false).await?;
         tokio::task::spawn_blocking(move || { let r = f(&mut client); client.stop(); r }).await.map_err(|e| AppError::Runtime(format!("{label} worker failed: {e}")))?
     }
 }
 
-async fn require_owner(app: &AppHandle, prompt: &str, cancel: &str) -> Result<(), AppError> { if !crate::funds::confirm_owner_for(app, prompt).await? { return Err(AppError::Vault(cancel.into())); } Ok(()) }
+use crate::funds::require_owner;
 fn progress_sink(app: AppHandle) -> impl Fn(ShieldedProgressEventDto) + Send + Sync + 'static { move |evt| { let _ = app.emit(EVENT_SHIELDED_WALLET_PROGRESS, evt); } }
 fn vault_err(err: WalletVaultError) -> AppError { match err { WalletVaultError::AlreadySaved | WalletVaultError::InvalidSecret | WalletVaultError::NotFound => AppError::InvalidInput(err.to_string()), _ => AppError::Storage(err.to_string()) } }
 fn hw_err(err: HardwareCustodyError) -> AppError {
@@ -920,11 +948,7 @@ async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app
         else { ("Confirm it's you to execute this verified Private Swap.", "Owner verification was canceled, so the Private Swap was not executed.", "Private swap execute") };
     let (qid_in, hash_in, eph_in) = if is_ai { let r: PrivateAiFundExecuteRequestDto = parse_payload(Some(p))?; (r.quote_id, r.exact_quote_sha256, Some(r.fresh_ephemeral_address)) }
         else { let r: PrivateSwapExecuteRequestDto = parse_payload(Some(p))?; (r.quote_id, r.exact_quote_sha256, None) };
-    let (pre_gen, pre_net) = (w.session_generation(), w.current_network());
-    require_owner(app, prompt, cancel).await?;
-    if w.session_generation() != pre_gen || w.current_network() != pre_net {
-        return Err(AppError::InvalidInput("Network or wallet session changed during verification. Request a fresh quote.".into()));
-    }
+    w.require_owner_stable(app, prompt, cancel, "Network or wallet session changed during verification. Request a fresh quote.").await?;
     w.ensure_open_session(rt, true).await?;
     let (pub_addr, tor_active) = { let g = w.session.lock().await; (g.as_ref().and_then(|l| l.opened.public_address.clone()), g.as_ref().is_some_and(|l| l.transport_mode == TransportModeDto::Tor)) };
     let (cfg, now) = (rt.door_state.config(), chrono::Utc::now().timestamp());
@@ -1100,11 +1124,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         "sweepEphemeral" => {
             let req: SweepEphemeralRequestDto = parse_payload(Some(p))?;
-            let (pre_gen, pre_net) = (w.session_generation(), w.current_network());
-            require_owner(&app, "Confirm it's you to sweep ephemeral funds back to your shielded 0zk address.", "Owner verification was canceled, so the ephemeral sweep was not sent.").await?;
-            if w.session_generation() != pre_gen || w.current_network() != pre_net {
-                return Err(AppError::InvalidInput("Network or wallet session changed during verification. Review the ephemeral vault again.".into()));
-            }
+            w.require_owner_stable(&app, "Confirm it's you to sweep ephemeral funds back to your shielded 0zk address.", "Owner verification was canceled, so the ephemeral sweep was not sent.", "Network or wallet session changed during verification. Review the ephemeral vault again.").await?;
             let (own_0zk, res_opt) = w.run_live_op(rt, "Sweep ephemeral", true, move |l| {
                 let own_0zk = l.opened.private_address.clone();
                 if let Some(ref dest) = req.destination_private_address { validate_sweep_destination_is_0zk(dest, &own_0zk).map_err(hw_err)?; }
@@ -1116,11 +1136,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
         }
         "prewarmArtifacts" | "privacyPoolsPrewarm" | "privacyPoolsSync" | "privacyPoolsPrepare" | "privacyPoolsExecute" | "privacyPoolsReconcile" | "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan" | "resolveEns" => {
             if op == "privacyPoolsExecute" {
-                let (pre_gen, pre_net) = (w.session_generation(), w.current_network());
-                require_owner(&app, "Confirm it's you to authorize this Privacy Pools v2 operation.", "Owner verification was canceled, so the Privacy Pools operation was not executed.").await?;
-                if w.session_generation() != pre_gen || w.current_network() != pre_net {
-                    return Err(AppError::InvalidInput("Network or wallet session changed during verification. Prepare the Privacy Pools operation again.".into()));
-                }
+                w.require_owner_stable(&app, "Confirm it's you to authorize this Privacy Pools v2 operation.", "Owner verification was canceled, so the Privacy Pools operation was not executed.", "Network or wallet session changed during verification. Prepare the Privacy Pools operation again.").await?;
             }
             let (engine_op, with_prog, params) = match op.as_str() {
                 "prewarmArtifacts" => ("prewarm", true, json!({})),

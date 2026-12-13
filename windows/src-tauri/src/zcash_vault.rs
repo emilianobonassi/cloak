@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use cloak_core::{SecretBacking, SecretStore, make_owner_only_dir, set_owner_only_file_permissions, write_owner_only_atomically};
+use cloak_core::{SecretBacking, SecretStore};
+use crate::platform_io::{RegularFileCheck, canonical_profile_path, check_regular_non_symlink, prepare_non_symlink_owner_dir, write_owner_only_file};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -100,15 +101,14 @@ impl ZcashWalletVault {
     }
     pub fn prepare_dir(&self) -> Result<PathBuf, ZcashVaultError> {
         for d in [self.data_dir.join(ZCASH_VAULT_FOLDER), self.network_dir()] {
-            if fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_symlink()) { return Err(ZcashVaultError::FolderUnavailable); }
-            make_owner_only_dir(&d).map_err(|_| ZcashVaultError::FolderUnavailable)?;
+            prepare_non_symlink_owner_dir(&d).map_err(|()| ZcashVaultError::FolderUnavailable)?;
         }
         Ok(self.network_dir())
     }
     pub fn exists(&self) -> Result<bool, ZcashVaultError> {
-        match fs::symlink_metadata(self.seed_path()) {
-            Ok(m) if !m.file_type().is_symlink() && m.is_file() => Ok(true), Ok(_) => Err(ZcashVaultError::CorruptVault),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false), Err(_) => Err(ZcashVaultError::FolderUnavailable),
+        match check_regular_non_symlink(&self.seed_path()) {
+            RegularFileCheck::Present => Ok(true), RegularFileCheck::Missing => Ok(false),
+            RegularFileCheck::Corrupt => Err(ZcashVaultError::CorruptVault), RegularFileCheck::IoError => Err(ZcashVaultError::FolderUnavailable),
         }
     }
     fn require_non_keyfile(p: &dyn ZcashVaultProtector) -> Result<SecretBacking, ZcashVaultError> { let b = p.backing(); if b == SecretBacking::LocalKeyFile { Err(ZcashVaultError::LocalKeyFileForbidden) } else { Ok(b) } }
@@ -121,8 +121,8 @@ impl ZcashWalletVault {
         let backing = Self::require_non_keyfile(protector)?; let _ = self.prepare_dir()?; if self.exists()? { return Err(ZcashVaultError::AlreadySaved); }
         let seed_json = Zeroizing::new(serde_json::to_vec(record).map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))?);
         let (seed_env, dbkey_env) = (self.seal_blob(&seed_json, b"seed", backing, protector)?, self.seal_blob(db_key, b"dbkey", backing, protector)?);
-        write_owner_only_atomically(&self.seed_path(), &seed_env).and_then(|()| set_owner_only_file_permissions(&self.seed_path())).map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))?;
-        if let Err(err) = write_owner_only_atomically(&self.dbkey_path(), &dbkey_env).and_then(|()| set_owner_only_file_permissions(&self.dbkey_path())) {
+        write_owner_only_file(&self.seed_path(), &seed_env).map_err(|e| ZcashVaultError::VaultProtection(e.to_string()))?;
+        if let Err(err) = write_owner_only_file(&self.dbkey_path(), &dbkey_env) {
             let _ = fs::remove_file(self.seed_path()); return Err(ZcashVaultError::VaultProtection(err.to_string()));
         }
         Ok(())
@@ -153,8 +153,7 @@ impl ZcashWalletVault {
         Ok(Zeroizing::new(protector.unprotect(&BASE64.decode(env.payload_base64.as_bytes()).map_err(|_| ZcashVaultError::CorruptVault)?, &ent).map_err(ZcashVaultError::VaultProtection)?))
     }
     fn entropy_bytes(&self, kind: &[u8]) -> Vec<u8> {
-        let c = fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone()).to_string_lossy().replace('\\', "/");
-        [ZCASH_ENTROPY_DOMAIN, self.network.as_str().as_bytes(), b"/", kind, b"/", c.as_bytes()].concat()
+        [ZCASH_ENTROPY_DOMAIN, self.network.as_str().as_bytes(), b"/", kind, b"/", canonical_profile_path(&self.data_dir).as_bytes()].concat()
     }
 }
 

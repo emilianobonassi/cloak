@@ -287,7 +287,6 @@ public final class AntseedMode {
 
     public func stopBuyer() async { await halt(.buyer) }
     public func stopSeller() async { await halt(.seller) }
-    public func stopDashboard() async { await halt(.dashboard) }
 
     public func enforce(allowsCloud: Bool, allowsServing: Bool) async {
         if !allowsCloud {

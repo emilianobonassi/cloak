@@ -108,3 +108,45 @@ final class ShieldedWalletTor: Sendable {
         return URL(filePath: created, directoryHint: .isDirectory)
     }
 }
+
+/// Shared single-flight Tor process lifecycle used by Shielded EVM and Zcash wallets.
+@MainActor
+final class SingleFlightTorLauncher {
+    private(set) var running: ShieldedWalletTor?
+    private var inFlight: Task<ShieldedWalletTor, any Error>?
+
+    var isRunning: Bool { running?.isRunning == true }
+    var pid: pid_t? { isRunning ? running?.pid : nil }
+
+    func stop() {
+        inFlight?.cancel(); inFlight = nil
+        running?.stop(); running = nil
+    }
+
+    func ensureRunning(
+        dataDirectory: URL,
+        onStart: () -> Void,
+        stillValid: () -> Bool,
+        onConnected: () -> Void,
+        onError: (any Error) -> Void
+    ) async throws -> ShieldedWalletTor {
+        if let existing = running, existing.isRunning { onConnected(); return existing }
+        if let task = inFlight { return try await task.value }
+        onStart()
+        let exe = ShieldedWalletTor.bundledExecutable
+        let task = Task { try await ShieldedWalletTor.start(executable: exe, dataDirectory: dataDirectory) }
+        inFlight = task
+        do {
+            let started = try await task.value
+            guard inFlight == task, stillValid() else {
+                started.stop()
+                if inFlight == task { inFlight = nil }
+                throw CancellationError()
+            }
+            inFlight = nil; running = started; onConnected(); return started
+        } catch {
+            guard inFlight == task else { throw CancellationError() }
+            inFlight = nil; onError(error); throw error
+        }
+    }
+}

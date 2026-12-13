@@ -201,11 +201,8 @@ struct ApprovedFoldersRows: View {
                 }
             }
             if folders.count > shownLimit {
-                let rem = folders.count - shownLimit
-                let step = min(20, rem)
                 HStack(spacing: 10) {
-                    Button("Show \(step.formatted()) more (\(rem.formatted()) left)") { shownLimit += 20 }
-                        .buttonStyle(.link).font(.caption).monospacedDigit()
+                    PagedListFooter(total: folders.count, visible: $shownLimit, step: 20, suffix: "left", style: .link)
                     if shownLimit > 20 { Button("Show fewer") { shownLimit = 20 }.buttonStyle(.link).font(.caption) }
                 }
             } else if folders.count > 20 && shownLimit > 20 {

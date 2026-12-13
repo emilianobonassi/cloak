@@ -4,7 +4,51 @@ use std::fs::{self, OpenOptions}; use std::io::{self, Write}; use std::path::{Pa
 #[cfg(not(windows))] use pbkdf2::pbkdf2_hmac;
 #[cfg(not(windows))] use rand::RngCore; use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(not(windows))] use sha2::Sha512; use thiserror::Error; use uuid::Uuid;
-#[cfg(not(windows))] use zeroize::{Zeroize, Zeroizing};
+#[cfg(not(windows))] use zeroize::Zeroize;
+use zeroize::Zeroizing;
+/// Process-wide cache of shared instances keyed by canonicalized path (handles non-existent leaf paths via parent canonicalization).
+pub struct PathKeyedCache<T>(std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<T>>>>);
+impl<T> PathKeyedCache<T> {
+    pub const fn new() -> Self { Self(std::sync::OnceLock::new()) }
+    pub fn get_or_init(&self, path: &Path, init: impl FnOnce() -> T) -> std::sync::Arc<T> {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| {
+            path.parent().and_then(|p| fs::canonicalize(p).ok()).and_then(|p| path.file_name().map(|n| p.join(n))).unwrap_or_else(|| path.to_path_buf())
+        });
+        let mut g = self.0.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+        std::sync::Arc::clone(g.entry(key).or_insert_with(|| std::sync::Arc::new(init())))
+    }
+}
+impl<T> Default for PathKeyedCache<T> { fn default() -> Self { Self::new() } }
+
+/// Reads and JSON-deserializes an optional file, returning `None` on missing or unreadable data.
+pub(crate) fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Bounded newest-first persisted receipt history (owner-only atomic JSON).
+pub(crate) struct ReceiptHistory<T> {
+    path: PathBuf,
+    max: usize,
+    items: std::sync::Mutex<Vec<T>>,
+}
+impl<T: Clone + Serialize + DeserializeOwned> ReceiptHistory<T> {
+    pub(crate) fn load(path: PathBuf, max: usize) -> Self {
+        let loaded = read_json_opt(&path).unwrap_or_default();
+        Self { path, max, items: std::sync::Mutex::new(loaded) }
+    }
+    pub(crate) fn recent(&self) -> Vec<T> {
+        self.items.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub(crate) fn record(&self, item: T) {
+        if let Ok(mut g) = self.items.lock() {
+            g.insert(0, item);
+            g.truncate(self.max);
+            if let Ok(bytes) = serde_json::to_vec_pretty(&*g) {
+                let _ = write_owner_only_atomically(&self.path, &bytes);
+            }
+        }
+    }
+}
 #[derive(Debug, Error)] pub enum StorageError { #[error("Cloak couldn't read or save a file. Check free space, then try again.")] Io(#[from] io::Error),
     #[error("Cloak couldn't lock or unlock a saved secret. Try again.")] Crypto(String), #[error("Cloak couldn't keep a file private to your account. Try again.")]
     Permissions(String), }
@@ -211,6 +255,21 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
     pub fn unprotect(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, StorageError> {
         #[cfg(windows)] { windows_impl::dpapi_unprotect(ciphertext, entropy) }
         #[cfg(not(windows))] { self.unix_unprotect(ciphertext, entropy) } }
+    pub fn save_sealed_json<T: Serialize>(&self, path: &Path, value: &T, entropy: &[u8]) -> Result<(), StorageError> {
+        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|e| StorageError::Crypto(format!("serialize sealed JSON: {e}")))?);
+        let sealed = self.protect(&plain, entropy)?;
+        write_owner_only_atomically(path, &sealed)?;
+        Ok(())
+    }
+    pub fn load_sealed_json<T: DeserializeOwned>(&self, path: &Path, entropy: &[u8]) -> Result<Option<T>, StorageError> {
+        let raw = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let plain = Zeroizing::new(self.unprotect(&raw, entropy)?);
+        serde_json::from_slice(&plain).map(Some).map_err(|e| StorageError::Crypto(format!("parse sealed JSON: {e}")))
+    }
     #[cfg(not(windows))] const UNIX_MAGIC_LOCAL: &'static [u8; 8] = b"CLKSEC01";
     #[cfg(not(windows))] const UNIX_MAGIC_SECRET_SERVICE: &'static [u8; 8] = b"CLKSEC02";
     #[cfg(not(windows))] const UNIX_MAGIC_PASSPHRASE: &'static [u8; 8] = b"CLKSEC03";
@@ -306,9 +365,33 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
                     return Err(StorageError::Crypto("invalid PBKDF2 round count in secret envelope".into())); } let salt: [u8; 32] = ciphertext[12..44].try_into().unwrap();
                 let mut key = Self::derive_passphrase_key(passphrase.as_str(), &salt, rounds); let aad = Self::passphrase_aad(entropy, rounds, &salt);
                 Self::open_with_key(&mut key, &ciphertext[44..56], &ciphertext[56..], &aad) } _ => Err(invalid()), } } }
+#[cfg(not(windows))]
+fn key_dir_fingerprint(key_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let _ = make_owner_only_dir(key_dir);
+    let canonical = key_dir.canonicalize().unwrap_or_else(|_| key_dir.to_path_buf());
+    hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn decode_hex_key_32(stdout: &[u8]) -> Option<[u8; 32]> {
+    let text = Zeroizing::new(String::from_utf8_lossy(stdout).trim().to_string());
+    let raw = Zeroizing::new(hex::decode(text.as_str()).ok()?);
+    if raw.len() != 32 { return None; }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw);
+    Some(key)
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn scrub_and_remove_legacy_file(path: &Path) {
+    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.write_all(&[0u8; 32]);
+        let _ = f.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
 #[cfg(target_os = "macos")]
 mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path, PathBuf}; use std::process::{Command, Stdio}; use chacha20poly1305::aead::OsRng; use rand::RngCore;
-    use sha2::{Digest, Sha256}; use zeroize::{Zeroize, Zeroizing}; use super::StorageError; const SERVICE: &str = "sh.regents.cloak.secret-store";
+    use zeroize::{Zeroize, Zeroizing}; use super::{StorageError, decode_hex_key_32, key_dir_fingerprint, scrub_and_remove_legacy_file}; const SERVICE: &str = "sh.regents.cloak.secret-store";
     fn custom_keychain() -> Option<PathBuf> { std::env::var_os("CLOAK_MACOS_KEYCHAIN_PATH").filter(|v| !v.is_empty()).map(PathBuf::from) }
     pub(super) fn is_temp_dir(dir: &Path) -> bool { let tmp = std::env::temp_dir(); let tmp_canon = tmp.canonicalize().unwrap_or_else(|_| tmp.clone());
         let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -316,17 +399,11 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
     pub fn is_available(key_dir: Option<&Path>) -> bool { if std::env::var_os("CLOAK_DISABLE_MACOS_KEYCHAIN").is_some() || std::env::var("CLOAK_DEV_NO_KEYCHAIN").ok().as_deref() == Some("1") { return false; }
         // Never touch the developer's live login Keychain during tests or temp-dir operations unless a test keychain is provided.
         if custom_keychain().is_none() && (cfg!(test) || key_dir.is_some_and(is_temp_dir)) { return false; } Path::new("/usr/bin/security").is_file() }
-    fn account_id(key_dir: &Path) -> String { let _ = super::make_owner_only_dir(key_dir); let canonical = key_dir.canonicalize().unwrap_or_else(|_| key_dir.to_path_buf());
-        hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes())) }
     fn find_keychain_key(account: &str, kc: Option<&PathBuf>) -> Option<[u8; 32]> {
         let mut find = Command::new("/usr/bin/security"); find.args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"]);
         if let Some(p) = kc { find.arg(p); }
         let out = find.output().ok()?;
-        if !out.status.success() { return None; }
-        let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_string());
-        let raw = Zeroizing::new(hex::decode(text.as_str()).ok()?);
-        if raw.len() != 32 { return None; }
-        let mut key = [0u8; 32]; key.copy_from_slice(&raw); Some(key)
+        out.status.success().then(|| decode_hex_key_32(&out.stdout)).flatten()
     }
     fn store_keychain_key(account: &str, kc: Option<&PathBuf>, key: &[u8; 32]) -> Result<(), StorageError> {
         let key_hex = Zeroizing::new(hex::encode(key));
@@ -344,20 +421,13 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
         }
         Ok(())
     }
-    fn scrub_and_remove_legacy_file(path: &Path) {
-        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
-            let _ = f.write_all(&[0u8; 32]);
-            let _ = f.sync_all();
-        }
-        let _ = fs::remove_file(path);
-    }
     pub fn migrate_legacy_key_if_present(key_dir: &Path) -> Result<Option<[u8; 32]>, StorageError> {
         migrate_legacy_key_in(key_dir, custom_keychain().as_ref())
     }
     pub(super) fn migrate_legacy_key_in(key_dir: &Path, kc: Option<&PathBuf>) -> Result<Option<[u8; 32]>, StorageError> {
         let legacy_path = key_dir.join(".cloak-secret-key");
         if !legacy_path.is_file() { return Ok(None); }
-        let account = account_id(key_dir);
+        let account = key_dir_fingerprint(key_dir);
         if let Some(existing) = find_keychain_key(&account, kc) {
             // Keychain already holds a key; remove plaintext file only if identical.
             if let Ok(raw) = fs::read(&legacy_path) {
@@ -387,7 +457,7 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
         load_master_key_in(key_dir, create, custom_keychain().as_ref())
     }
     pub(super) fn load_master_key_in(key_dir: &Path, create: bool, kc: Option<&PathBuf>) -> Result<[u8; 32], StorageError> {
-        let account = account_id(key_dir);
+        let account = key_dir_fingerprint(key_dir);
         if let Some(key) = find_keychain_key(&account, kc) {
             // Clean up any redundant legacy key file if identical.
             let legacy_path = key_dir.join(".cloak-secret-key");
@@ -410,8 +480,8 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
 #[cfg(target_os = "linux")]
 mod linux_secret_tool_impl {
     use std::fs; use std::io::Write; use std::path::{Path, PathBuf}; use std::process::{Command, Stdio};
-    use chacha20poly1305::aead::OsRng; use rand::RngCore; use sha2::{Digest, Sha256}; use zeroize::{Zeroize, Zeroizing};
-    use super::StorageError;
+    use chacha20poly1305::aead::OsRng; use rand::RngCore; use zeroize::{Zeroize, Zeroizing};
+    use super::{StorageError, decode_hex_key_32, key_dir_fingerprint, scrub_and_remove_legacy_file};
     const APP_ID: &str = "sh.regents.cloak";
     fn secret_tool_bin() -> Option<PathBuf> {
         for p in ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"] {
@@ -420,11 +490,6 @@ mod linux_secret_tool_impl {
         }
         None
     }
-    fn store_id(key_dir: &Path) -> String {
-        let _ = super::make_owner_only_dir(key_dir);
-        let canonical = key_dir.canonicalize().unwrap_or_else(|_| key_dir.to_path_buf());
-        hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))
-    }
     pub fn probe_available() -> bool {
         std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() && secret_tool_bin().is_some()
     }
@@ -432,11 +497,7 @@ mod linux_secret_tool_impl {
         let out = Command::new(bin)
             .args(["lookup", "application", APP_ID, "purpose", "master-key", "store_id", id])
             .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        if !out.status.success() { return None; }
-        let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_string());
-        let raw = Zeroizing::new(hex::decode(text.as_str()).ok()?);
-        if raw.len() != 32 { return None; }
-        let mut key = [0u8; 32]; key.copy_from_slice(&raw); Some(key)
+        out.status.success().then(|| decode_hex_key_32(&out.stdout)).flatten()
     }
     fn store(bin: &Path, id: &str, key: &[u8; 32]) -> Result<(), StorageError> {
         let key_hex = Zeroizing::new(hex::encode(key));
@@ -455,7 +516,7 @@ mod linux_secret_tool_impl {
     }
     pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> {
         let bin = secret_tool_bin().ok_or_else(|| StorageError::Crypto("secret-tool unavailable".into()))?;
-        let id = store_id(key_dir);
+        let id = key_dir_fingerprint(key_dir);
         if let Some(key) = lookup(&bin, &id) { return Ok(key); }
         let legacy_path = key_dir.join(".cloak-secret-key");
         let mut key = [0u8; 32];
@@ -474,19 +535,14 @@ mod linux_secret_tool_impl {
                 key.zeroize();
                 return Err(StorageError::Crypto("Linux Secret Service migration readback verification failed".into()));
             }
-            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&legacy_path) {
-                let _ = f.write_all(&[0u8; 32]); let _ = f.sync_all();
-            }
-            let _ = fs::remove_file(&legacy_path);
+            scrub_and_remove_legacy_file(&legacy_path);
         }
         Ok(key)
     }
 }
 #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
-mod linux_keyring_impl { use std::path::Path; use chacha20poly1305::aead::OsRng; use rand::RngCore; use sha2::{Digest, Sha256}; use super::StorageError;
+mod linux_keyring_impl { use std::path::Path; use chacha20poly1305::aead::OsRng; use rand::RngCore; use super::{StorageError, key_dir_fingerprint};
     const APP_ID: &str = "sh.regents.cloak";
-    fn store_id(key_dir: &Path) -> String { let _ = super::make_owner_only_dir(key_dir); let canonical = key_dir.canonicalize().unwrap_or_else(|_| key_dir.to_path_buf());
-        hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes())) }
     fn run_async<T: Send + 'static, F: std::future::Future<Output = Result<T, StorageError>> + Send + 'static>(fut: F) -> Result<T, StorageError> { std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| StorageError::Crypto(format!("keyring runtime failed: {e}")))?; rt.block_on(fut)
         }).join().map_err(|_| StorageError::Crypto("keyring worker thread panicked".into()))? }
@@ -494,7 +550,7 @@ mod linux_keyring_impl { use std::path::Path; use chacha20poly1305::aead::OsRng;
         let kr = oo7::Keyring::new().await.map_err(|e| StorageError::Crypto(format!("Secret Service unavailable: {e}")))?;
         kr.unlock().await.map_err(|e| StorageError::Crypto(format!("Secret Service unlock failed: {e}")))?; Ok(kr) }
     pub fn probe_available() -> bool { std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() && run_async(async { open_unlocked_keyring().await.map(|_| true) }).unwrap_or(false) }
-    pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> { let id = store_id(key_dir); run_async(async move { let kr = open_unlocked_keyring().await?;
+    pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], StorageError> { let id = key_dir_fingerprint(key_dir); run_async(async move { let kr = open_unlocked_keyring().await?;
             let attrs: Vec<(String, String)> = vec![("application".into(), APP_ID.into()), ("purpose".into(), "master-key".into()), ("store_id".into(), id)];
             for item in kr.search_items(&attrs).await.map_err(|e| StorageError::Crypto(format!("Secret Service lookup failed: {e}")))? {
                 let secret = item.secret().await.map_err(|e| StorageError::Crypto(format!("Secret Service read failed: {e}")))?; if secret.as_bytes().len() == 32 {

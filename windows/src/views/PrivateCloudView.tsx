@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertCircle, ArrowLeftRight, ArrowUpRight, CheckCircle2, Cloud, Download, FolderOpen, KeyRound, Lock, Play, Plus, QrCode, RefreshCw, ShieldCheck, Slash, Square, Upload, Wallet, XCircle } from "lucide-react";
+import { AlertCircle, ArrowLeftRight, ArrowUpRight, CheckCircle2, Cloud, Download, FolderOpen, KeyRound, Lock, Plus, QrCode, RefreshCw, ShieldCheck, Slash, Upload, Wallet, XCircle } from "lucide-react";
 import { PROOF_FRESHNESS_OPTS, SECURITY_PROFILE_META, VAULT_WALLET_KIND_META, dollarsToCents, firstStop, formatMicroUsd, formatRelativeTime, type AppStateSnapshot, type ChainBalanceSummaryDto, type CloudPrivacyTag, type EvaluatedPrivacyTaxonomyDto, type FirewallRulePatch, type MemoryDto, type NearAttestationResultDto, type PhalaCheckResultDto, type Phase3RuntimeStatusDto, type ProofFreshness, type ProviderCredentialsStatusDto, type ProviderDefinitionDto, type SecretsBrokerSnapshotDto, type SecurityProfile, type VaultExportResultDto, type VaultImportResultDto, type VaultInspectResultDto, type VaultWalletDto, type VaultWalletKind, type VeniceConnectionCheckDto, type VeniceCreditBalanceDto, type VenicePays } from "../types/cloak";
 import type { Chat } from "../lib/chatHistory";
 import { errText, formatBytes, formatInt, lastCheckText, memoryDetail, shortMiddle } from "../lib/format";
@@ -9,7 +9,7 @@ import { deviceNoun, secretAccountLabel } from "../lib/platform";
 import { BOUNDLESS_DEFAULT_MODEL, NEAR_CATALOG, NEAR_DEFAULT_MODEL, PHALA_DEFAULT_MODEL } from "../lib/models";
 import { CLOUD_PROVIDER_GROUPS, CLOUD_PROVIDER_TABS, CLOUD_PROVIDER_URLS, allowedCloudTabsForProfile, resolveCloudTab, type CloudProviderTab } from "../lib/navigation";
 import { CopySnippet, Disclosure, ExternalBrowserConfirmModal, Modal, SegmentedControl, StatusPill } from "../components/Controls";
-import { AlertBanner, ConfirmActionBar, CopyButton, FormRow, KvList, MetricStrip, ProgressBar, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
+import { AlertBanner, ConfirmActionBar, CopyButton, DaemonToggleBtn, FormRow, KvList, MetricStrip, ProgressBar, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 import { CloudSpendActivitySection } from "../components/CloudSpendActivitySection";
 import { InlineTorBanner } from "../components/NetworkTrafficSigil";
 import { OrbioSection } from "../components/OrbioSection";
@@ -48,7 +48,6 @@ const ProviderCard = ({ title, rail, summary, status, advancedOpen, onToggleAdva
     <Disclosure title="Advanced" open={advancedOpen} onToggle={onToggleAdvanced}>{advancedContent}</Disclosure>
   </section>
 );
-const DaemonToggleBtn = ({ running, busy, disabled, stopLabel, startLabel, onClick }: { running: boolean; busy: boolean; disabled: boolean; stopLabel: string; startLabel: string; onClick: () => void }) => <button type="button" disabled={disabled} onClick={onClick} className={`${running ? "cloak-btn-secondary" : "cloak-btn-primary"} inline-flex shrink-0 items-center gap-1.5`}>{running ? <><Square aria-hidden="true" className="h-3 w-3" />{busy ? "Stopping…" : stopLabel}</> : <><Play aria-hidden="true" className="h-3 w-3" />{busy ? "Starting…" : startLabel}</>}</button>;
 const VaultPathRow = ({ id, label, value, placeholder, onChange, onBrowse }: { id: string; label: string; value: string; placeholder?: string; onChange: (v: string) => void; onBrowse: () => void }) => <FormRow label={label} htmlFor={id}><div className="flex gap-2"><input id={id} type="text" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className="cloak-input font-mono-cloak min-w-0 flex-1" /><button type="button" onClick={onBrowse} className="cloak-btn-secondary shrink-0 inline-flex items-center gap-1"><FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />Browse…</button></div></FormRow>;
 const DoneModalBody = ({ title, children, onClose }: { title: string; children?: ReactNode; onClose: () => void }) => <div className="space-y-4"><AlertBanner tone="ok" title={title}>{children}</AlertBanner><div className="flex justify-end"><button type="button" onClick={onClose} className="cloak-btn-primary">Done</button></div></div>;
 const InlineSaveRow = ({ value, onChange, placeholder, btn, onSave }: { value: string; onChange: (v: string) => void; placeholder: string; btn: string; onSave: () => void }) => <div className="flex gap-2 items-center"><input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className="cloak-input min-w-0 flex-1" /><button type="button" className="cloak-btn-secondary shrink-0" onClick={onSave}>{btn}</button></div>;

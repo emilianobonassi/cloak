@@ -1,6 +1,9 @@
 import Foundation
 
-public struct VeniceRequest: Sendable, Equatable { public let method: String, url: URL, headers: [String: String], body: Data? }
+public struct VeniceRequest: Sendable, Equatable {
+    public let method: String, url: URL, headers: [String: String], body: Data?
+    public init(method: String, url: URL, headers: [String: String], body: Data?) { self.method = method; self.url = url; self.headers = headers; self.body = body }
+}
 
 extension VeniceRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "\(method) \(url.path)" }
@@ -322,20 +325,15 @@ public struct Venice: Sendable {
     }
 
     static func carry(_ request: VeniceRequest, _ transport: VeniceTransport) async throws(VeniceStop) -> VeniceResponse {
-        guard !Task.isCancelled else { throw VeniceStop(.cancelled, sent: false, "cancelled before sending") }
-        do { return try await transport(request) } catch {
-            throw Task.isCancelled ? VeniceStop(.cancelled, sent: error.sent, "cancelled while waiting") : VeniceStop(.unreachable, sent: error.sent, "the transport did not carry \(request)")
+        try await StreamHTTP.carry(request, transport) { sent, cancelled, detail in
+            VeniceStop(cancelled ? .cancelled : .unreachable, sent: sent, detail)
         }
     }
 
     static func whole(_ response: VeniceResponse) async throws(VeniceStop) -> Data {
-        var body = Data()
-        do { for try await piece in response.body { body += piece; guard body.count <= 1 << 20 else { throw VeniceStop(.failed, sent: true, "the answer is over a megabyte") } } }
-        catch let stop as VeniceStop { throw stop } catch {
-            throw Task.isCancelled ? VeniceStop(.cancelled, sent: true, "cancelled while reading") : VeniceStop(.unreachable, sent: true, "the answer broke off")
+        try await StreamHTTP.whole(response, maxBytes: 1 << 20) { kind, detail in
+            switch kind { case .tooLarge: VeniceStop(.failed, sent: true, detail); case .cancelled: VeniceStop(.cancelled, sent: true, detail); case .broken: VeniceStop(.unreachable, sent: true, detail) }
         }
-        guard !Task.isCancelled else { throw VeniceStop(.cancelled, sent: true, "cancelled while reading") }
-        return body
     }
 
     static func read(_ response: VeniceResponse, model: String, partial: @Sendable (String) -> Void) async throws(VeniceStop) -> VeniceAnswer {
@@ -391,6 +389,31 @@ struct Events {
             else if text.hasPrefix("data:") { let v = text.dropFirst(5); data.append(String(v.hasPrefix(" ") ? v.dropFirst() : v)) }
         }
         return complete
+    }
+}
+
+enum StreamHTTP {
+    enum ReadFailure { case tooLarge, cancelled, broken }
+
+    static func carry<E: Error>(_ request: VeniceRequest, _ transport: VeniceTransport, makeError: (Bool, Bool, String) -> E) async throws(E) -> VeniceResponse {
+        guard !Task.isCancelled else { throw makeError(false, true, "cancelled before sending") }
+        do { return try await transport(request) } catch {
+            throw makeError(error.sent, Task.isCancelled, Task.isCancelled ? "cancelled while waiting" : "the transport did not carry \(request)")
+        }
+    }
+
+    static func whole<E: Error>(_ response: VeniceResponse, maxBytes: Int, makeError: (ReadFailure, String) -> E) async throws(E) -> Data {
+        var body = Data()
+        do {
+            for try await piece in response.body {
+                body += piece
+                guard body.count <= maxBytes else { throw makeError(.tooLarge, "response exceeded \(maxBytes) bytes") }
+            }
+        } catch let stop as E { throw stop } catch {
+            throw makeError(Task.isCancelled ? .cancelled : .broken, Task.isCancelled ? "cancelled while reading" : "the answer broke off")
+        }
+        guard !Task.isCancelled else { throw makeError(.cancelled, "cancelled while reading") }
+        return body
     }
 }
 

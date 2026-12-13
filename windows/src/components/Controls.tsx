@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronRight, Copy, X } from "lucide-react";
+import { useCopyText } from "../lib/hooks";
 import { isOutsideModalClick, shouldBlockModalDismiss, type ModalDismissSource } from "../lib/modalDismissGuard";
 
 export interface SegmentedOption<T extends string> { value: T; label: string; disabled?: boolean; }
@@ -45,12 +46,13 @@ export const Switch = ({ checked, onChange, label, disabled = false, id, testId 
   </button>
 );
 
-export function Disclosure({ title, subtitle, open, onToggle, children }: { title: string; subtitle?: string; open: boolean; onToggle: () => void; children: ReactNode }) {
+export function Disclosure({ title, subtitle, badge, open, onToggle, testId, children }: { title: string; subtitle?: string; badge?: ReactNode; open: boolean; onToggle: () => void; testId?: string; children: ReactNode }) {
   const panelId = useId();
   return (
     <div className="cloak-subtle">
-      <button type="button" aria-expanded={open} aria-controls={panelId} onClick={onToggle} className="cloak-row-btn flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-start text-[13px] font-medium cursor-pointer rounded-[8px] active:scale-[0.99] text-ink">
+      <button type="button" data-testid={testId} aria-expanded={open} aria-controls={panelId} onClick={onToggle} className="cloak-row-btn flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-start text-[13px] font-medium cursor-pointer rounded-[8px] active:scale-[0.99] text-ink">
         <span className="flex items-center gap-2 min-w-0"><ChevronRight aria-hidden="true" className={`h-4 w-4 shrink-0 text-muted transition-transform ${EASE} cloak-reduce-no-transform ${open ? "rotate-90" : "rtl:rotate-180"}`} /><span className="truncate" title={title}>{title}</span>{subtitle && <span className="hidden sm:inline truncate text-[12px] font-normal text-muted" title={subtitle}>{subtitle}</span>}</span>
+        {badge && <span className="shrink-0">{badge}</span>}
       </button>
       {open && <div id={panelId} className="cloak-disclosure-panel px-3.5 pb-3.5 pt-2 space-y-3 border-t border-hairline">{children}</div>}
     </div>
@@ -58,12 +60,11 @@ export function Disclosure({ title, subtitle, open, onToggle, children }: { titl
 }
 
 export function CopySnippet({ value, label, onCopied, multiline = false, autoFocus = false }: { value: string; label?: string; onCopied?: (msg: string) => void; multiline?: boolean; autoFocus?: boolean }) {
-  const [copied, setCopied] = useState(false), Icon = copied ? Check : Copy;
-  const copy = async () => { try { await navigator.clipboard.writeText(value); setCopied(true); onCopied?.(label ? `Copied ${label}` : "Copied to clipboard"); window.setTimeout(() => setCopied(false), 1600); } catch { onCopied?.("Select text to copy manually"); } };
+  const { copiedKey, copy } = useCopyText(onCopied), copied = copiedKey !== null, Icon = copied ? Check : Copy;
   return (
     <div className={`flex justify-between gap-2 rounded-[6px] px-2.5 py-1.5 bg-input border border-hairline ${multiline ? "items-start" : "items-center"}`}>
       <code title={multiline ? undefined : value} className={`font-mono-cloak min-w-0 flex-1 text-[12px] select-all ${multiline ? "max-h-[8lh] overflow-y-auto whitespace-pre-wrap leading-[1.5] [overflow-wrap:anywhere]" : "truncate"}`}>{value}</code>
-      <button type="button" autoFocus={autoFocus} onClick={copy} aria-label={label ? `Copy ${label}` : "Copy snippet"} className={`cloak-icon-btn inline-flex shrink-0 items-center gap-1 rounded-[5px] px-2 py-1 text-[11.5px] font-medium cursor-pointer ${copied ? "bg-ok-bg text-ok" : "bg-hover text-sec"}`}><Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>{copied ? "Copied" : "Copy"}</span></button>
+      <button type="button" autoFocus={autoFocus} onClick={() => void copy(value, label)} aria-label={label ? `Copy ${label}` : "Copy snippet"} className={`cloak-icon-btn inline-flex shrink-0 items-center gap-1 rounded-[5px] px-2 py-1 text-[11.5px] font-medium cursor-pointer ${copied ? "bg-ok-bg text-ok" : "bg-hover text-sec"}`}><Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>{copied ? "Copied" : "Copy"}</span></button>
     </div>
   );
 }

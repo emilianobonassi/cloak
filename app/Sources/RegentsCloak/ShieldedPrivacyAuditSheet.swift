@@ -201,10 +201,7 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
                         if idx > 0 { Divider() }
                         EphemeralVaultRow(vault: v, isBasePPv2: wallet.network == .base, isSweeping: sweepingIndex == v.addressIndex, canSweep: wallet.online && sweepingIndex == nil && v.hasRecoverableBalance && !v.isSwept) { sweep(v.addressIndex) }
                     }
-                    if wallet.ephemeralVaults.count > visibleVaultCount {
-                        let rem = wallet.ephemeralVaults.count - visibleVaultCount
-                        Button("Load \(min(Self.pageSize, rem).formatted()) more (\(rem.formatted()) remaining)") { visibleVaultCount += Self.pageSize }.controlSize(.small).padding(.top, 8)
-                    }
+                    PagedListFooter(total: wallet.ephemeralVaults.count, visible: $visibleVaultCount, step: Self.pageSize, verb: "Load").padding(.top, 8)
                 }
             }
             Text("Sweeps always re-shield directly into your Private Funds pool (Privacy Pools v2 on Base, RAILGUN 0zk elsewhere) and never touch your main public EOA.").font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)

@@ -1,4 +1,6 @@
 import AppKit
+import CloakChat
+import CloakControl
 import SwiftUI
 
 /// Writes sensitive material to the local pasteboard only (concealed + transient) and auto-clears it.
@@ -270,6 +272,7 @@ struct CopyActionButton: View {
     let title: String; var copiedTitle = "Copied"; let copy: () -> Void
     @State private var copied = false; @Environment(\.accessibilityReduceMotion) private var reduceMotion
     init(_ title: String = "Copy", copiedTitle: String = "Copied", text: String) { self.title = title; self.copiedTitle = copiedTitle; self.copy = { Clipboard.copy(text) } }
+    init(_ title: String = "Copy", copiedTitle: String = "Copied", text: String, concealedClearAfter seconds: Int) { self.title = title; self.copiedTitle = copiedTitle; self.copy = { ConcealedClipboard.copy(text, clearAfter: seconds) } }
     init(_ title: String = "Copy", copiedTitle: String = "Copied", copy: @escaping () -> Void) { self.title = title; self.copiedTitle = copiedTitle; self.copy = copy }
     var body: some View {
         Button {
@@ -371,6 +374,139 @@ struct CopyableMonoRow: View {
                 Text(display ?? value).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(maxWidth: maxWidth, alignment: .trailing).help(tooltip ?? value)
                 CopyButton(copyTitle, side: buttonSide, text: value).overhanging()
             }
+        }
+    }
+}
+
+/// Reusable incremental pagination button ("Show N more (M remaining)").
+struct PagedListFooter: View {
+    enum Style { case standard, push, pushFullWidth, link, borderless }
+    let total: Int; @Binding var visible: Int; var step = 50; var verb = "Show"; var noun: String? = nil; var suffix = "remaining"; var style: Style = .standard
+    var body: some View {
+        let rem = total - visible
+        if rem > 0 {
+            let label = "\(verb) \(min(step, rem).formatted()) more\(noun.map { " \($0)" } ?? "") (\(rem.formatted()) \(suffix))"
+            switch style {
+            case .standard: Button(label) { visible += step }.controlSize(.small).monospacedDigit().fixedSize()
+            case .push: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(.small).monospacedDigit().fixedSize()
+            case .pushFullWidth: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(.small).monospacedDigit().frame(maxWidth: .infinity)
+            case .link: Button(label) { visible += step }.buttonStyle(.link).font(.caption).monospacedDigit()
+            case .borderless: Button(label) { visible += step }.buttonStyle(.borderless).font(.caption2).monospacedDigit()
+            }
+        }
+    }
+}
+
+/// Privacy-sensitive numbered recovery phrase grid shared by Shielded EVM and Zcash wallets.
+struct PhraseGrid: View {
+    let words: [String]; var compact = false
+    @ScaledMetric(relativeTo: .body) private var indexWidth: CGFloat = 22
+    var body: some View {
+        if words.isEmpty {
+            Text("No recovery phrase words available.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: compact ? 8 : 12, alignment: .leading)], alignment: .leading, spacing: compact ? 6 : 10) {
+                ForEach(Array(words.enumerated()), id: \.offset) { i, word in
+                    HStack(spacing: compact ? 4 : 6) {
+                        Text(compact ? "\(i + 1)." : "\(i + 1)").font(compact ? .caption : .body).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: indexWidth, alignment: .trailing)
+                        Text(verbatim: word).font(compact ? .caption.monospaced().weight(.medium) : .body.monospaced()).lineLimit(1).minimumScaleFactor(0.85)
+                    }
+                    .padding(.horizontal, compact ? 6 : 0).padding(.vertical, compact ? 3 : 0)
+                    .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
+                    .background(compact ? Color.primary.opacity(0.04) : .clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+            }.privacySensitive().padding(.vertical, compact ? 0 : 6)
+        }
+    }
+}
+
+/// Shared Local-Only disabled form for Cloud and Wallet surfaces.
+struct LocalOnlyDisabledPane: View {
+    let title, message: String; let profile: SecurityProfile; var showOffPill = true; var showGeneral: (() -> Void)? = nil; var arrivalTarget: ArrivalTarget? = nil
+    var body: some View {
+        Form {
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: profile.symbol).font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) { Text(title).font(.headline); if showOffPill { StatusPill("Off", .off).fixedSize() } }
+                        Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if let showGeneral {
+                            let btn = Button("Open Connections…", action: showGeneral).buttonStyle(.cloakProminent).controlSize(.small)
+                            if let arrivalTarget { btn.arrivalPulse(arrivalTarget, cornerRadius: 7) } else { btn }
+                        }
+                    }
+                }.padding(.vertical, 4)
+            }
+        }
+    }
+}
+
+struct TokenTorToggleRow: View {
+    @Bindable var settings: AppSettings
+    var body: some View {
+        Toggle(isOn: $settings.tokenTor) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Route through Tor")
+                Text(settings.tokenTor ? "Hides your IP from the cloud provider, but causes slower requests." : "Direct HTTPS: faster, but the cloud provider sees your IP.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Switch toggle with primary title and secondary explanatory caption.
+struct SubtitledSwitchRow: View {
+    let title, subtitle: String; @Binding var isOn: Bool; var mediumTitle = false
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(mediumTitle ? .callout.weight(.medium) : .body).fixedSize(horizontal: false, vertical: true)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }.toggleStyle(.switch)
+    }
+}
+
+/// Horizontal info-plus-actions row that wraps actions below on narrow widths.
+struct ResponsiveActionRow<Info: View, Actions: View>: View {
+    var alignment: VerticalAlignment = .center; var minWidth: CGFloat = 160; var idealWidth: CGFloat = 220; var hSpacing: CGFloat = 10; var vSpacing: CGFloat = 6
+    @ViewBuilder let info: () -> Info; @ViewBuilder let actions: () -> Actions
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: alignment, spacing: hSpacing) { info().frame(minWidth: minWidth, idealWidth: idealWidth, maxWidth: .infinity, alignment: .leading); actions() }
+            VStack(alignment: .leading, spacing: vSpacing) { info(); HStack { Spacer(minLength: 0); actions() } }
+        }
+    }
+}
+
+/// Wrapping horizontal flow layout with vertically centered rows.
+struct TMFlowLayout: SwiftUI.Layout {
+    var spacing: CGFloat = 6, lineSpacing: CGFloat? = nil
+    private var rowGap: CGFloat { lineSpacing ?? spacing }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity, child = maxW.isFinite ? ProposedViewSize(width: maxW, height: nil) : .unspecified
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
+        for s in subviews {
+            let sz = s.sizeThatFits(child), w = min(sz.width, maxW)
+            if x > 0 && x + w > maxW { y += rowH + rowGap; x = 0; rowH = 0 }
+            usedW = max(usedW, x + w); x += w + spacing; rowH = max(rowH, sz.height)
+        }
+        return CGSize(width: min(usedW, maxW), height: y + rowH)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxW = bounds.width, child = ProposedViewSize(width: maxW, height: nil)
+        var rows: [[(LayoutSubview, CGSize)]] = [], cur: [(LayoutSubview, CGSize)] = [], x: CGFloat = 0
+        for s in subviews {
+            let sz = s.sizeThatFits(child), w = min(sz.width, maxW)
+            if !cur.isEmpty && x + w > maxW { rows.append(cur); cur = []; x = 0 }
+            cur.append((s, CGSize(width: w, height: sz.height))); x += w + spacing
+        }
+        if !cur.isEmpty { rows.append(cur) }
+        var y = bounds.minY
+        for row in rows {
+            let rowH = row.map(\.1.height).max() ?? 0; var rx = bounds.minX
+            for (s, sz) in row { s.place(at: CGPoint(x: rx, y: y + (rowH - sz.height) / 2), proposal: ProposedViewSize(width: sz.width, height: sz.height)); rx += sz.width + spacing }
+            y += rowH + rowGap
         }
     }
 }

@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     security_profile::SecurityProfile,
-    storage::{SecretStore, StorageError, write_owner_only_atomically},
+    storage::{SecretStore, StorageError},
 };
 
 pub const DEFAULT_REGENTS_API_BASE: &str = "https://regents.sh";
@@ -554,22 +554,11 @@ impl RegentsAccountManager {
     }
 
     fn load_sealed_session(&self) -> Result<Option<SealedRegentsSession>, RegentsAccountError> {
-        let bytes = match fs::read(&self.session_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(RegentsAccountError::Io(e)),
-        };
-        let plain = Zeroizing::new(self.secret_store.unprotect(&bytes, SEALED_ENTROPY)?);
-        let session = serde_json::from_slice(&plain)
-            .map_err(|e| RegentsAccountError::Protocol(format!("corrupt sealed session: {e}")))?;
-        Ok(Some(session))
+        Ok(self.secret_store.load_sealed_json(&self.session_path, SEALED_ENTROPY)?)
     }
 
     fn save_sealed_session(&self, session: &SealedRegentsSession) -> Result<(), RegentsAccountError> {
-        let plain = Zeroizing::new(serde_json::to_vec(session).map_err(|e| RegentsAccountError::Protocol(e.to_string()))?);
-        let sealed = self.secret_store.protect(&plain, SEALED_ENTROPY)?;
-        write_owner_only_atomically(&self.session_path, &sealed)?;
-        Ok(())
+        Ok(self.secret_store.save_sealed_json(&self.session_path, session, SEALED_ENTROPY)?)
     }
 
     fn wipe_local_session(&self) -> Result<(), RegentsAccountError> {

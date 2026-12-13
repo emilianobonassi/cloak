@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
-import { AlertTriangle, Check, CheckCircle2, Clock, Copy, Info, Loader2, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, Clock, Copy, Info, Loader2, Lock, Play, ShieldAlert, ShieldCheck, Square } from "lucide-react";
 import { encodeQrCode, qrMatrixToSvgPath } from "../lib/qrCode";
 import { useCopyText, useQuoteCountdown } from "../lib/hooks";
 import { formatCountdown, formatInt } from "../lib/format";
@@ -69,7 +69,7 @@ export const MetricStrip = ({ items, cols = "grid-cols-2 sm:grid-cols-4", classN
   </dl>
 );
 
-export const KeyValueRow = ({ label, value, mono = false, badge, actions, className = "" }: { label: ReactNode; value: ReactNode; mono?: boolean; badge?: ReactNode; actions?: ReactNode; className?: string }) => (
+const KeyValueRow = ({ label, value, mono = false, badge, actions, className = "" }: { label: ReactNode; value: ReactNode; mono?: boolean; badge?: ReactNode; actions?: ReactNode; className?: string }) => (
   <div className={`flex flex-wrap items-center justify-between gap-2 text-[12px] ${className}`}>
     <span className="shrink-0 text-sec">{label}</span>
     <span className="flex max-w-full items-center gap-1.5 min-w-0"><span title={typeof value === "string" || typeof value === "number" ? String(value) : undefined} className={`font-medium tabular-nums truncate ${mono ? "font-mono-cloak" : ""}`}>{value}</span>{badge}{actions}</span>
@@ -209,4 +209,33 @@ export function CollapsiblePills({ items, limit = 4, className = "flex flex-wrap
 export const ShowMoreFooter = ({ shown, total, step = 50, onMore, className = "pt-2" }: { shown: number; total: number; step?: number; onMore: () => void; className?: string }) =>
   total > shown ? <div className={className}><button type="button" onClick={onMore} className="cloak-btn-secondary w-full py-1 text-[11.5px] tabular-nums">Show {formatInt(Math.min(step, total - shown))} more ({formatInt(total - shown)} left)</button></div> : null;
 
-export { StatusPill, useCopyText as useCopyFeedback, useQuoteCountdown };
+export const SettingRow = ({ id, label, desc, extra, bordered = false, children }: { id?: string; label: ReactNode; desc?: ReactNode; extra?: ReactNode; bordered?: boolean; children: ReactNode }) => (
+  <div className={`flex flex-wrap items-center justify-between gap-3 ${bordered ? "border-t border-hairline pt-3" : ""}`}>
+    <div className="min-w-0 flex-1">{id ? <label htmlFor={id} className="text-[13px] font-medium block">{label}</label> : <p className="text-[13px] font-medium">{label}</p>}{desc && <p className="text-[12px] text-sec">{desc}</p>}{extra}</div>
+    {children}
+  </div>
+);
+
+export const DaemonToggleBtn = ({ running, busy, disabled, stopLabel, startLabel, primaryWhenStopped = true, onClick }: {
+  running: boolean; busy: boolean; disabled: boolean; stopLabel: string; startLabel: string; primaryWhenStopped?: boolean; onClick: () => void;
+}) => (
+  <button type="button" disabled={disabled} onClick={onClick} className={`${!running && primaryWhenStopped ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex shrink-0 items-center gap-1.5`}>
+    {running ? <><Square aria-hidden="true" className="h-3 w-3" />{busy ? "Stopping…" : stopLabel}</> : <><Play aria-hidden="true" className="h-3 w-3" />{busy ? "Starting…" : startLabel}</>}
+  </button>
+);
+
+export const SeedPhraseGrid = ({ phrase, ariaLabel, compact = false }: { phrase: string; ariaLabel: string; compact?: boolean }) => (
+  <ol aria-label={ariaLabel} className={`grid grid-cols-2 sm:grid-cols-3 rounded-[8px] bg-subtle border border-hairline p-3 ${compact ? "gap-1.5" : "gap-2"}`}>
+    {phrase.trim().split(/\s+/).filter(Boolean).map((w, i) => (
+      <li key={`${i}-${w}`} className={`flex items-center gap-2 rounded-[6px] bg-card border border-hairline ${compact ? "px-2 py-1" : "px-2.5 py-1.5"}`}>
+        <span className={`w-5 text-right tabular-nums text-muted ${compact ? "text-[0.6875rem]" : "text-[11px]"}`}>{i + 1}</span>
+        <span className={`font-mono-cloak font-medium ${compact ? "text-xs" : "text-[12.5px]"}`}>{w}</span>
+      </li>
+    ))}
+  </ol>
+);
+
+export const PrivacyExitRiskAck = ({ needed, checked, onChange }: { needed: boolean; checked: boolean; onChange: (next: boolean) => void }) =>
+  needed ? <label className="flex items-start gap-2 text-[12px] text-err cursor-pointer"><input type="checkbox" className="mt-0.5" checked={checked} onChange={(e) => onChange(e.target.checked)} /><span>I understand this exit has high on-chain linkability risk and still want to proceed.</span></label> : null;
+
+export { StatusPill, useQuoteCountdown };

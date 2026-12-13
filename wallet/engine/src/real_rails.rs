@@ -388,49 +388,6 @@ pub async fn fetch_cow_quote(
     .await
 }
 
-/// Submits an EIP-712 signed CoW GPv2 order to `POST /api/v1/orders` over an isolated Tor circuit.
-/// Returns the CoW order UID string returned by the orderbook.
-pub async fn submit_cow_order(
-    chain_id: u64,
-    circuit_id: &str,
-    order: &Order,
-    signed: &SignedCowOrder,
-) -> Result<String, Failure> {
-    let base = cow_api_base(chain_id).ok_or_else(|| {
-        Failure::invalid_request("CoW Protocol is not configured for that chain.", "cow chain")
-    })?;
-    let body = serde_json::json!({
-        "sellToken": order.sellToken.to_checksum(None),
-        "buyToken": order.buyToken.to_checksum(None),
-        "receiver": order.receiver.to_checksum(None),
-        "sellAmount": order.sellAmount.to_string(),
-        "buyAmount": order.buyAmount.to_string(),
-        "validTo": order.validTo,
-        "appData": CLOAK_COW_APP_DATA_JSON,
-        "appDataHash": format!("{:#x}", order.appData),
-        "feeAmount": order.feeAmount.to_string(),
-        "kind": order.kind,
-        "partiallyFillable": order.partiallyFillable,
-        "sellTokenBalance": order.sellTokenBalance,
-        "buyTokenBalance": order.buyTokenBalance,
-        "signingScheme": "eip712",
-        "signature": signed.signature_hex,
-        "from": signed.signer_address.to_checksum(None),
-    });
-    http::post_json(
-        &format!("cow-ord-{circuit_id}"),
-        Duration::from_secs(30),
-        &format!("{base}/api/v1/orders"),
-        &body,
-        Some("CoW Protocol orderbook could not be reached over Tor."),
-        "cow order net",
-        "CoW Protocol orderbook refused the signed order.",
-        "cow order status",
-        "cow order decode",
-    )
-    .await
-}
-
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AcrossSuggestedFeesResponse {

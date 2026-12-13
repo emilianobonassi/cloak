@@ -84,12 +84,7 @@ struct CombinedLegalTosView: View {
                         case .body(let attr): Text(attr).font(.callout).foregroundStyle(.primary.opacity(0.90)).fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    if parsedLines.count > linesLimit {
-                        let rem = parsedLines.count - linesLimit
-                        Button("Show \(TaskmarketHelpers.formatCount(min(200, rem))) more lines (\(TaskmarketHelpers.formatCount(rem)) remaining)") {
-                            linesLimit += 200
-                        }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                    }
+                    PagedListFooter(total: parsedLines.count, visible: $linesLimit, step: 200, noun: "lines", style: .push)
                 }
                 .padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -287,19 +282,9 @@ struct TaskmarketTourSheet: View {
                     Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
                 }.padding(10).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            Toggle(isOn: Binding(get: { store.snap?.config.enabled == true }, set: { v in Task { await store.patchConfig(enabled: v) } })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Enable Taskmarket").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                    Text("Allows live browsing, supervised claims, and local agent MCP tool proposals.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }.toggleStyle(.switch).disabled(store.isBusy)
+            SubtitledSwitchRow(title: "Enable Taskmarket", subtitle: "Allows live browsing, supervised claims, and local agent MCP tool proposals.", isOn: Binding(get: { store.snap?.config.enabled == true }, set: { v in Task { await store.patchConfig(enabled: v) } }), mediumTitle: true).disabled(store.isBusy)
             Divider()
-            Toggle(isOn: Binding(get: { store.isBaseSepoliaTesting }, set: { v in Task { await store.setBaseSepoliaTesting(v) } })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Base Sepolia Testnet (84532)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                    Text("Off uses Base Mainnet (8453 · live USDC). Turn on only for testnet experiments.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }.toggleStyle(.switch).disabled(store.isBusy)
+            SubtitledSwitchRow(title: "Base Sepolia Testnet (84532)", subtitle: "Off uses Base Mainnet (8453 · live USDC). Turn on only for testnet experiments.", isOn: Binding(get: { store.isBaseSepoliaTesting }, set: { v in Task { await store.setBaseSepoliaTesting(v) } }), mediumTitle: true).disabled(store.isBusy)
         }
     }
     private func tourCard(_ symbol: String, _ tint: Color, _ title: String, _ detail: String) -> some View {

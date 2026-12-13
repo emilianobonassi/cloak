@@ -1,12 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { CheckCircle2, Command, Info, Laptop, Play, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Square, Trash2, X } from "lucide-react";
+import { CheckCircle2, Command, Info, Laptop, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Trash2, X } from "lucide-react";
 import WindowsUpdates from "../components/WindowsUpdates";
 import { CoverLog, SessionLog, StartedCommands } from "../components/DiagnosticsLogs";
 import { Feedback } from "../components/Feedback";
 import { FIREWALL_PRESET_META, FREE_MEMORY_OPTS, PROOF_FRESHNESS_OPTS, SECURITY_PROFILE_META, type AppSettingsPatch, type AppStateSnapshot, type EncryptedKvCacheStatusDto, type FirewallPreset, type FirewallRulePatch, type FreeMemory, type MemoryDto, type OfflineVoiceStatusDto, type Phase3RuntimeStatusDto, type ProofFreshness, type SecurityProfile } from "../types/cloak";
 import { ConfirmModal, Disclosure, SegmentedControl, StatusPill, Switch } from "../components/Controls";
-import { KvList, ProgressBar, SectionCard, SubtlePanel, ToggleRow } from "../components/primitives";
+import { DaemonToggleBtn, KvList, ProgressBar, SectionCard, SettingRow, SubtlePanel, ToggleRow } from "../components/primitives";
 import { PhoneCompanionCard } from "../components/PhoneCompanionCard";
 import { RegentsAccountCard } from "../components/RegentsAccountCard";
 import { errText, formatBytes, lastCheckText, memoryDetail } from "../lib/format";
@@ -165,7 +165,7 @@ export function GeneralView({
           <SectionCard headingId="general-tor-heading" title="Tor" subtitle={state.securityProfile === "localOnly" ? "Turn on zkAPI only or Cloud allowed above to use Tor." : "Tor and the local rewriter start automatically when you send a Tor chat."} className="p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2"><span className="text-[13px] font-medium">Tor</span><StatusPill tone={state.securityProfile === "localOnly" ? "neutral" : torRow.state === "running" ? "green" : torRow.state === "error" ? "red" : "neutral"}>{state.securityProfile === "localOnly" ? "Off" : torRow.text}</StatusPill></div>
-              {state.securityProfile !== "localOnly" && <button type="button" disabled={daemonAct.isBusy("tor")} onClick={() => toggleDaemon("tor")} className="cloak-btn-secondary inline-flex items-center gap-1.5">{torRow.state === "running" ? <><Square aria-hidden="true" className="h-3 w-3" />{daemonAct.isBusy("tor") ? "Stopping…" : "Stop Tor"}</> : <><Play aria-hidden="true" className="h-3 w-3" />{daemonAct.isBusy("tor") ? "Starting…" : "Start Tor"}</>}</button>}
+              {state.securityProfile !== "localOnly" && <DaemonToggleBtn primaryWhenStopped={false} running={torRow.state === "running"} busy={daemonAct.isBusy("tor")} disabled={daemonAct.isBusy("tor")} stopLabel="Stop Tor" startLabel="Start Tor" onClick={() => toggleDaemon("tor")} />}
             </div>
           </SectionCard>
 
@@ -211,7 +211,7 @@ export function GeneralView({
                 return (
                   <div key={d.kind} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
                     <div className="flex items-center gap-2"><span className="text-[13px] font-medium">{d.label}</span><StatusPill tone={run ? "green" : d.state === "error" ? "red" : "neutral"}>{d.text}</StatusPill></div>
-                    {state.securityProfile !== "localOnly" && <button type="button" disabled={busy || d.blocked} onClick={() => toggleDaemon(d.kind)} className="cloak-btn-secondary inline-flex items-center gap-1.5">{run ? <><Square aria-hidden="true" className="h-3 w-3" />{busy ? "Stopping…" : d.stop}</> : <><Play aria-hidden="true" className="h-3 w-3" />{busy ? "Starting…" : d.start}</>}</button>}
+                    {state.securityProfile !== "localOnly" && <DaemonToggleBtn primaryWhenStopped={false} running={run} busy={busy} disabled={busy || d.blocked} stopLabel={d.stop} startLabel={d.start} onClick={() => toggleDaemon(d.kind)} />}
                   </div>
                 );
               })}
@@ -235,27 +235,24 @@ export function GeneralView({
           <SectionCard headingId="adv-cover-heading" title="Cover Traffic" className="p-5 space-y-3"><ToggleRow title="Cover traffic" checked={fw.cover} disabled={state.securityProfile !== "privateCloud"} onChange={(cover) => void onUpdateRule({ cover })} description={state.securityProfile === "anonCloud" ? "Always on under zkAPI only. Periodically fetches random public web pages over Tor to blur prompt timing." : state.securityProfile === "localOnly" ? "Off under Local PC only." : "Periodically fetches random public web pages over isolated Tor circuits to blur when your real prompts leave this PC."} /></SectionCard>
           <CoverLog onAnnounce={onAnnounce} />
           <SectionCard headingId="adv-models-heading" title="Models & Caching" className="p-5 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><p className="text-[13px] font-medium">Free memory</p><p className="text-[12px] text-sec">Unloads the local model after idle time to free RAM.</p></div><div className="w-[300px] max-w-full"><SegmentedControl<FreeMemory> ariaLabel="Free memory" value={state.freeMemory} onChange={(next) => void onUpdateSettings({ freeMemory: next })} options={FREE_MEMORY_OPTS} /></div></div>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-3">
-              <div className="min-w-0"><label htmlFor="adv-near-freshness" className="text-[13px] font-medium block">NEAR hardware check</label><p className="text-[12px] text-sec">How long NEAR&apos;s hardware check stays valid before Cloak checks again.</p></div>
+            <SettingRow label="Free memory" desc="Unloads the local model after idle time to free RAM."><div className="w-[300px] max-w-full"><SegmentedControl<FreeMemory> ariaLabel="Free memory" value={state.freeMemory} onChange={(next) => void onUpdateSettings({ freeMemory: next })} options={FREE_MEMORY_OPTS} /></div></SettingRow>
+            <SettingRow bordered id="adv-near-freshness" label="NEAR hardware check" desc="How long NEAR's hardware check stays valid before Cloak checks again.">
               <select id="adv-near-freshness" value={state.proofFreshness} disabled={state.securityProfile !== "privateCloud"} onChange={(e) => void onUpdateSettings({ proofFreshness: e.target.value as ProofFreshness })} className="cloak-input min-w-[150px]">{PROOF_FRESHNESS_OPTS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}</select>
-            </div>
+            </SettingRow>
             <ToggleRow bordered title="Venice Anonymous" description="Adds Venice's Anonymous models, run by third-party providers, next to its Private and secure-hardware models." disabled={state.securityProfile !== "privateCloud"} checked={state.veniceAllTiers} onChange={(veniceAllTiers) => void onUpdateSettings({ veniceAllTiers })} />
             {kvCache && (
-              <div className="border-t border-hairline pt-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0"><p className="text-[13px] font-medium">Persist encrypted KV cache</p><p className="text-[12px] text-sec">Keep AEAD-encrypted prompt prefix caches across restarts ({kvCache.mode === "sealed" ? "OS-sealed persistent" : "ephemeral session key"} · {plural(kvCache.entryCount, "prefix", "prefixes")}).</p></div>
+              <SettingRow bordered label="Persist encrypted KV cache" desc={`Keep AEAD-encrypted prompt prefix caches across restarts (${kvCache.mode === "sealed" ? "OS-sealed persistent" : "ephemeral session key"} · ${plural(kvCache.entryCount, "prefix", "prefixes")}).`}>
                 <div className="flex items-center gap-2">
                   <button type="button" disabled={kvAct.busy} onClick={() => void kvAct.run(async () => { const res = await cloakIpc.shredKvCache(); setKvCache(res.status); onAnnounce(`Shredded ${plural(res.shreddedCount, "KV cache entry", "KV cache entries")}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{kvAct.busy ? "Shredding…" : "Shred Now"}</button>
                   <Switch label="Persist encrypted KV cache" checked={kvCache.mode === "sealed"} disabled={kvAct.busy} onChange={(p) => void kvAct.run(async () => { setKvCache(await cloakIpc.setKvCachePersistent(p)); onAnnounce(p ? "KV prefix cache switched to OS-sealed persistent mode" : "KV prefix cache switched to ephemeral mode"); })} />
                 </div>
-              </div>
+              </SettingRow>
             )}
           </SectionCard>
           <SectionCard headingId="adv-port-heading" title="Connected Apps Port" className="p-5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0"><label htmlFor="settings-door-port-input" className="text-[13px] font-medium block">Port</label>{portAct.error ? <p role="alert" className="text-[12px] text-err">{portAct.error}</p> : <p className="text-[12px] text-sec">The loopback port Connected Apps use. Only apps on this {deviceNoun(state.platform)} can connect.</p>}</div>
+            <SettingRow id="settings-door-port-input" label="Port" desc={portAct.error ? <span role="alert" className="text-err">{portAct.error}</span> : `The loopback port Connected Apps use. Only apps on this ${deviceNoun(state.platform)} can connect.`}>
               <div className="flex items-center gap-1.5"><input id="settings-door-port-input" type="text" inputMode="numeric" value={portDraft} onChange={(e) => { setPortDraft(e.target.value); portAct.clearError(); }} onKeyDown={(e) => { if (e.key === "Enter") void portAct.run(); }} placeholder="8742" aria-invalid={portAct.error !== null} className="cloak-input font-mono-cloak tabular-nums w-[82px] text-right" /><button type="button" disabled={portAct.busy || portDraft.trim() === String(state.doorPort)} onClick={() => void portAct.run()} className="cloak-btn-secondary">Save</button></div>
-            </div>
+            </SettingRow>
           </SectionCard>
           <StartedCommands onAnnounce={onAnnounce} />
           <SessionLog onAnnounce={onAnnounce} />

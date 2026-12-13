@@ -17,7 +17,7 @@ import {
 } from "../types/cloak";
 import { cloakIpc, isRecording, isTauriRuntime, pickAttachmentFiles, plural } from "../lib/ipc";
 import { errText, formatBytesProgress, formatGbValue, formatInt } from "../lib/format";
-import { useTauriEvent } from "../lib/hooks";
+import { useDismissOnOutsideOrEscape, useTauriEvent } from "../lib/hooks";
 import { deviceNoun, sampleLocalPath, sealedVmIsolationDetail, sealedVmPaymentDiskLabel, secretBackingName, type CloakPlatform } from "../lib/platform";
 import { readAloud, stopReading, toggleReading, useReading } from "../lib/readAloud";
 import { useDictation } from "../lib/voiceCapture";
@@ -209,12 +209,7 @@ const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueC
 
 function SendOptions({ blocked, neverReword, onSendOriginal, onNeverReword }: { blocked: boolean; neverReword: boolean; onSendOriginal: () => void; onNeverReword: (on: boolean) => void }) {
   const [open, setOpen] = useState(false), menu = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!open) return;
-    const out = (e: PointerEvent) => { if (!menu.current?.contains(e.target as Node)) setOpen(false); }, esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", out); document.addEventListener("keydown", esc);
-    return () => { document.removeEventListener("pointerdown", out); document.removeEventListener("keydown", esc); };
-  }, [open]);
+  useDismissOnOutsideOrEscape(open, menu, () => setOpen(false));
   const item = "flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] cursor-pointer transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-45";
   return (
     <div ref={menu} className="relative">
@@ -670,13 +665,20 @@ export function ChatView({
   const threadUsage = useMemo(() => messages.reduce((acc, m) => { if (m.role === "assistant" && !m.blocked) { if (m.tokens) acc.totalTokens += m.tokens.input + m.tokens.output; if (m.costMicroUsd && m.costMicroUsd > 0) acc.costMicroUsd += m.costMicroUsd; } return acc; }, { totalTokens: 0, costMicroUsd: 0 }), [messages]);
   const hiddenCount = Math.max(0, messages.length - visibleLimit), windowedMessages = hiddenCount > 0 ? messages.slice(hiddenCount) : messages, quickstartBadge = getQuickstartBadgeState(state.completedCodingAgentQuickstart, true);
 
+  const chatListProps = {
+    chats: listedChats, drafts: allDrafts, openId: chat.id, newChatOpen: isEmptyChat(chat, curDraft), busy: history.busy,
+    projects: state.projectProfiles, activeProjectId: state.activeProjectId, exportedTraceIds,
+    onSelectProject: async (id: string | null) => { try { const n = await cloakIpc.setActiveProjectProfile(id); onStateUpdated(n); onAnnounce(`Active project: ${id ? n.projectProfiles.find((p) => p.id === id)?.name ?? "Project" : "All folders"}`); } catch (e) { fail(e); } },
+    onManageProjects: () => setModal("projects"), onSelect: history.select, onDelete: setDeleting,
+  };
+
   return (
     <div className="relative flex h-full min-h-0 gap-4">
-      {drawerOpen && !drawerOverlay && <ChatList chats={listedChats} drafts={allDrafts} openId={chat.id} newChatOpen={isEmptyChat(chat, curDraft)} busy={history.busy} projects={state.projectProfiles} activeProjectId={state.activeProjectId} exportedTraceIds={exportedTraceIds} onSelectProject={async (id) => { try { const n = await cloakIpc.setActiveProjectProfile(id); onStateUpdated(n); onAnnounce(`Active project: ${id ? n.projectProfiles.find((p) => p.id === id)?.name ?? "Project" : "All folders"}`); } catch (e) { fail(e); } }} onManageProjects={() => setModal("projects")} onNewChat={startNewChat} onSelect={history.select} onDelete={setDeleting} />}
+      {drawerOpen && !drawerOverlay && <ChatList {...chatListProps} onNewChat={startNewChat} />}
       {drawerOpen && drawerOverlay && (
         <div className="absolute inset-0 z-40 flex bg-black/35" onClick={onToggleDrawer}>
           <div className="h-full max-w-full shadow-xl" onClick={(e) => e.stopPropagation()}>
-            <ChatList overlay onCloseOverlay={onToggleDrawer} chats={listedChats} drafts={allDrafts} openId={chat.id} newChatOpen={isEmptyChat(chat, curDraft)} busy={history.busy} projects={state.projectProfiles} activeProjectId={state.activeProjectId} exportedTraceIds={exportedTraceIds} onSelectProject={async (id) => { try { const n = await cloakIpc.setActiveProjectProfile(id); onStateUpdated(n); onAnnounce(`Active project: ${id ? n.projectProfiles.find((p) => p.id === id)?.name ?? "Project" : "All folders"}`); } catch (e) { fail(e); } }} onManageProjects={() => setModal("projects")} onNewChat={() => { startNewChat(); onToggleDrawer?.(); }} onSelect={history.select} onDelete={setDeleting} />
+            <ChatList overlay onCloseOverlay={onToggleDrawer} {...chatListProps} onNewChat={() => { startNewChat(); onToggleDrawer?.(); }} />
           </div>
         </div>
       )}

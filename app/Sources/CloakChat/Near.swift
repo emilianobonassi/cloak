@@ -111,7 +111,6 @@ public struct NearResponseSignature: Codable, Sendable, Equatable {
         case (.verified, nil), (.unavailable, _): ("Signature unavailable", "Cloak could open the encrypted reply but could not verify a separate response signature.")
         }
     }
-    public static func shortHex(_ hex: String?) -> String? { guard let hex, !hex.isEmpty else { return nil }; return hex.count > 16 ? "\(hex.prefix(8))…\(hex.suffix(8))" : hex }
 }
 
 public struct NearProof: Sendable, Equatable, Decodable {
@@ -133,6 +132,12 @@ public struct NearStop: Error, Sendable, Equatable {
         return text.hasPrefix("the reply was refused: required response signature unavailable:") ? .requiredButUnavailable : nil
     }
     public init(kind: Kind, code: Int? = nil, sent: Bool, text: String) { self.kind = kind; self.code = code; self.sent = sent; self.text = text }
+
+    private enum HelperKeys: String, CodingKey { case stop, code, sent, text }
+    static func decodeHelperStop(from decoder: any Decoder) throws -> NearStop {
+        let c = try decoder.container(keyedBy: HelperKeys.self)
+        return NearStop(kind: try c.decode(Kind.self, forKey: .stop), code: try c.decodeIfPresent(Int.self, forKey: .code), sent: try c.decode(Bool.self, forKey: .sent), text: try c.decode(String.self, forKey: .text))
+    }
 }
 
 public enum NearKeychain {
@@ -254,10 +259,7 @@ public actor Near {
             if requirePostQuantumTLS { req["require_pq"] = true }; if requireSignature { req["require_signature"] = true }; return req
         }
         switch try answer(line, asking: true) {
-        case .replied(let proof, let sig):
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let reply = obj["reply"] as? [String: Any],
-                  let completion = try? JSONSerialization.data(withJSONObject: reply, options: [.withoutEscapingSlashes]) else { throw NearStop(kind: .helper, sent: true, text: "the helper's reply did not read") }
-            return (completion, proof, sig)
+        case .replied(let proof, let sig): return (try Self.extractReplyJSON(from: line), proof, sig)
         case .stopped(let s): throw s
         case .passed, .models: throw NearStop(kind: .helper, sent: true, text: "the helper answered an ask unexpectedly")
         }
@@ -284,6 +286,14 @@ public actor Near {
         return ans
     }
 
+    static func extractReplyJSON(from line: Data) throws(NearStop) -> Data {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let reply = obj["reply"] as? [String: Any],
+              let completion = try? JSONSerialization.data(withJSONObject: reply, options: [.withoutEscapingSlashes]) else {
+            throw NearStop(kind: .helper, sent: true, text: "the helper's reply did not read")
+        }
+        return completion
+    }
+
     private func answer(_ line: Data, asking: Bool) throws(NearStop) -> Answer { try decoded(line, asking: asking) }
 
     func decoded<A: Decodable>(_ line: Data, asking: Bool) throws(NearStop) -> A {
@@ -298,7 +308,7 @@ public actor Near {
             drop()
         }
         let digest: String
-        do { digest = SHA256.hash(data: try Data(contentsOf: helper, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined() }
+        do { digest = SHA256.hash(data: try Data(contentsOf: helper, options: .mappedIfSafe)).cloakHexString }
         catch { throw NearStop(kind: .helper, sent: false, text: "cannot read the helper: \(error)") }
         guard digest == sha256 else { throw NearStop(kind: .helper, sent: false, text: "\(helper.path) has sha256 \(digest), pinned \(sha256)") }
         let process = Process(); process.executableURL = helper; let input = Pipe(), output = Pipe()
@@ -341,7 +351,7 @@ public actor Near {
             case "models": self = .models
             case "passed": self = .passed(try c.decode(NearProof.self, forKey: .proof))
             case "replied": self = .replied(try c.decode(NearProof.self, forKey: .proof), try c.decodeIfPresent(NearResponseSignature.self, forKey: .signature))
-            case "stopped": self = .stopped(NearStop(kind: try c.decode(NearStop.Kind.self, forKey: .stop), code: try c.decodeIfPresent(Int.self, forKey: .code), sent: try c.decode(Bool.self, forKey: .sent), text: try c.decode(String.self, forKey: .text)))
+            case "stopped": self = .stopped(try NearStop.decodeHelperStop(from: decoder))
             default: throw DecodingError.dataCorruptedError(forKey: .answer, in: c, debugDescription: "not an answer")
             }
         }

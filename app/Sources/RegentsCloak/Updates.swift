@@ -27,7 +27,6 @@ final class UpdateAvailability {
 @MainActor
 final class Updates: NSObject {
     nonisolated static let changelogURL = URL(string: "https://github.com/regents-ai/cloak/releases")!
-    nonisolated static func pausedTitle(for profile: SecurityProfile) -> String { profile.updatesPausedTitle }
 
     let availability = UpdateAvailability()
     private lazy var pqGate = SparklePQSessionGate(publicKeyBase64: Self.pinnedPQPublicKey(), logger: logger)

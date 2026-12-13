@@ -7,7 +7,6 @@ import { cloakIpc } from "../lib/ipc";
 import { ConfirmModal, Disclosure, HoldToConfirmButton, Modal, SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, ConfirmActionBar, CopyButton, FormRow, KvList, MetricStrip, PresetChips, QrCodeSvg, SubtlePanel, ToggleRow } from "./primitives";
 
-export { errText as fundsErrorText };
 type Note = { tone: "error" | "ok" | "warn" | "muted"; text: string };
 interface Confirmation { title: string; message: string; confirmLabel: string; onConfirm: () => void; }
 const NOTE_CLS: Record<Note["tone"], string> = { error: "text-err", ok: "text-ok", warn: "text-warn", muted: "text-sec" };

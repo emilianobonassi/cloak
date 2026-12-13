@@ -2,7 +2,6 @@ import CloakChat
 import CloakControl
 import CloakSupervisor
 import Foundation
-import LocalAuthentication
 @MainActor @Observable
 final class ZcashWallet {
     static let shared = ZcashWallet()
@@ -21,8 +20,8 @@ final class ZcashWallet {
     private(set) var opened: ZcashWalletOpened?; private(set) var balances: ZcashBalances?; private(set) var syncState: ZcashSyncState?
     private(set) var receiveAddress: ZcashReceiveAddress?; private(set) var history: [ZcashHistoryItem] = []; private(set) var pendingReview: ZcashPreparedPayment?; private(set) var pendingTxids: [String] = []
     private(set) var proving = false; private(set) var busy = false; private(set) var torBootstrapping = false; var lastError: String?; private(set) var lastBroadcastNotice: String?
-    @ObservationIgnored private let vault = ZcashWalletVault()
-    @ObservationIgnored private var engine: ZcashWalletEngine?; @ObservationIgnored private var tor: ShieldedWalletTor?; @ObservationIgnored private var torStartTask: Task<ShieldedWalletTor, any Error>?
+    @ObservationIgnored private let vault = ZcashWalletVault(); @ObservationIgnored private let torLauncher = SingleFlightTorLauncher()
+    @ObservationIgnored private var engine: ZcashWalletEngine?
     @ObservationIgnored private var sessionGen: UInt64 = 0; @ObservationIgnored private var routeEpoch = UUID().uuidString
     @ObservationIgnored private var reviewSessionGen: UInt64 = 0; @ObservationIgnored private var reviewRouteEpoch = ""
     @ObservationIgnored private var activeTask: Task<Void, Never>?; @ObservationIgnored private var activeTaskID: UUID?
@@ -69,7 +68,7 @@ final class ZcashWallet {
     }
     var dataDirectory: URL { Places.support.appending(path: "Zcash Wallet/\(network.rawValue)") }
     var torDirectory: URL { Places.support.appending(path: "Zcash Wallet/tor") }
-    var torPID: pid_t? { tor?.isRunning == true ? tor?.pid : nil }
+    var torPID: pid_t? { torLauncher.pid }
     func refreshLocalPresence() {
         hasWallet = (try? vault.exists(network: network)) ?? false
         if !hasWallet { state = .locked; opened = nil; balances = nil; history = []; receiveAddress = nil; pendingReview = nil } else if !online && engine == nil { state = .offline }
@@ -81,7 +80,7 @@ final class ZcashWallet {
     func securityProfileChanged() { invalidateRouteAndLock() }
     func stopForQuit() { lock(); stopTor() }
     private func invalidateRouteAndLock() { routeEpoch = UUID().uuidString; pendingReview = nil; lock(); if !online { state = .offline } }
-    private func stopTor() { torStartTask?.cancel(); torStartTask = nil; torBootstrapping = false; tor?.stop(); tor = nil }
+    private func stopTor() { torLauncher.stop(); torBootstrapping = false }
     func lock() {
         sessionGen += 1
         activeTask?.cancel(); activeTask = nil; activeTaskID = nil
@@ -124,25 +123,13 @@ final class ZcashWallet {
     }
     private func ensureTor() async throws -> ShieldedWalletTor {
         guard transportDecision == .torRequired else { throw ZcashWalletError.offline }
-        if let existing = tor, existing.isRunning { return existing }
-        if let inFlight = torStartTask { return try await inFlight.value }
         let startGen = sessionGen
-        torBootstrapping = true
-        let dir = torDirectory, exe = ShieldedWalletTor.bundledExecutable
-        let task = Task { try await ShieldedWalletTor.start(executable: exe, dataDirectory: dir) }
-        torStartTask = task
-        do {
-            let started = try await task.value
-            guard torStartTask == task, transportDecision == .torRequired, sessionGen == startGen else {
-                started.stop()
-                if torStartTask == task { torStartTask = nil; torBootstrapping = false }
-                throw CancellationError()
-            }
-            torStartTask = nil; torBootstrapping = false; tor = started; return started
-        } catch {
-            if torStartTask == task { torStartTask = nil; torBootstrapping = false }
-            throw error
-        }
+        return try await torLauncher.ensureRunning(
+            dataDirectory: torDirectory,
+            onStart: { torBootstrapping = true },
+            stillValid: { transportDecision == .torRequired && sessionGen == startGen },
+            onConnected: { torBootstrapping = false },
+            onError: { _ in torBootstrapping = false })
     }
     private func startEngine(online onlineSession: Bool) async throws -> ZcashWalletEngine {
         if let existing = engine, await existing.isRunning { return existing }
@@ -165,8 +152,8 @@ final class ZcashWallet {
         } catch { tunnel?.stop(); throw error }
     }
     private func authenticateOwner(reason: String) async throws {
-        do { guard try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) else { throw ZcashWalletError.authenticationCancelled } }
-        catch let e as LAError where [.userCancel, .appCancel, .systemCancel].contains(e.code) { throw ZcashWalletError.authenticationCancelled }
+        do { try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true) }
+        catch .cancelled { throw ZcashWalletError.authenticationCancelled }
     }
     func generateNewSeedForBackup() async throws -> ZcashCreatedWallet {
         if network == .mainnet && !ZcashNetwork.isMainnetEnabled { throw ZcashWalletError.mainnetDisabled }
@@ -175,32 +162,34 @@ final class ZcashWallet {
         try Places.makeOwnerOnly(scratch); defer { try? FileManager.default.removeItem(at: scratch) }
         let previewEngine = ZcashWalletEngine(transport: try SandboxedZcashTransport(binaryURL: binURL, expectedSHA256: sha256, tunnel: nil, dataDirectory: scratch), network: network, sessionGeneration: 0)
         var tmp = [UInt8](repeating: 0, count: 32); guard SecRandomCopyBytes(kSecRandomDefault, 32, &tmp) == errSecSuccess else { await previewEngine.stop(); throw ZcashWalletError.keychain }
-        let hexKey = tmp.map { String(format: "%02x", $0) }.joined(); Places.zeroize(&tmp)
+        let hexKey = tmp.cloakHexString; Places.zeroize(&tmp)
         do { let created = try await previewEngine.createWallet(dbKeyHex: hexKey, endpoint: nil); await previewEngine.stop(); return created } catch { await previewEngine.stop(); throw error }
     }
     func saveVerifiedNewWallet(mnemonic24: String, birthdayHeight: UInt64, useQsk: Bool = true) async throws {
+        try await persistAndOpenNewWallet(
+            record: try ZcashSeedRecord.normalized(phrase: mnemonic24, metadata: ZcashRecoveryMetadata(network: network, useQsk: useQsk, birthdayHeight: birthdayHeight)),
+            birthdayHeight: birthdayHeight, useQsk: useQsk, clearClipboard: true, removeDataDirOnFailure: true)
+    }
+    func restoreWallet(mnemonic24: String, birthdayHeight: UInt64?, passphrase: String? = nil) async throws {
+        try await persistAndOpenNewWallet(
+            record: try ZcashSeedRecord.normalized(phrase: mnemonic24, metadata: ZcashRecoveryMetadata(network: network, useQsk: true, birthdayHeight: birthdayHeight ?? 0), passphrase: passphrase),
+            birthdayHeight: birthdayHeight, useQsk: nil, clearClipboard: false, removeDataDirOnFailure: false)
+    }
+    private func persistAndOpenNewWallet(record: ZcashSeedRecord, birthdayHeight: UInt64?, useQsk: Bool?, clearClipboard: Bool, removeDataDirOnFailure: Bool) async throws {
         if network == .mainnet && !ZcashNetwork.isMainnetEnabled { throw ZcashWalletError.mainnetDisabled }
         guard hasLocalHelperBinary else { throw ZcashWalletError.packNotInstalled }
-        let record = try ZcashSeedRecord.normalized(phrase: mnemonic24, metadata: ZcashRecoveryMetadata(network: network, useQsk: useQsk, birthdayHeight: birthdayHeight))
-        try vault.saveNewWallet(record: record, network: network); hasWallet = true; ShieldedWalletClipboard.shared.clearNowIfOwned()
+        try vault.saveNewWallet(record: record, network: network); hasWallet = true
+        if clearClipboard { ShieldedWalletClipboard.shared.clearNowIfOwned() }
         do {
             guard let dbKey = try vault.readDBKeyHex(network: network) else { throw ZcashWalletError.keychain }
             let eng = try await startEngine(online: online)
             let res = try await eng.restoreWallet(mnemonic24: record.mnemonic24, dbKeyHex: dbKey, birthdayHeight: birthdayHeight, useQsk: useQsk, endpoint: online ? activeEndpoint.map { "https://\($0.host):\($0.port)" } : nil)
             await eng.setWalletId(res.walletId); opened = res; applyPostOpenState(res); await refreshBalancesAndHistory()
-        } catch { try? vault.delete(network: network); try? FileManager.default.removeItem(at: dataDirectory); hasWallet = false; lock(); throw error }
-    }
-    func restoreWallet(mnemonic24: String, birthdayHeight: UInt64?, passphrase: String? = nil) async throws {
-        guard hasLocalHelperBinary else { throw ZcashWalletError.packNotInstalled }
-        if network == .mainnet && !ZcashNetwork.isMainnetEnabled { throw ZcashWalletError.mainnetDisabled }
-        let record = try ZcashSeedRecord.normalized(phrase: mnemonic24, metadata: ZcashRecoveryMetadata(network: network, useQsk: true, birthdayHeight: birthdayHeight ?? 0), passphrase: passphrase)
-        try vault.saveNewWallet(record: record, network: network); hasWallet = true
-        do {
-            guard let dbKey = try vault.readDBKeyHex(network: network) else { throw ZcashWalletError.keychain }
-            let eng = try await startEngine(online: online)
-            let res = try await eng.restoreWallet(mnemonic24: record.mnemonic24, dbKeyHex: dbKey, birthdayHeight: birthdayHeight, useQsk: nil, endpoint: online ? activeEndpoint.map { "https://\($0.host):\($0.port)" } : nil)
-            await eng.setWalletId(res.walletId); opened = res; applyPostOpenState(res); await refreshBalancesAndHistory()
-        } catch { try? vault.delete(network: network); hasWallet = false; lock(); throw error }
+        } catch {
+            try? vault.delete(network: network)
+            if removeDataDirOnFailure { try? FileManager.default.removeItem(at: dataDirectory) }
+            hasWallet = false; lock(); throw error
+        }
     }
     func unlock() async throws {
         lastError = nil; busy = true; defer { busy = false }

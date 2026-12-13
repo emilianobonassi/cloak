@@ -433,11 +433,7 @@ private struct InspectorReplacementsCard: View {
                                 Spacer(minLength: 0)
                             }
                         }
-                        if replacements.count > displayLimit {
-                            let remaining = replacements.count - displayLimit
-                            Button("Show \(min(50, remaining).formatted()) more (\(remaining.formatted()) remaining)") { displayLimit += 50 }
-                                .controlSize(.small).fixedSize().padding(.top, 2)
-                        }
+                        PagedListFooter(total: replacements.count, visible: $displayLimit).padding(.top, 2)
                         if let memoryNote { Text(memoryNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 2) }
                     }.padding(.top, 6)
                 }.font(.caption.weight(.medium))
@@ -466,11 +462,7 @@ private struct InspectorContextCard: View {
                 DisclosureGroup("\(prior.count.formatted()) earlier \(prior.count == 1 ? "message" : "messages")", isExpanded: $isExpanded) {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(prior.prefix(displayLimit)) { msg in PriorWireMessageRow(msg: msg) }
-                        if prior.count > displayLimit {
-                            let remaining = prior.count - displayLimit
-                            Button("Show \(min(50, remaining).formatted()) more (\(remaining.formatted()) remaining)") { displayLimit += 50 }
-                                .controlSize(.small).fixedSize().padding(.top, 2)
-                        }
+                        PagedListFooter(total: prior.count, visible: $displayLimit).padding(.top, 2)
                     }.padding(.top, 6)
                 }.font(.caption.weight(.medium))
             }

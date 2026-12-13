@@ -79,12 +79,9 @@ public enum SurplusWallet {
     public static let uptoPermit2Proxy = "0x4020A4f3b7b90ccA423B9fabCc0CE57C6C240002", defaultMaxTurnMicroUSD: UInt64 = 250_000
 
     public static func parseChallenge(headers: [String: String], body: Data, preferUpto: Bool = false) throws(SurplusStop) -> SurplusX402Terms {
-        let reqObj: [String: Any] = ["headers": headers, "bodyBase64": body.isEmpty ? NSNull() : body.base64EncodedString(), "preferUpto": preferUpto]
-        guard let reqBytes = try? JSONSerialization.data(withJSONObject: reqObj), let reqStr = String(data: reqBytes, encoding: .utf8) else {
-            throw SurplusStop(.failed, sent: true, "Surplus payment terms did not read")
-        }
+        struct Req: Encodable { let headers: [String: String]; let bodyBase64: String?; let preferUpto: Bool }
         let raw: Data
-        do { raw = try CloakFFI.invokeRawJSONData("surplus.parse_challenge", rawParamsJSON: reqStr) }
+        do { raw = try CloakFFI.invokeRawJSONData("surplus.parse_challenge", params: Req(headers: headers, bodyBase64: body.isEmpty ? nil : body.base64EncodedString(), preferUpto: preferUpto)) }
         catch let err as CloakFFIError {
             throw SurplusStop(err.message.lowercased().contains("could not be parsed") ? .failed : .notUSDC, sent: true, err.message)
         } catch { throw SurplusStop(.failed, sent: true, error.localizedDescription) }
@@ -102,13 +99,18 @@ public enum SurplusWallet {
     }
 
     public static func decimalUint256(from bytes: [UInt8]) -> String {
-        var digits: [UInt8] = [0]
-        for byte in bytes {
-            var carry = Int(byte)
-            for i in digits.indices { let v = Int(digits[i]) * 256 + carry; digits[i] = UInt8(v % 10); carry = v / 10 }
-            while carry > 0 { digits.append(UInt8(carry % 10)); carry /= 10 }
+        bigEndianDecimal(digits: bytes.lazy.map(Int.init), base: 256)
+    }
+
+    static func bigEndianDecimal(digits input: some Sequence<Int>, base: Int) -> String {
+        var dec: [UInt8] = [0]
+        for d in input {
+            var carry = d
+            for i in dec.indices { let v = Int(dec[i]) * base + carry; dec[i] = UInt8(v % 10); carry = v / 10 }
+            while carry > 0 { dec.append(UInt8(carry % 10)); carry /= 10 }
         }
-        return String(digits.reversed().map { Character(UnicodeScalar(48 + $0)) })
+        while dec.count > 1 && dec.last == 0 { dec.removeLast() }
+        return String(dec.reversed().map { Character(UnicodeScalar(48 + $0)) })
     }
 
     public static func permit2Authorization(_ transfer: SurplusPermit2Transfer) -> Data {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Activity, AlertTriangle, Cable, CheckCircle2, CircleDashed, PauseCircle, Pin, PlayCircle, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Terminal, Trash2 } from "lucide-react";
 import {
   DOOR_ROUTE_META, FIREWALL_PRESET_META, firstStop, formatMicroUsd, formatMicroUsdInput, formatRelativeTime, parseUsdToMicro, resolveAppRouteStatus, routeAllowedInProfile,
@@ -7,11 +7,11 @@ import {
   type HermesCloudAuditReportDto, type HermesCloudBundleExportDto, type HermesInstallationStatusDto, type HermesRemoteMcpCreateOutcomeDto, type HermesRemoteMcpStatusDto, type NeuralPiiStatusSnapshot, type PermissionGrant, type Phase3RuntimeStatusDto, type SpendPolicyPatch, type WireOutcome,
 } from "../types/cloak";
 import { errText, formatInt, shortMiddle } from "../lib/format";
-import { useAsyncAction, useKeyedAsync } from "../lib/hooks";
+import { useAsyncAction, useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
 import { deviceNoun, supportsWsl2 } from "../lib/platform";
 import { ConfirmModal, CopySnippet, Disclosure, Modal, SegmentedControl, StatusPill, Switch, type SegmentedOption } from "../components/Controls";
-import { AlertBanner, ConfirmActionBar, MetricStrip, PresetChips, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
+import { AlertBanner, ConfirmActionBar, MetricStrip, PresetChips, SectionCard, SettingRow as CtrlRow, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 import { SecretFirewallDemoCard } from "../components/SecretFirewallDemoCard";
 
 const PermissionsCenterPanel = lazy(() => import("../components/PermissionsCenterPanel").then((m) => ({ default: m.PermissionsCenterPanel })));
@@ -32,13 +32,6 @@ const SPEND_META = {
   monthly: { err: "Enter a valid monthly USD cap such as 50.00, or leave blank", patch: (v: number): SpendPolicyPatch => ({ monthlyLimitMicroUsd: v }), msg: (v: number) => `Monthly spend cap set to ${formatMicroUsd(v)}` },
   perCall: { err: "Enter a valid per-request USD cap such as 0.50", patch: (v: number): SpendPolicyPatch => ({ perCallLimitMicroUsd: v }), msg: (v: number) => `Per-request cap set to ${formatMicroUsd(v)}` },
 };
-
-const CtrlRow = ({ id, label, desc, extra, bordered = false, children }: { id?: string; label: ReactNode; desc?: ReactNode; extra?: ReactNode; bordered?: boolean; children: ReactNode }) => (
-  <div className={`flex flex-wrap items-center justify-between gap-3 ${bordered ? "border-t border-hairline pt-3" : ""}`}>
-    <div className="min-w-0 flex-1">{id ? <label htmlFor={id} className="text-[13px] font-medium block">{label}</label> : <p className="text-[13px] font-medium">{label}</p>}{desc && <p className="text-[12px] text-sec">{desc}</p>}{extra}</div>
-    {children}
-  </div>
-);
 
 const matchedToolFor = (app: ConnectedAppDto, tools: DetectedCodingTool[]) =>
   tools.find((t) => t.linkedAppId === app.id) ?? tools.find((t) => !t.linkedAppId && t.name.toLowerCase() === app.name.toLowerCase()) ?? null;
@@ -76,8 +69,8 @@ export function AppsFirewallView({
   const hasCapability = hermesRemoteOpts.allowContextRead || hermesRemoteOpts.allowMemory || hermesRemoteOpts.allowWriteDraft
     || hermesRemoteOpts.allowTaskmarketRead || hermesRemoteOpts.allowTaskmarketPropose;
   const [hermesMsg, setHermesMsg] = useState<string | null>(null);
-  const initDrafts = () => ({ words: state.privateWords, model: state.doorModel, port: String(state.doorPort), daily: formatMicroUsdInput(state.spendPolicy.dailyLimitMicroUsd), monthly: state.spendPolicy.monthlyLimitMicroUsd !== null ? formatMicroUsdInput(state.spendPolicy.monthlyLimitMicroUsd) : "", perCall: formatMicroUsdInput(state.spendPolicy.perCallLimitMicroUsd) });
-  const [drafts, setDrafts] = useState(initDrafts), dirtyDraftsRef = useRef(new Set<keyof ReturnType<typeof initDrafts>>()), [spendErr, setSpendErr] = useState<string | null>(null), [doorCheck, setDoorCheck] = useState<DoorConnectionCheck | null>(null);
+  const { drafts, setDraft, dirtyRef: dirtyDraftsRef } = useDirtyDrafts({ words: state.privateWords, model: state.doorModel, port: String(state.doorPort), daily: formatMicroUsdInput(state.spendPolicy.dailyLimitMicroUsd), monthly: state.spendPolicy.monthlyLimitMicroUsd !== null ? formatMicroUsdInput(state.spendPolicy.monthlyLimitMicroUsd) : "", perCall: formatMicroUsdInput(state.spendPolicy.perCallLimitMicroUsd) });
+  const [spendErr, setSpendErr] = useState<string | null>(null), [doorCheck, setDoorCheck] = useState<DoorConnectionCheck | null>(null);
   const [confirmReset, setConfirmReset] = useState(false), [neural, setNeural] = useState<NeuralPiiStatusSnapshot | null>(null);
   const [appLimit, setAppLimit] = useState(50), [activityLimit, setActivityLimit] = useState(50), [receiptLimit, setReceiptLimit] = useState(50);
 
@@ -104,19 +97,9 @@ export function AppsFirewallView({
   useEffect(() => { if (requestedTab) setActiveTab(requestedTab.tab); }, [requestedTab]);
   useEffect(() => { void refreshNeural(); }, [refreshNeural, state.neuralPii]);
   useEffect(() => { void refreshHermes(); }, [refreshHermes, state.doorPort]);
-  useEffect(() => {
-    portAct.clearError();
-    const incoming = initDrafts();
-    setDrafts((cur) => {
-      const next = { ...cur }; let changed = false;
-      for (const k of Object.keys(incoming) as Array<keyof typeof incoming>) {
-        if (!dirtyDraftsRef.current.has(k) && cur[k] !== incoming[k]) { next[k] = incoming[k]; changed = true; }
-      }
-      return changed ? next : cur;
-    });
-  }, [state.privateWords, state.doorModel, state.doorPort, state.spendPolicy.dailyLimitMicroUsd, state.spendPolicy.monthlyLimitMicroUsd, state.spendPolicy.perCallLimitMicroUsd]);
+  useEffect(() => { portAct.clearError(); }, [state.doorPort]);
 
-  const setDraft = (p: Partial<typeof drafts>) => { (Object.keys(p) as Array<keyof typeof drafts>).forEach((k) => dirtyDraftsRef.current.add(k)); setDrafts((d) => ({ ...d, ...p })); }, toggleDisc = (k: keyof typeof disc) => setDisc((p) => ({ ...p, [k]: !p[k] }));
+  const toggleDisc = (k: keyof typeof disc) => setDisc((p) => ({ ...p, [k]: !p[k] }));
   const rulesApp = apps.find((a) => a.id === rulesAppId) ?? null, fw = state.firewallSnapshot, firewallOn = fw.blockSecrets || fw.maskEntities, cloudStop = phase3Status ? (firstStop(phase3Status)?.stop ?? null) : null;
   const activePreset: FirewallPreset | null = state.firewallLevel === "custom" ? null : state.firewallLevel, activeProject = state.projectProfiles.find((p) => p.id === state.activeProjectId);
   // The host connector cannot configure installations detected inside WSL.

@@ -4,9 +4,11 @@ import CloakControl
 import CloakFFI
 import CloakSupervisor
 import Foundation
-import LocalAuthentication
 import Observation
 import UniformTypeIdentifiers
+private struct TMImportWalletReq: Encodable, Sendable { let dataDir, privateKeyHex: String }
+private struct TMTaskSubReq: Encodable, Sendable { let dataDir, taskId, submissionId: String }
+private struct TMOpIDReq: Encodable, Sendable { let dataDir, opId: String }
 /// Dedicated cooperative actor running synchronous Rust FFI off the `@MainActor` while inheriting caller cancellation.
 private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable () throws -> T) throws -> T { try Task.checkCancellation(); return try work() } }
 @MainActor @Observable final class TaskmarketStore {
@@ -177,15 +179,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         existingCloakBaseWallets = found
     }
     func reuseExistingCloakBaseWallet(_ candidate: ExistingCloakBaseWallet) async {
-        let dir = dataDir
-        await runFFI {
+        await runWithSnapshot({ dir in
             let keyData: Data = switch candidate.kind { case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() }
-            struct P: Encodable { let dataDir, privateKeyHex: String }
-            let st: TMWalletStatus = try CloakFFI.invoke("taskmarket.import_wallet", params: P(dataDir: dir, privateKeyHex: "0x" + keyData.map { String(format: "%02x", $0) }.joined()))
-            return (st, try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot)
-        } onSuccess: { st, s in
-            applySnapshot(s); showImportWallet = false; showSwitchWallet = false; notice = "Sealed \(candidate.label) (\(st.walletAddress ?? candidate.address)) for Taskmarket."
-            if s.networkGate.allowed { await refreshWalletBalance() }
+            return try CloakFFI.invoke("taskmarket.import_wallet", params: TMImportWalletReq(dataDir: dir, privateKeyHex: "0x" + keyData.cloakHexString)) as TMWalletStatus
+        }) { st, s in
+            await finishWalletImport(st, snapshot: s, message: "Sealed \(candidate.label) (\(st.walletAddress ?? candidate.address)) for Taskmarket.")
         }
     }
     @discardableResult func patchConfig(enabled: Bool? = nil, paused: Bool? = nil, workerPaused: Bool? = nil, agentRequesterEnabled: Bool? = nil, maxAgentProposedEscrowMicroUsd: UInt64? = nil, workerMarginCapBps: UInt16? = nil, disclosureReviewRule: String?? = nil, defaultAgentHarness: String?? = nil, adapter: String? = nil, chainId: UInt64? = nil, requireTor: Bool? = nil, torSocksPort: UInt16?? = nil, torSocksUnixPath: String?? = nil, requireBiometricOnFinancialOps: Bool? = nil, walletAddress: String? = nil, bundledCliPath: String? = nil, bundledCliWalletDir: String? = nil) async -> Bool {
@@ -242,9 +240,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         } onSuccess: { walletBalance = $0 }
     }
     func createDedicatedWallet() async {
-        let dir = dataDir
-        await runFFI { let st: TMWalletStatus = try CloakFFI.invoke("taskmarket.create_wallet", params: TMDirReq(dataDir: dir)); let s: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)); return (st, s) } onSuccess: { st, s in
-            applySnapshot(s)
+        await invokeWithSnapshot("taskmarket.create_wallet", params: TMDirReq(dataDir: dataDir), as: TMWalletStatus.self) { st, s in
             notice = "Vault-sealed wallet ready: \(st.walletAddress ?? "") (\(st.secretBacking))."
             if s.networkGate.allowed { await refreshWalletBalance() }
         }
@@ -253,15 +249,13 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let key = importKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
         importKeyHex = ""
         guard !key.isEmpty else { return }
-        let dir = dataDir
-        await runFFI {
-            struct P: Encodable { let dataDir, privateKeyHex: String }
-            let st: TMWalletStatus = try CloakFFI.invoke("taskmarket.import_wallet", params: P(dataDir: dir, privateKeyHex: key)); let s: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)); return (st, s)
-        } onSuccess: { st, s in
-            applySnapshot(s)
-            showImportWallet = false; showSwitchWallet = false; notice = "Sealed imported Base wallet \(st.walletAddress ?? "") in vault (\(st.secretBacking))."
-            if s.networkGate.allowed { await refreshWalletBalance() }
+        await invokeWithSnapshot("taskmarket.import_wallet", params: TMImportWalletReq(dataDir: dataDir, privateKeyHex: key), as: TMWalletStatus.self) { st, s in
+            await finishWalletImport(st, snapshot: s, message: "Sealed imported Base wallet \(st.walletAddress ?? "") in vault (\(st.secretBacking)).")
         }
+    }
+    private func finishWalletImport(_ st: TMWalletStatus, snapshot s: TMSnapshot, message: String) async {
+        showImportWallet = false; showSwitchWallet = false; notice = message
+        if s.networkGate.allowed { await refreshWalletBalance() }
     }
     func openTour() { activeSheet = .tour; Task { await loadCombinedLegalDocument() } }
     func openSendToPrivate() { activeSheet = .sendToPrivate }
@@ -277,14 +271,16 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     func acceptLegalBundle() async {
         if legalStatus?.isAcceptanceAvailable == false && legalStatus?.isEnforcementEnabled == false { activeSheet = nil; notice = "Taskmarket's legal bundle is still in draft and not yet required."; return }
         guard legalHumanConfirmed else { return }
-        let dir = dataDir
-        await runFFI { struct P: Encodable { let dataDir: String; let confirmedByHuman: Bool }; return (try CloakFFI.invoke("taskmarket.legal_accept", params: P(dataDir: dir, confirmedByHuman: true)) as TMLegalStatus, try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot) } onSuccess: { st, s in
-            legalStatus = st; applySnapshot(s); activeSheet = nil; notice = st.accepted ? "Accepted Taskmarket legal terms & sealed receipt." : "Taskmarket's legal bundle is currently in draft and does not require signing yet."
+        struct P: Encodable, Sendable { let dataDir: String; let confirmedByHuman: Bool }
+        await invokeWithSnapshot("taskmarket.legal_accept", params: P(dataDir: dataDir, confirmedByHuman: true), as: TMLegalStatus.self) { st, _ in
+            legalStatus = st; activeSheet = nil; notice = st.accepted ? "Accepted Taskmarket legal terms & sealed receipt." : "Taskmarket's legal bundle is currently in draft and does not require signing yet."
         }
     }
     func pinWithdrawal(chainID: UInt64) async {
-        let dir = dataDir, addr = pinAddressText.trimmingCharacters(in: .whitespaces)
-        await runFFI { struct P: Encodable { let dataDir, address: String; let chainId: UInt64 }; let _: TMPin = try CloakFFI.invoke("taskmarket.pin_withdrawal", params: P(dataDir: dir, address: addr, chainId: chainID)); return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot } onSuccess: { applySnapshot($0); notice = "Pinned withdrawal address locally for chain \(chainID)." }
+        struct P: Encodable, Sendable { let dataDir, address: String; let chainId: UInt64 }
+        await invokeWithSnapshot("taskmarket.pin_withdrawal", params: P(dataDir: dataDir, address: pinAddressText.trimmingCharacters(in: .whitespaces), chainId: chainID), as: TMPin.self) { _, _ in
+            notice = "Pinned withdrawal address locally for chain \(chainID)."
+        }
     }
     func verifyWithdrawalAgainstServer(chainID: UInt64) async {
         let dir = dataDir
@@ -368,12 +364,9 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         highlightRequest = request
         highlightedTasks = []; highlightedError = nil
         defer { if highlightRequest == request { highlightRequest = nil } }
-        let req = "{\"dataDir\":\(TaskmarketHelpers.jsonString(dataDir))}"
+        let dir = dataDir
         do {
-            let tasks = try await ffi.run {
-                let data = try CloakFFI.invokeRawJSONData("taskmarket.highlighted_tasks", rawParamsJSON: req)
-                return try TMTaskListing.decode(data)
-            }
+            let tasks = try await ffi.run { try TMTaskListing.decode(CloakFFI.invokeRawJSONData("taskmarket.highlighted_tasks", params: TMDirReq(dataDir: dir))) }
             if highlightRequest == request && !Task.isCancelled { highlightedTasks = tasks }
         } catch {
             if highlightRequest == request && !Task.isCancelled { highlightedError = error.localizedDescription }
@@ -544,16 +537,11 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let dir = dataDir, strip = cleanRoomStripComments
         let payload: [String: Any] = ["dataDir": dir, "brief": brief, "customAliases": customAliases, "autoTerms": autoTerms, "stripComments": strip, "includeConfigPrivateTerms": true]
         guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else { return }
-        await runFFI { () -> (TMCleanRoomAbstractResult, TMSnapshot) in
-            let outData = try CloakFFI.invokeRawJSONData("taskmarket.abstract_task", rawParamsJSON: reqJSON)
-            let res = try JSONDecoder().decode(TMCleanRoomAbstractResult.self, from: outData)
-            let snap: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-            return (res, snap)
-        } onSuccess: { res, snap in
+        await runWithSnapshot({ _ in
+            try JSONDecoder().decode(TMCleanRoomAbstractResult.self, from: CloakFFI.invokeRawJSONData("taskmarket.abstract_task", rawParamsJSON: reqJSON))
+        }) { res, _ in
             if cleanRoomOriginalBackup == nil { cleanRoomOriginalBackup = postDescription }
-            cleanRoomResult = res
-            postDescription = res.abstractedBrief
-            applySnapshot(snap)
+            cleanRoomResult = res; postDescription = res.abstractedBrief
             notice = "Clean-room compiled (\(res.aliasCount) aliases sealed locally, \(res.replacementsApplied) replacement(s))."
         }
     }
@@ -606,19 +594,15 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
             if let cr = cleanRoomResult?.cleanRoomId { draftPayload["cleanRoomId"] = cr }
             guard let draftJSONData = try? JSONSerialization.data(withJSONObject: draftPayload),
                   let draftJSON = String(data: draftJSONData, encoding: .utf8) else { return }
-            let dir = dataDir
-            await runFFI { () -> (TMOp, TMSnapshot) in
-                let dData = try CloakFFI.invokeRawJSONData("taskmarket.draft_task_request", rawParamsJSON: draftJSON)
-                let draft = try JSONDecoder().decode(TMTaskRequestDraft.self, from: dData)
+            await runWithSnapshot({ dir in
+                let draft = try JSONDecoder().decode(TMTaskRequestDraft.self, from: CloakFFI.invokeRawJSONData("taskmarket.draft_task_request", rawParamsJSON: draftJSON))
                 if !draft.readyToPropose {
                     throw CloakFFIError(code: "disclosure_blocked", message: "Draft blocked by Disclosure Firewall: \(draft.disclosureScan.findings.joined(separator: "; "))")
                 }
                 struct PrepDraft: Encodable { let dataDir, draftId: String; let feeCeilingMicroUsd: UInt64 }
-                let op: TMOp = try CloakFFI.invoke("taskmarket.prepare_create_task_from_draft", params: PrepDraft(dataDir: dir, draftId: draft.draftId, feeCeilingMicroUsd: feeMicro))
-                let snap: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-                return (op, snap)
-            } onSuccess: { op, snap in
-                applySnapshot(snap); activeSheet = .approval(op)
+                return try CloakFFI.invoke("taskmarket.prepare_create_task_from_draft", params: PrepDraft(dataDir: dir, draftId: draft.draftId, feeCeilingMicroUsd: feeMicro)) as TMOp
+            }) { op, _ in
+                activeSheet = .approval(op)
                 notice = "Prepared task with sealed local protections (never uploaded). Review and approve to fund."
             }
             return
@@ -662,8 +646,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         guard reviewList?.taskId == tid, selectedSubmission?.submissionId == submissionID else { return }
         let version = reviewVersion
         await runFFI {
-            struct P: Encodable { let dataDir, taskId, submissionId: String }
-            return try CloakFFI.invoke("taskmarket.get_submission_manifest", params: P(dataDir: dir, taskId: tid, submissionId: submissionID)) as TMSubmissionManifest
+            try CloakFFI.invoke("taskmarket.get_submission_manifest", params: TMTaskSubReq(dataDir: dir, taskId: tid, submissionId: submissionID)) as TMSubmissionManifest
         } onSuccess: { manifest in
             guard reviewVersion == version else { return }
             guard manifest.taskId == tid, manifest.submissionId == submissionID else { errorText = "The manifest does not match this submission."; return }
@@ -673,12 +656,10 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     func inspectSubmissionQuarantined(taskID: String, submissionID: String) async {
         let dir = dataDir, tid = taskID.trimmingCharacters(in: .whitespaces)
         guard reviewList?.taskId == tid, selectedSubmission?.submissionId == submissionID, !submissionID.isEmpty else { return }
-        quarantinedReport = nil
-        clearPreview()
+        quarantinedReport = nil; clearPreview()
         let version = reviewVersion
         await runFFI {
-            struct P: Encodable { let dataDir, taskId, submissionId: String }
-            return try CloakFFI.invoke("taskmarket.inspect_submission_quarantined", params: P(dataDir: dir, taskId: tid, submissionId: submissionID)) as TMQuarantinedReport
+            try CloakFFI.invoke("taskmarket.inspect_submission_quarantined", params: TMTaskSubReq(dataDir: dir, taskId: tid, submissionId: submissionID)) as TMQuarantinedReport
         } onSuccess: { rep in
             guard reviewVersion == version else { return }
             guard rep.taskId == tid, rep.submissionId == submissionID else { errorText = "The inspection does not match this submission."; return }
@@ -728,11 +709,8 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         guard response == .OK, let url = panel.url else { return }
         let checkJSON = TaskmarketHelpers.checkSpecJSON(for: stageCheckKind); let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"; let dir = dataDir, tid = stageTaskID.trimmingCharacters(in: .whitespaces); let src = url.path, name = url.lastPathComponent, role = stageRole.rawValue, scrubMeta = stageScrubMetadata
         let corpus = await buildLocalPrivateCorpus(forFileURL: url)
-        await runFFI {
-            struct P: Encodable { let dataDir, taskId, sourcePath, fileName, mimeType, role: String; let checks: CloakFFIRawValue; let scrubMetadata: Bool; let privateCorpus: [[String]] }
-            let _: TMArtifact = try CloakFFI.invoke("taskmarket.stage_and_check_artifact", params: P(dataDir: dir, taskId: tid, sourcePath: src, fileName: name, mimeType: mime, role: role, checks: CloakFFIRawValue(checkJSON), scrubMetadata: scrubMeta, privateCorpus: corpus)); return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot
-        } onSuccess: {
-            applySnapshot($0)
+        struct P: Encodable, Sendable { let dataDir, taskId, sourcePath, fileName, mimeType, role: String; let checks: CloakFFIRawValue; let scrubMetadata: Bool; let privateCorpus: [[String]] }
+        await invokeWithSnapshot("taskmarket.stage_and_check_artifact", params: P(dataDir: dir, taskId: tid, sourcePath: src, fileName: name, mimeType: mime, role: role, checks: CloakFFIRawValue(checkJSON), scrubMetadata: scrubMeta, privateCorpus: corpus), as: TMArtifact.self) { _, _ in
             notice = "Staged, checked\(scrubMeta ? ", metadata-scrubbed" : ""), and leak-scanned \(name) (role: \(role))."
         }
     }
@@ -743,18 +721,8 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let folders = ProjectProfileResolver.effectiveApprovedFolders(active: activeProj, globalFolders: AppSettings.localApprovedFolders(in: d))
         let probe = (try? Data(contentsOf: url, options: [.mappedIfSafe])).flatMap { String(data: $0.prefix(8_000), encoding: .utf8) } ?? ""
         return await Task.detached(priority: .utility) {
-            var docs: [[String]] = []
-            if !mem.user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { docs.append(["USER.md", mem.user]) }
-            if !mem.memory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { docs.append(["MEMORY.md", mem.memory]) }
-            if let p = activeProj, !p.localNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { docs.append(["Project: \(p.name)", p.localNotes]) }
-            let words = probe.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map { $0.lowercased() }.filter { $0.count >= 5 }
-            let q = Array(NSOrderedSet(array: words).compactMap { $0 as? String }.prefix(14)).joined(separator: " ")
-            if !folders.isEmpty && !q.isEmpty {
-                for h in LocalFolderRAGIndex.shared.search(query: q, folders: folders, limit: 12, refreshIndex: false, includeWikilinkNeighbors: false) {
-                    docs.append(["Library: \(h.relativePath)", h.passage])
-                }
-            }
-            return docs
+            LocalFolderRAGIndex.shared.buildPrivateCorpus(probeText: probe, userMarkdown: mem.user, memoryMarkdown: mem.memory,
+                                                          projectName: activeProj?.name, projectNotes: activeProj?.localNotes, folders: folders)
         }.value
     }
     func runAdvisoryDisclosureReview(for op: TMOp, linkedArtifact: TMArtifact?) async {
@@ -791,26 +759,25 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     // MARK: - Operations (Prepare, Approve, Execute with real SpendPolicy, Cancel, Reconcile)
     func prepareOp(kind: String, taskID: String?, worker: String?, submissionID: String? = nil, artifactID: String?, bodyJSON: String, escrowMicro: UInt64, feeMicro: UInt64) async {
-        let dir = dataDir
-        await runFFI {
-            struct P: Encodable { let dataDir, kind: String; let taskId, workerAddress, submissionId, artifactId: String?; let body: CloakFFIRawValue; let escrowMicroUsd, feeCeilingMicroUsd: UInt64 }
-            return (try CloakFFI.invoke("taskmarket.prepare_op", params: P(dataDir: dir, kind: kind, taskId: taskID, workerAddress: worker, submissionId: submissionID, artifactId: artifactID, body: CloakFFIRawValue(bodyJSON), escrowMicroUsd: escrowMicro, feeCeilingMicroUsd: feeMicro)) as TMOp, try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot)
-        } onSuccess: { applySnapshot($1); activeSheet = .approval($0) }
+        struct P: Encodable, Sendable { let dataDir, kind: String; let taskId, workerAddress, submissionId, artifactId: String?; let body: CloakFFIRawValue; let escrowMicroUsd, feeCeilingMicroUsd: UInt64 }
+        await invokeWithSnapshot("taskmarket.prepare_op", params: P(dataDir: dataDir, kind: kind, taskId: taskID, workerAddress: worker, submissionId: submissionID, artifactId: artifactID, body: CloakFFIRawValue(bodyJSON), escrowMicroUsd: escrowMicro, feeCeilingMicroUsd: feeMicro), as: TMOp.self) { op, _ in
+            activeSheet = .approval(op)
+        }
     }
     func approveOp(_ op: TMOp, executeAfter: Bool) async -> Bool {
         guard op.phase == "prepared" else { errorText = "Operation \(op.opId.prefix(8)) is already \(op.phase)."; return false }
         var biometricVerified = false
         if (snap?.config.requireBiometricOnFinancialOps ?? true) && TaskmarketHelpers.isFinancial(op.kind) {
-            do { guard try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Approve Taskmarket financial action: \(op.exactEffect)") else { errorText = "Biometric authentication did not succeed — action was NOT approved."; return false }; biometricVerified = true } catch {
+            do {
+                try await OwnerAuth.authenticateForSigning(reason: "Approve Taskmarket financial action: \(op.exactEffect)", bypassGrace: true)
+                biometricVerified = true
+            } catch {
                 errorText = "Biometric / password authentication cancelled or failed (\(error.localizedDescription)) — action was NOT approved."; return false
             }
         }
-        let dir = dataDir, opID = op.opId, artID = op.artifactId, bio = biometricVerified; var succeeded = false
-        await runFFI {
-            struct P: Encodable { let dataDir, opId: String; let artifactId: String?; let biometricVerified: Bool }
-            let _: TMOp = try CloakFFI.invoke("taskmarket.approve_op", params: P(dataDir: dir, opId: opID, artifactId: artID, biometricVerified: bio)); return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot
-        } onSuccess: { s in
-            applySnapshot(s)
+        struct P: Encodable, Sendable { let dataDir, opId: String; let artifactId: String?; let biometricVerified: Bool }
+        let opID = op.opId; var succeeded = false
+        await invokeWithSnapshot("taskmarket.approve_op", params: P(dataDir: dataDir, opId: opID, artifactId: op.artifactId, biometricVerified: biometricVerified), as: TMOp.self) { _, _ in
             notice = "Approved action \(opID.prefix(8))."; succeeded = true
             if executeAfter { await executeOp(opID) } else { activeSheet = nil }
         }
@@ -830,33 +797,37 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
                 effectivePolicy.monthlyLimitMicroUSD = mLim > otherMonth ? mLim - otherMonth : 0
             }
         }
-        let dir = dataDir; let spendPolicy = TMFFISpendPolicy(from: effectivePolicy); let fallbackPin = pinAddressText
-        await runFFI { () -> (TMOp, Data, TMSnapshot) in
+        let spendPolicy = TMFFISpendPolicy(from: effectivePolicy), fallbackPin = pinAddressText
+        await runWithSnapshot({ dir -> (TMOp, Data) in
             struct P: Encodable { let dataDir, opId: String; let spendPolicy: TMFFISpendPolicy }
-            let encoded = try JSONEncoder().encode(P(dataDir: dir, opId: opID, spendPolicy: spendPolicy)); let rawParams = String(decoding: encoded, as: UTF8.self); let opData = try CloakFFI.invokeRawJSONData("taskmarket.execute_op", rawParamsJSON: rawParams); let op = try JSONDecoder().decode(TMOp.self, from: opData)
-            let s: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)); return (op, opData, s)
-        } onSuccess: { op, opData, s in
-            applySnapshot(s)
-            notice = "Executed action \(opID.prefix(8)) (\(op.phase))."; if op.kind == "setWithdrawalAddress",
-               let rec = TaskmarketHelpers.extractRecoveryCode(fromExecuteOpData: opData) { recoverySavedAcknowledged = false; activeSheet = .recoveryCode(TMRecoveryCodeInfo(chainID: op.chainId, address: rec.address ?? fallbackPin, code: rec.code)) } else { activeSheet = nil }
+            let opData = try CloakFFI.invokeRawJSONData("taskmarket.execute_op", params: P(dataDir: dir, opId: opID, spendPolicy: spendPolicy))
+            return (try JSONDecoder().decode(TMOp.self, from: opData), opData)
+        }) { res, _ in
+            let (op, opData) = res
+            notice = "Executed action \(opID.prefix(8)) (\(op.phase))."
+            if op.kind == "setWithdrawalAddress", let rec = TaskmarketHelpers.extractRecoveryCode(fromExecuteOpData: opData) {
+                recoverySavedAcknowledged = false; activeSheet = .recoveryCode(TMRecoveryCodeInfo(chainID: op.chainId, address: rec.address ?? fallbackPin, code: rec.code))
+            } else { activeSheet = nil }
         }
     }
-    func retryOp(_ opID: String) async { let dir = dataDir; await runFFI { struct P: Encodable { let dataDir, opId: String }; let _: TMOp = try CloakFFI.invoke("taskmarket.retry_op", params: P(dataDir: dir, opId: opID)); return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot } onSuccess: { applySnapshot($0); notice = "Reconciled action \(opID.prefix(8)) via GET /api/intents & frozen idempotency key." } }
-    func cancelOp(_ opID: String) async { let dir = dataDir; await runFFI { struct P: Encodable { let dataDir, opId: String }; let _: TMOp = try CloakFFI.invoke("taskmarket.cancel_op", params: P(dataDir: dir, opId: opID)); return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot } onSuccess: { applySnapshot($0); notice = "Cancelled operation \(opID.prefix(8))." } }
+    func retryOp(_ opID: String) async {
+        await invokeWithSnapshot("taskmarket.retry_op", params: TMOpIDReq(dataDir: dataDir, opId: opID), as: TMOp.self) { _, _ in
+            notice = "Reconciled action \(opID.prefix(8)) via GET /api/intents & frozen idempotency key."
+        }
+    }
+    func cancelOp(_ opID: String) async {
+        await invokeWithSnapshot("taskmarket.cancel_op", params: TMOpIDReq(dataDir: dataDir, opId: opID), as: TMOp.self) { _, _ in
+            notice = "Cancelled operation \(opID.prefix(8))."
+        }
+    }
     func pollEvents() async { let dir = dataDir, tids = Array(Set((snap?.operations ?? []).compactMap(\.taskId))); await runFFI { struct P: Encodable { let dataDir: String; let trackedTaskIds: [String] }; return try CloakFFI.invoke("taskmarket.poll_events", params: P(dataDir: dir, trackedTaskIds: tids)) as TMPollRes } onSuccess: { applySnapshot($0.snapshot); notice = "Polled HTTP event feed: \($0.added.count) new event(s)." } }
     func ackNotifications() async { let dir = dataDir; await runFFI { struct P: Encodable { let dataDir: String; let ids: [String] }; return try CloakFFI.invoke("taskmarket.ack_notifications", params: P(dataDir: dir, ids: [])) as TMAckNotifsRes } onSuccess: { applySnapshot($0.snapshot); notice = "Cleared \($0.cleared) queued notification(s)." } }
     func loadActionQueue() async { let dir = dataDir; await runFFI { struct P: Encodable { let dataDir: String; let limit: UInt32 }; return try CloakFFI.invoke("taskmarket.action_queue", params: P(dataDir: dir, limit: 20)) as TMActionQueueRes } onSuccess: { actionQueue = $0.items ?? []; notice = "Loaded \(actionQueue.count) action-queue item(s)." } }
     func recordOutcome() async {
-        let dir = dataDir; let tags = outcomeTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let tid = outcomeTaskID.trimmingCharacters(in: .whitespaces), cat = outcomeCategory.trimmingCharacters(in: .whitespaces); let mid = outcomeModelID.trimmingCharacters(in: .whitespaces), adp = TaskmarketHelpers.nonEmpty(outcomeAdapterID)
-        let acc = outcomeAccepted, rating = min(100, max(0, Int(outcomeRating) ?? 0)); let net = TaskmarketHelpers.parseMicro(outcomeNetUSD), bonus = TaskmarketHelpers.parseMicro(outcomeBonusUSD)
-        let cloud = TaskmarketHelpers.parseMicro(outcomeCloudUSD), fees = TaskmarketHelpers.parseMicro(outcomeFeesUSD); let secs = UInt64(outcomeSecs.trimmingCharacters(in: .whitespaces)) ?? 0, notes = outcomeNotes
-        await runFFI {
-            struct P: Encodable { let dataDir, taskId, category, modelId, winningNotes: String; let tags: [String]; let adapterId: String?; let accepted: Bool; let rating: Int; let netRewardMicroUsd, bonusMicroUsd, cloudSpendMicroUsd, feesMicroUsd, computeSecs: UInt64 }
-            let _: TMRecordOutcomeRes = try CloakFFI.invoke("taskmarket.record_outcome", params: P(dataDir: dir, taskId: tid, category: cat, modelId: mid, winningNotes: notes, tags: tags, adapterId: adp, accepted: acc, rating: rating, netRewardMicroUsd: net, bonusMicroUsd: bonus, cloudSpendMicroUsd: cloud, feesMicroUsd: fees, computeSecs: secs))
-            return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot
-        } onSuccess: {
-            applySnapshot($0)
+        struct P: Encodable, Sendable { let dataDir, taskId, category, modelId, winningNotes: String; let tags: [String]; let adapterId: String?; let accepted: Bool; let rating: Int; let netRewardMicroUsd, bonusMicroUsd, cloudSpendMicroUsd, feesMicroUsd, computeSecs: UInt64 }
+        let tags = outcomeTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let params = P(dataDir: dataDir, taskId: outcomeTaskID.trimmingCharacters(in: .whitespaces), category: outcomeCategory.trimmingCharacters(in: .whitespaces), modelId: outcomeModelID.trimmingCharacters(in: .whitespaces), winningNotes: outcomeNotes, tags: tags, adapterId: TaskmarketHelpers.nonEmpty(outcomeAdapterID), accepted: outcomeAccepted, rating: min(100, max(0, Int(outcomeRating) ?? 0)), netRewardMicroUsd: TaskmarketHelpers.parseMicro(outcomeNetUSD), bonusMicroUsd: TaskmarketHelpers.parseMicro(outcomeBonusUSD), cloudSpendMicroUsd: TaskmarketHelpers.parseMicro(outcomeCloudUSD), feesMicroUsd: TaskmarketHelpers.parseMicro(outcomeFeesUSD), computeSecs: UInt64(outcomeSecs.trimmingCharacters(in: .whitespaces)) ?? 0)
+        await invokeWithSnapshot("taskmarket.record_outcome", params: params, as: TMRecordOutcomeRes.self) { _, _ in
             outcomeTaskID = ""; outcomeNotes = ""; notice = "Recorded outcome in local Taskmarket playbook."
         }
     }
@@ -873,23 +844,17 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         } onSuccess: { notice = "Exported \(TaskmarketHelpers.formatCount($0.exportedCount)) LoRA training \($0.exportedCount == 1 ? "row" : "rows") to \($0.outputPath)." }
     }
     func prepareLoraFlywheel(category: String, baseModel: String?) async {
-        let dir = dataDir, cat = category.trimmingCharacters(in: .whitespacesAndNewlines), base = baseModel?.trimmingCharacters(in: .whitespacesAndNewlines), ramBytes = ProcessInfo.processInfo.physicalMemory
+        let cat = category.trimmingCharacters(in: .whitespacesAndNewlines), base = baseModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cat.isEmpty else { return }
-        await runFFI { () -> (TMLoraFlywheelPrep, TMSnapshot) in
-            struct P: Encodable { let dataDir, category: String; let baseModelId: String?; let hostRamBytes: UInt64 }
-            let rep: TMLoraFlywheelPrep = try CloakFFI.invoke("taskmarket.prepare_lora_flywheel", params: P(dataDir: dir, category: cat, baseModelId: base?.isEmpty == true ? nil : base, hostRamBytes: ramBytes))
-            let s: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-            return (rep, s)
-        } onSuccess: { rep, s in
-            loraPrepReport = rep
-            promoteCategory = rep.category; promoteBaseModel = rep.baseModelId
+        struct P: Encodable, Sendable { let dataDir, category: String; let baseModelId: String?; let hostRamBytes: UInt64 }
+        await invokeWithSnapshot("taskmarket.prepare_lora_flywheel", params: P(dataDir: dataDir, category: cat, baseModelId: base?.isEmpty == true ? nil : base, hostRamBytes: ProcessInfo.processInfo.physicalMemory), as: TMLoraFlywheelPrep.self) { rep, _ in
+            loraPrepReport = rep; promoteCategory = rep.category; promoteBaseModel = rep.baseModelId
             if promoteAdapterID.isEmpty { promoteAdapterID = "\(rep.category)-lora-v1" }
-            applySnapshot(s)
             notice = "Prepared scrubbed LoRA dataset (\(rep.dataset.rowCount) rows) & Apple Silicon RAM plan for \(rep.category)."
         }
     }
     func promoteSpecialistAdapter() async {
-        let dir = dataDir, cat = promoteCategory.trimmingCharacters(in: .whitespacesAndNewlines), base = promoteBaseModel.trimmingCharacters(in: .whitespacesAndNewlines), adp = promoteAdapterID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cat = promoteCategory.trimmingCharacters(in: .whitespacesAndNewlines), base = promoteBaseModel.trimmingCharacters(in: .whitespacesAndNewlines), adp = promoteAdapterID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cat.isEmpty, !base.isEmpty, !adp.isEmpty else { errorText = "Category, base model ID, and LoRA adapter ID are required."; return }
         guard let bp = Double(promoteBasePass.trimmingCharacters(in: .whitespaces)), bp.isFinite, (0...100).contains(bp),
               let ap = Double(promoteAdapterPass.trimmingCharacters(in: .whitespaces)), ap.isFinite, (0...100).contains(ap),
@@ -897,14 +862,9 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
               let at = Double(promoteAdapterTps.trimmingCharacters(in: .whitespaces)), at.isFinite, at > 0 else {
             errorText = "Enter valid finite metrics: pass rates between 0 and 100%, and throughput > 0 tok/s."; return
         }
+        struct P: Encodable, Sendable { let dataDir, category, baseModelId, adapterId: String; let datasetSha256: String?; let basePassPct, adapterPassPct, baseTps, adapterTps: Double }
         let dsSha = loraPrepReport?.category == cat ? loraPrepReport?.dataset.datasetSha256 : nil
-        await runFFI { () -> (TMPromoteAdapterRes, TMSnapshot) in
-            struct P: Encodable { let dataDir, category, baseModelId, adapterId: String; let datasetSha256: String?; let basePassPct, adapterPassPct, baseTps, adapterTps: Double }
-            let res: TMPromoteAdapterRes = try CloakFFI.invoke("taskmarket.promote_specialist_adapter", params: P(dataDir: dir, category: cat, baseModelId: base, adapterId: adp, datasetSha256: dsSha, basePassPct: bp, adapterPassPct: ap, baseTps: bt, adapterTps: at))
-            let s: TMSnapshot = try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-            return (res, s)
-        } onSuccess: { res, s in
-            applySnapshot(s)
+        await invokeWithSnapshot("taskmarket.promote_specialist_adapter", params: P(dataDir: dataDir, category: cat, baseModelId: base, adapterId: adp, datasetSha256: dsSha, basePassPct: bp, adapterPassPct: ap, baseTps: bt, adapterTps: at), as: TMPromoteAdapterRes.self) { res, _ in
             lastPromotionSummary = res.decision.summary
             notice = res.decision.promoteRecommended ? "Promoted specialist LoRA \(adp) for \(cat) (+\(String(format: "%.1f", res.decision.qualityDeltaPct))%)." : "Promotion blocked (fail-closed): \(res.decision.summary)"
         }
@@ -918,19 +878,24 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         }
     }
     func recordDeadEnd() async {
-        let dir = dataDir, sc = deadEndScope.trimmingCharacters(in: .whitespacesAndNewlines), ti = deadEndTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sc = deadEndScope.trimmingCharacters(in: .whitespacesAndNewlines), ti = deadEndTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let ap = deadEndApproach.trimmingCharacters(in: .whitespacesAndNewlines), sy = deadEndSymptom.trimmingCharacters(in: .whitespacesAndNewlines), ru = deadEndRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sc.isEmpty, !ti.isEmpty, !ru.isEmpty else { errorText = "Scope, title, and avoidance rule are required to record a dead-end."; return }
+        struct P: Encodable, Sendable { let dataDir, scope, title, attemptedApproach, failureSymptom, avoidanceRule, callerLabel: String; let tags: [String] }
         let tags = deadEndTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        await runFFI { () -> TMSnapshot in
-            struct P: Encodable { let dataDir, scope, title, attemptedApproach, failureSymptom, avoidanceRule, callerLabel: String; let tags: [String] }
-            let _: TMDeadEnd = try CloakFFI.invoke("taskmarket.record_dead_end", params: P(dataDir: dir, scope: sc, title: ti, attemptedApproach: ap, failureSymptom: sy, avoidanceRule: ru, callerLabel: "desktop-owner", tags: tags))
-            return try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir))
-        } onSuccess: {
-            applySnapshot($0)
+        await invokeWithSnapshot("taskmarket.record_dead_end", params: P(dataDir: dataDir, scope: sc, title: ti, attemptedApproach: ap, failureSymptom: sy, avoidanceRule: ru, callerLabel: "desktop-owner", tags: tags), as: TMDeadEnd.self) { _, _ in
             deadEndTitle = ""; deadEndApproach = ""; deadEndSymptom = ""; deadEndRule = ""; deadEndTags = ""
             notice = "Recorded cross-harness dead-end (secrets scrubbed; auto-injected into future workspaces)."
         }
+    }
+    private func runWithSnapshot<R: Sendable>(_ work: @escaping @Sendable (String) throws -> R, onSuccess: @MainActor (R, TMSnapshot) async -> Void) async {
+        let dir = dataDir
+        await runFFI({ (try work(dir), try CloakFFI.invoke("taskmarket.snapshot", params: TMDirReq(dataDir: dir)) as TMSnapshot) }) { r, s in
+            applySnapshot(s); await onSuccess(r, s)
+        }
+    }
+    private func invokeWithSnapshot<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P, as _: R.Type = R.self, onSuccess: @MainActor (R, TMSnapshot) async -> Void) async {
+        await runWithSnapshot({ _ in try CloakFFI.invoke(op, params: params) as R }, onSuccess: onSuccess)
     }
     func dismissScoutAlert(_ alertID: String) async {
         await updateAndRefresh { dir in

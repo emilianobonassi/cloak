@@ -191,8 +191,7 @@ impl Control {
         let _ = self.runtime.shred_kv_cache_internal();
         self.runtime.phone_companion.lock_mesh_on_emergency();
         self.runtime.phone_companion.shutdown();
-        if let Some(w) = self.app.try_state::<Arc<crate::shielded_wallet::ShieldedWalletManager>>() { w.stop_session().await; }
-        if let Some(z) = self.app.try_state::<Arc<crate::zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
+        crate::stop_all_wallet_sessions(&self.app).await;
         self.runtime.door_nudge.notify_one();
         crate::emit_snapshot(&self.app, &self.runtime);
         let _ = self.app.emit(crate::EVENT_TOR_CHANGED, ());

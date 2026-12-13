@@ -386,26 +386,11 @@ enum LocalContextAPI {
     }
 
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
-        var docs: [[String]] = []
-        let userMd = snapshot.memory.user.trimmingCharacters(in: .whitespacesAndNewlines)
-        let memMd = snapshot.memory.memory.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !userMd.isEmpty { docs.append(["USER.md", userMd]) }
-        if !memMd.isEmpty { docs.append(["MEMORY.md", memMd]) }
-        if let proj = snapshot.scopedProject {
-            let notes = proj.localNotes.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !notes.isEmpty { docs.append(["Project: \(proj.name)", notes]) }
-        }
-        let folders = snapshot.approvedFolders
-        let words = probeText.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map { $0.lowercased() }.filter { $0.count >= 5 }
-        let query = Array(NSOrderedSet(array: words).compactMap { $0 as? String }.prefix(14)).joined(separator: " ")
-        if !folders.isEmpty && !query.isEmpty {
-            let rag = snapshot.ragIndex
-            let hits = await Task.detached(priority: .utility) {
-                rag.search(query: query, folders: folders, limit: 12, refreshIndex: false, includeWikilinkNeighbors: false)
-            }.value
-            for h in hits { docs.append(["Library: \(h.relativePath)", h.passage]) }
-        }
-        return docs
+        let rag = snapshot.ragIndex, mem = snapshot.memory, proj = snapshot.scopedProject, folders = snapshot.approvedFolders
+        return await Task.detached(priority: .utility) {
+            rag.buildPrivateCorpus(probeText: probeText, userMarkdown: mem.user, memoryMarkdown: mem.memory,
+                                   projectName: proj?.name, projectNotes: proj?.localNotes, folders: folders)
+        }.value
     }
 
     private static func allMcpToolDefinitions() -> [[String: Any]] {

@@ -24,7 +24,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 pub const CLEAN_ROOM_HONEST_BOUNDARY: &str = "Clean-Room Abstraction hides domain names, symbols, and comments on self-contained subtasks. It cannot hide inherently unique mathematical or algorithmic structure that identifies an invention on its own. Review carefully before posting publicly.";
 pub const HOLDOUT_EXECUTION_BOUNDARY: &str = "Local in-process deterministic evaluator (zero shell execution, zero network egress; SandboxedCommand fails closed).";
@@ -250,39 +249,57 @@ fn safe_id_segment(raw: &str) -> Result<String, TaskmarketError> {
     Ok(clean)
 }
 
-fn clean_room_dir(tm_dir: &Path) -> PathBuf { tm_dir.join("clean-room") }
-fn clean_room_index_path(tm_dir: &Path) -> PathBuf { clean_room_dir(tm_dir).join("index.json") }
-fn clean_room_seal_path(tm_dir: &Path, id: &str) -> Result<PathBuf, TaskmarketError> {
-    Ok(clean_room_dir(tm_dir).join(format!("{}.seal", safe_id_segment(id)?)))
+struct SealedIndexSpec {
+    subdir: &'static str,
+    aad: &'static [u8],
+    label: &'static str,
 }
 
-pub fn list_clean_room_summaries(tm_dir: &Path) -> Vec<CleanRoomSummary> {
-    let p = clean_room_index_path(tm_dir);
-    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+impl SealedIndexSpec {
+    fn index_path(&self, tm_dir: &Path) -> PathBuf { tm_dir.join(self.subdir).join("index.json") }
+    fn seal_path(&self, tm_dir: &Path, id: &str) -> Result<PathBuf, TaskmarketError> {
+        Ok(tm_dir.join(self.subdir).join(format!("{}.seal", safe_id_segment(id)?)))
+    }
+    fn list<S: serde::de::DeserializeOwned>(&self, tm_dir: &Path) -> Vec<S> {
+        std::fs::read(self.index_path(tm_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    fn save<F: Serialize, S: Serialize + serde::de::DeserializeOwned>(
+        &self, tm_dir: &Path, id: &str, full: &F, summary: S, same_id: impl Fn(&S) -> bool,
+    ) -> Result<(), TaskmarketError> {
+        let dir = tm_dir.join(self.subdir);
+        storage::make_owner_only_dir(&dir).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("{} dir: {e}", self.subdir)))?;
+        let seal_path = self.seal_path(tm_dir, id)?;
+        with_taskmarket_lock(tm_dir, || {
+            storage::SecretStore::new(tm_dir).save_sealed_json(&seal_path, full, self.aad)
+                .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal {}: {e}", self.label)))?;
+            let mut idx: Vec<S> = self.list(tm_dir);
+            idx.retain(|s| !same_id(s));
+            idx.insert(0, summary);
+            idx.truncate(100);
+            let raw = serde_json::to_vec_pretty(&idx).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
+            storage::write_owner_only_atomically(&self.index_path(tm_dir), &raw)
+                .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write {} index: {e}", self.label)))
+        })
+    }
+    fn load<F: serde::de::DeserializeOwned>(&self, tm_dir: &Path, id: &str) -> Result<Option<F>, TaskmarketError> {
+        let seal_path = self.seal_path(tm_dir, id)?;
+        storage::SecretStore::new(tm_dir).load_sealed_json(&seal_path, self.aad)
+            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("unseal {}: {e}", self.label)))
+    }
 }
+
+const CLEAN_ROOM_STORE: SealedIndexSpec = SealedIndexSpec { subdir: "clean-room", aad: CLEAN_ROOM_AAD, label: "clean-room dict" };
+const HOLDOUT_STORE: SealedIndexSpec = SealedIndexSpec { subdir: "holdouts", aad: HOLDOUT_SUITE_AAD, label: "holdout suite" };
+
+pub fn list_clean_room_summaries(tm_dir: &Path) -> Vec<CleanRoomSummary> { CLEAN_ROOM_STORE.list(tm_dir) }
 
 fn save_clean_room_dictionary(tm_dir: &Path, dict: &CleanRoomDictionary) -> Result<(), TaskmarketError> {
-    let dir = clean_room_dir(tm_dir);
-    storage::make_owner_only_dir(&dir).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("clean-room dir: {e}")))?;
-    let pt = Zeroizing::new(serde_json::to_vec(dict).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?);
-    let ct = storage::SecretStore::new(tm_dir).protect(&pt, CLEAN_ROOM_AAD)
-        .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal clean-room dict: {e}")))?;
-    let seal_path = clean_room_seal_path(tm_dir, &dict.clean_room_id)?;
     let summary = CleanRoomSummary {
         clean_room_id: dict.clean_room_id.clone(), draft_id: dict.draft_id.clone(), task_id: dict.task_id.clone(),
         alias_count: dict.entries.len(), stripped_comment_count: dict.stripped_comment_count, created_at: dict.created_at,
     };
-    with_taskmarket_lock(tm_dir, || {
-        storage::write_owner_only_atomically(&seal_path, &ct)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write clean-room seal: {e}")))?;
-        let mut idx = list_clean_room_summaries(tm_dir);
-        idx.retain(|s| s.clean_room_id != summary.clean_room_id);
-        idx.insert(0, summary);
-        idx.truncate(100);
-        let raw = serde_json::to_vec_pretty(&idx).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-        storage::write_owner_only_atomically(&clean_room_index_path(tm_dir), &raw)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write clean-room index: {e}")))
-    })
+    let cid = dict.clean_room_id.clone();
+    CLEAN_ROOM_STORE.save(tm_dir, &cid, dict, summary, |s| s.clean_room_id == cid)
 }
 
 pub fn load_clean_room_dictionary(tm_dir: &Path, id_or_task: &str) -> Result<CleanRoomDictionary, TaskmarketError> {
@@ -292,14 +309,8 @@ pub fn load_clean_room_dictionary(tm_dir: &Path, id_or_task: &str) -> Result<Cle
         .find(|s| s.clean_room_id == needle || s.task_id.as_deref() == Some(needle) || s.draft_id.as_deref() == Some(needle))
         .map(|s| s.clean_room_id)
         .unwrap_or_else(|| needle.to_string());
-    let seal_path = clean_room_seal_path(tm_dir, &resolved_id)?;
-    if !seal_path.is_file() {
-        return Err(TaskmarketError::InvalidState(format!("Clean-room dictionary '{needle}' not found in local vault.")));
-    }
-    let ct = std::fs::read(&seal_path).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("read clean-room seal: {e}")))?;
-    let pt = Zeroizing::new(storage::SecretStore::new(tm_dir).unprotect(&ct, CLEAN_ROOM_AAD)
-        .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("unseal clean-room dict: {e}")))?);
-    serde_json::from_slice(&pt).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("parse clean-room dict: {e}")))
+    CLEAN_ROOM_STORE.load(tm_dir, &resolved_id)?
+        .ok_or_else(|| TaskmarketError::InvalidState(format!("Clean-room dictionary '{needle}' not found in local vault.")))
 }
 
 pub fn bind_clean_room_ids(tm_dir: &Path, clean_room_or_draft_id: &str, draft_id: Option<&str>, task_id: Option<&str>) -> Result<bool, TaskmarketError> {
@@ -582,16 +593,7 @@ pub struct HoldoutEvalReport {
     pub evaluated_at: DateTime<Utc>,
 }
 
-fn holdouts_dir(tm_dir: &Path) -> PathBuf { tm_dir.join("holdouts") }
-fn holdouts_index_path(tm_dir: &Path) -> PathBuf { holdouts_dir(tm_dir).join("index.json") }
-fn holdout_seal_path(tm_dir: &Path, suite_id: &str) -> Result<PathBuf, TaskmarketError> {
-    Ok(holdouts_dir(tm_dir).join(format!("{}.seal", safe_id_segment(suite_id)?)))
-}
-
-pub fn list_holdout_suite_summaries(tm_dir: &Path) -> Vec<HoldoutSuiteSummary> {
-    let p = holdouts_index_path(tm_dir);
-    std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
+pub fn list_holdout_suite_summaries(tm_dir: &Path) -> Vec<HoldoutSuiteSummary> { HOLDOUT_STORE.list(tm_dir) }
 
 pub fn save_sealed_holdout_suite(tm_dir: &Path, mut suite: PrivateHoldoutSuite) -> Result<HoldoutSuiteSummary, TaskmarketError> {
     if suite.checks.is_empty() {
@@ -603,27 +605,12 @@ pub fn save_sealed_holdout_suite(tm_dir: &Path, mut suite: PrivateHoldoutSuite) 
         if item.id.trim().is_empty() { item.id = format!("h{}", idx + 1); }
         if item.weight == 0 { item.weight = 1; }
     }
-    let dir = holdouts_dir(tm_dir);
-    storage::make_owner_only_dir(&dir).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("holdouts dir: {e}")))?;
-    let pt = Zeroizing::new(serde_json::to_vec(&suite).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?);
-    let ct = storage::SecretStore::new(tm_dir).protect(&pt, HOLDOUT_SUITE_AAD)
-        .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal holdout suite: {e}")))?;
-    let seal_path = holdout_seal_path(tm_dir, &suite.suite_id)?;
     let summary = HoldoutSuiteSummary {
         suite_id: suite.suite_id.clone(), draft_id: suite.draft_id.clone(), task_id: suite.task_id.clone(),
         check_count: suite.checks.len(), pass_threshold_pct: suite.pass_threshold_pct, created_at: suite.created_at,
     };
-    with_taskmarket_lock(tm_dir, || {
-        storage::write_owner_only_atomically(&seal_path, &ct)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write holdout seal: {e}")))?;
-        let mut idx = list_holdout_suite_summaries(tm_dir);
-        idx.retain(|s| s.suite_id != summary.suite_id);
-        idx.insert(0, summary.clone());
-        idx.truncate(100);
-        let raw = serde_json::to_vec_pretty(&idx).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?;
-        storage::write_owner_only_atomically(&holdouts_index_path(tm_dir), &raw)
-            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write holdout index: {e}")))
-    })?;
+    let sid = suite.suite_id.clone();
+    HOLDOUT_STORE.save(tm_dir, &sid, &suite, summary.clone(), |s| s.suite_id == sid)?;
     Ok(summary)
 }
 
@@ -633,12 +620,7 @@ pub fn load_sealed_holdout_suite(tm_dir: &Path, task_draft_or_suite_id: &str) ->
     let Some(found) = list_holdout_suite_summaries(tm_dir).into_iter().find(|s| {
         s.suite_id == needle || s.task_id.as_deref() == Some(needle) || s.draft_id.as_deref() == Some(needle)
     }) else { return Ok(None); };
-    let seal_path = holdout_seal_path(tm_dir, &found.suite_id)?;
-    if !seal_path.is_file() { return Ok(None); }
-    let ct = std::fs::read(&seal_path).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("read holdout seal: {e}")))?;
-    let pt = Zeroizing::new(storage::SecretStore::new(tm_dir).unprotect(&ct, HOLDOUT_SUITE_AAD)
-        .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("unseal holdout suite: {e}")))?);
-    serde_json::from_slice(&pt).map(Some).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("parse holdout suite: {e}")))
+    HOLDOUT_STORE.load(tm_dir, &found.suite_id)
 }
 
 pub fn bind_holdout_suite_task_id(tm_dir: &Path, draft_id: &str, task_id: &str) -> Result<bool, TaskmarketError> {

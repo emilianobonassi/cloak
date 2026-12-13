@@ -212,16 +212,12 @@ struct NearGatewayTracesView: View {
                     }
                 }
                 if nearChats.count > displayLimit {
-                    let remaining = nearChats.count - displayLimit
                     HStack(spacing: 10) {
                         Text("Showing \(min(displayLimit, nearChats.count).formatted()) of \(nearChats.count.formatted())")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         Spacer(minLength: 8)
-                        Button("Show \(min(50, remaining).formatted()) more (\(remaining.formatted()) remaining)") {
-                            displayLimit += 50
-                        }.controlSize(.small).fixedSize()
-                    }
-                    .padding(.top, 8)
+                        PagedListFooter(total: nearChats.count, visible: $displayLimit)
+                    }.padding(.top, 8)
                 }
             }
         }

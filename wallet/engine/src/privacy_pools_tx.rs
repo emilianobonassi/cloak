@@ -104,10 +104,7 @@ pub struct SignedPrivacyPoolsTx {
 }
 
 fn manifest_for_chain(chain_id: u64, place: &'static str) -> Result<PrivacyPoolsChainManifest, Failure> {
-    frozen_chain_manifests()
-        .into_iter()
-        .find(|m| m.chain_id == chain_id)
-        .ok_or_else(|| Failure::invalid_request("Unsupported Privacy Pools chain ID.", place))
+    PrivacyPoolsChainManifest::by_chain_id(chain_id, place)
 }
 
 pub fn manifests_reply() -> PrivacyPoolsManifestsReply {
@@ -199,7 +196,7 @@ pub fn build_and_sign_eip1559_tx(
             for route in &manifest.asset_routes {
                 match route {
                     AssetRoute::DirectPoolAsset { pool_asset_address, .. }
-                        if !pool_asset_address.eq_ignore_ascii_case("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+                        if !AssetRoute::is_native_eth(pool_asset_address)
                             && pool_asset_address.eq_ignore_ascii_case(&to_lower) =>
                     {
                         allowed_approve_spenders.push(manifest.entrypoint.to_ascii_lowercase());

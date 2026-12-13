@@ -6,8 +6,6 @@
 //! `PqTxJournal` nonce reservation + intent pinning, and per-frame receipt reconciliation.
 //! 100% of RPC traffic routes strictly through Cloak's shared Rust [`PrivacyPoolsBroker`].
 
-use std::collections::BTreeMap;
-
 use alloy::primitives::{Address, B256, U256, keccak256};
 use cloak_lean_interop::{
     daisugi_rlp::{
@@ -31,9 +29,7 @@ use crate::{
         SignatureScheme, TaggedSignature, compute_daisugi_create2_address, daisugi_demo_manifest,
         encode_daisugi_deploy_calldata, interpret_frame_receipts,
     },
-    privacy_pools::{
-        BrokerHttpRequest, BrokerRole, PrivacyPoolsBroker, base64_decode, base64_encode,
-    },
+    privacy_pools::{BrokerRole, PrivacyPoolsBroker},
     protocol::{Code, Failure},
 };
 
@@ -627,34 +623,16 @@ impl FramesAccountAdapter {
         method: &str,
         params: Value,
     ) -> Result<Value, Failure> {
-        let payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        }))
-        .map_err(|_| Failure::internal("frames rpc serialize"))?;
-
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_owned(), "application/json".to_owned());
-        let resp = self
+        let parsed = self
             .broker
-            .execute(&BrokerHttpRequest {
-                role: BrokerRole::PpRpc,
-                op_id: op_id.to_owned(),
-                method: "POST".to_owned(),
-                url: url.to_owned(),
-                headers,
-                body_base64: Some(base64_encode(&payload)),
-            })
+            .post_json(
+                BrokerRole::PpRpc,
+                op_id,
+                url,
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+                "frames rpc json",
+            )
             .await?;
-        if resp.status < 200 || resp.status >= 300 {
-            return Err(Failure::network("frames rpc http_status"));
-        }
-        let body = base64_decode(&resp.body_base64)
-            .ok_or_else(|| Failure::network("frames rpc base64"))?;
-        let parsed: Value =
-            serde_json::from_slice(&body).map_err(|_| Failure::network("frames rpc json"))?;
         if let Some(err_obj) = parsed.get("error").filter(|e| !e.is_null()) {
             let msg = err_obj
                 .get("message")

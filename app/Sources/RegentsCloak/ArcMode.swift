@@ -7,7 +7,8 @@ import os
 
 @MainActor
 @Observable
-final class ArcMode {
+final class ArcMode: EVMWalletMode {
+    typealias WalletNS = ArcWalletKeychain
     enum MintGasWallet: String, CaseIterable, Identifiable {
         case veniceBase, surplusBase, arc
         var id: Self { self }
@@ -29,7 +30,7 @@ final class ArcMode {
     }
 
     let supervisor: Supervisor; let settings: AppSettings
-    private(set) var presence = WalletPresence.looking
+    var presence = WalletPresence.looking
     private(set) var status: ArcStatus?
     private(set) var reading = false
     private(set) var activeAction: ActionKind?
@@ -71,10 +72,7 @@ final class ArcMode {
     var canUseNetwork: Bool { isAllowedByProfile && settings.walletTermsAccepted && transportReady }
     var working: Bool { reading || activeAction != nil || presence == .creating }
 
-    private var activeExchange: Exchange {
-        let useTor = settings.tokenTor
-        return { [supervisor] req, keep in useTor ? try await supervisor.exchange(request: req, keep: keep) : try await supervisor.exchangeDirect(request: req, keep: keep) }
-    }
+    private var activeExchange: Exchange { supervisor.tokenExchange(useTor: settings.tokenTor) }
 
     func dismissStop() { stop = nil }
     func clearSensitiveState() { refreshGeneration &+= 1; reading = false; status = nil; stop = nil; lastNotice = nil }
@@ -151,22 +149,11 @@ final class ArcMode {
         catch { stop = RemoteStop(code: .failed, detail: error.localizedDescription); return nil }
     }
 
-    func findWallet() async {
-        guard presence != .creating, presence.address == nil else { return }
-        presence = .looking
-        do throws(Keychain.Failure) {
-            let addr = try await ArcWalletKeychain.address(); guard presence == .looking else { return }
-            presence = WalletPresence(.success(addr)); if canUseNetwork, presence.address != nil { await refresh() }
-        } catch { logger.error("cannot read Arc wallet from keychain: \(error.description, privacy: .public)"); if presence == .looking { presence = .unreadable } }
-    }
-    private func provisionWallet(_ kind: OfflineWalletProvision) async throws(RemoteStop) {
-        guard presence.create() else { return }; stop = nil; lastNotice = nil
-        do throws(RemoteStop) { presence = .held(address: try await ArcWalletKeychain.provision(kind)); if canUseNetwork { await refresh() } }
-        catch { presence = .absent; stop = error; logger.error("Arc wallet provision stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)"); throw error }
-    }
-    func createWallet() async { try? await provisionWallet(.create) }
-    func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
-    func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
+    func willProvisionWallet() { stop = nil; lastNotice = nil }
+    func didFindWallet() async { if canUseNetwork, presence.address != nil { await refresh() } }
+    func didFailFindWallet(_ error: Keychain.Failure) { logger.error("cannot read Arc wallet from keychain: \(error.description, privacy: .public)") }
+    func didProvisionWallet() async { if canUseNetwork { await refresh() } }
+    func didFailProvisionWallet(_ error: RemoteStop) { stop = error; logger.error("Arc wallet provision stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)") }
 
     func refresh() async {
         guard canUseNetwork, let address = presence.address else { return }

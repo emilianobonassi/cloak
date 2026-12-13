@@ -106,6 +106,9 @@ impl OperationJournal {
         rec.state = state; if let Some(cs) = cost_status { rec.cost_status = cs; } rec.updated_at = now; self.persist()?; Ok(true)
     }
     pub fn records(&self) -> &[OperationRecord] { &self.records }
+    pub fn unresolved_count(&self) -> usize {
+        self.records.iter().filter(|r| r.state == OperationState::OutcomeUnknown || r.cost_status == CostStatus::CostPending).count()
+    }
     fn persist(&self) -> Result<(), String> {
         let Some(ref path) = self.path else { return Ok(()); };
         if let Some(p) = path.parent() { let _ = make_owner_only_dir(p); }

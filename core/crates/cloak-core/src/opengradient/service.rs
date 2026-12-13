@@ -42,9 +42,9 @@ use crate::{
     credentials::WalletSigningKey,
     provider_registry::ProviderId,
     security_profile::SecurityProfile,
-    spend_guard::{PaymentNetworkId, SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote},
+    spend_guard::{PaymentNetworkId, SpendCostSource, SpendDecision, SpendFundingKind, SpendPolicy, SpendQuote},
     state::sha256,
-    storage::{SecretStore, write_owner_only_atomically},
+    storage::{ReceiptHistory, SecretStore, read_json_opt, write_owner_only_atomically},
     surplus::parse_decimal_uint256_be,
     task_grant::{CostStatus, OperationJournal, OperationState},
 };
@@ -108,42 +108,7 @@ struct SealedOpenGradientAuth {
     refresh_uncertain_reason: Option<String>,
 }
 
-/// Thread-safe spending sink so async OpenGradient calls never hold a `SpendLedger` lock across `.await`.
-pub trait OpenGradientSpendSink: Send + Sync {
-    fn authorize(&self, quote: &SpendQuote, policy: &SpendPolicy, now: chrono::DateTime<Utc>) -> SpendDecision;
-    fn settle_detailed(
-        &self,
-        reservation_id: Uuid,
-        actual_micro_usd: u64,
-        tx_hash: Option<String>,
-        cost_source: crate::spend_guard::SpendCostSource,
-    );
-    fn release(&self, reservation_id: Uuid, failed: bool);
-    fn mark_ambiguous(&self, reservation_id: Uuid);
-}
-
-impl OpenGradientSpendSink for Mutex<SpendLedger> {
-    fn authorize(&self, quote: &SpendQuote, policy: &SpendPolicy, now: chrono::DateTime<Utc>) -> SpendDecision {
-        self.lock().unwrap_or_else(|e| e.into_inner()).authorize(quote, policy, None, None, None, now)
-    }
-    fn settle_detailed(
-        &self,
-        reservation_id: Uuid,
-        actual_micro_usd: u64,
-        tx_hash: Option<String>,
-        cost_source: crate::spend_guard::SpendCostSource,
-    ) {
-        self.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settle_detailed(reservation_id, actual_micro_usd, None, tx_hash, Some(cost_source), None, None);
-    }
-    fn release(&self, reservation_id: Uuid, failed: bool) {
-        self.lock().unwrap_or_else(|e| e.into_inner()).release(reservation_id, failed);
-    }
-    fn mark_ambiguous(&self, reservation_id: Uuid) {
-        self.lock().unwrap_or_else(|e| e.into_inner()).mark_ambiguous(reservation_id);
-    }
-}
+pub use crate::spend_guard::SpendSink as OpenGradientSpendSink;
 
 pub struct OpenGradientService {
     data_dir: PathBuf,
@@ -152,7 +117,7 @@ pub struct OpenGradientService {
     settings: Mutex<OpenGradientSettings>,
     tee_cache: Mutex<TeeCache>,
     journal: Mutex<OperationJournal>,
-    receipts: Mutex<Vec<OpenGradientProofReceipt>>,
+    receipts: ReceiptHistory<OpenGradientProofReceipt>,
     payment_guard: Mutex<Option<OpenGradientPaymentGuard>>,
     refresh_lock: AsyncMutex<()>,
     x402_gate: AsyncMutex<()>,
@@ -160,17 +125,9 @@ pub struct OpenGradientService {
 
 impl OpenGradientService {
     pub fn new(data_dir: PathBuf, tor_socks_proxy: Option<String>) -> Self {
-        let settings: OpenGradientSettings = fs::read(data_dir.join(SETTINGS_FILENAME))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let receipts: Vec<OpenGradientProofReceipt> = fs::read(data_dir.join(RECEIPTS_FILENAME))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let guard: Option<OpenGradientPaymentGuard> = fs::read(data_dir.join(GUARD_FILENAME))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+        let settings = read_json_opt(&data_dir.join(SETTINGS_FILENAME)).unwrap_or_default();
+        let receipts = ReceiptHistory::load(data_dir.join(RECEIPTS_FILENAME), MAX_RECEIPTS);
+        let guard = read_json_opt(&data_dir.join(GUARD_FILENAME));
         let journal = OperationJournal::open(data_dir.join(JOURNAL_FILENAME));
         Self {
             secret_store: SecretStore::new(data_dir.clone()),
@@ -179,7 +136,7 @@ impl OpenGradientService {
             settings: Mutex::new(settings),
             tee_cache: Mutex::new(TeeCache::default()),
             journal: Mutex::new(journal),
-            receipts: Mutex::new(receipts),
+            receipts,
             payment_guard: Mutex::new(guard),
             refresh_lock: AsyncMutex::new(()),
             x402_gate: AsyncMutex::new(()),
@@ -230,19 +187,11 @@ impl OpenGradientService {
     }
 
     fn load_auth(&self) -> SealedOpenGradientAuth {
-        let path = self.data_dir.join(SECRETS_FILENAME);
-        let Ok(raw) = fs::read(path) else { return SealedOpenGradientAuth::default(); };
-        let Ok(plain) = self.secret_store.unprotect(&raw, SECRETS_ENTROPY) else {
-            return SealedOpenGradientAuth::default();
-        };
-        serde_json::from_slice(&plain).unwrap_or_default()
+        self.secret_store.load_sealed_json(&self.data_dir.join(SECRETS_FILENAME), SECRETS_ENTROPY).ok().flatten().unwrap_or_default()
     }
 
     fn save_auth(&self, auth: &SealedOpenGradientAuth) -> Result<(), OpenGradientError> {
-        let plain = serde_json::to_vec(auth).map_err(|e| OpenGradientError::Registry(e.to_string()))?;
-        let sealed = self.secret_store.protect(&plain, SECRETS_ENTROPY)?;
-        write_owner_only_atomically(&self.data_dir.join(SECRETS_FILENAME), &sealed)
-            .map_err(|e| OpenGradientError::Registry(e.to_string()))?;
+        self.secret_store.save_sealed_json(&self.data_dir.join(SECRETS_FILENAME), auth, SECRETS_ENTROPY)?;
         Ok(())
     }
 
@@ -283,45 +232,41 @@ impl OpenGradientService {
         self.update_settings(|s| s.relay_url = valid.to_string())
     }
 
-    pub fn clear_expired_or_reconciled_guard(&self) {
-        let mut g = self.payment_guard.lock().unwrap_or_else(|e| e.into_inner());
+    fn clear_guard_locked(&self, g: &mut Option<OpenGradientPaymentGuard>) {
         *g = None;
         let _ = fs::remove_file(self.data_dir.join(GUARD_FILENAME));
     }
 
+    pub fn clear_expired_or_reconciled_guard(&self) {
+        self.clear_guard_locked(&mut self.payment_guard.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     fn set_payment_guard(&self, guard: Option<OpenGradientPaymentGuard>) {
         let mut g = self.payment_guard.lock().unwrap_or_else(|e| e.into_inner());
-        *g = guard.clone();
-        let path = self.data_dir.join(GUARD_FILENAME);
-        if let Some(ref rec) = guard {
-            if let Ok(bytes) = serde_json::to_vec_pretty(rec) {
-                let _ = write_owner_only_atomically(&path, &bytes);
+        if let Some(rec) = guard {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&rec) {
+                let _ = write_owner_only_atomically(&self.data_dir.join(GUARD_FILENAME), &bytes);
             }
+            *g = Some(rec);
         } else {
-            let _ = fs::remove_file(path);
+            self.clear_guard_locked(&mut g);
         }
     }
 
     fn clear_payment_guard_for(&self, operation_id: Uuid) {
         let mut g = self.payment_guard.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|rec| rec.operation_id == operation_id) {
-            *g = None;
-            let _ = fs::remove_file(self.data_dir.join(GUARD_FILENAME));
+            self.clear_guard_locked(&mut g);
         }
     }
 
     pub fn has_pending_payment_guard(&self) -> bool {
         let now = Utc::now().timestamp().max(0) as u64;
         let mut g = self.payment_guard.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref rec) = *g {
-            if rec.is_expired(now) {
-                *g = None;
-                let _ = fs::remove_file(self.data_dir.join(GUARD_FILENAME));
-                return false;
-            }
-            return true;
+        if g.as_ref().is_some_and(|rec| rec.is_expired(now)) {
+            self.clear_guard_locked(&mut g);
         }
-        false
+        g.is_some()
     }
 
     pub fn suite_status(&self, profile: SecurityProfile, wallet_address: Option<String>) -> OpenGradientSuiteStatus {
@@ -336,16 +281,7 @@ impl OpenGradientService {
         } else {
             OpenGradientAuthKind::None
         };
-        let unresolved_operations = self
-            .journal
-            .lock()
-            .map(|j| {
-                j.records()
-                    .iter()
-                    .filter(|r| r.state == OperationState::OutcomeUnknown || r.cost_status == CostStatus::CostPending)
-                    .count()
-            })
-            .unwrap_or(0);
+        let unresolved_operations = self.journal.lock().map(|j| j.unresolved_count()).unwrap_or(0);
         let allowed = profile == SecurityProfile::PrivateCloud;
         OpenGradientSuiteStatus {
             allowed_in_current_profile: allowed,
@@ -374,22 +310,12 @@ impl OpenGradientService {
         }
     }
 
-    pub fn recent_receipts(&self) -> Vec<OpenGradientProofReceipt> {
-        self.receipts.lock().map(|g| g.clone()).unwrap_or_default()
-    }
+    pub fn recent_receipts(&self) -> Vec<OpenGradientProofReceipt> { self.receipts.recent() }
+    pub fn list_models(&self) -> Vec<OpenGradientModelInfo> { curated_opengradient_models() }
+    fn record_receipt(&self, receipt: OpenGradientProofReceipt) { self.receipts.record(receipt); }
 
-    pub fn list_models(&self) -> Vec<OpenGradientModelInfo> {
-        curated_opengradient_models()
-    }
-
-    fn record_receipt(&self, receipt: OpenGradientProofReceipt) {
-        if let Ok(mut g) = self.receipts.lock() {
-            g.insert(0, receipt);
-            g.truncate(MAX_RECEIPTS);
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*g) {
-                let _ = write_owner_only_atomically(&self.data_dir.join(RECEIPTS_FILENAME), &bytes);
-            }
-        }
+    fn transition_journal(&self, op_id: Uuid, state: OperationState, cost: Option<CostStatus>) {
+        let _ = self.journal.lock().unwrap_or_else(|e| e.into_inner()).transition(op_id, state, cost, Utc::now());
     }
 
     /// Starts loopback listener for `chat.opengradient.ai/cli-auth` browser sign-in and returns auth URL.
@@ -441,34 +367,39 @@ impl OpenGradientService {
             let mut parts = head.lines().next().unwrap_or("").split_whitespace();
             let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").split('?').next().unwrap_or(""));
             let hdr = |name: &str| head.lines().skip(1).find_map(|l| { let (k, v) = l.split_once(':')?; k.trim().eq_ignore_ascii_case(name).then(|| v.trim()) });
+            async fn write_reply(s: &mut tokio::net::TcpStream, status: &str, extra: &str, body: &str) {
+                let ct = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+                let msg = format!("HTTP/1.1 {status}\r\n{extra}{ct}Content-Length: {}\r\n\r\n{body}", body.len());
+                let _ = s.write_all(msg.as_bytes()).await;
+            }
             let cors = match hdr("origin") {
                 Some(o) if matches!(o.trim_end_matches('/').to_ascii_lowercase().as_str(),
                     "https://chat.opengradient.ai" | "https://app.opengradient.ai" | "https://hub.opengradient.ai"
                     | "https://opengradient.ai" | "https://chat.memchat.io" | "https://memchat.io") => {
                     format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n")
                 }
-                Some(_) => { let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"error\":\"invalid_origin\"}").await; continue; }
+                Some(_) => { write_reply(&mut stream, "403 Forbidden", "", "{\"error\":\"invalid_origin\"}").await; continue; }
                 None if hdr("sec-fetch-site").is_some_and(|s| s.eq_ignore_ascii_case("cross-site")) => {
-                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"error\":\"invalid_origin\"}").await; continue;
+                    write_reply(&mut stream, "403 Forbidden", "", "{\"error\":\"invalid_origin\"}").await; continue;
                 }
                 None => String::new(),
             };
             if path != "/callback" {
-                let _ = stream.write_all(format!("HTTP/1.1 404 Not Found\r\n{cors}Content-Length: 0\r\n\r\n").as_bytes()).await;
+                write_reply(&mut stream, "404 Not Found", &cors, "").await;
                 continue;
             }
             if method == "OPTIONS" {
-                let _ = stream.write_all(format!("HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
+                write_reply(&mut stream, "204 No Content", &format!("{cors}Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n"), "").await;
                 continue;
             }
             if method == "POST"
                 && let Ok(bundle) = serde_json::from_str::<Value>(req[idx + 4..].trim())
                 && svc.ingest_cli_auth_bundle(&bundle).is_ok()
             {
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{cors}Content-Type: application/json\r\nContent-Length: 11\r\n\r\n{{\"ok\":true}}").as_bytes()).await;
+                write_reply(&mut stream, "200 OK", &cors, "{\"ok\":true}").await;
                 return true;
             }
-            let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\n{cors}Content-Length: 12\r\n\r\n{{\"ok\":false}}").as_bytes()).await;
+            write_reply(&mut stream, "400 Bad Request", &cors, "{\"ok\":false}").await;
         }
         false
     }
@@ -521,14 +452,14 @@ impl OpenGradientService {
     }
 
     fn build_standard_http_client(&self, via_tor: bool) -> Result<reqwest::Client, OpenGradientError> {
-        let mut b = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120));
-        if via_tor {
-            let proxy = self.resolve_tor_proxy_url()?;
-            b = b.proxy(reqwest::Proxy::all(&proxy).map_err(|e| OpenGradientError::TorNotQualified(e.to_string()))?);
-        }
-        b.build().map_err(|e| OpenGradientError::Crypto(e.to_string()))
+        self.tor.build_http_client(
+            via_tor,
+            Duration::from_secs(120),
+            None,
+            "Tor required but SOCKS5 proxy is not active",
+            OpenGradientError::TorNotQualified,
+            OpenGradientError::Crypto,
+        )
     }
 
     async fn resolve_bearer_and_relay(&self, via_tor: bool) -> Result<(String, String), OpenGradientError> {
@@ -677,21 +608,16 @@ impl OpenGradientService {
 
         // SpendLedger reservation before dispatch (skipped when Cloak Incognito already holds outer reservation)
         let est_micro = 50_000u64;
-        let prompt_hash = hex::encode(sha256(call.canonical.to_string().as_bytes()));
-        let reservation_id = reserve_spend(spend_policy, spend_sink, "opengradient_private", None, est_micro)?;
-        let op_rec = self.begin_journal_or_release(ProviderId::OpenGradientPrivate, reservation_id, spend_sink, prompt_hash)?;
-        let pre_fail = |e: OpenGradientError| { release_pre_dispatch(self, spend_sink, reservation_id, op_rec.operation_id); e };
-        let post_fail = |e: OpenGradientError| { mark_ambiguous(self, spend_sink, reservation_id, op_rec.operation_id); e };
+        let dispatch = self.begin_dispatch(ProviderId::OpenGradientPrivate, "opengradient_private", None, est_micro, &call, spend_policy, spend_sink)?;
 
         for attempt in 0..2 {
-            let tees = self.load_or_fetch_tees(via_tor, attempt > 0).await.map_err(pre_fail)?;
-            let tee = select_tee(&tees, true, false, s.expected_pcr_hash.as_deref()).map_err(pre_fail)?;
-            let hpke_pk = tee.ohttp_public_key.ok_or_else(|| pre_fail(OpenGradientError::Registry("selected TEE missing OHTTP X25519 key".into())))?;
-            let wire_bytes = serde_json::to_vec(&call.wire).map_err(|e| pre_fail(OpenGradientError::Crypto(e.to_string())))?;
-            let sealed = encapsulate_request(&hpke_pk, &wire_bytes, tee.ohttp_key_id).map_err(pre_fail)?;
+            let tees = self.load_or_fetch_tees(via_tor, attempt > 0).await.map_err(|e| dispatch.fail_pre(e))?;
+            let tee = select_tee(&tees, true, false, s.expected_pcr_hash.as_deref()).map_err(|e| dispatch.fail_pre(e))?;
+            let hpke_pk = tee.ohttp_public_key.ok_or_else(|| dispatch.fail_pre(OpenGradientError::Registry("selected TEE missing OHTTP X25519 key".into())))?;
+            let wire_bytes = serde_json::to_vec(&call.wire).map_err(|e| dispatch.fail_pre(OpenGradientError::Crypto(e.to_string())))?;
+            let sealed = encapsulate_request(&hpke_pk, &wire_bytes, tee.ohttp_key_id).map_err(|e| dispatch.fail_pre(e))?;
 
-            let _ = self.journal.lock().unwrap_or_else(|e| e.into_inner())
-                .transition(op_rec.operation_id, OperationState::Accepted, None, Utc::now());
+            dispatch.mark_accepted();
 
             let mut req = client
                 .post(&relay_url)
@@ -705,10 +631,10 @@ impl OpenGradientService {
             }
 
             let resp = req.body(sealed.wire.clone()).send().await
-                .map_err(|e| post_fail(ambiguous_io_err("ohttp_relay_io", e)))?;
+                .map_err(|e| dispatch.fail_post(ambiguous_io_err("ohttp_relay_io", e)))?;
             let status = resp.status().as_u16();
             let raw_bytes = resp.bytes().await
-                .map_err(|e| post_fail(ambiguous_io_err("ohttp_relay_body_io", e)))?.to_vec();
+                .map_err(|e| dispatch.fail_post(ambiguous_io_err("ohttp_relay_body_io", e)))?.to_vec();
             if status >= 400 {
                 let text = String::from_utf8_lossy(&raw_bytes).to_string();
                 let is_tee_inactive = text.contains("tee_not_active");
@@ -716,7 +642,7 @@ impl OpenGradientService {
                     self.tee_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate(Some(&tee.tee_id));
                     continue; // Relay did not forward or bill; reseal to fresh registry TEE
                 }
-                finalize_failure(self, spend_sink, reservation_id, op_rec.operation_id, status >= 500);
+                dispatch.finalize_failure(status >= 500);
                 return Err(OpenGradientError::Upstream {
                     status,
                     code: if is_tee_inactive { "tee_not_active".into() } else { format!("relay_http_{status}") },
@@ -726,9 +652,9 @@ impl OpenGradientService {
             }
 
             let (inner_body, reply_text, proof) = if call.stream {
-                let sse_plain = decrypt_chunked_response(&sealed.chunked_response_secret, &sealed.enc, &raw_bytes).map_err(post_fail)?;
+                let sse_plain = decrypt_chunked_response(&sealed.chunked_response_secret, &sealed.enc, &raw_bytes).map_err(|e| dispatch.fail_post(e))?;
                 let (txt, tool_calls, last_finish, final_frame, prf) =
-                    parse_and_verify_sse_stream(&call.canonical, &sse_plain, &tee.signing_key_der, &tee.tee_id).map_err(post_fail)?;
+                    parse_and_verify_sse_stream(&call.canonical, &sse_plain, &tee.signing_key_der, &tee.tee_id).map_err(|e| dispatch.fail_post(e))?;
                 let mut message = json!({
                     "role": "assistant",
                     "content": if txt.is_empty() && !tool_calls.is_empty() { Value::Null } else { Value::String(txt.clone()) }
@@ -736,7 +662,7 @@ impl OpenGradientService {
                 if !tool_calls.is_empty() { message["tool_calls"] = Value::Array(tool_calls); }
                 let finish_reason = last_finish.as_deref().unwrap_or("stop");
                 let synthesized = json!({
-                    "id": final_frame.get("id").cloned().unwrap_or_else(|| json!(format!("og-ohttp-{}", op_rec.operation_id))),
+                    "id": final_frame.get("id").cloned().unwrap_or_else(|| json!(format!("og-ohttp-{}", dispatch.operation_id))),
                     "object": "chat.completion",
                     "model": call.bare_model,
                     "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
@@ -747,40 +673,34 @@ impl OpenGradientService {
                 });
                 (synthesized, txt, prf)
             } else {
-                let plain = decrypt_single_response(&sealed.response_secret, &sealed.enc, &raw_bytes).map_err(post_fail)?;
+                let plain = decrypt_single_response(&sealed.response_secret, &sealed.enc, &raw_bytes).map_err(|e| dispatch.fail_post(e))?;
                 let decoded: Value = serde_json::from_slice(&plain)
-                    .map_err(|_| post_fail(OpenGradientError::VerificationFailed("decrypted OHTTP reply is not valid JSON".into())))?;
+                    .map_err(|_| dispatch.fail_post(OpenGradientError::VerificationFailed("decrypted OHTTP reply is not valid JSON".into())))?;
                 let inner = if let (Some(st), Some(b)) = (decoded.get("status").and_then(Value::as_u64), decoded.get("body")) {
                     if st >= 400 {
-                        return Err(post_fail(OpenGradientError::Upstream { status: st as u16, code: "tee_inner_error".into(), message: b.to_string(), retryable: false }));
+                        return Err(dispatch.fail_post(OpenGradientError::Upstream { status: st as u16, code: "tee_inner_error".into(), message: b.to_string(), retryable: false }));
                     }
                     b.clone()
                 } else {
                     decoded
                 };
                 let content = response_content_for_hash(&inner);
-                let prf = verify_tee_response(&call.canonical, &inner, &content, &tee.signing_key_der, &tee.tee_id).map_err(post_fail)?;
+                let prf = verify_tee_response(&call.canonical, &inner, &content, &tee.signing_key_der, &tee.tee_id).map_err(|e| dispatch.fail_post(e))?;
                 (inner, content, prf)
             };
 
-            if let (Some(rid), Some(sink)) = (reservation_id, spend_sink) {
-                sink.settle_detailed(rid, est_micro, None, crate::spend_guard::SpendCostSource::Estimated);
-            }
-            let _ = self.journal.lock().unwrap_or_else(|e| e.into_inner())
-                .transition(op_rec.operation_id, OperationState::Completed, Some(CostStatus::Estimated), Utc::now());
-            let receipt = build_proof_receipt(
-                op_rec.operation_id, OpenGradientMode::ConfidentialOhttp, &call, &tee, proof,
-                false, false, None, None, None, None, None,
-                inner_body.pointer("/opengradient/cost_opg").map(Value::to_string),
-                inner_body.pointer("/opengradient/cost_usd").and_then(Value::as_f64),
-                CostStatus::Estimated,
-            );
-            self.record_receipt(receipt.clone());
-            return Ok(OpenGradientChatResult { operation_id: op_rec.operation_id, body: inner_body, text: reply_text, receipt });
+            return Ok(dispatch.complete(
+                &call, &tee, proof, inner_body, reply_text,
+                DispatchCompletion {
+                    mode: OpenGradientMode::ConfidentialOhttp, tls_cert_pinned: false, enclave_saw_client_ip: false,
+                    settlement_mode: None, payment_tx_hash: None, processing_hash: None, settlement_tx_hash: None,
+                    settlement_blob_id: None, settle_micro: est_micro, settle_source: SpendCostSource::Estimated,
+                    journal_cost_status: CostStatus::Estimated, receipt_cost_status: CostStatus::Estimated,
+                },
+            ));
         }
 
-        release_pre_dispatch(self, spend_sink, reservation_id, op_rec.operation_id);
-        Err(OpenGradientError::Registry("TEE rotated out during OHTTP retry".into()))
+        Err(dispatch.fail_pre(OpenGradientError::Registry("TEE rotated out during OHTTP retry".into())))
     }
 
     /// Track 2 (`opengradient_verified`): Direct x402 Base `$OPG` Permit2 + pinned TEE TLS + local RSA-PSS verification.
@@ -816,17 +736,9 @@ impl OpenGradientService {
         let pinned_client = build_pinned_tee_http_client(&tee.tls_cert_der, resolved_tor.as_deref(), via_tor)?;
 
         let est_micro = 50_000u64;
-        let prompt_hash = hex::encode(sha256(call.canonical.to_string().as_bytes()));
-        let reservation_id = reserve_spend(
-            spend_policy,
-            spend_sink,
-            "opengradient_verified",
-            Some(&tee.payment_address),
-            est_micro,
+        let dispatch = self.begin_dispatch(
+            ProviderId::OpenGradientVerified, "opengradient_verified", Some(&tee.payment_address), est_micro, &call, spend_policy, spend_sink,
         )?;
-        let op_rec = self.begin_journal_or_release(ProviderId::OpenGradientVerified, reservation_id, spend_sink, prompt_hash)?;
-        let pre_fail = |e: OpenGradientError| { release_pre_dispatch(self, spend_sink, reservation_id, op_rec.operation_id); e };
-        let post_fail = |e: OpenGradientError| { mark_ambiguous(self, spend_sink, reservation_id, op_rec.operation_id); e };
 
         // Step 1: Probe for x402 402 Payment-Required challenge (zero payment signed yet)
         let first = pinned_client
@@ -837,28 +749,28 @@ impl OpenGradientService {
             .json(&call.wire)
             .send()
             .await
-            .map_err(|e| pre_fail(OpenGradientError::Upstream { status: 503, code: "tee_tls_or_connect".into(), message: e.to_string(), retryable: false }))?;
+            .map_err(|e| dispatch.fail_pre(OpenGradientError::Upstream { status: 503, code: "tee_tls_or_connect".into(), message: e.to_string(), retryable: false }))?;
 
         let (final_resp, signed_nonce) = if first.status().as_u16() == 402 {
             let pr_header = first.headers().get("payment-required").and_then(|v| v.to_str().ok())
-                .ok_or_else(|| pre_fail(OpenGradientError::Payment("402 response missing PAYMENT-REQUIRED header".into())))?;
+                .ok_or_else(|| dispatch.fail_pre(OpenGradientError::Payment("402 response missing PAYMENT-REQUIRED header".into())))?;
             let max_opg_wei = opg_decimal_to_wei_string(&s.max_turn_opg)
-                .and_then(|w| Ok(parse_decimal_uint256_be(&w)?)).map_err(pre_fail)?;
-            let challenge = parse_opg_x402_challenge(pr_header, &tee.payment_address, &max_opg_wei).map_err(pre_fail)?;
+                .and_then(|w| Ok(parse_decimal_uint256_be(&w)?)).map_err(|e| dispatch.fail_pre(e))?;
+            let challenge = parse_opg_x402_challenge(pr_header, &tee.payment_address, &max_opg_wei).map_err(|e| dispatch.fail_pre(e))?;
             if spend_policy.enabled
                 && !spend_policy.allowed_recipients.is_empty()
                 && !spend_policy.allowed_recipients.contains(&challenge.pay_to.to_ascii_lowercase())
             {
-                return Err(pre_fail(OpenGradientError::BudgetRejected(format!(
+                return Err(dispatch.fail_pre(OpenGradientError::BudgetRejected(format!(
                     "x402 recipient {} is not in SpendPolicy allowed_recipients", challenge.pay_to
                 ))));
             }
             let now_unix = Utc::now().timestamp().max(0) as u64;
-            let (payment_sig_header, nonce_dec) = sign_opg_permit2_payment_header(wallet_key, wallet_address, &challenge, now_unix).map_err(pre_fail)?;
+            let (payment_sig_header, nonce_dec) = sign_opg_permit2_payment_header(wallet_key, wallet_address, &challenge, now_unix).map_err(|e| dispatch.fail_pre(e))?;
 
             // Persist pre-dispatch payment guard + journal Accepted BEFORE transmitting signed x402 header
             self.set_payment_guard(Some(OpenGradientPaymentGuard {
-                operation_id: op_rec.operation_id,
+                operation_id: dispatch.operation_id,
                 wallet_address: wallet_address.to_string(),
                 nonce_decimal: nonce_dec.clone(),
                 amount_wei_decimal: challenge.amount_wei_decimal.clone(),
@@ -866,8 +778,7 @@ impl OpenGradientService {
                 expires_at_unix: now_unix.saturating_add(challenge.max_timeout_seconds).saturating_add(30),
                 recorded_at: Utc::now(),
             }));
-            let _ = self.journal.lock().unwrap_or_else(|e| e.into_inner())
-                .transition(op_rec.operation_id, OperationState::Accepted, None, Utc::now());
+            dispatch.mark_accepted();
 
             let paid = pinned_client
                 .post(&chat_url)
@@ -878,7 +789,7 @@ impl OpenGradientService {
                 .json(&call.wire)
                 .send()
                 .await
-                .map_err(|e| post_fail(ambiguous_io_err("x402_post_sign_lost", e)))?;
+                .map_err(|e| dispatch.fail_post(ambiguous_io_err("x402_post_sign_lost", e)))?;
             (paid, Some(nonce_dec))
         } else {
             (first, None)
@@ -895,12 +806,12 @@ impl OpenGradientService {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v.get("transaction").or_else(|| v.get("txHash")).and_then(Value::as_str).map(str::to_string));
         let body_bytes = final_resp.bytes().await.map_err(|e| {
-            finalize_failure(self, spend_sink, reservation_id, op_rec.operation_id, signed_nonce.is_some());
+            dispatch.finalize_failure(signed_nonce.is_some());
             ambiguous_io_err("x402_body_io", e)
         })?;
 
         if status >= 400 {
-            finalize_failure(self, spend_sink, reservation_id, op_rec.operation_id, signed_nonce.is_some());
+            dispatch.finalize_failure(signed_nonce.is_some());
             return Err(OpenGradientError::Upstream {
                 status,
                 code: format!("x402_http_{status}"),
@@ -910,89 +821,46 @@ impl OpenGradientService {
         }
 
         let inner: Value = serde_json::from_slice(&body_bytes)
-            .map_err(|_| post_fail(OpenGradientError::VerificationFailed("TEE response not valid JSON".into())))?;
+            .map_err(|_| dispatch.fail_post(OpenGradientError::VerificationFailed("TEE response not valid JSON".into())))?;
         let content = response_content_for_hash(&inner);
-        let proof = verify_tee_response(&call.canonical, &inner, &content, &tee.signing_key_der, &tee.tee_id).map_err(post_fail)?;
+        let proof = verify_tee_response(&call.canonical, &inner, &content, &tee.signing_key_der, &tee.tee_id).map_err(|e| dispatch.fail_post(e))?;
 
-        self.clear_payment_guard_for(op_rec.operation_id);
+        self.clear_payment_guard_for(dispatch.operation_id);
         let cost_usd = inner.pointer("/opengradient/cost_usd").and_then(Value::as_f64);
-        let cost_opg_wei = inner.pointer("/opengradient/cost_opg").map(Value::to_string);
         let actual_micro = cost_usd.map(|u| (u * 1_000_000.0).ceil().max(1.0) as u64).unwrap_or(est_micro);
-        if let (Some(rid), Some(sink)) = (reservation_id, spend_sink) {
-            let src = if cost_usd.is_some() { crate::spend_guard::SpendCostSource::Reported } else { crate::spend_guard::SpendCostSource::Estimated };
-            sink.settle_detailed(rid, actual_micro, payment_response_tx.clone(), src);
-        }
-        let _ = self.journal.lock().unwrap_or_else(|e| e.into_inner())
-            .transition(op_rec.operation_id, OperationState::Completed, Some(CostStatus::Settled), Utc::now());
-
-        let receipt = build_proof_receipt(
-            op_rec.operation_id, OpenGradientMode::WalletVerified, &call, &tee, proof,
-            true, true, Some(settlement), payment_response_tx, processing_hash, settlement_tx_hash,
-            settlement_blob_id, cost_opg_wei, cost_usd,
-            if cost_usd.is_some() { CostStatus::Settled } else { CostStatus::Estimated },
-        );
-        self.record_receipt(receipt.clone());
-        Ok(OpenGradientChatResult { operation_id: op_rec.operation_id, body: inner, text: content, receipt })
+        Ok(dispatch.complete(
+            &call, &tee, proof, inner, content,
+            DispatchCompletion {
+                mode: OpenGradientMode::WalletVerified, tls_cert_pinned: true, enclave_saw_client_ip: true,
+                settlement_mode: Some(settlement), payment_tx_hash: payment_response_tx, processing_hash,
+                settlement_tx_hash, settlement_blob_id, settle_micro: actual_micro,
+                settle_source: if cost_usd.is_some() { SpendCostSource::Reported } else { SpendCostSource::Estimated },
+                journal_cost_status: CostStatus::Settled,
+                receipt_cost_status: if cost_usd.is_some() { CostStatus::Settled } else { CostStatus::Estimated },
+            },
+        ))
     }
 
-    fn begin_journal_or_release(
-        &self,
-        provider: ProviderId,
-        reservation_id: Option<Uuid>,
-        spend_sink: Option<&dyn OpenGradientSpendSink>,
-        prompt_hash: String,
-    ) -> Result<crate::task_grant::OperationRecord, OpenGradientError> {
-        self.journal.lock().unwrap_or_else(|e| e.into_inner())
-            .begin(None, provider, reservation_id, prompt_hash, Utc::now())
+    #[allow(clippy::too_many_arguments)]
+    fn begin_dispatch<'a>(
+        &'a self,
+        provider_id: ProviderId,
+        provider_slug: &str,
+        recipient: Option<&str>,
+        max_micro_usd: u64,
+        call: &super::verify::PreparedCall,
+        spend_policy: &SpendPolicy,
+        spend_sink: Option<&'a dyn OpenGradientSpendSink>,
+    ) -> Result<OpenGradientDispatch<'a>, OpenGradientError> {
+        let reservation_id = reserve_spend(spend_policy, spend_sink, provider_slug, recipient, max_micro_usd)?;
+        let prompt_hash = hex::encode(sha256(call.canonical.to_string().as_bytes()));
+        let op_rec = self.journal.lock().unwrap_or_else(|e| e.into_inner())
+            .begin(None, provider_id, reservation_id, prompt_hash, Utc::now())
             .map_err(|e| {
                 if let (Some(rid), Some(sink)) = (reservation_id, spend_sink) { sink.release(rid, true); }
                 OpenGradientError::Registry(e)
-            })
-    }
-}
-
-fn ambiguous_io_err(code: &str, e: impl std::fmt::Display) -> OpenGradientError {
-    OpenGradientError::Upstream { status: 502, code: code.into(), message: format!("{OG_AMBIGUOUS_CHARGE_NOTICE} ({e})"), retryable: false }
-}
-
-fn finalize_failure(
-    svc: &OpenGradientService,
-    sink: Option<&dyn OpenGradientSpendSink>,
-    reservation_id: Option<Uuid>,
-    operation_id: Uuid,
-    ambiguous: bool,
-) {
-    if ambiguous { mark_ambiguous(svc, sink, reservation_id, operation_id); }
-    else { release_pre_dispatch(svc, sink, reservation_id, operation_id); }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_proof_receipt(
-    operation_id: Uuid,
-    mode: OpenGradientMode,
-    call: &super::verify::PreparedCall,
-    tee: &ResolvedTee,
-    proof: super::verify::VerifiedTeeProof,
-    tls_cert_pinned: bool,
-    enclave_saw_client_ip: bool,
-    settlement_mode: Option<OpenGradientSettlementMode>,
-    payment_tx_hash: Option<String>,
-    processing_hash: Option<String>,
-    settlement_tx_hash: Option<String>,
-    settlement_blob_id: Option<String>,
-    cost_opg_wei: Option<String>,
-    cost_usd: Option<f64>,
-    cost_status: CostStatus,
-) -> OpenGradientProofReceipt {
-    OpenGradientProofReceipt {
-        operation_id, mode, model: call.bare_model.clone(), upstream_provider: call.upstream_provider.clone(),
-        tee_id: proof.tee_id, tee_endpoint: tee.endpoint.clone(), pcr_hash: tee.pcr_hash.clone(),
-        request_hash: proof.request_hash, output_hash: proof.output_hash, timestamp: proof.timestamp,
-        signature_b64: proof.signature_b64, verified_locally: true, tls_cert_pinned,
-        relay_saw_plaintext: false, enclave_saw_client_ip, upstream_provider_received_plaintext: true,
-        settlement_mode, payment_tx_hash, processing_hash, settlement_tx_hash, settlement_blob_id,
-        cost_opg_wei, cost_usd, cost_status, charge_notice: None,
-        disclosure: OG_UPSTREAM_DISCLOSURE.into(), recorded_at: Utc::now(),
+            })?;
+        Ok(OpenGradientDispatch { svc: self, spend_sink, reservation_id, operation_id: op_rec.operation_id })
     }
 }
 
@@ -1026,31 +894,92 @@ fn reserve_spend(
     }
 }
 
-fn release_pre_dispatch(
-    svc: &OpenGradientService,
-    sink: Option<&dyn OpenGradientSpendSink>,
-    reservation_id: Option<Uuid>,
-    operation_id: Uuid,
-) {
-    if let (Some(rid), Some(s)) = (reservation_id, sink) { s.release(rid, true); }
-    let _ = svc.journal.lock().unwrap_or_else(|e| e.into_inner())
-        .transition(operation_id, OperationState::NotSent, Some(CostStatus::Settled), Utc::now());
+struct DispatchCompletion {
+    mode: OpenGradientMode,
+    tls_cert_pinned: bool,
+    enclave_saw_client_ip: bool,
+    settlement_mode: Option<OpenGradientSettlementMode>,
+    payment_tx_hash: Option<String>,
+    processing_hash: Option<String>,
+    settlement_tx_hash: Option<String>,
+    settlement_blob_id: Option<String>,
+    settle_micro: u64,
+    settle_source: SpendCostSource,
+    journal_cost_status: CostStatus,
+    receipt_cost_status: CostStatus,
 }
 
-fn mark_ambiguous(
-    svc: &OpenGradientService,
-    sink: Option<&dyn OpenGradientSpendSink>,
+struct OpenGradientDispatch<'a> {
+    svc: &'a OpenGradientService,
+    spend_sink: Option<&'a dyn OpenGradientSpendSink>,
     reservation_id: Option<Uuid>,
     operation_id: Uuid,
-) {
-    if let (Some(rid), Some(s)) = (reservation_id, sink) { s.mark_ambiguous(rid); }
-    let _ = svc.journal.lock().unwrap_or_else(|e| e.into_inner())
-        .transition(operation_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending), Utc::now());
+}
+
+impl OpenGradientDispatch<'_> {
+    fn mark_accepted(&self) {
+        self.svc.transition_journal(self.operation_id, OperationState::Accepted, None);
+    }
+    fn fail_pre(&self, err: OpenGradientError) -> OpenGradientError {
+        self.finalize_failure(false);
+        err
+    }
+    fn fail_post(&self, err: OpenGradientError) -> OpenGradientError {
+        self.finalize_failure(true);
+        err
+    }
+    fn finalize_failure(&self, ambiguous: bool) {
+        if let (Some(rid), Some(sink)) = (self.reservation_id, self.spend_sink) {
+            if ambiguous { sink.mark_ambiguous(rid, None); } else { sink.release(rid, true); }
+        }
+        let (state, cost) = if ambiguous {
+            (OperationState::OutcomeUnknown, CostStatus::CostPending)
+        } else {
+            (OperationState::NotSent, CostStatus::Settled)
+        };
+        self.svc.transition_journal(self.operation_id, state, Some(cost));
+    }
+    fn complete(
+        self,
+        call: &super::verify::PreparedCall,
+        tee: &ResolvedTee,
+        proof: super::verify::VerifiedTeeProof,
+        body: Value,
+        text: String,
+        c: DispatchCompletion,
+    ) -> OpenGradientChatResult {
+        if let (Some(rid), Some(sink)) = (self.reservation_id, self.spend_sink) {
+            sink.settle(rid, c.settle_micro, c.settle_source, c.payment_tx_hash.clone());
+        }
+        self.svc.transition_journal(self.operation_id, OperationState::Completed, Some(c.journal_cost_status));
+        let receipt = OpenGradientProofReceipt {
+            operation_id: self.operation_id, mode: c.mode, model: call.bare_model.clone(),
+            upstream_provider: call.upstream_provider.clone(), tee_id: proof.tee_id,
+            tee_endpoint: tee.endpoint.clone(), pcr_hash: tee.pcr_hash.clone(),
+            request_hash: proof.request_hash, output_hash: proof.output_hash, timestamp: proof.timestamp,
+            signature_b64: proof.signature_b64, verified_locally: true, tls_cert_pinned: c.tls_cert_pinned,
+            relay_saw_plaintext: false, enclave_saw_client_ip: c.enclave_saw_client_ip,
+            upstream_provider_received_plaintext: true, settlement_mode: c.settlement_mode,
+            payment_tx_hash: c.payment_tx_hash, processing_hash: c.processing_hash,
+            settlement_tx_hash: c.settlement_tx_hash, settlement_blob_id: c.settlement_blob_id,
+            cost_opg_wei: body.pointer("/opengradient/cost_opg").map(Value::to_string),
+            cost_usd: body.pointer("/opengradient/cost_usd").and_then(Value::as_f64),
+            cost_status: c.receipt_cost_status, charge_notice: None,
+            disclosure: OG_UPSTREAM_DISCLOSURE.into(), recorded_at: Utc::now(),
+        };
+        self.svc.record_receipt(receipt.clone());
+        OpenGradientChatResult { operation_id: self.operation_id, body, text, receipt }
+    }
+}
+
+fn ambiguous_io_err(code: &str, e: impl std::fmt::Display) -> OpenGradientError {
+    OpenGradientError::Upstream { status: 502, code: code.into(), message: format!("{OG_AMBIGUOUS_CHARGE_NOTICE} ({e})"), retryable: false }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SpendLedger;
     use crate::opengradient::{
         OG_BASE_NETWORK, OG_BASE_OPG_ADDRESS,
         ohttp::{KEY_CONFIG_ID, test_helpers::{encrypt_chunked_response_for_test, encrypt_single_response_for_test}},

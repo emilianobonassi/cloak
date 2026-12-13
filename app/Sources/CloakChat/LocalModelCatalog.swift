@@ -126,8 +126,6 @@ public enum LocalModelCatalog {
         }
     }
 
-    public static func memoryTierGuidance(memoryGiB: Int) -> String { hardwareGuidance(memoryGiB: memoryGiB) }
-
     public static func externalCapabilities(server: DiscoveredLocalModel.ServerKind, modelID: String) -> LocalModelCapabilities {
         let l = modelID.lowercased(), textOnly = ["aion", "coder-only", "text-only", "embed", "rerank"].contains(where: l.contains)
         let vision = ["-vl", "_vl", "vision", "vlm", "gemma-4", "gemma4", "gemma-3", "qwen4", "qwen3.8", "qwen3.5", "qwen2.5-vl", "daisyrose", "pixtral", "fastvlm", "minicpm-v", "smolvlm", "llava", "internvl", "glm-4v"].contains(where: l.contains)

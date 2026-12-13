@@ -1,7 +1,7 @@
 //! Shared OS & platform I/O helpers: HTTP clients, sealed keys, PowerShell/bounded runners,
 //! owner-only file dialogs, hidden child spawning, SQLite opening, hostname lookup, and registry access.
 use std::{fs, path::{Path, PathBuf}, process::{Output, Stdio}, sync::OnceLock, time::Duration};
-use cloak_core::{SecretStore, write_owner_only_atomically};
+use cloak_core::{SecretStore, make_owner_only_dir, set_owner_only_file_permissions, write_owner_only_atomically};
 use rusqlite::Connection;
 use serde::{Serialize, de::DeserializeOwned};
 use tauri::AppHandle;
@@ -10,6 +10,36 @@ use zeroize::Zeroizing;
 use crate::AppError;
 
 pub fn platform_wire_name() -> &'static str { if cfg!(windows) { "windows" } else if cfg!(target_os = "linux") { "linux" } else { "macos" } }
+
+pub fn canonical_profile_path(data_dir: &Path) -> String {
+    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()).to_string_lossy().replace('\\', "/")
+}
+pub fn prepare_non_symlink_owner_dir(dir: &Path) -> Result<(), ()> {
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) { return Err(()); }
+    make_owner_only_dir(dir).map_err(|_| ())
+}
+pub enum RegularFileCheck { Present, Missing, Corrupt, IoError }
+pub fn check_regular_non_symlink(path: &Path) -> RegularFileCheck {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => RegularFileCheck::Present,
+        Ok(_) => RegularFileCheck::Corrupt,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RegularFileCheck::Missing,
+        Err(_) => RegularFileCheck::IoError,
+    }
+}
+pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_owner_only_atomically(path, bytes).and_then(|()| set_owner_only_file_permissions(path))
+}
+pub fn parse_fixed_decimal_u128(raw: &str, scale: usize, reject_excess_frac: bool) -> Option<u128> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with(['-', '+']) { return None; }
+    let (w, f) = s.split_once('.').unwrap_or((s, ""));
+    if f.contains('.') || (w.is_empty() && f.is_empty()) || (reject_excess_frac && f.len() > scale) || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+    let unit = 10u128.checked_pow(scale as u32)?;
+    let whole = if w.is_empty() { 0 } else { w.parse::<u128>().ok()? };
+    let frac = f.bytes().chain(std::iter::repeat(b'0')).take(scale).fold(0u128, |acc, b| acc * 10 + u128::from(b - b'0'));
+    whole.checked_mul(unit)?.checked_add(frac)
+}
 
 pub fn http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();

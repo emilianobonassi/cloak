@@ -28,13 +28,14 @@ struct OpenGradientSuiteStatusDTO: Codable, Equatable, Sendable {
 struct OpenGradientChatResultDTO: Codable, Equatable, Sendable { let operationId, text: String; let receipt: OpenGradientProofReceiptDTO }
 
 @MainActor @Observable
-final class OpenGradientMode {
+final class OpenGradientMode: EVMWalletMode {
+    typealias WalletNS = OpenGradientWalletKeychain
     var status: OpenGradientSuiteStatusDTO?
     var models: [OpenGradientModelInfoDTO] = []
     var activeTees: [OpenGradientTeeSummaryDTO] = []
     var opgWallet: OpenGradientOpgWalletStatusDTO?
-    var walletAddress: String?
     var presence: WalletPresence = .looking
+    var walletAddress: String? { presence.address }
     var lastResult: OpenGradientChatResultDTO?
     var doctorSummary: String?
     var progressStage: String?
@@ -45,17 +46,24 @@ final class OpenGradientMode {
     var isPrivateConfigured: Bool { status?.authKind == "developerApiKey" || status?.authKind == "chatSession" }
     private var dataDirPath: String { Launch.layout.support.path }
     private func profileRaw() -> String { AppSettings.standard.securityProfile.rawValue }
-    private func torProxyURL() -> String? {
-        guard AppSettings.standard.tokenTor, let sock = Launch.supervisor.torSocket else { return nil }
-        return (sock.hasPrefix("/") || sock.hasPrefix("socks") || sock.hasPrefix("unix://")) ? sock : "socks5h://\(sock)"
-    }
+    private func torProxyURL() -> String? { Launch.supervisor.torProxyURL(enabled: AppSettings.standard.tokenTor) }
 
-    func findWallet() async {
-        presence = .looking
-        do {
-            if let addr = try await OpenGradientWalletKeychain.address() { walletAddress = addr; presence = .held(address: addr) }
-            else { walletAddress = nil; presence = .absent }
-        } catch { walletAddress = nil; presence = .unreadable }
+    func willProvisionWallet() { errorMessage = nil }
+    func didProvisionWallet() async { refreshStatus(); refreshOpgWalletStatus() }
+    func didFailProvisionWallet(_ error: RemoteStop) { errorMessage = error.localizedDescription }
+
+    private func runSync<P: Encodable, R: Decodable>(_ op: String, params: P, onSuccess: ((R) -> Void)? = nil) {
+        errorMessage = nil
+        do { let res: R = try CloakFFI.invoke(op, params: params); onSuccess?(res); refreshStatus() }
+        catch { errorMessage = error.localizedDescription }
+    }
+    private func runDetached<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P, busy: String, onSuccess: @escaping @MainActor (R) -> Void) {
+        busyMessage = busy; errorMessage = nil
+        Task {
+            defer { self.busyMessage = nil }
+            do { onSuccess(try await CloakFFI.invokeDetached(op, params: params)) }
+            catch { self.errorMessage = error.localizedDescription }
+        }
     }
 
     func refreshAll() { Task { await findWallet(); refreshStatus(); loadModels() } }
@@ -67,23 +75,18 @@ final class OpenGradientMode {
     }
 
     func loadModels() {
-        struct Req: Encodable { let dataDir: String }
-        if let list: [OpenGradientModelInfoDTO] = try? CloakFFI.invoke("opengradient.list_models", params: Req(dataDir: dataDirPath)) { models = list }
+        if let list: [OpenGradientModelInfoDTO] = try? CloakFFI.invoke("opengradient.list_models", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { models = list }
     }
 
     func saveApiKey(_ key: String) {
-        errorMessage = nil; struct Req: Encodable { let dataDir, profile: String; let apiKey: String? }
-        do {
-            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            let _: OpenGradientSuiteStatusDTO = try CloakFFI.invoke("opengradient.set_api_key", params: Req(dataDir: dataDirPath, profile: profileRaw(), apiKey: trimmed.isEmpty ? nil : trimmed))
-            refreshStatus()
-        } catch { errorMessage = error.localizedDescription }
+        struct Req: Encodable { let dataDir, profile: String; let apiKey: String? }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        runSync("opengradient.set_api_key", params: Req(dataDir: dataDirPath, profile: profileRaw(), apiKey: trimmed.isEmpty ? nil : trimmed)) { (_: OpenGradientSuiteStatusDTO) in }
     }
 
     func disconnectPrivate() {
-        errorMessage = nil; struct Req: Encodable { let dataDir: String }; struct Res: Decodable { let disconnected: Bool }
-        do { let _: Res = try CloakFFI.invoke("opengradient.disconnect", params: Req(dataDir: dataDirPath)); refreshStatus() }
-        catch { errorMessage = error.localizedDescription }
+        struct Res: Decodable { let disconnected: Bool }
+        runSync("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { (_: Res) in }
     }
 
     func openBrowserCliAuth() {
@@ -106,77 +109,48 @@ final class OpenGradientMode {
     }
 
     func savePcrPin(_ pin: String) {
-        errorMessage = nil; struct Req: Encodable { let dataDir: String; let pcrHash: String? }; struct Res: Decodable { let expectedPcrHash: String? }
-        do {
-            let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
-            let _: Res = try CloakFFI.invoke("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed)); refreshStatus()
-        } catch { errorMessage = error.localizedDescription }
+        struct Req: Encodable { let dataDir: String; let pcrHash: String? }; struct Res: Decodable { let expectedPcrHash: String? }
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        runSync("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed)) { (_: Res) in }
     }
 
     func setSettlementMode(_ mode: String) {
-        errorMessage = nil; struct Req: Encodable { let dataDir, settlementMode: String }; struct Res: Decodable { let settlementMode: String }
-        do { let _: Res = try CloakFFI.invoke("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode)); refreshStatus() }
-        catch { errorMessage = error.localizedDescription }
+        struct Req: Encodable { let dataDir, settlementMode: String }; struct Res: Decodable { let settlementMode: String }
+        runSync("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode)) { (_: Res) in }
     }
 
     func clearPaymentGuard() {
-        errorMessage = nil; struct Req: Encodable { let dataDir: String }; struct Res: Decodable { let cleared: Bool }
-        do { let _: Res = try CloakFFI.invoke("opengradient.clear_payment_guard", params: Req(dataDir: dataDirPath)); doctorSummary = "Cleared pending Base $OPG payment guard after verification."; refreshStatus() }
-        catch { errorMessage = error.localizedDescription }
+        struct Res: Decodable { let cleared: Bool }
+        runSync("opengradient.clear_payment_guard", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { (_: Res) in
+            self.doctorSummary = "Cleared pending Base $OPG payment guard after verification."
+        }
     }
 
     func createIsolatedBaseWallet() {
         guard AppSettings.standard.walletTermsAccepted else { errorMessage = "Accept Beta Wallet Terms before creating an OpenGradient Base $OPG wallet."; return }
-        errorMessage = nil; busyMessage = "Creating isolated OpenGradient Base wallet…"; presence = .creating
-        Task {
-            defer { self.busyMessage = nil }
-            do {
-                var keyBytes = Data(count: 32)
-                guard keyBytes.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess else { throw NSError(domain: "OpenGradient", code: 1, userInfo: [NSLocalizedDescriptionKey: "CSPRNG failure"]) }
-                struct Req: Encodable { let privateKeyHex: String }; struct Res: Decodable { let address: String }
-                let derived: Res = try CloakFFI.invoke("vault.derive_evm_address", params: Req(privateKeyHex: keyBytes.map { String(format: "%02x", $0) }.joined()))
-                try await OpenGradientWalletKeychain.store(key: keyBytes, address: derived.address)
-                self.walletAddress = derived.address; self.presence = .held(address: derived.address); self.refreshStatus(); self.refreshOpgWalletStatus()
-            } catch { self.presence = self.walletAddress.map { .held(address: $0) } ?? .absent; self.errorMessage = error.localizedDescription }
-        }
-    }
-
-    func importWallet(privateKeyHex: String) async throws {
-        let addr = try await Remote.importOffline(privateKeyHex: privateKeyHex, store: { key, address in try await OpenGradientWalletKeychain.store(key: key, address: address) })
-        walletAddress = addr; presence = .held(address: addr); errorMessage = nil; refreshStatus(); refreshOpgWalletStatus()
-    }
-    func importWallet(keyData: Data) async throws {
-        let addr = try await Remote.importOffline(keyData: keyData, store: { key, address in try await OpenGradientWalletKeychain.store(key: key, address: address) })
-        walletAddress = addr; presence = .held(address: addr); errorMessage = nil; refreshStatus(); refreshOpgWalletStatus()
+        busyMessage = "Creating isolated OpenGradient Base wallet…"
+        Task { defer { self.busyMessage = nil }; await self.createWallet() }
     }
 
     func refreshOpgWalletStatus() {
         guard let addr = walletAddress else { return }
-        let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor
-        busyMessage = "Checking Base $OPG balance & Permit2 allowance…"; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil }
-            struct Req: Encodable { let dataDir, profile, address: String; let torSocksProxy: String?; let viaTor: Bool }
-            do { opgWallet = try await Task.detached { try CloakFFI.invoke("opengradient.opg_status", params: Req(dataDir: dir, profile: prof, address: addr, torSocksProxy: tor, viaTor: viaTor)) }.value }
-            catch { self.errorMessage = error.localizedDescription }
+        struct Req: Encodable, Sendable { let dataDir, profile, address: String; let torSocksProxy: String?; let viaTor: Bool }
+        runDetached("opengradient.opg_status", params: Req(dataDir: dataDirPath, profile: profileRaw(), address: addr, torSocksProxy: torProxyURL(), viaTor: AppSettings.standard.tokenTor), busy: "Checking Base $OPG balance & Permit2 allowance…") {
+            self.opgWallet = $0
         }
     }
 
     func approvePermit2(opgCap: String) {
         guard AppSettings.standard.walletTermsAccepted else { errorMessage = "Accept Beta Wallet Terms before approving a Base $OPG Permit2 cap."; return }
         guard let addr = walletAddress else { errorMessage = "Create an OpenGradient Base wallet first."; return }
-        let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor
-        busyMessage = "Broadcasting bounded $OPG Permit2 approval on Base…"; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil }
-            do {
-                let keyHex = try OpenGradientWalletKeychain.key().map { String(format: "%02x", $0) }.joined()
-                struct Req: Encodable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool }
-                struct Res: Decodable { let txHash: String }
-                let res: Res = try await Task.detached { try CloakFFI.invoke("opengradient.opg_approve_permit2", params: Req(dataDir: dir, profile: prof, address: addr, privateKeyHex: keyHex, opgCap: opgCap, torSocksProxy: tor, viaTor: viaTor)) }.value
+        do {
+            let keyHex = try OpenGradientWalletKeychain.key().cloakHexString
+            struct Req: Encodable, Sendable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool }
+            struct Res: Decodable, Sendable { let txHash: String }
+            runDetached("opengradient.opg_approve_permit2", params: Req(dataDir: dataDirPath, profile: profileRaw(), address: addr, privateKeyHex: keyHex, opgCap: opgCap, torSocksProxy: torProxyURL(), viaTor: AppSettings.standard.tokenTor), busy: "Broadcasting bounded $OPG Permit2 approval on Base…") { (res: Res) in
                 self.doctorSummary = "Permit2 approved on Base: \(res.txHash)"; self.refreshOpgWalletStatus()
-            } catch { self.errorMessage = error.localizedDescription }
-        }
+            }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     func runDoctor() {
@@ -184,14 +158,11 @@ final class OpenGradientMode {
         busyMessage = "Querying on-chain TEERegistry…"; errorMessage = nil
         Task {
             defer { self.busyMessage = nil }
-            struct Req: Encodable { let dataDir, profile: String; let torSocksProxy, walletAddress: String?; let viaTor: Bool }
-            struct TeesReq: Encodable { let dataDir, profile: String; let torSocksProxy: String?; let viaTor: Bool }
+            struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy, walletAddress: String?; let viaTor: Bool }
+            struct TeesReq: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy: String?; let viaTor: Bool }
             do {
-                self.activeTees = try await Task.detached { try CloakFFI.invoke("opengradient.list_active_tees", params: TeesReq(dataDir: dir, profile: prof, torSocksProxy: tor, viaTor: viaTor)) }.value
-                let raw = try await Task.detached {
-                    let params = try JSONEncoder().encode(Req(dataDir: dir, profile: prof, torSocksProxy: tor, walletAddress: addr, viaTor: viaTor))
-                    return try CloakFFI.invokeRawJSONData("opengradient.doctor", rawParamsJSON: String(decoding: params, as: UTF8.self))
-                }.value
+                self.activeTees = try await CloakFFI.invokeDetached("opengradient.list_active_tees", params: TeesReq(dataDir: dir, profile: prof, torSocksProxy: tor, viaTor: viaTor))
+                let raw = try await Task.detached { try CloakFFI.invokeRawJSONData("opengradient.doctor", params: Req(dataDir: dir, profile: prof, torSocksProxy: tor, walletAddress: addr, viaTor: viaTor)) }.value
                 self.doctorSummary = String(decoding: raw, as: UTF8.self)
             } catch { self.errorMessage = error.localizedDescription }
         }
@@ -210,7 +181,7 @@ final class OpenGradientMode {
                 let op: String
                 if verifiedX402 {
                     guard let addr else { throw NSError(domain: "OpenGradient", code: 2, userInfo: [NSLocalizedDescriptionKey: "Create an isolated OpenGradient Base wallet first."]) }
-                    payload["walletAddress"] = addr; payload["privateKeyHex"] = try OpenGradientWalletKeychain.key().map { String(format: "%02x", $0) }.joined()
+                    payload["walletAddress"] = addr; payload["privateKeyHex"] = try OpenGradientWalletKeychain.key().cloakHexString
                     payload["settlementMode"] = settlement; op = "opengradient.run_verified_chat"
                 } else { op = "opengradient.run_private_chat" }
                 let rawParams = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)

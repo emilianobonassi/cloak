@@ -157,12 +157,10 @@ final class PhoneHandoff {
         invitation = issued.url; qrImage = NSImage(data: issued.qrPNG)
     }
 
-    func requestRemoteApproval(_ input: CloakRemoteApprovalCreateInput) async throws -> CloakRemoteApprovalRequest { let c = try await requireHost().createApproval(input); await refresh(); return c }
     func cancelRemoteApproval(id: UUID) async throws { try await requireHost().cancelApproval(id: id); await refresh() }
     func stageGuardianVault(encryptedVaultData: Data, walletAddresses: [WalletRecoveryVault.WalletKind: String]) async throws {
         try await requireHost().stageGuardianBundle(try CloakGuardianBuilder.build(fromEncryptedVaultData: encryptedVaultData, walletAddresses: walletAddresses, deviceName: AppSettings.standard.effectiveDeviceLabel)); await refresh()
     }
-    func clearGuardianVault() async throws { try await requireHost().clearGuardianBundle(); await refresh() }
     func perform(_ request: Command) async throws { _ = try await requireHost().command(request); if request.command == "revoke" { invitation = nil }; await refresh() }
 
     private func walletStatus(presence: WalletPresence, total: UInt64) -> CloakCompanionWalletsSummary.WalletStatus {
@@ -494,10 +492,7 @@ struct PhoneHandoffView: View {
                             Button("Cancel") { action { try await phone.cancelRemoteApproval(id: req.id) } }.controlSize(.small).fixedSize()
                         }
                     }
-                    if pending.count > approvalsLimit {
-                        let rem = pending.count - approvalsLimit
-                        Button("Show \(min(50, rem).formatted()) more (\(rem.formatted()) remaining)") { approvalsLimit += 50 }.controlSize(.small).fixedSize()
-                    }
+                    PagedListFooter(total: pending.count, visible: $approvalsLimit)
                 }
             }
         }

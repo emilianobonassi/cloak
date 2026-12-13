@@ -44,10 +44,6 @@ public enum NormalizedRoutingOutcomeKind: String, Codable, Equatable, Sendable {
     case temporarilyBusy, unavailable, fundingRequired, unsupportedCapabilityOrContext, authOrAuthorizationFailure, userCancelled, acceptedOutcomeUncertain
 }
 
-public enum CancellationStage: String, Codable, Equatable, Sendable {
-    case streamStopped, workerCancelRequested, workerConfirmedStopped
-}
-
 public struct NormalizedRoutingOutcome: Codable, Equatable, Sendable {
     public let kind: NormalizedRoutingOutcomeKind
     public let cooldownSecs: UInt64
@@ -164,30 +160,9 @@ public enum SmartPrivateRouter {
         ) {
             return res
         }
-        let l = errorCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let detail = l.isEmpty ? nil : String(errorCode.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
-        if acceptedPaidWork || ["accepted_outcome_uncertain", "payment_outcome_uncertain", "settlement_ambiguous"].contains(where: l.contains) {
-            return .init(kind: .acceptedOutcomeUncertain, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: false, penalizesProviderHealth: false, requiresReconciliation: true, vendorDetail: detail)
-        }
-        if ["user_cancelled", "user_canceled", "request_cancelled", "client_disconnected", "aborted", "cancelled", "canceled"].contains(where: l.contains) {
-            return .init(kind: .userCancelled, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: false, penalizesProviderHealth: false, requiresReconciliation: false, vendorDetail: detail)
-        }
-        if ["unauthorized", "invalid_api_key", "forbidden", "permission_denied", "security_profile_blocked", "401", "403"].contains(where: l.contains) {
-            return .init(kind: .authOrAuthorizationFailure, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: false, penalizesProviderHealth: false, requiresReconciliation: false, vendorDetail: detail)
-        }
-        if ["insufficient_funds", "funding_required", "no_funds", "no_deposit", "no_wallet", "402", "payment_required"].contains(where: l.contains) {
-            return .init(kind: .fundingRequired, cooldownSecs: 300, modelScopedCooldown: false, allowsFallback: true, penalizesProviderHealth: false, requiresReconciliation: false, vendorDetail: detail)
-        }
-        if ["context_length_exceeded", "context_overflow", "unsupported_capability", "model_not_found", "400", "404", "422"].contains(where: l.contains) {
-            return .init(kind: .unsupportedCapabilityOrContext, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: false, penalizesProviderHealth: false, requiresReconciliation: false, vendorDetail: detail)
-        }
-        if ["429", "rate_limit", "too_many", "temporarily_busy", "overloaded", "529"].contains(where: l.contains) {
-            return .init(kind: .temporarilyBusy, cooldownSecs: min(180, max(5, retryAfterSeconds ?? 60)), modelScopedCooldown: true, allowsFallback: true, penalizesProviderHealth: false, requiresReconciliation: false, vendorDetail: detail)
-        }
-        if ["unavailable", "timed_out", "timeout", "tor_down", "tor_exit_blocked", "unreachable", "failed", "502", "503", "504"].contains(where: l.contains) {
-            return .init(kind: .unavailable, cooldownSecs: 120, modelScopedCooldown: false, allowsFallback: true, penalizesProviderHealth: true, requiresReconciliation: false, vendorDetail: detail)
-        }
-        return .init(kind: .unavailable, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: true, penalizesProviderHealth: false, requiresReconciliation: false, vendorDetail: detail)
+        let trimmed = errorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = trimmed.isEmpty ? nil : String(trimmed.prefix(120))
+        return .init(kind: acceptedPaidWork ? .acceptedOutcomeUncertain : .unavailable, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: !acceptedPaidWork, penalizesProviderHealth: false, requiresReconciliation: acceptedPaidWork, vendorDetail: detail)
     }
 
     public static func preferredOrder(for preset: SmartPrivatePreset) -> [PrivateCloudRail] {

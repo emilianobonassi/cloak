@@ -83,18 +83,10 @@ struct WalletsPane: View {
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         Group {
             if !settings.securityProfile.allowsAnyCloud {
-                Form {
-                    Section {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: settings.securityProfile.symbol).font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) { Text("Wallets").font(.headline); StatusPill("Off", .off).fixedSize() }
-                                Text("\(settings.securityProfile.title) turns off wallets and cloud keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) to use them.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                Button("Open Connections…", action: showGeneral).buttonStyle(.cloakProminent).controlSize(.small).arrivalPulse(.cloudAndFundsOverview, cornerRadius: 7)
-                            }
-                        }.padding(.vertical, 4)
-                    }
-                }
+                LocalOnlyDisabledPane(
+                    title: "Wallets",
+                    message: "\(settings.securityProfile.title) turns off wallets and cloud keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) to use them.",
+                    profile: settings.securityProfile, showGeneral: showGeneral, arrivalTarget: .cloudAndFundsOverview)
             } else if !settings.walletTermsAccepted && !previewBypassTerms && !breakUIBypassTerms {
                 WalletTermsGateView(settings: settings, embeddedInForm: true)
             } else {

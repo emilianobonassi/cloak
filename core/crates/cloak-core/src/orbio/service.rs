@@ -1,17 +1,17 @@
 //! Unified cross-platform [`OrbioService`] coordinating OAuth 2.1, attested Incognito
 //! private text, 737-model Standard Gateway discovery, Hosted Tools, and Managed Infra.
 
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -23,21 +23,20 @@ use super::{
     OrbioInfraToolSpec, OrbioPendingOAuth, OrbioPrivateModel, OrbioPrivateTextRequest,
     OrbioPrivateTextResult, OrbioProgressStage, OrbioServingProvider, OrbioSpendSink,
     OrbioSuiteStatus, OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec,
-    OrbioVerificationOutcome, OrbioVerificationReceipt,
-    broker::{ORBIO_BROKER_SENTINEL_TOKEN, OrbioNetworkBroker, WorkerHttpRequest},
-    extract_reported_cost_micro_usd, infra,
-    oauth::{OrbioOAuthManager, canonical_data_dir_key},
-    policy, tools,
+    OrbioVerificationOutcome, OrbioVerificationReceipt, ReservationDropGuard,
+    authorize_orbio_spend,
+    broker::{ORBIO_BROKER_SENTINEL_TOKEN, OrbioNetworkBroker},
+    infra,
+    oauth::OrbioOAuthManager,
+    policy, settle_tool_cost, tools,
     worker::{SandboxedOrbioWorker, locate_incognito_worker},
 };
 use crate::{
     provider_registry::ProviderId,
     security_profile::SecurityProfile,
-    spend_guard::{
-        SpendCostSource, SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote,
-    },
+    spend_guard::{SpendLedger, SpendPolicy},
     state::sha256,
-    storage::write_owner_only_atomically,
+    storage::ReceiptHistory,
     task_grant::{CostStatus, OperationJournal, OperationState},
 };
 
@@ -58,7 +57,7 @@ pub struct OrbioService {
     node_bin_override: Option<PathBuf>,
     worker_script_override: Option<PathBuf>,
     journal: Mutex<OperationJournal>,
-    receipts: Mutex<Vec<OrbioVerificationReceipt>>,
+    receipts: ReceiptHistory<OrbioVerificationReceipt>,
     cancelled_ops: Arc<Mutex<BTreeSet<Uuid>>>,
     active_ops: Arc<Mutex<HashMap<Uuid, ActiveOpCancel>>>,
     #[allow(clippy::type_complexity)]
@@ -71,26 +70,12 @@ impl OrbioService {
     /// canonicalized `data_dir`, NEVER by Tor proxy URL, so OAuth refresh locks and pending PKCE
     /// state are never split across callers or Tor toggles).
     pub fn shared(data_dir: PathBuf) -> Arc<Self> {
-        static SERVICES: OnceLock<Mutex<HashMap<PathBuf, Arc<OrbioService>>>> = OnceLock::new();
-        let key = canonical_data_dir_key(&data_dir);
-        let mut g = SERVICES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.get(&key) {
-            return Arc::clone(existing);
-        }
-        let svc = Arc::new(Self::new(data_dir, None));
-        g.insert(key, Arc::clone(&svc));
-        svc
+        static SERVICES: crate::storage::PathKeyedCache<OrbioService> = crate::storage::PathKeyedCache::new();
+        SERVICES.get_or_init(&data_dir, || Self::new(data_dir.clone(), None))
     }
 
     pub fn new(data_dir: PathBuf, tor_socks_proxy: Option<String>) -> Self {
-        let receipts_path = data_dir.join(RECEIPTS_FILENAME);
-        let loaded_receipts: Vec<OrbioVerificationReceipt> = fs::read(&receipts_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let receipts = ReceiptHistory::load(data_dir.join(RECEIPTS_FILENAME), MAX_STORED_RECEIPTS);
         let journal = OperationJournal::open(data_dir.join(JOURNAL_FILENAME));
         let broker = OrbioNetworkBroker::new(tor_socks_proxy);
         let oauth = OrbioOAuthManager::with_broker(data_dir.clone(), broker.clone());
@@ -102,7 +87,7 @@ impl OrbioService {
             node_bin_override: None,
             worker_script_override: None,
             journal: Mutex::new(journal),
-            receipts: Mutex::new(loaded_receipts),
+            receipts,
             cancelled_ops: Arc::new(Mutex::new(BTreeSet::new())),
             active_ops: Arc::new(Mutex::new(HashMap::new())),
             private_model_rates: Arc::new(Mutex::new(HashMap::new())),
@@ -148,16 +133,7 @@ impl OrbioService {
             (None, _) => (false, "Install Orbio Incognito runtime pack (Node >=22.15) to run attested private text.".into()),
             (_, None) => (false, "Pinned Orbio Incognito worker script not installed yet.".into()),
         };
-        let unresolved_operations = self
-            .journal
-            .lock()
-            .map(|j| {
-                j.records()
-                    .iter()
-                    .filter(|r| r.state == OperationState::OutcomeUnknown || r.cost_status == CostStatus::CostPending)
-                    .count()
-            })
-            .unwrap_or(0);
+        let unresolved_operations = self.journal.lock().map(|j| j.unresolved_count()).unwrap_or(0);
         OrbioSuiteStatus {
             connection: self.oauth.status(profile),
             incognito_worker_ready: worker_ready,
@@ -168,18 +144,28 @@ impl OrbioService {
         }
     }
 
-    pub fn recent_receipts(&self) -> Vec<OrbioVerificationReceipt> {
-        self.receipts.lock().map(|g| g.clone()).unwrap_or_default()
+    pub fn recent_receipts(&self) -> Vec<OrbioVerificationReceipt> { self.receipts.recent() }
+    fn record_receipt(&self, receipt: OrbioVerificationReceipt) { self.receipts.record(receipt); }
+
+    fn transition_journal(&self, op_id: Uuid, state: OperationState, cost: Option<CostStatus>) {
+        if let Ok(mut j) = self.journal.lock() {
+            let _ = j.transition(op_id, state, cost, Utc::now());
+        }
     }
 
-    fn record_receipt(&self, receipt: OrbioVerificationReceipt) {
-        if let Ok(mut g) = self.receipts.lock() {
-            g.insert(0, receipt);
-            g.truncate(MAX_STORED_RECEIPTS);
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*g) {
-                let _ = write_owner_only_atomically(&self.data_dir.join(RECEIPTS_FILENAME), &bytes);
-            }
+    fn take_cancelled(&self, cancel_op_id: Uuid, journal_op_id: Uuid) -> bool {
+        self.cancelled_ops.lock().map(|mut s| s.remove(&cancel_op_id) || s.remove(&journal_op_id)).unwrap_or(false)
+    }
+
+    fn require_worker_paths(&self, missing_msg: &str) -> Result<(PathBuf, PathBuf), OrbioError> {
+        match self.resolved_worker_paths() {
+            (Some(n), Some(s)) => Ok((n, s)),
+            _ => Err(OrbioError::WorkerUnavailable(missing_msg.into())),
         }
+    }
+
+    fn spawn_incognito_worker(&self, node_bin: &PathBuf, worker_script: &PathBuf) -> Result<SandboxedOrbioWorker, OrbioError> {
+        SandboxedOrbioWorker::spawn(node_bin, worker_script, self.data_dir.join("orbio-worker-stderr.log"))
     }
 
     pub async fn start_oauth(
@@ -231,46 +217,16 @@ impl OrbioService {
         body: Option<&[u8]>,
         via_tor: bool,
     ) -> Result<Vec<u8>, OrbioError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Gateway")));
-        }
-        let require_auth = !method.eq_ignore_ascii_case("GET");
-        let token = match self.oauth.access_token(profile, via_tor, Utc::now()).await {
-            Ok(t) => Some(t),
-            Err(e) if require_auth => return Err(e),
-            Err(_) => None,
-        };
-        let suffix = if suffix.starts_with('/') {
-            suffix.to_string()
-        } else {
-            format!("/{suffix}")
-        };
-        let url = format!("{}{suffix}", self.api_v1_base.trim_end_matches('/'));
         let mut headers = BTreeMap::new();
         headers.insert("accept".into(), "application/json".into());
         if body.is_some() {
             headers.insert("content-type".into(), "application/json".into());
         }
-        let req = WorkerHttpRequest {
-            method: method.to_ascii_uppercase(),
-            url,
-            headers,
-            body_base64: body.map(|b| BASE64.encode(b)),
-        };
-        let resp = self
-            .broker
-            .execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor)
-            .await?;
-        let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-        if !(200..300).contains(&resp.status) {
-            return Err(OrbioError::UpstreamError {
-                status: resp.status,
-                code: "orbio_gateway_http_error".into(),
-                message: String::from_utf8_lossy(&bytes).into_owned(),
-                retryable: resp.status >= 500,
-            });
-        }
-        Ok(bytes)
+        super::worker_request_bytes(
+            profile, "Orbio Gateway", &self.oauth, &self.broker, Some(&self.api_v1_base),
+            method, suffix, headers, body, !method.eq_ignore_ascii_case("GET"),
+            "orbio_gateway_http_error", via_tor,
+        ).await
     }
 
     pub fn active_operation_ids(&self) -> Vec<Uuid> {
@@ -361,17 +317,10 @@ impl OrbioService {
             return Err(OrbioError::ProfileBlocked(profile.refusal_message("Orbio Incognito")));
         }
         let token = self.oauth.access_token(profile, via_tor, Utc::now()).await?;
-        let (node_bin, worker_script) = self.resolved_worker_paths();
-        let (Some(node_bin), Some(worker_script)) = (node_bin, worker_script) else {
-            return Err(OrbioError::WorkerUnavailable(
-                "Pinned Node runtime (>=22.15) or workers/orbio-incognito/src/worker.mjs not found.".into(),
-            ));
-        };
-        let mut worker = SandboxedOrbioWorker::spawn(
-            &node_bin,
-            &worker_script,
-            self.data_dir.join("orbio-worker-stderr.log"),
+        let (node_bin, worker_script) = self.require_worker_paths(
+            "Pinned Node runtime (>=22.15) or workers/orbio-incognito/src/worker.mjs not found.",
         )?;
+        let mut worker = self.spawn_incognito_worker(&node_bin, &worker_script)?;
         worker
             .call(
                 profile,
@@ -409,12 +358,8 @@ impl OrbioService {
     where
         F: FnMut(OrbioProgressStage),
     {
-        let sink = Mutex::new(std::mem::replace(spend_ledger, SpendLedger::in_memory()));
-        let res = self
-            .run_private_text_with_sink(profile, req, spend_policy, &sink, on_stage)
-            .await;
-        *spend_ledger = sink.into_inner().unwrap_or_else(|e| e.into_inner());
-        res
+        let guard = super::TempLedgerSink::new(spend_ledger);
+        self.run_private_text_with_sink(profile, req, spend_policy, &guard.sink, on_stage).await
     }
 
     pub async fn run_private_text_with_sink<F>(
@@ -438,46 +383,31 @@ impl OrbioService {
             return Err(OrbioError::CapabilityUnsupported("empty model identifier".into()));
         }
 
-        let (node_bin, worker_script) = self.resolved_worker_paths();
-        let (Some(node_bin), Some(worker_script)) = (node_bin, worker_script) else {
-            return Err(OrbioError::WorkerUnavailable(
-                "Orbio Incognito runtime pack is not installed yet.".into(),
-            ));
-        };
+        let (node_bin, worker_script) = self.require_worker_paths(
+            "Orbio Incognito runtime pack is not installed yet.",
+        )?;
 
         let now = Utc::now();
         let token = self.oauth.access_token(profile, req.via_tor, now).await?;
         let prompt_hash = hex::encode(sha256(req.prompt.as_bytes()));
         let est_micro = req.estimated_cost_micro_usd.unwrap_or(100_000);
         let idem_key = format!("orbio-incognito-{}", Uuid::new_v4());
-
-        let quote = SpendQuote {
-            idempotency_key: idem_key,
-            app_id: match req.caller {
-                crate::task_grant::GrantCaller::App(id) => Some(id),
-                crate::task_grant::GrantCaller::NativeChat => None,
-            },
-            service: format!("orbio.incognito.{}", req.provider.as_str()),
-            provider: "orbio_incognito".into(),
-            recipient: None,
-            network: None,
-            expected_chain_id: None,
-            asset: "Orbio USD".into(),
-            max_micro_usd: est_micro,
-            leaves_this_device: format!(
-                "Encrypted prompt to {} ({}) via Orbio Incognito.",
-                req.provider.display_name(),
-                req.model
-            ),
-            funding_kind: SpendFundingKind::AccountCredit,
+        let app_id = match req.caller {
+            crate::task_grant::GrantCaller::App(id) => Some(id),
+            crate::task_grant::GrantCaller::NativeChat => None,
         };
-        let reservation_id = match spend_sink.authorize(&quote, spend_policy, now) {
-            SpendDecision::Approved { reservation_id } => reservation_id,
-            SpendDecision::IdempotentReplay { .. } => {
-                return Err(OrbioError::BudgetRejected("Duplicate request already settled.".into()));
-            }
-            SpendDecision::Rejected(rej) => return Err(OrbioError::BudgetRejected(rej.to_string())),
-        };
+        let reservation_id = authorize_orbio_spend(
+            spend_sink,
+            spend_policy,
+            &idem_key,
+            app_id,
+            "orbio_incognito",
+            format!("orbio.incognito.{}", req.provider.as_str()),
+            est_micro,
+            format!("Encrypted prompt to {} ({}) via Orbio Incognito.", req.provider.display_name(), req.model),
+            "Duplicate request already settled.",
+            now,
+        )?;
 
         let op_rec = match self
             .journal
@@ -496,63 +426,22 @@ impl OrbioService {
         let journal_op_id = op_rec.operation_id;
         let cancel_op_id = req.operation_id.unwrap_or(journal_op_id);
 
-        let reached_enclave_flag = Arc::new(AtomicBool::new(false));
-        struct PrivateRunDropGuard<'a> {
-            journal: &'a Mutex<OperationJournal>,
-            spend_sink: &'a dyn OrbioSpendSink,
-            journal_op_id: Uuid,
-            reservation_id: Uuid,
-            reached_enclave: Arc<AtomicBool>,
-            armed: bool,
-        }
-        impl Drop for PrivateRunDropGuard<'_> {
-            fn drop(&mut self) {
-                if !self.armed { return; }
-                if self.reached_enclave.load(Ordering::SeqCst) {
-                    self.spend_sink.mark_ambiguous(self.reservation_id, Some(SpendCostSource::Unknown));
-                    if let Ok(mut j) = self.journal.lock() {
-                        let _ = j.transition(self.journal_op_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending), Utc::now());
-                    }
-                } else {
-                    self.spend_sink.release(self.reservation_id, true);
-                    if let Ok(mut j) = self.journal.lock() {
-                        let _ = j.transition(self.journal_op_id, OperationState::Cancelled, None, Utc::now());
-                    }
-                }
-            }
-        }
-        let mut run_drop_guard = PrivateRunDropGuard {
-            journal: &self.journal,
+        let mut run_drop_guard = ReservationDropGuard::new(
+            Some((&self.journal, journal_op_id)),
             spend_sink,
-            journal_op_id,
-            reservation_id,
-            reached_enclave: Arc::clone(&reached_enclave_flag),
-            armed: true,
-        };
+            Some(reservation_id),
+        );
+        let reached_enclave_flag = run_drop_guard.dispatched_flag();
 
-        let pre_cancelled = self
-            .cancelled_ops
-            .lock()
-            .map(|mut s| s.remove(&cancel_op_id) || s.remove(&journal_op_id))
-            .unwrap_or(false);
+        let pre_cancelled = self.take_cancelled(cancel_op_id, journal_op_id);
         let cancel_flag = Arc::new(AtomicBool::new(pre_cancelled));
         let cancel_notify = Arc::new(Notify::new());
         if let Ok(mut active) = self.active_ops.lock() {
-            active.insert(
-                cancel_op_id,
-                ActiveOpCancel {
+            for id in [cancel_op_id, journal_op_id] {
+                active.insert(id, ActiveOpCancel {
                     cancelled: Arc::clone(&cancel_flag),
                     notify: Arc::clone(&cancel_notify),
-                },
-            );
-            if journal_op_id != cancel_op_id {
-                active.insert(
-                    journal_op_id,
-                    ActiveOpCancel {
-                        cancelled: Arc::clone(&cancel_flag),
-                        notify: Arc::clone(&cancel_notify),
-                    },
-                );
+                });
             }
         }
         struct ActiveOpGuard {
@@ -572,23 +461,8 @@ impl OrbioService {
             ids: [cancel_op_id, journal_op_id],
         };
 
-        let mut worker = match SandboxedOrbioWorker::spawn(
-            &node_bin,
-            &worker_script,
-            self.data_dir.join("orbio-worker-stderr.log"),
-        ) {
-            Ok(w) => w,
-            Err(e) => {
-                run_drop_guard.armed = false;
-                spend_sink.release(reservation_id, true);
-                if let Ok(mut j) = self.journal.lock() {
-                    let _ = j.transition(journal_op_id, OperationState::Cancelled, None, Utc::now());
-                }
-                return Err(e);
-            }
-        };
+        let mut worker = self.spawn_incognito_worker(&node_bin, &worker_script)?;
 
-        let mut reached_enclave = false;
         let call_res = worker
             .call_cancellable(
                 profile,
@@ -607,30 +481,17 @@ impl OrbioService {
                 Some((cancel_flag.as_ref(), &cancel_notify)),
                 |stage| {
                     if matches!(stage, OrbioProgressStage::Enclave | OrbioProgressStage::Verifying) {
-                        reached_enclave = true;
                         reached_enclave_flag.store(true, Ordering::SeqCst);
-                        if let Ok(mut j) = self.journal.lock() {
-                            let _ = j.transition(
-                                journal_op_id,
-                                OperationState::Accepted,
-                                Some(CostStatus::CostPending),
-                                Utc::now(),
-                            );
-                        }
+                        self.transition_journal(journal_op_id, OperationState::Accepted, Some(CostStatus::CostPending));
                     }
                     on_stage(stage);
                 },
             )
             .await;
 
-        let was_cancelled = cancel_flag.load(Ordering::SeqCst)
-            || self
-                .cancelled_ops
-                .lock()
-                .map(|mut s| s.remove(&cancel_op_id) || s.remove(&journal_op_id))
-                .unwrap_or(false);
-
-        run_drop_guard.armed = false;
+        let reached_enclave = reached_enclave_flag.load(Ordering::SeqCst);
+        let was_cancelled = cancel_flag.load(Ordering::SeqCst) || self.take_cancelled(cancel_op_id, journal_op_id);
+        run_drop_guard.disarm();
 
         let mut fail = |reached: bool, msg: &str, emit_stage: bool| -> OrbioError {
             if emit_stage { on_stage(OrbioProgressStage::OutcomeUnknown); }
@@ -642,9 +503,7 @@ impl OrbioService {
             Err(err) => {
                 if reached_enclave { return Err(fail(true, &err.to_string(), true)); }
                 spend_sink.release(reservation_id, true);
-                if let Ok(mut j) = self.journal.lock() {
-                    let _ = j.transition(journal_op_id, OperationState::Cancelled, None, Utc::now());
-                }
+                self.transition_journal(journal_op_id, OperationState::Cancelled, None);
                 return Err(err);
             }
         };
@@ -662,44 +521,13 @@ impl OrbioService {
 
         // Settle from actual reported cost when available, otherwise verified token usage × cached
         // per-Mtok model rates; never silently settle a hardcoded fallback estimate as real spend.
-        let cost_status = if let Some(reported) = extract_reported_cost_micro_usd(&raw) {
-            spend_sink.settle(
-                reservation_id,
-                reported,
-                SpendCostSource::Reported,
-                receipt.receipt_id.clone(),
-            );
-            CostStatus::Settled
-        } else if let Some(computed) = self.estimate_token_cost_micro_usd(
-            req.provider,
-            &req.model,
-            receipt.prompt_tokens,
-            receipt.completion_tokens,
-        ) {
-            spend_sink.settle(
-                reservation_id,
-                computed,
-                SpendCostSource::Estimated,
-                receipt.receipt_id.clone(),
-            );
-            CostStatus::Estimated
-        } else if let Some(explicit_est) = req.estimated_cost_micro_usd {
-            spend_sink.settle(
-                reservation_id,
-                explicit_est,
-                SpendCostSource::Estimated,
-                receipt.receipt_id.clone(),
-            );
-            CostStatus::Estimated
-        } else {
-            spend_sink.mark_ambiguous(reservation_id, Some(SpendCostSource::Unknown));
-            CostStatus::CostPending
-        };
+        let fallback_est = self
+            .estimate_token_cost_micro_usd(req.provider, &req.model, receipt.prompt_tokens, receipt.completion_tokens)
+            .or(req.estimated_cost_micro_usd);
+        let cost_status = settle_tool_cost(spend_sink, reservation_id, &raw, fallback_est, receipt.receipt_id.clone());
         receipt.cost_status = cost_status;
 
-        if let Ok(mut j) = self.journal.lock() {
-            let _ = j.transition(journal_op_id, OperationState::Completed, Some(cost_status), Utc::now());
-        }
+        self.transition_journal(journal_op_id, OperationState::Completed, Some(cost_status));
         self.record_receipt(receipt.clone());
         on_stage(OrbioProgressStage::Verified);
 
@@ -750,14 +578,7 @@ impl OrbioService {
         spend_sink: &dyn OrbioSpendSink,
     ) -> OrbioError {
         if reached_enclave {
-            if let Ok(mut j) = self.journal.lock() {
-                let _ = j.transition(
-                    op_id,
-                    OperationState::OutcomeUnknown,
-                    Some(CostStatus::CostPending),
-                    Utc::now(),
-                );
-            }
+            self.transition_journal(op_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending));
             spend_sink.mark_ambiguous(reservation_id, None);
             self.record_receipt(OrbioVerificationReceipt {
                 operation_id: op_id,
@@ -782,9 +603,7 @@ impl OrbioService {
             }
         } else {
             spend_sink.release(reservation_id, true);
-            if let Ok(mut j) = self.journal.lock() {
-                let _ = j.transition(op_id, OperationState::Cancelled, None, Utc::now());
-            }
+            self.transition_journal(op_id, OperationState::Cancelled, None);
             OrbioError::VerificationFailed(detail.to_string())
         }
     }
@@ -886,6 +705,7 @@ pub fn parse_gateway_models(body: &[u8]) -> Result<Vec<OrbioGatewayModel>, Orbio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orbio::broker::WorkerHttpRequest;
     use axum::{Router, extract::State, http::HeaderMap, routing::{get, post}};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

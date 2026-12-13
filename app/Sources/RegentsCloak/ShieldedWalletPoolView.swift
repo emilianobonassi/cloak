@@ -587,10 +587,7 @@ struct ShieldedWalletNotesView: View {
                 if idx > 0 { Divider() }
                 ShieldedNoteRow(note: note, nowUnix: nowUnix)
             }
-            if notes.count > visibleCount.wrappedValue {
-                let rem = notes.count - visibleCount.wrappedValue
-                Button("Load \(min(Self.pageSize, rem)) more (\(rem) remaining)") { visibleCount.wrappedValue += Self.pageSize }.controlSize(.small).padding(.top, 8)
-            }
+            PagedListFooter(total: notes.count, visible: visibleCount, step: Self.pageSize, verb: "Load").padding(.top, 8)
         }
     }
 }
@@ -664,10 +661,7 @@ struct ShieldedWalletActivityView: View {
                             if idx > 0 { Divider() }
                             ShieldedActivityRow(entry: e)
                         }
-                        if entries.count > visibleEntryCount {
-                            let rem = entries.count - visibleEntryCount
-                            Button("Load \(min(Self.pageSize, rem)) more (\(rem) remaining)") { visibleEntryCount += Self.pageSize }.controlSize(.small).padding(.top, 8)
-                        }
+                        PagedListFooter(total: entries.count, visible: $visibleEntryCount, step: Self.pageSize, verb: "Load").padding(.top, 8)
                     }
                 }
             } else if isLoading {

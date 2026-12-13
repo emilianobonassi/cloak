@@ -208,11 +208,6 @@ public actor SpendLedger {
         let expected, actual, requested, remaining, limit: UInt64?; let network: PaymentNetwork.ID?; let observed, highWaterMark: Date?
     }
     private struct SettleReq: Encodable { let reservationId: UUID; let actualMicroUsd: UInt64; let networkFeeMicroUsd: UInt64?; let txHash: String?; let costSource: SpendCostSource?; let diemCreditsMicroUsd, usdCreditsMicroUsd: UInt64? }
-    private struct DirectReq: Encodable {
-        let idempotencyKey, service, provider: String; let fundingKind: SpendFundingKind; let network: PaymentNetwork.ID?
-        let asset: String; let computeMicroUsd: UInt64?; let costSource: SpendCostSource; let diemCreditsMicroUsd, usdCreditsMicroUsd: UInt64?
-        let unresolved: Bool; let leavesThisDevice, now: String
-    }
     private struct SnapRes: Decodable {
         struct WireCorrupt: Decodable { let quarantinedFile: String?; let detectedAt: Date; let reason: String }
         let spentTodayMicroUSD, reservedMicroUSD, spentThisMonthMicroUSD, reservedThisMonthMicroUSD: UInt64
@@ -272,17 +267,6 @@ public actor SpendLedger {
     public func markAmbiguous(reservationID: UUID) {
         struct P: Encodable { let reservationId: UUID }
         let _: OkRes? = try? handle.call("mark_ambiguous", params: P(reservationId: reservationID))
-    }
-
-    public func recordDirectUsage(
-        idempotencyKey: String = UUID().uuidString, service: String, provider: String, fundingKind: SpendFundingKind,
-        network: PaymentNetwork.ID? = nil, asset: String, computeMicroUSD: UInt64?, costSource: SpendCostSource,
-        diemCreditsMicroUSD: UInt64? = nil, usdCreditsMicroUSD: UInt64? = nil, unresolved: Bool = false, leavesThisMac: String, now: Date = .now
-    ) {
-        let _: OkRes? = try? handle.call("record_direct_usage", params: DirectReq(
-            idempotencyKey: idempotencyKey, service: service, provider: provider, fundingKind: fundingKind, network: network,
-            asset: asset, computeMicroUsd: computeMicroUSD, costSource: costSource, diemCreditsMicroUsd: diemCreditsMicroUSD,
-            usdCreditsMicroUsd: usdCreditsMicroUSD, unresolved: unresolved, leavesThisDevice: leavesThisMac, now: Self.iso(now)))
     }
 
     public func release(reservationID: UUID, failed: Bool = false) {

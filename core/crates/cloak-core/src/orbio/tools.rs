@@ -161,6 +161,8 @@ pub async fn call_tool_with_sink(
         spend_sink,
         spend_policy,
         &idem,
+        None,
+        "orbio_gateway",
         format!("orbio.tool.{tool_name}"),
         max_micro_usd,
         format!("Plaintext tool arguments sent to Orbio tool '{tool_name}' (outside enclave)."),
@@ -168,13 +170,7 @@ pub async fn call_tool_with_sink(
         now,
     )?;
 
-    let mut res_guard = ReservationDropGuard {
-        journal: None,
-        spend_sink,
-        reservation_id: Some(reservation_id),
-        dispatched: false,
-        armed: true,
-    };
+    let mut res_guard = ReservationDropGuard::new(None, spend_sink, Some(reservation_id));
 
     let token = oauth.access_token(profile, req.via_tor, now).await?;
 
@@ -184,7 +180,7 @@ pub async fn call_tool_with_sink(
     }
     let payload = serde_json::to_vec(&body_val).map_err(|e| OrbioError::BrokerBlocked(e.to_string()))?;
 
-    res_guard.dispatched = true;
+    res_guard.mark_dispatched();
     let (status, parsed) = match post_orbio_tool_json(
         profile, broker, api_v1_base, &format!("/tools/{tool_name}"), &payload, &idem, token.as_str(), req.via_tor,
     )
@@ -192,12 +188,12 @@ pub async fn call_tool_with_sink(
     {
         Ok(r) => r,
         Err(e) => {
-            res_guard.armed = false;
+            res_guard.disarm();
             spend_sink.mark_ambiguous(reservation_id, None);
             return Err(e);
         }
     };
-    res_guard.armed = false;
+    res_guard.disarm();
     if !(200..300).contains(&status) {
         if status < 500 {
             spend_sink.release(reservation_id, true);
@@ -207,7 +203,7 @@ pub async fn call_tool_with_sink(
         return Err(extract_upstream_error(status, &parsed, "tool_error", "Orbio tool call failed"));
     }
 
-    let cost_status = settle_tool_cost(spend_sink, reservation_id, &parsed, req.max_cost_micro_usd);
+    let cost_status = settle_tool_cost(spend_sink, reservation_id, &parsed, req.max_cost_micro_usd, None);
     Ok(OrbioToolCallResult {
         operation_id,
         tool_name: tool_name.to_string(),

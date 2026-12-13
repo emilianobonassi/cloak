@@ -56,7 +56,7 @@ macro_rules! tauri_sync_cmd { ($v:vis $fn_name:ident ($($arg:ident : $ty:ty),* $
 macro_rules! tauri_async_cmd { ($v:vis $fn_name:ident ($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? => $body:expr) => { #[tauri::command] $v async fn $fn_name($($arg: $ty),*) $(-> $ret)? { $body } }; }
 macro_rules! rt_cmds {
     (blocking $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$rt:ident| $b:expr;)*) => { $(blocking_rt_cmd!($n($($a: $t),*) -> $r, |$rt| $b);)* };
-    (async $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$rt:ident| $b:expr;)*) => { $(tauri_rt_cmd!($n($($a: $t),*) -> $r, |$rt| $b);)* };
+    ($v:vis async $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$rt:ident| $b:expr;)*) => { $(tauri_rt_cmd!($v $n($($a: $t),*) -> $r, |$rt| $b);)* };
     (emit $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$app:ident, $rt:ident| $b:expr;)*) => { $(tauri_emit_cmd!($n($($a: $t),*) -> $r, |$app, $rt| $b);)* };
 }
 
@@ -1156,18 +1156,20 @@ impl CloakRuntime {
         if let Some(err) = lock_state(&self.bridge_journal)?.corruption_error() { return Err(AppError::Storage(err.into())); }
         let _tempo_lock = if cached.origin == BridgeAsset::TempoUsdce { Some(self.tempo_gate.lock().await) } else { None };
         let key = Zeroizing::new(lock_state(&self.credentials)?.wallet_private_key_for_kind(origin_kind).map(str::to_string).ok_or_else(|| missing_bridge_wallet(cached.origin))?);
+        let make_bridge_record = |origin_tx_hash: Option<String>, status: String, now: chrono::DateTime<Utc>| BridgeTransferRecord {
+            request_id: cached.quote.request_id.clone(), origin: cached.origin, destination: cached.destination,
+            amount_in_formatted: cached.quote.amount_in_formatted.clone(), amount_in_symbol: cached.quote.amount_in_symbol.clone(),
+            amount_out_formatted: cached.quote.amount_out_formatted.clone(), amount_out_symbol: cached.quote.amount_out_symbol.clone(),
+            recipient: cached.recipient.clone(), deposit_address: cached.quote.deposit_address.clone(), origin_tx_hash,
+            destination_tx_hash: None, status, created_at: now, updated_at: now,
+            gasless_permit: matches!(cached.quote.execution_kind, BridgeExecutionKind::BaseEip3009Permit),
+        };
         let execution = match self.ensure_sender_client().await?.execute_validated_bridge(profile, &cfg.spend_policy, cached.origin, cached.destination, &cached.recipient, &cached.quote, &key, amount_micros).await {
             Ok(ok) => { drop(key); ok }
             Err(err) => {
                 drop(key);
                 if matches!(err.code, "bridge_policy_blocked" | "invalid_request_error" | "sender_no_turn" | "sender_spawn_failed" | "sender_boot_failed" | "sender_sidecar_unavailable") { return Err(bridge_err(err)); }
-                let now = Utc::now();
-                let rec = BridgeTransferRecord {
-                    request_id: cached.quote.request_id, origin: cached.origin, destination: cached.destination, amount_in_formatted: cached.quote.amount_in_formatted,
-                    amount_in_symbol: cached.quote.amount_in_symbol, amount_out_formatted: cached.quote.amount_out_formatted, amount_out_symbol: cached.quote.amount_out_symbol,
-                    recipient: cached.recipient, deposit_address: cached.quote.deposit_address, origin_tx_hash: extract_tx_hash_hex(&err.detail).or_else(|| extract_tx_hash_hex(&err.message)),
-                    destination_tx_hash: None, status: "pending".into(), created_at: now, updated_at: now, gasless_permit: matches!(cached.quote.execution_kind, BridgeExecutionKind::BaseEip3009Permit),
-                };
+                let rec = make_bridge_record(extract_tx_hash_hex(&err.detail).or_else(|| extract_tx_hash_hex(&err.message)), "pending".into(), Utc::now());
                 if let Ok(mut j) = self.bridge_journal.lock() { let _ = j.record(rec.clone()); }
                 if let Ok(mut fees) = self.bridge_fee_cache.lock() { fees.insert(rec.request_id, cached.fee_usd); }
                 note_failure("bridge", &err);
@@ -1175,12 +1177,7 @@ impl CloakRuntime {
             }
         };
         let (now, (origin_tx_hash, status)) = (Utc::now(), match execution { ValidatedBridgeExecution::Deposit(r) => (Some(r.tx_hash), "pending".into()), ValidatedBridgeExecution::Permit(r) => (None, normalize_bridge_status(&r.status)) });
-        let record = BridgeTransferRecord {
-            request_id: cached.quote.request_id, origin: cached.origin, destination: cached.destination, amount_in_formatted: cached.quote.amount_in_formatted,
-            amount_in_symbol: cached.quote.amount_in_symbol, amount_out_formatted: cached.quote.amount_out_formatted, amount_out_symbol: cached.quote.amount_out_symbol,
-            recipient: cached.recipient, deposit_address: cached.quote.deposit_address, origin_tx_hash, destination_tx_hash: None, status,
-            created_at: now, updated_at: now, gasless_permit: matches!(cached.quote.execution_kind, BridgeExecutionKind::BaseEip3009Permit),
-        };
+        let record = make_bridge_record(origin_tx_hash, status, now);
         lock_state(&self.bridge_journal)?.record(record.clone()).map_err(|_| AppError::Storage("The bridge was sent, but Cloak couldn't save it in your history. Check free space.".into()))?;
         if let Ok(mut fees) = self.bridge_fee_cache.lock() { fees.insert(record.request_id.clone(), cached.fee_usd.clone()); }
         let dto = BridgeTransferRecordDto::from_core(&record, Some(cached.fee_usd));
@@ -1413,7 +1410,7 @@ tauri_emit_cmd!(acknowledge_corrupt_config() -> AppStateSnapshot, |_app, rt| rt.
 #[tauri::command] fn quit_app(app: AppHandle) { shutdown_app_resources(&app, true); app.exit(0); }
 
 #[tauri::command]
-async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, shielded_wallet: State<'_, Arc<shielded_wallet::ShieldedWalletManager>>) -> Result<AppStateSnapshot, AppError> {
+async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev_tor = runtime.door_state.config().firewall_snapshot.token_tor;
     let updated = runtime.door_state.update_config(|c| { c.set_security_profile(profile); enforce_core_profile_invariants(c); });
     if !updated.security_profile().allows_near() { runtime.trust_state.clear_checks(); }
@@ -1427,28 +1424,25 @@ async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime:
         let rt = Arc::clone(&runtime);
         let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_tor_daemon_internal(); let _ = rt.stop_zkapi_vm_internal(); }).await;
         runtime.invalidate_sender_client().await;
-        shielded_wallet.stop_session().await;
-        if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
+        stop_all_wallet_sessions(&app).await;
         runtime.door_nudge.notify_one();
         let snap = emit_snapshot(&app, &runtime);
         let _ = app.emit(EVENT_TOR_CHANGED, ());
         return Ok(snap);
     }
     if updated.firewall_snapshot.token_tor != prev_tor { runtime.invalidate_sender_client().await; }
-    shielded_wallet.stop_session().await;
-    if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
+    stop_all_wallet_sessions(&app).await;
     Ok(emit_snapshot(&app, &runtime))
 }
 #[tauri::command]
-async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, shielded_wallet: State<'_, Arc<shielded_wallet::ShieldedWalletManager>>) -> Result<AppStateSnapshot, AppError> {
+async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev = runtime.door_state.config();
     let updated = runtime.door_state.update_config(|c| { c.apply_firewall_preset(preset); enforce_core_profile_invariants(c); });
     runtime.save_config_and_sync(&updated)?;
     let tor_changed = updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor;
     if tor_changed { runtime.invalidate_sender_client().await; }
     if updated.security_profile() != prev.security_profile() || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
-        shielded_wallet.stop_session().await;
-        if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
+        stop_all_wallet_sessions(&app).await;
         runtime.trust_state.clear_checks();
     }
     let snap = emit_snapshot(&app, &runtime);
@@ -1456,7 +1450,7 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
     Ok(snap)
 }
 #[tauri::command]
-async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, shielded_wallet: State<'_, Arc<shielded_wallet::ShieldedWalletManager>>) -> Result<AppStateSnapshot, AppError> {
+async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev = runtime.door_state.config();
     let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (prev.firewall_snapshot.token_tor, patch.token_tor.is_some(), prev.security_profile(), patch.neural_pii);
     for (blocked, msg) in [
@@ -1473,10 +1467,7 @@ async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime:
         _ => {}
     }
     if updated.firewall_snapshot.token_tor != prev_tor { runtime.invalidate_sender_client().await; }
-    if tor_patch_sent || updated.firewall_snapshot.token_tor != prev_tor {
-        shielded_wallet.stop_session().await;
-        if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
-    }
+    if tor_patch_sent || updated.firewall_snapshot.token_tor != prev_tor { stop_all_wallet_sessions(&app).await; }
     Ok(emit_snapshot(&app, &runtime))
 }
 
@@ -2688,9 +2679,7 @@ async fn export_cloakvault(passphrase: String, destination_path: String, app: Ap
     funds::ensure_wallet_terms(&runtime.door_state.config())?;
     let p = destination_path.trim().to_string();
     if p.is_empty() { return Err(AppError::InvalidInput("Choose where to save the backup.".into())); }
-    if !funds::confirm_owner_for(&app, "Confirm it's you to export your Cloak wallet backup.").await? {
-        return Err(AppError::Vault("Backup cancelled — owner confirmation was not completed.".into()));
-    }
+    funds::require_owner(&app, "Confirm it's you to export your Cloak wallet backup.", "Backup cancelled — owner confirmation was not completed.").await?;
     let rt = Arc::clone(&runtime);
     tokio::task::spawn_blocking(move || lock_state(&rt.credentials)?.export_cloakvault(&passphrase, Path::new(&p)).map_err(|e| AppError::Vault(e.to_string()))).await?
 }
@@ -3251,53 +3240,17 @@ fn is_owner_auth_unavailable_error(msg: &str) -> bool {
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", content = "params", rename_all = "snake_case", rename_all_fields = "camelCase")]
-enum TaskmarketCmd {
+enum TaskmarketHostCmd {
     Snapshot(serde::de::IgnoredAny), UpdateConfig(cloak_core::TaskmarketConfigPatch), UpdateGrant(cloak_core::DeviceGrantPatch),
-    PinWithdrawal { chain_id: u64, address: String }, CreateWallet(serde::de::IgnoredAny), ImportWallet { private_key_hex: String },
-    VerifyWithdrawal { chain_id: u64, server_reported: Option<String>, caller_auth: Option<cloak_core::CallerAuth> },
-    BrowseTasks { #[serde(default)] filter: cloak_core::TaskFilter, caller_auth: Option<cloak_core::CallerAuth> },
-    GetTask { task_id: String, caller_auth: Option<cloak_core::CallerAuth> },
-    GetTaskLink { link: String, caller_auth: Option<cloak_core::CallerAuth> },
-    HighlightedTasks { caller_auth: Option<cloak_core::CallerAuth> },
-    ListSubmissions { task_id: String, caller_auth: Option<cloak_core::CallerAuth> },
-    GetSubmissionManifest { task_id: String, submission_id: String, caller_auth: Option<cloak_core::CallerAuth> },
-    WalletBalance { chain_id: Option<u64>, wallet_address: Option<String>, rpc_url: Option<String> },
-    CreateIsolatedWorkspace { task: Option<cloak_core::RichTaskDetail>, raw_task: Option<Value>, task_id: Option<String>, caller_auth: Option<cloak_core::CallerAuth> },
-    RecommendModel { task: Option<cloak_core::RichTaskDetail>, raw_task: Option<Value>, host_ram_gib: Option<u64>, installed_models: Option<Vec<String>> },
-    RecordOutcome(cloak_core::RecordOutcomeRequest), MatchPlaybook { category: String, #[serde(default)] tags: Vec<String>, limit: Option<usize> },
-    ExportLoraJsonl { output_path: Option<PathBuf> }, PrepareOp(cloak_core::PrepareOpRequest),
     ApproveOp { op_id: Uuid, artifact_id: Option<String>, #[serde(default)] biometric_verified: bool },
-    ExecuteOp { op_id: Uuid, private_key_hex: Option<String>, caller_auth: Option<cloak_core::CallerAuth> },
-    RetryOp { op_id: Uuid, caller_auth: Option<cloak_core::CallerAuth> },
-    CancelOp { op_id: Uuid }, LegalStatus(serde::de::IgnoredAny), LegalDocuments(serde::de::IgnoredAny), LegalChallenge(serde::de::IgnoredAny),
-    LegalAccept { #[serde(default)] confirmed_by_human: bool },
-    CloakBaseWallets(serde::de::IgnoredAny),
-    ReuseCloakWallet { kind: String },
+    CloakBaseWallets(serde::de::IgnoredAny), ReuseCloakWallet { kind: String },
     BaseTransferTor { source_kind: Option<String>, gas_sponsor_kind: Option<String>, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String },
     RelayBasePermitTor { source_kind: Option<String>, to: String, destination_asset: Option<String>, amount_micro_usd: u64 },
     WireAgentMcp { tool_id: String },
     BuildHarnessLaunchPlan { tool_id: String, tool_name: Option<String>, tool_path: Option<String>, workspace_path: PathBuf, prompt_seed: String, task_id: String, custom_template: Option<String> },
-    ActionQueue { limit: Option<u32>, cursor: Option<String>, caller_auth: Option<cloak_core::CallerAuth> },
     AckNotifications { #[serde(default)] ids: Vec<String> },
-    TermsBounds { chain_id: Option<u64> },
     ResetCorruptSpendLedger { #[serde(default)] carry_forward_spent_today_micro_usd: u64 },
-    StageAndCheckArtifact { task_id: String, source_path: PathBuf, file_name: String, mime_type: String, role: Option<String>, #[serde(default)] checks: Vec<cloak_core::TaskCheckSpec>, scrub_metadata: Option<bool> },
-    RegisterMarginBudget { task_id: String, reward_micro_usd: u64, margin_cap_bps: Option<u16>, harness_id: Option<String> },
     RunLocalDisclosureReview { base_url: Option<String>, model_id: Option<String>, draft_text: String, user_rule: Option<String> },
-    AbstractTask(cloak_core::CleanRoomAbstractInput),
-    DeabstractSubmission(cloak_core::CleanRoomDeabstractInput),
-    ApplyReintegration { session_id: String, approved_manifest_sha256: String },
-    RegisterHoldoutSuite { draft_id: Option<String>, task_id: Option<String>, pass_threshold_pct: Option<u8>, checks: Vec<cloak_core::HoldoutCheckItem> },
-    DraftTaskRequest(cloak_core::DraftTaskRequestInput),
-    PrepareCreateTaskFromDraft { draft_id: String, fee_ceiling_micro_usd: Option<u64> },
-    InspectSubmissionQuarantined { task_id: String, submission_id: String, #[serde(default)] checks: Vec<cloak_core::TaskCheckSpec>, caller_auth: Option<cloak_core::CallerAuth> },
-    PrepareLoraFlywheel { category: String, base_model_id: Option<String>, model_weight_bytes: Option<u64>, resident_chat_bytes: Option<u64> },
-    PromoteSpecialistAdapter(cloak_core::PromoteAdapterRequest),
-    RollbackSpecialistAdapter { category: String },
-    RecordDeadEnd(cloak_core::RecordDeadEndInput),
-    SearchPlaybooks { scope: Option<String>, query: Option<String>, #[serde(default)] tags: Vec<String>, limit: Option<usize> },
-    DismissScoutAlert { alert_id: String },
-    EvaluateComputeArbitration(cloak_core::ComputeArbiterInput),
     PollEvents { #[serde(default)] tracked_task_ids: Vec<String>, caller_auth: Option<cloak_core::CallerAuth> },
 }
 
@@ -3316,71 +3269,29 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         c.config.security_profile = profile; c.config.tor_socks_port = effective_port; c.config.tor_socks_unix_path = tor_unix.clone();
         let _ = c.save_config();
     }
-    let cmd: TaskmarketCmd = serde_json::from_value(json!({ "action": action, "params": if params.is_null() { json!({}) } else { params } }))
+    if cloak_core::taskmarket::is_shared_taskmarket_action(action) {
+        let corpus = matches!(action, "stage_and_check_artifact" | "abstract_task" | "draft_task_request")
+            .then(|| build_taskmarket_local_corpus(rt, &cfg))
+            .unwrap_or_default();
+        let ctx = cloak_core::taskmarket::TaskmarketDispatchCtx {
+            include_raw_in_highlighted: false, require_export_output_path: false,
+            default_spend_policy: Some(&cfg.spend_policy), default_caller_label: Some("desktop-owner"),
+            fallback_private_corpus: &corpus,
+        };
+        if let Some(val) = cloak_core::taskmarket::dispatch_taskmarket_action(&mut c, &rt.data_dir, action, params, &ctx).await
+            .map_err(|e| match e { cloak_core::taskmarket::TaskmarketDispatchError::InvalidParams(m) => AppError::InvalidInput(m), cloak_core::taskmarket::TaskmarketDispatchError::Core(e) => AppError::from(e) })?
+        {
+            return Ok(val);
+        }
+        return Err(AppError::InvalidInput(format!("unsupported taskmarket action ({action})")));
+    }
+    let cmd: TaskmarketHostCmd = serde_json::from_value(json!({ "action": action, "params": if params.is_null() { json!({}) } else { params } }))
         .map_err(|e| AppError::InvalidInput(format!("invalid taskmarket action/params ({action}): {e}")))?;
     match cmd {
-        TaskmarketCmd::Snapshot(_) => taskmarket_snapshot_json(&c),
-        TaskmarketCmd::UpdateConfig(mut p) => { p.security_profile = Some(profile); if p.tor_socks_port.is_none() { p.tor_socks_port = Some(effective_port); } p.tor_socks_unix_path = Some(tor_unix); c.update_config(p)?; taskmarket_snapshot_json(&c) }
-        TaskmarketCmd::UpdateGrant(p) => { c.update_grant(p)?; taskmarket_snapshot_json(&c) }
-        TaskmarketCmd::PinWithdrawal { chain_id, address } => tm_val(c.pin_withdrawal(chain_id, address)?),
-        TaskmarketCmd::CreateWallet(_) => tm_val(c.create_dedicated_wallet()?),
-        TaskmarketCmd::ImportWallet { private_key_hex } => tm_val(c.import_dedicated_wallet(private_key_hex)?),
-        TaskmarketCmd::VerifyWithdrawal { chain_id, server_reported, caller_auth } => {
-            let res = match server_reported {
-                Some(a) => c.verify_withdrawal(chain_id, Some(a.as_str())),
-                None => { let adp = c.build_adapter(0)?; c.verify_withdrawal_from_server(chain_id, adp.as_ref(), caller_auth.as_ref()).await }
-            };
-            Ok(match res { Ok(pinned) => json!({ "verified": true, "pinnedAddress": pinned }), Err(e) => json!({ "verified": false, "reason": e.to_string() }) })
-        }
-        TaskmarketCmd::BrowseTasks { mut filter, caller_auth } => {
-            if filter.chain_id.is_none() { filter.chain_id = Some(c.config.chain_id); }
-            let eff = c.resolve_read_auth(caller_auth.as_ref());
-            let raw = c.build_adapter(0)?.list_tasks(&filter, eff.as_ref()).await?;
-            Ok(json!({ "raw": raw, "tasks": cloak_core::parse_rich_task_list(&raw, Utc::now()) }))
-        }
-        TaskmarketCmd::GetTask { task_id, caller_auth } => {
-            let eff = c.resolve_read_auth(caller_auth.as_ref());
-            tm_val(cloak_core::parse_rich_task_detail(&c.build_adapter(0)?.get_task(&task_id, eff.as_ref()).await?, Utc::now()))
-        }
-        TaskmarketCmd::GetTaskLink { link, caller_auth } => {
-            let raw = c.get_task_by_link(&link, caller_auth.as_ref()).await?;
-            tm_val(cloak_core::parse_rich_task_detail(&raw, Utc::now()))
-        }
-        TaskmarketCmd::HighlightedTasks { caller_auth } => {
-            let mut tasks = Vec::new();
-            for link in cloak_core::taskmarket::HIGHLIGHTED_TASK_LINKS {
-                let raw = c.get_task_by_link(link, caller_auth.as_ref()).await?;
-                tasks.push(cloak_core::parse_rich_task_detail(&raw, Utc::now()).summary);
-            }
-            Ok(json!({ "tasks": tasks }))
-        }
-        TaskmarketCmd::ListSubmissions { task_id, caller_auth } => Ok(c.list_submissions_and_verify(&task_id, caller_auth.as_ref()).await?),
-        TaskmarketCmd::GetSubmissionManifest { task_id, submission_id, caller_auth } => Ok(c.inspect_submission_manifest(&task_id, &submission_id, caller_auth.as_ref()).await?),
-        TaskmarketCmd::WalletBalance { chain_id, wallet_address, rpc_url } => {
-            let addr = wallet_address.or_else(|| c.config.wallet.wallet_address.clone()).ok_or_else(|| AppError::InvalidInput("walletAddress is required".into()))?;
-            tm_val(cloak_core::fetch_wallet_balance_with_unix(chain_id.unwrap_or(c.config.chain_id), &addr, c.config.security_profile, c.config.tor_socks_port, c.config.tor_socks_unix_path.as_deref(), c.config.require_tor, rpc_url.as_deref()).await?)
-        }
-        TaskmarketCmd::CreateIsolatedWorkspace { task, raw_task, task_id, caller_auth } => {
-            let eff = c.resolve_read_auth(caller_auth.as_ref());
-            let detail = if let Some(t) = task { t } else if let Some(r) = raw_task { cloak_core::parse_rich_task_detail(&r, Utc::now()) }
-                else if let Some(tid) = task_id { cloak_core::parse_rich_task_detail(&c.build_adapter(0)?.get_task(&tid, eff.as_ref()).await?, Utc::now()) }
-                else { return Err(AppError::InvalidInput("provide task, rawTask, or taskId".into())); };
-            tm_val(c.create_isolated_workspace(&detail)?)
-        }
-        TaskmarketCmd::RecommendModel { task, raw_task, host_ram_gib, installed_models } => {
-            let detail = match (task, raw_task) { (Some(t), _) => t, (None, Some(r)) => cloak_core::parse_rich_task_detail(&r, Utc::now()), _ => return Err(AppError::InvalidInput("provide task or rawTask".into())) };
-            let inst = installed_models.unwrap_or_else(|| scan_installed_models(&default_models_dir(&rt.data_dir), None).unwrap_or_default().into_iter().filter(|m| m.installed).map(|m| m.spec.id).collect());
-            let pin_store = cloak_core::PinnedArtifactStore::open(&rt.data_dir);
-            tm_val(cloak_core::recommend_model_for_task_with_flywheel(&detail, host_ram_gib.or_else(detect_system_memory_gib).unwrap_or(16), &inst, &pin_store, &rt.data_dir.join("taskmarket")))
-        }
-        TaskmarketCmd::RecordOutcome(req) => Ok(json!({ "entry": c.record_task_outcome(req)?, "leaderboard": c.model_leaderboard(), "playbookCount": c.playbook.len() })),
-        TaskmarketCmd::MatchPlaybook { category, tags, limit } => Ok(json!({ "matches": c.match_playbook_examples(&category, &tags, limit.unwrap_or(5)), "leaderboard": c.model_leaderboard() })),
-        TaskmarketCmd::ExportLoraJsonl { output_path } => {
-            let out = output_path.unwrap_or_else(|| rt.data_dir.join("taskmarket").join("lora-training.jsonl"));
-            Ok(json!({ "outputPath": out, "exportedCount": c.export_lora_training_jsonl(&out)? }))
-        }
-        TaskmarketCmd::PrepareOp(req) => tm_val(c.prepare_op(req)?),
-        TaskmarketCmd::ApproveOp { op_id, artifact_id, biometric_verified } => {
+        TaskmarketHostCmd::Snapshot(_) => taskmarket_snapshot_json(&c),
+        TaskmarketHostCmd::UpdateConfig(mut p) => { p.security_profile = Some(profile); if p.tor_socks_port.is_none() { p.tor_socks_port = Some(effective_port); } p.tor_socks_unix_path = Some(tor_unix); c.update_config(p)?; taskmarket_snapshot_json(&c) }
+        TaskmarketHostCmd::UpdateGrant(p) => { c.update_grant(p)?; taskmarket_snapshot_json(&c) }
+        TaskmarketHostCmd::ApproveOp { op_id, artifact_id, biometric_verified } => {
             let needs_os_auth = app.is_some()
                 && c.config.require_biometric_on_financial_ops
                 && c.journal.get(op_id).is_some_and(|op| op.kind.is_financial());
@@ -3400,24 +3311,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             };
             tm_val(c.approve_op_with_biometric(op_id, artifact_id.as_deref(), verified)?)
         }
-        TaskmarketCmd::ExecuteOp { op_id, private_key_hex, caller_auth } => {
-            let signer = match private_key_hex.filter(|k| !k.trim().is_empty()) {
-                Some(raw) => cloak_core::EvmSecp256k1Signer::from_private_key_hex(Zeroizing::new(raw).to_string())?,
-                None => c.load_vault_signer()?.ok_or_else(|| AppError::InvalidInput("No Taskmarket wallet configured in vault; create or import one first.".into()))?,
-            };
-            let adp = c.build_adapter(c.journal.get(op_id).map_or(0, |o| o.approved_max_micro_usd))?;
-            tm_val(c.execute_op(op_id, adp.as_ref(), &signer, caller_auth.as_ref(), &cfg.spend_policy).await?)
-        }
-        TaskmarketCmd::RetryOp { op_id, caller_auth } => {
-            let adp = c.build_adapter(c.journal.get(op_id).map_or(0, |o| o.approved_max_micro_usd))?;
-            tm_val(c.resume_operation(op_id, adp.as_ref(), caller_auth.as_ref()).await?)
-        }
-        TaskmarketCmd::CancelOp { op_id } => tm_val(c.cancel_op(op_id)?),
-        TaskmarketCmd::LegalStatus(_) => { let adp = c.build_adapter(0)?; tm_val(c.get_legal_status(adp.as_ref()).await?) }
-        TaskmarketCmd::LegalDocuments(_) => tm_val(c.get_combined_legal_document_or_cache().await?),
-        TaskmarketCmd::LegalChallenge(_) => { let adp = c.build_adapter(0)?; tm_val(c.request_legal_challenge(adp.as_ref()).await?) }
-        TaskmarketCmd::LegalAccept { confirmed_by_human } => { let adp = c.build_adapter(0)?; tm_val(c.accept_legal_bundle(adp.as_ref(), confirmed_by_human).await?) }
-        TaskmarketCmd::CloakBaseWallets(_) => {
+        TaskmarketHostCmd::CloakBaseWallets(_) => {
             let mut items = Vec::new();
             let tor_ready = profile != SecurityProfile::LocalOnly && (effective_port.is_some() || tor_unix.as_deref().is_some_and(|s| !s.is_empty()));
             let mut candidates: Vec<(&str, &str, &str, String)> = Vec::new();
@@ -3434,39 +3328,24 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             }
             Ok(json!({ "wallets": items, "torReady": tor_ready }))
         }
-        TaskmarketCmd::ReuseCloakWallet { kind } => {
-            let wk = match kind.trim().to_ascii_lowercase().as_str() {
-                "venice" => WalletKind::Venice, "surplus" => WalletKind::Surplus, "opengradient" => WalletKind::OpenGradient,
-                other => return Err(AppError::InvalidInput(format!("unsupported Cloak wallet kind '{other}'"))),
-            };
-            let pk = Zeroizing::new(lock_state(&rt.credentials)?.wallet_private_key_for_kind(wk).map(str::to_string).ok_or_else(|| AppError::NotFound(format!("No {} found in vault.", wk.title())))?);
+        TaskmarketHostCmd::ReuseCloakWallet { kind } => {
+            let pk = load_cloud_wallet_key(rt, &kind, "unsupported Cloak wallet kind")?;
             tm_val(c.import_dedicated_wallet(pk.to_string())?)
         }
-        TaskmarketCmd::BaseTransferTor { source_kind, gas_sponsor_kind, chain_id, to, asset, amount_atomic } => {
-            if let Some(app_ref) = app && !crate::funds::confirm_owner_for(app_ref, &format!("Send Base {asset} over Tor to Private Wallet ({to})")).await? { return Err(AppError::Vault("Owner authentication cancelled.".into())); }
-            let load_signer = |kind: &str| -> Result<cloak_core::EvmSecp256k1Signer, AppError> {
-                match kind.trim().to_ascii_lowercase().as_str() {
-                    "taskmarket" | "" => Ok(c.load_vault_signer()?.ok_or_else(|| AppError::NotFound("No Taskmarket wallet sealed in vault.".into()))?),
-                    k => { let wk = match k { "venice" => WalletKind::Venice, "surplus" => WalletKind::Surplus, "opengradient" => WalletKind::OpenGradient, _ => return Err(AppError::InvalidInput(format!("unsupported sourceKind '{k}'"))) }; let pk = Zeroizing::new(lock_state(&rt.credentials)?.wallet_private_key_for_kind(wk).map(str::to_string).ok_or_else(|| AppError::NotFound(format!("No {} found in vault.", wk.title())))?); Ok(cloak_core::EvmSecp256k1Signer::from_private_key_hex(pk.to_string())?) }
-                }
-            };
+        TaskmarketHostCmd::BaseTransferTor { source_kind, gas_sponsor_kind, chain_id, to, asset, amount_atomic } => {
+            if let Some(app_ref) = app { funds::require_owner(app_ref, &format!("Send Base {asset} over Tor to Private Wallet ({to})"), "Owner authentication cancelled.").await?; }
             if gas_sponsor_kind.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                 return Err(AppError::InvalidInput("Cross-wallet gas sponsorship is disabled to prevent linking Work, Cloud, and Private Funds addresses on-chain. Use the gasless Tor permit bridge or fund this wallet directly.".into()));
             }
-            let signer = load_signer(source_kind.as_deref().unwrap_or("taskmarket"))?;
+            let signer = load_taskmarket_or_cloud_signer(rt, &c, source_kind.as_deref())?;
             tm_val(cloak_core::send_base_transfer_over_tor_sponsored(&signer, None, chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID), &to, &asset, &amount_atomic, profile, effective_port, tor_unix.as_deref(), None).await?)
         }
-        TaskmarketCmd::RelayBasePermitTor { source_kind, to, destination_asset, amount_micro_usd } => {
-            if let Some(app_ref) = app && !crate::funds::confirm_owner_for(app_ref, &format!("Bridge Base USDC gaslessly over Tor to Private Wallet ({to})")).await? { return Err(AppError::Vault("Owner authentication cancelled.".into())); }
-            let src = source_kind.as_deref().unwrap_or("taskmarket").trim().to_ascii_lowercase();
-            let signer = if src == "taskmarket" || src.is_empty() { c.load_vault_signer()?.ok_or_else(|| AppError::NotFound("No Taskmarket wallet sealed in vault.".into()))? } else {
-                let wk = match src.as_str() { "venice" => WalletKind::Venice, "surplus" => WalletKind::Surplus, "opengradient" => WalletKind::OpenGradient, _ => return Err(AppError::InvalidInput(format!("unsupported sourceKind '{src}'"))) };
-                let pk = Zeroizing::new(lock_state(&rt.credentials)?.wallet_private_key_for_kind(wk).map(str::to_string).ok_or_else(|| AppError::NotFound(format!("No {} found in vault.", wk.title())))?);
-                cloak_core::EvmSecp256k1Signer::from_private_key_hex(pk.to_string())?
-            };
+        TaskmarketHostCmd::RelayBasePermitTor { source_kind, to, destination_asset, amount_micro_usd } => {
+            if let Some(app_ref) = app { funds::require_owner(app_ref, &format!("Bridge Base USDC gaslessly over Tor to Private Wallet ({to})"), "Owner authentication cancelled.").await?; }
+            let signer = load_taskmarket_or_cloud_signer(rt, &c, source_kind.as_deref())?;
             tm_val(cloak_core::relay_base_usdc_permit_over_tor(&signer, &to, destination_asset.as_deref().unwrap_or("ETH"), amount_micro_usd, profile, effective_port, tor_unix.as_deref(), None).await?)
         }
-        TaskmarketCmd::WireAgentMcp { tool_id } => {
+        TaskmarketHostCmd::WireAgentMcp { tool_id } => {
             let tid = tool_id.trim(); let mcp_url = format!("http://127.0.0.1:{}/v1/context/mcp", rt.door_port());
             let spec_name = LocalToolDetector::spec_by_id(tid).map(|s| s.name).unwrap_or(tid);
             let existing_key = if tid == "hermes" { cloak_core::wired_hermes_api_key(&rt.home_dir) } else { AgentAutoWirer::wired_api_key(tid, &rt.home_dir) };
@@ -3485,68 +3364,21 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             };
             Ok(json!({ "toolId": out.tool_id, "toolName": out.tool_name, "configPath": out.config_path, "summary": out.summary, "mcpUrl": mcp_url }))
         }
-        TaskmarketCmd::BuildHarnessLaunchPlan { tool_id, tool_name, tool_path, workspace_path, prompt_seed, task_id, custom_template } => {
+        TaskmarketHostCmd::BuildHarnessLaunchPlan { tool_id, tool_name, tool_path, workspace_path, prompt_seed, task_id, custom_template } => {
             let spec_name = tool_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| LocalToolDetector::spec_by_id(&tool_id).map(|s| s.name.to_string()).unwrap_or_else(|| tool_id.clone()));
             let tool = DetectedCodingTool { id: tool_id, name: spec_name, path: tool_path.unwrap_or_default(), wired: false, wsl: false };
             tm_val(cloak_core::build_harness_launch_plan(&tool, &workspace_path, &prompt_seed, &task_id, rt.door_port(), custom_template.as_deref()))
         }
-        TaskmarketCmd::ActionQueue { limit, cursor, caller_auth } => { let adp = c.build_adapter(0)?; Ok(c.get_action_queue(adp.as_ref(), limit.unwrap_or(20), cursor.as_deref(), caller_auth.as_ref()).await?) }
-        TaskmarketCmd::AckNotifications { ids } => Ok(json!({ "cleared": c.acknowledge_notifications(&ids)?, "snapshot": taskmarket_snapshot_json(&c)? })),
-        TaskmarketCmd::TermsBounds { chain_id } => Ok(c.build_adapter(0)?.terms_bounds(chain_id.or(Some(c.config.chain_id))).await?),
-        TaskmarketCmd::ResetCorruptSpendLedger { carry_forward_spent_today_micro_usd } => { c.acknowledge_and_reset_corrupt_spend_ledger(carry_forward_spent_today_micro_usd)?; taskmarket_snapshot_json(&c) }
-        TaskmarketCmd::StageAndCheckArtifact { task_id, source_path, file_name, mime_type, role, checks, scrub_metadata } => {
-            let corpus = build_taskmarket_local_corpus(rt, &cfg);
-            tm_val(c.stage_artifact_with_options(&task_id, &source_path, &file_name, &mime_type, role.as_deref().unwrap_or("final"), &checks, scrub_metadata.unwrap_or(true), &corpus)?)
-        }
-        TaskmarketCmd::RegisterMarginBudget { task_id, reward_micro_usd, margin_cap_bps, harness_id } => {
-            tm_val(cloak_core::register_task_margin_budget(&rt.data_dir, &task_id, reward_micro_usd, margin_cap_bps.unwrap_or(c.config.worker_margin_cap_bps), harness_id.as_deref())?)
-        }
-        TaskmarketCmd::RunLocalDisclosureReview { base_url, model_id, draft_text, user_rule } => {
+        TaskmarketHostCmd::AckNotifications { ids } => Ok(json!({ "cleared": c.acknowledge_notifications(&ids)?, "snapshot": taskmarket_snapshot_json(&c)? })),
+        TaskmarketHostCmd::ResetCorruptSpendLedger { carry_forward_spent_today_micro_usd } => { c.acknowledge_and_reset_corrupt_spend_ledger(carry_forward_spent_today_micro_usd)?; taskmarket_snapshot_json(&c) }
+        TaskmarketHostCmd::RunLocalDisclosureReview { base_url, model_id, draft_text, user_rule } => {
             let llama = rt.managed_llama.status();
             let eff_url = base_url.filter(|s| !s.trim().is_empty()).or(llama.base_url).or_else(|| cfg.local_server_url.clone()).ok_or_else(|| AppError::Runtime("No local model server is running on 127.0.0.1. Start a local model first to run $0 local disclosure review.".into()))?;
             let eff_model = model_id.filter(|s| !s.trim().is_empty()).or(llama.model_id).or_else(|| (!cfg.default_model.trim().is_empty()).then(|| cfg.default_model.clone())).unwrap_or_else(|| "local-model".into());
             let eff_rule = user_rule.filter(|s| !s.trim().is_empty()).or_else(|| c.config.disclosure_review_rule.clone()).ok_or_else(|| AppError::InvalidInput("Set a plain-English Disclosure Review Rule in Wallet & Settings first.".into()))?;
             tm_val(cloak_core::run_local_disclosure_review(&eff_url, &eff_model, &draft_text, &eff_rule).await?)
         }
-        TaskmarketCmd::AbstractTask(input) => {
-            let corpus = build_taskmarket_local_corpus(rt, &cfg);
-            tm_val(c.compile_clean_room(input, &rt.data_dir, &corpus)?)
-        }
-        TaskmarketCmd::DeabstractSubmission(input) => tm_val(c.deabstract_submission(input, false)?),
-        TaskmarketCmd::ApplyReintegration { session_id, approved_manifest_sha256 } => {
-            tm_val(c.apply_clean_room_reintegration(&session_id, &approved_manifest_sha256)?)
-        }
-        TaskmarketCmd::RegisterHoldoutSuite { draft_id, task_id, pass_threshold_pct, checks } => {
-            tm_val(c.register_holdout_suite(draft_id, task_id, pass_threshold_pct.unwrap_or(100), checks)?)
-        }
-        TaskmarketCmd::DraftTaskRequest(input) => {
-            let corpus = build_taskmarket_local_corpus(rt, &cfg);
-            tm_val(c.draft_task_request(input, None, false, &rt.data_dir, &corpus)?)
-        }
-        TaskmarketCmd::PrepareCreateTaskFromDraft { draft_id, fee_ceiling_micro_usd } => {
-            tm_val(c.prepare_create_task_from_draft(&draft_id, fee_ceiling_micro_usd.unwrap_or(10_000), None)?)
-        }
-        TaskmarketCmd::InspectSubmissionQuarantined { task_id, submission_id, checks, caller_auth } => {
-            tm_val(c.inspect_submission_quarantined(&task_id, &submission_id, &checks, None, caller_auth.as_ref()).await?)
-        }
-        TaskmarketCmd::PrepareLoraFlywheel { category, base_model_id, model_weight_bytes, resident_chat_bytes } => {
-            let ram = detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824);
-            tm_val(c.prepare_lora_flywheel(&rt.data_dir, &category, base_model_id.as_deref(), model_weight_bytes.unwrap_or(4 * 1_073_741_824), ram, resident_chat_bytes.unwrap_or(0))?)
-        }
-        TaskmarketCmd::PromoteSpecialistAdapter(req) => {
-            let (decision, adapter) = c.promote_specialist_adapter(req)?;
-            Ok(json!({ "decision": decision, "promotedAdapter": adapter }))
-        }
-        TaskmarketCmd::RollbackSpecialistAdapter { category } => {
-            Ok(json!({ "rolledBack": c.rollback_specialist_adapter(&category)? }))
-        }
-        TaskmarketCmd::RecordDeadEnd(input) => tm_val(c.record_dead_end(input, Some("desktop-owner"))?),
-        TaskmarketCmd::SearchPlaybooks { scope, query, tags, limit } => {
-            tm_val(c.search_playbooks_and_dead_ends(scope.as_deref(), query.as_deref(), &tags, limit.unwrap_or(8)))
-        }
-        TaskmarketCmd::DismissScoutAlert { alert_id } => Ok(json!({ "dismissed": c.dismiss_scout_alert(&alert_id)? })),
-        TaskmarketCmd::EvaluateComputeArbitration(input) => tm_val(cloak_core::evaluate_compute_arbitration(&input)),
-        TaskmarketCmd::PollEvents { tracked_task_ids, caller_auth } => {
+        TaskmarketHostCmd::PollEvents { tracked_task_ids, caller_auth } => {
             let adp = c.build_adapter(0)?;
             Ok(json!({ "added": c.poll_events(adp.as_ref(), &tracked_task_ids, caller_auth.as_ref()).await?, "snapshot": taskmarket_snapshot_json(&c)? }))
         }
@@ -3743,12 +3575,33 @@ tauri_emit_cmd!(resolve_tripwire_decision(prompt_id: String, decision: TripwireD
     Ok(())
 });
 
+pub(crate) async fn stop_all_wallet_sessions(app: &AppHandle) {
+    if let Some(w) = app.try_state::<Arc<shielded_wallet::ShieldedWalletManager>>() { w.stop_session().await; }
+    if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
+}
+pub(crate) fn stop_all_wallet_sessions_blocking(app: &AppHandle) {
+    if let Some(w) = app.try_state::<Arc<shielded_wallet::ShieldedWalletManager>>() { w.stop_session_blocking(); }
+    if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session_blocking(); }
+}
+fn load_cloud_wallet_key(rt: &CloakRuntime, raw_kind: &str, err_prefix: &str) -> Result<Zeroizing<String>, AppError> {
+    let wk = match raw_kind.trim().to_ascii_lowercase().as_str() {
+        "venice" => WalletKind::Venice, "surplus" => WalletKind::Surplus, "opengradient" => WalletKind::OpenGradient,
+        other => return Err(AppError::InvalidInput(format!("{err_prefix} '{other}'"))),
+    };
+    Ok(Zeroizing::new(lock_state(&rt.credentials)?.wallet_private_key_for_kind(wk).map(str::to_string).ok_or_else(|| AppError::NotFound(format!("No {} found in vault.", wk.title())))?))
+}
+fn load_taskmarket_or_cloud_signer(rt: &CloakRuntime, c: &cloak_core::TaskmarketController, source_kind: Option<&str>) -> Result<cloak_core::EvmSecp256k1Signer, AppError> {
+    match source_kind.unwrap_or("taskmarket").trim().to_ascii_lowercase().as_str() {
+        "taskmarket" | "" => c.load_vault_signer()?.ok_or_else(|| AppError::NotFound("No Taskmarket wallet sealed in vault.".into())),
+        other => Ok(cloak_core::EvmSecp256k1Signer::from_private_key_hex(load_cloud_wallet_key(rt, other, "unsupported sourceKind")?.to_string())?),
+    }
+}
+
 #[tauri::command]
 async fn prepare_for_update(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), AppError> {
     app.state::<websites::ActiveImport>().cancel_all();
     if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
-    if let Some(w) = app.try_state::<Arc<shielded_wallet::ShieldedWalletManager>>() { w.stop_session().await; }
-    if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session().await; }
+    stop_all_wallet_sessions(&app).await;
     runtime.invalidate_sender_client().await;
     let rt = Arc::clone(&runtime);
     let _ = tokio::task::spawn_blocking(move || rt.shutdown_subprocesses()).await;
@@ -4196,8 +4049,7 @@ fn save_pinned_app_choice(app: &AppHandle, item_id: &str) {
 }
 fn shutdown_app_resources(app: &AppHandle, cancel_imports: bool) {
     if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.shutdown(); }
-    if let Some(w) = app.try_state::<Arc<shielded_wallet::ShieldedWalletManager>>() { w.stop_session_blocking(); }
-    if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session_blocking(); }
+    stop_all_wallet_sessions_blocking(app);
     if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
     if cancel_imports && let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
     if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() {
@@ -4296,8 +4148,7 @@ pub fn run() {
                 match label {
                     "main" => {
                         if !app.state::<TrayAvailable>().0.load(Ordering::SeqCst) { shutdown_app_resources(app, true); app.exit(0); return; }
-                        if let Some(w) = app.try_state::<Arc<shielded_wallet::ShieldedWalletManager>>() { w.stop_session_blocking(); }
-                        if let Some(z) = app.try_state::<Arc<zcash_wallet::ZcashWalletManager>>() { z.stop_session_blocking(); }
+                        stop_all_wallet_sessions_blocking(app);
                         memory::trim_process_memory();
                     }
                     "permission" => if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() { rt.parity.deny_active_prompt(); },

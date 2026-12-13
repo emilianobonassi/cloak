@@ -247,6 +247,29 @@ public final class LocalFolderRAGIndex: @unchecked Sendable {
 
     public func stats() -> LocalFolderRAGStats { lock.withLock { FileManager.default.fileExists(atPath: databaseURL.path) && ensureOpenLocked() ? readStatsLocked() : .empty } }
 
+    /// Assemble local USER.md / MEMORY.md / Project / Library RAG passages matching `probeText` for Taskmarket leak-scanning.
+    public func buildPrivateCorpus(
+        probeText: String, userMarkdown: String, memoryMarkdown: String,
+        projectName: String? = nil, projectNotes: String? = nil, folders: [String]
+    ) -> [[String]] {
+        var docs: [[String]] = []
+        let userMd = userMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let memMd = memoryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !userMd.isEmpty { docs.append(["USER.md", userMd]) }
+        if !memMd.isEmpty { docs.append(["MEMORY.md", memMd]) }
+        if let name = projectName, let notes = projectNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+            docs.append(["Project: \(name)", notes])
+        }
+        let words = probeText.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map { $0.lowercased() }.filter { $0.count >= 5 }
+        let query = Array(NSOrderedSet(array: words).compactMap { $0 as? String }.prefix(14)).joined(separator: " ")
+        if !folders.isEmpty && !query.isEmpty {
+            for h in search(query: query, folders: folders, limit: 12, refreshIndex: false, includeWikilinkNeighbors: false) {
+                docs.append(["Library: \(h.relativePath)", h.passage])
+            }
+        }
+        return docs
+    }
+
     public func clear() {
         lock.withLock {
             if let db { sqlite3_close_v2(db); self.db = nil }

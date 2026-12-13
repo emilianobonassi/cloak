@@ -13,18 +13,16 @@ use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::{
     phase3_swap_ai::parse_decimal_to_units,
     privacy_pools::{
-        AssetRoute, AuthorizedOperation, BrokerHttpRequest, BrokerRole, CapabilitiesSyncRequest,
+        AssetRoute, AuthorizedOperation, BrokerRole, CapabilitiesSyncRequest,
         CapabilitiesSyncResponse, CeremonyTier, CustodyAuthorizationModel, HostAuthorization,
         PrepareOperationRequest, PreparedOperationPlan, PrivacyPoolsBackend, PrivacyPoolsBroker,
         PrivacyPoolsChainManifest, PrivacyPoolsOpKind, ReconciliationState,
         SandboxedPrivacyPoolsWorker, SubmittedOperation, VaultBackupRequest, VaultBackupResult,
         VerifiedArtifactCache, VerifiedCircuitFiles, base64_decode, base64_encode,
-        frozen_chain_manifests,
     },
     protocol::{Code, Failure},
     state::csw2,
@@ -111,69 +109,39 @@ pub struct PrivacyPoolsVaultState {
     pub viewing_public_key: String,
 }
 
-/// Owner-only (`0o700` dir, `0o600` file) encrypted `CSW2` AEAD+AAD vault store.
-pub struct PrivacyPoolsVaultStore {
-    path: PathBuf,
-    aad: Vec<u8>,
-    enc_key: Zeroizing<[u8; 32]>,
-    mac_key: Zeroizing<[u8; 32]>,
+impl PrivacyPoolsVaultState {
+    pub fn push_note_unique(&mut self, note: PrivacyPoolsNoteRecord) {
+        if !self.notes.iter().any(|n| n.commitment == note.commitment) {
+            self.notes.push(note);
+        }
+    }
 }
+
+/// Owner-only (`0o700` dir, `0o600` file) encrypted `CSW2` AEAD+AAD vault store.
+pub struct PrivacyPoolsVaultStore(csw2::SealedVaultFile);
 
 impl PrivacyPoolsVaultStore {
-    pub fn new(
-        directory: &Path,
-        chain_id: u64,
-        vault_secret_key: &[u8; 32],
-    ) -> Result<Self, Failure> {
-        csw2::prepare_owner_dir(directory, "pp vault dir")?;
-        let enc_key = csw2::derive_hmac_domain_key(vault_secret_key, b"cloak-ppv2-vault-enc-v1");
-        let mac_key = csw2::derive_hmac_domain_key(vault_secret_key, b"cloak-ppv2-vault-mac-v1");
-        let file_tag = csw2::hmac_tag(&mac_key, b"cloak-ppv2-file-v1", &chain_id.to_be_bytes());
-        Ok(Self {
-            path: directory.join(format!("pp-{file_tag}.state2")),
-            aad: format!("cloak-ppv2-csw2:{chain_id}:{file_tag}").into_bytes(),
-            enc_key,
-            mac_key,
-        })
+    pub fn new(directory: &Path, chain_id: u64, vault_secret_key: &[u8; 32]) -> Result<Self, Failure> {
+        Ok(Self(csw2::SealedVaultFile::open(
+            directory, chain_id, vault_secret_key,
+            b"cloak-ppv2-vault-enc-v1", b"cloak-ppv2-vault-mac-v1", b"cloak-ppv2-file-v1",
+            "pp-", "cloak-ppv2-csw2", "pp vault",
+        )?))
     }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn recovery_row_key(&self, op_id: &str) -> String {
-        csw2::hmac_tag(&self.mac_key, b"cloak-ppv2-recovery-row-v1", op_id.as_bytes())
-    }
-
-    pub fn load(&self) -> Result<Option<PrivacyPoolsVaultState>, Failure> {
-        csw2::load_optional(&self.path, &self.enc_key, &self.aad, "pp vault")
-    }
-
-    pub fn save(&self, state: &PrivacyPoolsVaultState) -> Result<(), Failure> {
-        let sealed = csw2::encrypt(&self.enc_key, &self.aad, state, "pp vault")?;
-        csw2::write_atomic(&self.path, &sealed, "pp vault")
-    }
-
-    pub fn export_encrypted_blob(
-        &self,
-        state: &PrivacyPoolsVaultState,
-    ) -> Result<Vec<u8>, Failure> {
-        csw2::encrypt(&self.enc_key, &self.aad, state, "pp vault")
-    }
-
+    pub fn path(&self) -> &Path { self.0.path() }
+    pub fn recovery_row_key(&self, op_id: &str) -> String { self.0.tag(b"cloak-ppv2-recovery-row-v1", op_id.as_bytes()) }
+    pub fn load(&self) -> Result<Option<PrivacyPoolsVaultState>, Failure> { self.0.load() }
+    pub fn save(&self, state: &PrivacyPoolsVaultState) -> Result<(), Failure> { self.0.save(state) }
+    pub fn export_encrypted_blob(&self, state: &PrivacyPoolsVaultState) -> Result<Vec<u8>, Failure> { self.0.encrypt(state) }
     pub fn restore_encrypted_blob(&self, sealed: &[u8]) -> Result<PrivacyPoolsVaultState, Failure> {
-        let decoded: PrivacyPoolsVaultState =
-            csw2::decrypt(&self.enc_key, &self.aad, sealed, "pp vault")?;
-        csw2::write_atomic(&self.path, sealed, "pp vault")?;
+        let decoded = self.0.decrypt(sealed)?;
+        self.0.write_raw(sealed)?;
         Ok(decoded)
     }
-
-    pub fn audit_storage(&self) -> (bool, String, bool) {
-        csw2::audit_file(&self.path, Some("pp-"))
-    }
+    pub fn audit_storage(&self) -> (bool, String, bool) { self.0.audit(Some("pp-")) }
 }
 
-fn random_bn254_scalar_hex() -> Result<String, Failure> {
+pub(crate) fn random_bn254_scalar_hex() -> Result<String, Failure> {
     let mut bytes = [0u8; 32];
     SysRng
         .try_fill_bytes(&mut bytes)
@@ -240,12 +208,7 @@ impl SandboxedPrivacyPoolsBackend {
         artifact_cache: VerifiedArtifactCache,
         vault_store: PrivacyPoolsVaultStore,
     ) -> Result<Self, Failure> {
-        let manifest = frozen_chain_manifests()
-            .into_iter()
-            .find(|m| m.chain_id == config.chain_id)
-            .ok_or_else(|| {
-                Failure::invalid_request("Unsupported Privacy Pools chain ID.", "pp backend chain")
-            })?;
+        let manifest = PrivacyPoolsChainManifest::by_chain_id(config.chain_id, "pp backend chain")?;
         let worker = SandboxedPrivacyPoolsWorker::spawn(
             &config.node_bin,
             &config.worker_script,
@@ -476,31 +439,6 @@ impl SandboxedPrivacyPoolsBackend {
         })
     }
 
-    async fn broker_post_json(
-        &mut self,
-        role: BrokerRole,
-        op_id: &str,
-        url: String,
-        body: &Value,
-        decode_place: &'static str,
-        json_place: &'static str,
-    ) -> Result<Value, Failure> {
-        let resp = self
-            .broker
-            .execute(&BrokerHttpRequest {
-                role,
-                op_id: op_id.to_owned(),
-                method: "POST".to_owned(),
-                url,
-                headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
-                body_base64: Some(base64_encode(body.to_string().as_bytes())),
-            })
-            .await?;
-        let bytes =
-            base64_decode(&resp.body_base64).ok_or_else(|| Failure::internal(decode_place))?;
-        serde_json::from_slice(&bytes).map_err(|_| Failure::network(json_place))
-    }
-
     pub async fn unlock_account(
         &mut self,
         signature: &str,
@@ -560,14 +498,7 @@ impl SandboxedPrivacyPoolsBackend {
         self.call_worker(
             "prove_deposit_local_cache",
             json!({
-                "circuitFiles": {
-                    "wasmPath": files.wasm_path,
-                    "wasmSha256": files.wasm_sha256,
-                    "provingKeyPath": files.proving_key_path,
-                    "provingKeySha256": files.proving_key_sha256,
-                    "verificationKeyPath": files.verification_key_path,
-                    "verificationKeySha256": files.verification_key_sha256,
-                },
+                "circuitFiles": files.to_worker_json(),
                 "witness": witness,
                 "verifyOnChain": verify_cfg,
             }),
@@ -656,12 +587,6 @@ impl SandboxedPrivacyPoolsBackend {
             h.update(nf.as_bytes());
         }
         hex::encode(h.finalize())
-    }
-
-    fn push_note_unique(&mut self, note: PrivacyPoolsNoteRecord) {
-        if !self.state.notes.iter().any(|n| n.commitment == note.commitment) {
-            self.state.notes.push(note);
-        }
     }
 }
 
@@ -877,14 +802,8 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     "recipient": req.recipient,
                 });
                 let quote_json = self
-                    .broker_post_json(
-                        BrokerRole::PpRelayer,
-                        &req.op_id,
-                        quote_url,
-                        &quote_body,
-                        "pp quote decode",
-                        "pp quote json",
-                    )
+                    .broker
+                    .post_json(BrokerRole::PpRelayer, &req.op_id, quote_url, &quote_body, "pp quote json")
                     .await
                     .map_err(|err| match err.code {
                         Code::Network => Failure::new(
@@ -1137,7 +1056,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     .sum();
                 let total_debit = ctx.amount_raw.saturating_add(ctx.quoted_fee_raw);
                 if selected_sum > total_debit {
-                    let sym = auth.plan.asset_route_symbol();
+                    let sym = auth.plan.asset_route.external_symbol().to_owned();
                     let (_, pool_asset_addr, _) = self.resolve_asset_route(&sym)?;
                     Some(
                         self.derive_note(
@@ -1213,14 +1132,8 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     "planSha256": auth.plan.plan_sha256,
                 });
                 let body_json = self
-                    .broker_post_json(
-                        BrokerRole::PpRelayer,
-                        &auth.plan.op_id,
-                        relay_url,
-                        &relay_payload,
-                        "pp relay resp decode",
-                        "pp relay resp json",
-                    )
+                    .broker
+                    .post_json(BrokerRole::PpRelayer, &auth.plan.op_id, relay_url, &relay_payload, "pp relay resp json")
                     .await
                     .map_err(|_| {
                         Failure::new(
@@ -1239,14 +1152,8 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     "params": [raw_tx_to_broadcast.expect("validated raw tx")],
                 });
                 let body_json = self
-                    .broker_post_json(
-                        BrokerRole::PpRpc,
-                        &auth.plan.op_id,
-                        self.config.rpc_url.clone(),
-                        &rpc_payload,
-                        "pp rpc tx decode",
-                        "pp rpc tx json",
-                    )
+                    .broker
+                    .post_json(BrokerRole::PpRpc, &auth.plan.op_id, self.config.rpc_url.clone(), &rpc_payload, "pp rpc tx json")
                     .await?;
                 if body_json.get("error").is_some_and(|e| !e.is_null()) {
                     return Err(Failure::network("pp rpc broadcast error"));
@@ -1271,7 +1178,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 if let Some(mut note) = pending_output_note.take() {
                     note.deposit_tx_hash = Some(tx_hash.clone());
                     note.status = PrivacyPoolsNoteStatus::AspScreeningPending;
-                    self.push_note_unique(note);
+                    self.state.push_note_unique(note);
                 }
             }
             PrivacyPoolsOpKind::PrivateTransfer | PrivacyPoolsOpKind::RelayedWithdraw => {
@@ -1282,7 +1189,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 }
                 if let Some(mut change_note) = pending_output_note.take() {
                     change_note.deposit_tx_hash = Some(tx_hash.clone());
-                    self.push_note_unique(change_note);
+                    self.state.push_note_unique(change_note);
                 }
             }
             PrivacyPoolsOpKind::RagequitPublicExit => {
@@ -1368,7 +1275,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 if out_note.deposit_tx_hash.is_none() {
                     out_note.deposit_tx_hash = row.tx_hash.clone();
                 }
-                self.push_note_unique(out_note);
+                self.state.push_note_unique(out_note);
             }
         } else {
             if let Some(entry) = self.state.recovery_rows.get_mut(&row_key) {
@@ -1430,19 +1337,6 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 "Vault backup mode must be 'export' or 'restore'.",
                 "pp backup mode",
             )),
-        }
-    }
-}
-
-trait PlanAssetSymbol {
-    fn asset_route_symbol(&self) -> String;
-}
-
-impl PlanAssetSymbol for PreparedOperationPlan {
-    fn asset_route_symbol(&self) -> String {
-        match &self.asset_route {
-            AssetRoute::DirectPoolAsset { symbol, .. } => symbol.clone(),
-            AssetRoute::YieldShareWrapped { external_symbol, .. } => external_symbol.clone(),
         }
     }
 }

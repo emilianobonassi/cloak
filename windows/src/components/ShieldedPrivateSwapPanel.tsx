@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { ArrowLeftRight, Copy, Info, Loader2, Lock, RefreshCw, Sparkles } from "lucide-react";
 import { StatusPill } from "./Controls";
 import { AlertBanner, FormRow, MetricStrip, PresetChips, PrivacyHintsList, SectionCard, ShieldedQuoteReviewCard, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
-import { useAsyncAction } from "../lib/hooks";
+import { useAsyncAction, useSeqGuard } from "../lib/hooks";
 import type {
   PrivateAiFundExecuteResponseDto, PrivateAiFundingTarget, PrivateAiFundQuoteResponseDto,
   PrivateSwapExecuteResponseDto, PrivateSwapQuoteResponseDto, ShieldedBridgeRail, ShieldedChainId,
@@ -31,27 +31,27 @@ function useQuoteFlow<Q extends { expiresAtUnix: number }, R>(
   const [sourceChainId, setSourceChainId] = useState<ShieldedChainId>(() => sourceChains.some((c) => c.chainId === activeChainId) ? activeChainId : (sourceChains[0]?.chainId ?? 1));
   const [quoteResp, setQuoteResp] = useState<QuoteEnv<Q> | null>(null), [receipt, setReceipt] = useState<R | null>(null), [confirmed, setConfirmed] = useState(false);
   const [quoteBusy, setQuoteBusy] = useState(false), [quoteErr, setQuoteErr] = useState<string | null>(null);
-  const prevActiveRef = useRef(activeChainId), quoteSeqRef = useRef(0), quote = quoteResp?.quote ?? null, verification = quoteResp?.verification ?? null;
+  const prevActiveRef = useRef(activeChainId), quoteSeq = useSeqGuard(), quote = quoteResp?.quote ?? null, verification = quoteResp?.verification ?? null;
   const { nowUnix, secondsLeft } = useQuoteCountdown(quote?.expiresAtUnix), expired = quote ? isQuoteExpired(quote.expiresAtUnix, nowUnix) : false;
 
   const quoteAct = {
     busy: quoteBusy, error: quoteErr, clearError: () => setQuoteErr(null),
     run: async () => {
-      const seq = ++quoteSeqRef.current; setQuoteBusy(true); setQuoteErr(null); setReceipt(null); setConfirmed(false); setQuoteResp(null);
+      const seq = quoteSeq.next(); setQuoteBusy(true); setQuoteErr(null); setReceipt(null); setConfirmed(false); setQuoteResp(null);
       try {
         const resp = await fetchQuote(sourceChainId);
-        if (quoteSeqRef.current !== seq) return;
+        if (!quoteSeq.isCurrent(seq)) return;
         setQuoteResp(resp);
         if (resp.verification) onAnnounce?.(announceQuote(resp.verification.approved, resp.quote ?? null));
-      } catch (err) { if (quoteSeqRef.current === seq) setQuoteErr(errText(err)); }
-      finally { if (quoteSeqRef.current === seq) setQuoteBusy(false); }
+      } catch (err) { if (quoteSeq.isCurrent(seq)) setQuoteErr(errText(err)); }
+      finally { if (quoteSeq.isCurrent(seq)) setQuoteBusy(false); }
     },
   };
   const execAct = useAsyncAction(async () => {
     if (!quote || !verification?.approved || expired || !confirmed) return;
     const res = await execQuote(quote); setQuoteResp(null); setReceipt(res); setConfirmed(false); onCompleted?.(); onAnnounce?.(announceExec(res));
   });
-  const invalidate = () => { quoteSeqRef.current += 1; setQuoteBusy(false); setQuoteResp(null); setReceipt(null); setConfirmed(false); setQuoteErr(null); execAct.clearError(); };
+  const invalidate = () => { quoteSeq.invalidate(); setQuoteBusy(false); setQuoteResp(null); setReceipt(null); setConfirmed(false); setQuoteErr(null); execAct.clearError(); };
   useEffect(() => {
     if (prevActiveRef.current === activeChainId) return;
     prevActiveRef.current = activeChainId;

@@ -356,7 +356,6 @@ public final class DarkbloomMode {
         if isMonitoringQoS { rescheduleQoSBoundaryTimer() }
     }
 
-    public func setAlsoServe(_ on: Bool) { setServingMode(on ? .network : .off) }
     public func continueInBrowser() { guard let url = linking.flatMap({ URL(string: $0.url) }), url.scheme == "https" else { return }; parts.openURL(url) }
     public func key() async -> String? { try? await found?.control?.endpointKey() }
     public func showKey() async { let k = await key(); if isWindowOpen { shownKey = k } }

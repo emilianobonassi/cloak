@@ -37,7 +37,7 @@ public struct EVMWalletKeychain: Sendable {
 }
 
 public enum OfflineWalletProvision: Sendable { case create, importHex(String), importData(Data) }
-public protocol EVMWalletKeychainNamespace { static var storage: EVMWalletKeychain { get } }
+public protocol EVMWalletKeychainNamespace: Sendable { static var storage: EVMWalletKeychain { get } }
 public extension EVMWalletKeychainNamespace {
     static var service: String { storage.service }
     @concurrent static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
@@ -140,7 +140,6 @@ public struct Amount: Sendable, Equatable, Comparable, Codable {
     }
 
     public var dollars: Decimal { Decimal(units) / 1_000_000 }
-    public func lacking(in funds: Amount?) -> Amount? { guard let funds, funds < self else { return nil }; return Amount(units: units - funds.units) }
     public static func < (a: Amount, b: Amount) -> Bool { a.units < b.units }
 }
 
@@ -195,7 +194,7 @@ public enum Remote {
     public static func importOffline(keyData: Data, store: @Sendable (_ key: Data, _ address: String) async throws -> Void) async throws(RemoteStop) -> String {
         guard keyData.count == 32 else { throw RemoteStop(code: .failed, detail: "Private key must be 32 bytes.") }
         struct Req: Encodable { let privateKeyHex: String }; struct Res: Decodable { let address: String }
-        let hex = keyData.map { String(format: "%02x", $0) }.joined()
+        let hex = keyData.cloakHexString
         let derived: Res
         do { derived = try CloakFFI.invoke("vault.derive_evm_address", params: Req(privateKeyHex: hex)) }
         catch { throw RemoteStop(code: .failed, detail: "Invalid private key: \(error.localizedDescription)") }
@@ -301,10 +300,16 @@ public enum Remote {
     }
 
     public static func veniceTransport(identity: String, stream: @escaping @Sendable (Data) async throws -> AsyncThrowingStream<Sender.Piece, any Error>) -> VeniceTransport {
-        { req throws(VeniceUnreachable) in let (s, h, b) = try await streamHTTP(op: "venice", identity: identity, method: req.method, url: req.url, headers: req.headers, body: req.body, stream: stream, makeError: VeniceUnreachable.init(sent:)); return VeniceResponse(status: s, headers: h, body: b) }
+        httpTransport(op: "venice", identity: identity, stream: stream)
     }
     public static func surplusTransport(identity: String, stream: @escaping @Sendable (Data) async throws -> AsyncThrowingStream<Sender.Piece, any Error>) -> SurplusTransport {
-        { req throws(SurplusUnreachable) in let (s, h, b) = try await streamHTTP(op: "surplus", identity: identity, method: req.method, url: req.url, headers: req.headers, body: req.body, stream: stream, makeError: SurplusUnreachable.init(sent:)); return SurplusResponse(status: s, headers: h, body: b) }
+        httpTransport(op: "surplus", identity: identity, stream: stream)
+    }
+    private static func httpTransport(op: String, identity: String, stream: @escaping @Sendable (Data) async throws -> AsyncThrowingStream<Sender.Piece, any Error>) -> VeniceTransport {
+        { req throws(VeniceUnreachable) in
+            let (s, h, b) = try await streamHTTP(op: op, identity: identity, method: req.method, url: req.url, headers: req.headers, body: req.body, stream: stream, makeError: VeniceUnreachable.init(sent:))
+            return VeniceResponse(status: s, headers: h, body: b)
+        }
     }
 
     private static func streamHTTP<E: Error & Sendable>(
@@ -354,7 +359,7 @@ public enum Remote {
         return try JSONSerialization.jsonObject(with: d)
     }
 
-    static func hexKey(_ key: Key) throws -> String { var b = try key(); defer { Places.zeroize(&b) }; return "0x" + b.map { String(format: "%02x", $0) }.joined() }
+    static func hexKey(_ key: Key) throws -> String { var b = try key(); defer { Places.zeroize(&b) }; return "0x" + b.cloakHexString }
 
     static func run<T: Decodable>(_ exchange: Exchange, keep: @escaping @Sendable (Data) throws -> Void = { _ in }, build: @escaping @Sendable () throws -> [String: Any]) async throws(RemoteStop) -> T {
         let answer: Data

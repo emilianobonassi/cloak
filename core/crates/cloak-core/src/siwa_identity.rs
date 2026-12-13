@@ -34,7 +34,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use chrono::{DateTime, Utc};
-use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
+use k256::ecdsa::SigningKey;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use reqwest::{Client, Url, redirect};
@@ -42,7 +42,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tiny_keccak::{Hasher, Keccak};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -179,63 +178,31 @@ pub enum SiwaServiceAction {
 }
 
 impl SiwaServiceAction {
-    pub const fn as_str(self) -> &'static str {
+    const fn meta(self) -> (&'static str, &'static str, &'static str, bool, &'static str) {
         match self {
-            Self::RegentsCheckIn => "regents_check_in",
-            Self::RegentsListAssignments => "regents_list_assignments",
-            Self::RegentsPairWithCode => "regents_pair_with_code",
-            Self::RegentsPublishProposal => "regents_publish_proposal",
-            Self::RegentsSpendFunds => "regents_spend_funds",
+            Self::RegentsCheckIn => ("regents_check_in", "GET", "/api/agents/v1/me", false, "Read agent check-in and permitted account status on Regents"),
+            Self::RegentsListAssignments => ("regents_list_assignments", "GET", "/api/agents/v1/assignments", false, "List permitted assignments on Regents"),
+            Self::RegentsPairWithCode => ("regents_pair_with_code", "POST", "/api/agents/v1/pair", false, "Pair agent with Regents account using one-time code"),
+            Self::RegentsPublishProposal => ("regents_publish_proposal", "POST", "/api/agents/v1/proposals", true, "Publish a proposal on Regents (consequential write)"),
+            Self::RegentsSpendFunds => ("regents_spend_funds", "POST", "/api/agents/v1/spend", true, "Execute a spend operation on Regents (financial write)"),
         }
     }
+
+    pub const fn as_str(self) -> &'static str { self.meta().0 }
+    pub const fn http_method(self) -> &'static str { self.meta().1 }
+    pub const fn http_path(self) -> &'static str { self.meta().2 }
+    pub const fn service_audience(self) -> &'static str { DEFAULT_SIWA_AUDIENCE }
+    pub const fn is_consequential_write(self) -> bool { self.meta().3 }
+    pub const fn summary(self) -> &'static str { self.meta().4 }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "regents_check_in" | "check_in" | "checkin" | "me" => Some(Self::RegentsCheckIn),
             "regents_list_assignments" | "assignments" => Some(Self::RegentsListAssignments),
             "regents_pair_with_code" | "pair" => Some(Self::RegentsPairWithCode),
-            "regents_publish_proposal" | "publish_proposal" | "publish" => {
-                Some(Self::RegentsPublishProposal)
-            }
+            "regents_publish_proposal" | "publish_proposal" | "publish" => Some(Self::RegentsPublishProposal),
             "regents_spend_funds" | "spend_funds" | "spend" => Some(Self::RegentsSpendFunds),
             _ => None,
-        }
-    }
-
-    pub const fn http_method(self) -> &'static str {
-        match self {
-            Self::RegentsCheckIn | Self::RegentsListAssignments => "GET",
-            Self::RegentsPairWithCode
-            | Self::RegentsPublishProposal
-            | Self::RegentsSpendFunds => "POST",
-        }
-    }
-
-    pub const fn http_path(self) -> &'static str {
-        match self {
-            Self::RegentsCheckIn => "/api/agents/v1/me",
-            Self::RegentsListAssignments => "/api/agents/v1/assignments",
-            Self::RegentsPairWithCode => "/api/agents/v1/pair",
-            Self::RegentsPublishProposal => "/api/agents/v1/proposals",
-            Self::RegentsSpendFunds => "/api/agents/v1/spend",
-        }
-    }
-
-    pub const fn service_audience(self) -> &'static str {
-        DEFAULT_SIWA_AUDIENCE
-    }
-
-    pub const fn is_consequential_write(self) -> bool {
-        matches!(self, Self::RegentsPublishProposal | Self::RegentsSpendFunds)
-    }
-
-    pub const fn summary(self) -> &'static str {
-        match self {
-            Self::RegentsCheckIn => "Read agent check-in and permitted account status on Regents",
-            Self::RegentsListAssignments => "List permitted assignments on Regents",
-            Self::RegentsPairWithCode => "Pair agent with Regents account using one-time code",
-            Self::RegentsPublishProposal => "Publish a proposal on Regents (consequential write)",
-            Self::RegentsSpendFunds => "Execute a spend operation on Regents (financial write)",
         }
     }
 }
@@ -434,6 +401,27 @@ struct SiwaPersistedState {
     receipts: Vec<CachedSiwaReceipt>,
 }
 
+impl SiwaPersistedState {
+    fn agent(&self, agent_id: Uuid) -> Result<&SiwaAgentRecord, SiwaError> {
+        self.agents.iter().find(|a| a.agent_id == agent_id).ok_or(SiwaError::AgentNotFound(agent_id))
+    }
+    fn agent_mut(&mut self, agent_id: Uuid) -> Result<&mut SiwaAgentRecord, SiwaError> {
+        self.agents.iter_mut().find(|a| a.agent_id == agent_id).ok_or(SiwaError::AgentNotFound(agent_id))
+    }
+    fn grant_mut(&mut self, grant_id: Uuid) -> Result<&mut SiwaActionGrant, SiwaError> {
+        self.grants.iter_mut().find(|g| g.grant_id == grant_id).ok_or(SiwaError::GrantNotFound(grant_id))
+    }
+}
+
+impl SiwaAgentRecord {
+    fn require_not_revoked(&self, reason: impl Into<String>) -> Result<(), SiwaError> {
+        if self.status == SiwaAgentStatus::Revoked {
+            return Err(SiwaError::ActionRefused { code: "agent_revoked".into(), reason: reason.into() });
+        }
+        Ok(())
+    }
+}
+
 /// Network endpoints & transport options for Cloak SIWA operations.
 #[derive(Debug, Clone)]
 pub struct SiwaEndpointConfig {
@@ -462,24 +450,24 @@ pub struct SiwaIdentityManager {
 }
 
 impl SiwaIdentityManager {
+    fn from_store(data_dir: PathBuf, secret_store: SecretStore, endpoints: SiwaEndpointConfig) -> Self {
+        Self { data_dir, secret_store, endpoints }
+    }
+
     pub fn open(data_dir: impl Into<PathBuf>, endpoints: SiwaEndpointConfig) -> Self {
-        let data_dir = data_dir.into();
-        let secret_store = SecretStore::new(&data_dir);
-        Self {
-            data_dir,
-            secret_store,
-            endpoints,
-        }
+        let dir = data_dir.into();
+        let store = SecretStore::new(&dir);
+        Self::from_store(dir, store, endpoints)
     }
 
     pub fn with_local_key_store(data_dir: impl Into<PathBuf>, endpoints: SiwaEndpointConfig) -> Self {
-        let data_dir = data_dir.into();
-        let secret_store = SecretStore::with_local_key_file(&data_dir);
-        Self {
-            data_dir,
-            secret_store,
-            endpoints,
-        }
+        let dir = data_dir.into();
+        let store = SecretStore::with_local_key_file(&dir);
+        Self::from_store(dir, store, endpoints)
+    }
+
+    fn regents_action_url(&self, action: SiwaServiceAction) -> String {
+        format!("{}{}", self.endpoints.regents_url.trim_end_matches('/'), action.http_path())
     }
 
     fn state_path(&self) -> PathBuf {
@@ -606,11 +594,7 @@ impl SiwaIdentityManager {
     }
 
     pub fn get_identity(&self, agent_id: Uuid) -> Result<SiwaAgentRecord, SiwaError> {
-        self.load_state()?
-            .agents
-            .into_iter()
-            .find(|a| a.agent_id == agent_id)
-            .ok_or(SiwaError::AgentNotFound(agent_id))
+        Ok(self.load_state()?.agent(agent_id)?.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -636,13 +620,8 @@ impl SiwaIdentityManager {
 
     fn set_identity_status(&self, agent_id: Uuid, next: SiwaAgentStatus, verb: &str) -> Result<SiwaAgentRecord, SiwaError> {
         self.mutate_state(|state| {
-            let agent = state.agents.iter_mut().find(|a| a.agent_id == agent_id).ok_or(SiwaError::AgentNotFound(agent_id))?;
-            if agent.status == SiwaAgentStatus::Revoked {
-                return Err(SiwaError::ActionRefused {
-                    code: "agent_revoked".into(),
-                    reason: format!("Cannot {verb} a permanently revoked agent identity."),
-                });
-            }
+            let agent = state.agent_mut(agent_id)?;
+            agent.require_not_revoked(format!("Cannot {verb} a permanently revoked agent identity."))?;
             agent.status = next;
             agent.updated_at = Utc::now();
             let out = agent.clone();
@@ -666,11 +645,7 @@ impl SiwaIdentityManager {
     pub fn revoke_identity(&self, agent_id: Uuid) -> Result<SiwaAgentRecord, SiwaError> {
         self.mutate_state(|state| {
             let now = Utc::now();
-            let agent = state
-                .agents
-                .iter_mut()
-                .find(|a| a.agent_id == agent_id)
-                .ok_or(SiwaError::AgentNotFound(agent_id))?;
+            let agent = state.agent_mut(agent_id)?;
             agent.status = SiwaAgentStatus::Revoked;
             agent.updated_at = now;
             let out = agent.clone();
@@ -711,17 +686,7 @@ impl SiwaIdentityManager {
         }
         let service_audience = service_audience.into();
         self.mutate_state(|state| {
-            let agent = state
-                .agents
-                .iter()
-                .find(|a| a.agent_id == agent_id)
-                .ok_or(SiwaError::AgentNotFound(agent_id))?;
-            if agent.status == SiwaAgentStatus::Revoked {
-                return Err(SiwaError::ActionRefused {
-                    code: "agent_revoked".into(),
-                    reason: "Cannot grant actions to a revoked agent identity.".into(),
-                });
-            }
+            state.agent(agent_id)?.require_not_revoked("Cannot grant actions to a revoked agent identity.")?;
 
             let now = Utc::now();
             let origins = if allowed_origins.is_empty() {
@@ -765,11 +730,7 @@ impl SiwaIdentityManager {
 
     pub fn revoke_grant(&self, grant_id: Uuid) -> Result<SiwaActionGrant, SiwaError> {
         self.mutate_state(|state| {
-            let grant = state
-                .grants
-                .iter_mut()
-                .find(|g| g.grant_id == grant_id)
-                .ok_or(SiwaError::GrantNotFound(grant_id))?;
+            let grant = state.grant_mut(grant_id)?;
             grant.revoked_at = Some(Utc::now());
             Ok(grant.clone())
         })
@@ -867,11 +828,7 @@ impl SiwaIdentityManager {
         };
 
         let updated = self.mutate_state(|state| {
-            let stored = state
-                .agents
-                .iter_mut()
-                .find(|a| a.agent_id == agent_id)
-                .ok_or(SiwaError::AgentNotFound(agent_id))?;
+            let stored = state.agent_mut(agent_id)?;
             stored
                 .pairings
                 .retain(|p| p.audience != pairing.audience || p.service_origin != pairing.service_origin);
@@ -920,17 +877,8 @@ impl SiwaIdentityManager {
         // across concurrent tasks/processes on `max_calls` grants and ensures
         // a mid-flight network timeout never grants an uncounted retry.
         let (agent, remaining_calls) = self.mutate_state(|state| {
-            let agent = state
-                .agents
-                .iter()
-                .find(|a| a.agent_id == agent_id)
-                .cloned()
-                .ok_or(SiwaError::AgentNotFound(agent_id))?;
-            let grant_idx = state
-                .grants
-                .iter()
-                .position(|g| g.grant_id == grant_id)
-                .ok_or(SiwaError::GrantNotFound(grant_id))?;
+            let agent = state.agent(agent_id)?.clone();
+            let grant = state.grant_mut(grant_id)?;
 
             // 1. Privacy profile gate (8C)
             if let Err(SiwaError::ProfileBlocked(reason)) = enforce_network_profile(profile) {
@@ -939,7 +887,7 @@ impl SiwaIdentityManager {
             }
 
             // 2. Grant & agent-lifecycle evaluation
-            if let SiwaGrantDecision::Denied { code, reason } = state.grants[grant_idx].evaluate(
+            if let SiwaGrantDecision::Denied { code, reason } = grant.evaluate(
                 &agent,
                 caller,
                 action,
@@ -950,9 +898,8 @@ impl SiwaIdentityManager {
                 return Err(SiwaError::ActionRefused { code, reason });
             }
 
-            let g = &mut state.grants[grant_idx];
-            g.used_calls = g.used_calls.saturating_add(1);
-            let remaining = g.max_calls.saturating_sub(g.used_calls);
+            grant.used_calls = grant.used_calls.saturating_add(1);
+            let remaining = grant.max_calls.saturating_sub(grant.used_calls);
             Ok((agent, remaining))
         })?;
 
@@ -971,11 +918,7 @@ impl SiwaIdentityManager {
         };
 
         // 4. Record secret-free success audit entry
-        let url = format!(
-            "{}{}",
-            self.endpoints.regents_url.trim_end_matches('/'),
-            action.http_path()
-        );
+        let url = self.regents_action_url(action);
         self.record_audit(Utc::now(), &agent, Some(grant_id), caller, action, authority, "allowed", None, Some(status), format!("{} -> HTTP {status}", action.summary()));
 
         Ok(SiwaActionExecutionResult {
@@ -1028,28 +971,11 @@ impl SiwaIdentityManager {
 
         // 1. Request sign-in nonce from SIWA broker
         let nonce_url = format!("{base}/api/shared/siwa/wallet/nonce");
-        let nonce_res = client
-            .post(&nonce_url)
-            .json(&json!({
-                "wallet_address": agent.address,
-                "chain_id": agent.chain_id,
-                "audience": audience,
-            }))
-            .send()
-            .await
-            .map_err(|e| SiwaError::Network(nonce_url.clone(), e.to_string()))?;
-
-        let nonce_status = nonce_res.status().as_u16();
-        let nonce_body: Value = nonce_res
-            .json()
-            .await
-            .map_err(|e| SiwaError::Protocol(nonce_url.clone(), e.to_string()))?;
-        if !(200..300).contains(&nonce_status) {
-            return Err(SiwaError::Protocol(
-                nonce_url,
-                format!("HTTP {nonce_status}: {nonce_body}"),
-            ));
-        }
+        let nonce_body = post_json_checked(
+            &client,
+            &nonce_url,
+            &json!({ "wallet_address": agent.address, "chain_id": agent.chain_id, "audience": audience }),
+        ).await?;
 
         let nonce = nonce_body
             .pointer("/data/nonce")
@@ -1067,31 +993,14 @@ impl SiwaIdentityManager {
 
         // 3. Trade signed nonce for SIWA receipt
         let verify_url = format!("{base}/api/shared/siwa/wallet/verify");
-        let verify_res = client
-            .post(&verify_url)
-            .json(&json!({
-                "wallet_address": agent.address,
-                "chain_id": agent.chain_id,
-                "audience": audience,
-                "nonce": nonce,
-                "message": message,
-                "signature": sig_hex,
-            }))
-            .send()
-            .await
-            .map_err(|e| SiwaError::Network(verify_url.clone(), e.to_string()))?;
-
-        let verify_status = verify_res.status().as_u16();
-        let verify_body: Value = verify_res
-            .json()
-            .await
-            .map_err(|e| SiwaError::Protocol(verify_url.clone(), e.to_string()))?;
-        if !(200..300).contains(&verify_status) {
-            return Err(SiwaError::Protocol(
-                verify_url,
-                format!("HTTP {verify_status}: {verify_body}"),
-            ));
-        }
+        let verify_body = post_json_checked(
+            &client,
+            &verify_url,
+            &json!({
+                "wallet_address": agent.address, "chain_id": agent.chain_id,
+                "audience": audience, "nonce": nonce, "message": message, "signature": sig_hex,
+            }),
+        ).await?;
 
         let receipt_tok = verify_body
             .pointer("/data/receipt")
@@ -1159,11 +1068,7 @@ impl SiwaIdentityManager {
             None,
         )?;
 
-        let url = format!(
-            "{}{}",
-            self.endpoints.regents_url.trim_end_matches('/'),
-            action.http_path()
-        );
+        let url = self.regents_action_url(action);
         let client = self.build_http_client()?;
         let method = reqwest::Method::from_bytes(action.http_method().as_bytes())
             .map_err(|e| SiwaError::Protocol(url.clone(), e.to_string()))?;
@@ -1237,48 +1142,26 @@ fn normalize_origin(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Derives an EIP-55 checksummed Ethereum address from a secp256k1 [`SigningKey`].
-pub fn derive_eip55_address(signing_key: &SigningKey) -> String {
-    let verifying_key = signing_key.verifying_key();
-    let encoded = verifying_key.to_encoded_point(false);
-    let bytes = encoded.as_bytes(); // 65 bytes: 0x04 || x || y
-    let mut keccak = Keccak::v256();
-    keccak.update(&bytes[1..]);
-    let mut hash = [0u8; 32];
-    keccak.finalize(&mut hash);
-    let lower_hex = hex::encode(&hash[12..]);
-    to_eip55_checksum(&lower_hex)
+async fn post_json_checked(client: &Client, url: &str, payload: &Value) -> Result<Value, SiwaError> {
+    let resp = client.post(url).json(payload).send().await
+        .map_err(|e| SiwaError::Network(url.to_string(), e.to_string()))?;
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.map_err(|e| SiwaError::Protocol(url.to_string(), e.to_string()))?;
+    if !(200..300).contains(&status) {
+        return Err(SiwaError::Protocol(url.to_string(), format!("HTTP {status}: {body}")));
+    }
+    Ok(body)
 }
 
-fn to_eip55_checksum(lower_hex_40: &str) -> String {
-    let mut keccak = Keccak::v256();
-    keccak.update(lower_hex_40.as_bytes());
-    let mut hash = [0u8; 32];
-    keccak.finalize(&mut hash);
-    let hash_hex = hex::encode(hash);
-
-    let mut out = String::with_capacity(42);
-    out.push_str("0x");
-    for (ch, h) in lower_hex_40.chars().zip(hash_hex.chars()) {
-        if ch.is_ascii_alphabetic() && h.to_digit(16).unwrap_or(0) >= 8 {
-            out.push(ch.to_ascii_uppercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+/// Derives an EIP-55 checksummed Ethereum address from a secp256k1 [`SigningKey`].
+pub fn derive_eip55_address(signing_key: &SigningKey) -> String {
+    crate::credentials::derive_eip55_address(signing_key)
 }
 
 /// Computes EIP-191 `personal_sign` Keccak-256 digest.
 pub fn eip191_digest(message: &str) -> [u8; 32] {
-    let msg_bytes = message.as_bytes();
-    let prefix = format!("\x19Ethereum Signed Message:\n{}", msg_bytes.len());
-    let mut keccak = Keccak::v256();
-    keccak.update(prefix.as_bytes());
-    keccak.update(msg_bytes);
-    let mut digest = [0u8; 32];
-    keccak.finalize(&mut digest);
-    digest
+    let payload = format!("\x19Ethereum Signed Message:\n{}{message}", message.len());
+    crate::credentials::keccak256(payload.as_bytes())
 }
 
 /// Signs `message` with EIP-191 `personal_sign`, returning a 65-byte `(r || s || v)` signature (`v` = 27 or 28).
@@ -1298,28 +1181,10 @@ pub fn recover_eip191_address(message: &str, sig_bytes: &[u8]) -> Result<String,
     if sig_bytes.len() != 65 {
         return Err(SiwaError::Crypto("invalid 65-byte signature length".into()));
     }
-    let sig = Signature::from_slice(&sig_bytes[..64])
-        .map_err(|e| SiwaError::Crypto(format!("invalid secp256k1 signature: {e}")))?;
-    let v = match sig_bytes[64] {
-        27 | 28 => sig_bytes[64] - 27,
-        0 | 1 => sig_bytes[64],
-        other => {
-            return Err(SiwaError::Crypto(format!(
-                "invalid EIP-191 recovery id: {other}"
-            )));
-        }
-    };
-    let recid = RecoveryId::from_byte(v)
-        .ok_or_else(|| SiwaError::Crypto("invalid recovery byte".into()))?;
-    let digest = eip191_digest(message);
-    let vk = VerifyingKey::recover_from_prehash(&digest, &sig, recid)
-        .map_err(|e| SiwaError::Crypto(format!("ecrecover failed: {e}")))?;
-    let encoded = vk.to_encoded_point(false);
-    let mut keccak = Keccak::v256();
-    keccak.update(&encoded.as_bytes()[1..]);
-    let mut hash = [0u8; 32];
-    keccak.finalize(&mut hash);
-    Ok(format!("0x{}", hex::encode(&hash[12..])))
+    let sig_hex = format!("0x{}", hex::encode(sig_bytes));
+    crate::surplus::recover_eth_signer(&eip191_digest(message), &sig_hex)
+        .map(|addr| addr.to_ascii_lowercase())
+        .map_err(|e| SiwaError::Crypto(e.to_string()))
 }
 
 /// Builds canonical SIWA v2 RFC 9421 signed HTTP headers matching `Siwa.Contract` / `Siwa.RequestAuth`.

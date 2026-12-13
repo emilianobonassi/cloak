@@ -390,7 +390,7 @@ struct MenuPanelView: View {
 
     private func runtimePackStatusText(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState) -> String {
         switch state {
-        case .downloading(let done, let total): "Downloading \(pack.title) (\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)))…"
+        case .downloading(let done, let total): "Downloading \(pack.title) (\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)))…"
         case .extracting: "Checking \(pack.title)…"; default: pack.title
         }
     }

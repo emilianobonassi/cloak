@@ -206,17 +206,11 @@ public struct RegentsHTTPResponse: Sendable {
 
 public protocol RegentsAccountTransport: Sendable { func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse }
 
-public final class NoRedirectRegentsTransport: NSObject, RegentsAccountTransport, URLSessionTaskDelegate, @unchecked Sendable {
-    private lazy var session: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 15; cfg.timeoutIntervalForResource = 20
-        cfg.httpShouldSetCookies = false; cfg.httpCookieAcceptPolicy = .never; cfg.urlCache = nil
-        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    }()
-    public override init() { super.init() }
-
-    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
+public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable {
+    private let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 15, resourceTimeout: 20) {
+        $0.httpCookieAcceptPolicy = .never
     }
+    public init() {}
 
     public func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse {
         do {
@@ -238,10 +232,6 @@ public enum RegentsAccountCrypto {
 
     public static func base64URLNoPad(_ data: Data) -> String {
         data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-    public static func decodeBase64URLNoPad(_ value: String) -> Data? {
-        var b64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4; if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }; return Data(base64Encoded: b64)
     }
     public static func generatePKCEPair() -> (verifier: String, challengeS256: String) {
         let p: PKCEPairRes = try! CloakFFI.invoke("regents_account.generate_pkce_pair"); return (p.verifier, p.challenge)

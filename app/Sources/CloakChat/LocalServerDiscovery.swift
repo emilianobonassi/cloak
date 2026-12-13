@@ -1,3 +1,4 @@
+import CloakControl
 import CloakFFI
 import Foundation
 
@@ -192,10 +193,6 @@ public enum LocalModelRanking {
 }
 
 public enum LocalServerDiscovery {
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? { nil }
-    }
-
     public enum DiscoveryError: LocalizedError, Sendable {
         case nonLoopbackRejected, unreachable(String), invalidResponse(Int), clientError(Int, String)
         public var errorDescription: String? {
@@ -339,9 +336,6 @@ public enum LocalServerDiscovery {
     }
 
     private static func loopbackSession(timeout: TimeInterval) -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [:]; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false; cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = timeout; cfg.timeoutIntervalForResource = timeout
-        return URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        URLSession.cloakEphemeralNoRedirect(requestTimeout: timeout, resourceTimeout: timeout, bypassProxies: true)
     }
 }

@@ -29,15 +29,12 @@ struct CrossRailBridgeSheet: View {
     private var needsTorRunning: Bool { (settings.tokenTor || involvesZkAPIAddress) && supervisor.phase != .running }
     private var zkAPIClearnetBlocked: Bool { involvesZkAPIAddress && !settings.tokenTor }
 
-    private func makeExchange(useTor: Bool) -> Exchange {
-        { [supervisor] request, keep in useTor ? try await supervisor.exchange(request: request, keep: keep) : try await supervisor.exchangeDirect(request: request, keep: keep) }
-    }
     private func exchange(forOrigin o: BridgeAsset, destination d: BridgeAsset) -> Exchange {
-        makeExchange(useTor: settings.tokenTor || involvesZkAPI(origin: o, destination: d))
+        supervisor.tokenExchange(useTor: settings.tokenTor || involvesZkAPI(origin: o, destination: d))
     }
     private var exchange: Exchange { exchange(forOrigin: origin, destination: destination) }
     private func exchangeForRecord(_ r: CrossRailBridgeJournal.Record?) -> Exchange {
-        makeExchange(useTor: settings.tokenTor || (r.map { $0.origin == .ethereumETH || $0.destination == .ethereumETH } ?? false))
+        supervisor.tokenExchange(useTor: settings.tokenTor || (r.map { $0.origin == .ethereumETH || $0.destination == .ethereumETH } ?? false))
     }
 
     private func address(for asset: BridgeAsset) -> String? {

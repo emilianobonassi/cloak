@@ -428,6 +428,34 @@ pub fn export_spend_receipts_csv(summary: &CloudSpendSummary) -> String {
             r.usage_detail_summary().unwrap_or_else(|| r.leaves_this_device.clone()),]; rows.push(fields.iter().map(|f| escape_csv_cell(f)).collect::<Vec<_>>().join(",")); }
     format!("{}\r\n", rows.join("\r\n")) }
 pub fn export_spend_receipts_json(summary: &CloudSpendSummary) -> Result<Vec<u8>, serde_json::Error> { serde_json::to_vec_pretty(summary) }
+/// Thread-safe spending sink so async provider calls never hold a `SpendLedger` lock across `.await`.
+pub trait SpendSink: Send + Sync {
+    fn authorize(&self, quote: &SpendQuote, policy: &SpendPolicy, now: DateTime<Utc>) -> SpendDecision;
+    fn release(&self, reservation_id: Uuid, failed: bool);
+    fn mark_ambiguous(&self, reservation_id: Uuid, source: Option<SpendCostSource>);
+    fn settle(&self, reservation_id: Uuid, actual_micro_usd: u64, source: SpendCostSource, tx_hash: Option<String>);
+}
+impl SpendSink for std::sync::Mutex<SpendLedger> {
+    fn authorize(&self, quote: &SpendQuote, policy: &SpendPolicy, now: DateTime<Utc>) -> SpendDecision {
+        self.lock().unwrap_or_else(|e| e.into_inner()).authorize(quote, policy, None, None, None, now)
+    }
+    fn release(&self, reservation_id: Uuid, failed: bool) { self.lock().unwrap_or_else(|e| e.into_inner()).release(reservation_id, failed); }
+    fn mark_ambiguous(&self, reservation_id: Uuid, source: Option<SpendCostSource>) {
+        let mut g = self.lock().unwrap_or_else(|e| e.into_inner());
+        match source { Some(s) => g.mark_ambiguous_with_source(reservation_id, s), None => g.mark_ambiguous(reservation_id) }
+    }
+    fn settle(&self, reservation_id: Uuid, actual_micro_usd: u64, source: SpendCostSource, tx_hash: Option<String>) {
+        self.lock().unwrap_or_else(|e| e.into_inner()).settle_detailed(reservation_id, actual_micro_usd, None, tx_hash, Some(source), None, None);
+    }
+}
+/// No-op sink for paths where an outer caller (`DoorState`) owns the `SpendLedger` reservation.
+pub struct NoopSpendSink;
+impl SpendSink for NoopSpendSink {
+    fn authorize(&self, _quote: &SpendQuote, _policy: &SpendPolicy, _now: DateTime<Utc>) -> SpendDecision { SpendDecision::Approved { reservation_id: Uuid::new_v4() } }
+    fn release(&self, _reservation_id: Uuid, _failed: bool) {}
+    fn mark_ambiguous(&self, _reservation_id: Uuid, _source: Option<SpendCostSource>) {}
+    fn settle(&self, _reservation_id: Uuid, _actual_micro_usd: u64, _source: SpendCostSource, _tx_hash: Option<String>) {}
+}
 #[cfg(test)]
 mod tests { use super::*;
     fn sample_quote(key: &str, max_micro_usd: u64, app_id: Option<Uuid>) -> SpendQuote { SpendQuote {

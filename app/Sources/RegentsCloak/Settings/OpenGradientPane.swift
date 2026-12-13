@@ -59,7 +59,7 @@ struct OpenGradientPane: View {
         if let summary = og.doctorSummary {
             Section("OpenGradient Status") {
                 ScrollView { Text(summary).font(.caption.monospaced()).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }.frame(maxHeight: 130)
-                HStack(spacing: 8) { Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(summary, forType: .string) }.controlSize(.small); Button("Dismiss") { og.doctorSummary = nil }.controlSize(.small) }
+                HStack(spacing: 8) { CopyActionButton("Copy", text: summary).controlSize(.small); Button("Dismiss") { og.doctorSummary = nil }.controlSize(.small) }
             }
         }
         let shownTab = previewTab ?? tab
@@ -222,7 +222,7 @@ struct OpenGradientPane: View {
                                     .lineLimit(1).truncationMode(.middle)
                                     .help(tee.endpoint)
                                 Spacer(minLength: 4)
-                                Button("Copy PCR") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(tee.pcrHash, forType: .string) }
+                                Button("Copy PCR") { _ = Clipboard.copy(tee.pcrHash) }
                                     .controlSize(.mini)
                                     .help(tee.pcrHash)
                             }
@@ -232,13 +232,7 @@ struct OpenGradientPane: View {
                                 .help("TEE: \(tee.teeId)\nPCR: \(tee.pcrHash)\nPayTo: \(tee.paymentAddress)")
                         }
                     }
-                    if matching.count > visible.count {
-                        let remaining = matching.count - visible.count
-                        Button("Show \(min(20, remaining).formatted()) more (\(remaining.formatted()) left)") {
-                            shownTees += 20
-                        }
-                        .controlSize(.small)
-                    }
+                    PagedListFooter(total: matching.count, visible: $shownTees, step: 20, suffix: "left")
                 }
             }
         }
@@ -267,13 +261,7 @@ struct OpenGradientPane: View {
                             .help("TEE: \(r.teeId)\nReq: \(r.requestHash)\nOut: \(r.outputHash)")
                     }
                 }
-                if allReceipts.count > visible.count {
-                    let remaining = allReceipts.count - visible.count
-                    Button("Show \(min(20, remaining).formatted()) more (\(remaining.formatted()) left)") {
-                        shownReceipts += 20
-                    }
-                    .controlSize(.small)
-                }
+                PagedListFooter(total: allReceipts.count, visible: $shownReceipts, step: 20, suffix: "left")
             }
         }
     }

@@ -9,7 +9,7 @@ struct DetailsRow: View {
     var body: some View {
         let picks = chat.picks
         if !picks.details.isEmpty {
-            Wrap(spacing: 6) {
+            TMFlowLayout(spacing: 6) {
                 ForEach(Array(picks.details.enumerated()), id: \.offset) { index, detail in
                     Pill(detail: detail, pick: picks.picks[index]) { chat.pick($0, at: index) }.id(detail)
                 }
@@ -80,7 +80,7 @@ private struct Options: View {
 
     var body: some View {
         let chosen: Set<Int> = if case .options(let c) = pick { c } else { [] }
-        Wrap(spacing: 6) {
+        TMFlowLayout(spacing: 6) {
             ForEach(options.indices, id: \.self) { index in
                 let on = chosen.contains(index)
                 Button {
@@ -249,33 +249,6 @@ private struct Pad: View {
         if next != pick { choose(next) }
     }
     private static func third(_ place: CGFloat) -> Int { min(Int(place / (side / 3)), 2) - 1 }
-}
-
-private struct Wrap: SwiftUI.Layout {
-    var spacing: CGFloat
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { rows(width: proposal.width ?? .infinity, subviews).size }
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (i, frame) in rows(width: bounds.width, subviews).frames.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
-        }
-    }
-    private func rows(width: CGFloat, _ subviews: Subviews) -> (frames: [CGRect], size: CGSize) {
-        var frames: [CGRect] = [], row: [Int] = []
-        var x: CGFloat = 0, y: CGFloat = 0, height: CGFloat = 0, widest: CGFloat = 0
-        func endRow() {
-            for i in row { frames[i].origin.y = y + (height - frames[i].height) / 2 }
-            y += height + spacing; row = []; x = 0; height = 0
-        }
-        for subview in subviews {
-            var size = subview.sizeThatFits(.unspecified)
-            if size.width > width { size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
-            if !row.isEmpty, x + size.width > width { endRow() }
-            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-            row.append(frames.count - 1); x += size.width + spacing; height = max(height, size.height); widest = max(widest, x - spacing)
-        }
-        endRow()
-        return (frames, CGSize(width: widest, height: max(y - spacing, 0)))
-    }
 }
 
 extension Color {

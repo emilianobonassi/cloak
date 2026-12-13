@@ -603,6 +603,32 @@ impl CompositeUpstreamAdapter {
         let val: Value = serde_json::from_slice(&bytes).map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "tempo_deposit_corrupt", "Tempo deposit state file is corrupted; refusing to open a duplicate Tempo channel.").with_detail(format!("parsing {}: {e}", path.display())))?;
         Ok((!val.is_null()).then_some(val))
     }
+    fn tor_socks_proxy(&self) -> Option<String> { self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}")) }
+    fn orbio_service(&self) -> Arc<cloak_core::OrbioService> {
+        let svc = cloak_core::OrbioService::shared(cloak_core::default_data_dir());
+        svc.set_tor_socks_proxy(self.tor_socks_proxy());
+        svc
+    }
+    fn opengradient_service(&self) -> Arc<cloak_core::OpenGradientService> {
+        crate::providers::shared_opengradient_service(self.data_dir.clone().unwrap_or_else(cloak_core::default_data_dir), self.tor_socks_proxy())
+    }
+    fn is_compat_route(route: DoorRoute) -> bool {
+        matches!(route, DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway)
+    }
+    fn map_orbio_err(e: cloak_core::OrbioError) -> DoorFailure {
+        DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY), e.code(), e.to_string())
+    }
+    async fn resolve_compat_key(&self, route: DoorRoute, s: &CloudRouteSettings, required: bool) -> Result<Option<String>, DoorFailure> {
+        if route == DoorRoute::OrbioGateway {
+            match self.orbio_service().oauth().access_token(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor, chrono::Utc::now()).await {
+                Ok(tok) => return Ok(Some(tok.to_string())),
+                Err(cloak_core::OrbioError::TorNotQualified(msg)) if required => return Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "orbio_tor_not_qualified", msg)),
+                Err(_) => {}
+            }
+        }
+        if required { self.require_compat_key(route).map(Some) }
+        else { Ok(self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))) }
+    }
     fn require_compat_key(&self, route: DoorRoute) -> Result<String, DoorFailure> {
         self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
             .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "provider_api_key_missing", format!("Add your {} API key in Private Cloud.", route.provider_name()))) }
@@ -624,19 +650,15 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     Ok(client.fetch_catalog(api_key.as_deref()).await?.0) } DoorRoute::Zkapi => { let zk = self.zkapi_client.lock().ok().and_then(|g| g.clone()); match zk {
                         Some(zk) => zk.list_models().await, None => Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "zkapi_requires_sealed_vm", SEALED_VM_WORDS)), } }
                 DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => { Ok(crate::providers::opengradient_models_openai_json()) }
-                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy
-                    | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => { let s = self.current_settings();
-                    let key = if route == DoorRoute::OrbioGateway { let tor_proxy = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                        let svc = cloak_core::OrbioService::shared(cloak_core::default_data_dir()); svc.set_tor_socks_proxy(tor_proxy);
-                        match svc.oauth().access_token(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor, chrono::Utc::now()).await { Ok(tok) => Some(tok.to_string()),
-                            Err(_) => self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string)), } } else {
-                        self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string)) };
+                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => {
+                    let s = self.current_settings();
+                    let key = self.resolve_compat_key(route, &s, false).await?;
                     let transport = self.compat_transport(route, &s, &fresh_64_hex_identity()).await?;
-                    crate::providers::compat_list_models(route, &s, key.as_deref(), transport).await } DoorRoute::OrbioIncognito => { let s = self.current_settings();
-                    let tor_proxy = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                    let svc = cloak_core::OrbioService::shared(cloak_core::default_data_dir()); svc.set_tor_socks_proxy(tor_proxy);
-                    let models = svc.list_private_models(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor).await
-                        .map_err(|e| DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY), e.code(), e.to_string()))?;
+                    crate::providers::compat_list_models(route, &s, key.as_deref(), transport).await
+                }
+                DoorRoute::OrbioIncognito => {
+                    let s = self.current_settings();
+                    let models = self.orbio_service().list_private_models(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor).await.map_err(Self::map_orbio_err)?;
                     let data: Vec<Value> = models.into_iter().map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model",
                         "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), })).collect();
                     serde_json::to_vec(&json!({ "object": "list", "data": data })).map_err(|_| DoorFailure::invalid_upstream()) } } }) }
@@ -684,39 +706,37 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     if signed && let Some(w) = &writer && let Err(err) = w(None) { eprintln!("SurplusPaymentGuard failed to clear after settled turn: {err}"); }
                     Ok(res.body) } DoorRoute::Zkapi => { let zk = self.zkapi_client.lock().ok().and_then(|g| g.clone());
                     match zk { Some(zk) => zk.chat_completion(&openai_body, identity, std::future::pending()).await,
-                        None => Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "zkapi_requires_sealed_vm", SEALED_VM_WORDS)), } } DoorRoute::OpenGradientPrivate => {
-                    let s = self.current_settings(); let tor = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                    let dir = self.data_dir.clone().unwrap_or_else(cloak_core::default_data_dir); let svc = crate::providers::shared_opengradient_service(dir, tor);
+                        None => Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "zkapi_requires_sealed_vm", SEALED_VM_WORDS)), } }
+                DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => {
+                    let s = self.current_settings();
                     let body: Value = serde_json::from_slice(&openai_body).map_err(|_| DoorFailure::unreadable_request("OpenGradient request must be JSON"))?;
                     // Cloak Incognito server already owns the authoritative SpendLedger reservation; pass None to avoid double-booking.
-                    let res = svc.run_private_ohttp(s.security_profile, &body, s.token_tor, &s.spend_policy, None).await.map_err(crate::providers::map_opengradient_error)?;
-                    serde_json::to_vec(&res.body).map_err(|_| DoorFailure::invalid_upstream()) } DoorRoute::OpenGradientVerified => { let s = self.current_settings();
-                    let tor = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                    let dir = self.data_dir.clone().unwrap_or_else(cloak_core::default_data_dir); let wallet = self.credentials.lock().ok().and_then(|c| {
-                        c.wallet_address_for_kind(WalletKind::OpenGradient).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::OpenGradient)) });
-                    let Some((addr, key)) = wallet else {
-                        return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first."));
-                    }; let svc = crate::providers::shared_opengradient_service(dir, tor);
-                    let body: Value = serde_json::from_slice(&openai_body).map_err(|_| DoorFailure::unreadable_request("OpenGradient request must be JSON"))?;
-                    // Cloak Incognito server already owns the authoritative SpendLedger reservation; pass None to avoid double-booking.
-                    let res = svc.run_verified_x402(s.security_profile, &body, &key, &addr, None, s.token_tor, &s.spend_policy, None).await
-                        .map_err(crate::providers::map_opengradient_error)?; serde_json::to_vec(&res.body).map_err(|_| DoorFailure::invalid_upstream()) }
-                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy
-                    | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => { let s = self.current_settings();
-                    let key = if route == DoorRoute::OrbioGateway { let tor_proxy = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                        let svc = cloak_core::OrbioService::shared(cloak_core::default_data_dir()); svc.set_tor_socks_proxy(tor_proxy);
-                        match svc.oauth().access_token(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor, chrono::Utc::now()).await { Ok(tok) => tok.to_string(),
-                            Err(cloak_core::OrbioError::TorNotQualified(msg)) => { return Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "orbio_tor_not_qualified", msg)); }
-                            Err(_) => self.require_compat_key(route)?, } } else { self.require_compat_key(route)? };
-                    let transport = self.compat_transport(route, &s, identity).await?; crate::providers::compat_complete(route, &s, &key, &openai_body, transport).await }
-                DoorRoute::OrbioIncognito => { let (provider, model, prompt, max_tokens) = crate::providers::parse_incognito_door_request(&openai_body)?;
-                    let s = self.current_settings(); let tor_proxy = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                    let svc = cloak_core::OrbioService::shared(cloak_core::default_data_dir()); svc.set_tor_socks_proxy(tor_proxy); let req = cloak_core::OrbioPrivateTextRequest {
+                    let svc = self.opengradient_service();
+                    let res = if route == DoorRoute::OpenGradientPrivate {
+                        svc.run_private_ohttp(s.security_profile, &body, s.token_tor, &s.spend_policy, None).await
+                    } else {
+                        let Some((addr, key)) = self.credentials.lock().ok().and_then(|c| c.wallet_address_for_kind(WalletKind::OpenGradient).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::OpenGradient))) else {
+                            return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first."));
+                        };
+                        svc.run_verified_x402(s.security_profile, &body, &key, &addr, None, s.token_tor, &s.spend_policy, None).await
+                    }.map_err(crate::providers::map_opengradient_error)?;
+                    serde_json::to_vec(&res.body).map_err(|_| DoorFailure::invalid_upstream())
+                }
+                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) => {
+                    let s = self.current_settings();
+                    let key = self.resolve_compat_key(route, &s, true).await?.unwrap_or_default();
+                    let transport = self.compat_transport(route, &s, identity).await?;
+                    crate::providers::compat_complete(route, &s, &key, &openai_body, transport).await
+                }
+                DoorRoute::OrbioIncognito => {
+                    let (provider, model, prompt, max_tokens) = crate::providers::parse_incognito_door_request(&openai_body)?;
+                    let s = self.current_settings();
+                    let req = cloak_core::OrbioPrivateTextRequest {
                         provider, model: model.clone(), prompt, max_tokens, via_tor: s.orbio_tor, estimated_cost_micro_usd: None, operation_id: None, grant_id: None,
                         caller: cloak_core::GrantCaller::NativeChat, };
                     // DoorState already authorizes and settles the canonical SpendLedger for this HTTP turn.
-                    let res = svc.run_private_text_with_sink(cloak_core::SecurityProfile::PrivateCloud, &req, &s.spend_policy, &cloak_core::orbio::NoopOrbioSpendSink, |_| {},
-                    ).await.map_err(|e| DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY), e.code(), e.to_string()))?; let body = json!({
+                    let res = self.orbio_service().run_private_text_with_sink(cloak_core::SecurityProfile::PrivateCloud, &req, &s.spend_policy, &cloak_core::orbio::NoopOrbioSpendSink, |_| {},
+                    ).await.map_err(Self::map_orbio_err)?; let body = json!({
                         "id": format!("orbio-incognito-{}", res.operation_id), "object": "chat.completion", "created": chrono::Utc::now().timestamp(),
                         "model": cloak_core::orbio::qualified_incognito_model_id(res.provider, &res.model), "choices": [{ "index": 0,
                             "message": { "role": "assistant", "content": res.text }, "finish_reason": "stop" }], "usage": { "prompt_tokens": res.receipt.prompt_tokens.unwrap_or(0),
@@ -726,22 +746,18 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
     fn complete_stream<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str, redaction_map: Option<cloak_core::RedactionMap>) -> BoxFuture<'a, Result<tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, DoorFailure>> {
         Box::pin(async move {
             if route == DoorRoute::Local { return self.local.complete_stream(route, openai_body, identity, redaction_map).await; }
-            if matches!(route, DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Chutes | DoorRoute::OrbioGateway) {
-                let s = self.current_settings(); let key = if route == DoorRoute::OrbioGateway {
-                    let tor_proxy = self.cloak_tor.as_ref().and_then(|t| t()).map(|a| format!("socks5h://{a}"));
-                    let svc = cloak_core::OrbioService::shared(cloak_core::default_data_dir()); svc.set_tor_socks_proxy(tor_proxy);
-                    match svc.oauth().access_token(cloak_core::SecurityProfile::PrivateCloud, s.token_tor, chrono::Utc::now()).await { Ok(tok) => tok.to_string(),
-                        Err(cloak_core::OrbioError::TorNotQualified(msg)) => { return Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "orbio_tor_not_qualified", msg)); }
-                        Err(_) => self.require_compat_key(route)?, } } else { self.require_compat_key(route)? }; let transport = self.compat_transport(route, &s, identity).await?;
-                return crate::providers::compat_stream(route, &s, &key, openai_body, redaction_map, transport).await; }
+            if Self::is_compat_route(route) {
+                let s = self.current_settings();
+                let key = self.resolve_compat_key(route, &s, true).await?.unwrap_or_default();
+                let transport = self.compat_transport(route, &s, identity).await?;
+                return crate::providers::compat_stream(route, &s, &key, openai_body, redaction_map, transport).await;
+            }
             let raw = self.complete(route, openai_body, identity).await?;
-            let (final_bytes, _) = match redaction_map { Some(ref m) => cloak_core::PrivacyShield::restore_completion_json(&raw, m), None => (raw, 0) };
-            let parsed: Value = serde_json::from_slice(&final_bytes).map_err(|_| DoorFailure::invalid_upstream())?;
-            let text = parsed.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
-            let finish = parsed.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("stop").to_string();
-            let usage = parsed.get("usage").and_then(cloak_core::NormalizedTokenUsage::from_usage_value); let (tx, rx) = tokio::sync::mpsc::channel(8);
-            if !text.is_empty() { let _ = tx.send(crate::provider_stream::StreamEvent::TextDelta { text }).await; }
-            let _ = tx.send(crate::provider_stream::StreamEvent::Completed { finish_reason: finish, usage, cost: None, tool_calls: Vec::new() }).await; Ok(rx) }) }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            crate::server::emit_completion_as_stream(&tx, &raw, redaction_map.as_ref(), None).await?;
+            Ok(rx)
+        })
+    }
     fn embeddings<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { self.local.embeddings(route, openai_body) } }
 #[cfg(test)]
 mod tests { use super::*;

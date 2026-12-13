@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownLeft, ArrowUpRight, CheckCircle2, Copy, Loader2, RefreshCw, Send } from "lucide-react";
 import { Modal, StatusPill } from "./Controls";
-import { AlertBanner, FormRow, PrivacyHintsList, SubtlePanel, TechnicalErrorBanner } from "./primitives";
+import { AlertBanner, FormRow, PrivacyExitRiskAck, PrivacyHintsList, SubtlePanel, TechnicalErrorBanner } from "./primitives";
 import type {
   PoolBucketDto, ShieldedAction, ShieldedActionKind, ShieldedActivityEntryDto, ShieldedBroadcastMode, ShieldedNoteDto,
   ShieldedOpenedDto, ShieldedQuoteHandleDto, ShieldedSnapshotDto, ShieldedWalletNetwork, TransportMode,
@@ -13,6 +13,17 @@ import { errText } from "../lib/format";
 import { useAsyncAction, useTauriEvent } from "../lib/hooks";
 
 export interface ReviewRow { label: string; value: ReactNode; mono?: boolean; full?: boolean; action?: ReactNode; show?: boolean; }
+
+export function useKnownPersonas(active: boolean) {
+  const [knownPersonas, setKnownPersonas] = useState<Array<{ label: string; address: string }>>([]);
+  useEffect(() => {
+    if (!active) return;
+    void cloakIpc.taskmarketAction<{ wallets: Array<{ label: string; address: string }> }>("cloak_base_wallets", {})
+      .then((r) => setKnownPersonas((r.wallets ?? []).filter((w) => w.address).map((w) => ({ label: w.label, address: w.address }))))
+      .catch(() => {});
+  }, [active]);
+  return knownPersonas;
+}
 
 /** Shared 3-step form -> review -> confirmed modal shell for Shielded & Privacy Pools txs. */
 export function ShieldedTxStepModal({ open, title, subtitle, busy, onClose, step, form, review, done }: {
@@ -92,8 +103,7 @@ export function ShieldedWalletActionModal({
   }, [open, kind, initialAmount, network]);
   const [riskAck, setRiskAck] = useState(false);
   const [allocFresh, setAllocFresh] = useState(false);
-  const [knownPersonas, setKnownPersonas] = useState<Array<{ label: string; address: string }>>([]);
-  useEffect(() => { if (!open) return; void cloakIpc.taskmarketAction<{ wallets: Array<{ label: string; address: string }> }>("cloak_base_wallets", {}).then((r) => setKnownPersonas((r.wallets ?? []).filter((w) => w.address).map((w) => ({ label: w.label, address: w.address })))).catch(() => {}); }, [open]);
+  const knownPersonas = useKnownPersonas(open);
   useEffect(() => { setRiskAck(false); }, [amount, recipient, tokenId, broadcastMode]);
   useEffect(() => { if (open && !tokenId && tokens[0]) setTokenId(tokens[0].id); }, [open, tokenId, tokens]);
   useTauriEvent(shieldedWalletIpc.onProgress, (evt) => { if (open && evt.kind === "step") setSendStep(evt.step); });
@@ -183,7 +193,7 @@ export function ShieldedWalletActionModal({
             </FormRow>
           )}
           <PrivacyHintsList hints={hints} title="Privacy Guardrails" symbol={selectedToken?.symbol} onSelectAmount={(a) => setAmount(a)} />
-          {needsRiskAck && <label className="flex items-start gap-2 text-[12px] text-err cursor-pointer"><input type="checkbox" className="mt-0.5" checked={riskAck} onChange={(e) => setRiskAck(e.target.checked)} /><span>I understand this exit has high on-chain linkability risk and still want to proceed.</span></label>}
+          <PrivacyExitRiskAck needed={needsRiskAck} checked={riskAck} onChange={setRiskAck} />
           {kind !== "deposit" && network !== "testChain" && (
             <>
               <FormRow label="Broadcast mode" htmlFor={`${id}-bcast`}>

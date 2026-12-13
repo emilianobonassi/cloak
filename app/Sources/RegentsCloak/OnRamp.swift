@@ -1,4 +1,5 @@
 import AppKit
+import CloakControl
 import Foundation
 import SwiftUI
 
@@ -44,10 +45,6 @@ enum CardOnRamp {
     private static var sessionEndpoint: URL? { configuredSessionEndpoint ?? URL(string: "https://regents.sh/api/cloak/onramp/session") }
     private static var coinbaseAppID: String? { (Bundle.main.infoDictionary?["CloakCoinbaseOnRampAppID"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
 
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-    }
-
     static func checkoutURL(for target: Target, amountUSD: Int, preferredMethod: PaymentMethod = .stripeLink) async throws(Failure) -> URL {
         let profile = AppSettings.securityProfile(in: .standard)
         guard profile == .privateCloud else { throw .unavailable("Card checkout is disabled in \(profile.title) mode because it connects directly to an external KYC provider.") }
@@ -68,9 +65,7 @@ enum CardOnRamp {
         ])
         let data: Data; let response: URLResponse
         do {
-            let cfg = URLSessionConfiguration.ephemeral; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false; cfg.urlCache = nil
-            cfg.timeoutIntervalForRequest = 15; cfg.timeoutIntervalForResource = 20
-            let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+            let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 15, resourceTimeout: 20)
             defer { session.finishTasksAndInvalidate() }
             (data, response) = try await session.data(for: req)
         } catch { throw .unavailable("Couldn't reach the card checkout service. Check your connection or send \(target.asset) directly to the wallet address.") }

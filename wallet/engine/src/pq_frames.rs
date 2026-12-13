@@ -4,9 +4,11 @@
 //! Strictly dev-gated (`-DCLOAK_SHIELDED_WALLET_DEV`, zero Production symbols/artifacts).
 //! Layer 1 (Account Authorization & Tx Encoding) only; zero networking inside this module.
 
+#[cfg(test)]
+use std::path::PathBuf;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use alloy::{
@@ -477,63 +479,36 @@ pub struct SealedLeanSphincsRecord {
     pub created_at_unix: i64,
 }
 
-pub struct LeanSphincsKeystore {
-    path: PathBuf,
-    aad: Vec<u8>,
-    enc_key: Zeroizing<[u8; 32]>,
-}
+pub struct LeanSphincsKeystore(csw2::SealedVaultFile);
 
 impl LeanSphincsKeystore {
-    pub fn new(
-        directory: &Path,
-        chain_id: u64,
-        vault_secret_key: &[u8; 32],
-    ) -> Result<Self, Failure> {
-        csw2::prepare_owner_dir(directory, "pq keystore")?;
-        let enc_key = csw2::derive_hmac_domain_key(vault_secret_key, b"cloak-pq-leansphincs-enc-v1");
-        let mac_key = csw2::derive_hmac_domain_key(vault_secret_key, b"cloak-pq-leansphincs-mac-v1");
-        let tag = csw2::hmac_tag(&mac_key, b"cloak-pq-keyfile-v1", &chain_id.to_be_bytes());
-        Ok(Self {
-            path: directory.join(format!("pq-key-{tag}.state2")),
-            aad: format!("cloak-pq-key-csw2:{chain_id}:{tag}").into_bytes(),
-            enc_key,
-        })
+    pub fn new(directory: &Path, chain_id: u64, vault_secret_key: &[u8; 32]) -> Result<Self, Failure> {
+        Ok(Self(csw2::SealedVaultFile::open(
+            directory, chain_id, vault_secret_key,
+            b"cloak-pq-leansphincs-enc-v1", b"cloak-pq-leansphincs-mac-v1", b"cloak-pq-keyfile-v1",
+            "pq-key-", "cloak-pq-key-csw2", "pq keystore",
+        )?))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+    pub fn path(&self) -> &Path { self.0.path() }
 
     pub fn generate_sk_seed() -> Result<Zeroizing<[u8; LEAN_SPHINCS_SECRET_KEY_LEN]>, Failure> {
         let mut seed = Zeroizing::new([0u8; LEAN_SPHINCS_SECRET_KEY_LEN]);
-        SysRng
-            .try_fill_bytes(seed.as_mut_slice())
-            .map_err(|_| Failure::internal("pq sk_seed rng"))?;
+        SysRng.try_fill_bytes(seed.as_mut_slice()).map_err(|_| Failure::internal("pq sk_seed rng"))?;
         Ok(seed)
     }
 
     pub fn save(&self, record: &SealedLeanSphincsRecord) -> Result<(), Failure> {
         if record.protocol_version != PINNED_LEAN_VM_PROTOCOL_VERSION {
-            return Err(Failure::rejected(
-                "Refusing to persist LeanSPHINCS key with mismatched PROTOCOL_VERSION.",
-                "pq signer protocol_mismatch",
-            ));
+            return Err(Failure::rejected("Refusing to persist LeanSPHINCS key with mismatched PROTOCOL_VERSION.", "pq signer protocol_mismatch"));
         }
-        let sealed = csw2::encrypt(&self.enc_key, &self.aad, record, "pq keystore")?;
-        csw2::write_atomic(&self.path, &sealed, "pq keystore")
+        self.0.save(record)
     }
 
     pub fn load(&self) -> Result<Option<SealedLeanSphincsRecord>, Failure> {
-        let Some(record) =
-            csw2::load_optional::<SealedLeanSphincsRecord>(&self.path, &self.enc_key, &self.aad, "pq keystore")?
-        else {
-            return Ok(None);
-        };
+        let Some(record) = self.0.load::<SealedLeanSphincsRecord>()? else { return Ok(None); };
         if record.protocol_version != PINNED_LEAN_VM_PROTOCOL_VERSION {
-            return Err(Failure::rejected(
-                "Persisted LeanSPHINCS key PROTOCOL_VERSION does not match pinned leanVM version.",
-                "pq signer protocol_mismatch",
-            ));
+            return Err(Failure::rejected("Persisted LeanSPHINCS key PROTOCOL_VERSION does not match pinned leanVM version.", "pq signer protocol_mismatch"));
         }
         Ok(Some(record))
     }
@@ -998,42 +973,23 @@ pub struct PqJournalState {
 }
 
 pub struct PqTxJournal {
-    path: PathBuf,
-    aad: Vec<u8>,
-    enc_key: Zeroizing<[u8; 32]>,
-    mac_key: Zeroizing<[u8; 32]>,
+    vault: csw2::SealedVaultFile,
     state: PqJournalState,
 }
 
 impl PqTxJournal {
-    pub fn open(
-        directory: &Path,
-        chain_id: u64,
-        vault_secret_key: &[u8; 32],
-    ) -> Result<Self, Failure> {
-        csw2::prepare_owner_dir(directory, "pq journal")?;
-        let enc_key = csw2::derive_hmac_domain_key(vault_secret_key, b"cloak-pq-journal-enc-v1");
-        let mac_key = csw2::derive_hmac_domain_key(vault_secret_key, b"cloak-pq-journal-mac-v1");
-        let tag = csw2::hmac_tag(&mac_key, b"cloak-pq-journal-file-v1", &chain_id.to_be_bytes());
-        let path = directory.join(format!("pq-journal-{tag}.state2"));
-        let aad = format!("cloak-pq-journal-csw2:{chain_id}:{tag}").into_bytes();
-        let state = csw2::load_optional(&path, &enc_key, &aad, "pq journal")?.unwrap_or_default();
-        Ok(Self {
-            path,
-            aad,
-            enc_key,
-            mac_key,
-            state,
-        })
+    pub fn open(directory: &Path, chain_id: u64, vault_secret_key: &[u8; 32]) -> Result<Self, Failure> {
+        let vault = csw2::SealedVaultFile::open(
+            directory, chain_id, vault_secret_key,
+            b"cloak-pq-journal-enc-v1", b"cloak-pq-journal-mac-v1", b"cloak-pq-journal-file-v1",
+            "pq-journal-", "cloak-pq-journal-csw2", "pq journal",
+        )?;
+        let state = vault.load()?.unwrap_or_default();
+        Ok(Self { vault, state })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn entry_key(&self, op_id: &str) -> String {
-        csw2::hmac_tag(&self.mac_key, b"cloak-pq-journal-entry-v1", op_id.as_bytes())
-    }
+    pub fn path(&self) -> &Path { self.vault.path() }
+    pub fn entry_key(&self, op_id: &str) -> String { self.vault.tag(b"cloak-pq-journal-entry-v1", op_id.as_bytes()) }
 
     pub fn get(&self, op_id: &str) -> Option<&PqJournalEntry> {
         self.state.entries.get(&self.entry_key(op_id))
@@ -1170,8 +1126,7 @@ impl PqTxJournal {
     }
 
     fn flush(&self) -> Result<(), Failure> {
-        let sealed = csw2::encrypt(&self.enc_key, &self.aad, &self.state, "pq journal")?;
-        csw2::write_atomic(&self.path, &sealed, "pq journal")
+        self.vault.save(&self.state)
     }
 }
 

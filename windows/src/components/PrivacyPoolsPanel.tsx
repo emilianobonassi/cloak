@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Clock, Download, Loader2, Lock, RefreshCw, Send, ShieldCheck, Wrench } from "lucide-react";
 import { StatusPill } from "./Controls";
-import { AlertBanner, FormRow, MetricStrip, PrivacyHintsList, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
+import { AlertBanner, FormRow, MetricStrip, PrivacyExitRiskAck, PrivacyHintsList, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
 import { PoolExplorerSection } from "./PoolExplorerSection";
-import { ShieldedTxStepModal } from "./ShieldedWalletActionModal";
+import { ShieldedTxStepModal, useKnownPersonas } from "./ShieldedWalletActionModal";
 import type {
   PoolStatsResponseDto, PrivacyPoolsExecutedReplyDto, PrivacyPoolsLiveStateDto, PrivacyPoolsOpKind,
   PrivacyPoolsPreparedPlanDto, PrivacyPoolsRouteDto, ShieldedWalletNetwork, TransportMode,
 } from "../types/shieldedWallet";
 import { evaluatePrivacyHints, isQuoteExpired, parseShieldedAmount, shortShieldedAddress } from "../lib/shieldedWallet";
-import { cloakIpc } from "../lib/ipc";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { errText, formatCountdown, formatDecimalString } from "../lib/format";
 import { useAsyncAction, useKeyedAsync, useTauriEvent } from "../lib/hooks";
@@ -39,7 +38,7 @@ export function PrivacyPoolsPanel({
   const [allocFresh, setAllocFresh] = useState(false);
   const [resolvingEns, setResolvingEns] = useState(false);
   const [ensPreview, setEnsPreview] = useState<{ name: string; address: string } | null>(null);
-  const [knownPersonas, setKnownPersonas] = useState<Array<{ label: string; address: string }>>([]);
+  const knownPersonas = useKnownPersonas(Boolean(opModal));
   const [plan, setPlan] = useState<PrivacyPoolsPreparedPlanDto | null>(null), [executed, setExecuted] = useState<PrivacyPoolsExecutedReplyDto | null>(null);
   const [notesLimit, setNotesLimit] = useState(50), [inFlightLimit, setInFlightLimit] = useState(50);
   const [prewarmVerifiedNotice, setPrewarmVerifiedNotice] = useState(false);
@@ -106,7 +105,6 @@ export function PrivacyPoolsPanel({
     setOpModal({ kind, ...o }); setForm({ asset: o?.asset ?? routeSymbols[0] ?? "ETH", amount: o?.amount ?? "", recipient: "", preferYield: false, ragequitAck: false, riskAck: false });
     setEnsPreview(null); setPlan(null); setExecuted(null); setStepLabel(null); prepareAct.clearError(); execAct.clearError();
   };
-  useEffect(() => { if (!opModal) return; void cloakIpc.taskmarketAction<{ wallets: Array<{ label: string; address: string }> }>("cloak_base_wallets", {}).then((r) => setKnownPersonas((r.wallets ?? []).filter((w) => w.address).map((w) => ({ label: w.label, address: w.address })))).catch(() => {}); }, [opModal]);
   const ppHints = useMemo(() => {
     if (!opModal) return [];
     const dec = /^USDC|USDT|DAI$/i.test(form.asset) ? 6 : 18, parsed = parseShieldedAmount(form.amount, dec);
@@ -230,7 +228,7 @@ export function PrivacyPoolsPanel({
               {OP_META[opModal.kind].needsRcpt && <FormRow label="Recipient address" htmlFor={`${id}-rcpt`} actions={<div className="flex items-center gap-2.5">{form.recipient.trim().toLowerCase().endsWith(".eth") && <button type="button" disabled={resolvingEns || !onlineAllowed} className="text-[12px] font-medium underline underline-offset-2 cursor-pointer text-info disabled:opacity-50" onClick={() => { setResolvingEns(true); prepareAct.clearError(); void resolveEnsRecipient(form.recipient).catch((err) => setErrorMsg(errText(err))).finally(() => setResolvingEns(false)); }}>{resolvingEns ? "Resolving…" : "Resolve .eth"}</button>}{opModal.kind === "relayed_withdraw" && <button type="button" disabled={allocFresh} className="text-[12px] font-medium underline underline-offset-2 cursor-pointer text-sec" onClick={() => { setAllocFresh(true); setEnsPreview(null); void shieldedWalletIpc.allocateEphemeralRecipient("ppv2_withdraw").then((e) => setForm((f) => ({ ...f, recipient: e.address, riskAck: false }))).catch((err) => setErrorMsg(errText(err))).finally(() => setAllocFresh(false)); }}>{allocFresh ? "Deriving…" : "Fresh address"}</button>}</div>}><input id={`${id}-rcpt`} type="text" maxLength={128} autoComplete="off" value={form.recipient} onChange={(e) => { setForm((f) => ({ ...f, recipient: e.target.value, riskAck: false })); setEnsPreview(null); }} placeholder="0x… or name.eth" className="cloak-input w-full font-mono-cloak text-[12.5px]" />{ensPreview && ensPreview.name.toLowerCase() === form.recipient.trim().toLowerCase() && <p className="mt-1 font-mono-cloak text-[11px] text-ok break-all">{ensPreview.name} → {ensPreview.address}</p>}</FormRow>}
               {routes.some((r) => r.kind === "yieldShareWrapped" && routeSymbol(r) === form.asset) && <label className="flex items-center gap-2 text-[12.5px] cursor-pointer"><input type="checkbox" checked={form.preferYield} onChange={(e) => setForm((f) => ({ ...f, preferYield: e.target.checked }))} /><span>Prefer yield-wrapped pool route when available</span></label>}
               <PrivacyHintsList hints={ppHints} title="Privacy Guardrails" symbol={form.asset} onSelectAmount={opModal.kind === "ragequit_public_exit" ? undefined : (a) => setForm((f) => ({ ...f, amount: a, riskAck: false }))} />
-              {opModal.kind === "relayed_withdraw" && ppNeedsRiskAck && <label className="flex items-start gap-2 text-[12px] text-err cursor-pointer"><input type="checkbox" className="mt-0.5" checked={form.riskAck} onChange={(e) => setForm((f) => ({ ...f, riskAck: e.target.checked }))} /><span>I understand this exit has high on-chain linkability risk and still want to proceed.</span></label>}
+              <PrivacyExitRiskAck needed={opModal.kind === "relayed_withdraw" && ppNeedsRiskAck} checked={form.riskAck} onChange={(riskAck) => setForm((f) => ({ ...f, riskAck }))} />
             </>,
           }}
         />

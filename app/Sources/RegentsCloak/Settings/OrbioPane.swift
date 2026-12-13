@@ -141,10 +141,7 @@ struct OrbioPane: View {
                             }
                         }
                     }
-                    if receipts.count > receiptsShown {
-                        let rem = receipts.count - receiptsShown
-                        Button("Show \(min(pageStep, rem).formatted()) more (\(rem.formatted()) left)") { receiptsShown += pageStep }.controlSize(.small)
-                    }
+                    PagedListFooter(total: receipts.count, visible: $receiptsShown, step: pageStep, suffix: "left")
                 }
             }
         }
@@ -182,18 +179,7 @@ struct OrbioPane: View {
             }
             if !orbio.privateModels.isEmpty {
                 if filteredPrivate.isEmpty { Text("No live models returned for \(selectedProvider). Enter a model ID above or switch providers.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                else {
-                    let capped: [OrbioPrivateModelDTO] = {
-                        var list = Array(filteredPrivate.prefix(100))
-                        if !list.contains(where: { $0.id == selectedModel }), let cur = filteredPrivate.first(where: { $0.id == selectedModel }) { list.insert(cur, at: 0) }
-                        return list
-                    }()
-                    let pickBinding = Binding(get: { capped.contains(where: { $0.id == selectedModel }) ? selectedModel : selectedModel }, set: { selectedModel = $0 })
-                    Picker("Live models (\(filteredPrivate.count.formatted()))", selection: pickBinding) {
-                        if !capped.contains(where: { $0.id == selectedModel }), !selectedModel.isEmpty { Text("\(selectedModel) (custom)").tag(selectedModel) }
-                        ForEach(capped) { Text($0.id).tag($0.id) }
-                    }
-                }
+                else { cappedPicker("Live models", items: filteredPrivate, limit: 100, selection: $selectedModel, tag: \.id) }
             }
             if let doc = orbio.doctorSummary { Text(doc).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
             TextEditor(text: $promptText).font(.body).frame(minHeight: 84, maxHeight: 180).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
@@ -250,10 +236,7 @@ struct OrbioPane: View {
                         }
                     }
                 }
-                if filtered.count > gatewayShown {
-                    let rem = filtered.count - gatewayShown
-                    Button("Show \(min(pageStep, rem).formatted()) more (\(rem.formatted()) left)") { gatewayShown += pageStep }.controlSize(.small)
-                }
+                PagedListFooter(total: filtered.count, visible: $gatewayShown, step: pageStep, suffix: "left")
             }
         }
     }
@@ -264,16 +247,7 @@ struct OrbioPane: View {
             Text("External tools receive plaintext inputs outside the confidential enclave. Publishing tools (`social.post`, `social.post.delete`) require the `social` scope plus explicit confirmation.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small) }
             if !orbio.tools.isEmpty {
-                let capped: [OrbioToolSpecDTO] = {
-                    var list = Array(orbio.tools.prefix(200))
-                    if !list.contains(where: { $0.name == selectedToolName }), let cur = selectedTool { list.insert(cur, at: 0) }
-                    return list
-                }()
-                Picker("Available tools (\(orbio.tools.count.formatted()))", selection: $selectedToolName) {
-                    if !capped.contains(where: { $0.name == selectedToolName }), !selectedToolName.isEmpty { Text("\(selectedToolName) (custom)").tag(selectedToolName) }
-                    ForEach(capped) { Text($0.name).tag($0.name) }
-                }
-                if orbio.tools.count > 200 { Text("Showing first 200 of \(orbio.tools.count.formatted()) tools — enter exact name above.").font(.caption2).foregroundStyle(.secondary) }
+                cappedPicker("Available tools", items: orbio.tools, limit: 200, selection: $selectedToolName, tag: \.name, overflowNoun: "tools")
                 if let desc = selectedTool?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             TextEditor(text: $toolArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
@@ -291,16 +265,7 @@ struct OrbioPane: View {
             Text("Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key in Cloak's operation journal before dispatch and are never auto-replayed on lost responses.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected) }
             if !orbio.infraTools.isEmpty {
-                let capped: [OrbioInfraToolSpecDTO] = {
-                    var list = Array(orbio.infraTools.prefix(200))
-                    if !list.contains(where: { $0.name == selectedInfraName }), let cur = selectedInfra { list.insert(cur, at: 0) }
-                    return list
-                }()
-                Picker("Infra operations (\(orbio.infraTools.count.formatted()))", selection: $selectedInfraName) {
-                    if !capped.contains(where: { $0.name == selectedInfraName }), !selectedInfraName.isEmpty { Text("\(selectedInfraName) (custom)").tag(selectedInfraName) }
-                    ForEach(capped) { Text("\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")").tag($0.name) }
-                }
-                if orbio.infraTools.count > 200 { Text("Showing first 200 of \(orbio.infraTools.count.formatted()) operations — enter exact name above.").font(.caption2).foregroundStyle(.secondary) }
+                cappedPicker("Infra operations", items: orbio.infraTools, limit: 200, selection: $selectedInfraName, tag: \.name, label: { "\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")" }, overflowNoun: "operations")
                 if let desc = selectedInfra?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             let needsInfraAcks = selectedInfra?.mutatesRemoteState != false
@@ -310,6 +275,21 @@ struct OrbioPane: View {
             HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || orbio.busyMessage != nil || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.") }
             if let out = orbio.lastInfraOutput { ScrollView { Text(out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
+    }
+
+    @ViewBuilder
+    private func cappedPicker<Item: Identifiable>(_ title: String, items: [Item], limit: Int, selection: Binding<String>, tag: KeyPath<Item, String>, label: ((Item) -> String)? = nil, overflowNoun: String? = nil) -> some View {
+        let cur = selection.wrappedValue
+        let capped: [Item] = {
+            var list = Array(items.prefix(limit))
+            if !list.contains(where: { $0[keyPath: tag] == cur }), let hit = items.first(where: { $0[keyPath: tag] == cur }) { list.insert(hit, at: 0) }
+            return list
+        }()
+        Picker("\(title) (\(items.count.formatted()))", selection: selection) {
+            if !capped.contains(where: { $0[keyPath: tag] == cur }), !cur.isEmpty { Text("\(cur) (custom)").tag(cur) }
+            ForEach(capped) { item in Text(label?(item) ?? item[keyPath: tag]).tag(item[keyPath: tag]) }
+        }
+        if let noun = overflowNoun, items.count > limit { Text("Showing first \(limit) of \(items.count.formatted()) \(noun) — enter exact name above.").font(.caption2).foregroundStyle(.secondary) }
     }
 
     private func connectionBadgeTitle(_ state: String?) -> String { switch state { case "connected": "Connected"; case "refreshUncertain": "Reconnect Needed"; case "revoked": "Revoked"; case "suspendedByProfile": "Paused by Profile"; default: "Not Connected" } }
@@ -375,11 +355,8 @@ struct OrbioReceiptSheet: View {
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         if allChecks.count > checksLimit {
-                            let rem = allChecks.count - checksLimit
-                            let step = min(50, rem)
                             HStack(spacing: 10) {
-                                Button("Show \(step.formatted()) more (\(rem.formatted()) remaining)") { checksLimit += 50 }
-                                    .buttonStyle(.link).font(.caption).monospacedDigit()
+                                PagedListFooter(total: allChecks.count, visible: $checksLimit, step: 50, style: .link)
                                 if checksLimit > 20 { Button("Show fewer") { checksLimit = 20 }.buttonStyle(.link).font(.caption) }
                             }
                         } else if allChecks.count > 20 && checksLimit > 20 {

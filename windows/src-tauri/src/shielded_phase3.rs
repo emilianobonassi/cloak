@@ -31,15 +31,7 @@ pub fn is_valid_eip55_address(address: &str, allow_zero: bool) -> bool {
 pub fn normalize_eip55_address(address: &str, allow_zero: bool) -> Option<String> { is_valid_eip55_address(address, allow_zero).then(|| address.trim().to_ascii_lowercase()) }
 
 // --- Exact Non-Float Fixed-Point Decimal Arithmetic (18-decimal precision) ---
-pub fn parse_decimal_e18(raw: &str) -> Option<u128> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with(['-', '+']) { return None; }
-    let (w, f) = s.split_once('.').unwrap_or((s, ""));
-    if f.contains('.') || (w.is_empty() && f.is_empty()) || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) { return None; }
-    let whole = if w.is_empty() { 0 } else { w.parse::<u128>().ok()? };
-    let frac = f.bytes().chain(std::iter::repeat(b'0')).take(DECIMAL_SCALE).fold(0u128, |acc, b| acc * 10 + u128::from(b - b'0'));
-    whole.checked_mul(DECIMAL_UNIT)?.checked_add(frac)
-}
+pub fn parse_decimal_e18(raw: &str) -> Option<u128> { crate::platform_io::parse_fixed_decimal_u128(raw, DECIMAL_SCALE, false) }
 fn mul_div_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
     if denom == 0 { return None; }
     const LO: u128 = 0xFFFF_FFFF_FFFF_FFFF;

@@ -19,7 +19,7 @@ use cloak_core::spend_guard::{PaymentNetworkId, SpendCostSource, SpendDecision, 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_timestamp};
+use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_timestamp, val};
 
 enum HandleInner {
     RedactionMap(RedactionMap),
@@ -58,7 +58,6 @@ pub(crate) fn shared_spend_ledger(path: PathBuf, max_stored_receipts: usize) -> 
 }
 static TABLE: OnceLock<Mutex<HashMap<u64, Arc<Mutex<HandleInner>>>>> = OnceLock::new();
 fn table() -> &'static Mutex<HashMap<u64, Arc<Mutex<HandleInner>>>> { TABLE.get_or_init(|| Mutex::new(HashMap::new())) }
-fn val<T: serde::Serialize>(v: T) -> FfiResult { serde_json::to_value(v).map_err(|e| FfiError::failed("serialize", e)) }
 fn insert_handle(inner: HandleInner) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     table().lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::new(Mutex::new(inner)));

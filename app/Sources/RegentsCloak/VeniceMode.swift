@@ -9,7 +9,8 @@ import Synchronization
 
 @MainActor
 @Observable
-final class VeniceMode {
+final class VeniceMode: EVMWalletMode {
+    typealias WalletNS = VeniceWalletKeychain
     struct Partial { let press: Int; var text: String }
     enum AccountReadiness: Equatable {
         case noKey, keychainUnreadable, uncheckedSaved, checkFailed(VeniceStop), expired(VeniceAccount), accessDenied(VeniceAccount), zeroCredit(VeniceAccount), ready(VeniceAccount)
@@ -17,7 +18,7 @@ final class VeniceMode {
     }
 
     let supervisor: Supervisor; let settings: AppSettings
-    private(set) var presence = WalletPresence.looking
+    var presence = WalletPresence.looking
     private(set) var hasKey: Bool?
     private(set) var models: [VeniceModel]?
     @ObservationIgnored private var modelsFetchedAt: Date?
@@ -104,10 +105,7 @@ final class VeniceMode {
         credit = nil; funds = nil; terms = nil; listStop = nil; accountStop = nil; topUpStop = nil
     }
 
-    private var exchange: Exchange {
-        let useTor = settings.tokenTor
-        return { [supervisor] req, keep in useTor ? try await supervisor.exchange(request: req, keep: keep) : try await supervisor.exchangeDirect(request: req, keep: keep) }
-    }
+    private var exchange: Exchange { supervisor.tokenExchange(useTor: settings.tokenTor) }
     private func transport(_ id: String) -> VeniceTransport {
         let useTor = settings.tokenTor
         return Remote.veniceTransport(identity: id) { [supervisor] in useTor ? try await supervisor.venice($0) : try await supervisor.veniceDirect($0) }
@@ -153,22 +151,11 @@ final class VeniceMode {
         switch conversation?.venice?.pays ?? settings.venicePays { case .wallet: presence.address == nil; case .key: hasKey != true }
     }
 
-    func findWallet() async {
-        guard presence != .creating, presence.address == nil else { return }
-        presence = .looking
-        do throws(Keychain.Failure) {
-            let addr = try await VeniceWalletKeychain.address(); guard presence == .looking else { return }
-            presence = WalletPresence(.success(addr)); if running, presence.address != nil { await refreshBalances() }
-        } catch { logger.error("cannot read Venice wallet from keychain: \(error.description, privacy: .public)"); if presence == .looking { presence = .unreadable } }
-    }
-    private func provisionWallet(_ kind: OfflineWalletProvision) async throws(RemoteStop) {
-        guard presence.create() else { return }; walletStop = nil
-        do throws(RemoteStop) { presence = .held(address: try await VeniceWalletKeychain.provision(kind)); if running { await refresh() } }
-        catch { presence = .absent; walletStop = error; logger.error("Venice wallet provision stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)"); throw error }
-    }
-    func createWallet() async { try? await provisionWallet(.create) }
-    func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
-    func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
+    func willProvisionWallet() { walletStop = nil }
+    func didFindWallet() async { if running, presence.address != nil { await refreshBalances() } }
+    func didFailFindWallet(_ error: Keychain.Failure) { logger.error("cannot read Venice wallet from keychain: \(error.description, privacy: .public)") }
+    func didProvisionWallet() async { if running { await refresh() } }
+    func didFailProvisionWallet(_ error: RemoteStop) { walletStop = error; logger.error("Venice wallet provision stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)") }
 
     func findKey() async {
         keyGeneration &+= 1; let gen = keyGeneration

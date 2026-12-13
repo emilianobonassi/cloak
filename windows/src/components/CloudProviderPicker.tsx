@@ -5,6 +5,7 @@ import {
   type OrbioSuiteStatusDto, type Phase3RuntimeStatusDto, type ProviderCredentialsStatusDto, type VeniceCreditBalanceDto,
 } from "../types/cloak";
 import { cloakIpc } from "../lib/ipc";
+import { useDismissOnOutsideOrEscape } from "../lib/hooks";
 import type { CloudProviderTab } from "../lib/navigation";
 import { CLOUD_PROVIDERS, evaluateCloudProviderState, type OgOpgLite, type OgStatusLite } from "../lib/cloudPickerState";
 import { CloudProviderLogo } from "./ProviderLogos";
@@ -68,17 +69,7 @@ export function CloudProviderPicker({
     void refreshCloudMeta(showCredits);
   }, [open, showCredits, refreshCloudMeta]);
 
-  useEffect(() => {
-    if (!open) return;
-    const listeners = new AbortController();
-    document.addEventListener("mousedown", (e) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) setOpen(false);
-    }, { signal: listeners.signal });
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") setOpen(false);
-    }, { signal: listeners.signal });
-    return () => listeners.abort();
-  }, [open]);
+  useDismissOnOutsideOrEscape(open, containerRef, () => setOpen(false));
 
   const toggleShowCredits = () => {
     const next = !showCredits;

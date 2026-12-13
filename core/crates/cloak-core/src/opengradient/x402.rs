@@ -466,45 +466,6 @@ pub async fn send_bounded_opg_permit2_approve(
         .ok_or_else(|| OpenGradientError::Payment("Base RPC returned no tx hash".into()))
 }
 
-fn rlp_bytes(b: &[u8]) -> Vec<u8> {
-    if b.len() == 1 && b[0] < 0x80 {
-        vec![b[0]]
-    } else if b.len() <= 55 {
-        let mut out = Vec::with_capacity(1 + b.len());
-        out.push(0x80 + b.len() as u8);
-        out.extend_from_slice(b);
-        out
-    } else {
-        let lb = u64_be_minimal(b.len() as u64);
-        let mut out = Vec::with_capacity(1 + lb.len() + b.len());
-        out.push(0xb7 + lb.len() as u8);
-        out.extend_from_slice(&lb);
-        out.extend_from_slice(b);
-        out
-    }
-}
-
-fn rlp_u64(v: u64) -> Vec<u8> { rlp_bytes(&u64_be_minimal(v)) }
-fn u64_be_minimal(v: u64) -> Vec<u8> {
-    if v == 0 { return Vec::new(); }
-    let b = v.to_be_bytes();
-    let i = b.iter().position(|&x| x != 0).unwrap_or(8);
-    b[i..].to_vec()
-}
-fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
-    let total: usize = items.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(total + 9);
-    if total <= 55 {
-        out.push(0xc0 + total as u8);
-    } else {
-        let lb = u64_be_minimal(total as u64);
-        out.push(0xf7 + lb.len() as u8);
-        out.extend_from_slice(&lb);
-    }
-    for it in items { out.extend_from_slice(it); }
-    out
-}
-
 fn sign_eip1559_base_tx(
     wallet_key: &WalletSigningKey,
     nonce: u64,
@@ -513,39 +474,11 @@ fn sign_eip1559_base_tx(
     to_addr: &str,
     data: &[u8],
 ) -> Result<String, OpenGradientError> {
-    let sk_hex = wallet_key.trim().strip_prefix("0x").unwrap_or(wallet_key.trim());
-    let sk_bytes = hex::decode(sk_hex).map_err(|_| OpenGradientError::Payment("invalid wallet private key".into()))?;
-    let sk = k256::ecdsa::SigningKey::from_slice(&sk_bytes)
-        .map_err(|_| OpenGradientError::Payment("invalid secp256k1 key".into()))?;
-    let to_bytes = hex::decode(to_addr.trim_start_matches("0x"))
-        .map_err(|_| OpenGradientError::Payment("invalid contract address".into()))?;
-    let priority_fee = (max_fee_per_gas / 10).max(100_000);
-    let unsigned_items = vec![
-        rlp_u64(OG_BASE_CHAIN_ID),
-        rlp_u64(nonce),
-        rlp_u64(priority_fee),
-        rlp_u64(max_fee_per_gas),
-        rlp_u64(gas_limit),
-        rlp_bytes(&to_bytes),
-        rlp_u64(0),
-        rlp_bytes(data),
-        rlp_list(&[]), // empty accessList
-    ];
-    let mut sighash_input = vec![0x02u8];
-    sighash_input.extend_from_slice(&rlp_list(&unsigned_items));
-    let digest = crate::credentials::keccak256(&sighash_input);
-    let (sig, recid) = sk.sign_prehash_recoverable(&digest)
-        .map_err(|e| OpenGradientError::Payment(format!("secp256k1 tx sign failed: {e}")))?;
-    let sig_bytes = sig.to_bytes();
-    let trim_be = |s: &[u8]| -> Vec<u8> {
-        let i = s.iter().position(|&b| b != 0).unwrap_or(s.len());
-        s[i..].to_vec()
-    };
-    let mut signed_items = unsigned_items;
-    signed_items.push(rlp_u64(u64::from(recid.to_byte())));
-    signed_items.push(rlp_bytes(&trim_be(&sig_bytes[..32])));
-    signed_items.push(rlp_bytes(&trim_be(&sig_bytes[32..64])));
-    let mut raw = vec![0x02u8];
-    raw.extend_from_slice(&rlp_list(&signed_items));
+    let signer = crate::taskmarket::EvmSecp256k1Signer::from_private_key_hex(wallet_key.to_string())
+        .map_err(|e| OpenGradientError::Payment(e.to_string()))?;
+    let priority_fee = u128::from((max_fee_per_gas / 10).max(100_000));
+    let raw = crate::taskmarket::encode_signed_eip1559_tx(
+        &signer, OG_BASE_CHAIN_ID, nonce, priority_fee, u128::from(max_fee_per_gas), gas_limit, to_addr, 0, data,
+    ).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
     Ok(format!("0x{}", hex::encode(raw)))
 }

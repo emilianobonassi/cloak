@@ -3,9 +3,9 @@
 //! shared routing/rewriting/PrivacyShield pipeline, and translates completions
 //! back into OpenAI Responses JSON or SSE streams.
 
-use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use crate::asked::{ParsedOpenAiCompletion, parse_bridge_request_object, push_sse_event};
 use crate::error::DoorFailure;
 
 #[derive(Debug, Clone)]
@@ -15,19 +15,7 @@ pub struct ResponsesBridge;
 
 impl ResponsesBridge {
     pub fn translate_request(bytes: &[u8]) -> Result<TranslatedResponses, DoorFailure> {
-        let text = std::str::from_utf8(bytes).map_err(|_| DoorFailure::invalid("The body must be a JSON object."))?;
-        let Value::Object(root) = serde_json::from_str::<Value>(text)
-            .map_err(|_| DoorFailure::invalid("The body must be a JSON object."))?
-        else { return Err(DoorFailure::invalid("The body must be a JSON object.")); };
-        let model = root
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|m| !m.trim().is_empty() && m.len() <= 256).ok_or_else(|| DoorFailure::invalid("model is required."))?.to_string();
-        let streaming = match root.get("stream") {
-            None => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(DoorFailure::invalid("stream must be a boolean.")),
-        };
+        let (root, model, streaming) = parse_bridge_request_object(bytes)?;
         let input = root.get("input").ok_or_else(|| DoorFailure::invalid("input is required."))?;
         let mut messages: Vec<Value> = Vec::new();
         if let Some(instr) = root.get("instructions").and_then(Value::as_str) && !instr.trim().is_empty()
@@ -72,175 +60,93 @@ impl ResponsesBridge {
         requested_model: &str,
         streaming: bool,
     ) -> Result<(&'static str, Vec<u8>), DoorFailure> {
-        let root = serde_json::from_slice::<Value>(completion).map_err(|_| DoorFailure::invalid_upstream())?;
-        let first = root.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or_else(DoorFailure::invalid_upstream)?;
-        let message = first.get("message").and_then(Value::as_object).ok_or_else(DoorFailure::invalid_upstream)?;
-        let raw_id = root.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-        let resp_id = if raw_id.starts_with("resp_") {
-            raw_id
-        } else {
-            format!("resp_{}", raw_id.replace("chatcmpl-", ""))
-        };
-        let created_at = root.get("created").and_then(Value::as_u64)
-            .unwrap_or_else(|| { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) });
-        let text = match message.get("content") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text")?.as_str()).collect::<Vec<_>>().join(""),
-            _ => String::new(),
-        };
+        let c = ParsedOpenAiCompletion::parse(completion, "call_")?;
+        let resp_id = if c.raw_id.starts_with("resp_") { c.raw_id } else { format!("resp_{}", c.raw_id.replace("chatcmpl-", "")) };
+        let (created_at, text) = (c.created_at, c.text);
         let mut output_items: Vec<Value> = Vec::new();
         let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
-        let mut tool_calls_out: Vec<(String, String, String, String)> = Vec::new();
-        if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for (idx, call) in tool_calls.iter().enumerate() {
-                let Some(fn_obj) = call.get("function").and_then(Value::as_object) else { continue };
-                let Some(name) = fn_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-                let call_id = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
-                    .unwrap_or_else(|| format!("call_{idx}_{}", &Uuid::new_v4().simple().to_string()[..8]));
-                let args = fn_obj.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
-                let item_id = format!("fc_{idx}_{}", &Uuid::new_v4().simple().to_string()[..12]);
-                tool_calls_out.push((item_id, call_id, name.to_string(), args));
-            }
-        }
+        let tool_calls_out: Vec<(String, String, String, String)> = c.tool_calls.into_iter().enumerate()
+            .map(|(idx, (call_id, name, args))| (format!("fc_{idx}_{}", &Uuid::new_v4().simple().to_string()[..12]), call_id, name, args))
+            .collect();
         let include_msg = !text.is_empty() || tool_calls_out.is_empty();
         if include_msg {
             output_items.push(json!({
-                "id": msg_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": text,
-                    "annotations": []
-                }]
+                "id": msg_id, "type": "message", "status": "completed", "role": "assistant",
+                "content": [{ "type": "output_text", "text": text, "annotations": [] }]
             }));
         }
         for (item_id, call_id, name, args) in &tool_calls_out {
             output_items.push(json!({
-                "id": item_id,
-                "type": "function_call",
-                "status": "completed",
-                "call_id": call_id,
-                "name": name,
-                "arguments": args
+                "id": item_id, "type": "function_call", "status": "completed",
+                "call_id": call_id, "name": name, "arguments": args
             }));
         }
-        let usage = root.get("usage").and_then(Value::as_object);
-        let usage_u64 = |a: &str, b: &str| { usage.and_then(|u| u.get(a).or_else(|| u.get(b))).and_then(Value::as_u64).unwrap_or(0) };
-        let input_tokens = usage_u64("prompt_tokens", "input_tokens");
-        let output_tokens = usage_u64("completion_tokens", "output_tokens");
         let usage_json = json!({
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": input_tokens.saturating_add(output_tokens)
+            "input_tokens": c.input_tokens, "output_tokens": c.output_tokens,
+            "total_tokens": c.input_tokens.saturating_add(c.output_tokens)
         });
         let full_response = json!({
-            "id": resp_id,
-            "object": "response",
-            "created_at": created_at,
-            "status": "completed",
-            "model": requested_model,
-            "output": output_items,
-            "output_text": text,
-            "usage": usage_json
+            "id": resp_id, "object": "response", "created_at": created_at, "status": "completed",
+            "model": requested_model, "output": output_items, "output_text": text, "usage": usage_json
         });
         if !streaming {
-            return Ok((
-                "application/json",
-                serde_json::to_vec(&full_response).map_err(|_| DoorFailure::invalid_upstream())?,
-            ));
+            return Ok(("application/json", serde_json::to_vec(&full_response).map_err(|_| DoorFailure::invalid_upstream())?));
         }
         let mut sse = Vec::new();
-        let emit = |buf: &mut Vec<u8>, event: &str, payload: Value| -> Result<(), DoorFailure> {
-            let data = serde_json::to_vec(&payload).map_err(|_| DoorFailure::invalid_upstream())?;
-            buf.extend_from_slice(format!("event: {event}\ndata: ").as_bytes());
-            buf.extend_from_slice(&data);
-            buf.extend_from_slice(b"\n\n");
-            Ok(())
-        };
         let in_progress = json!({
-            "id": resp_id,
-            "object": "response",
-            "created_at": created_at,
-            "status": "in_progress",
-            "model": requested_model,
-            "output": []
+            "id": resp_id, "object": "response", "created_at": created_at,
+            "status": "in_progress", "model": requested_model, "output": []
         });
-        emit(&mut sse, "response.created", json!({"type": "response.created", "response": in_progress}))?;
-        emit(&mut sse, "response.in_progress", json!({"type": "response.in_progress", "response": in_progress}))?;
+        push_sse_event(&mut sse, "response.created", json!({"type": "response.created", "response": in_progress}))?;
+        push_sse_event(&mut sse, "response.in_progress", json!({"type": "response.in_progress", "response": in_progress}))?;
         let mut out_idx = 0usize;
         if include_msg {
-            emit(&mut sse, "response.output_item.added", json!({
-                "type": "response.output_item.added",
-                "output_index": out_idx,
+            push_sse_event(&mut sse, "response.output_item.added", json!({
+                "type": "response.output_item.added", "output_index": out_idx,
                 "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}
             }))?;
-            emit(&mut sse, "response.content_part.added", json!({
-                "type": "response.content_part.added",
-                "item_id": msg_id,
-                "output_index": out_idx,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": "", "annotations": []}
+            push_sse_event(&mut sse, "response.content_part.added", json!({
+                "type": "response.content_part.added", "item_id": msg_id, "output_index": out_idx,
+                "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}
             }))?;
             if !text.is_empty() {
-                emit(&mut sse, "response.output_text.delta", json!({
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": out_idx,
-                    "content_index": 0,
-                    "delta": text
+                push_sse_event(&mut sse, "response.output_text.delta", json!({
+                    "type": "response.output_text.delta", "item_id": msg_id, "output_index": out_idx,
+                    "content_index": 0, "delta": text
                 }))?;
             }
-            emit(&mut sse, "response.output_text.done", json!({
-                "type": "response.output_text.done",
-                "item_id": msg_id,
-                "output_index": out_idx,
-                "content_index": 0,
-                "text": text
+            push_sse_event(&mut sse, "response.output_text.done", json!({
+                "type": "response.output_text.done", "item_id": msg_id, "output_index": out_idx,
+                "content_index": 0, "text": text
             }))?;
-            emit(&mut sse, "response.content_part.done", json!({
-                "type": "response.content_part.done",
-                "item_id": msg_id,
-                "output_index": out_idx,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": text, "annotations": []}
+            push_sse_event(&mut sse, "response.content_part.done", json!({
+                "type": "response.content_part.done", "item_id": msg_id, "output_index": out_idx,
+                "content_index": 0, "part": {"type": "output_text", "text": text, "annotations": []}
             }))?;
-            emit(&mut sse, "response.output_item.done", json!({
-                "type": "response.output_item.done",
-                "output_index": out_idx,
-                "item": output_items[out_idx]
+            push_sse_event(&mut sse, "response.output_item.done", json!({
+                "type": "response.output_item.done", "output_index": out_idx, "item": output_items[out_idx]
             }))?;
             out_idx += 1;
         }
         for (item_id, call_id, name, args) in &tool_calls_out {
-            emit(&mut sse, "response.output_item.added", json!({
-                "type": "response.output_item.added",
-                "output_index": out_idx,
+            push_sse_event(&mut sse, "response.output_item.added", json!({
+                "type": "response.output_item.added", "output_index": out_idx,
                 "item": {"id": item_id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": ""}
             }))?;
             if !args.is_empty() {
-                emit(&mut sse, "response.function_call_arguments.delta", json!({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": item_id,
-                    "output_index": out_idx,
-                    "delta": args
+                push_sse_event(&mut sse, "response.function_call_arguments.delta", json!({
+                    "type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": out_idx, "delta": args
                 }))?;
             }
-            emit(&mut sse, "response.function_call_arguments.done", json!({
-                "type": "response.function_call_arguments.done",
-                "item_id": item_id,
-                "output_index": out_idx,
-                "arguments": args
+            push_sse_event(&mut sse, "response.function_call_arguments.done", json!({
+                "type": "response.function_call_arguments.done", "item_id": item_id, "output_index": out_idx, "arguments": args
             }))?;
-            emit(&mut sse, "response.output_item.done", json!({
-                "type": "response.output_item.done",
-                "output_index": out_idx,
-                "item": output_items[out_idx]
+            push_sse_event(&mut sse, "response.output_item.done", json!({
+                "type": "response.output_item.done", "output_index": out_idx, "item": output_items[out_idx]
             }))?;
             out_idx += 1;
         }
-        emit(&mut sse, "response.completed", json!({"type": "response.completed", "response": full_response}))?;
+        push_sse_event(&mut sse, "response.completed", json!({"type": "response.completed", "response": full_response}))?;
         Ok(("text/event-stream", sse))
     }
 }

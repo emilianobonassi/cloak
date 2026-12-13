@@ -3,7 +3,6 @@ import CloakChat
 import CloakControl
 import CloakSupervisor
 import CoreImage.CIFilterBuiltins
-import LocalAuthentication
 import SwiftUI
 
 struct WalletView: View {
@@ -83,18 +82,11 @@ struct WalletView: View {
         Group {
             if !settings.securityProfile.allowsAnyCloud {
                 ActionSheetChrome(title: "Funds", width: 680) {
-                    Form {
-                        Section {
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: settings.securityProfile.symbol).font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("Wallets Off").font(.headline)
-                                    Text("\(settings.securityProfile.title) allows no cloud wallet reads, crypto deposits or cloud API keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) in Settings → General.")
-                                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }.padding(.vertical, 4)
-                        }
-                    }.formStyle(.grouped).scrollContentBackground(.hidden)
+                    LocalOnlyDisabledPane(
+                        title: "Wallets Off",
+                        message: "\(settings.securityProfile.title) allows no cloud wallet reads, crypto deposits or cloud API keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) in Settings → General.",
+                        profile: settings.securityProfile, showOffPill: false
+                    ).formStyle(.grouped).scrollContentBackground(.hidden)
                 } footer: {
                     Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
                 }
@@ -183,35 +175,33 @@ struct WalletView: View {
             let activity30d = CloudSpendAnalytics.summarize(conversations: conversations, spendReceipts: spendReceipts, timeframe: .thirtyDays)
             if activity30d.totalRequests > 0 {
                 Section("30-day usage") {
-                    let info = VStack(alignment: .leading, spacing: 2) {
-                        Text(overviewActivityHeadline(activity30d)).font(.callout.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                        Text("\(activity30d.totalRequests.formatted()) \(activity30d.totalRequests == 1 ? "request" : "requests") across Chat and External Apps").font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                    }
-                    let actions = HStack(spacing: 8) {
-                        if activity30d.unresolvedCount > 0 { StatusPill("\(activity30d.unresolvedCount.formatted()) unknown", .attention).fixedSize() }
-                        Button("View Activity") { tab = .activity }.controlSize(.small).fixedSize()
-                    }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { info.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); actions }
-                        VStack(alignment: .leading, spacing: 8) { info; HStack { Spacer(minLength: 0); actions } }
+                    ResponsiveActionRow(vSpacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(overviewActivityHeadline(activity30d)).font(.callout.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                            Text("\(activity30d.totalRequests.formatted()) \(activity30d.totalRequests == 1 ? "request" : "requests") across Chat and External Apps").font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                        }
+                    } actions: {
+                        HStack(spacing: 8) {
+                            if activity30d.unresolvedCount > 0 { StatusPill("\(activity30d.unresolvedCount.formatted()) unknown", .attention).fixedSize() }
+                            Button("View Activity") { tab = .activity }.controlSize(.small).fixedSize()
+                        }
                     }.padding(.vertical, 2)
                 }
             }
             Section {
                 ForEach(unified.providers) { row in
-                    let info = VStack(alignment: .leading, spacing: 2) {
-                        Text(row.name).font(.callout.weight(.medium))
-                        Text(row.privacyTag).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    let actions = HStack(spacing: 8) {
-                        StatusPill(row.statusText, row.isReady ? .ready : .off).fixedSize()
-                        Button("Manage") {
-                            tab = switch row.id { case .boundless: .boundless; case .near: .near; case .surplus: .surplus; case .venice: .venice; case .zkapi: .zkapi }
-                        }.controlSize(.small).fixedSize()
-                    }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { info.frame(minWidth: 140, idealWidth: 200, maxWidth: .infinity, alignment: .leading); actions }
-                        VStack(alignment: .leading, spacing: 6) { info; HStack { Spacer(minLength: 0); actions } }
+                    ResponsiveActionRow(minWidth: 140, idealWidth: 200) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.name).font(.callout.weight(.medium))
+                            Text(row.privacyTag).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    } actions: {
+                        HStack(spacing: 8) {
+                            StatusPill(row.statusText, row.isReady ? .ready : .off).fixedSize()
+                            Button("Manage") {
+                                tab = switch row.id { case .boundless: .boundless; case .near: .near; case .surplus: .surplus; case .venice: .venice; case .zkapi: .zkapi }
+                            }.controlSize(.small).fixedSize()
+                        }
                     }.padding(.vertical, 2)
                 }
             } header: { Text("Providers") } footer: { Text("Each is self-custodial or uses your own key. Back up all wallets with Encrypted Backup.") }
@@ -494,19 +484,6 @@ struct WalletAddressRow: View {
     }
 }
 
-struct TokenTorToggleRow: View {
-    @Bindable var settings: AppSettings
-    var body: some View {
-        Toggle(isOn: $settings.tokenTor) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Route through Tor")
-                Text(settings.tokenTor ? "Hides your IP from the cloud provider, but causes slower requests." : "Direct HTTPS: faster, but the cloud provider sees your IP.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
 private struct WhyCryptoButton: View {
     let tab: WalletView.FundsTab
     var body: some View {
@@ -762,10 +739,8 @@ struct VeniceFundsSections: View {
                         }
                         let msgView = Label(message, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.callout).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                         if running {
-                            let verifyBtn = Button(venice.working > 0 ? "Verifying…" : "Verify Balances") { Task { await venice.refreshBalances() } }.controlSize(.small).fixedSize().disabled(venice.working > 0)
-                            ViewThatFits(in: .horizontal) {
-                                HStack(alignment: .top, spacing: 8) { msgView.frame(minWidth: 160, idealWidth: 240, maxWidth: .infinity, alignment: .leading); verifyBtn }
-                                VStack(alignment: .leading, spacing: 6) { msgView; HStack { Spacer(minLength: 0); verifyBtn } }
+                            ResponsiveActionRow(alignment: .top, idealWidth: 240, hSpacing: 8) { msgView } actions: {
+                                Button(venice.working > 0 ? "Verifying…" : "Verify Balances") { Task { await venice.refreshBalances() } }.controlSize(.small).fixedSize().disabled(venice.working > 0)
                             }
                         } else { msgView }
                     }
@@ -973,7 +948,7 @@ private struct Account: View {
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let owners = cfg.owners, !owners.isEmpty {
                             let hdr = [cfg.version.map { "v\($0)" }, cfg.threshold.map { "threshold \($0)" }].compactMap { $0 }.joined(separator: " · ")
-                            let shown = Array(owners.prefix(ownersLimit)), rem = owners.count - shown.count
+                            let shown = Array(owners.prefix(ownersLimit))
                             Text("Active on-chain approvers\(hdr.isEmpty ? "" : " (\(hdr))"):").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                             LazyVStack(alignment: .leading, spacing: 3) {
                                 ForEach(shown) { o in
@@ -981,10 +956,7 @@ private struct Account: View {
                                     Text(line).font(.caption2.monospaced()).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(line)
                                 }
                             }
-                            if rem > 0 {
-                                Button("Show \(min(50, rem)) more (\(rem.formatted()) remaining)") { ownersLimit += 50 }
-                                    .buttonStyle(.cloakPush).controlSize(.small)
-                            }
+                            PagedListFooter(total: owners.count, visible: $ownersLimit, style: .push)
                         }
                     }.padding(.vertical, 2)
                 }
@@ -1022,9 +994,10 @@ struct BetaWalletNotice: View {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).padding(.top, 1).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) { Text("Wallet Notice").font(.callout.weight(.semibold)); StatusPill("Beta", .attention).fixedSize() }
-                Text(includeZkAPILimit
-                    ? "\(Self.versionLabel) is beta software and has not been independently audited. Keep balances small, back up or withdraw funds before wiping your Mac, and note the 30-day protocol limit on untouched Anon Inference deposits. [Wallet security & recovery guide](https://regents.sh/docs/cloak/wallets)."
-                    : "\(Self.versionLabel) is beta software and has not been independently audited. Keep balances small — wallet keys stay on this Mac only (never synced to iCloud), so wiping or losing this Mac without a backup permanently loses funds. [Wallet security & recovery guide](https://regents.sh/docs/cloak/wallets).")
+                let detail = includeZkAPILimit
+                    ? "Keep balances small, back up or withdraw funds before wiping your Mac, and note the 30-day protocol limit on untouched Anon Inference deposits."
+                    : "Keep balances small — wallet keys stay on this Mac only (never synced to iCloud), so wiping or losing this Mac without a backup permanently loses funds."
+                Text("\(Self.versionLabel) is beta software and has not been independently audited. \(detail) [Wallet security & recovery guide](https://regents.sh/docs/cloak/wallets).")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 2)
@@ -1033,14 +1006,14 @@ struct BetaWalletNotice: View {
 
 struct ExportPrivateKeyButton: View {
     let title, address: String; let loadKey: @Sendable () throws -> Data
-    @State private var revealedHex: String?; @State private var errorMessage: String?; @State private var authenticating = false; @State private var copied = false
+    @State private var revealedHex: String?; @State private var errorMessage: String?; @State private var authenticating = false
 
     var body: some View {
         HStack(spacing: 8) {
             Button { authenticateAndReveal() } label: { Label("Export Private Key…", systemImage: "key") }.controlSize(.small).disabled(authenticating)
             if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.orange) }
         }
-        .popover(isPresented: Binding(get: { revealedHex != nil }, set: { if !$0 { revealedHex = nil; copied = false } }), arrowEdge: .bottom) {
+        .popover(isPresented: Binding(get: { revealedHex != nil }, set: { if !$0 { revealedHex = nil } }), arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange).accessibilityHidden(true)
@@ -1053,31 +1026,30 @@ struct ExportPrivateKeyButton: View {
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
                 }
                 HStack {
-                    Button {
-                        if let hex = revealedHex { ConcealedClipboard.copy(hex, clearAfter: 60); copied = true }
-                    } label: { Label(copied ? "Copied (clears in 60s)" : "Copy Private Key", systemImage: copied ? "checkmark" : "doc.on.doc") }
-                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    if let hex = revealedHex {
+                        CopyActionButton("Copy Private Key", copiedTitle: "Copied (clears in 60s)", text: hex, concealedClearAfter: 60)
+                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    }
                     Spacer()
-                    Button("Hide") { revealedHex = nil; copied = false }.controlSize(.small).fixedSize()
+                    Button("Hide") { revealedHex = nil }.controlSize(.small).fixedSize()
                 }
             }.padding(14).frame(minWidth: 300, idealWidth: 390, maxWidth: 420)
         }
-        .onDisappear { revealedHex = nil; copied = false }
+        .onDisappear { revealedHex = nil }
     }
 
     private func authenticateAndReveal() {
         authenticating = true; errorMessage = nil
         let reason = "Authenticate to export your \(title) private key.", readKey = loadKey
         Task {
-            let ctx = LAContext(); var authError: NSError?
-            guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else { authenticating = false; errorMessage = "Device authentication unavailable."; return }
+            defer { authenticating = false }
             do {
-                guard try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) else { authenticating = false; return }
+                try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
                 let data = try await Task.detached(priority: .userInitiated) { try readKey() }.value
-                revealedHex = "0x" + data.map { String(format: "%02x", $0) }.joined()
-            } catch let e as LAError where e.code == .userCancel || e.code == .appCancel || e.code == .systemCancel {
-            } catch { errorMessage = "Couldn't read wallet key." }
-            authenticating = false
+                revealedHex = "0x" + data.cloakHexString
+            } catch OwnerAuth.Failure.cancelled {
+            } catch OwnerAuth.Failure.unavailable { errorMessage = "Device authentication unavailable." }
+            catch { errorMessage = "Couldn't read wallet key." }
         }
     }
 }

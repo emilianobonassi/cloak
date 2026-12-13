@@ -488,7 +488,7 @@ struct LlamaPane: View {
 
     private func vmlxRuntimeBanner(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState, hasModel: Bool) -> some View {
         let offline = settings.securityProfile == .localOnly
-        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(pack.archiveSize), countStyle: .file)
+        let sizeText = CloakByteFormat.string(pack.archiveSize)
         let isStale: Bool = if case .stalePin = state { true } else { false }
         return Section {
             VStack(alignment: .leading, spacing: 6) {
@@ -522,21 +522,7 @@ struct LlamaPane: View {
                         }
                     }
                 }
-                if case .downloading(let done, let total) = state {
-                    if total > 0 {
-                        let pct = min(100, Int((Double(done) / Double(total)) * 100.0))
-                        HStack(spacing: 8) {
-                            ProgressView(value: Double(done), total: Double(total)).controlSize(.small)
-                            Text("\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) (\(pct)%)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Connecting and downloading vMLX…").font(.caption).foregroundStyle(.secondary) }
-                    }
-                } else if case .extracting = state {
-                    HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Verifying SHA-256 and unpacking vMLX…").font(.caption).foregroundStyle(.secondary) }
-                } else if case .failed(let msg) = state {
-                    Text(msg).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
+                RuntimePackStateDetail(state: state, subject: "vMLX")
             }.padding(.vertical, 2)
         } header: { Text("Apple Silicon MLX Engine") }
     }
@@ -605,17 +591,21 @@ struct LlamaPane: View {
             }
         }
     }
+    private func hardwareMatrixContext() -> (ramGiB: UInt32, tier: UInt8, diskGiB: UInt32?, dir: String) {
+        let hw = MacHardwareProfile.current
+        let tier: UInt8 = switch hw.tier { case .base: 0; case .pro: 1; case .max: 2; case .ultra: 3 }
+        let diskGiB = freeDiskBytes.map { UInt32(min($0 / 1_000_000_000, UInt64(UInt32.max))) }
+        return (UInt32(hw.memoryGiB), tier, diskGiB, Launch.layout.support.path)
+    }
     private func refreshAvailableList() {
         guard !refreshingList else { return }
         refresh(); loadUserOverrides()
-        let hw = MacHardwareProfile.current, tier: UInt8 = switch hw.tier { case .base: 0; case .pro: 1; case .max: 2; case .ultra: 3 }
-        let diskGiB = freeDiskBytes.map { UInt32(min($0 / 1_000_000_000, UInt64(UInt32.max))) }, dir = Launch.layout.support.path
-        let profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, started = ContinuousClock.now
+        let ctx = hardwareMatrixContext(), profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, started = ContinuousClock.now
         let known = Array(baselineMatrixModelIDs.union(downloads.map(\.model.name)).union(extraMatrixModels.map(\.model.id)))
         let builtInNames = Set(downloads.map(\.model.name))
         refreshingList = true
         Task.detached(priority: .utility) {
-            let res = try? CloakFFI.refreshModelMatrix(dataDir: dir, profile: profile, offlineSession: offline, platform: "macos", ramGiB: UInt32(hw.memoryGiB), backend: "metal", chipTier: tier, freeDiskGiB: diskGiB, knownModelIds: known)
+            let res = try? CloakFFI.refreshModelMatrix(dataDir: ctx.dir, profile: profile, offlineSession: offline, platform: "macos", ramGiB: ctx.ramGiB, backend: "metal", chipTier: ctx.tier, freeDiskGiB: ctx.diskGiB, knownModelIds: known)
             let elapsed = started.duration(to: .now)
             if elapsed < .milliseconds(450) { try? await Task.sleep(for: .milliseconds(450) - elapsed) }
             await MainActor.run {
@@ -655,9 +645,8 @@ struct LlamaPane: View {
     }
     private func refresh() { freeDiskBytes = MacHardwareProfile.availableDiskBytes(at: Launch.layout.support); downloads.forEach { $0.refreshAsync() }; adapterDownloads.values.forEach { $0.refreshAsync() } }
     private func refreshMatrix() {
-        let hw = MacHardwareProfile.current, tier: UInt8 = switch hw.tier { case .base: 0; case .pro: 1; case .max: 2; case .ultra: 3 }
-        let diskGiB = freeDiskBytes.map { UInt32(min($0 / 1_000_000_000, UInt64(UInt32.max))) }, dir = Launch.layout.support.path
-        Task.detached(priority: .utility) { let res = try? CloakFFI.resolveModelMatrix(dataDir: dir, platform: "macos", ramGiB: UInt32(hw.memoryGiB), backend: "metal", chipTier: tier, freeDiskGiB: diskGiB); await MainActor.run { matrixResolution = res; if let res { baselineMatrixModelIDs.formUnion(res.allowedModels.map(\.model.id)) } } }
+        let ctx = hardwareMatrixContext()
+        Task.detached(priority: .utility) { let res = try? CloakFFI.resolveModelMatrix(dataDir: ctx.dir, platform: "macos", ramGiB: ctx.ramGiB, backend: "metal", chipTier: ctx.tier, freeDiskGiB: ctx.diskGiB); await MainActor.run { matrixResolution = res; if let res { baselineMatrixModelIDs.formUnion(res.allowedModels.map(\.model.id)) } } }
     }
     private static func statusPill(_ status: TestedModelRecord.QualificationStatus) -> StatusPill {
         let tone: Tone = switch status { case .verifiedDefault, .verifiedAlternative: .ready; case .evaluationCandidate: .off; case .experimentalEngine: .attention }
@@ -886,10 +875,7 @@ struct ModelSharingSection: View {
         !checking.isEmpty || (status?.liveTransfers ?? []).contains { $0.phase == "checking" || $0.phase == "downloading" || $0.phase == "verifying" || $0.phase == "seeding" }
     }
 
-    private func fmtBytes(_ b: UInt64) -> String {
-        if b == 0 { return "0 B" }
-        return ByteCountFormatter.string(fromByteCount: Int64(min(b, UInt64(Int64.max))), countStyle: .file)
-    }
+    private func fmtBytes(_ b: UInt64) -> String { CloakByteFormat.string(b) }
     private func plural(_ n: UInt64, _ s: String, _ p: String) -> String { "\(n.formatted()) \(n == 1 ? s : p)" }
     private func pluralInt(_ n: Int, _ s: String, _ p: String) -> String { "\(n.formatted()) \(n == 1 ? s : p)" }
     private func friendlyKind(_ kind: String) -> String {
@@ -949,6 +935,12 @@ struct ModelSharingSection: View {
     }
 
     @ViewBuilder
+    private func openFaceSourceLinks(_ choice: OpenFaceSelection) -> some View {
+        if let url = choice.archiveURL { DownloadSourceLink(url: url) }
+        if let url = choice.torrentURL { DownloadSourceLink(url: url) }
+    }
+
+    @ViewBuilder
     private func openFaceItemRow(_ item: OpenFaceBrowseDTO.Item) -> some View {
         let active = inProgress(item.infohashV1)
         let peerReason = item.locallyVerifiedWitnesses == 0 ? "P2P requires an approved OpenFace signature." : peerIssue
@@ -973,8 +965,7 @@ struct ModelSharingSection: View {
             if let reason = item.issue {
                 Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if let choice = item.selection {
-                if let url = choice.archiveURL { DownloadSourceLink(url: url) }
-                if let url = choice.torrentURL { DownloadSourceLink(url: url) }
+                openFaceSourceLinks(choice)
                 if active { Text("A transfer for these files is in progress.").font(.caption) }
                 else if let peerReason { Text(peerReason).font(.caption).foregroundStyle(.secondary) }
                 chatMatch(item)
@@ -1073,8 +1064,7 @@ struct ModelSharingSection: View {
         }
         ForEach(waiting.sorted { $0.id < $1.id }) { choice in
             ProgressView("Checking files for \(choice.repoId)…").controlSize(.small)
-            if let url = choice.archiveURL { DownloadSourceLink(url: url) }
-            if let url = choice.torrentURL { DownloadSourceLink(url: url) }
+            openFaceSourceLinks(choice)
         }
         if !transfers.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
@@ -1097,8 +1087,7 @@ struct ModelSharingSection: View {
                         if let choice = t.selection {
                             Text("\(choice.title) · \(choice.revision)").font(.caption.monospaced()).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
-                            if let url = choice.archiveURL { DownloadSourceLink(url: url) }
-                            if let url = choice.torrentURL { DownloadSourceLink(url: url) }
+                            openFaceSourceLinks(choice)
                             if t.phase == "checking" { ProgressView("Checking the listing and torrent…").controlSize(.small) }
                             if t.phase == "failed" && httpsModeAllowed && !inProgress(choice.infohashV1) {
                                 if t.kind == "download-https" {
@@ -1139,9 +1128,7 @@ struct ModelSharingSection: View {
                         Text([inst.licenseSpdx, fmtBytes(inst.totalBytes)].compactMap { $0 }.joined(separator: " · "))
                     }.fixedSize(horizontal: false, vertical: true)
                 }
-                if sorted.count > shown {
-                    Button("Show more bundles (\(sorted.count - shown) remaining)") { installsLimit += 12 }.buttonStyle(.borderless).font(.caption2)
-                }
+                PagedListFooter(total: sorted.count, visible: $installsLimit, step: 12, noun: "bundles", style: .borderless)
             }
         }
     }
@@ -1214,10 +1201,9 @@ struct ModelSharingSection: View {
                         }.padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Link("https://openface.co", destination: URL(string: "https://openface.co")!).font(.caption2.monospaced()).multilineTextAlignment(.leading)
-                        Link("https://github.com/openface-ai/openface", destination: URL(string: "https://github.com/openface-ai/openface")!).font(.caption2.monospaced()).multilineTextAlignment(.leading)
-                        Link("https://github.com/TheFreeIntelligenceCompany/modeltorrent", destination: URL(string: "https://github.com/TheFreeIntelligenceCompany/modeltorrent")!).font(.caption2.monospaced()).multilineTextAlignment(.leading)
-                        Link("https://github.com/ikatson/rqbit", destination: URL(string: "https://github.com/ikatson/rqbit")!).font(.caption2.monospaced()).multilineTextAlignment(.leading)
+                        ForEach(["https://openface.co", "https://github.com/openface-ai/openface", "https://github.com/TheFreeIntelligenceCompany/modeltorrent", "https://github.com/ikatson/rqbit"], id: \.self) { raw in
+                            Link(raw, destination: URL(string: raw)!).font(.caption2.monospaced()).multilineTextAlignment(.leading)
+                        }
                     }
                 }.padding(.vertical, 4)
             } label: {
@@ -1262,44 +1248,40 @@ struct ModelSharingSection: View {
         }
     }
 
+    private func invokeShareFFI<P: Encodable & Sendable, R: Decodable & Sendable>(
+        _ op: String, params: P, priority: TaskPriority = .userInitiated,
+        onComplete: @escaping @MainActor (Result<R, Error>) -> Void
+    ) {
+        Task.detached(priority: priority) {
+            let result = Result { try CloakFFI.invoke(op, params: params) as R }
+            await MainActor.run { onComplete(result) }
+        }
+    }
+
     private func loadStatus() {
         statusSeq += 1
-        let seq = statusSeq, dir = Launch.layout.support.path
-        Task.detached(priority: .utility) {
-            struct Req: Encodable { let dataDir: String }
-            let res: ModelShareStatusDTO? = try? CloakFFI.invoke("models.share_status", params: Req(dataDir: dir))
-            await MainActor.run {
-                if seq == statusSeq {
-                    if let res { status = res }
-                    else { actionError = "Could not refresh transfer status." }
-                }
-            }
+        let seq = statusSeq
+        struct Req: Encodable, Sendable { let dataDir: String }
+        invokeShareFFI("models.share_status", params: Req(dataDir: Launch.layout.support.path), priority: .utility) { (res: Result<ModelShareStatusDTO, Error>) in
+            guard seq == statusSeq else { return }
+            if case .success(let val) = res { status = val } else { actionError = "Could not refresh transfer status." }
         }
     }
 
     private func invalidateBrowse() {
-        browseSeq += 1
-        browsing = false
-        browseResult = nil
-        pendingP2PItem = nil
-        verifyingChat = nil
-        failedChat = nil
+        browseSeq += 1; browsing = false; browseResult = nil; pendingP2PItem = nil; verifyingChat = nil; failedChat = nil
     }
 
     private func browseOpenFace() {
         invalidateBrowse()
         let seq = browseSeq
         browsing = true; actionError = nil; browseLimit = 8
-        let q = searchQuery, hf = healthFilter == "all" ? nil : healthFilter, m = mirrorURL, so = safeOnly
-        let prof = settings.securityProfile.rawValue, off = settings.offlineSessionEnforced
-        Task.detached(priority: .userInitiated) {
-            struct Req: Encodable { let mirrorUrl: String?; let query: String; let health: String?; let safeOnly: Bool; let limit: Int; let securityProfile: String; let offlineSessionEnforced: Bool }
-            do {
-                let res: OpenFaceBrowseDTO = try CloakFFI.invoke("models.openface_browse", params: Req(mirrorUrl: m, query: q, health: hf, safeOnly: so, limit: 25, securityProfile: prof, offlineSessionEnforced: off))
-                await MainActor.run { if seq == browseSeq { browseResult = res; browsing = false } }
-            } catch {
-                await MainActor.run { if seq == browseSeq { actionError = error.localizedDescription; browsing = false } }
-            }
+        struct Req: Encodable, Sendable { let mirrorUrl: String?; let query: String; let health: String?; let safeOnly: Bool; let limit: Int; let securityProfile: String; let offlineSessionEnforced: Bool }
+        let req = Req(mirrorUrl: mirrorURL, query: searchQuery, health: healthFilter == "all" ? nil : healthFilter, safeOnly: safeOnly, limit: 25, securityProfile: settings.securityProfile.rawValue, offlineSessionEnforced: settings.offlineSessionEnforced)
+        invokeShareFFI("models.openface_browse", params: req) { (res: Result<OpenFaceBrowseDTO, Error>) in
+            guard seq == browseSeq else { return }
+            switch res { case .success(let val): browseResult = val; case .failure(let err): actionError = err.localizedDescription }
+            browsing = false
         }
     }
 
@@ -1310,58 +1292,43 @@ struct ModelSharingSection: View {
             dataDir: Launch.layout.support.path, securityProfile: settings.securityProfile.rawValue,
             selection: choice, useP2p: useP2P, allowDht: true,
             offlineSessionEnforced: settings.offlineSessionEnforced, explicitP2pConsent: useP2P)
-        Task.detached(priority: .userInitiated) {
-            do {
-                let transfer: ModelShareStatusDTO.Transfer = try CloakFFI.invoke("models.openface_download", params: request)
-                await MainActor.run {
-                    checking[choice.id] = nil
-                    actionMessage = "Started \(useP2P ? "P2P" : "HTTPS") for \(transfer.repoId)."
-                    loadStatus()
-                }
-            } catch {
-                await MainActor.run {
-                    checking[choice.id] = nil
-                    let code = (error as? CloakFFIError)?.code
-                    if code == "openface_catalog_changed", browseResult?.items.contains(where: { $0.id == choice.id }) == true {
-                        invalidateBrowse()
-                    }
-                    actionError = code == "openface_stopped" ? nil : "\(choice.repoId) · \(error.localizedDescription)"
-                    loadStatus()
-                }
+        invokeShareFFI("models.openface_download", params: request) { (res: Result<ModelShareStatusDTO.Transfer, Error>) in
+            checking[choice.id] = nil
+            switch res {
+            case .success(let transfer): actionMessage = "Started \(useP2P ? "P2P" : "HTTPS") for \(transfer.repoId)."
+            case .failure(let error):
+                let code = (error as? CloakFFIError)?.code
+                if code == "openface_catalog_changed", browseResult?.items.contains(where: { $0.id == choice.id }) == true { invalidateBrowse() }
+                actionError = code == "openface_stopped" ? nil : "\(choice.repoId) · \(error.localizedDescription)"
             }
+            loadStatus()
         }
     }
 
     private func startSeed(installID: String) {
         actionError = nil; actionMessage = nil
-        let dir = Launch.layout.support.path, prof = settings.securityProfile.rawValue, off = settings.offlineSessionEnforced
-        Task.detached(priority: .userInitiated) {
-            struct Req: Encodable { let dataDir, installId, securityProfile: String; let uploadCapBps: UInt64; let allowDht, offlineSessionEnforced, explicitSeedConsent: Bool }
-            do {
-                let _: ModelShareStatusDTO.Transfer = try CloakFFI.invoke("models.share_start_seed", params: Req(dataDir: dir, installId: installID, securityProfile: prof, uploadCapBps: 1_048_576, allowDht: true, offlineSessionEnforced: off, explicitSeedConsent: true))
-                await MainActor.run { actionMessage = "Started seeding \(installID). Uploads use a read-only copy (1 MiB/s cap)."; loadStatus() }
-            } catch {
-                await MainActor.run { actionError = error.localizedDescription }
+        struct Req: Encodable, Sendable { let dataDir, installId, securityProfile: String; let uploadCapBps: UInt64; let allowDht, offlineSessionEnforced, explicitSeedConsent: Bool }
+        let req = Req(dataDir: Launch.layout.support.path, installId: installID, securityProfile: settings.securityProfile.rawValue, uploadCapBps: 1_048_576, allowDht: true, offlineSessionEnforced: settings.offlineSessionEnforced, explicitSeedConsent: true)
+        invokeShareFFI("models.share_start_seed", params: req) { (res: Result<ModelShareStatusDTO.Transfer, Error>) in
+            switch res {
+            case .success: actionMessage = "Started seeding \(installID). Uploads use a read-only copy (1 MiB/s cap)."; loadStatus()
+            case .failure(let err): actionError = err.localizedDescription
             }
         }
     }
 
     private func stopTransfer(id: String?) {
         actionError = nil
-        let dir = Launch.layout.support.path
-        Task.detached(priority: .userInitiated) {
-            struct Req: Encodable { let dataDir: String; let id: String? }
-            struct Res: Decodable { let stopped: Int }
-            do {
-                let result: Res = try CloakFFI.invoke("models.share_stop", params: Req(dataDir: dir, id: id))
-                await MainActor.run {
-                    actionMessage = result.stopped > 0 ? "Stopped \(pluralInt(result.stopped, "transfer", "transfers"))." : nil
-                    if result.stopped == 0 { actionError = "No transfer stopped. A final file check may still be finishing." }
-                    loadStatus()
-                }
-            } catch {
-                await MainActor.run { actionMessage = nil; actionError = error.localizedDescription; loadStatus() }
+        struct Req: Encodable, Sendable { let dataDir: String; let id: String? }
+        struct Res: Decodable, Sendable { let stopped: Int }
+        invokeShareFFI("models.share_stop", params: Req(dataDir: Launch.layout.support.path, id: id)) { (res: Result<Res, Error>) in
+            switch res {
+            case .success(let r):
+                actionMessage = r.stopped > 0 ? "Stopped \(pluralInt(r.stopped, "transfer", "transfers"))." : nil
+                if r.stopped == 0 { actionError = "No transfer stopped. A final file check may still be finishing." }
+            case .failure(let err): actionMessage = nil; actionError = err.localizedDescription
             }
+            loadStatus()
         }
     }
 
@@ -1369,46 +1336,41 @@ struct ModelSharingSection: View {
         inspectSeq += 1
         let seq = inspectSeq
         inspectError = nil; inspectResult = nil
-        let trimmed = inspectInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task.detached(priority: .userInitiated) {
-            struct Req: Encodable { let input: String }
-            do {
-                let res: LocalTorrentInspectDTO = try CloakFFI.invoke("models.inspect_local_torrent", params: Req(input: trimmed))
-                await MainActor.run { if seq == inspectSeq { inspectResult = res } }
-            } catch {
-                await MainActor.run { if seq == inspectSeq { inspectError = error.localizedDescription } }
-            }
+        struct Req: Encodable, Sendable { let input: String }
+        invokeShareFFI("models.inspect_local_torrent", params: Req(input: inspectInput.trimmingCharacters(in: .whitespacesAndNewlines))) { (res: Result<LocalTorrentInspectDTO, Error>) in
+            guard seq == inspectSeq else { return }
+            switch res { case .success(let val): inspectResult = val; case .failure(let err): inspectError = err.localizedDescription }
         }
     }
 
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    private static func syntheticItem(
+        repoId: String, rev: String, upstream: String, h1: String, h2: String, health: String,
+        torrentUrl: String, license: String? = "Apache-2.0", denial: String? = nil, bytes: UInt64,
+        seeders: UInt64, trackerSeeders: UInt64? = nil, files: Int = 1, witnesses: Int = 1,
+        formats: [String] = ["gguf"], pickles: [String] = [], seeding: Bool = true
+    ) -> OpenFaceBrowseDTO.Item {
+        .init(repoId: repoId, repoType: "model", revision: rev, upstreamUrl: upstream, infohashV1: h1, infohashV2: h2, health: health, trustBadge: "openFaceWitnessAttested", summary: "", torrentUrl: torrentUrl, license: license, seedingDenialReason: denial, totalSizeBytes: bytes, seederCount: seeders, trackerSeeders: trackerSeeders ?? seeders, fileCount: files, locallyVerifiedWitnesses: witnesses, formats: formats, pickleWarningFiles: pickles, hasTorrentBlob: true, seedingEligible: seeding)
+    }
     private static func syntheticBrowse(mode: BreakUIFixtureMode) -> OpenFaceBrowseDTO {
         let note = "Dev fixture (\(mode.rawValue)) — exercises worst-case /break-ui catalog values."
+        let r40 = { (c: String) in String(repeating: c, count: 40) }, r64 = { (c: String) in String(repeating: c, count: 64) }
         switch mode {
         case .empty:
             return OpenFaceBrowseDTO(mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", note: note, total: 0, stats: .init(verified_repos: 0, endangered_count: 0, active_swarm_seeders: 0), items: [])
         case .one:
             return OpenFaceBrowseDTO(mirrorUrl: "https://openface.co", note: note, total: 1, stats: .init(verified_repos: 1, endangered_count: 1, active_swarm_seeders: 1), items: [
-                .init(repoId: "j/x", repoType: "model", revision: String(repeating: "a", count: 40), upstreamUrl: "https://huggingface.co/j/x", infohashV1: String(repeating: "1", count: 40), infohashV2: String(repeating: "2", count: 64), health: "endangered", trustBadge: "openFaceWitnessAttested", summary: "", torrentUrl: "https://openface.co/api/v1/torrents/2.torrent", license: "MIT", seedingDenialReason: nil, totalSizeBytes: 1, seederCount: 1, trackerSeeders: 1, fileCount: 1, locallyVerifiedWitnesses: 1, formats: ["gguf"], pickleWarningFiles: [], hasTorrentBlob: true, seedingEligible: true)
+                syntheticItem(repoId: "j/x", rev: r40("a"), upstream: "https://huggingface.co/j/x", h1: r40("1"), h2: r64("2"), health: "endangered", torrentUrl: "https://openface.co/api/v1/torrents/2.torrent", license: "MIT", bytes: 1, seeders: 1)
             ])
         case .worst:
             return OpenFaceBrowseDTO(mirrorUrl: "https://mirror.northwind-industries-holdings.example.test", note: note, total: 1284, stats: .init(verified_repos: 1284, endangered_count: 1001, active_swarm_seeders: 12840), items: [
-                .init(repoId: "northwind-ai-research-collective/Qwen3.5-27B-Instruct-LongContext-GGUF-Q4_K_M-Verified-Rev12", repoType: "model", revision: String(repeating: "a", count: 40), upstreamUrl: "https://huggingface.co/example", infohashV1: String(repeating: "a", count: 40), infohashV2: String(repeating: "b", count: 64), health: "endangered", trustBadge: "openFaceWitnessAttested", summary: "", torrentUrl: "https://example.test/t.torrent", license: nil, seedingDenialReason: "missing", totalSizeBytes: 498_474_749_563, seederCount: 1284, trackerSeeders: 1284, fileCount: 72, locallyVerifiedWitnesses: 0, formats: ["gguf", "safetensors", "onnx", "parquet", "bin", "pt", "mlx"], pickleWarningFiles: ["pytorch_model-00001.bin", "pytorch_model-00002.bin", "weights/legacy_head.pt", "checkpoint_v2.ckpt"], hasTorrentBlob: true, seedingEligible: false),
-                .init(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-model-<script>alert(1)</script>", repoType: "model", revision: String(repeating: "c", count: 40), upstreamUrl: "https://huggingface.co/example2", infohashV1: String(repeating: "c", count: 40), infohashV2: String(repeating: "d", count: 64), health: "immortal", trustBadge: "openFaceWitnessAttested", summary: "", torrentUrl: "https://example.test/t2.torrent", license: "Apache-2.0", seedingDenialReason: nil, totalSizeBytes: 0, seederCount: 1, trackerSeeders: 0, fileCount: 1, locallyVerifiedWitnesses: 1, formats: [], pickleWarningFiles: [], hasTorrentBlob: true, seedingEligible: true),
+                syntheticItem(repoId: "northwind-ai-research-collective/Qwen3.5-27B-Instruct-LongContext-GGUF-Q4_K_M-Verified-Rev12", rev: r40("a"), upstream: "https://huggingface.co/example", h1: r40("a"), h2: r64("b"), health: "endangered", torrentUrl: "https://example.test/t.torrent", license: nil, denial: "missing", bytes: 498_474_749_563, seeders: 1284, files: 72, witnesses: 0, formats: ["gguf", "safetensors", "onnx", "parquet", "bin", "pt", "mlx"], pickles: ["pytorch_model-00001.bin", "pytorch_model-00002.bin", "weights/legacy_head.pt", "checkpoint_v2.ckpt"], seeding: false),
+                syntheticItem(repoId: "Đặng-Thị-Ngọc-Hân/王秀英-نور-الهدى-model-<script>alert(1)</script>", rev: r40("c"), upstream: "https://huggingface.co/example2", h1: r40("c"), h2: r64("d"), health: "immortal", torrentUrl: "https://example.test/t2.torrent", bytes: 0, seeders: 1, trackerSeeders: 0, formats: []),
             ])
         case .many, .live:
-            let rev40 = String(repeating: "f", count: 40), h1 = String(repeating: "1", count: 40), h2 = String(repeating: "2", count: 64)
-            let items: [OpenFaceBrowseDTO.Item] = (1...120).map { i in
-                let num = String(format: "%03d", i)
-                let bytes = UInt64(i) * 512_000_000
-                return OpenFaceBrowseDTO.Item(
-                    repoId: "community-archive/open-model-variant-\(num)", repoType: "model", revision: rev40,
-                    upstreamUrl: "https://huggingface.co/example/\(i)", infohashV1: h1, infohashV2: h2,
-                    health: i % 3 == 0 ? "endangered" : "vulnerable", trustBadge: "openFaceWitnessAttested",
-                    summary: "", torrentUrl: "https://example.test/\(i).torrent", license: "Apache-2.0",
-                    seedingDenialReason: nil, totalSizeBytes: bytes, seederCount: UInt64(i), trackerSeeders: UInt64(i),
-                    fileCount: 4, locallyVerifiedWitnesses: 2, formats: ["gguf"], pickleWarningFiles: [],
-                    hasTorrentBlob: true, seedingEligible: true)
+            let rev40 = r40("f"), h1 = r40("1"), h2 = r64("2")
+            let items = (1...120).map { i in
+                syntheticItem(repoId: "community-archive/open-model-variant-\(String(format: "%03d", i))", rev: rev40, upstream: "https://huggingface.co/example/\(i)", h1: h1, h2: h2, health: i % 3 == 0 ? "endangered" : "vulnerable", torrentUrl: "https://example.test/\(i).torrent", bytes: UInt64(i) * 512_000_000, seeders: UInt64(i), files: 4, witnesses: 2)
             }
             return OpenFaceBrowseDTO(mirrorUrl: "https://openface.co", note: note, total: 1284, stats: .init(verified_repos: 1284, endangered_count: 420, active_swarm_seeders: 5120), items: items)
         }

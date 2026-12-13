@@ -379,18 +379,7 @@ fn taskmarket_runtime_inputs(runtime: &Arc<CloakRuntime>) -> (SecurityProfile, O
     let model = runtime.managed_llama.status().model_name.or_else(|| cfg.chat_models.get(&CoreDoorRoute::Local).cloned()).map(|m| sanitize_model_label(&m));
     (cfg.security_profile(), tor_port, tor.unix_socks_path, model)
 }
-async fn handle_control_taskmarket(runtime: &Arc<CloakRuntime>, action: Option<&str>, auto_accept: Option<bool>) -> (u16, Option<Vec<u8>>) {
-    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
-    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; companion_taskmarket_control(&runtime.data_dir, profile, tor_port, tor_unix, action, auto_accept, model.as_deref(), false) };
-    match out {
-        Ok(res) if res.status_code == 200 => json_resp(200, &build_control_status_json(runtime).await),
-        Ok(res) => json_resp(res.status_code, &json!({ "error": res.error.unwrap_or_else(|| "taskmarket_error".into()), "message": res.message.clone().unwrap_or_default(), "detail": res.detail.or(res.message).unwrap_or_default() })),
-        Err(_) => err_resp(500, "Could not update Taskmarket state."),
-    }
-}
-async fn handle_control_taskmarket_task_action(runtime: &Arc<CloakRuntime>, task_id: &str, action: &str) -> (u16, Option<Vec<u8>>) {
-    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
-    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; companion_taskmarket_task_action(&runtime.data_dir, profile, tor_port, tor_unix, task_id, action, model.as_deref(), false) };
+async fn finish_taskmarket_control(runtime: &Arc<CloakRuntime>, out: Result<cloak_core::CompanionTaskmarketActionOutcome, cloak_core::TaskmarketError>, err_msg: &str) -> (u16, Option<Vec<u8>>) {
     match out {
         Ok(res) if res.status_code == 200 => {
             if let Some(draft) = res.enqueue_approval { let _ = runtime.phone_companion.run_if_running(json!({ "command": "approval-create", "approval": draft })).await; }
@@ -398,8 +387,18 @@ async fn handle_control_taskmarket_task_action(runtime: &Arc<CloakRuntime>, task
             json_resp(200, &build_control_status_json(runtime).await)
         }
         Ok(res) => json_resp(res.status_code, &json!({ "error": res.error.unwrap_or_else(|| "taskmarket_error".into()), "message": res.message.clone().unwrap_or_default(), "detail": res.detail.or(res.message).unwrap_or_default() })),
-        Err(_) => err_resp(500, "Could not process Taskmarket task action."),
+        Err(_) => err_resp(500, err_msg),
     }
+}
+async fn handle_control_taskmarket(runtime: &Arc<CloakRuntime>, action: Option<&str>, auto_accept: Option<bool>) -> (u16, Option<Vec<u8>>) {
+    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
+    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; companion_taskmarket_control(&runtime.data_dir, profile, tor_port, tor_unix, action, auto_accept, model.as_deref(), false) };
+    finish_taskmarket_control(runtime, out, "Could not update Taskmarket state.").await
+}
+async fn handle_control_taskmarket_task_action(runtime: &Arc<CloakRuntime>, task_id: &str, action: &str) -> (u16, Option<Vec<u8>>) {
+    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
+    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; companion_taskmarket_task_action(&runtime.data_dir, profile, tor_port, tor_unix, task_id, action, model.as_deref(), false) };
+    finish_taskmarket_control(runtime, out, "Could not process Taskmarket task action.").await
 }
 async fn build_control_status_json(runtime: &Arc<CloakRuntime>) -> Value {
     let cfg = runtime.door_state.config();

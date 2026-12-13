@@ -317,7 +317,6 @@ public actor ConsumedSwapQuoteLedger {
         self.consumedHashes = Set(initialConsumedHashes.map { $0.lowercased() }); self.usedEphemeralAddresses = Set(initialUsedEphemeralAddresses.map { $0.lowercased() })
     }
 
-    public func isQuoteConsumed(_ exactQuoteSha256: String) -> Bool { consumedHashes.contains(exactQuoteSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
     @discardableResult public func consumeQuoteHash(_ exactQuoteSha256: String) -> Bool {
         let k = exactQuoteSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !k.isEmpty, !consumedHashes.contains(k) else { return false }; consumedHashes.insert(k); return true

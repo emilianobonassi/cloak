@@ -27,6 +27,14 @@ fn last_oauth_error_slot() -> &'static Mutex<Option<String>> {
     ERR.get_or_init(|| Mutex::new(None))
 }
 
+fn set_last_oauth_error(err: Option<String>) {
+    if let Ok(mut g) = last_oauth_error_slot().lock() { *g = err; }
+}
+
+fn json_val<T: serde::Serialize>(v: T) -> Result<Value, AppError> {
+    serde_json::to_value(v).map_err(|e| AppError::Runtime(e.to_string()))
+}
+
 fn map_err(e: OrbioError) -> AppError {
     match e {
         OrbioError::ProfileBlocked(msg) => AppError::SecurityProfileBlocked(msg),
@@ -41,26 +49,18 @@ pub async fn orbio_action(
     app: AppHandle,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<Value, AppError> {
-    let rt = Arc::clone(&runtime);
-    let p = params.unwrap_or_else(|| json!({}));
+    let (rt, p) = (Arc::clone(&runtime), params.unwrap_or_else(|| json!({})));
     let cfg = rt.door_state.config();
     let profile = cfg.security_profile();
-    let tor_proxy = rt
-        .tor_manager
-        .socks_addr()
-        .map(|addr| format!("socks5h://{addr}"));
+    let tor_proxy = rt.tor_manager.socks_addr().map(|addr| format!("socks5h://{addr}"));
     // Default to Cloak's Orbio Tor setting (`cfg.orbio_tor`, Direct HTTPS by default) so UI actions
     // honor the per-provider Orbio Tor toggle and fail closed when enabled without Tor running.
-    let via_tor = p
-        .get("viaTor")
-        .and_then(Value::as_bool)
-        .unwrap_or(cfg.orbio_tor);
+    let via_tor = p.get("viaTor").and_then(Value::as_bool).unwrap_or(cfg.orbio_tor);
     let svc = shared_orbio(rt.data_dir.clone(), tor_proxy);
 
     match action.as_str() {
         "status" => {
-            let mut val = serde_json::to_value(svc.suite_status(profile))
-                .map_err(|e| AppError::Runtime(e.to_string()))?;
+            let mut val = json_val(svc.suite_status(profile))?;
             if let Some(obj) = val.as_object_mut()
                 && let Some(err) = last_oauth_error_slot().lock().ok().and_then(|g| g.clone())
             {
@@ -69,77 +69,33 @@ pub async fn orbio_action(
             Ok(val)
         }
         "start_oauth" => {
-            if let Ok(mut g) = last_oauth_error_slot().lock() {
-                *g = None;
-            }
-            let redirect_uri = p
-                .get("redirectUri")
-                .and_then(Value::as_str)
-                .unwrap_or(ORBIO_LOOPBACK_REDIRECT_URI);
-            let extra_scopes: Vec<String> = p
-                .get("extraScopes")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
+            set_last_oauth_error(None);
+            let redirect_uri = p.get("redirectUri").and_then(Value::as_str).unwrap_or(ORBIO_LOOPBACK_REDIRECT_URI);
+            let extra_scopes: Vec<String> = p.get("extraScopes").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
             // Bind loopback port BEFORE opening the browser so fast callbacks never race listener setup.
             let listener = if redirect_uri == ORBIO_LOOPBACK_REDIRECT_URI {
-                Some(
-                    OrbioOAuthManager::bind_loopback_callback()
-                        .await
-                        .map_err(map_err)?,
-                )
-            } else {
-                None
-            };
-            let pending = svc
-                .start_oauth(profile, redirect_uri, &extra_scopes)
-                .await
-                .map_err(map_err)?;
+                Some(OrbioOAuthManager::bind_loopback_callback().await.map_err(map_err)?)
+            } else { None };
+            let pending = svc.start_oauth(profile, redirect_uri, &extra_scopes).await.map_err(map_err)?;
             let auth_url = pending.auth_url.clone();
             if let Some(listener) = listener {
-                let svc_bg = Arc::clone(&svc);
-                let app_bg = app.clone();
-                let rt_bg = Arc::clone(&rt);
+                let (svc_bg, app_bg, rt_bg) = (Arc::clone(&svc), app.clone(), Arc::clone(&rt));
                 tokio::spawn(async move {
-                    let outcome = match OrbioOAuthManager::await_loopback_callback_on(
-                        listener,
-                        Duration::from_secs(300),
-                    )
-                    .await
-                    {
+                    let outcome = match OrbioOAuthManager::await_loopback_callback_on(listener, Duration::from_secs(300)).await {
                         Ok((code, state, iss)) => {
                             let cfg_now = rt_bg.door_state.config();
-                            let prof = cfg_now.security_profile();
-                            let tor_now = rt_bg
-                                .tor_manager
-                                .socks_addr()
-                                .map(|addr| format!("socks5h://{addr}"));
-                            svc_bg.set_tor_socks_proxy(tor_now);
-                            svc_bg
-                                .complete_oauth(
-                                    prof,
-                                    &state,
-                                    &code,
-                                    iss.as_deref(),
-                                    cfg_now.orbio_tor,
-                                )
-                                .await
-                                .map(|_| ())
+                            svc_bg.set_tor_socks_proxy(rt_bg.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")));
+                            svc_bg.complete_oauth(cfg_now.security_profile(), &state, &code, iss.as_deref(), cfg_now.orbio_tor).await.map(|_| ())
                         }
                         Err(e) => Err(e),
                     };
                     match outcome {
-                        Ok(()) => {
-                            if let Ok(mut g) = last_oauth_error_slot().lock() {
-                                *g = None;
-                            }
-                        }
+                        Ok(()) => set_last_oauth_error(None),
                         Err(err) => {
                             let msg = err.to_string();
                             session_log::note("orbio", format!("OAuth callback failed: {msg}"));
-                            if let Ok(mut g) = last_oauth_error_slot().lock() {
-                                *g = Some(msg);
-                            }
+                            set_last_oauth_error(Some(msg));
                         }
                     }
                     crate::emit_snapshot(&app_bg, &rt_bg);
@@ -148,108 +104,48 @@ pub async fn orbio_action(
             if let Err(err) = app.opener().open_url(&auth_url, None::<&str>) {
                 return Err(AppError::Runtime(format!("Failed to open browser for Orbio sign-in: {err}")));
             }
-            serde_json::to_value(pending).map_err(|e| AppError::Runtime(e.to_string()))
+            json_val(pending)
         }
         "complete_oauth" => {
-            let state = p.get("state").and_then(Value::as_str).unwrap_or("");
-            let code = p.get("code").and_then(Value::as_str).unwrap_or("");
-            let iss = p.get("iss").and_then(Value::as_str);
-            let status = svc
-                .complete_oauth(profile, state, code, iss, via_tor)
-                .await
-                .map_err(map_err)?;
-            serde_json::to_value(status).map_err(|e| AppError::Runtime(e.to_string()))
+            let (state, code, iss) = (p.get("state").and_then(Value::as_str).unwrap_or(""), p.get("code").and_then(Value::as_str).unwrap_or(""), p.get("iss").and_then(Value::as_str));
+            json_val(svc.complete_oauth(profile, state, code, iss, via_tor).await.map_err(map_err)?)
         }
-        "refresh_key_info" => {
-            let info = svc.refresh_key_info(profile, via_tor).await.map_err(map_err)?;
-            serde_json::to_value(info).map_err(|e| AppError::Runtime(e.to_string()))
-        }
-        "disconnect_local" => {
-            svc.disconnect_local().await.map_err(map_err)?;
-            serde_json::to_value(svc.suite_status(profile)).map_err(|e| AppError::Runtime(e.to_string()))
-        }
+        "refresh_key_info" => json_val(svc.refresh_key_info(profile, via_tor).await.map_err(map_err)?),
+        "disconnect_local" => { svc.disconnect_local().await.map_err(map_err)?; json_val(svc.suite_status(profile)) }
         "revoke_upstream" => {
             let revoked = svc.revoke_upstream(profile, via_tor).await.map_err(map_err)?;
             Ok(json!({ "revoked": revoked, "status": svc.suite_status(profile) }))
         }
-        "list_private_models" => {
-            let models = svc.list_private_models(profile, via_tor).await.map_err(map_err)?;
-            serde_json::to_value(models).map_err(|e| AppError::Runtime(e.to_string()))
-        }
-        "list_gateway_models" => {
-            let models = svc.list_gateway_models(profile, via_tor).await.map_err(map_err)?;
-            serde_json::to_value(models).map_err(|e| AppError::Runtime(e.to_string()))
-        }
+        "list_private_models" => json_val(svc.list_private_models(profile, via_tor).await.map_err(map_err)?),
+        "list_gateway_models" => json_val(svc.list_gateway_models(profile, via_tor).await.map_err(map_err)?),
         "doctor" => {
-            let provider = p
-                .get("provider")
-                .and_then(Value::as_str)
-                .and_then(OrbioServingProvider::parse)
-                .unwrap_or(OrbioServingProvider::Phala);
-            let model = p
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_ORBIO_PHALA_MODEL);
+            let provider = p.get("provider").and_then(Value::as_str).and_then(OrbioServingProvider::parse).unwrap_or(OrbioServingProvider::Phala);
+            let model = p.get("model").and_then(Value::as_str).unwrap_or(DEFAULT_ORBIO_PHALA_MODEL);
             svc.doctor(profile, provider, model, via_tor).await.map_err(map_err)
         }
         "run_private_text" => {
-            let mut req: OrbioPrivateTextRequest = serde_json::from_value(p.clone())
-                .map_err(|e| AppError::InvalidInput(format!("invalid private text request: {e}")))?;
-            if p.get("viaTor").is_none() {
-                req.via_tor = via_tor;
-            }
-            let res = svc
-                .run_private_text_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state, |_| {})
-                .await
-                .map_err(map_err)?;
-            serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+            let mut req: OrbioPrivateTextRequest = serde_json::from_value(p.clone()).map_err(|e| AppError::InvalidInput(format!("invalid private text request: {e}")))?;
+            if p.get("viaTor").is_none() { req.via_tor = via_tor; }
+            json_val(svc.run_private_text_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state, |_| {}).await.map_err(map_err)?)
         }
         "cancel" => {
-            let op_id = p
-                .get("operationId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let cancelled = match op_id {
-                Some(id) => svc.cancel_operation(id),
-                None => svc.cancel_all_active() > 0,
-            };
+            let op_id = p.get("operationId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            let cancelled = match op_id { Some(id) => svc.cancel_operation(id), None => svc.cancel_all_active() > 0 };
             Ok(json!({ "cancelled": cancelled }))
         }
-        "list_tools" => {
-            let list = svc.list_tools(profile, via_tor).await.map_err(map_err)?;
-            serde_json::to_value(list).map_err(|e| AppError::Runtime(e.to_string()))
-        }
+        "list_tools" => json_val(svc.list_tools(profile, via_tor).await.map_err(map_err)?),
         "call_tool" => {
-            let mut req: OrbioToolCallRequest = serde_json::from_value(p.clone())
-                .map_err(|e| AppError::InvalidInput(format!("invalid tool request: {e}")))?;
-            if p.get("viaTor").is_none() {
-                req.via_tor = via_tor;
-            }
-            let res = svc
-                .call_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state)
-                .await
-                .map_err(map_err)?;
-            serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+            let mut req: OrbioToolCallRequest = serde_json::from_value(p.clone()).map_err(|e| AppError::InvalidInput(format!("invalid tool request: {e}")))?;
+            if p.get("viaTor").is_none() { req.via_tor = via_tor; }
+            json_val(svc.call_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state).await.map_err(map_err)?)
         }
-        "list_infra_tools" => {
-            let list = svc.list_infra_tools(profile, via_tor).await.map_err(map_err)?;
-            serde_json::to_value(list).map_err(|e| AppError::Runtime(e.to_string()))
-        }
+        "list_infra_tools" => json_val(svc.list_infra_tools(profile, via_tor).await.map_err(map_err)?),
         "call_infra" => {
-            let mut req: OrbioInfraCallRequest = serde_json::from_value(p.clone())
-                .map_err(|e| AppError::InvalidInput(format!("invalid infra request: {e}")))?;
-            if p.get("viaTor").is_none() {
-                req.via_tor = via_tor;
-            }
-            let res = svc
-                .call_infra_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state)
-                .await
-                .map_err(map_err)?;
-            serde_json::to_value(res).map_err(|e| AppError::Runtime(e.to_string()))
+            let mut req: OrbioInfraCallRequest = serde_json::from_value(p.clone()).map_err(|e| AppError::InvalidInput(format!("invalid infra request: {e}")))?;
+            if p.get("viaTor").is_none() { req.via_tor = via_tor; }
+            json_val(svc.call_infra_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state).await.map_err(map_err)?)
         }
-        "recent_receipts" => {
-            serde_json::to_value(svc.recent_receipts()).map_err(|e| AppError::Runtime(e.to_string()))
-        }
+        "recent_receipts" => json_val(svc.recent_receipts()),
         other => Err(AppError::InvalidInput(format!("Unknown orbio_action '{other}'"))),
     }
 }

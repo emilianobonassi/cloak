@@ -197,6 +197,11 @@ fn wallet_missing(kind: WalletKind) -> AppError {
 fn wallet_key(runtime: &CloakRuntime, kind: WalletKind) -> Result<Zeroizing<String>, AppError> {
     lock_state(&runtime.credentials)?.wallet_private_key_for_kind(kind).map(|k| Zeroizing::new(k.into())).ok_or_else(|| wallet_missing(kind))
 }
+pub(crate) async fn require_owner(app: &AppHandle, prompt: &str, cancel: &str) -> Result<(), AppError> {
+    if !confirm_owner_for(app, prompt).await? { return Err(AppError::Vault(cancel.into())); }
+    Ok(())
+}
+
 fn wallet_addr_and_key(runtime: &CloakRuntime, kind: WalletKind) -> Result<(String, Zeroizing<String>), AppError> {
     let g = lock_state(&runtime.credentials)?;
     g.wallet_address_for_kind(kind).zip(g.wallet_private_key_for_kind(kind)).map(|(a, k)| (a.into(), Zeroizing::new(k.into()))).ok_or_else(|| wallet_missing(kind))
@@ -236,9 +241,6 @@ async fn wallet_sender_key(rt: &CloakRuntime, networks: &[PaymentNetworkId], kin
 macro_rules! funds_cmds {
     (zkapi_quote $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$c:ident| $b:expr;)*) => {
         $( tauri_rt_cmd!(pub $n($($a: $t),*) -> $r, |rt| { let $c = zkapi_client(rt)?; $b.map_err(|f| press_stop(PayPress::Quote, f)) }); )*
-    };
-    ($($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$rt:ident| $b:expr;)*) => {
-        $( tauri_rt_cmd!(pub $n($($a: $t),*) -> $r, |$rt| $b); )*
     };
 }
 funds_cmds! { zkapi_quote
@@ -324,7 +326,7 @@ fn resolve_cctp_mint_gas_key(rt: &CloakRuntime, gas_wallet: Option<&str>) -> Res
     wallet_key(rt, kind).map_err(|_| AppError::NotFound(format!("Create {label} wallet first, or pick another wallet for Base ETH gas.")))
 }
 
-funds_cmds! {
+rt_cmds! { pub async
     get_zkapi_wallet_status(retry: bool) -> ZkApiWalletStatusDto, |rt| {
         let (wallet, stop) = zkapi_client(rt)?.follow_wallet(retry).await.map_err(|f| AppError::Runtime(read_stop(f)))?;
         keep_deposit_expiry(rt, &wallet)?;

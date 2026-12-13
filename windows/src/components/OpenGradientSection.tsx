@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck, Wallet } from "lucide-react";
 import { cloakIpc } from "../lib/ipc";
 import { errText, formatCount, formatDecimalString, formatInt, shortMiddle } from "../lib/format";
+import { useAsyncAction, useFilteredPage } from "../lib/hooks";
 import { SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, CopyButton, KvList, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner } from "./primitives";
 
@@ -75,12 +76,10 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
   const [relayDraft, setRelayDraft] = useState("");
   const [pcrDraft, setPcrDraft] = useState("");
   const [capDraft, setCapDraft] = useState("5.0");
-  const [teeQuery, setTeeQuery] = useState("");
-  const [teesShown, setTeesShown] = useState(PAGE_SIZE);
   const [receiptsShown, setReceiptsShown] = useState(PAGE_SIZE);
-  const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const action = useAsyncAction(async (fn: () => Promise<void>) => { setNote(null); await fn(); await refresh(); });
+  const { busy, error, setError, run } = action;
 
   const refresh = useCallback(async () => {
     try {
@@ -90,26 +89,14 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
       ]);
       setStatus(st); setReceipts(r); setRelayDraft(st.relayUrl); setPcrDraft(st.expectedPcrHash ?? "");
     } catch (e) { setError(errText(e)); }
-  }, []);
+  }, [setError]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
-  const run = async (fn: () => Promise<void>) => {
-    setBusy(true); setError(null); setNote(null);
-    try { await fn(); await refresh(); } catch (e) { setError(errText(e)); } finally { setBusy(false); }
-  };
-
   const capError = useMemo(() => validateOpgCap(capDraft), [capDraft]);
   const relayError = useMemo(() => validateRelayUrl(relayDraft), [relayDraft]);
-  const filteredTees = useMemo(() => {
-    const q = teeQuery.trim().toLowerCase();
-    if (!q) return tees;
-    return tees.filter((t) =>
-      t.endpoint.toLowerCase().includes(q)
-      || t.teeId.toLowerCase().includes(q)
-      || t.pcrHash.toLowerCase().includes(q)
-      || t.paymentAddress.toLowerCase().includes(q));
-  }, [tees, teeQuery]);
+  const teesPage = useFilteredPage(tees, (t, q) =>
+    t.endpoint.toLowerCase().includes(q) || t.teeId.toLowerCase().includes(q) || t.pcrHash.toLowerCase().includes(q) || t.paymentAddress.toLowerCase().includes(q), PAGE_SIZE);
 
   const permit2Fmt = opg ? formatPermit2Allowance(opg.permit2AllowanceDisplay) : null;
 
@@ -231,7 +218,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
             <SubtlePanel className="p-3.5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[12.5px] font-semibold">Optional AWS Nitro Enclave PCR Pin (Fail-Closed)</p>
-                <button type="button" disabled={busy || !canReachCloud} className="cloak-btn-secondary inline-flex items-center gap-1 shrink-0" onClick={() => void run(async () => { const list = await cloakIpc.opengradientAction<OgTee[]>("list_active_tees"); setTees(list); setTeesShown(PAGE_SIZE); setNote(`Loaded ${formatCount(list.length, "active enclave", "active enclaves")} from TEERegistry.`); })}><RefreshCw aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />Discover Enclaves</button>
+                <button type="button" disabled={busy || !canReachCloud} className="cloak-btn-secondary inline-flex items-center gap-1 shrink-0" onClick={() => void run(async () => { const list = await cloakIpc.opengradientAction<OgTee[]>("list_active_tees"); setTees(list); teesPage.resetPage(); setNote(`Loaded ${formatCount(list.length, "active enclave", "active enclaves")} from TEERegistry.`); })}><RefreshCw aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />Discover Enclaves</button>
               </div>
               <div className="flex flex-wrap gap-2">
                 <input type="text" value={pcrDraft} onChange={(e) => setPcrDraft(e.target.value)} placeholder="Optional 0x... 64-hex PCR hash" className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
@@ -241,15 +228,15 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
                 <div className="space-y-2 pt-1">
                   {tees.length > 5 && (
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <input type="search" value={teeQuery} onChange={(e) => { setTeeQuery(e.target.value); setTeesShown(PAGE_SIZE); }} placeholder="Filter enclaves by endpoint, ID, or PCR…" className="cloak-input min-w-[12rem] flex-1" />
-                      <span className="text-[11px] text-muted tabular-nums">Showing {formatInt(Math.min(teesShown, filteredTees.length))} of {formatInt(filteredTees.length)}</span>
+                      <input type="search" value={teesPage.query} onChange={(e) => teesPage.setQuery(e.target.value)} placeholder="Filter enclaves by endpoint, ID, or PCR…" className="cloak-input min-w-[12rem] flex-1" />
+                      <span className="text-[11px] text-muted tabular-nums">Showing {formatInt(Math.min(teesPage.shown, teesPage.filtered.length))} of {formatInt(teesPage.filtered.length)}</span>
                     </div>
                   )}
-                  {filteredTees.length === 0 ? (
+                  {teesPage.filtered.length === 0 ? (
                     <p className="text-[12px] text-muted">No active enclaves match your filter.</p>
                   ) : (
                     <div className="space-y-1.5 max-h-64 overflow-y-auto">
-                      {filteredTees.slice(0, teesShown).map((t) => (
+                      {teesPage.filtered.slice(0, teesPage.shown).map((t) => (
                         <div key={t.teeId} className="rounded-[7px] border border-hairline bg-card px-3 py-2 text-[11.5px] space-y-1">
                           <div className="flex items-center justify-between gap-2">
                             <span className="min-w-0 flex-1 font-mono-cloak font-medium truncate" title={t.endpoint}>{t.endpoint}</span>
@@ -261,7 +248,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
                           </div>
                         </div>
                       ))}
-                      <ShowMoreFooter shown={Math.min(teesShown, filteredTees.length)} total={filteredTees.length} step={PAGE_SIZE} onMore={() => setTeesShown((n) => n + PAGE_SIZE)} />
+                      <ShowMoreFooter shown={Math.min(teesPage.shown, teesPage.filtered.length)} total={teesPage.filtered.length} step={PAGE_SIZE} onMore={teesPage.showMore} />
                     </div>
                   )}
                 </div>

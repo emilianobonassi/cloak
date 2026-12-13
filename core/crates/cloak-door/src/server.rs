@@ -51,6 +51,29 @@ const BOUNDLESS_DEFAULT_MODEL: &str = "deepseek/deepseek-v4-flash-0731";
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type Reworder = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<String>, DoorFailure>> + Send + Sync>;
 
+pub(crate) async fn emit_completion_as_stream(
+    tx: &mpsc::Sender<StreamEvent>, raw: &[u8], redaction_map: Option<&RedactionMap>, started_host: Option<&str>,
+) -> Result<(), DoorFailure> {
+    let (final_bytes, _) = match redaction_map {
+        Some(m) => PrivacyShield::restore_completion_json(raw, m),
+        None => (raw.to_vec(), 0),
+    };
+    let parsed: Value = serde_json::from_slice(&final_bytes).map_err(|_| DoorFailure::invalid_upstream())?;
+    let text = parsed.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
+    let finish = parsed.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("stop").to_string();
+    let usage = parsed.get("usage").and_then(cloak_core::NormalizedTokenUsage::from_usage_value);
+    if let Some(host) = started_host {
+        let _ = tx.send(StreamEvent::Started {
+            upstream_request_id: parsed.get("id").and_then(Value::as_str).map(str::to_string),
+            served_host: host.into(),
+            model_version: parsed.get("model").and_then(Value::as_str).map(str::to_string),
+        }).await;
+    }
+    if !text.is_empty() { let _ = tx.send(StreamEvent::TextDelta { text }).await; }
+    let _ = tx.send(StreamEvent::Completed { finish_reason: finish, usage, cost: None, tool_calls: Vec::new() }).await;
+    Ok(())
+}
+
 pub trait UpstreamAdapter: Send + Sync {
     fn list_models<'a>(&'a self, route: DoorRoute) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>>;
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>>;
@@ -58,22 +81,8 @@ pub trait UpstreamAdapter: Send + Sync {
     fn complete_stream<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str, redaction_map: Option<RedactionMap>) -> BoxFuture<'a, Result<mpsc::Receiver<StreamEvent>, DoorFailure>> {
         Box::pin(async move {
             let raw = self.complete(route, openai_body, identity).await?;
-            let (final_bytes, _) = match redaction_map {
-                Some(ref m) => PrivacyShield::restore_completion_json(&raw, m),
-                None => (raw, 0),
-            };
-            let parsed: Value = serde_json::from_slice(&final_bytes).map_err(|_| DoorFailure::invalid_upstream())?;
-            let text = parsed.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
-            let finish = parsed.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("stop").to_string();
-            let usage = parsed.get("usage").and_then(cloak_core::NormalizedTokenUsage::from_usage_value);
             let (tx, rx) = mpsc::channel(8);
-            let _ = tx.send(StreamEvent::Started {
-                upstream_request_id: parsed.get("id").and_then(Value::as_str).map(str::to_string),
-                served_host: route.destination_host().into(),
-                model_version: parsed.get("model").and_then(Value::as_str).map(str::to_string),
-            }).await;
-            if !text.is_empty() { let _ = tx.send(StreamEvent::TextDelta { text }).await; }
-            let _ = tx.send(StreamEvent::Completed { finish_reason: finish, usage, cost: None, tool_calls: Vec::new() }).await;
+            emit_completion_as_stream(&tx, &raw, redaction_map.as_ref(), Some(route.destination_host())).await?;
             Ok(rx)
         })
     }
@@ -156,18 +165,13 @@ impl UpstreamAdapter for LoopbackUpstreamAdapter {
             let (tx, rx) = mpsc::channel(32);
             tokio::spawn(async move {
                 if !is_sse {
-                    if let Ok(raw) = resp.bytes().await {
-                        let (final_bytes, _) = match redaction_map { Some(ref m) => PrivacyShield::restore_completion_json(&raw, m), None => (raw.to_vec(), 0) };
-                        if let Ok(parsed) = serde_json::from_slice::<Value>(&final_bytes) {
-                            let text = parsed.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
-                            let finish = parsed.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("stop").to_string();
-                            let usage = parsed.get("usage").and_then(cloak_core::NormalizedTokenUsage::from_usage_value);
-                            if !text.is_empty() { let _ = tx.send(StreamEvent::TextDelta { text }).await; }
-                            let _ = tx.send(StreamEvent::Completed { finish_reason: finish, usage, cost: None, tool_calls: Vec::new() }).await;
-                            return;
-                        }
+                    let ok = match resp.bytes().await {
+                        Ok(raw) => emit_completion_as_stream(&tx, &raw, redaction_map.as_ref(), None).await.is_ok(),
+                        Err(_) => false,
+                    };
+                    if !ok {
+                        let _ = tx.send(StreamEvent::Failed { code: "local_failed".into(), message: "Local server returned an unreadable reply.".into() }).await;
                     }
-                    let _ = tx.send(StreamEvent::Failed { code: "local_failed".into(), message: "Local server returned an unreadable reply.".into() }).await;
                     return;
                 }
                 let mut tr = crate::provider_stream::IncrementalSseTranslator::new("127.0.0.1", model, redaction_map);
@@ -215,52 +219,43 @@ fn requests_local_only(headers: &HeaderMap, requested_model: &str) -> bool {
         || requested_model.eq_ignore_ascii_case("cloak/cloak-local-only")
 }
 
+struct SessionLruMap<V> { map: HashMap<SessionKey, V>, order: VecDeque<SessionKey> }
+impl<V> Default for SessionLruMap<V> { fn default() -> Self { Self { map: HashMap::new(), order: VecDeque::new() } } }
+impl<V: Default> SessionLruMap<V> {
+    fn touch(&mut self, key: &SessionKey) -> &mut V {
+        if key.1.is_some() {
+            if let Some(pos) = self.order.iter().position(|k| k == key) { self.order.remove(pos); }
+            self.order.push_back(key.clone());
+            while self.order.len() > MAX_SESSION_SCOPES {
+                if let Some(oldest) = self.order.pop_front() { self.map.remove(&oldest); }
+            }
+        }
+        self.map.entry(key.clone()).or_default()
+    }
+    fn get(&self, key: &SessionKey) -> Option<&V> { self.map.get(key) }
+    fn remove_app(&mut self, app_id: Uuid) {
+        self.map.retain(|(id, _), _| *id != app_id);
+        self.order.retain(|(id, _)| *id != app_id);
+    }
+}
+
 struct DoorInner {
     config: CloakConfig,
     apps: Vec<ConnectedAppRecord>,
     apps_path: Option<PathBuf>,
     apps_stamp: Option<(std::time::SystemTime, u64)>,
     spend_ledger: SpendLedger,
-    redaction_maps: HashMap<SessionKey, RedactionMap>,
-    redaction_session_order: VecDeque<SessionKey>,
+    redaction_maps: SessionLruMap<RedactionMap>,
     activity: VecDeque<ActivityEntryDto>,
     models_cache: HashMap<DoorRoute, (Instant, Vec<u8>)>,
     provider_health: ProviderHealth,
     boxes: HashMap<Uuid, AgentBox>,
-    memories: HashMap<SessionKey, Arc<tokio::sync::Mutex<Memory>>>,
-    memory_session_order: VecDeque<SessionKey>,
+    memories: SessionLruMap<Arc<tokio::sync::Mutex<Memory>>>,
 }
 
 impl DoorInner {
-    fn touch_redaction_map(&mut self, key: &SessionKey) -> &mut RedactionMap {
-        if key.1.is_some() {
-            if let Some(pos) = self.redaction_session_order.iter().position(|k| k == key) {
-                self.redaction_session_order.remove(pos);
-            }
-            self.redaction_session_order.push_back(key.clone());
-            while self.redaction_session_order.len() > MAX_SESSION_SCOPES {
-                if let Some(oldest) = self.redaction_session_order.pop_front() {
-                    self.redaction_maps.remove(&oldest);
-                }
-            }
-        }
-        self.redaction_maps.entry(key.clone()).or_default()
-    }
-
-    fn touch_memory(&mut self, key: &SessionKey) -> Arc<tokio::sync::Mutex<Memory>> {
-        if key.1.is_some() {
-            if let Some(pos) = self.memory_session_order.iter().position(|k| k == key) {
-                self.memory_session_order.remove(pos);
-            }
-            self.memory_session_order.push_back(key.clone());
-            while self.memory_session_order.len() > MAX_SESSION_SCOPES {
-                if let Some(oldest) = self.memory_session_order.pop_front() {
-                    self.memories.remove(&oldest);
-                }
-            }
-        }
-        Arc::clone(self.memories.entry(key.clone()).or_default())
-    }
+    fn touch_redaction_map(&mut self, key: &SessionKey) -> &mut RedactionMap { self.redaction_maps.touch(key) }
+    fn touch_memory(&mut self, key: &SessionKey) -> Arc<tokio::sync::Mutex<Memory>> { Arc::clone(self.memories.touch(key)) }
 }
 
 struct AgentBox { pass: String, fingerprint: [u8; 32], route: DoorRoute }
@@ -279,11 +274,9 @@ impl DoorState {
     pub fn new(config: CloakConfig, spend_ledger: SpendLedger, upstream: Arc<dyn UpstreamAdapter>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(DoorInner {
-                config, apps: Vec::new(), apps_path: None, apps_stamp: None, spend_ledger, redaction_maps: HashMap::new(),
-                redaction_session_order: VecDeque::new(),
+                config, apps: Vec::new(), apps_path: None, apps_stamp: None, spend_ledger, redaction_maps: SessionLruMap::default(),
                 activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES), models_cache: HashMap::new(),
-                provider_health: ProviderHealth::default(), boxes: HashMap::new(),
-                memories: HashMap::new(), memory_session_order: VecDeque::new(),
+                provider_health: ProviderHealth::default(), boxes: HashMap::new(), memories: SessionLruMap::default(),
             })),
             upstream, reworder: Arc::default(), context_backend: Arc::default(), neural_pii: Arc::default(),
             decision_engine: Arc::new(DecisionEngine::default()),
@@ -319,18 +312,6 @@ impl DoorState {
         g.config.clone()
     }
     pub fn spend_snapshot(&self) -> SpendSnapshot { self.lock_inner().spend_ledger.snapshot(Utc::now()) }
-    pub(crate) fn authorize_direct_spend(&self, quote: &SpendQuote, policy: &SpendPolicy, now: chrono::DateTime<Utc>) -> SpendDecision {
-        self.lock_inner().spend_ledger.authorize(quote, policy, None, None, None, now)
-    }
-    pub(crate) fn settle_direct_spend(&self, reservation_id: Uuid, actual_micro_usd: u64, tx_hash: Option<String>, cost_source: SpendCostSource) {
-        self.lock_inner().spend_ledger.settle_detailed(reservation_id, actual_micro_usd, None, tx_hash, Some(cost_source), None, None);
-    }
-    pub(crate) fn release_direct_spend(&self, reservation_id: Uuid, failed: bool) {
-        self.lock_inner().spend_ledger.release(reservation_id, failed);
-    }
-    pub(crate) fn mark_direct_spend_ambiguous(&self, reservation_id: Uuid) {
-        self.lock_inner().spend_ledger.mark_ambiguous(reservation_id);
-    }
     pub fn all_spend_receipts(&self) -> Vec<SpendReceipt> { self.lock_inner().spend_ledger.all_receipts() }
     pub fn clear_spend_receipts(&self) { self.lock_inner().spend_ledger.clear_history(); }
     pub fn quarantined_spend_ledger(&self) -> Option<PathBuf> { self.lock_inner().spend_ledger.quarantined_file_path().map(Path::to_path_buf) }
@@ -339,48 +320,20 @@ impl DoorState {
     }
 }
 
-impl cloak_core::orbio::OrbioSpendSink for DoorState {
-    fn authorize(
-        &self,
-        quote: &SpendQuote,
-        policy: &cloak_core::SpendPolicy,
-        now: chrono::DateTime<Utc>,
-    ) -> SpendDecision {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .spend_ledger
-            .authorize(quote, policy, None, None, None, now)
+impl cloak_core::SpendSink for DoorState {
+    fn authorize(&self, quote: &SpendQuote, policy: &cloak_core::SpendPolicy, now: chrono::DateTime<Utc>) -> SpendDecision {
+        self.lock_inner().spend_ledger.authorize(quote, policy, None, None, None, now)
     }
-
-    fn release(&self, reservation_id: Uuid, failed: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .spend_ledger
-            .release(reservation_id, failed);
-    }
-
+    fn release(&self, reservation_id: Uuid, failed: bool) { self.lock_inner().spend_ledger.release(reservation_id, failed); }
     fn mark_ambiguous(&self, reservation_id: Uuid, source: Option<SpendCostSource>) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock_inner();
         match source {
             Some(s) => g.spend_ledger.mark_ambiguous_with_source(reservation_id, s),
             None => g.spend_ledger.mark_ambiguous(reservation_id),
         }
     }
-
-    fn settle(
-        &self,
-        reservation_id: Uuid,
-        actual_micro_usd: u64,
-        source: SpendCostSource,
-        tx_hash: Option<String>,
-    ) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .spend_ledger
-            .settle_detailed(reservation_id, actual_micro_usd, None, tx_hash, Some(source), None, None);
+    fn settle(&self, reservation_id: Uuid, actual_micro_usd: u64, source: SpendCostSource, tx_hash: Option<String>) {
+        self.lock_inner().spend_ledger.settle_detailed(reservation_id, actual_micro_usd, None, tx_hash, Some(source), None, None);
     }
 }
 
@@ -402,10 +355,8 @@ impl DoorState {
         let mut g = self.lock_inner();
         let before = g.apps.len();
         g.apps.retain(|a| a.id != app_id);
-        g.redaction_maps.retain(|(id, _), _| *id != app_id);
-        g.redaction_session_order.retain(|(id, _)| *id != app_id);
-        g.memories.retain(|(id, _), _| *id != app_id);
-        g.memory_session_order.retain(|(id, _)| *id != app_id);
+        g.redaction_maps.remove_app(app_id);
+        g.memories.remove_app(app_id);
         g.apps.len() != before
     }
     pub fn list_recent_activity(&self) -> Vec<ActivityEntryDto> { self.lock_inner().activity.iter().cloned().collect() }
@@ -667,10 +618,8 @@ impl GuestDoor {
             let mut g = self.state.lock_inner();
             let inner = &mut *g;
             for (conv, _) in inner.boxes.drain() {
-                inner.redaction_maps.retain(|(id, _), _| *id != conv);
-                inner.redaction_session_order.retain(|(id, _)| *id != conv);
-                inner.memories.retain(|(id, _), _| *id != conv);
-                inner.memory_session_order.retain(|(id, _)| *id != conv);
+                inner.redaction_maps.remove_app(conv);
+                inner.memories.remove_app(conv);
             }
         }
         let _ = self.closed.send(());
@@ -1507,15 +1456,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         let mut rx = match state.upstream.complete_stream(route, outbound_bytes, &identity, map).await {
             Ok(rx) => rx,
-            Err(err) => {
-                let uncharged = hold::nothing_charged(&err);
-                if let Some(res_id) = reservation_id { let mut g = state.lock_inner(); if uncharged { g.spend_ledger.release(res_id, true); } else { g.spend_ledger.mark_ambiguous(res_id); } }
-                if let Some(ref mut ph) = perm_hold { if uncharged { ph.release(); } else { ph.charge_ambiguous(); } }
-                state.record_outcome(route, Some(&model), Some(err.code), is_accepted_paid_work_uncertain(err.code, reservation_id.is_some()));
-                log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), format!("Upstream error ({}).", err.code), started);
-                if leaves_tor_circuit_in_doubt(err.code) { state.rotate_identity(&session_key).await; }
-                return err.into_http_response(anthropic);
-            }
+            Err(err) => return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await,
         };
         let (tx, body_rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
         let (st, m_id, m_lbl, ep, sk) = (state.clone(), model.clone(), model_label.clone(), endpoint.to_string(), session_key.clone());
@@ -1534,50 +1475,18 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                     _ => {}
                 }
                 if let StreamEvent::Completed { ref usage, cost, .. } = ev {
-                    let mut settled_for_task: u64 = 0;
                     if let Some(res_id) = reservation_id {
-                        let mut g = st.lock_inner();
-                        if let Some(vc) = cost && let Some(compute_micro_usd) = vc.total_compute_micro_usd() {
-                            g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Reported), vc.diem_micro_units(), vc.usd_micro_units());
-                            if let Some(ref mut h) = ph { h.settle(compute_micro_usd); }
-                            settled_for_task = compute_micro_usd;
+                        let outcome = if let Some(vc) = cost && let Some(compute_micro_usd) = vc.total_compute_micro_usd() {
+                            hold::ChargeOutcome::Reported { compute_micro_usd, diem_micro_usd: vc.diem_micro_units(), usd_micro_usd: vc.usd_micro_units() }
                         } else {
                             let synth = serde_json::to_vec(&json!({"usage": usage.as_ref().map(|u| json!({"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens}))})).unwrap_or_default();
-                            match hold::charge_detailed(&synth, pricing, route) {
-                                hold::ChargeOutcome::Reported { compute_micro_usd, diem_micro_usd, usd_micro_usd } => {
-                                    g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Reported), diem_micro_usd, usd_micro_usd);
-                                    if let Some(ref mut h) = ph { h.settle(compute_micro_usd); }
-                                    settled_for_task = compute_micro_usd;
-                                }
-                                hold::ChargeOutcome::Estimated { compute_micro_usd } => {
-                                    g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Estimated), None, None);
-                                    if let Some(ref mut h) = ph { h.settle(compute_micro_usd); }
-                                    settled_for_task = compute_micro_usd;
-                                }
-                                hold::ChargeOutcome::Unknown => {
-                                    g.spend_ledger.mark_ambiguous_with_source(res_id, SpendCostSource::Unknown);
-                                    if let Some(ref mut h) = ph { h.charge_ambiguous(); }
-                                }
-                            }
-                        }
-                    }
-                    if settled_for_task > 0 && let (Some(tid), Some(dir)) = (header_task_id.as_deref(), tm_data_dir.as_deref()) {
-                        cloak_core::record_task_cloud_spend(dir, tid, settled_for_task, Some(&admitted.name));
+                            hold::charge_detailed(&synth, pricing, route)
+                        };
+                        settle_charge_outcome(&st, res_id, outcome, &mut ph, None, header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name);
                     }
                     st.record_outcome(route, Some(&m_id), None, false);
-                    let cache_note = usage.as_ref().and_then(|u| u.cached_prompt_tokens.filter(|&c| c > 0).map(|c| {
-                        u.cache_hit_percent().map_or_else(|| format!(" · {c} cached"), |p| format!(" · {c} cached ({p}%)"))
-                    })).unwrap_or_default();
-                    st.record_activity(ActivityEntryDto {
-                        id: Uuid::new_v4(), timestamp: Utc::now(), app_id: admitted.app_id(), app_name: admitted.name.clone(),
-                        route, model: Some(m_lbl.clone()), endpoint: ep.clone(), stage: "answered".into(), status_code: 200,
-                        shielded_count: masked_count, restored_count: 0, blocked_secret_kinds: Vec::new(), error_code: None,
-                        summary: format!("Streamed via {} ({masked_count} masked){cache_note}.", route.provider_name()), duration_ms: started.elapsed().as_millis() as u64,
-                        prompt_tokens: usage.as_ref().and_then(|u| u.prompt_tokens),
-                        completion_tokens: usage.as_ref().and_then(|u| u.completion_tokens),
-                        cached_prompt_tokens: usage.as_ref().and_then(|u| u.cached_prompt_tokens),
-                        cache_write_tokens: usage.as_ref().and_then(|u| u.cache_write_tokens),
-                    });
+                    let cache_note = format_cache_note(usage.as_ref());
+                    record_answered_activity(&st, &admitted, route, m_lbl.clone(), ep.clone(), masked_count, 0, format!("Streamed via {} ({masked_count} masked){cache_note}.", route.provider_name()), started, usage.as_ref());
                     settled = true;
                 }
                 if let Some(frame) = crate::provider_stream::encode_openai_sse_chunk(&m_id, &ev) && tx.send(Ok(bytes::Bytes::from(frame))).await.is_err() { break; }
@@ -1602,30 +1511,13 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        if let Some(ref dec) = economy_decision {
-            h.insert(axum::http::header::HeaderName::from_static("x-cloak-economy-decision"), HeaderValue::from_static(dec.decision.header_value()));
-            if let Ok(hv) = HeaderValue::from_str(&dec.reason) { h.insert(axum::http::header::HeaderName::from_static("x-cloak-economy-reason"), hv); }
-        }
-        if degraded_reason.is_some() { h.insert(axum::http::header::HeaderName::from_static("x-cloak-privacy-mode"), HeaderValue::from_static("degraded-regex-only")); }
+        apply_cloak_response_headers(h, economy_decision.as_ref(), degraded_reason.is_some());
         return resp;
     }
     let raw_completion = {
         let raw = match state.upstream.complete(route, outbound_bytes, &identity).await {
             Ok(b) => b,
-            Err(err) => {
-                let uncharged = hold::nothing_charged(&err);
-                if let Some(res_id) = reservation_id {
-                    let mut g = state.lock_inner();
-                    if uncharged { g.spend_ledger.release(res_id, true); } else { g.spend_ledger.mark_ambiguous(res_id); }
-                }
-                if let Some(ref mut ph) = perm_hold {
-                    if uncharged { ph.release(); } else { ph.charge_ambiguous(); }
-                }
-                state.record_outcome(route, Some(&model), Some(err.code), is_accepted_paid_work_uncertain(err.code, reservation_id.is_some()));
-                log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), format!("Upstream error ({}).", err.code), started);
-                if leaves_tor_circuit_in_doubt(err.code) { state.rotate_identity(&session_key).await; }
-                return err.into_http_response(anthropic);
-            }
+            Err(err) => return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await,
         };
         let mut out = if route == DoorRoute::Local && !declared_tools.is_empty() {
             let healed = cloak_core::heal_local_completion_tool_calls(&raw, &declared_tools, shield_policy.block_secrets);
@@ -1661,63 +1553,19 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     match answered {
         Ok((content_type, response_body, restored_count)) => {
             if let Some((res_id, outcome)) = settlement {
-                let mut is_unknown = false;
-                let settled = {
-                    let mut g = state.lock_inner();
-                    match outcome {
-                        hold::ChargeOutcome::Reported { compute_micro_usd, diem_micro_usd, usd_micro_usd } => {
-                            g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Reported), diem_micro_usd, usd_micro_usd);
-                            compute_micro_usd
-                        }
-                        hold::ChargeOutcome::Estimated { compute_micro_usd } => {
-                            g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Estimated), None, None);
-                            compute_micro_usd
-                        }
-                        hold::ChargeOutcome::Unknown => {
-                            g.spend_ledger.mark_ambiguous_with_source(res_id, SpendCostSource::Unknown);
-                            is_unknown = true;
-                            0
-                        }
-                    }
-                };
-                if let Some(ref mut ph) = perm_hold {
-                    if is_unknown { ph.charge_ambiguous(); } else { ph.settle(settled); }
-                } else if settled > 0 && let (Some(app_id), Some(b)) = (admitted.app_id(), state.context_backend.get()) {
-                    b.record_inference_spend(app_id, settled);
-                }
-                if settled > 0 && let (Some(tid), Some(dir)) = (header_task_id.as_deref(), tm_data_dir.as_deref()) {
-                    cloak_core::record_task_cloud_spend(dir, tid, settled, Some(&admitted.name));
-                }
+                settle_charge_outcome(&state, res_id, outcome, &mut perm_hold, admitted.app_id(), header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name);
             }
             state.record_outcome(route, Some(&model), None, false);
             let deg = if degraded_reason.is_some() { " [regex-only fallback]" } else { "" };
-            let cache_note = parsed_usage.as_ref().and_then(|u| u.cached_prompt_tokens.filter(|&c| c > 0).map(|c| {
-                u.cache_hit_percent().map_or_else(|| format!(" · {c} cached"), |p| format!(" · {c} cached ({p}%)"))
-            })).unwrap_or_default();
-            state.record_activity(ActivityEntryDto {
-                id: Uuid::new_v4(), timestamp: Utc::now(), app_id: admitted.app_id(), app_name: admitted.name,
-                route, model: Some(model_label), endpoint: endpoint.into(), stage: "answered".into(), status_code: 200,
-                shielded_count: masked_count, restored_count, blocked_secret_kinds: Vec::new(), error_code: None,
-                summary: format!("Answered via {} ({reworded} reworded, {masked_count} masked, {restored_count} restored){cache_note}{deg}.", route.provider_name()),
-                duration_ms: started.elapsed().as_millis() as u64,
-                prompt_tokens: parsed_usage.as_ref().and_then(|u| u.prompt_tokens),
-                completion_tokens: parsed_usage.as_ref().and_then(|u| u.completion_tokens),
-                cached_prompt_tokens: parsed_usage.as_ref().and_then(|u| u.cached_prompt_tokens),
-                cache_write_tokens: parsed_usage.as_ref().and_then(|u| u.cache_write_tokens),
-            });
+            let cache_note = format_cache_note(parsed_usage.as_ref());
+            record_answered_activity(&state, &admitted, route, model_label, endpoint.into(), masked_count, restored_count, format!("Answered via {} ({reworded} reworded, {masked_count} masked, {restored_count} restored){cache_note}{deg}.", route.provider_name()), started, parsed_usage.as_ref());
             let mut resp = ok_response(content_type, response_body);
             if let Some(pct) = parsed_usage.as_ref().and_then(cloak_core::NormalizedTokenUsage::cache_hit_percent)
                 && let Ok(hv) = HeaderValue::from_str(&pct.to_string())
             {
                 resp.headers_mut().insert(axum::http::header::HeaderName::from_static("x-cloak-prompt-cache-hit-pct"), hv);
             }
-            if let Some(ref dec) = economy_decision {
-                resp.headers_mut().insert(axum::http::header::HeaderName::from_static("x-cloak-economy-decision"), HeaderValue::from_static(dec.decision.header_value()));
-                if let Ok(hv) = HeaderValue::from_str(&dec.reason) { resp.headers_mut().insert(axum::http::header::HeaderName::from_static("x-cloak-economy-reason"), hv); }
-            }
-            if degraded_reason.is_some() {
-                resp.headers_mut().insert(axum::http::header::HeaderName::from_static("x-cloak-privacy-mode"), HeaderValue::from_static("degraded-regex-only"));
-            }
+            apply_cloak_response_headers(resp.headers_mut(), economy_decision.as_ref(), degraded_reason.is_some());
             resp
         }
         Err(err) => {
@@ -1727,6 +1575,87 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             err.into_http_response(anthropic)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_upstream_failure(
+    state: &DoorState, admitted: &AdmittedApp, route: DoorRoute, model: &str, model_label: String, endpoint: &str,
+    session_key: &SessionKey, reservation_id: Option<Uuid>, perm_hold: &mut Option<OpenPermissionHold>,
+    masked_count: usize, started: Instant, anthropic: bool, err: DoorFailure,
+) -> Response {
+    let uncharged = hold::nothing_charged(&err);
+    if let Some(res_id) = reservation_id {
+        let mut g = state.lock_inner();
+        if uncharged { g.spend_ledger.release(res_id, true); } else { g.spend_ledger.mark_ambiguous(res_id); }
+    }
+    if let Some(ph) = perm_hold.as_mut() { if uncharged { ph.release(); } else { ph.charge_ambiguous(); } }
+    state.record_outcome(route, Some(model), Some(err.code), is_accepted_paid_work_uncertain(err.code, reservation_id.is_some()));
+    log_door_failure(state, admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), format!("Upstream error ({}).", err.code), started);
+    if leaves_tor_circuit_in_doubt(err.code) { state.rotate_identity(session_key).await; }
+    err.into_http_response(anthropic)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_charge_outcome(
+    state: &DoorState, res_id: Uuid, outcome: hold::ChargeOutcome, perm_hold: &mut Option<OpenPermissionHold>,
+    fallback_app_id: Option<Uuid>, header_task_id: Option<&str>, tm_data_dir: Option<&Path>, app_name: &str,
+) {
+    let mut is_unknown = false;
+    let settled = {
+        let mut g = state.lock_inner();
+        match outcome {
+            hold::ChargeOutcome::Reported { compute_micro_usd, diem_micro_usd, usd_micro_usd } => {
+                g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Reported), diem_micro_usd, usd_micro_usd);
+                compute_micro_usd
+            }
+            hold::ChargeOutcome::Estimated { compute_micro_usd } => {
+                g.spend_ledger.settle_detailed(res_id, compute_micro_usd, None, None, Some(SpendCostSource::Estimated), None, None);
+                compute_micro_usd
+            }
+            hold::ChargeOutcome::Unknown => {
+                g.spend_ledger.mark_ambiguous_with_source(res_id, SpendCostSource::Unknown);
+                is_unknown = true;
+                0
+            }
+        }
+    };
+    if let Some(ph) = perm_hold.as_mut() {
+        if is_unknown { ph.charge_ambiguous(); } else { ph.settle(settled); }
+    } else if settled > 0 && let (Some(app_id), Some(b)) = (fallback_app_id, state.context_backend.get()) {
+        b.record_inference_spend(app_id, settled);
+    }
+    if settled > 0 && let (Some(tid), Some(dir)) = (header_task_id, tm_data_dir) {
+        cloak_core::record_task_cloud_spend(dir, tid, settled, Some(app_name));
+    }
+}
+
+fn format_cache_note(usage: Option<&cloak_core::NormalizedTokenUsage>) -> String {
+    usage.and_then(|u| u.cached_prompt_tokens.filter(|&c| c > 0).map(|c| {
+        u.cache_hit_percent().map_or_else(|| format!(" · {c} cached"), |p| format!(" · {c} cached ({p}%)"))
+    })).unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_answered_activity(
+    state: &DoorState, admitted: &AdmittedApp, route: DoorRoute, model_label: String, endpoint: String,
+    masked_count: usize, restored_count: usize, summary: String, started: Instant, usage: Option<&cloak_core::NormalizedTokenUsage>,
+) {
+    state.record_activity(ActivityEntryDto {
+        id: Uuid::new_v4(), timestamp: Utc::now(), app_id: admitted.app_id(), app_name: admitted.name.clone(),
+        route, model: Some(model_label), endpoint, stage: "answered".into(), status_code: 200,
+        shielded_count: masked_count, restored_count, blocked_secret_kinds: Vec::new(), error_code: None, summary,
+        duration_ms: started.elapsed().as_millis() as u64,
+        prompt_tokens: usage.and_then(|u| u.prompt_tokens), completion_tokens: usage.and_then(|u| u.completion_tokens),
+        cached_prompt_tokens: usage.and_then(|u| u.cached_prompt_tokens), cache_write_tokens: usage.and_then(|u| u.cache_write_tokens),
+    });
+}
+
+fn apply_cloak_response_headers(h: &mut HeaderMap, economy_decision: Option<&cloak_core::EconomyRouteDecision>, degraded: bool) {
+    if let Some(dec) = economy_decision {
+        h.insert(axum::http::header::HeaderName::from_static("x-cloak-economy-decision"), HeaderValue::from_static(dec.decision.header_value()));
+        if let Ok(hv) = HeaderValue::from_str(&dec.reason) { h.insert(axum::http::header::HeaderName::from_static("x-cloak-economy-reason"), hv); }
+    }
+    if degraded { h.insert(axum::http::header::HeaderName::from_static("x-cloak-privacy-mode"), HeaderValue::from_static("degraded-regex-only")); }
 }
 
 fn is_accepted_paid_work_uncertain(code: &str, has_reservation: bool) -> bool {

@@ -3,14 +3,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::Duration,
 };
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use alloy::transports::http::reqwest::{Method, Url};
 use async_trait::async_trait;
@@ -74,6 +74,25 @@ pub enum AssetRoute {
     },
 }
 
+impl AssetRoute {
+    pub fn is_native_eth(addr: &str) -> bool { addr.eq_ignore_ascii_case(NATIVE_ETH_SENTINEL) }
+    pub fn external_symbol(&self) -> &str {
+        match self { Self::DirectPoolAsset { symbol, .. } => symbol, Self::YieldShareWrapped { external_symbol, .. } => external_symbol }
+    }
+    pub fn pool_asset_address(&self) -> &str {
+        match self { Self::DirectPoolAsset { pool_asset_address, .. } => pool_asset_address, Self::YieldShareWrapped { share_token_address, .. } => share_token_address }
+    }
+    pub fn pool_decimals(&self) -> u8 {
+        match self { Self::DirectPoolAsset { decimals, .. } => *decimals, Self::YieldShareWrapped { share_decimals, .. } => *share_decimals }
+    }
+    pub fn matches_symbol(&self, sym: &str) -> bool {
+        match self {
+            Self::DirectPoolAsset { symbol, .. } => symbol.eq_ignore_ascii_case(sym),
+            Self::YieldShareWrapped { external_symbol, share_symbol, .. } => external_symbol.eq_ignore_ascii_case(sym) || share_symbol.eq_ignore_ascii_case(sym),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyPoolsChainManifest {
@@ -100,6 +119,16 @@ pub struct PrivacyPoolsChainManifest {
     pub relayer_signer_eoa: &'static str,
     pub swaps_supported: bool,
     pub asset_routes: Vec<AssetRoute>,
+}
+
+impl PrivacyPoolsChainManifest {
+    pub fn find_chain(chain_id: u64) -> Option<Self> {
+        frozen_chain_manifests().into_iter().find(|m| m.chain_id == chain_id)
+    }
+    pub fn by_chain_id(chain_id: u64, place: &'static str) -> Result<Self, Failure> {
+        Self::find_chain(chain_id)
+            .ok_or_else(|| Failure::invalid_request("Unsupported Privacy Pools chain ID.", place))
+    }
 }
 
 fn direct_route(
@@ -770,6 +799,26 @@ impl PrivacyPoolsBroker {
         })
     }
 
+    pub async fn post_json(
+        &mut self,
+        role: BrokerRole,
+        op_id: &str,
+        url: impl Into<String>,
+        body: &Value,
+        json_place: &'static str,
+    ) -> Result<Value, Failure> {
+        let req = BrokerHttpRequest {
+            role,
+            op_id: op_id.to_owned(),
+            method: "POST".to_owned(),
+            url: url.into(),
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body_base64: Some(base64_encode(body.to_string().as_bytes())),
+        };
+        let (_status, bytes, _sha) = self.execute_raw(&req).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Failure::network(json_place))
+    }
+
     async fn execute_raw(
         &mut self,
         req: &BrokerHttpRequest,
@@ -1033,6 +1082,16 @@ pub struct VerifiedCircuitFiles {
     pub verification_key_sha256: String,
 }
 
+impl VerifiedCircuitFiles {
+    pub fn to_worker_json(&self) -> Value {
+        json!({
+            "wasmPath": self.wasm_path, "wasmSha256": self.wasm_sha256,
+            "provingKeyPath": self.proving_key_path, "provingKeySha256": self.proving_key_sha256,
+            "verificationKeyPath": self.verification_key_path, "verificationKeySha256": self.verification_key_sha256,
+        })
+    }
+}
+
 pub struct VerifiedArtifactCache {
     root_dir: PathBuf,
     gateway_base_urls: Vec<String>,
@@ -1137,27 +1196,7 @@ impl VerifiedArtifactCache {
                             "pp artifact sha256",
                         ));
                     }
-                    let mut tmp = dest.as_os_str().to_os_string();
-                    tmp.push(".tmp");
-                    let tmp_path = PathBuf::from(tmp);
-                    if tmp_path.exists() {
-                        #[cfg(unix)]
-                        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-                        let _ = fs::remove_file(&tmp_path);
-                    }
-                    {
-                        let mut opts = OpenOptions::new();
-                        opts.write(true).create(true).truncate(true);
-                        #[cfg(unix)]
-                        opts.mode(0o600);
-                        let mut f = opts
-                            .open(&tmp_path)
-                            .map_err(|_| Failure::internal("pp cache tmp open"))?;
-                        f.write_all(&bytes).map_err(|_| Failure::internal("pp cache tmp write"))?;
-                        f.sync_all().map_err(|_| Failure::internal("pp cache tmp sync"))?;
-                    }
-                    fs::rename(&tmp_path, dest)
-                        .map_err(|_| Failure::internal("pp cache atomic rename"))?;
+                    csw2::write_atomic(dest, &bytes, "pp cache atomic write")?;
                     #[cfg(unix)]
                     fs::set_permissions(dest, fs::Permissions::from_mode(0o400))
                         .map_err(|_| Failure::internal("pp cache readonly chmod"))?;

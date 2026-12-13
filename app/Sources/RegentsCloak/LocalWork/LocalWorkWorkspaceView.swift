@@ -121,7 +121,7 @@ struct TaskmarketView: View {
     @Bindable var settings: AppSettings
     let supervisor: Supervisor
     @State private var store: TaskmarketStore
-    @State private var showAllInterrupted = false; @State private var showAdvanced = false; @State private var recoveryCopied = false; @State private var overlapConfirmedOpID: String?
+    @State private var showAllInterrupted = false; @State private var showAdvanced = false; @State private var overlapConfirmedOpID: String?
     @State private var browseLimit = 50; @State private var artifactLimit = 50; @State private var leaderboardLimit = 50; @State private var opsLimit = 50; @State private var actionQueueLimit = 50; @State private var eventsLimit = 50; @State private var submissionsLimit = 50
     @State private var inspectorChecksLimit = 50; @State private var manifestArtifactsLimit = 50; @State private var holdoutResultsLimit = 50; @State private var diffChangesLimit = 50; @State private var advisoryConcernsLimit = 50
     init(settings: AppSettings, supervisor: Supervisor) { self.settings = settings; self.supervisor = supervisor; self._store = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor)) }
@@ -381,14 +381,14 @@ struct TaskmarketView: View {
             else if tasks.isEmpty && store.snap?.networkGate.allowed == true { Text(browseEmptyText).font(.caption).foregroundStyle(.secondary) }
             else {
                 ForEach(tasks.prefix(browseLimit)) { richTaskCard($0.summary) }
-                if tasks.count > browseLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, tasks.count - browseLimit))) more (\(TaskmarketHelpers.formatCount(tasks.count - browseLimit)) remaining)") { browseLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
+                PagedListFooter(total: tasks.count, visible: $browseLimit, style: .push)
             }
         }
         Section("Stage Deliverable & Pre-Send Leak Check") {
             HStack(alignment: .bottom, spacing: 12) {
                 labeledInput("Task ID", text: $store.stageTaskID, placeholder: "0x… or TSK-…", width: 170)
-                VStack(alignment: .leading, spacing: 4) { Text("Role").font(.caption2).foregroundStyle(.secondary); Picker("Role", selection: $store.stageRole) { ForEach(TaskmarketArtifactRole.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.menu).labelsHidden().fixedSize() }
-                VStack(alignment: .leading, spacing: 4) { Text("Local check").font(.caption2).foregroundStyle(.secondary); Picker("Check", selection: $store.stageCheckKind) { Text("Non-empty UTF-8").tag("nonEmptyText"); Text("Valid JSON").tag("jsonValid"); Text("Normalized CSV").tag("csvNormalized"); Text("Size <= 5 MB").tag("fileSizeBounds") }.pickerStyle(.menu).labelsHidden().fixedSize() }
+                labeledPicker("Role", selection: $store.stageRole) { ForEach(TaskmarketArtifactRole.allCases) { Text($0.rawValue).tag($0) } }
+                labeledPicker("Local check", selection: $store.stageCheckKind) { Text("Non-empty UTF-8").tag("nonEmptyText"); Text("Valid JSON").tag("jsonValid"); Text("Normalized CSV").tag("csvNormalized"); Text("Size <= 5 MB").tag("fileSizeBounds") }
                 Spacer(minLength: 8)
                 Button("Pick File & Check…") { Task { await store.pickAndStageArtifact() } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.stageTaskID.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -414,7 +414,7 @@ struct TaskmarketView: View {
                         if let disc = art.leakScan.advisoryDisclaimer, !disc.isEmpty { Text(disc).font(.caption2).foregroundStyle(.secondary) }
                     }.padding(.vertical, 2)
                 }
-                if allArts.count > artifactLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, allArts.count - artifactLimit))) more") { artifactLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
+                PagedListFooter(total: allArts.count, visible: $artifactLimit, style: .push)
             }
         }
     }
@@ -430,8 +430,8 @@ struct TaskmarketView: View {
             }
             HStack(alignment: .bottom, spacing: 12) {
                 labeledInput("Reward (\(net.stableSymbol))", text: $store.postRewardUSD, placeholder: "1.00", width: 104); labeledInput("Fee Ceiling", text: $store.postFeeUSD, placeholder: "0.05", width: 88); labeledInput("Duration (hrs)", text: $store.postDurationHours, placeholder: "24", width: 92)
-                VStack(alignment: .leading, spacing: 4) { Text("Mode").font(.caption2).foregroundStyle(.secondary); Picker("Mode", selection: $store.postMode) { Text("claim").tag("claim"); Text("bounty").tag("bounty") }.pickerStyle(.menu).labelsHidden().fixedSize() }
-                VStack(alignment: .leading, spacing: 4) { Text("Terms").font(.caption2).foregroundStyle(.secondary); Picker("Terms", selection: $store.postTermsPreset) { ForEach(TaskmarketTermsPreset.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.menu).labelsHidden().fixedSize() }
+                labeledPicker("Mode", selection: $store.postMode) { Text("claim").tag("claim"); Text("bounty").tag("bounty") }
+                labeledPicker("Terms", selection: $store.postTermsPreset) { ForEach(TaskmarketTermsPreset.allCases) { Text($0.rawValue).tag($0) } }
                 Spacer(minLength: 0)
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -460,16 +460,9 @@ struct TaskmarketView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Deterministic zero-shell checks sealed locally in Cloak's vault. Workers never see these assertions — Cloak auto-grades quarantined submissions locally.").font(.caption2).foregroundStyle(.secondary)
                         TMFlowLayout(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Check Type").font(.caption2).foregroundStyle(.secondary)
-                                Picker("Holdout Type", selection: $store.newHoldoutKind) {
-                                    Text("JSON Pointer Equals").tag("jsonPointerEquals")
-                                    Text("JSON Numeric Range").tag("jsonNumericRange")
-                                    Text("CSV Cell Equals (row:col)").tag("csvCellEquals")
-                                    Text("Regex Match").tag("regexMatch")
-                                    Text("Contains Text").tag("containsText")
-                                    Text("Exact SHA-256").tag("exactSha256")
-                                }.labelsHidden().fixedSize()
+                            labeledPicker("Check Type", selection: $store.newHoldoutKind) {
+                                Text("JSON Pointer Equals").tag("jsonPointerEquals"); Text("JSON Numeric Range").tag("jsonNumericRange"); Text("CSV Cell Equals (row:col)").tag("csvCellEquals")
+                                Text("Regex Match").tag("regexMatch"); Text("Contains Text").tag("containsText"); Text("Exact SHA-256").tag("exactSha256")
                             }
                             labeledInput("Label", text: $store.newHoldoutLabel, placeholder: "Hidden RMSE check", width: 140)
                             if ["jsonPointerEquals", "jsonNumericRange", "csvCellEquals"].contains(store.newHoldoutKind) {
@@ -602,10 +595,10 @@ struct TaskmarketView: View {
             }
         }
         Section("General & Network") {
-            Toggle(isOn: Binding(get: { store.snap?.config.enabled ?? false }, set: { v in Task { await store.patchConfig(enabled: v) } })) { VStack(alignment: .leading, spacing: 2) { Text("Enable Taskmarket"); Text("Allows supervised browsing, task drafting, and Touch ID-gated paid actions.").font(.caption).foregroundStyle(.secondary) } }.toggleStyle(.switch).accessibilityIdentifier("cloak.taskmarket.toggleEnabled")
-            Toggle(isOn: Binding(get: { store.snap?.config.paused ?? false }, set: { v in Task { await store.patchConfig(paused: v) } })) { VStack(alignment: .leading, spacing: 2) { Text("Pause All New Commitments"); Text("Stops both worker claims and task postings while keeping active commitments intact.").font(.caption).foregroundStyle(.secondary) } }.toggleStyle(.switch).accessibilityIdentifier("cloak.taskmarket.togglePaused")
-            Toggle(isOn: Binding(get: { store.snap?.config.workerPaused ?? false }, set: { v in Task { await store.patchConfig(workerPaused: v) } })) { VStack(alignment: .leading, spacing: 2) { Text("Pause Worker Earning Only"); Text("Pauses new worker claims while still letting you and your agents post tasks as a requester.").font(.caption).foregroundStyle(.secondary) } }.toggleStyle(.switch)
-            Toggle(isOn: Binding(get: { store.snap?.config.agentRequesterEnabled ?? true }, set: { v in Task { await store.patchConfig(agentRequesterEnabled: v) } })) { VStack(alignment: .leading, spacing: 2) { Text("Allow Agent Task Requests (MCP)"); Text("Lets connected local or cloud agents draft & propose public Taskmarket tasks up to your approval gate.").font(.caption).foregroundStyle(.secondary) } }.toggleStyle(.switch)
+            SubtitledSwitchRow(title: "Enable Taskmarket", subtitle: "Allows supervised browsing, task drafting, and Touch ID-gated paid actions.", isOn: Binding(get: { store.snap?.config.enabled ?? false }, set: { v in Task { await store.patchConfig(enabled: v) } })).accessibilityIdentifier("cloak.taskmarket.toggleEnabled")
+            SubtitledSwitchRow(title: "Pause All New Commitments", subtitle: "Stops both worker claims and task postings while keeping active commitments intact.", isOn: Binding(get: { store.snap?.config.paused ?? false }, set: { v in Task { await store.patchConfig(paused: v) } })).accessibilityIdentifier("cloak.taskmarket.togglePaused")
+            SubtitledSwitchRow(title: "Pause Worker Earning Only", subtitle: "Pauses new worker claims while still letting you and your agents post tasks as a requester.", isOn: Binding(get: { store.snap?.config.workerPaused ?? false }, set: { v in Task { await store.patchConfig(workerPaused: v) } }))
+            SubtitledSwitchRow(title: "Allow Agent Task Requests (MCP)", subtitle: "Lets connected local or cloud agents draft & propose public Taskmarket tasks up to your approval gate.", isOn: Binding(get: { store.snap?.config.agentRequesterEnabled ?? true }, set: { v in Task { await store.patchConfig(agentRequesterEnabled: v) } }))
             LabeledContent("Default Agent Harness") {
                 Picker("Default Agent Harness", selection: Binding(get: { store.snap?.config.defaultAgentHarness ?? "" }, set: { v in Task { await store.patchConfig(defaultAgentHarness: .some(v.isEmpty ? nil : v)) } })) {
                     Text("Cloak Isolated Chat (Built-in)").tag("")
@@ -624,7 +617,7 @@ struct TaskmarketView: View {
                     Button("Save Rule") { Task { await store.patchConfig(disclosureReviewRule: .some(TaskmarketHelpers.nonEmpty(store.disclosureRuleText))) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
             }
-            Toggle(isOn: Binding(get: { store.isBaseSepoliaTesting }, set: { v in Task { await store.setBaseSepoliaTesting(v) } })) { VStack(alignment: .leading, spacing: 2) { Text("Base Sepolia Testnet"); Text("Default is Base Mainnet (8453 · api.taskmarket.dev). Enable to switch to Base Sepolia (84532) for testing.").font(.caption).foregroundStyle(.secondary) } }.toggleStyle(.switch).accessibilityIdentifier("cloak.taskmarket.toggleTestnet")
+            SubtitledSwitchRow(title: "Base Sepolia Testnet", subtitle: "Default is Base Mainnet (8453 · api.taskmarket.dev). Enable to switch to Base Sepolia (84532) for testing.", isOn: Binding(get: { store.isBaseSepoliaTesting }, set: { v in Task { await store.setBaseSepoliaTesting(v) } })).accessibilityIdentifier("cloak.taskmarket.toggleTestnet")
             LabeledContent("Legal Terms") {
                 HStack(spacing: 8) {
                     if store.legalAccepted { StatusPill("Accepted", .ready) }
@@ -651,7 +644,7 @@ struct TaskmarketView: View {
         }
         Section("Earning Guardrails & Device Grant") {
             Text("This computer may view work and prepare results up to your rolling 24h fee cap. Cloak always asks before publishing results, funding tasks, or deciding payment.").font(.caption).foregroundStyle(.secondary)
-            Toggle(isOn: Binding(get: { store.snap?.config.requireBiometricOnFinancialOps ?? true }, set: { v in Task { await store.patchConfig(requireBiometricOnFinancialOps: v) } })) { VStack(alignment: .leading, spacing: 2) { Text("Require Touch ID / Device Auth on Financial Actions"); Text("Prompts macOS biometric or password confirmation before approving paid writes.").font(.caption).foregroundStyle(.secondary) } }.toggleStyle(.switch).accessibilityIdentifier("cloak.taskmarket.toggleBiometric")
+            SubtitledSwitchRow(title: "Require Touch ID / Device Auth on Financial Actions", subtitle: "Prompts macOS biometric or password confirmation before approving paid writes.", isOn: Binding(get: { store.snap?.config.requireBiometricOnFinancialOps ?? true }, set: { v in Task { await store.patchConfig(requireBiometricOnFinancialOps: v) } })).accessibilityIdentifier("cloak.taskmarket.toggleBiometric")
             VStack(alignment: .leading, spacing: 8) {
                 Text("Rolling 24h Fee Allowance · Spent: \(TaskmarketHelpers.formatMicro(store.snap?.config.grant.feeSpentMicroUsd ?? 0)) · Expiry: \(TaskmarketHelpers.formatIsoShort(store.snap?.config.grant.expiresAt))").font(.caption).foregroundStyle(.secondary)
                 HStack(alignment: .bottom, spacing: 12) {
@@ -685,7 +678,7 @@ struct TaskmarketView: View {
                     Divider()
                     Text("Prepare Manual Worker / Requester Operation").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     TMFlowLayout(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 4) { Text("Action").font(.caption2).foregroundStyle(.secondary); Picker("Action", selection: $store.manualAction) { ForEach(TaskmarketManualAction.allCases) { Text($0.label).tag($0) } }.pickerStyle(.menu).labelsHidden().fixedSize() }
+                        labeledPicker("Action", selection: $store.manualAction) { ForEach(TaskmarketManualAction.allCases) { Text($0.label).tag($0) } }
                         labeledInput("Task ID", text: $store.actionTaskID, placeholder: "0x…", width: 150); labeledInput("Worker 0x…", text: $store.actionWorker, placeholder: "0x…", width: 185); labeledInput("Artifact ID", text: $store.actionArtifactID, placeholder: "uuid", width: 140)
                         labeledInput("Note / Reason", text: $store.actionNote, placeholder: "optional", width: 160); labeledInput("Escrow USD", text: $store.actionEscrowUSD, placeholder: "0.00", width: 78); labeledInput("Fee USD", text: $store.actionFeeUSD, placeholder: "0.05", width: 74)
                         Button("Prepare") { let body = store.manualAction.requestBodyJSON(worker: store.actionWorker, note: store.actionNote); Task { await store.prepareOp(kind: store.manualAction.rawValue, taskID: TaskmarketHelpers.nonEmpty(store.actionTaskID), worker: TaskmarketHelpers.nonEmpty(store.actionWorker), artifactID: TaskmarketHelpers.nonEmpty(store.actionArtifactID), bodyJSON: body, escrowMicro: TaskmarketHelpers.parseMicro(store.actionEscrowUSD), feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(store.actionTaskID.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -720,7 +713,7 @@ struct TaskmarketView: View {
                     }
                 }
             }
-            if store.actionQueue.count > actionQueueLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, store.actionQueue.count - actionQueueLimit))) more") { actionQueueLimit += 50 }.buttonStyle(.cloakPush).controlSize(.mini) }
+            PagedListFooter(total: store.actionQueue.count, visible: $actionQueueLimit, style: .push).controlSize(.mini)
         }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
     }
     @ViewBuilder private var highlightedSection: some View {
@@ -823,7 +816,7 @@ struct TaskmarketView: View {
                         if let err = op.lastError { Text(err).font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                     }.padding(.vertical, 3)
                 }
-                if ops.count > opsLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, ops.count - opsLimit))) more") { opsLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
+                PagedListFooter(total: ops.count, visible: $opsLimit, style: .push)
             } else { Text("No persisted Taskmarket operations yet. Prepare an action or let a local agent propose one via MCP.").font(.caption).foregroundStyle(.secondary) }
         }
     }
@@ -841,7 +834,7 @@ struct TaskmarketView: View {
                 ForEach(events.suffix(eventsLimit).reversed()) { ev in
                     HStack { Text(ev.kind).font(.callout.weight(.medium)); if let tid = ev.taskId { Text(tid).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }; Spacer(); Text(ev.createdAt ?? ev.id.prefix(10).description).font(.caption2).foregroundStyle(.secondary) }
                 }
-                if events.count > eventsLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, events.count - eventsLimit))) more events") { eventsLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
+                PagedListFooter(total: events.count, visible: $eventsLimit, noun: "events", style: .push)
             } else { Text("No market events polled yet.").font(.caption).foregroundStyle(.secondary) }
         }
     }
@@ -864,7 +857,7 @@ struct TaskmarketView: View {
                         VStack(alignment: .trailing, spacing: 2) { Text(TaskmarketHelpers.formatSignedMicro(r.totalNetProfitMicroUsd)).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(r.totalNetProfitMicroUsd >= 0 ? .green : .red); Text(TaskmarketHelpers.formatSignedUsdPerHour(r.netUsdPerHour)).font(.caption2.monospacedDigit()).foregroundStyle(r.netUsdPerHour < 0 ? .red : .secondary) }
                     }.padding(.vertical, 2)
                 }
-                if rows.count > leaderboardLimit { Button("Show \(TaskmarketHelpers.formatCount(min(50, rows.count - leaderboardLimit))) more") { leaderboardLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small) }
+                PagedListFooter(total: rows.count, visible: $leaderboardLimit, style: .push)
             } else { Text("No task outcomes recorded yet.").font(.caption).foregroundStyle(.secondary) }
             DisclosureGroup("Record Task Outcome") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -972,6 +965,12 @@ struct TaskmarketView: View {
                 .frame(minWidth: min(width, 72), idealWidth: width, maxWidth: maxWidth ?? width)
         }
     }
+    private func labeledPicker<Selection: Hashable, Content: View>(_ title: String, selection: Binding<Selection>, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Picker(title, selection: selection, content: content).pickerStyle(.menu).labelsHidden().fixedSize()
+        }
+    }
     @ViewBuilder private var sheetErrorBanner: some View {
         if let err = store.errorText, !err.isEmpty { InlineNoticeBanner(err, tone: .blocked) }
     }
@@ -1024,11 +1023,7 @@ struct TaskmarketView: View {
                                     ForEach(Array(d.checks.prefix(inspectorChecksLimit).enumerated()), id: \.offset) { _, chk in
                                         Text("• \(chk.summaryLine)").font(.caption.monospacedDigit()).foregroundStyle(chk.kind == "commandCheck" ? .orange : .primary).fixedSize(horizontal: false, vertical: true)
                                     }
-                                    if d.checks.count > inspectorChecksLimit {
-                                        let rem = d.checks.count - inspectorChecksLimit
-                                        Button("Show \(TaskmarketHelpers.formatCount(min(50, rem))) more checks (\(TaskmarketHelpers.formatCount(rem)) remaining)") { inspectorChecksLimit += 50 }
-                                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                    }
+                                    PagedListFooter(total: d.checks.count, visible: $inspectorChecksLimit, noun: "checks", style: .push)
                                 }
                             }
                             if !d.pendingActions.isEmpty {
@@ -1152,11 +1147,7 @@ struct TaskmarketView: View {
                                     }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy).fixedSize()
                                 }.padding(8).background(sel ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                             }
-                            if list.submissions.count > submissionsLimit {
-                                let rem = list.submissions.count - submissionsLimit
-                                Button("Show \(TaskmarketHelpers.formatCount(min(50, rem))) more (\(TaskmarketHelpers.formatCount(rem)) remaining)") { submissionsLimit += 50 }
-                                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                            }
+                            PagedListFooter(total: list.submissions.count, visible: $submissionsLimit, style: .push)
                             if let sub = store.selectedSubmission {
                                 let selSidClean = sub.submissionId?.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let selSid = (selSidClean?.isEmpty == false) ? selSidClean : nil
@@ -1186,11 +1177,7 @@ struct TaskmarketView: View {
                                                         StatusPill(art.hasSha256 ? "SHA-256 OK" : "Missing", art.hasSha256 ? .ready : .blocked)
                                                     }
                                                 }
-                                                if man.artifacts.count > manifestArtifactsLimit {
-                                                    let rem = man.artifacts.count - manifestArtifactsLimit
-                                                    Button("Show \(TaskmarketHelpers.formatCount(min(50, rem))) more artifacts (\(TaskmarketHelpers.formatCount(rem)) remaining)") { manifestArtifactsLimit += 50 }
-                                                        .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                                }
+                                                PagedListFooter(total: man.artifacts.count, visible: $manifestArtifactsLimit, noun: "artifacts", style: .push)
                                             }
                                         }
                                         if let sid = selSid {
@@ -1227,11 +1214,7 @@ struct TaskmarketView: View {
                                                                     .font(.caption2).foregroundStyle(r.status == "passed" ? .green : (r.status == "unsupported" ? .orange : .red))
                                                                     .fixedSize(horizontal: false, vertical: true)
                                                             }
-                                                            if hr.results.count > holdoutResultsLimit {
-                                                                let rem = hr.results.count - holdoutResultsLimit
-                                                                Button("Show \(TaskmarketHelpers.formatCount(min(50, rem))) more checks (\(TaskmarketHelpers.formatCount(rem)) remaining)") { holdoutResultsLimit += 50 }
-                                                                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                                            }
+                                                            PagedListFooter(total: hr.results.count, visible: $holdoutResultsLimit, noun: "checks", style: .push)
                                                         }
                                                     }
                                                     if !q.safetyReasons.isEmpty { Text("Safety alerts: \(q.safetyReasons.joined(separator: "; "))").font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -1255,11 +1238,7 @@ struct TaskmarketView: View {
                                                                     Text(ch.previewDiff).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(8)
                                                                 }
                                                             }
-                                                            if m.changes.count > diffChangesLimit {
-                                                                let rem = m.changes.count - diffChangesLimit
-                                                                Button("Show \(TaskmarketHelpers.formatCount(min(50, rem))) more files (\(TaskmarketHelpers.formatCount(rem)) remaining)") { diffChangesLimit += 50 }
-                                                                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                                            }
+                                                            PagedListFooter(total: m.changes.count, visible: $diffChangesLimit, noun: "files", style: .push)
                                                         }
                                                     }
                                                     if let applied = store.reintegrationOutcome {
@@ -1330,10 +1309,7 @@ struct TaskmarketView: View {
         let addrNote = cleanAddr.isEmpty
             ? "Taskmarket displays this recovery code ONLY ONCE for chain \(info.chainID)."
             : "Taskmarket displays this recovery code ONLY ONCE. Chain \(info.chainID) withdrawal address is now set to \(cleanAddr)."
-        let copyBtn = Button(recoveryCopied ? "Copied (60s clear)" : "Copy (60s clear)") {
-            ConcealedClipboard.copy(info.code, clearAfter: 60); recoveryCopied = true
-            Task { try? await Task.sleep(for: .seconds(2)); recoveryCopied = false }
-        }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+        let copyBtn = CopyActionButton("Copy (60s clear)", copiedTitle: "Copied (60s clear)", text: info.code, concealedClearAfter: 60).buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         let codeText = Text(info.code).font(.title3.monospaced().weight(.bold)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         return ActionSheetChrome(title: "Save One-Time Account Recovery Code", symbol: "key.fill", symbolTint: .orange, width: 580, minHeight: 280, height: 340, onDismissRequest: { if store.recoverySavedAcknowledged { store.activeSheet = nil } }) {
             ScrollView {
@@ -1492,11 +1468,7 @@ struct TaskmarketView: View {
                                         ForEach(Array(rev.concerns.prefix(advisoryConcernsLimit).enumerated()), id: \.offset) { _, c in
                                             Text("• \(c)").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                                         }
-                                        if rev.concerns.count > advisoryConcernsLimit {
-                                            let rem = rev.concerns.count - advisoryConcernsLimit
-                                            Button("Show \(TaskmarketHelpers.formatCount(min(50, rem))) more concerns (\(TaskmarketHelpers.formatCount(rem)) remaining)") { advisoryConcernsLimit += 50 }
-                                                .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                        }
+                                        PagedListFooter(total: rev.concerns.count, visible: $advisoryConcernsLimit, noun: "concerns", style: .push)
                                     }
                                 }
                                 Text(rev.advisoryDisclaimer).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1555,35 +1527,5 @@ struct TaskmarketView: View {
     }
     private func trackTone(_ t: String) -> Tone {
         switch t { case "confirmed": .ready; case "pending", "uncertain": .attention; case "failed": .blocked; default: .off }
-    }
-}
-struct TMFlowLayout: SwiftUI.Layout {
-    var spacing: CGFloat = 6, lineSpacing: CGFloat? = nil
-    private var rowGap: CGFloat { lineSpacing ?? spacing }
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxW = proposal.width ?? .infinity, child = maxW.isFinite ? ProposedViewSize(width: maxW, height: nil) : .unspecified
-        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
-        for s in subviews {
-            let sz = s.sizeThatFits(child), w = min(sz.width, maxW)
-            if x > 0 && x + w > maxW { y += rowH + rowGap; x = 0; rowH = 0 }
-            usedW = max(usedW, x + w); x += w + spacing; rowH = max(rowH, sz.height)
-        }
-        return CGSize(width: min(usedW, maxW), height: y + rowH)
-    }
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let maxW = bounds.width, child = ProposedViewSize(width: maxW, height: nil)
-        var rows: [[(LayoutSubview, CGSize)]] = [], cur: [(LayoutSubview, CGSize)] = [], x: CGFloat = 0
-        for s in subviews {
-            let sz = s.sizeThatFits(child), w = min(sz.width, maxW)
-            if !cur.isEmpty && x + w > maxW { rows.append(cur); cur = []; x = 0 }
-            cur.append((s, CGSize(width: w, height: sz.height))); x += w + spacing
-        }
-        if !cur.isEmpty { rows.append(cur) }
-        var y = bounds.minY
-        for row in rows {
-            let rowH = row.map(\.1.height).max() ?? 0; var rx = bounds.minX
-            for (s, sz) in row { s.place(at: CGPoint(x: rx, y: y + (rowH - sz.height) / 2), proposal: ProposedViewSize(width: sz.width, height: sz.height)); rx += sz.width + spacing }
-            y += rowH + rowGap
-        }
     }
 }

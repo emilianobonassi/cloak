@@ -5,7 +5,7 @@ import {
   ShieldCheck, Sparkles, Trash2, Vault,
 } from "lucide-react";
 import { Disclosure, HoldToConfirmButton, Modal, SegmentedControl, StatusPill } from "../components/Controls";
-import { AlertBanner, ConfirmActionBar, FormRow, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner } from "../components/primitives";
+import { AlertBanner, ConfirmActionBar, FormRow, SectionCard, SeedPhraseGrid, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner } from "../components/primitives";
 import { AnonFundsTermsGateCard, AnonFundsTermsModal } from "../components/TermsGate";
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
 import { cloakIpc } from "../lib/ipc";
@@ -19,7 +19,7 @@ import { FALLBACK_SHIELDED_CHAINS, chainIdToNetworkKey, formatShieldedUnits, net
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { deviceNoun, secretAccountLabel, secretBackingName, type CloakPlatform } from "../lib/platform";
 import { errText, formatDateTime, formatInt } from "../lib/format";
-import { useAsyncAction, useTauriEvent } from "../lib/hooks";
+import { useAsyncAction, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { shouldAutoOpenShieldedWallet } from "../lib/stateHelpers";
 
 const loadSwaps = () => import("../components/ShieldedPrivateSwapPanel");
@@ -52,9 +52,7 @@ const TRANSPORT_META: Record<Exclude<TransportMode, "tor">, { pillTone: "amber" 
 
 const PhraseBlock = ({ phrase, copyLabel, onCopy, left, extra }: { phrase: string; copyLabel: string; onCopy: () => void; left?: ReactNode; extra?: ReactNode }) => (
   <div className="space-y-3">
-    <ol aria-label="Recovery phrase words" className="grid grid-cols-2 sm:grid-cols-3 gap-2 rounded-[8px] bg-subtle border border-hairline p-3">
-      {phrase.trim().split(/\s+/).filter(Boolean).map((w, i) => <li key={`${i}-${w}`} className="flex items-center gap-2 rounded-[6px] bg-card border border-hairline px-2.5 py-1.5"><span className="w-5 text-right text-[11px] tabular-nums text-muted">{i + 1}</span><span className="font-mono-cloak text-[12.5px] font-medium">{w}</span></li>)}
-    </ol>
+    <SeedPhraseGrid phrase={phrase} ariaLabel="Recovery phrase words" />
     <div className="flex flex-wrap items-center justify-between gap-2">{left}<div className="flex flex-wrap items-center gap-2"><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={onCopy}><Copy aria-hidden="true" className="h-3.5 w-3.5" /><span>{copyLabel}</span></button>{extra}</div></div>
   </div>
 );
@@ -121,43 +119,43 @@ export function ShieldedWalletView({
   const [fundedWallets, setFundedWallets] = useState<CloakBaseWalletDto[]>([]), [depositModalKind, setDepositModalKind] = useState<CloakBaseWalletDto["kind"] | null>(null);
   const loadFundedWallets = useCallback(() => { void cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).then((r) => setFundedWallets((r.wallets ?? []).filter((w) => w.stableMicroUsd > 0 || (w.nativeWei && w.nativeWei !== "0"))), () => {}); }, []);
   useEffect(() => { if (termsAccepted && status?.transportMode === "tor") loadFundedWallets(); }, [termsAccepted, status?.transportMode, loadFundedWallets]);
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]), phase2SeqRef = useRef(0), statusSeqRef = useRef(0), netSwitchRef = useRef(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]), phase2Seq = useSeqGuard(), statusSeq = useSeqGuard(), netSwitchRef = useRef(false);
   const [switchingNet, setSwitchingNet] = useState(false);
   const dev = deviceNoun(platform), sb = status?.secretBacking ?? secretBacking ?? null, vaultDegraded = Boolean(sb?.degradedFallback);
   const vaultName = sb?.backingLabel || secretBackingName(platform), acctLabel = vaultDegraded ? vaultName : secretAccountLabel(platform);
 
   const refreshPhase2 = useCallback(async () => {
-    const seq = ++phase2SeqRef.current; setLoadingPhase2(true); setPhase2Error(null);
+    const seq = phase2Seq.next(); setLoadingPhase2(true); setPhase2Error(null);
     try {
       const [poolR, notesR, actR, chainsR, stealthR, advR] = await Promise.allSettled([shieldedWalletIpc.poolStats(), shieldedWalletIpc.notesAndUtxos(), shieldedWalletIpc.activityHistory(), shieldedWalletIpc.supportedChains(), shieldedWalletIpc.stealthAddress(), shieldedWalletIpc.bn254Advisory()]);
-      if (phase2SeqRef.current !== seq) return;
+      if (!phase2Seq.isCurrent(seq)) return;
       const errs: string[] = [], take = <T,>(r: PromiseSettledResult<T>, l: string, p: T) => r.status === "fulfilled" ? r.value : (errs.push(`${l}: ${errText(r.reason)}`), p);
       setPhase2((p) => ({ pool: take(poolR, "Pool stats", p.pool), notes: take(notesR, "Notes", p.notes), activity: take(actR, "Activity", p.activity), chains: take(chainsR, "Chains", p.chains) }));
       if (stealthR.status === "fulfilled" && stealthR.value?.stealthMetaAddressUri) setStealth(stealthR.value);
       if (advR.status === "fulfilled" && advR.value?.title) setAdvisory(advR.value);
       if (errs.length) setPhase2Error(errs.join(" · "));
-    } finally { if (phase2SeqRef.current === seq) setLoadingPhase2(false); }
-  }, []);
+    } finally { if (phase2Seq.isCurrent(seq)) setLoadingPhase2(false); }
+  }, [phase2Seq]);
 
   const openAndSync = useCallback(async (next: ShieldedWalletStatusDto, seq: number, forceOpen = false) => {
-    if (statusSeqRef.current !== seq) return;
+    if (!statusSeq.isCurrent(seq)) return;
     if (shouldAutoOpenShieldedWallet(next, forceOpen)) {
-      try { next = await shieldedWalletIpc.open(); } catch (e) { if (statusSeqRef.current === seq) setErrorMsg(errText(e)); }
-      if (statusSeqRef.current !== seq) return;
+      try { next = await shieldedWalletIpc.open(); } catch (e) { if (statusSeq.isCurrent(seq)) setErrorMsg(errText(e)); }
+      if (!statusSeq.isCurrent(seq)) return;
     }
     setStatus(next); if (next.hasWallet && !next.locked && next.isOpen) void refreshPhase2();
-  }, [refreshPhase2]);
+  }, [refreshPhase2, statusSeq]);
 
   const refreshStatus = useCallback(async (autoOpen = true) => {
     if (!termsAccepted) return;
-    const seq = ++statusSeqRef.current;
+    const seq = statusSeq.next();
     try {
       setErrorMsg(null);
       const next = await shieldedWalletIpc.status();
-      if (statusSeqRef.current !== seq) return;
+      if (!statusSeq.isCurrent(seq)) return;
       if (autoOpen) await openAndSync(next, seq); else setStatus(next);
-    } catch (err) { if (statusSeqRef.current === seq) setErrorMsg(errText(err)); }
-  }, [termsAccepted, openAndSync]);
+    } catch (err) { if (statusSeq.isCurrent(seq)) setErrorMsg(errText(err)); }
+  }, [termsAccepted, openAndSync, statusSeq]);
 
   useEffect(() => { if (termsAccepted) void refreshStatus(); return () => { setRevealedPhrase(null); void shieldedWalletIpc.clearClipboard().catch(() => {}); }; }, [termsAccepted, refreshStatus]);
   useTauriEvent(shieldedWalletIpc.onProgress, (e) => {
@@ -165,7 +163,7 @@ export function ShieldedWalletView({
     if (e.kind === "artifact") setArtifactProg({ circuit: e.circuit, done: e.done, total: e.total });
     if (e.kind === "locked") { setRevealedPhrase(null); setSyncing(false); setSyncProg(null); setArtifactProg(null); void refreshStatus(false); }
   });
-  const unlockAct = useAsyncAction(async () => { const seq = ++statusSeqRef.current; const n = await shieldedWalletIpc.unlock(); if (statusSeqRef.current !== seq) return; setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); onAnnounce("Cloak Private Funds unlocked"); }, setErrorMsg);
+  const unlockAct = useAsyncAction(async () => { const seq = statusSeq.next(); const n = await shieldedWalletIpc.unlock(); if (!statusSeq.isCurrent(seq)) return; setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); onAnnounce("Cloak Private Funds unlocked"); }, setErrorMsg);
 
   const runSafe = async (fn: () => Promise<void>) => { setErrorMsg(null); try { await fn(); } catch (err) { setErrorMsg(errText(err)); } };
   const prewarmAct = useAsyncAction(async () => { setArtifactProg(null); try { await shieldedWalletIpc.prewarmArtifacts(); await refreshStatus(); onAnnounce("ZK prover artifacts verified & cached"); } finally { setArtifactProg(null); } }, setErrorMsg);
@@ -176,10 +174,10 @@ export function ShieldedWalletView({
   }, setErrorMsg);
   const createAct = useAsyncAction(async () => {
     if (!create.phrase || !create.confirmed) return;
-    const seq = ++statusSeqRef.current;
+    const seq = statusSeq.next();
     const n = await shieldedWalletIpc.create(create.phrase);
     setCreate({ active: false, phrase: null, confirmed: false });
-    if (statusSeqRef.current !== seq) return;
+    if (!statusSeq.isCurrent(seq)) return;
     setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); onAnnounce(`Wallet saved to ${vaultName}`);
   }, setErrorMsg);
   const phraseAct = useAsyncAction(async () => { setRevealedPhrase(await shieldedWalletIpc.revealPhrase()); }, setErrorMsg);
@@ -187,29 +185,29 @@ export function ShieldedWalletView({
   const handleSelectNet = (net: ShieldedWalletNetwork) => {
     if (netSwitchRef.current) return;
     netSwitchRef.current = true; setSwitchingNet(true);
-    const seq = ++statusSeqRef.current; phase2SeqRef.current += 1;
+    const seq = statusSeq.next(); phase2Seq.invalidate();
     setRevealedPhrase(null); setStealth(null); setSyncing(false); setSyncProg(null); setArtifactProg(null);
     void runSafe(async () => {
       try {
         const next = await shieldedWalletIpc.setNetwork(net);
         await openAndSync(next, seq, true);
-        if (statusSeqRef.current === seq) onAnnounce(`Cloak Private Funds network switched to ${net}`);
+        if (statusSeq.isCurrent(seq)) onAnnounce(`Cloak Private Funds network switched to ${net}`);
       } finally { netSwitchRef.current = false; setSwitchingNet(false); }
     });
   };
   const handleSync = async () => {
     if (syncing || netSwitchRef.current) return;
-    const seq = ++statusSeqRef.current; setSyncing(true); setSyncProg(null);
+    const seq = statusSeq.next(); setSyncing(true); setSyncProg(null);
     try {
       await runSafe(async () => {
         const next = await shieldedWalletIpc.sync();
-        if (statusSeqRef.current !== seq) return;
+        if (!statusSeq.isCurrent(seq)) return;
         setStatus(next); await refreshPhase2();
-        if (statusSeqRef.current !== seq) return;
+        if (!statusSeq.isCurrent(seq)) return;
         setSyncSeq((n) => n + 1); onAnnounce("Cloak Private Funds synced");
       });
     } finally {
-      if (statusSeqRef.current === seq) { setSyncing(false); setSyncProg(null); }
+      if (statusSeq.isCurrent(seq)) { setSyncing(false); setSyncProg(null); }
     }
   };
   const copySecret = (v: string, l: string, sens: boolean) => void shieldedWalletIpc.copySecret(v, sens).then((s) => onAnnounce(`${l} copied (auto-clears in ${s}s)`), (e) => onAnnounce(errText(e)));
@@ -267,7 +265,7 @@ export function ShieldedWalletView({
           <button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setModal("terms")}>Beta Terms…</button>
           {tMeta && TransportIcon && <StatusPill tone={tMeta.pillTone} icon={<TransportIcon aria-hidden="true" className="h-3 w-3" />}>{tMeta.pillLabel}</StatusPill>}
           {status.hasWallet && (syncing
-            ? <button type="button" className="cloak-btn-secondary" onClick={async () => { const seq = ++statusSeqRef.current; setSyncing(false); setSyncProg(null); const closed = await shieldedWalletIpc.close().catch(() => null); onAnnounce("Paused sync (checkpoint preserved)"); if (closed && statusSeqRef.current === seq) setStatus(closed); else void refreshStatus(false); }}>Pause sync</button>
+            ? <button type="button" className="cloak-btn-secondary" onClick={async () => { const seq = statusSeq.next(); setSyncing(false); setSyncProg(null); const closed = await shieldedWalletIpc.close().catch(() => null); onAnnounce("Paused sync (checkpoint preserved)"); if (closed && statusSeq.isCurrent(seq)) setStatus(closed); else void refreshStatus(false); }}>Pause sync</button>
             : <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !status.sidecarVerified || switchingNet} onClick={() => void handleSync()}><RefreshCw aria-hidden="true" className="h-3.5 w-3.5" /><span>{hasPaused ? "Resume" : "Sync"}</span></button>)}
         </div>
       </header>
@@ -399,7 +397,7 @@ export function ShieldedWalletView({
         {notesOpen && <ShieldedNotesDrawer open data={phase2.notes} loading={loadingPhase2} onRefresh={() => void refreshPhase2()} onClose={() => setNotesOpen(false)} />}
       </Suspense>
 
-      {modal && modal !== "terms" && <WalletModals key={modal} modal={modal} vaultName={vaultName} dev={dev} entries={phase2.activity?.entries ?? []} onClose={() => setModal(null)} onImported={(n) => { statusSeqRef.current += 1; setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); }} onForget={() => { const seq = ++statusSeqRef.current; phase2SeqRef.current += 1; setModal(null); setRevealedPhrase(null); setStealth(null); setSyncing(false); setSyncProg(null); return runSafe(async () => { const next = await shieldedWalletIpc.forget(); if (statusSeqRef.current !== seq) return; setStatus(next); setPhase2((p) => ({ ...p, pool: null, notes: null, activity: null })); onAnnounce(`Wallet removed from this ${dev}`); }); }} onError={setErrorMsg} onAnnounce={onAnnounce} />}
+      {modal && modal !== "terms" && <WalletModals key={modal} modal={modal} vaultName={vaultName} dev={dev} entries={phase2.activity?.entries ?? []} onClose={() => setModal(null)} onImported={(n) => { statusSeq.invalidate(); setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); }} onForget={() => { const seq = statusSeq.next(); phase2Seq.invalidate(); setModal(null); setRevealedPhrase(null); setStealth(null); setSyncing(false); setSyncProg(null); return runSafe(async () => { const next = await shieldedWalletIpc.forget(); if (!statusSeq.isCurrent(seq)) return; setStatus(next); setPhase2((p) => ({ ...p, pool: null, notes: null, activity: null })); onAnnounce(`Wallet removed from this ${dev}`); }); }} onError={setErrorMsg} onAnnounce={onAnnounce} />}
       <AnonFundsTermsModal open={modal === "terms"} platform={platform} acceptedAt={termsAcceptedAt} onClose={() => setModal(null)} />
       <SendToPrivateModal open={depositModalKind !== null} initialSourceKind={depositModalKind ?? "taskmarket"} initialDest={status.opened?.publicAddress} torRunning={status.transportMode === "tor"} securityProfile={status.transportMode === "offline" ? "localOnly" : "privateCloud"} onClose={() => setDepositModalKind(null)} onStartTor={onOpenPrivateCloud} onOpenGeneral={onOpenGeneral} onCompleted={({ rail, network, amount }) => { loadFundedWallets(); void handleSelectNet(network); if (rail === "ppv2") setSubTab("privacyPools"); else setActionModal({ kind: "deposit", initialAmount: amount }); }} onAnnounce={onAnnounce} />
     </div>

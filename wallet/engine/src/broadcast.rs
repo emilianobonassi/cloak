@@ -373,48 +373,54 @@ pub fn build_signed_eip7702_tx(
     max_priority_fee_per_gas: u128,
     ephemeral: &PrivateKeySigner,
 ) -> Result<(B256, Bytes), Failure> {
-    // EIP-7702 increments `tx.sender`'s nonce (0 -> 1) BEFORE validating authorization_list
-    // entries, so self-delegation from a fresh nonce-0 ephemeral EOA MUST sign nonce = 1.
-    let auth = Authorization {
-        chain_id: U256::from(chain_id),
-        address: relay_adapt_7702,
-        nonce: 1,
-    };
-    let auth_sig = ephemeral
-        .sign_hash_sync(&auth.signature_hash())
-        .map_err(|_| Failure::internal("eip7702 auth sign"))?;
-    let signed_auth = auth.into_signed(auth_sig);
-
+    // EIP-1559 requires max_fee_per_gas >= basefee; refuse zero-fee outer headers.
+    if max_fee_per_gas == 0 || max_priority_fee_per_gas > max_fee_per_gas {
+        return Err(Failure::rejected("EIP-7702 requires non-zero max_fee_per_gas >= max_priority_fee_per_gas.", "eip7702 invalid_fee"));
+    }
     let wrapped_input = RelayAdapt7702::executeSponsoredCall {
         railgunCalldata: Bytes::copy_from_slice(railgun_calldata),
         maxCoinbaseTip: U256::from(max_coinbase_tip),
         adaptParams: B256::from(adapt_params),
     }
     .abi_encode();
+    // EIP-7702 increments `tx.sender`'s nonce (0 -> 1) BEFORE validating authorization_list
+    // entries, so self-delegation from a fresh nonce-0 ephemeral EOA MUST sign nonce = 1.
+    sign_eip7702_self_envelope(
+        chain_id, 0, 1, relay_adapt_7702, Bytes::from(wrapped_input),
+        gas_limit, max_fee_per_gas, max_priority_fee_per_gas, ephemeral,
+        "eip7702 auth sign", "eip7702 tx sign",
+    )
+}
 
-    // EIP-1559 requires max_fee_per_gas >= basefee; refuse zero-fee outer headers.
-    if max_fee_per_gas == 0 || max_priority_fee_per_gas > max_fee_per_gas {
-        return Err(Failure::rejected("EIP-7702 requires non-zero max_fee_per_gas >= max_priority_fee_per_gas.", "eip7702 invalid_fee"));
-    }
-
+#[allow(clippy::too_many_arguments)]
+fn sign_eip7702_self_envelope(
+    chain_id: u64,
+    tx_nonce: u64,
+    auth_nonce: u64,
+    delegate: Address,
+    input: Bytes,
+    gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    signer: &PrivateKeySigner,
+    auth_err_place: &'static str,
+    tx_err_place: &'static str,
+) -> Result<(B256, Bytes), Failure> {
+    let auth = Authorization { chain_id: U256::from(chain_id), address: delegate, nonce: auth_nonce };
+    let auth_sig = signer.sign_hash_sync(&auth.signature_hash()).map_err(|_| Failure::internal(auth_err_place))?;
     let tx = TxEip7702 {
         chain_id,
-        nonce: 0,
+        nonce: tx_nonce,
         gas_limit,
         max_fee_per_gas,
         max_priority_fee_per_gas,
-        // Type-4 self-call to the delegated ephemeral EOA executing RelayAdapt7702 code.
-        to: ephemeral.address(),
+        to: signer.address(),
         value: U256::ZERO,
         access_list: Default::default(),
-        authorization_list: vec![signed_auth],
-        input: Bytes::from(wrapped_input),
+        authorization_list: vec![auth.into_signed(auth_sig)],
+        input,
     };
-    sign_and_encode_eip7702(tx, ephemeral, "eip7702 tx sign")
-}
-
-fn sign_and_encode_eip7702(tx: TxEip7702, signer: &PrivateKeySigner, err_place: &'static str) -> Result<(B256, Bytes), Failure> {
-    let tx_sig = signer.sign_hash_sync(&tx.signature_hash()).map_err(|_| Failure::internal(err_place))?;
+    let tx_sig = signer.sign_hash_sync(&tx.signature_hash()).map_err(|_| Failure::internal(tx_err_place))?;
     let signed = tx.into_signed(tx_sig);
     let tx_hash = *signed.hash();
     let mut raw = Vec::new();
@@ -499,29 +505,31 @@ pub fn build_signed_eip7702_revocation_tx(
     let auth_nonce = account_nonce.checked_add(1).ok_or_else(|| {
         Failure::rejected("Account nonce overflow while building EIP-7702 revocation.", "eip7702 revoke_nonce")
     })?;
-    let auth = Authorization {
-        chain_id: U256::from(chain_id),
-        address: Address::ZERO,
-        nonce: auth_nonce,
-    };
-    let auth_sig = signer
-        .sign_hash_sync(&auth.signature_hash())
-        .map_err(|_| Failure::internal("eip7702 revoke auth sign"))?;
-    let signed_auth = auth.into_signed(auth_sig);
+    sign_eip7702_self_envelope(
+        chain_id, account_nonce, auth_nonce, Address::ZERO, Bytes::new(),
+        gas_limit, max_fee_per_gas, max_priority_fee_per_gas, signer,
+        "eip7702 revoke auth sign", "eip7702 revoke tx sign",
+    )
+}
 
-    let tx = TxEip7702 {
-        chain_id,
-        nonce: account_nonce,
-        gas_limit,
-        max_fee_per_gas,
-        max_priority_fee_per_gas,
-        to: signer.address(),
-        value: U256::ZERO,
-        access_list: Default::default(),
-        authorization_list: vec![signed_auth],
-        input: Bytes::new(),
-    };
-    sign_and_encode_eip7702(tx, signer, "eip7702 revoke tx sign")
+#[allow(clippy::too_many_arguments)]
+async fn post_json_rpc_value(
+    circuit: &str,
+    timeout: Duration,
+    url: &str,
+    method: &str,
+    params: serde_json::Value,
+    net_err: impl FnOnce() -> Failure,
+    status_err: impl FnOnce() -> Failure,
+    decode_err: impl FnOnce() -> Failure,
+    rpc_err: impl FnOnce() -> Failure,
+) -> Result<serde_json::Value, Failure> {
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let resp = http::build_client(circuit, timeout)?.post(url).json(&body).send().await.map_err(|_| net_err())?;
+    if !resp.status().is_success() { return Err(status_err()); }
+    let val: serde_json::Value = resp.json().await.map_err(|_| decode_err())?;
+    if val.get("error").is_some_and(|e| !e.is_null()) { return Err(rpc_err()); }
+    Ok(val)
 }
 
 /// Submits a signed EIP-7702 Type-4 sponsored transaction to the configured block-builder
@@ -532,31 +540,15 @@ pub async fn submit_eip7702_to_builder(
     expected_tx_hash: B256,
     raw_tx: &Bytes,
 ) -> Result<B256, Failure> {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_sendRawTransaction",
-        "params": [format!("0x{}", hex::encode(raw_tx))],
-    });
-    let resp = http::build_client("broadcast-7702", Duration::from_secs(60))?
-        .post(&spec.builder_rpc)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| Failure::new(Code::Network, "The block builder could not be reached. Sync to see whether anything was sent.", "eip7702 builder"))?;
-    if !resp.status().is_success() {
-        return Err(Failure::rejected("The block builder refused the EIP-7702 transaction.", "eip7702 builder status"));
-    }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|_| Failure::new(Code::Network, "The block builder returned an unreadable answer.", "eip7702 decode"))?;
-    if val.get("error").is_some() {
-        return Err(Failure::rejected("The block builder refused the EIP-7702 transaction.", "eip7702 rpc error"));
-    }
-    let returned = val
-        .get("result")
-        .and_then(|v| v.as_str())
+    let val = post_json_rpc_value(
+        "broadcast-7702", Duration::from_secs(60), &spec.builder_rpc,
+        "eth_sendRawTransaction", serde_json::json!([format!("0x{}", hex::encode(raw_tx))]),
+        || Failure::new(Code::Network, "The block builder could not be reached. Sync to see whether anything was sent.", "eip7702 builder"),
+        || Failure::rejected("The block builder refused the EIP-7702 transaction.", "eip7702 builder status"),
+        || Failure::new(Code::Network, "The block builder returned an unreadable answer.", "eip7702 decode"),
+        || Failure::rejected("The block builder refused the EIP-7702 transaction.", "eip7702 rpc error"),
+    ).await?;
+    let returned = val.get("result").and_then(|v| v.as_str())
         .ok_or_else(|| Failure::new(Code::Network, "The block builder returned no transaction hash.", "eip7702 txHash"))?
         .parse::<B256>()
         .map_err(|_| Failure::new(Code::Network, "The block builder returned an invalid transaction hash.", "eip7702 txHash parse"))?;
@@ -605,12 +597,14 @@ async fn verify_secondary_receipt(
     expected_block_hash: Option<B256>,
 ) -> Result<(), Failure> {
     let net_err = |msg: &str, place: &'static str| Failure::new(Code::Network, msg, place);
-    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionReceipt", "params": [format!("{tx_hash:#x}")] });
-    let client = http::build_client("receipt-verify", Duration::from_secs(20))?;
-    let resp = client.post(secondary_rpc_url).json(&body).send().await.map_err(|_| net_err("Secondary RPC could not be reached to cross-verify the transaction receipt.", "dual_receipt unreachable"))?;
-    if !resp.status().is_success() { return Err(net_err("Secondary RPC returned an HTTP error during receipt cross-verification.", "dual_receipt http_status")); }
-    let val = resp.json::<serde_json::Value>().await.map_err(|_| net_err("Secondary RPC returned an unreadable receipt response.", "dual_receipt decode"))?;
-    if val.get("error").is_some_and(|e| !e.is_null()) { return Err(net_err("Secondary RPC returned an RPC error during receipt cross-verification.", "dual_receipt rpc_error")); }
+    let val = post_json_rpc_value(
+        "receipt-verify", Duration::from_secs(20), secondary_rpc_url,
+        "eth_getTransactionReceipt", serde_json::json!([format!("{tx_hash:#x}")]),
+        || net_err("Secondary RPC could not be reached to cross-verify the transaction receipt.", "dual_receipt unreachable"),
+        || net_err("Secondary RPC returned an HTTP error during receipt cross-verification.", "dual_receipt http_status"),
+        || net_err("Secondary RPC returned an unreadable receipt response.", "dual_receipt decode"),
+        || net_err("Secondary RPC returned an RPC error during receipt cross-verification.", "dual_receipt rpc_error"),
+    ).await?;
     let result = val.get("result").filter(|v| !v.is_null()).ok_or_else(|| net_err("Secondary RPC did not return a receipt for the transaction.", "dual_receipt missing_receipt"))?;
     let status_hex = result.get("status").and_then(|v| v.as_str()).ok_or_else(|| net_err("Secondary RPC receipt is missing execution status.", "dual_receipt missing_status"))?;
     if !status_hex.eq_ignore_ascii_case("0x1") { return Err(Failure::new(Code::Reverted, "Secondary RPC reported that the transaction reverted.", "dual_receipt status_mismatch")); }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { errText } from "./format";
 import { createInFlightCounter, createKeyedBusyTracker } from "./stateHelpers";
@@ -111,4 +111,59 @@ export function usePolling(enabled: boolean, intervalMs: number, fn: () => void 
     const id = window.setInterval(() => { void ref.current(); }, intervalMs);
     return () => window.clearInterval(id);
   }, [enabled, intervalMs]);
+}
+
+export function useSeqGuard() {
+  const seqRef = useRef(0);
+  return useMemo(() => ({
+    next: () => ++seqRef.current,
+    isCurrent: (seq: number) => seqRef.current === seq,
+    invalidate: () => { seqRef.current += 1; },
+  }), []);
+}
+
+export function useDirtyDrafts<T extends Record<string, string>>(incoming: T) {
+  const [drafts, setDrafts] = useState<T>(incoming);
+  const dirtyRef = useRef(new Set<keyof T>());
+  const syncSig = JSON.stringify(incoming);
+  useEffect(() => {
+    setDrafts((cur) => {
+      const next = { ...cur }; let changed = false;
+      for (const k of Object.keys(incoming) as Array<keyof T>) {
+        if (!dirtyRef.current.has(k) && cur[k] !== incoming[k]) { next[k] = incoming[k]; changed = true; }
+      }
+      return changed ? next : cur;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncSig]);
+  const setDraft = useCallback((patch: Partial<T>) => {
+    (Object.keys(patch) as Array<keyof T>).forEach((k) => dirtyRef.current.add(k));
+    setDrafts((cur) => ({ ...cur, ...patch }));
+  }, []);
+  const clearDirty = useCallback((...keys: Array<keyof T>) => { keys.forEach((k) => dirtyRef.current.delete(k)); }, []);
+  return { drafts, setDraft, setDrafts, dirtyRef, clearDirty };
+}
+
+export function useFilteredPage<T>(items: readonly T[], match: (item: T, q: string) => boolean, pageStep = 20) {
+  const [query, setQueryRaw] = useState(""), [shown, setShown] = useState(pageStep);
+  const matchRef = useRef(match); matchRef.current = match;
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q ? items.filter((item) => matchRef.current(item, q)) : items;
+  }, [items, query]);
+  const setQuery = useCallback((next: string) => { setQueryRaw(next); setShown(pageStep); }, [pageStep]);
+  const showMore = useCallback(() => setShown((n) => n + pageStep), [pageStep]);
+  const resetPage = useCallback(() => setShown(pageStep), [pageStep]);
+  return { query, setQuery, shown, showMore, resetPage, filtered };
+}
+
+export function useDismissOnOutsideOrEscape(open: boolean, ref: RefObject<HTMLElement | null>, onClose: () => void) {
+  const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
+  useEffect(() => {
+    if (!open) return;
+    const ac = new AbortController();
+    document.addEventListener("pointerdown", (e) => { if (ref.current && !ref.current.contains(e.target as Node)) onCloseRef.current(); }, { signal: ac.signal });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") onCloseRef.current(); }, { signal: ac.signal });
+    return () => ac.abort();
+  }, [open, ref]);
 }

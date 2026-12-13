@@ -8,7 +8,8 @@ import os
 /// Boundless / Tempo wallet controller: one local key in Keychain, live balance/deposit look.
 @MainActor
 @Observable
-final class Wallet {
+final class Wallet: EVMWalletMode {
+    typealias WalletNS = WalletKeychain
     nonisolated static let defaultModel = "deepseek/deepseek-v4-flash-0731"
     nonisolated static let modelKey = "tokenModel"
 
@@ -18,7 +19,7 @@ final class Wallet {
     let settings: AppSettings
     let folder: URL
     var deposits: DepositStore?
-    private(set) var presence = WalletPresence.looking
+    var presence = WalletPresence.looking
     private(set) var look: Look?
     private(set) var checkedAt: Date?
     var model: String { didSet { UserDefaults.standard.set(model, forKey: Self.modelKey) } }
@@ -43,12 +44,7 @@ final class Wallet {
         refreshGeneration &+= 1; look = nil; checkedAt = nil; stop = nil; readStop = nil
     }
 
-    var exchange: Exchange {
-        let useTor = settings.tokenTor
-        return { [supervisor] request, keep in
-            useTor ? try await supervisor.exchange(request: request, keep: keep) : try await supervisor.exchangeDirect(request: request, keep: keep)
-        }
-    }
+    var exchange: Exchange { supervisor.tokenExchange(useTor: settings.tokenTor) }
 
     var depositUsable: Bool {
         guard let deposit = look?.deposit else { return false }
@@ -62,42 +58,8 @@ final class Wallet {
         return !depositUsable && look.balance < look.least
     }
 
-    func find() async {
-        guard presence != .creating else { return }
-        if case .held = presence { return }
-        presence = .looking
-        let read: Result<String?, Keychain.Failure>
-        do { read = .success(try await WalletKeychain.address()) }
-        catch {
-            logger.error("cannot read the wallet: \(error.description, privacy: .public)")
-            read = .failure(error)
-        }
-        guard presence == .looking else { return }
-        presence = WalletPresence(read)
-        await refresh()
-    }
-
-    func create() async {
-        guard presence.create() else { return }; stop = nil
-        do {
-            let address = try await Remote.createOffline { key, address in try await WalletKeychain.store(key: key, address: address) }
-            presence = .held(address: address); await refresh()
-        } catch { presence = .absent; stop = recorded(error) }
-    }
-    func importWallet(privateKeyHex: String) async throws(RemoteStop) {
-        guard presence.create() else { return }; stop = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.importOffline(privateKeyHex: privateKeyHex) { k, a in try await WalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); await refresh()
-        } catch { presence = .absent; stop = recorded(error); throw error }
-    }
-    func importWallet(keyData: Data) async throws(RemoteStop) {
-        guard presence.create() else { return }; stop = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.importOffline(keyData: keyData) { k, a in try await WalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); await refresh()
-        } catch { presence = .absent; stop = recorded(error); throw error }
-    }
+    func find() async { await findWallet() }
+    func create() async { await createWallet() }
 
     func ensureLoaded() async {
         if deposits == nil,
@@ -157,8 +119,74 @@ final class Wallet {
         catch { return recorded(error) }
     }
 
+    func willProvisionWallet() { stop = nil }
+    func didFindWallet() async { await refresh() }
+    func didFailFindWallet(_ error: Keychain.Failure) { logger.error("cannot read the wallet: \(error.description, privacy: .public)") }
+    func didProvisionWallet() async { await refresh() }
+    func didFailProvisionWallet(_ error: RemoteStop) { stop = recorded(error) }
+
     private func recorded(_ stop: RemoteStop) -> RemoteStop {
         logger.error("wallet request stopped: \(stop.code.rawValue, privacy: .public) \(stop.detail, privacy: .public)")
         return stop
     }
+}
+
+extension Supervisor {
+    nonisolated func tokenExchange(useTor: Bool) -> Exchange {
+        { [self] req, keep in useTor ? try await self.exchange(request: req, keep: keep) : try await self.exchangeDirect(request: req, keep: keep) }
+    }
+    func torProxyURL(enabled: Bool) -> String? {
+        guard enabled, let sock = torSocket else { return nil }
+        return (sock.hasPrefix("/") || sock.hasPrefix("socks") || sock.hasPrefix("unix://")) ? sock : "socks5h://\(sock)"
+    }
+}
+
+@MainActor
+protocol EVMWalletMode: AnyObject {
+    associatedtype WalletNS: EVMWalletKeychainNamespace
+    var presence: WalletPresence { get set }
+    func willProvisionWallet()
+    func didFindWallet() async
+    func didFailFindWallet(_ error: Keychain.Failure)
+    func didProvisionWallet() async
+    func didFailProvisionWallet(_ error: RemoteStop)
+}
+
+extension EVMWalletMode {
+    func willProvisionWallet() {}
+    func didFindWallet() async {}
+    func didFailFindWallet(_ error: Keychain.Failure) {}
+    func didProvisionWallet() async {}
+    func didFailProvisionWallet(_ error: RemoteStop) {}
+
+    func findWallet() async {
+        guard presence != .creating, presence.address == nil else { return }
+        presence = .looking
+        do throws(Keychain.Failure) {
+            let addr = try await WalletNS.address()
+            guard presence == .looking else { return }
+            presence = WalletPresence(.success(addr))
+            await didFindWallet()
+        } catch {
+            didFailFindWallet(error)
+            if presence == .looking { presence = .unreadable }
+        }
+    }
+
+    func provisionWallet(_ kind: OfflineWalletProvision) async throws(RemoteStop) {
+        guard presence.create() else { return }
+        willProvisionWallet()
+        do throws(RemoteStop) {
+            presence = .held(address: try await WalletNS.provision(kind))
+            await didProvisionWallet()
+        } catch {
+            presence = .absent
+            didFailProvisionWallet(error)
+            throw error
+        }
+    }
+
+    func createWallet() async { try? await provisionWallet(.create) }
+    func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
+    func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
 }

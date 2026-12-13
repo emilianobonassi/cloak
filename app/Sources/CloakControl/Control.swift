@@ -59,3 +59,48 @@ public enum ControlCoding {
         return d
     }
 }
+
+public extension Sequence where Element == UInt8 {
+    /// Lowercase hexadecimal representation without per-byte `String(format:)` overhead.
+    var cloakHexString: String {
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(underestimatedCount * 2)
+        for byte in self {
+            out.append(digits[Int(byte >> 4)])
+            out.append(digits[Int(byte & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}
+
+/// Strict `URLSessionTaskDelegate` that refuses all HTTP redirects (returns `nil`).
+public final class CloakNoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public static let shared = CloakNoRedirectDelegate()
+    public func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) { completionHandler(nil) }
+}
+
+public extension URLSession {
+    /// Ephemeral, cookie-less, cache-less `URLSession` that strictly blocks HTTP redirects.
+    static func cloakEphemeralNoRedirect(
+        requestTimeout: TimeInterval = 30,
+        resourceTimeout: TimeInterval = 60,
+        bypassProxies: Bool = false,
+        configure: ((URLSessionConfiguration) -> Void)? = nil
+    ) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.timeoutIntervalForRequest = requestTimeout
+        cfg.timeoutIntervalForResource = resourceTimeout
+        if bypassProxies { cfg.connectionProxyDictionary = [:] }
+        configure?(cfg)
+        return URLSession(configuration: cfg, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
+    }
+}

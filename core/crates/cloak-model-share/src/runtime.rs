@@ -31,7 +31,7 @@ use crate::openface::{
 };
 use crate::sandbox::{WorkerSandboxPosture, probe_worker_sandbox_posture};
 use crate::transport::{
-    RqbitTransport, TransferMode, TransferSessionSpec, TransportCapabilities,
+    RqbitTransport, TorrentTransferStats, TransferMode, TransferSessionSpec, TransportCapabilities,
 };
 use crate::worker_ipc::{
     WorkerClientHandle, WorkerIpcRequest, WorkerIpcResponse, WorkerLaunchConfig,
@@ -73,6 +73,57 @@ pub struct LiveTransferStatus {
     pub upload_cap_bps: Option<u64>,
     pub error: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl LiveTransferStatus {
+    fn new(id: String, kind: &str, repo_id: String, phase: &str) -> Self {
+        Self {
+            id, kind: kind.into(), repo_id, install_id: None, selection: None,
+            infohash_v1: String::new(), infohash_v2: None, phase: phase.into(),
+            downloaded_bytes: 0, uploaded_bytes: 0, total_bytes: 0, live_peers: 0,
+            download_speed_bps: 0, upload_speed_bps: 0, upload_cap_bps: None,
+            error: None, updated_at: Utc::now(),
+        }
+    }
+}
+
+async fn start_worker_session(
+    handle: &mut WorkerClientHandle,
+    job_id: &str,
+    spec: TransferSessionSpec,
+    stop: &mut watch::Receiver<bool>,
+    cancel_msg: &str,
+    unexpected_msg: &str,
+) -> Result<(), String> {
+    let start = WorkerIpcRequest::StartSession { nonce: handle.nonce().to_string(), job_id: job_id.to_string(), spec };
+    match unless_stopped(stop, handle.send_request(&start)).await {
+        None => Err(cancel_msg.into()),
+        Some(Ok(WorkerIpcResponse::SessionStarted { .. })) => Ok(()),
+        Some(Ok(WorkerIpcResponse::Error { code, message })) => Err(format!("{code}: {message}")),
+        Some(Err(e)) => Err(e.to_string()),
+        Some(Ok(_)) => Err(unexpected_msg.into()),
+    }
+}
+
+enum WorkerPoll { Stopped, Tick(Option<TorrentTransferStats>), Error(String) }
+
+async fn poll_worker_stats(
+    handle: &mut WorkerClientHandle,
+    req: &WorkerIpcRequest,
+    interval: Duration,
+    stop: &mut watch::Receiver<bool>,
+) -> WorkerPoll {
+    let tick = unless_stopped(stop, async {
+        tokio::time::sleep(interval).await;
+        handle.send_request(req).await
+    });
+    match tick.await {
+        None => WorkerPoll::Stopped,
+        Some(Ok(WorkerIpcResponse::Stats { stats })) => WorkerPoll::Tick(stats),
+        Some(Ok(WorkerIpcResponse::Error { code, message })) => WorkerPoll::Error(format!("{code}: {message}")),
+        Some(Err(e)) => WorkerPoll::Error(e.to_string()),
+        Some(Ok(_)) => WorkerPoll::Tick(None),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -378,25 +429,15 @@ impl ShareRuntimeManager {
         }
 
         let id = Uuid::new_v4();
-        let mut status = LiveTransferStatus {
-            id: format!("job-{id}"),
-            kind: if use_p2p { "download-p2p".into() } else { "download-https".into() },
-            repo_id: selection.repo_id.clone(),
-            install_id: None,
-            infohash_v1: selection.infohash_v1.clone(),
-            infohash_v2: Some(selection.infohash_v2.clone()),
-            selection: Some(selection.clone()),
-            phase: "checking".into(),
-            downloaded_bytes: 0,
-            uploaded_bytes: 0,
-            total_bytes: 0,
-            live_peers: 0,
-            download_speed_bps: 0,
-            upload_speed_bps: 0,
-            upload_cap_bps: None,
-            error: None,
-            updated_at: Utc::now(),
-        };
+        let mut status = LiveTransferStatus::new(
+            format!("job-{id}"),
+            if use_p2p { "download-p2p" } else { "download-https" },
+            selection.repo_id.clone(),
+            "checking",
+        );
+        status.infohash_v1 = selection.infohash_v1.clone();
+        status.infohash_v2 = Some(selection.infohash_v2.clone());
+        status.selection = Some(selection.clone());
         // The metadata request is part of the same cancellable operation. A
         // policy change or Stop must not leave a lookup that can start later.
         let (handle, mut signals) = live_signals();
@@ -572,25 +613,14 @@ impl ShareRuntimeManager {
             seed_listen_addr: None,
             allow_loopback_peers_for_test: false,
         };
-        let nonce = handle.nonce().to_string();
-        let start = WorkerIpcRequest::StartSession { nonce: nonce.clone(), job_id: job_id.to_string(), spec };
-        match unless_stopped(stop, handle.send_request(&start)).await {
-            None => return Err("download cancelled".into()),
-            Some(Ok(WorkerIpcResponse::SessionStarted { .. })) => {}
-            Some(Ok(WorkerIpcResponse::Error { code, message })) => return Err(format!("{code}: {message}")),
-            Some(Err(e)) => return Err(e.to_string()),
-            Some(Ok(_)) => return Err("unexpected worker response starting download".into()),
-        }
+        start_worker_session(handle, job_id, spec, stop, "download cancelled", "unexpected worker response starting download").await?;
 
-        let stats = WorkerIpcRequest::Stats { nonce, job_id: job_id.to_string() };
+        let stats = WorkerIpcRequest::Stats { nonce: handle.nonce().to_string(), job_id: job_id.to_string() };
         loop {
-            let tick = unless_stopped(stop, async {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                handle.send_request(&stats).await
-            });
-            match tick.await {
-                None => return Err("download cancelled".into()),
-                Some(Ok(WorkerIpcResponse::Stats { stats: Some(st) })) => {
+            match poll_worker_stats(handle, &stats, Duration::from_millis(500), stop).await {
+                WorkerPoll::Stopped => return Err("download cancelled".into()),
+                WorkerPoll::Error(e) => return Err(e),
+                WorkerPoll::Tick(Some(st)) => {
                     self.update_status(job_id, |s| {
                         s.downloaded_bytes = st.downloaded_bytes;
                         s.uploaded_bytes = st.uploaded_bytes;
@@ -600,9 +630,7 @@ impl ShareRuntimeManager {
                     });
                     if st.finished { return Ok(()); }
                 }
-                Some(Ok(WorkerIpcResponse::Error { code, message })) => return Err(format!("{code}: {message}")),
-                Some(Err(e)) => return Err(e.to_string()),
-                Some(Ok(_)) => {}
+                WorkerPoll::Tick(None) => {}
             }
         }
     }
@@ -633,25 +661,16 @@ impl ShareRuntimeManager {
         let (inst, share) = self
             .authorize_share(&data_dir, &install_id, upload_cap_bps, posture.sandbox_enforced, profile, offline_session_enforced)
             .map_err(|e| e.to_string())?;
-        let mut status = LiveTransferStatus {
-            id: share.share_id.clone(),
-            kind: "seed".into(),
-            repo_id: inst.repo_id.clone().unwrap_or_else(|| inst.install_id.clone()),
-            install_id: Some(inst.install_id.clone()),
-            selection: None,
-            infohash_v1: String::new(),
-            infohash_v2: None,
-            phase: "starting".into(),
-            downloaded_bytes: inst.total_bytes,
-            uploaded_bytes: 0,
-            total_bytes: inst.total_bytes,
-            live_peers: 0,
-            download_speed_bps: 0,
-            upload_speed_bps: 0,
-            upload_cap_bps: Some(share.upload_cap_bps),
-            error: None,
-            updated_at: Utc::now(),
-        };
+        let mut status = LiveTransferStatus::new(
+            share.share_id.clone(),
+            "seed",
+            inst.repo_id.clone().unwrap_or_else(|| inst.install_id.clone()),
+            "starting",
+        );
+        status.install_id = Some(inst.install_id.clone());
+        status.downloaded_bytes = inst.total_bytes;
+        status.total_bytes = inst.total_bytes;
+        status.upload_cap_bps = Some(share.upload_cap_bps);
         // Stop and policy changes must reach a seed even while its helper is starting.
         let (handle, mut signals) = live_signals();
         self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(share.share_id.clone(), handle);
@@ -768,20 +787,14 @@ impl ShareRuntimeManager {
             seed_listen_addr: None,
             allow_loopback_peers_for_test: false,
         };
-        let nonce = handle.nonce().to_string();
-        let start = WorkerIpcRequest::StartSession { nonce, job_id: share_id.clone(), spec };
         // Policy may have revoked the journal entry between authorization and registration.
         if !share_is_active(data_dir, share_id) {
             return Err((REVOKED_BY_POLICY.into(), Some(Box::new(handle))));
         }
-        let failure = match unless_stopped(stop, handle.send_request(&start)).await {
-            None => "Sharing cancelled.".to_string(),
-            Some(Ok(WorkerIpcResponse::SessionStarted { .. })) => return Ok((handle, parsed)),
-            Some(Ok(WorkerIpcResponse::Error { code, message })) => format!("{code}: {message}"),
-            Some(Err(e)) => e.to_string(),
-            Some(Ok(_)) => "unexpected worker response starting seed".to_string(),
-        };
-        Err((failure, Some(Box::new(handle))))
+        match start_worker_session(&mut handle, share_id, spec, stop, "Sharing cancelled.", "unexpected worker response starting seed").await {
+            Ok(()) => Ok((handle, parsed)),
+            Err(failure) => Err((failure, Some(Box::new(handle)))),
+        }
     }
 
     /// Owns one seeding session's worker until it ends: watches it, confirms the worker exited,
@@ -828,13 +841,10 @@ impl ShareRuntimeManager {
         let stats = WorkerIpcRequest::Stats { nonce: worker.nonce().to_string(), job_id: share.share_id.clone() };
         let mut uploaded = 0;
         loop {
-            let tick = unless_stopped(stop, async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                worker.send_request(&stats).await
-            });
-            match tick.await {
-                None => return (uploaded, None),
-                Some(Ok(WorkerIpcResponse::Stats { stats: Some(st) })) => {
+            match poll_worker_stats(worker, &stats, Duration::from_secs(2), stop).await {
+                WorkerPoll::Stopped => return (uploaded, None),
+                WorkerPoll::Error(e) => return (uploaded, Some(SeedEnd::Failed(e))),
+                WorkerPoll::Tick(Some(st)) => {
                     uploaded = st.uploaded_bytes;
                     self.update_status(&share.share_id, |s| {
                         s.uploaded_bytes = st.uploaded_bytes;
@@ -842,9 +852,7 @@ impl ShareRuntimeManager {
                         s.upload_speed_bps = st.upload_speed_bps;
                     });
                 }
-                Some(Ok(WorkerIpcResponse::Error { code, message })) => return (uploaded, Some(SeedEnd::Failed(format!("{code}: {message}")))),
-                Some(Err(e)) => return (uploaded, Some(SeedEnd::Failed(e.to_string()))),
-                Some(Ok(_)) => {}
+                WorkerPoll::Tick(None) => {}
             }
             if let Some(reason) = share.limit_reached(uploaded, Utc::now()) {
                 return (uploaded, Some(SeedEnd::Limit(reason)));

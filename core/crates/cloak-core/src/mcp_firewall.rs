@@ -311,47 +311,59 @@ impl MCPFirewallEngine {
             return Self::block_or_drop(raw_id.as_ref(), -32004, &msg, audit);
         }
 
-        // 3. Optional reversible entity masking and request tracking (fail closed on poisoned mutex).
-        let Ok(mut st) = self.state.lock() else {
-            let m = if method.is_empty() { "unknown" } else { &method };
-            let audit = self.make_audit("request", m, tool_name, "blocked_internal", Vec::new(), 0, digest, started);
-            return Self::block_or_drop(raw_id.as_ref(), -32603, "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.", audit);
-        };
         let mut outbound = line.to_vec();
-        let mut redactions = 0usize;
-        if self.policy.mask_entities_in_requests
-            && method == "tools/call"
-            && let Some(args_val) = root_val.get_mut("params").and_then(Value::as_object_mut).and_then(|p| p.get_mut("arguments"))
-        {
-            if st.redaction_map.len() >= MAX_MCP_REDACTION_ENTRIES {
-                st.redaction_map = RedactionMap::new();
+        let (redactions, track_pairs) = match self.mask_and_track_items(
+            std::slice::from_mut(&mut root_val),
+            id_key.into_iter().zip(tool_name.clone()).collect(),
+        ) {
+            Ok(r) => r,
+            Err(()) => {
+                let m = if method.is_empty() { "unknown" } else { &method };
+                let audit = self.make_audit("request", m, tool_name, "blocked_internal", Vec::new(), 0, digest, started);
+                return Self::block_or_drop(raw_id.as_ref(), -32603, "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.", audit);
             }
-            let mut count = 0usize;
-            mask_value_strings(args_val, &mut st.redaction_map, &self.policy.private_terms, &mut count);
-            if count > 0 {
-                match serde_json::to_vec(&root_val) {
-                    Ok(encoded) => { outbound = encoded; redactions = count; }
-                    Err(_) => {
-                        let audit = self.make_audit("request", &method, tool_name, "blocked_internal", Vec::new(), 0, digest, started);
-                        return Self::block_or_drop(raw_id.as_ref(), -32603, "Cloak MCP Firewall failed to serialize masked request.", audit);
-                    }
+        };
+        let _ = track_pairs;
+        if redactions > 0 {
+            match serde_json::to_vec(&root_val) {
+                Ok(encoded) => outbound = encoded,
+                Err(_) => {
+                    let audit = self.make_audit("request", &method, tool_name, "blocked_internal", Vec::new(), 0, digest, started);
+                    return Self::block_or_drop(raw_id.as_ref(), -32603, "Cloak MCP Firewall failed to serialize masked request.", audit);
                 }
             }
         }
-
-        if let (Some(k), Some(t)) = (id_key, tool_name.as_ref()) {
-            if st.pending_tools_by_id.len() >= 4096 {
-                st.pending_tools_by_id.clear();
-            }
-            st.pending_tools_by_id.insert(k, t.clone());
-        }
-        drop(st);
 
         let audit = (method == "tools/call" || redactions > 0).then(|| {
             let verdict = if redactions > 0 { "masked_request" } else { "allowed" };
             self.make_audit("request", &method, tool_name, verdict, Vec::new(), redactions, digest, started)
         });
         MCPFirewallDecision::Forward { payload: outbound, audit }
+    }
+
+    fn mask_and_track_items(&self, items: &mut [Value], track_pairs: Vec<(String, String)>) -> Result<(usize, usize), ()> {
+        let Ok(mut st) = self.state.lock() else { return Err(()); };
+        let mut redactions = 0usize;
+        if self.policy.mask_entities_in_requests {
+            for item in items.iter_mut() {
+                if item.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && let Some(args_val) = item.get_mut("params").and_then(Value::as_object_mut).and_then(|p| p.get_mut("arguments"))
+                {
+                    if st.redaction_map.len() >= MAX_MCP_REDACTION_ENTRIES {
+                        st.redaction_map = RedactionMap::new();
+                    }
+                    mask_value_strings(args_val, &mut st.redaction_map, &self.policy.private_terms, &mut redactions);
+                }
+            }
+        }
+        let tracked = track_pairs.len();
+        for (k, t) in track_pairs {
+            if st.pending_tools_by_id.len() >= 4096 {
+                st.pending_tools_by_id.clear();
+            }
+            st.pending_tools_by_id.insert(k, t);
+        }
+        Ok((redactions, tracked))
     }
 
     fn scan_request_secrets(&self, line: &[u8], label: &str) -> Option<(Vec<String>, String)> {
@@ -420,30 +432,10 @@ impl MCPFirewallEngine {
         }
 
         // 3. Mask & track under mutex (fail closed on poison).
-        let Ok(mut st) = self.state.lock() else {
+        let Ok((redactions, _)) = self.mask_and_track_items(items, track_pairs) else {
             let audit = self.make_audit("request", "batch", first_tool, "blocked_internal", Vec::new(), 0, digest, started);
             return Self::batch_block_or_drop(&batch_ids, -32603, "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.", audit);
         };
-        let mut redactions = 0usize;
-        if self.policy.mask_entities_in_requests {
-            for item in items.iter_mut() {
-                if item.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && let Some(args_val) = item.get_mut("params").and_then(Value::as_object_mut).and_then(|p| p.get_mut("arguments"))
-                {
-                    if st.redaction_map.len() >= MAX_MCP_REDACTION_ENTRIES {
-                        st.redaction_map = RedactionMap::new();
-                    }
-                    mask_value_strings(args_val, &mut st.redaction_map, &self.policy.private_terms, &mut redactions);
-                }
-            }
-        }
-        for (k, t) in track_pairs {
-            if st.pending_tools_by_id.len() >= 4096 {
-                st.pending_tools_by_id.clear();
-            }
-            st.pending_tools_by_id.insert(k, t);
-        }
-        drop(st);
 
         let outbound = if redactions > 0 {
             match serde_json::to_vec(items) {
@@ -651,34 +643,27 @@ impl MCPAuditLogger {
     }
 }
 
-fn mask_value_strings(val: &mut Value, map: &mut RedactionMap, private_terms: &[String], count: &mut usize) {
+fn walk_value_strings(val: &mut Value, f: &mut impl FnMut(&mut String)) {
     match val {
-        Value::String(s) => {
-            let (masked, n) = map.mask(s, private_terms);
-            if n > 0 {
-                *s = masked;
-                *count += n;
-            }
-        }
-        Value::Array(arr) => arr.iter_mut().for_each(|item| mask_value_strings(item, map, private_terms, count)),
-        Value::Object(obj) => obj.values_mut().for_each(|v| mask_value_strings(v, map, private_terms, count)),
+        Value::String(s) => f(s),
+        Value::Array(arr) => arr.iter_mut().for_each(|item| walk_value_strings(item, f)),
+        Value::Object(obj) => obj.values_mut().for_each(|v| walk_value_strings(v, f)),
         _ => {}
     }
 }
 
+fn mask_value_strings(val: &mut Value, map: &mut RedactionMap, private_terms: &[String], count: &mut usize) {
+    walk_value_strings(val, &mut |s| {
+        let (masked, n) = map.mask(s, private_terms);
+        if n > 0 { *s = masked; *count += n; }
+    });
+}
+
 fn restore_value_strings(val: &mut Value, map: &RedactionMap, count: &mut usize) {
-    match val {
-        Value::String(s) => {
-            let (restored, n) = map.restore_counting(s);
-            if n > 0 {
-                *s = restored;
-                *count += n;
-            }
-        }
-        Value::Array(arr) => arr.iter_mut().for_each(|item| restore_value_strings(item, map, count)),
-        Value::Object(obj) => obj.values_mut().for_each(|v| restore_value_strings(v, map, count)),
-        _ => {}
-    }
+    walk_value_strings(val, &mut |s| {
+        let (restored, n) = map.restore_counting(s);
+        if n > 0 { *s = restored; *count += n; }
+    });
 }
 
 fn canonical_id_key(id: Option<&Value>) -> Option<String> {

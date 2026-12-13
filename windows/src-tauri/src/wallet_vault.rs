@@ -4,7 +4,8 @@
 
 use std::{fmt::Display, fs, path::PathBuf};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use cloak_core::{SecretStore, make_owner_only_dir, set_owner_only_file_permissions, write_owner_only_atomically};
+use cloak_core::SecretStore;
+use crate::platform_io::{RegularFileCheck, canonical_profile_path, check_regular_non_symlink, prepare_non_symlink_owner_dir, write_owner_only_file};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -80,16 +81,15 @@ impl ShieldedWalletVault {
     }
     pub fn prepare_folder(&self) -> Result<PathBuf, WalletVaultError> {
         let folder = self.folder();
-        if fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_symlink()) { return Err(WalletVaultError::FolderUnavailable); }
-        make_owner_only_dir(&folder).map_err(|_| WalletVaultError::FolderUnavailable)?;
+        prepare_non_symlink_owner_dir(&folder).map_err(|()| WalletVaultError::FolderUnavailable)?;
         Ok(folder)
     }
     pub fn exists(&self) -> Result<bool, WalletVaultError> {
-        match fs::symlink_metadata(self.vault_path()) {
-            Ok(m) if !m.file_type().is_symlink() && m.is_file() => Ok(true),
-            Ok(_) => Err(WalletVaultError::CorruptVault),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(WalletVaultError::FolderUnavailable),
+        match check_regular_non_symlink(&self.vault_path()) {
+            RegularFileCheck::Present => Ok(true),
+            RegularFileCheck::Missing => Ok(false),
+            RegularFileCheck::Corrupt => Err(WalletVaultError::CorruptVault),
+            RegularFileCheck::IoError => Err(WalletVaultError::FolderUnavailable),
         }
     }
     pub fn read_secret_bytes(&self) -> Result<Option<Zeroizing<Vec<u8>>>, WalletVaultError> {
@@ -111,8 +111,7 @@ impl ShieldedWalletVault {
         let ct = self.protector.protect(&secret.to_zeroizing_json()?, &entropy).map_err(vp_err)?;
         let encoded = serde_json::to_vec_pretty(&SealedWalletEnvelope { version: VAULT_ENVELOPE_VERSION, profile_hash, cipher: self.protector.cipher_id().into(), payload_base64: BASE64.encode(&ct) }).map_err(vp_err)?;
         if path.exists() { return Err(WalletVaultError::AlreadySaved); }
-        write_owner_only_atomically(&path, &encoded).map_err(vp_err)?;
-        set_owner_only_file_permissions(&path).map_err(vp_err)
+        write_owner_only_file(&path, &encoded).map_err(vp_err)
     }
     pub fn forget_all(&self) -> Result<(), WalletVaultError> {
         let folder = self.prepare_folder()?;
@@ -126,10 +125,8 @@ impl ShieldedWalletVault {
         Ok(())
     }
     fn profile_binding(&self) -> (Vec<u8>, String) {
-        let canon = fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
-        let entropy = [ENTROPY_DOMAIN, canon.to_string_lossy().replace('\\', "/").as_bytes()].concat();
-        let hash = hex::encode(Sha256::digest(&entropy));
-        (entropy, hash)
+        let entropy = [ENTROPY_DOMAIN, canonical_profile_path(&self.data_dir).as_bytes()].concat();
+        (entropy.clone(), hex::encode(Sha256::digest(&entropy)))
     }
 }
 

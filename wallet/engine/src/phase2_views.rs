@@ -218,28 +218,19 @@ fn canonical_buckets() -> Vec<BucketDef> {
         .collect()
 }
 
-fn tally_erc20(
-    buckets: &mut [BucketDef],
-    addr: Address,
-    usdc: Address,
-    weth: Address,
-    gross: u128,
-    is_deposit: bool,
-) {
-    let sym = if addr == usdc {
-        "USDC"
-    } else if addr == weth {
-        "ETH"
-    } else {
-        return;
-    };
+fn tally_bucket(buckets: &mut [BucketDef], sym: &str, amount: u128, is_deposit: bool) {
     for bucket in buckets.iter_mut().filter(|b| b.symbol == sym) {
         let max_diff = bucket.target_units.saturating_mul(BUCKET_MATCH_TOLERANCE_BPS) / 10_000;
-        if gross.abs_diff(bucket.target_units) <= max_diff {
+        if amount.abs_diff(bucket.target_units) <= max_diff {
             if is_deposit { bucket.deposits += 1; } else { bucket.exits += 1; }
             return;
         }
     }
+}
+
+fn tally_erc20(buckets: &mut [BucketDef], addr: Address, usdc: Address, weth: Address, gross: u128, is_deposit: bool) {
+    let sym = if addr == usdc { "USDC" } else if addr == weth { "ETH" } else { return };
+    tally_bucket(buckets, sym, gross, is_deposit);
 }
 
 fn finish_pool_stats(
@@ -464,15 +455,8 @@ pub async fn scan_privacy_pools_v2_stats(
                     let blk = log.block_number.unwrap_or(head_block);
                     let age = head_block.saturating_sub(blk);
                     acc.record(amount, None, None, is_deposit, age <= day_blocks, age <= day_blocks.saturating_mul(30));
-                    let dec_scale = acc.decimals;
-                    let normalized_for_bucket = if sym == "USDC" && dec_scale == 18 { amount / 1_000_000_000_000 } else { amount };
-                    for b in buckets.iter_mut().filter(|b| b.symbol == *sym) {
-                        let max_diff = b.target_units.saturating_mul(BUCKET_MATCH_TOLERANCE_BPS) / 10_000;
-                        if normalized_for_bucket.abs_diff(b.target_units) <= max_diff {
-                            if is_deposit { b.deposits += 1; } else { b.exits += 1; }
-                            break;
-                        }
-                    }
+                    let normalized_for_bucket = if sym == "USDC" && acc.decimals == 18 { amount / 1_000_000_000_000 } else { amount };
+                    tally_bucket(&mut buckets, sym, normalized_for_bucket, is_deposit);
                 }
             }
             if to_block == head_block {

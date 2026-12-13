@@ -1,4 +1,5 @@
 import CloakChat
+import CloakControl
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -132,10 +133,7 @@ public enum FeedbackSubmitter {
 
     public static func submit(_ submission: FeedbackSubmissionRequest, securityProfile: SecurityProfile, endpoint: URL = resolvedEndpoint()) async throws(FeedbackSubmitError) -> FeedbackSubmissionReceipt {
         let request = try buildRequest(submission, securityProfile: securityProfile, endpoint: endpoint)
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .never; config.httpShouldSetCookies = false; config.urlCache = nil
-        config.timeoutIntervalForRequest = 30; config.timeoutIntervalForResource = 45
-        let session = URLSession(configuration: config, delegate: NoRedirectSessionDelegate(), delegateQueue: nil)
+        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 30, resourceTimeout: 45) { $0.httpCookieAcceptPolicy = .never }
         defer { session.finishTasksAndInvalidate() }
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: request) } catch { throw .networkError(error.localizedDescription) }
@@ -179,11 +177,5 @@ public enum FeedbackSubmitter {
     private static func ensureExtension(_ filename: String, ext: String) -> String {
         let base = (filename as NSString).deletingPathExtension
         return "\(base.isEmpty ? "screenshot" : base).\(ext)"
-    }
-}
-
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest n: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }

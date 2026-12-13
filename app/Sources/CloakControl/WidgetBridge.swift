@@ -84,10 +84,6 @@ public enum WidgetBridge {
         return id
     }
 
-    public static func takePendingCommand(maxAge: TimeInterval = 30) -> WidgetCommand? {
-        takePendingDispatchedCommand(maxAge: maxAge)?.command
-    }
-
     public static func takePendingDispatchedCommand(maxAge: TimeInterval = 30) -> DispatchedWidgetCommand? {
         guard let data = defaults.data(forKey: commandKey), let pending = try? JSONDecoder().decode(PendingCommand.self, from: data) else { return nil }
         defaults.removeObject(forKey: commandKey)

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, Briefcase, CheckCircle2, ChevronDown, ChevronRight, Copy, Cpu, Download, ExternalLink, FileCheck2, MessageSquare, RefreshCw, Scale, ShieldAlert, ShieldCheck, Sparkles, Wallet, XCircle } from "lucide-react";
+import { AlertTriangle, Briefcase, CheckCircle2, Copy, Cpu, Download, ExternalLink, FileCheck2, MessageSquare, RefreshCw, Scale, ShieldAlert, ShieldCheck, Sparkles, Wallet, XCircle } from "lucide-react";
 import { cloakIpc, pickLocalFile, plural } from "../lib/ipc";
 import { onSignal } from "../lib/rpc";
 import { errText, formatBytes, formatCountdown, formatDateTime, shortMiddle } from "../lib/format";
-import { useAsyncAction, useCopyText } from "../lib/hooks";
+import { useAsyncAction, useCopyText, useSeqGuard } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
 import type { LocalWorkTab } from "../lib/navigation";
@@ -19,9 +19,9 @@ import {
   type TaskmarketQuarantinedReportDto, type TaskmarketDraftTaskResultDto,
   type TaskmarketLoraFlywheelPrepDto,
 } from "../types/cloak";
-import { HoldToConfirmButton, Modal, StatusPill } from "../components/Controls";
+import { Disclosure, HoldToConfirmButton, Modal, StatusPill } from "../components/Controls";
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
-import { AlertBanner, CollapsiblePills, KvList, SectionCard, SubtlePanel, ToggleRow } from "../components/primitives";
+import { AlertBanner, CollapsiblePills, KvList, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 
 type Tone = "green" | "amber" | "red" | "blue" | "neutral";
 type GrantExpiryPreset = "24h" | "7d" | "30d" | "never" | "custom";
@@ -131,9 +131,6 @@ const OutcomePills = ({ op, actionLabel = "Action", showVerified = false }: { op
   </div>
 );
 const EmptyOr = ({ empty, text, children }: { empty: boolean; text: string; children: ReactNode }) => (empty ? <p dir="auto" className="text-[12px] text-sec">{text}</p> : <>{children}</>);
-const LoadMoreBar = ({ shown, total, onMore }: { shown: number; total: number; onMore: () => void }) => (
-  total > shown ? <div className="pt-1 text-center"><Btn onClick={onMore} cls="text-[12px]">Show {formatCount(Math.min(50, total - shown))} more ({formatCount(total - shown)} remaining)</Btn></div> : null
-);
 const LabeledInput = ({ label, value, placeholder, testId, cls = "", type = "text", onChange }: { label: string; value: string; placeholder: string; testId?: string; cls?: string; type?: string; onChange: (v: string) => void }) => {
   const id = useId();
   return (
@@ -210,7 +207,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [taskLimit, setTaskLimit] = useState(50), [artLimit, setArtLimit] = useState(50), [lbLimit, setLbLimit] = useState(50), [opLimit, setOpLimit] = useState(50), [aqLimit, setAqLimit] = useState(50), [evLimit, setEvLimit] = useState(50), [subLimit, setSubLimit] = useState(50);
 
   const dirtyRef = useRef(new Set<FormKey | "grantPreset" | "maxCommit">()), lastChainRef = useRef<number | null>(null);
-  const balSeqRef = useRef(0), snapshotSeq = useRef(0), subsSeqRef = useRef(0);
+  const balSeq = useSeqGuard(), snapshotSeq = useSeqGuard(), subsSeq = useSeqGuard();
   const setF = (patch: Partial<typeof INIT_FORM>) => { (Object.keys(patch) as FormKey[]).forEach((k) => dirtyRef.current.add(k)); setForm((p) => ({ ...p, ...patch })); };
   const clearDirty = (...keys: Array<FormKey | "grantPreset" | "maxCommit">) => keys.forEach((k) => dirtyRef.current.delete(k));
   const inp = (k: FormKey, ph: string, id?: string, cls = "", type = "text", ariaLabel?: string) => (
@@ -218,7 +215,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   );
 
   const syncSnap = useCallback((s: TaskmarketSnapshotDto) => {
-    snapshotSeq.current += 1;
+    snapshotSeq.invalidate();
     setSnap(s);
     const chainChanged = lastChainRef.current !== null && lastChainRef.current !== s.config.chainId;
     lastChainRef.current = s.config.chainId;
@@ -244,23 +241,23 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     });
   }, []);
   const refresh = useCallback(async (reloadEarn = false) => {
-    const seq = ++snapshotSeq.current;
+    const seq = snapshotSeq.next();
     try {
       const next = await cloakIpc.taskmarketAction<TaskmarketSnapshotDto>("snapshot");
-      if (seq === snapshotSeq.current) {
+      if (snapshotSeq.isCurrent(seq)) {
         syncSnap(next); setError(null);
         if (reloadEarn) setEarnRefresh((n) => n + 1);
       }
-    } catch (e) { if (seq === snapshotSeq.current) setError(errText(e)); }
-  }, [syncSnap, setError]);
+    } catch (e) { if (snapshotSeq.isCurrent(seq)) setError(errText(e)); }
+  }, [syncSnap, setError, snapshotSeq]);
   const refreshBalance = useCallback(async (addr?: string | null, chainId?: number) => {
-    const seq = ++balSeqRef.current;
+    const seq = balSeq.next();
     if (!addr) { setBalLoading(false); return setBalance(null); }
     setBalLoading(true);
-    try { const next = await cloakIpc.taskmarketAction<TaskmarketWalletBalanceDto>("wallet_balance", { chainId, walletAddress: addr }); if (balSeqRef.current === seq) setBalance(next); }
-    catch (e) { if (balSeqRef.current === seq) setBalance({ chainId: chainId ?? 8453, walletAddress: addr, nativeSymbol: "ETH", nativeWei: "0", stableSymbol: isTempoChain(chainId) ? "OUSD" : "USDC", stableMicroUsd: 0, rpcError: errText(e) }); }
-    finally { if (balSeqRef.current === seq) setBalLoading(false); }
-  }, []);
+    try { const next = await cloakIpc.taskmarketAction<TaskmarketWalletBalanceDto>("wallet_balance", { chainId, walletAddress: addr }); if (balSeq.isCurrent(seq)) setBalance(next); }
+    catch (e) { if (balSeq.isCurrent(seq)) setBalance({ chainId: chainId ?? 8453, walletAddress: addr, nativeSymbol: "ETH", nativeWei: "0", stableSymbol: isTempoChain(chainId) ? "OUSD" : "USDC", stableMicroUsd: 0, rpcError: errText(e) }); }
+    finally { if (balSeq.isCurrent(seq)) setBalLoading(false); }
+  }, [balSeq]);
 
   useEffect(() => { if (tab === "taskmarket") { void refresh(); void cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).then((r) => setCloakWallets(r.wallets ?? []), () => {}); void cloakIpc.detectCodingTools().then(setDetectedTools, () => {}); } }, [tab, state.securityProfile, phase3Status?.torState, refresh]);
   useEffect(() => {
@@ -281,7 +278,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   }, [refresh, onAnnounce]);
   useEffect(() => {
     const onPresetReset = () => {
-      subsSeqRef.current += 1; dirtyRef.current.clear();
+      subsSeq.invalidate(); dirtyRef.current.clear();
       setFilter(null); setInspection(null); setActionQueue(null); setPinStatus(null); setSubs(null); setReviewOp(null); setLastExport(null); setShowAllInterrupted(false);
       setTaskLimit(50); setArtLimit(50); setLbLimit(50); setOpLimit(50); setAqLimit(50); setEvLimit(50); setSubLimit(50);
     };
@@ -423,16 +420,16 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   };
   // Provider changes can leave Work mounted, including its review drawer.
   useEffect(() => {
-    subsSeqRef.current += 1;
+    subsSeq.invalidate();
     setSubs(null);
-  }, [tab, chainId, state.securityProfile, gate?.allowed]);
+  }, [tab, chainId, state.securityProfile, gate?.allowed, subsSeq]);
   const openSubmissions = (taskId: string, escrowMicro?: number) => {
     const tid = taskId.trim(); if (!tid) return setError("Enter a task ID to review submissions.");
-    const seq = ++subsSeqRef.current, known = escrowMicro ?? tasks.find((t) => t.id === tid)?.rewardMicroUsd ?? null;
+    const seq = subsSeq.next(), known = escrowMicro ?? tasks.find((t) => t.id === tid)?.rewardMicroUsd ?? null;
     setError(null); setSubLimit(50); setSubs({ taskId: tid, escrowMicro: known, list: null, manifest: null, note: "" });
     return run(async () => {
       const [list, detail] = await Promise.all([cloakIpc.taskmarketAction<TaskmarketSubmissionListDto>("list_submissions", { taskId: tid }), known === null ? cloakIpc.taskmarketAction<TaskmarketRichTaskDetailDto>("get_task", { taskId: tid }).catch(() => null) : Promise.resolve(null)]);
-      if (subsSeqRef.current !== seq) return;
+      if (!subsSeq.isCurrent(seq)) return;
       if (list.taskId !== tid) throw new Error("The submission list belongs to another task. Refresh to retry.");
       const firstId = list.submissions[0]?.submissionId, resolvedEscrow = known ?? detail?.rewardMicroUsd ?? null;
       setSubs((p) => p && { ...p, escrowMicro: resolvedEscrow, list });
@@ -441,13 +438,13 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   };
   const inspectManifest = async (taskId: string, submissionId: string, seq: number) => {
     const manifest = await cloakIpc.taskmarketAction<TaskmarketSubmissionManifestDto>("get_submission_manifest", { taskId, submissionId });
-    if (seq !== subsSeqRef.current) return;
+    if (!subsSeq.isCurrent(seq)) return;
     if (manifest.taskId !== taskId || manifest.submissionId !== submissionId) throw new Error("The manifest does not match this submission.");
     setSubs((p) => p && { ...p, manifest });
   };
   const inspectSubmission = (submissionId: string, kind: "manifest" | "quarantine") => {
     if (!subs) return;
-    const { taskId } = subs, seq = ++subsSeqRef.current;
+    const { taskId } = subs, seq = subsSeq.next();
     setSubs((p) => p && {
       ...p,
       manifest: kind === "quarantine" && p.manifest?.submissionId === submissionId ? p.manifest : null,
@@ -457,29 +454,29 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     return run(async () => {
       if (kind === "manifest") return inspectManifest(taskId, submissionId, seq);
       const quarantined = await cloakIpc.taskmarketAction<TaskmarketQuarantinedReportDto>("inspect_submission_quarantined", { taskId, submissionId });
-      if (seq !== subsSeqRef.current) return;
+      if (!subsSeq.isCurrent(seq)) return;
       if (quarantined.taskId !== taskId || quarantined.submissionId !== submissionId) throw new Error("The inspection does not match this submission.");
       setSubs((p) => p && { ...p, quarantined });
     });
   };
   const stageDiff = () => {
     if (!subs?.quarantined) return;
-    const { taskId, quarantined, projectRoot } = subs, seq = ++subsSeqRef.current;
+    const { taskId, quarantined, projectRoot } = subs, seq = subsSeq.next();
     setSubs((p) => p && { ...p, deabstract: null, reintegration: null });
     return run(async () => {
       const deabstract = await cloakIpc.taskmarketAction<TaskmarketCleanRoomDeabstractResultDto>("deabstract_submission", {
         cleanRoomOrTaskId: taskId, taskId, submissionId: quarantined.submissionId, projectRoot: projectRoot?.trim() || null,
       });
-      if (seq === subsSeqRef.current) setSubs((p) => p && { ...p, deabstract });
+      if (subsSeq.isCurrent(seq)) setSubs((p) => p && { ...p, deabstract });
     });
   };
   const applyStagedDiff = () => {
     const sessionId = subs?.deabstract?.stagedSessionId, approvedManifestSha256 = subs?.deabstract?.stagedDiffManifest?.manifestSha256;
     if (!sessionId || !approvedManifestSha256) return;
-    const seq = ++subsSeqRef.current;
+    const seq = subsSeq.next();
     return run(async () => {
       const out = await cloakIpc.taskmarketAction<TaskmarketStagedApplyOutcomeDto>("apply_reintegration", { sessionId, approvedManifestSha256 });
-      if (seq !== subsSeqRef.current) return;
+      if (!subsSeq.isCurrent(seq)) return;
       setSubs((p) => p && { ...p, reintegration: out });
       onAnnounce(`Applied de-abstracted diff to ${out.appliedPaths.length} file(s)`);
     });
@@ -928,7 +925,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                   <SubtlePanel className="space-y-1.5">
                     <p className="text-[12px] font-semibold tabular-nums">Pending Action Queue ({formatCount(actionQueue.items!.length)})</p>
                     {actionQueue.items!.slice(0, aqLimit).map((item, i) => <Row key={`${item.taskId ?? i}-${i}`} cls="text-[11.5px]"><span dir="auto" className="min-w-[min(100%,160px)] max-w-full flex-1 [overflow-wrap:anywhere]"><bdi dir="ltr" className="font-mono-cloak font-semibold">{item.taskId ?? "—"}</bdi> · {item.command ?? item.action ?? "action"} {item.reason ? `(${item.reason})` : ""}</span>{item.taskId && <Btn sm onClick={() => void prepareAndReview({ kind: (item.command ?? "").includes("refund") ? "refundExpired" : "settleTask", taskId: item.taskId, body: {}, feeCeilingMicroUsd: 5000 })}>Prepare Exit</Btn>}</Row>)}
-                    <LoadMoreBar shown={aqLimit} total={actionQueue.items!.length} onMore={() => setAqLimit((n) => n + 50)} />
+                    <ShowMoreFooter shown={aqLimit} total={actionQueue.items!.length} onMore={() => setAqLimit((n) => n + 50)} />
                   </SubtlePanel>
                 )}
                 {!canRead ? <p className="text-[12px] text-sec">{gate?.reason || "Taskmarket access is unavailable."}</p> :
@@ -938,7 +935,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                   tasks.length === 0 ? <p dir="auto" role="status" className="text-[12px] text-sec">No open {filter?.mode === "claim" ? "claim " : ""}tasks on {(chainId && CHAIN_NAME[chainId]) || "this network"}{submittedQuery && <> match “<bdi>{submittedQuery}</bdi>”</>}.</p> :
                   <div role="region" aria-label="Live task results" className="space-y-2.5 max-h-[28rem] overflow-y-auto pr-1">
                     {tasks.slice(0, taskLimit).map((t) => taskCard(t, "live"))}
-                    <LoadMoreBar shown={taskLimit} total={tasks.length} onMore={() => setTaskLimit((n) => n + 50)} />
+                    <ShowMoreFooter shown={taskLimit} total={tasks.length} onMore={() => setTaskLimit((n) => n + 50)} />
                   </div>}
               </SectionCard>
 
@@ -968,7 +965,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                         {leak?.advisoryDisclaimer && <p dir="auto" className="text-[10.5px] text-sec">{leak.advisoryDisclaimer}</p>}
                       </div>
                     ); })}
-                    <LoadMoreBar shown={artLimit} total={snap.artifacts.length} onMore={() => setArtLimit((n) => n + 50)} />
+                    <ShowMoreFooter shown={artLimit} total={snap.artifacts.length} onMore={() => setArtLimit((n) => n + 50)} />
                   </div>
                 )}
               </SectionCard>
@@ -987,60 +984,48 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                     <label className="flex min-w-0 flex-col gap-1 text-[11.5px]"><span className="font-medium text-sec">Terms preset</span><select data-testid="cloak-tm-post-terms" className="cloak-input w-full text-[12px]" value={postTermsPreset} onChange={(e) => setPostTermsPreset(e.target.value as (typeof TERMS_PRESETS)[number])}>{TERMS_PRESETS.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
                   </div>
                   <div className="flex flex-wrap items-end gap-2"><LabeledInput label="Tags (comma-separated)" placeholder="data-cleaning, csv-normalization" testId="cloak-tm-post-tags" cls="min-w-[min(100%,170px)] flex-1" value={form.postTags} onChange={(v) => setF({ postTags: v })} /><Btn id="cloak-tm-prepare-create" primary disabled={busy || Boolean(postValidationError)} title={postValidationError ?? undefined} onClick={() => void handlePostTask()}>Post Task…</Btn></div>
-                  <div className="rounded-[8px] border border-hairline bg-subtle/60">
-                    <button type="button" onClick={() => setShowCleanRoom((v) => !v)} className="flex w-full items-center justify-between px-3 py-2 text-left text-[12px] font-semibold cursor-pointer">
-                      <span className="flex items-center gap-1.5">{showCleanRoom ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}Clean-Room Abstraction Compiler (Local Vault Alias Map)</span>
-                      {crResult && <StatusPill tone="green">Sealed · {crResult.aliasCount} aliases</StatusPill>}
-                    </button>
-                    {showCleanRoom && (
-                      <div className="space-y-2 border-t border-hairline p-3 text-[11.5px]">
-                        <p className="text-sec">Alias private terms (<span className="font-mono-cloak">Original =&gt; Alias</span> or one term per line to auto-alias). The inverse map stays sealed in your local vault and is never uploaded.</p>
-                        <textarea rows={2} className="cloak-input w-full font-mono-cloak text-[11.5px]" placeholder={"ProjectHeliosCore => KernelAlpha\nInternalMetricName"} value={crAliasText} onChange={(e) => setCrAliasText(e.target.value)} />
-                        <div className="flex flex-wrap items-center gap-2">
-                          <label className="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={crStripComments} onChange={(e) => setCrStripComments(e.target.checked)} />Strip code comments</label>
-                          <Btn sm disabled={busy || !form.postDesc.trim()} onClick={() => void handleCompileCleanRoom()}>Compile &amp; Alias Brief</Btn>
-                          {crOriginalBackup !== null && <Btn sm onClick={() => { setF({ postDesc: crOriginalBackup }); setCrOriginalBackup(null); setCrResult(null); }}>Restore Original</Btn>}
-                        </div>
-                        {crResult && (
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap gap-1.5">
-                              <StatusPill tone="green">Sealed: {crResult.cleanRoomId}</StatusPill>
-                              <StatusPill tone="blue">{crResult.replacementsApplied} replaced</StatusPill>
-                              <StatusPill tone={crResult.residualDisclosureScan.passed ? "green" : "amber"}>{crResult.residualDisclosureScan.passed ? "Residual scan clean" : `${crResult.residualDisclosureScan.findings.length} residual finding(s)`}</StatusPill>
-                            </div>
-                            <p className="text-[11px] text-sec">{crResult.honestBoundaryNote}</p>
+                  <Disclosure title="Clean-Room Abstraction Compiler (Local Vault Alias Map)" open={showCleanRoom} onToggle={() => setShowCleanRoom((v) => !v)} badge={crResult && <StatusPill tone="green">Sealed · {crResult.aliasCount} aliases</StatusPill>}>
+                    <div className="space-y-2 text-[11.5px]">
+                      <p className="text-sec">Alias private terms (<span className="font-mono-cloak">Original =&gt; Alias</span> or one term per line to auto-alias). The inverse map stays sealed in your local vault and is never uploaded.</p>
+                      <textarea rows={2} className="cloak-input w-full font-mono-cloak text-[11.5px]" placeholder={"ProjectHeliosCore => KernelAlpha\nInternalMetricName"} value={crAliasText} onChange={(e) => setCrAliasText(e.target.value)} />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={crStripComments} onChange={(e) => setCrStripComments(e.target.checked)} />Strip code comments</label>
+                        <Btn sm disabled={busy || !form.postDesc.trim()} onClick={() => void handleCompileCleanRoom()}>Compile &amp; Alias Brief</Btn>
+                        {crOriginalBackup !== null && <Btn sm onClick={() => { setF({ postDesc: crOriginalBackup }); setCrOriginalBackup(null); setCrResult(null); }}>Restore Original</Btn>}
+                      </div>
+                      {crResult && (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap gap-1.5">
+                            <StatusPill tone="green">Sealed: {crResult.cleanRoomId}</StatusPill>
+                            <StatusPill tone="blue">{crResult.replacementsApplied} replaced</StatusPill>
+                            <StatusPill tone={crResult.residualDisclosureScan.passed ? "green" : "amber"}>{crResult.residualDisclosureScan.passed ? "Residual scan clean" : `${crResult.residualDisclosureScan.findings.length} residual finding(s)`}</StatusPill>
                           </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <div className="rounded-[8px] border border-hairline bg-subtle/60">
-                    <button type="button" onClick={() => setShowHoldouts((v) => !v)} className="flex w-full items-center justify-between px-3 py-2 text-left text-[12px] font-semibold cursor-pointer">
-                      <span className="flex items-center gap-1.5">{showHoldouts ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}Private Local Holdout Verifier ({holdoutItems.length} hidden · Never Uploaded)</span>
-                      {holdoutItems.length > 0 && <StatusPill tone="green">Pass ≥ {holdoutThreshold}%</StatusPill>}
-                    </button>
-                    {showHoldouts && (
-                      <div className="space-y-2 border-t border-hairline p-3 text-[11.5px]">
-                        <p className="text-sec">Zero-shell deterministic checks sealed in your local vault. Workers never see these assertions — Cloak auto-grades quarantined submissions locally.</p>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                          <label className="flex flex-col gap-1"><span className="text-sec">Check type</span><select className="cloak-input text-[11.5px]" value={holdoutKind} onChange={(e) => setHoldoutKind(e.target.value as typeof holdoutKind)}><option value="jsonPointerEquals">JSON Pointer Equals</option><option value="jsonNumericRange">JSON Numeric Range</option><option value="csvCellEquals">CSV Cell Equals (row:col)</option><option value="regexMatch">Regex Match</option><option value="containsText">Contains Text</option><option value="exactSha256">Exact SHA-256</option></select></label>
-                          <LabeledInput label="Label" placeholder="Hidden RMSE check" value={holdoutLabel} onChange={setHoldoutLabel} />
-                          <LabeledInput label={holdoutKind === "csvCellEquals" ? "Row:Col (1:score)" : "JSON Pointer"} placeholder="/metrics/rmse" value={holdoutTarget} onChange={setHoldoutTarget} />
-                          <LabeledInput label={holdoutKind === "jsonNumericRange" ? "Min" : "Expected / Pattern"} placeholder="0.0" value={holdoutExpected} onChange={setHoldoutExpected} />
-                          {holdoutKind === "jsonNumericRange" && <LabeledInput label="Max" placeholder="0.05" value={holdoutMax} onChange={setHoldoutMax} />}
-                          <LabeledInput label="File glob" placeholder="*.json" value={holdoutGlob} onChange={setHoldoutGlob} />
-                          <LabeledInput label="Pass threshold %" placeholder="100" value={holdoutThreshold} onChange={setHoldoutThreshold} />
+                          <p className="text-[11px] text-sec">{crResult.honestBoundaryNote}</p>
                         </div>
-                        <Btn sm onClick={handleAddHoldout}>Add Private Check</Btn>
-                        {holdoutItems.map((h) => (
-                          <Row key={h.id} cls="rounded border border-hairline bg-card px-2 py-1 text-[11px]">
-                            <span><strong>{h.label}</strong> · <span className="font-mono-cloak text-sec">{h.kind} ({h.target || h.expected})</span></span>
-                            <Btn sm onClick={() => setHoldoutItems((p) => p.filter((x) => x.id !== h.id))}>Remove</Btn>
-                          </Row>
-                        ))}
+                      )}
+                    </div>
+                  </Disclosure>
+                  <Disclosure title={`Private Local Holdout Verifier (${holdoutItems.length} hidden · Never Uploaded)`} open={showHoldouts} onToggle={() => setShowHoldouts((v) => !v)} badge={holdoutItems.length > 0 && <StatusPill tone="green">Pass ≥ {holdoutThreshold}%</StatusPill>}>
+                    <div className="space-y-2 text-[11.5px]">
+                      <p className="text-sec">Zero-shell deterministic checks sealed in your local vault. Workers never see these assertions — Cloak auto-grades quarantined submissions locally.</p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        <label className="flex flex-col gap-1"><span className="text-sec">Check type</span><select className="cloak-input text-[11.5px]" value={holdoutKind} onChange={(e) => setHoldoutKind(e.target.value as typeof holdoutKind)}><option value="jsonPointerEquals">JSON Pointer Equals</option><option value="jsonNumericRange">JSON Numeric Range</option><option value="csvCellEquals">CSV Cell Equals (row:col)</option><option value="regexMatch">Regex Match</option><option value="containsText">Contains Text</option><option value="exactSha256">Exact SHA-256</option></select></label>
+                        <LabeledInput label="Label" placeholder="Hidden RMSE check" value={holdoutLabel} onChange={setHoldoutLabel} />
+                        <LabeledInput label={holdoutKind === "csvCellEquals" ? "Row:Col (1:score)" : "JSON Pointer"} placeholder="/metrics/rmse" value={holdoutTarget} onChange={setHoldoutTarget} />
+                        <LabeledInput label={holdoutKind === "jsonNumericRange" ? "Min" : "Expected / Pattern"} placeholder="0.0" value={holdoutExpected} onChange={setHoldoutExpected} />
+                        {holdoutKind === "jsonNumericRange" && <LabeledInput label="Max" placeholder="0.05" value={holdoutMax} onChange={setHoldoutMax} />}
+                        <LabeledInput label="File glob" placeholder="*.json" value={holdoutGlob} onChange={setHoldoutGlob} />
+                        <LabeledInput label="Pass threshold %" placeholder="100" value={holdoutThreshold} onChange={setHoldoutThreshold} />
                       </div>
-                    )}
-                  </div>
+                      <Btn sm onClick={handleAddHoldout}>Add Private Check</Btn>
+                      {holdoutItems.map((h) => (
+                        <Row key={h.id} cls="rounded border border-hairline bg-card px-2 py-1 text-[11px]">
+                          <span><strong>{h.label}</strong> · <span className="font-mono-cloak text-sec">{h.kind} ({h.target || h.expected})</span></span>
+                          <Btn sm onClick={() => setHoldoutItems((p) => p.filter((x) => x.id !== h.id))}>Remove</Btn>
+                        </Row>
+                      ))}
+                    </div>
+                  </Disclosure>
                   {postValidationError && <p dir="auto" className="text-[11px] text-sec">{postValidationError}</p>}
                 </div>
               </SectionCard>
@@ -1098,7 +1083,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                       {RECOVERABLE_PHASES.has(op.phase) && <AlertBanner tone="warn" icon={<AlertTriangle aria-hidden="true" className="h-4 w-4" />}><p dir="auto">{op.userMessage || RECONCILE_MSG}</p></AlertBanner>}
                       <OutcomePills op={op} showVerified />{op.lastError && <p dir="auto" className="text-[11.5px] text-err [overflow-wrap:anywhere]">{op.lastError}</p>}
                     </SubtlePanel>
-                  ))}<LoadMoreBar shown={opLimit} total={snap?.operations.length ?? 0} onMore={() => setOpLimit((n) => n + 50)} /></div>
+                  ))}<ShowMoreFooter shown={opLimit} total={snap?.operations.length ?? 0} onMore={() => setOpLimit((n) => n + 50)} /></div>
                 </EmptyOr>
               </SectionCard>
 
@@ -1108,7 +1093,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                   <div className="space-y-1.5">
                     {snap && snap.events.length > evLimit && <p dir="auto" className="text-[11.5px] text-sec tabular-nums">Showing latest {formatCount(Math.min(evLimit, snap.events.length))} of {formatCount(snap.events.length)} events</p>}
                     <div className="space-y-1.5 max-h-56 overflow-y-auto">{snap?.events.slice(-evLimit).reverse().map((ev) => <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-hairline bg-subtle px-2.5 py-1.5 text-[12px]"><span className="min-w-0 font-medium break-all">{ev.kind}{ev.taskId ? ` · ${ev.taskId}` : ""}</span><bdi dir="ltr" className="font-mono-cloak text-[11px] tabular-nums text-sec max-w-full break-all">{ev.createdAt ? formatDateTime(ev.createdAt) : ev.id}</bdi></div>)}</div>
-                    <LoadMoreBar shown={evLimit} total={snap?.events.length ?? 0} onMore={() => setEvLimit((n) => n + 50)} />
+                    <ShowMoreFooter shown={evLimit} total={snap?.events.length ?? 0} onMore={() => setEvLimit((n) => n + 50)} />
                   </div>
                 </EmptyOr>
               </SectionCard>
@@ -1122,7 +1107,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                       <thead className="border-b border-hairline text-[11px] text-sec"><tr><th className="py-1 pr-2">Model / LoRA</th><th className="py-1 pr-2">Category</th><th className="py-1 pr-2">Accept</th><th className="py-1 pr-2">Avg Net</th><th className="py-1 pr-2">Total Net</th><th className="py-1 text-right">$/hr</th></tr></thead>
                       <tbody className="divide-y divide-hairline">{snap?.modelLeaderboard.slice(0, lbLimit).map((r) => { const lbl = `${r.harnessId ? `[${r.harnessId}] ` : ""}${r.modelId}${r.adapterId ? ` + ${r.adapterId}` : ""}`; return <tr key={`${r.harnessId ?? ""}-${r.modelId}-${r.adapterId ?? ""}-${r.category}`}><td className="max-w-[195px] truncate py-1 pr-2 font-mono-cloak text-[11.5px]" title={lbl}>{lbl}</td><td dir="auto" className="max-w-[115px] truncate py-1 pr-2" title={r.category}>{r.category}</td><td className="py-1 pr-2 whitespace-nowrap"><bdi dir="ltr">{Number.isFinite(r.acceptRatePct) ? r.acceptRatePct.toFixed(0) : "0"}% ({formatCompactCount(r.accepted)}/{formatCompactCount(r.attempts)}){r.avgRating != null ? ` · ★${Math.round(r.avgRating)}` : ""}</bdi></td><td className="py-1 pr-2 whitespace-nowrap"><bdi dir="ltr">{fmtSignedUsd(Math.round(r.totalNetProfitMicroUsd / Math.max(1, r.attempts)))}</bdi></td><td className={`py-1 pr-2 font-semibold whitespace-nowrap ${r.totalNetProfitMicroUsd < 0 ? "text-err" : ""}`}><bdi dir="ltr">{fmtSignedUsd(r.totalNetProfitMicroUsd)}</bdi></td><td className={`py-1 text-right whitespace-nowrap ${r.netUsdPerHour < 0 ? "text-err" : ""}`}><bdi dir="ltr">{Number.isFinite(r.netUsdPerHour) ? formatSignedUsd(r.netUsdPerHour) : "—"}</bdi></td></tr>; })}</tbody>
                     </table></div>
-                    <LoadMoreBar shown={lbLimit} total={snap?.modelLeaderboard.length ?? 0} onMore={() => setLbLimit((n) => n + 50)} />
+                    <ShowMoreFooter shown={lbLimit} total={snap?.modelLeaderboard.length ?? 0} onMore={() => setLbLimit((n) => n + 50)} />
                   </div>
                 </EmptyOr>
                 {showRecordOutcome && (
@@ -1290,39 +1275,33 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 </div>
               </SectionCard>
 
-              <div className="rounded-[10px] border border-hairline bg-card">
-                <button type="button" data-testid="cloak-tm-advanced-toggle" onClick={() => setShowAdvanced((v) => !v)} className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left text-[13px] font-semibold cursor-pointer hover:bg-hover/50">
-                  <span dir="auto" className="flex min-w-0 items-center gap-2"><span className="shrink-0">{showAdvanced ? <ChevronDown className="h-4 w-4 text-sec" /> : <ChevronRight className="h-4 w-4 text-sec" />}</span><span className="min-w-0 break-words">Advanced Protocol, Network, Tor &amp; Capabilities</span></span>
-                  <span dir="auto" className="text-[11.5px] font-normal text-sec">{cfg.adapter} · {cfg.requireTor ? "Tor ON" : "Direct HTTPS"} · XMTP excluded</span>
-                </button>
-                {showAdvanced && (
-                  <div className="space-y-3 border-t border-hairline p-4">
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <label className="space-y-1 text-[12px] min-w-0"><span className="font-medium text-sec">Network profile</span><select data-testid="cloak-tm-chain" className="cloak-input w-full" value={cfg.chainId} disabled={busy} onChange={(e) => void act("update_config", { chainId: Number(e.target.value) }, "Chain updated")}>{CHAINS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
-                      <label className="space-y-1 text-[12px] min-w-0"><span className="font-medium text-sec">Adapter</span><select data-testid="cloak-tm-adapter-select" className="cloak-input w-full" value={cfg.adapter} disabled={busy} onChange={(e) => void act("update_config", { adapter: e.target.value }, "Adapter updated")}><option value="directApi">Direct API (OpenAPI HTTP)</option><option value="bundledCli">Bundled CLI (allowlisted subcommands only)</option></select></label>
-                    </div>
-                    <ToggleRow bordered testId="cloak-tm-toggle-tor" title="Route Taskmarket over Tor" description="Optional onion routing. Cloud allowed (privateCloud) is still required regardless of this toggle." checked={cfg.requireTor} disabled={busy} onChange={(v) => void act("update_config", { requireTor: v }, v ? "Tor required for Taskmarket" : "Tor disabled for Taskmarket")} />
-                    {cfg.requireTor && (
-                      <SubtlePanel className="space-y-2">
-                        <div className="flex flex-wrap items-end gap-2">
-                          <LabeledInput label="Loopback Tor SOCKS5 port (optional override)" placeholder="auto (Cloak Tor)" testId="cloak-tm-tor-port" cls="w-44" value={form.torPort} onChange={(v) => setF({ torPort: v })} />
-                          <Btn id="cloak-tm-tor-port-save" sm disabled={busy} onClick={() => { const raw = form.torPort.trim(), port = raw ? Number(raw) : null; if (raw && (!Number.isInteger(port) || port! < 1 || port! > 65535)) return setError("Enter a valid loopback port (1–65535) or leave blank for auto."); clearDirty("torPort"); void act("update_config", { torSocksPort: port }, port ? `Tor SOCKS5 port set to 127.0.0.1:${port}` : "Tor SOCKS5 port set to auto"); }}>Apply Port</Btn>
-                          {gate?.torSocksUnixPath && <span className="text-[11px] font-mono-cloak text-sec break-all">Unix socket: {gate.torSocksUnixPath}</span>}
-                        </div>
-                      </SubtlePanel>
-                    )}
-                    {cfg.adapter === "bundledCli" && (
-                      <SubtlePanel className="space-y-2">
-                        <p className={`text-[11.5px] ${cliWalletUnsafe ? "text-err font-medium" : "text-sec"}`}><strong>CLI Isolation:</strong> Bundled CLI executes only allowlisted subcommands and requires a wallet directory strictly outside <span className="font-mono-cloak">taskmarket/workspaces</span>.{cliWalletUnsafe ? " Move the wallet directory out of workspaces/ before saving." : ""}</p>
-                        <div className="grid gap-2 sm:grid-cols-2"><LabeledInput label="Bundled CLI binary path" placeholder="/usr/local/bin/taskmarket" testId="cloak-tm-cli-path" value={form.cliPath} onChange={(v) => setF({ cliPath: v })} /><LabeledInput label="Isolated CLI wallet dir" placeholder="Outside taskmarket/workspaces" testId="cloak-tm-cli-wallet-dir" value={form.cliWalletDir} onChange={(v) => setF({ cliWalletDir: v })} /></div>
-                        <div className="flex justify-end"><Btn id="cloak-tm-cli-save" sm disabled={busy || cliWalletUnsafe} onClick={() => { clearDirty("cliPath", "cliWalletDir"); void act("update_config", { bundledCliPath: form.cliPath.trim() || null, bundledCliWalletDir: form.cliWalletDir.trim() || null }, "Bundled CLI paths saved"); }}>Save CLI Paths</Btn></div>
-                      </SubtlePanel>
-                    )}
-                    {snap?.platformIsolation && <AlertBanner tone="info" title={`Platform isolation (${snap.platformIsolation.platform})`}><p>{snap.platformIsolation.note}</p>{snap.platformIsolation.sandboxSummary && <p className="mt-1 font-mono-cloak text-[11px] text-sec break-words">{snap.platformIsolation.sandboxSummary}</p>}</AlertBanner>}
-                    <div className="flex flex-wrap gap-1.5 border-t border-hairline pt-3">{CAP_LIST.map(([l, k]) => <StatusPill key={k} tone={POLICY_TONE[caps[k]]}>{l}: {caps[k]}</StatusPill>)}<StatusPill tone="red">XMTP: Excluded (HTTP only)</StatusPill></div>
+              <Disclosure testId="cloak-tm-advanced-toggle" title="Advanced Protocol, Network, Tor & Capabilities" subtitle={`${cfg.adapter} · ${cfg.requireTor ? "Tor ON" : "Direct HTTPS"} · XMTP excluded`} open={showAdvanced} onToggle={() => setShowAdvanced((v) => !v)}>
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="space-y-1 text-[12px] min-w-0"><span className="font-medium text-sec">Network profile</span><select data-testid="cloak-tm-chain" className="cloak-input w-full" value={cfg.chainId} disabled={busy} onChange={(e) => void act("update_config", { chainId: Number(e.target.value) }, "Chain updated")}>{CHAINS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+                    <label className="space-y-1 text-[12px] min-w-0"><span className="font-medium text-sec">Adapter</span><select data-testid="cloak-tm-adapter-select" className="cloak-input w-full" value={cfg.adapter} disabled={busy} onChange={(e) => void act("update_config", { adapter: e.target.value }, "Adapter updated")}><option value="directApi">Direct API (OpenAPI HTTP)</option><option value="bundledCli">Bundled CLI (allowlisted subcommands only)</option></select></label>
                   </div>
-                )}
-              </div>
+                  <ToggleRow bordered testId="cloak-tm-toggle-tor" title="Route Taskmarket over Tor" description="Optional onion routing. Cloud allowed (privateCloud) is still required regardless of this toggle." checked={cfg.requireTor} disabled={busy} onChange={(v) => void act("update_config", { requireTor: v }, v ? "Tor required for Taskmarket" : "Tor disabled for Taskmarket")} />
+                  {cfg.requireTor && (
+                    <SubtlePanel className="space-y-2">
+                      <div className="flex flex-wrap items-end gap-2">
+                        <LabeledInput label="Loopback Tor SOCKS5 port (optional override)" placeholder="auto (Cloak Tor)" testId="cloak-tm-tor-port" cls="w-44" value={form.torPort} onChange={(v) => setF({ torPort: v })} />
+                        <Btn id="cloak-tm-tor-port-save" sm disabled={busy} onClick={() => { const raw = form.torPort.trim(), port = raw ? Number(raw) : null; if (raw && (!Number.isInteger(port) || port! < 1 || port! > 65535)) return setError("Enter a valid loopback port (1–65535) or leave blank for auto."); clearDirty("torPort"); void act("update_config", { torSocksPort: port }, port ? `Tor SOCKS5 port set to 127.0.0.1:${port}` : "Tor SOCKS5 port set to auto"); }}>Apply Port</Btn>
+                        {gate?.torSocksUnixPath && <span className="text-[11px] font-mono-cloak text-sec break-all">Unix socket: {gate.torSocksUnixPath}</span>}
+                      </div>
+                    </SubtlePanel>
+                  )}
+                  {cfg.adapter === "bundledCli" && (
+                    <SubtlePanel className="space-y-2">
+                      <p className={`text-[11.5px] ${cliWalletUnsafe ? "text-err font-medium" : "text-sec"}`}><strong>CLI Isolation:</strong> Bundled CLI executes only allowlisted subcommands and requires a wallet directory strictly outside <span className="font-mono-cloak">taskmarket/workspaces</span>.{cliWalletUnsafe ? " Move the wallet directory out of workspaces/ before saving." : ""}</p>
+                      <div className="grid gap-2 sm:grid-cols-2"><LabeledInput label="Bundled CLI binary path" placeholder="/usr/local/bin/taskmarket" testId="cloak-tm-cli-path" value={form.cliPath} onChange={(v) => setF({ cliPath: v })} /><LabeledInput label="Isolated CLI wallet dir" placeholder="Outside taskmarket/workspaces" testId="cloak-tm-cli-wallet-dir" value={form.cliWalletDir} onChange={(v) => setF({ cliWalletDir: v })} /></div>
+                      <div className="flex justify-end"><Btn id="cloak-tm-cli-save" sm disabled={busy || cliWalletUnsafe} onClick={() => { clearDirty("cliPath", "cliWalletDir"); void act("update_config", { bundledCliPath: form.cliPath.trim() || null, bundledCliWalletDir: form.cliWalletDir.trim() || null }, "Bundled CLI paths saved"); }}>Save CLI Paths</Btn></div>
+                    </SubtlePanel>
+                  )}
+                  {snap?.platformIsolation && <AlertBanner tone="info" title={`Platform isolation (${snap.platformIsolation.platform})`}><p>{snap.platformIsolation.note}</p>{snap.platformIsolation.sandboxSummary && <p className="mt-1 font-mono-cloak text-[11px] text-sec break-words">{snap.platformIsolation.sandboxSummary}</p>}</AlertBanner>}
+                  <div className="flex flex-wrap gap-1.5 border-t border-hairline pt-3">{CAP_LIST.map(([l, k]) => <StatusPill key={k} tone={POLICY_TONE[caps[k]]}>{l}: {caps[k]}</StatusPill>)}<StatusPill tone="red">XMTP: Excluded (HTTP only)</StatusPill></div>
+                </div>
+              </Disclosure>
             </div>
           )}
         </div>
@@ -1357,7 +1336,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
         )}
       </Modal>
 
-      <Modal variant="drawer" maxWidth="max-w-2xl" open={Boolean(subs)} busy={busy} title={`Review Submissions · ${subs?.taskId ?? ""}`} subtitle="Verify worker artifact SHA-256 & keccak256 manifest commitments before settling." onClose={() => { subsSeqRef.current += 1; setSubs(null); }}>
+      <Modal variant="drawer" maxWidth="max-w-2xl" open={Boolean(subs)} busy={busy} title={`Review Submissions · ${subs?.taskId ?? ""}`} subtitle="Verify worker artifact SHA-256 & keccak256 manifest commitments before settling." onClose={() => { subsSeq.invalidate(); setSubs(null); }}>
         {subs && (
           <div data-testid="cloak-tm-review-submissions" className="space-y-3 text-[12.5px]">
             {error && <AlertBanner tone="err" title="Submissions error"><p dir="auto">{error}</p></AlertBanner>}
@@ -1376,7 +1355,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 </div>
               </SubtlePanel>
             ); })}
-            <LoadMoreBar shown={subLimit} total={subs.list?.submissions.length ?? 0} onMore={() => setSubLimit((n) => n + 50)} />
+            <ShowMoreFooter shown={subLimit} total={subs.list?.submissions.length ?? 0} onMore={() => setSubLimit((n) => n + 50)} />
             {subs.manifest && <SubtlePanel className="space-y-1.5 min-w-0"><Row><span className="font-semibold [overflow-wrap:anywhere]">Artifact Manifest (<bdi dir="ltr">{subs.manifest.submissionId}</bdi>)</span><div className="flex flex-wrap gap-1.5">{subs.manifest.commitmentVerified && <StatusPill tone="green">Chain Commitment Verified ({subs.manifest.hashFunction ?? "keccak256"})</StatusPill>}<StatusPill tone={subs.manifest.allArtifactsHaveSha256 ? "green" : "amber"}>{subs.manifest.allArtifactsHaveSha256 ? "All SHA-256 Verified" : "Unverified Digest"}</StatusPill></div></Row>{subs.manifest.artifacts.map((a, i) => <Row key={a.key ?? i} cls="rounded border border-hairline bg-card px-2 py-1 text-[11.5px]"><span dir="auto" className="min-w-0 flex-1 [overflow-wrap:anywhere]">{a.fileName ?? a.key ?? "artifact"}{a.sizeBytes != null ? ` (${formatBytes(a.sizeBytes)})` : ""}</span><StatusPill tone={a.hasSha256 ? "green" : "amber"} title={a.sha256 ?? undefined}>{a.sha256 ? `sha256:${a.sha256.slice(0, 12)}…` : "Missing SHA-256"}</StatusPill></Row>)}</SubtlePanel>}
             {subs.quarantined && (
               <SubtlePanel className="space-y-2 min-w-0">
@@ -1401,7 +1380,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                     <fieldset disabled={busy} className="flex min-w-0 flex-wrap items-end gap-2">
                       <LabeledInput label="Local project root (optional for drift-guarded diff)" placeholder="/path/to/repo" cls="flex-1 min-w-[160px]" value={subs.projectRoot ?? ""}
                         onChange={(projectRoot) => {
-                          subsSeqRef.current += 1;
+                          subsSeq.invalidate();
                           setSubs((p) => p && { ...p, projectRoot, deabstract: null, reintegration: null });
                         }} />
                       <Btn sm disabled={busy} onClick={() => void stageDiff()}>De-Abstract &amp; Stage Diff</Btn>

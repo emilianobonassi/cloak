@@ -470,6 +470,13 @@ impl ModelDistributionCoordinator {
         Ok(())
     }
 
+    fn insert_lease(&mut self, lease_id: String, kind: LeaseKind, artifact_id: String, group_id: String, install_id: Option<String>, created_at: DateTime<Utc>) {
+        self.journal.leases.insert(lease_id.clone(), ArtifactLease {
+            lease_id, owner_boot_session_id: self.boot_session_id.clone(), owner_pid: std::process::id(),
+            kind, artifact_id, group_id, install_id, created_at,
+        });
+    }
+
     pub fn total_reserved_bytes(&self) -> u64 {
         self.journal.jobs.values()
             .filter(|j| matches!(j.phase, TransferJobPhase::Prepared | TransferJobPhase::AwaitingGrant | TransferJobPhase::Downloading | TransferJobPhase::Verifying))
@@ -648,12 +655,7 @@ impl ModelDistributionCoordinator {
             failure_message: None,
             updated_at: now,
         };
-        let lease_id = format!("lease-job-{job_id}");
-        self.journal.leases.insert(lease_id.clone(), ArtifactLease {
-            lease_id, owner_boot_session_id: self.boot_session_id.clone(), owner_pid: std::process::id(),
-            kind: LeaseKind::ActiveJob, artifact_id: plan.artifact_id.clone(), group_id: plan.group_id.clone(),
-            install_id: None, created_at: now,
-        });
+        self.insert_lease(format!("lease-job-{job_id}"), LeaseKind::ActiveJob, plan.artifact_id.clone(), plan.group_id.clone(), None, now);
         self.journal.jobs.insert(job_id.clone(), rec.clone());
         self.emit_event(Some(job_id), "job_started", format!("Started {source:?} for {}", plan.artifact_id));
         self.persist()?;
@@ -825,12 +827,7 @@ impl ModelDistributionCoordinator {
             verified_at: now, verifier_version: "cloak-model-share-v1".into(),
         };
         self.journal.installs.insert(install_id.clone(), receipt.clone());
-        let pin_lease_id = format!("pin-{install_id}");
-        self.journal.leases.insert(pin_lease_id.clone(), ArtifactLease {
-            lease_id: pin_lease_id, owner_boot_session_id: self.boot_session_id.clone(), owner_pid: std::process::id(),
-            kind: LeaseKind::InstallPin, artifact_id: job.artifact_id.clone(), group_id: job.group_id.clone(),
-            install_id: Some(install_id.clone()), created_at: now,
-        });
+        self.insert_lease(format!("pin-{install_id}"), LeaseKind::InstallPin, job.artifact_id.clone(), job.group_id.clone(), Some(install_id.clone()), now);
         self.journal.leases.remove(&format!("lease-job-{job_id}"));
         self.journal.pending_txs.remove(&tx_id);
         if let Some(j) = self.journal.jobs.get_mut(job_id) {
@@ -850,10 +847,7 @@ impl ModelDistributionCoordinator {
         inst.runtime_state = RuntimeState::Ready;
         let (art_id, group_id) = (inst.artifact_id.clone(), inst.group_id.clone());
         let lease_id = format!("lease-rt-{install_id}");
-        self.journal.leases.insert(lease_id.clone(), ArtifactLease {
-            lease_id: lease_id.clone(), owner_boot_session_id: self.boot_session_id.clone(), owner_pid: std::process::id(),
-            kind: LeaseKind::LoadedRuntime, artifact_id: art_id, group_id, install_id: Some(install_id.into()), created_at: Utc::now(),
-        });
+        self.insert_lease(lease_id.clone(), LeaseKind::LoadedRuntime, art_id, group_id, Some(install_id.into()), Utc::now());
         self.persist()?;
         Ok(lease_id)
     }
@@ -953,12 +947,7 @@ impl ModelDistributionCoordinator {
             expires_at: now + ChronoDuration::hours(ttl_hours.clamp(1, 24 * 30) as i64),
             pause_reasons: Vec::new(), updated_at: now,
         };
-        let lease_id = format!("lease-seed-{share_id}");
-        self.journal.leases.insert(lease_id.clone(), ArtifactLease {
-            lease_id, owner_boot_session_id: self.boot_session_id.clone(), owner_pid: std::process::id(),
-            kind: LeaseKind::ActiveSeed, artifact_id: inst.artifact_id, group_id: inst.group_id,
-            install_id: Some(install_id.into()), created_at: now,
-        });
+        self.insert_lease(format!("lease-seed-{share_id}"), LeaseKind::ActiveSeed, inst.artifact_id, inst.group_id, Some(install_id.into()), now);
         self.journal.shares.insert(share_id.clone(), rec.clone());
         self.emit_event(None, "share_started", format!("Sharing {install_id}"));
         self.persist()?;

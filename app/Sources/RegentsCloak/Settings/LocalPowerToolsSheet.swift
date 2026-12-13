@@ -335,9 +335,7 @@ struct LocalPowerToolsSheet: View {
                                 .accessibilityLabel("Delete \(r.title)").help("Delete routine")
                         }
                     }
-                    if visible.count > routinesLimit {
-                        Button("Show more (\((visible.count - routinesLimit).formatted()) remaining)") { routinesLimit += 20 }.buttonStyle(.link).font(.caption).monospacedDigit()
-                    }
+                    PagedListFooter(total: visible.count, visible: $routinesLimit, step: 20, style: .link)
                 }
             }
             if let p = effLastPlan {
@@ -403,76 +401,53 @@ struct LocalPowerToolsSheet: View {
             }
         }
     }
+    private func runBusy(clearStatus: Bool = false, _ work: @escaping @MainActor () async -> Void) {
+        busy = true; errorText = nil; if clearStatus { statusText = nil }
+        Task { @MainActor in defer { busy = false }; await work() }
+    }
     private func runSpecQualify(_ target: DiscoveredLocalModel) {
-        busy = true; errorText = nil; let base = target.baseURL.absoluteString, m = target.modelID, d = draftModelID
-        Task.detached(priority: .userInitiated) {
-            do { let rep = try CloakFFI.qualifySpeculativeLoopback(baseURL: base, targetModel: m, draftModel: d); await MainActor.run { specReport = rep; busy = false } }
-            catch { await MainActor.run { errorText = error.localizedDescription; busy = false } }
+        let base = target.baseURL.absoluteString, m = target.modelID, d = draftModelID
+        runBusy {
+            do { specReport = try await Task.detached(priority: .userInitiated) { try CloakFFI.qualifySpeculativeLoopback(baseURL: base, targetModel: m, draftModel: d) }.value }
+            catch { errorText = error.localizedDescription }
         }
     }
     private func dispatchRoutinesMCP(_ args: [String: Any]) async -> Result<Data, Error> {
-        let raw: Data
-        do { raw = try JSONSerialization.data(withJSONObject: args) }
-        catch { return .failure(error) }
+        guard let raw = try? JSONSerialization.data(withJSONObject: args) else { return .failure(CloakFFIError(code: "encode_error", message: "Could not encode routine arguments.")) }
         let d = dataDir, h = homeDir, profile = settings.securityProfile.rawValue
         return await Task.detached(priority: .userInitiated) {
             Result { try CloakFFI.localAIMcpDispatch(dataDir: d, homeDir: h, name: "cloak_routines_manage", argumentsJSON: raw, profile: profile) }
         }.value
     }
-    private func loadRoutines() {
-        Task { await refreshRoutines() }
-    }
+    private func loadRoutines() { Task { await refreshRoutines() } }
     private func refreshRoutines() async {
-        loadingRoutines = true
-        defer { loadingRoutines = false }
+        loadingRoutines = true; defer { loadingRoutines = false }
         do {
-            let data = try await dispatchRoutinesMCP(["action": "list"]).get()
-            routines = try JSONDecoder().decode([LocalRoutineSpecDTO].self, from: data)
+            routines = try JSONDecoder().decode([LocalRoutineSpecDTO].self, from: try await dispatchRoutinesMCP(["action": "list"]).get())
             routineLoadError = nil
             if let lastPlan, !routines.contains(where: { $0.id == lastPlan.routineId }) { self.lastPlan = nil }
-        } catch {
-            routineLoadError = error.localizedDescription
-            lastPlan = nil
-        }
+        } catch { routineLoadError = error.localizedDescription; lastPlan = nil }
     }
     private func addRoutine() {
         let draft = (newRoutineTitle, newRoutineCron, newRoutinePrompt, newRoutineWeb)
-        let r: [String: Any] = ["id": UUID().uuidString, "title": newRoutineTitle, "scheduleCron": newRoutineCron,
-                                "prompt": newRoutinePrompt, "allowWebResearch": newRoutineWeb, "enabled": true]
-        busy = true; errorText = nil; statusText = nil
-        Task { @MainActor in
-            defer { busy = false }
+        let r: [String: Any] = ["id": UUID().uuidString, "title": newRoutineTitle, "scheduleCron": newRoutineCron, "prompt": newRoutinePrompt, "allowWebResearch": newRoutineWeb, "enabled": true]
+        runBusy(clearStatus: true) {
             let result = await dispatchRoutinesMCP(["action": "upsert", "routine": r])
-            if case .success = result, draft == (newRoutineTitle, newRoutineCron, newRoutinePrompt, newRoutineWeb) {
-                newRoutineTitle = ""; newRoutinePrompt = ""
-            }
+            if case .success = result, draft == (newRoutineTitle, newRoutineCron, newRoutinePrompt, newRoutineWeb) { newRoutineTitle = ""; newRoutinePrompt = "" }
             await refreshRoutines()
             if case .failure(let err) = result, routineLoadError == nil { errorText = err.localizedDescription }
         }
     }
     private func removeRoutine(_ id: String) {
-        busy = true; errorText = nil
-        Task { @MainActor in
-            defer { busy = false }
-            switch await dispatchRoutinesMCP(["action": "remove", "id": id]) {
-            case .success:
-                await refreshRoutines()
-            case .failure(let err):
-                errorText = err.localizedDescription
-            }
+        runBusy {
+            do { _ = try await dispatchRoutinesMCP(["action": "remove", "id": id]).get(); await refreshRoutines() }
+            catch { errorText = error.localizedDescription }
         }
     }
     private func previewRoutine(_ id: String) {
-        busy = true; errorText = nil
-        Task { @MainActor in
-            defer { busy = false }
-            switch await dispatchRoutinesMCP(["action": "plan", "id": id]) {
-            case .success(let d):
-                do { lastPlan = try JSONDecoder().decode(RoutineExecutionPlanDTO.self, from: d) }
-                catch { errorText = error.localizedDescription }
-            case .failure(let err):
-                errorText = err.localizedDescription
-            }
+        runBusy {
+            do { lastPlan = try JSONDecoder().decode(RoutineExecutionPlanDTO.self, from: try await dispatchRoutinesMCP(["action": "plan", "id": id]).get()) }
+            catch { errorText = error.localizedDescription }
         }
     }
     private func pickFolder(_ done: (String) -> Void) { let p = NSOpenPanel(); p.canChooseFiles = false; p.canChooseDirectories = true; if p.runModal() == .OK, let u = p.url { done(u.path) } }

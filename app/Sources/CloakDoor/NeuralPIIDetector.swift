@@ -84,12 +84,6 @@ public final class NeuralPIIManager {
 
     public func unloadModel() { guard status != .downloading else { return }; clearTaskAndRedactor(); status = isInstalledOnDisk ? .installed : .notDownloaded }
 
-    @discardableResult
-    public func unloadIfIdle(maxIdle: TimeInterval = 60) -> Bool {
-        guard status == .ready, redactorBox.storage.withLock({ $0.redactor != nil && ($0.lastUsed.map { Date().timeIntervalSince($0) >= maxIdle } ?? true) }) else { return false }
-        unloadModel(); return true
-    }
-
     public func downloadAndLoad(allowsClearnetDownload: Bool = true) {
         guard status != .downloading else { return }
         guard allowsClearnetDownload else {
@@ -107,25 +101,6 @@ public final class NeuralPIIManager {
     public func removeModel() { clearTaskAndRedactor(); try? FileManager.default.removeItem(at: modelDirectory); status = .notDownloaded }
 
     public nonisolated func detectSpans(in text: String) throws(NeuralDetectionError) -> [NeuralSpan] { try Self.detectSpans(in: text, box: redactorBox) }
-
-    /// Delegates span scanning to `cloak-core::neural_pii` via `CloakFFI` (`neural_pii.scan`).
-    public nonisolated static func scanViaFFI(text: String, modelDir: URL? = nil, loadIfPresent: Bool = false) throws(NeuralDetectionError) -> [NeuralSpan] {
-        struct Req: Encodable { let text: String; let modelDir: String?; let loadIfPresent: Bool }
-        struct SpanDTO: Decodable { let start, end: Int; let kind: String }
-        struct Res: Decodable { let spans: [SpanDTO] }
-        let res: Res
-        do { res = try CloakFFI.invoke("neural_pii.scan", params: Req(text: text, modelDir: modelDir?.path, loadIfPresent: loadIfPresent)) }
-        catch let err as CloakFFIError { throw err.message.lowercased().contains("not loaded") || err.message.lowercased().contains("not downloaded") ? .modelNotLoaded(status: err.message) : .inferenceFailed(err.message) }
-        catch { throw .inferenceFailed(error.localizedDescription) }
-        let utf8 = text.utf8
-        return res.spans.compactMap { s in
-            guard s.start >= 0, s.end > s.start, s.end <= utf8.count,
-                  let lo = utf8.index(utf8.startIndex, offsetBy: s.start, limitedBy: utf8.endIndex),
-                  let hi = utf8.index(utf8.startIndex, offsetBy: s.end, limitedBy: utf8.endIndex),
-                  let a = lo.samePosition(in: text), let b = hi.samePosition(in: text) else { return nil }
-            return NeuralSpan(range: a..<b, kind: s.kind)
-        }
-    }
 
     private nonisolated static func detectSpans(in text: String, box: RedactorBox) throws(NeuralDetectionError) -> [NeuralSpan] {
         let (redactor, summary) = box.storage.withLock { s -> (PIIRedactor?, String) in if s.redactor != nil { s.lastUsed = Date() }; return (s.redactor, s.statusSummary) }

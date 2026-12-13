@@ -72,10 +72,7 @@ final class OrbioMode {
     private var dataDirPath: String { Launch.layout.support.path }
     private func profileRaw() -> String { AppSettings.standard.securityProfile.rawValue }
     private func wantsTor() -> Bool { AppSettings.standard.orbioTor }
-    private func torProxyURL() -> String? {
-        guard AppSettings.standard.orbioTor, let sock = Launch.supervisor.torSocket else { return nil }
-        return (sock.hasPrefix("/") || sock.hasPrefix("socks") || sock.hasPrefix("unix://")) ? sock : "socks5h://\(sock)"
-    }
+    private func torProxyURL() -> String? { Launch.supervisor.torProxyURL(enabled: AppSettings.standard.orbioTor) }
 
     func refreshStatus() {
         struct Req: Encodable { let dataDir, profile: String; let torSocksProxy: String? }
@@ -120,20 +117,37 @@ final class OrbioMode {
     }
 
     private struct BasicReq: Encodable, Sendable { let dataDir, profile: String; let viaTor: Bool; let torSocksProxy: String? }
-    private func runOrbio<Res: Decodable & Sendable>(_ op: String, busy: String, onSuccess: @escaping @MainActor (Res) -> Void) {
-        let req = BasicReq(dataDir: dataDirPath, profile: profileRaw(), viaTor: wantsTor(), torSocksProxy: torProxyURL())
+    private struct ScopedReq<Inner: Encodable & Sendable>: Encodable, Sendable { let dataDir, profile: String; let request: Inner; let spendPolicy: SpendPolicy; let torSocksProxy: String? }
+
+    private func runOrbio<P: Encodable & Sendable, Res: Decodable & Sendable>(
+        _ op: String, params: P, busy: String, refreshAfter: Bool = false,
+        onError: (@MainActor () -> Void)? = nil, onSuccess: @escaping @MainActor (Res) -> Void
+    ) {
         busyMessage = busy; errorMessage = nil
         Task {
             defer { self.busyMessage = nil }
-            do { let res: Res = try await Task.detached { try CloakFFI.invoke(op, params: req) }.value; onSuccess(res) }
-            catch { self.errorMessage = error.localizedDescription }
+            do { let res: Res = try await CloakFFI.invokeDetached(op, params: params); onSuccess(res) }
+            catch { onError?(); self.errorMessage = error.localizedDescription }
+            if refreshAfter { self.refreshStatus() }
         }
+    }
+    private func runOrbio<Res: Decodable & Sendable>(_ op: String, busy: String, onSuccess: @escaping @MainActor (Res) -> Void) {
+        runOrbio(op, params: BasicReq(dataDir: dataDirPath, profile: profileRaw(), viaTor: wantsTor(), torSocksProxy: torProxyURL()), busy: busy, onSuccess: onSuccess)
+    }
+    private func scopedReq<Inner: Encodable & Sendable>(_ inner: Inner) -> ScopedReq<Inner> {
+        ScopedReq(dataDir: dataDirPath, profile: profileRaw(), request: inner, spendPolicy: AppSettings.spendPolicy(in: .standard), torSocksProxy: torProxyURL())
+    }
+    private func parseArgsJSON(_ raw: String, errorLabel: String) -> AnyCodableValue? {
+        guard let data = raw.data(using: .utf8), let parsed = try? JSONDecoder().decode(AnyCodableValue.self, from: data) else {
+            errorMessage = "\(errorLabel) arguments must be valid JSON."; return nil
+        }
+        return parsed
     }
 
     func refreshBalance() { runOrbio("orbio.refresh_key_info", busy: "Refreshing Orbio balance…") { (_: OrbioAccountKeyInfoDTO) in self.refreshStatus() } }
     func disconnectLocal() {
-        errorMessage = nil; struct Req: Encodable { let dataDir: String }; struct Res: Decodable { let disconnected: Bool }
-        do { let _: Res = try CloakFFI.invoke("orbio.disconnect_local", params: Req(dataDir: dataDirPath)); lastPrivateResult = nil; refreshStatus() }
+        errorMessage = nil; struct Res: Decodable { let disconnected: Bool }
+        do { let _: Res = try CloakFFI.invoke("orbio.disconnect_local", params: CloakFFIDataDirParams(dataDir: dataDirPath)); lastPrivateResult = nil; refreshStatus() }
         catch { errorMessage = error.localizedDescription }
     }
     func revokeUpstream() {
@@ -144,15 +158,10 @@ final class OrbioMode {
     func refreshGatewayModels() { runOrbio("orbio.list_gateway_models", busy: "Fetching Orbio Gateway models…") { self.gatewayModels = $0 } }
 
     func runDoctor(provider: String, model: String) {
-        let dataDir = dataDirPath, profile = profileRaw(), viaTor = wantsTor(), tor = torProxyURL()
-        busyMessage = "Checking attestation evidence for \(provider)…"; errorMessage = nil; doctorSummary = nil
-        Task {
-            defer { self.busyMessage = nil }
-            struct Req: Encodable { let dataDir, profile, provider, model: String; let viaTor: Bool; let torSocksProxy: String? }
-            do {
-                let raw: [String: AnyCodableValue] = try await Task.detached { try CloakFFI.invoke("orbio.doctor", params: Req(dataDir: dataDir, profile: profile, provider: provider, model: model, viaTor: viaTor, torSocksProxy: tor)) }.value
-                self.doctorSummary = "Attestation doctor succeeded for \(provider) (\(raw.count) fields verified)."
-            } catch { self.errorMessage = error.localizedDescription }
+        struct Req: Encodable, Sendable { let dataDir, profile, provider, model: String; let viaTor: Bool; let torSocksProxy: String? }
+        doctorSummary = nil
+        runOrbio("orbio.doctor", params: Req(dataDir: dataDirPath, profile: profileRaw(), provider: provider, model: model, viaTor: wantsTor(), torSocksProxy: torProxyURL()), busy: "Checking attestation evidence for \(provider)…") { (raw: [String: AnyCodableValue]) in
+            self.doctorSummary = "Attestation doctor succeeded for \(provider) (\(raw.count) fields verified)."
         }
     }
 
@@ -163,17 +172,14 @@ final class OrbioMode {
     }
 
     func runPrivateText(provider: String, model: String, prompt: String, maxTokens: UInt32?) {
-        let dataDir = dataDirPath, profile = profileRaw(), viaTor = wantsTor(), tor = torProxyURL(), spendPolicy = AppSettings.spendPolicy(in: .standard), opId = UUID().uuidString.lowercased()
-        activeOperationId = opId; busyMessage = "Checking evidence → Encrypting → Enclave → Verifying…"; errorMessage = nil
+        struct InnerReq: Encodable, Sendable { let provider, model, prompt: String; let maxTokens: UInt32?; let viaTor: Bool; let operationId: String }
+        let opId = UUID().uuidString.lowercased(); activeOperationId = opId
+        let req = scopedReq(InnerReq(provider: provider, model: model, prompt: prompt, maxTokens: maxTokens, viaTor: wantsTor(), operationId: opId))
+        busyMessage = "Checking evidence → Encrypting → Enclave → Verifying…"; errorMessage = nil
         Task {
             defer { self.busyMessage = nil; if self.activeOperationId == opId { self.activeOperationId = nil } }
-            struct InnerReq: Encodable { let provider, model, prompt: String; let maxTokens: UInt32?; let viaTor: Bool; let operationId: String }
-            struct Req: Encodable { let dataDir, profile: String; let request: InnerReq; let spendPolicy: SpendPolicy; let torSocksProxy: String? }
-            do {
-                self.lastPrivateResult = try await Task.detached {
-                    try CloakFFI.invoke("orbio.run_private_text", params: Req(dataDir: dataDir, profile: profile, request: InnerReq(provider: provider, model: model, prompt: prompt, maxTokens: maxTokens, viaTor: viaTor, operationId: opId), spendPolicy: spendPolicy, torSocksProxy: tor))
-                }.value
-            } catch { self.errorMessage = error.localizedDescription }
+            do { self.lastPrivateResult = try await CloakFFI.invokeDetached("orbio.run_private_text", params: req) }
+            catch { self.errorMessage = error.localizedDescription }
             self.refreshStatus()
         }
     }
@@ -181,37 +187,22 @@ final class OrbioMode {
     func refreshTools() { runOrbio("orbio.list_tools", busy: "Fetching Orbio Hosted Tools…") { self.tools = $0 } }
 
     func invokeTool(name: String, argsJSON: String, publishConfirmed: Bool) {
-        guard let data = argsJSON.data(using: .utf8), let parsed = try? JSONDecoder().decode(AnyCodableValue.self, from: data) else { errorMessage = "Tool arguments must be valid JSON."; return }
-        let dataDir = dataDirPath, profile = profileRaw(), viaTor = wantsTor(), tor = torProxyURL(), spendPolicy = AppSettings.spendPolicy(in: .standard)
-        busyMessage = "Running Orbio tool \(name)…"; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil }
-            struct InnerReq: Encodable { let toolName: String; let arguments: AnyCodableValue; let publishConfirmed, viaTor: Bool }
-            struct Req: Encodable { let dataDir, profile: String; let request: InnerReq; let spendPolicy: SpendPolicy; let torSocksProxy: String? }
-            struct Res: Decodable { let result: AnyCodableValue }
-            do {
-                let res: Res = try await Task.detached { try CloakFFI.invoke("orbio.call_tool", params: Req(dataDir: dataDir, profile: profile, request: InnerReq(toolName: name, arguments: parsed, publishConfirmed: publishConfirmed, viaTor: viaTor), spendPolicy: spendPolicy, torSocksProxy: tor)) }.value
-                self.lastToolOutput = res.result.prettyText
-            } catch { self.errorMessage = error.localizedDescription }
+        guard let parsed = parseArgsJSON(argsJSON, errorLabel: "Tool") else { return }
+        struct InnerReq: Encodable, Sendable { let toolName: String; let arguments: AnyCodableValue; let publishConfirmed, viaTor: Bool }
+        struct Res: Decodable, Sendable { let result: AnyCodableValue }
+        runOrbio("orbio.call_tool", params: scopedReq(InnerReq(toolName: name, arguments: parsed, publishConfirmed: publishConfirmed, viaTor: wantsTor())), busy: "Running Orbio tool \(name)…") { (res: Res) in
+            self.lastToolOutput = res.result.prettyText
         }
     }
 
     func refreshInfraTools() { runOrbio("orbio.list_infra_tools", busy: "Fetching Orbio Infra tools…") { self.infraTools = $0 } }
 
     func invokeInfra(name: String, argsJSON: String, expiryAccepted: Bool, nonAbortableAccepted: Bool) {
-        guard let data = argsJSON.data(using: .utf8), let parsed = try? JSONDecoder().decode(AnyCodableValue.self, from: data) else { errorMessage = "Infra arguments must be valid JSON."; return }
-        let dataDir = dataDirPath, profile = profileRaw(), viaTor = wantsTor(), tor = torProxyURL(), spendPolicy = AppSettings.spendPolicy(in: .standard)
-        busyMessage = "Running Orbio infra \(name)…"; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil }
-            struct InnerReq: Encodable { let toolName: String; let arguments: AnyCodableValue; let expiryDeletionAccepted, nonAbortableAccepted, viaTor: Bool }
-            struct Req: Encodable { let dataDir, profile: String; let request: InnerReq; let spendPolicy: SpendPolicy; let torSocksProxy: String? }
-            struct Res: Decodable { let result: AnyCodableValue; let chargeNotice: String? }
-            do {
-                let res: Res = try await Task.detached { try CloakFFI.invoke("orbio.call_infra", params: Req(dataDir: dataDir, profile: profile, request: InnerReq(toolName: name, arguments: parsed, expiryDeletionAccepted: expiryAccepted, nonAbortableAccepted: nonAbortableAccepted, viaTor: viaTor), spendPolicy: spendPolicy, torSocksProxy: tor)) }.value
-                self.lastInfraOutput = res.result.prettyText + (res.chargeNotice.map { "\n\n[\($0)]" } ?? "")
-            } catch { self.errorMessage = error.localizedDescription }
-            self.refreshStatus()
+        guard let parsed = parseArgsJSON(argsJSON, errorLabel: "Infra") else { return }
+        struct InnerReq: Encodable, Sendable { let toolName: String; let arguments: AnyCodableValue; let expiryDeletionAccepted, nonAbortableAccepted, viaTor: Bool }
+        struct Res: Decodable, Sendable { let result: AnyCodableValue; let chargeNotice: String? }
+        runOrbio("orbio.call_infra", params: scopedReq(InnerReq(toolName: name, arguments: parsed, expiryDeletionAccepted: expiryAccepted, nonAbortableAccepted: nonAbortableAccepted, viaTor: wantsTor())), busy: "Running Orbio infra \(name)…", refreshAfter: true) { (res: Res) in
+            self.lastInfraOutput = res.result.prettyText + (res.chargeNotice.map { "\n\n[\($0)]" } ?? "")
         }
     }
 }

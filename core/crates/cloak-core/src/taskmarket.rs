@@ -677,17 +677,21 @@ fn resolve_tor_port_with_unix(tor_socks_port: Option<u16>, tor_socks_unix_path: 
     }
     Ok((tor_socks_port, None))
 }
+struct IsolatedHttpClient { client: reqwest::Client, #[cfg(unix)] _tor_bridge: Option<UnixTorBridge> }
+fn open_isolated_http_client(profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, require_tor: bool) -> Result<IsolatedHttpClient, TaskmarketError> {
+    validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
+    #[cfg(unix)] let (effective_port, tor_bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, require_tor)?;
+    #[cfg(not(unix))] let effective_port = tor_socks_port;
+    Ok(IsolatedHttpClient { client: build_isolated_http_client(profile, effective_port, require_tor)?, #[cfg(unix)] _tor_bridge: tor_bridge })
+}
 pub struct DirectApiAdapter { base_url: String, client: reqwest::Client, max_429_retries: u8, #[cfg(unix)] _tor_bridge: Option<UnixTorBridge> }
 impl DirectApiAdapter {
     pub fn new(base_url: impl Into<String>, profile: SecurityProfile, tor_socks_port: Option<u16>, require_tor: bool,) -> Result<Self, TaskmarketError> { Self::new_with_unix(base_url, profile, tor_socks_port, None, require_tor) }
     pub fn new_with_unix(
         base_url: impl Into<String>, profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, require_tor: bool,
     ) -> Result<Self, TaskmarketError> {
-        validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
-        #[cfg(unix)] let (effective_port, tor_bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, require_tor)?;
-        #[cfg(not(unix))] let effective_port = tor_socks_port;
-        let client = build_isolated_http_client(profile, effective_port, require_tor)?;
-        Ok(Self { base_url: base_url.into().trim_end_matches('/').into(), client, max_429_retries: 2, #[cfg(unix)] _tor_bridge: tor_bridge })
+        let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
+        Ok(Self { base_url: base_url.into().trim_end_matches('/').into(), client: iso.client, max_429_retries: 2, #[cfg(unix)] _tor_bridge: iso._tor_bridge })
     } fn url(&self, path: &str) -> String { format!("{}/{}", self.base_url, path.trim_start_matches('/')) }
     fn with_auth(mut rb: reqwest::RequestBuilder, auth: Option<&CallerAuth>,) -> reqwest::RequestBuilder { if let Some(a) = auth { rb = rb .header(HEADER_CALLER_ADDRESS, &a.address) .header(HEADER_CALLER_SIGNATURE, &a.signature); } rb }
     fn classify_reqwest_error(err: reqwest::Error, paid_dispatched: bool) -> TaskmarketError { if !paid_dispatched || err.is_connect() || err.is_builder() { TaskmarketError::TransportPreSend(err.to_string()) } else { TaskmarketError::TransportAmbiguous(err.to_string()) } }
@@ -712,7 +716,18 @@ impl DirectApiAdapter {
     async fn get_json(
         &self, path: &str, query: Vec<(&str, String)>, auth: Option<&CallerAuth>,
     ) -> Result<Value, TaskmarketError> {
-        let url = self.url(path); let resp = self.send_with_backoff(false, || { Self::with_auth(self.client.get(&url).query(&query), auth) }).await?; let status = resp.status().as_u16(); let headers = resp.headers().clone(); let text = resp.text().await.map_err(|e| TaskmarketError::TransportPreSend(e.to_string()))?; let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        let url = self.url(path); let resp = self.send_with_backoff(false, || { Self::with_auth(self.client.get(&url).query(&query), auth) }).await?;
+        Self::parse_checked_json(path, resp).await
+    }
+    async fn post_json_checked(&self, path: &str, body: &Value) -> Result<Value, TaskmarketError> {
+        let (url, body_s) = (self.url(path), body.to_string());
+        let resp = self.send_with_backoff(false, || { self.client.post(&url).header(CONTENT_TYPE, "application/json").body(body_s.clone()) }).await?;
+        Self::parse_checked_json(path, resp).await
+    }
+    async fn parse_checked_json(path: &str, resp: reqwest::Response) -> Result<Value, TaskmarketError> {
+        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+        let text = resp.text().await.map_err(|e| TaskmarketError::TransportPreSend(e.to_string()))?;
+        let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
         if !(200..300).contains(&status) { return Err(Self::error_from_response(path, status, &headers, body)); }
         Ok(body)
     }
@@ -859,20 +874,12 @@ impl TaskmarketAdapter for DirectApiAdapter {
         &'a self, wallet_address: &'a str,
     ) -> BoxFuture<'a, Result<LegalChallenge, TaskmarketError>> {
         Box::pin(async move {
-            let url = self.url("/legal/challenge"); let body_s = json!({ "walletAddress": wallet_address }).to_string(); let resp = self.send_with_backoff(false, || { self.client.post(&url).header(CONTENT_TYPE, "application/json").body(body_s.clone()) }).await?;
-            let status = resp.status().as_u16(); let headers = resp.headers().clone(); let text = resp.text().await.map_err(|e| TaskmarketError::TransportPreSend(e.to_string()))?; let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-            if !(200..300).contains(&status) { return Err(Self::error_from_response("/legal/challenge", status, &headers, v)); }
-            Ok(LegalChallenge { wallet_address: wallet_address.into(), nonce: j_str(&v, &["nonce"]).unwrap_or_default(), bundle_version: j_str(&v, &["bundleVersion", "version"]).unwrap_or_default(), bundle_digest: j_str(&v, &["bundleDigest", "digest"]).unwrap_or_default(), message: j_str(&v, &["message"]).ok_or_else(|| { TaskmarketError::Http("legal challenge response missing 'message'".into()) })?, policies: parse_legal_policies(&v), raw: v, })
+            let v = self.post_json_checked("/legal/challenge", &json!({ "walletAddress": wallet_address })).await?;
+            Ok(LegalChallenge { wallet_address: wallet_address.into(), nonce: j_str(&v, &["nonce"]).unwrap_or_default(), bundle_version: j_str(&v, &["bundleVersion", "version"]).unwrap_or_default(), bundle_digest: j_str(&v, &["bundleDigest", "digest"]).unwrap_or_default(), message: j_str(&v, &["message"]).ok_or_else(|| TaskmarketError::Http("legal challenge response missing 'message'".into()))?, policies: parse_legal_policies(&v), raw: v })
         })
     }
-    fn post_legal_accept<'a>(
-        &'a self, body: &'a Value,
-    ) -> BoxFuture<'a, Result<Value, TaskmarketError>> {
-        Box::pin(async move {
-            let url = self.url("/legal/accept/wallet"); let body_s = body.to_string(); let resp = self.send_with_backoff(false, || { self.client.post(&url).header(CONTENT_TYPE, "application/json").body(body_s.clone()) }).await?; let status = resp.status().as_u16(); let headers = resp.headers().clone(); let text = resp.text().await.map_err(|e| TaskmarketError::TransportPreSend(e.to_string()))?; let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-            if !(200..300).contains(&status) { return Err(Self::error_from_response("/legal/accept/wallet", status, &headers, v)); }
-            Ok(v)
-        })
+    fn post_legal_accept<'a>(&'a self, body: &'a Value) -> BoxFuture<'a, Result<Value, TaskmarketError>> {
+        Box::pin(async move { self.post_json_checked("/legal/accept/wallet", body).await })
     }
     fn fetch_text_document<'a>(&'a self, raw_url: &'a str) -> BoxFuture<'a, Result<String, TaskmarketError>> {
         Box::pin(async move {
@@ -947,42 +954,22 @@ impl TaskmarketAdapter for BundledCliAdapter {
                 let amt = j_u64(&v, &["amountBaseUnits", "value"]).unwrap_or(0);
                 ("withdraw", vec![micro_to_whole_token_str(amt)], amt)
             } else if let Some(tid) = extract_task_id_from_path(path) {
-                if path.ends_with("/claim") {
-                    ("task", vec!["claim".into(), tid.into()], 0)
-                } else if path.ends_with("/accept") {
-                    let mut a = vec!["accept".into(), tid.into()];
-                    if let Some(w) = j_str(&v, &["worker"]) { a.extend(["--worker".into(), w]); }
-                    if let Some(sid) = j_str(&v, &["submissionId"]) { a.extend(["--submission".into(), sid]); }
-                    ("task", a, 1_000)
-                } else if path.ends_with("/release") {
-                    ("task", vec!["release".into(), tid.into()], 0)
-                } else if path.ends_with("/reject-delivery") {
-                    let mut a = vec!["reject-delivery".into(), tid.into()];
-                    if let Some(r) = j_str(&v, &["reason", "feedback"]) { a.extend(["--reason".into(), r]); }
-                    ("task", a, 0)
-                } else if path.ends_with("/reject-submission") {
-                    let mut a = vec!["reject-submission".into(), tid.into()];
-                    if let Some(w) = j_str(&v, &["worker", "workerAddress"]) { a.extend(["--worker".into(), w]); }
-                    ("task", a, 1_000)
-                } else if path.ends_with("/request-revision") {
-                    let mut a = vec!["request-revision".into(), tid.into()];
-                    if let Some(fb) = j_str(&v, &["feedback", "reason"]) { a.extend(["--feedback".into(), fb]); }
-                    ("task", a, 0)
-                } else if path.ends_with("/settle") {
-                    ("task", vec!["settle".into(), tid.into()], 0)
-                } else if path.ends_with("/refund-expired") {
-                    ("task", vec!["refund-expired".into(), tid.into()], 1_000)
-                } else if path.ends_with("/requester-timeout") {
-                    ("task", vec!["requester-timeout".into(), tid.into()], 1_000)
-                } else if path.ends_with("/cancel") {
-                    ("task", vec!["cancel".into(), tid.into()], 1_000)
-                } else if path.ends_with("/forfeit") {
-                    ("task", vec!["forfeit".into(), tid.into()], 0)
-                } else if path.ends_with("/decline-hire") {
-                    ("task", vec!["decline-hire".into(), tid.into()], 0)
-                } else {
-                    return Err(TaskmarketError::AuthorizationDenied(format!("unsupported CLI write path '{path}'")));
-                }
+                let suffix = path.rsplit_once('/').map(|(_, s)| s).unwrap_or("");
+                let mut a = vec![suffix.into(), tid.into()];
+                let debit = match suffix {
+                    "claim" | "release" | "settle" | "forfeit" | "decline-hire" => 0,
+                    "refund-expired" | "requester-timeout" | "cancel" => 1_000,
+                    "accept" => {
+                        if let Some(w) = j_str(&v, &["worker"]) { a.extend(["--worker".into(), w]); }
+                        if let Some(sid) = j_str(&v, &["submissionId"]) { a.extend(["--submission".into(), sid]); }
+                        1_000
+                    }
+                    "reject-delivery" => { if let Some(r) = j_str(&v, &["reason", "feedback"]) { a.extend(["--reason".into(), r]); } 0 }
+                    "reject-submission" => { if let Some(w) = j_str(&v, &["worker", "workerAddress"]) { a.extend(["--worker".into(), w]); } 1_000 }
+                    "request-revision" => { if let Some(fb) = j_str(&v, &["feedback", "reason"]) { a.extend(["--feedback".into(), fb]); } 0 }
+                    _ => return Err(TaskmarketError::AuthorizationDenied(format!("unsupported CLI write path '{path}'"))),
+                };
+                ("task", a, debit)
             } else {
                 return Err(TaskmarketError::AuthorizationDenied(format!("unsupported CLI write path '{path}'")));
             };
@@ -1092,11 +1079,17 @@ fn parse_legal_bundle_info(v: Value) -> LegalBundleInfo {
     let risk_level = if high > 0 || reasons.len() >= 2 { "high" } else if !reasons.is_empty() { "medium" } else { "low" };
     BriefSafetyReport { flagged: !reasons.is_empty(), risk_level: risk_level.into(), reasons }
 }
+fn has_executable_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ")
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce]) || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+}
 /// Inspects untrusted incoming worker submission bytes for executable payloads, prompt-injection, or secrets.
 pub fn scan_submission_bytes_for_safety(bytes: &[u8]) -> BriefSafetyReport {
     let mut reasons = Vec::new();
     let mut high = 0usize;
-    if bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce]) || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf]) || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
+    if has_executable_magic(bytes) {
         high += 1;
         reasons.push("Contains native executable binary header (ELF/PE/Mach-O) — never execute on host".into());
     }
@@ -1202,20 +1195,22 @@ pub fn parse_rich_task_list(raw: &Value, now: DateTime<Utc>) -> Vec<RichTaskSumm
 pub async fn fetch_wallet_balance(chain_id: u64, wallet_address: &str, profile: SecurityProfile, tor_socks_port: Option<u16>, require_tor: bool, rpc_url_override: Option<&str>,) -> Result<WalletBalanceSummary, TaskmarketError> { fetch_wallet_balance_with_unix(chain_id, wallet_address, profile, tor_socks_port, None, require_tor, rpc_url_override,).await }
 /// Bug 4: Queries canonical RPC (`rpc.tempo.xyz` / `rpc.moderato.tempo.xyz` on Tempo, OUSD token)
 /// and supports macOS/Linux Tor Unix domain sockets.
+fn parse_rpc_hex_u128(s: &str) -> u128 {
+    u128::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X").trim_start_matches('0'), 16).unwrap_or(0)
+}
 pub async fn fetch_wallet_balance_with_unix(
     chain_id: u64, wallet_address: &str, profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, require_tor: bool, rpc_url_override: Option<&str>,
 ) -> Result<WalletBalanceSummary, TaskmarketError> {
     let addr = wallet_address.trim();
     if !is_valid_evm_address(addr) { return Err(TaskmarketError::InvalidState(format!( "invalid EVM address '{addr}'" ))); }
-    validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
-    #[cfg(unix)] let (eff_port, _bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, require_tor)?;
-    #[cfg(not(unix))] let eff_port = tor_socks_port; let client = build_isolated_http_client(profile, eff_port, require_tor)?; let spec = network_spec_for_chain(chain_id); let (def_rpc, native_sym, stable_sym, token, gas_sponsored) = match spec { Some(s) => (s.rpc_url, s.native_symbol, s.token_symbol, s.token_contract, s.gas_sponsored,), None => ("https://sepolia.base.org", "ETH", "USDC", TASKMARKET_BASE_SEPOLIA_USDC, false,) };
+    let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
+    let spec = network_spec_for_chain(chain_id); let (def_rpc, native_sym, stable_sym, token, gas_sponsored) = match spec { Some(s) => (s.rpc_url, s.native_symbol, s.token_symbol, s.token_contract, s.gas_sponsored,), None => ("https://sepolia.base.org", "ETH", "USDC", TASKMARKET_BASE_SEPOLIA_USDC, false,) };
     let mut out = WalletBalanceSummary { chain_id, wallet_address: addr.into(), native_symbol: native_sym.into(), native_wei: "0".into(), stable_symbol: stable_sym.into(), stable_micro_usd: 0, rpc_error: None }; let call_data = format!("0x70a08231{:0>64}", addr.trim_start_matches("0x").to_ascii_lowercase());
     let batch = if gas_sponsored { json!([{ "jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{ "to": token, "data": call_data }, "latest"] }]) } else { json!([{ "jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [addr, "latest"] }, { "jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{ "to": token, "data": call_data }, "latest"] }]) };
-    let resp = match client.post(rpc_url_override.unwrap_or(def_rpc)).json(&batch).send().await { Ok(r) if r.status().is_success() => r, Ok(r) => { out.rpc_error = Some(format!("RPC HTTP {}", r.status().as_u16())); return Ok(out); } Err(e) => { out.rpc_error = Some(format!("RPC request failed: {e}")); return Ok(out); } };
-    let body: Value = match resp.json().await { Ok(v) => v, Err(e) => { out.rpc_error = Some(format!("RPC decode: {e}")); return Ok(out); } }; let hex_u128 = |s: &str| { u128::from_str_radix( s.trim() .trim_start_matches("0x") .trim_start_matches("0X") .trim_start_matches('0'), 16, ) .unwrap_or(0) };
+    let resp = match iso.client.post(rpc_url_override.unwrap_or(def_rpc)).json(&batch).send().await { Ok(r) if r.status().is_success() => r, Ok(r) => { out.rpc_error = Some(format!("RPC HTTP {}", r.status().as_u16())); return Ok(out); } Err(e) => { out.rpc_error = Some(format!("RPC request failed: {e}")); return Ok(out); } };
+    let body: Value = match resp.json().await { Ok(v) => v, Err(e) => { out.rpc_error = Some(format!("RPC decode: {e}")); return Ok(out); } };
     for item in body.as_array().into_iter().flatten() { if let Some(err) = item.get("error") { out.rpc_error = Some(err.to_string()); continue; }
-    if let Some(res) = item.get("result").and_then(Value::as_str) { match item.get("id").and_then(Value::as_u64) { Some(1) => out.native_wei = hex_u128(res).to_string(), Some(2) => out.stable_micro_usd = hex_u128(res).min(u64::MAX as u128) as u64, _ => {} } } }
+    if let Some(res) = item.get("result").and_then(Value::as_str) { match item.get("id").and_then(Value::as_u64) { Some(1) => out.native_wei = parse_rpc_hex_u128(res).to_string(), Some(2) => out.stable_micro_usd = parse_rpc_hex_u128(res).min(u64::MAX as u128) as u64, _ => {} } } }
     Ok(out)
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct BaseTorTransferReceipt { pub tx_hash: String, pub chain_id: u64, pub from: String, pub to: String, pub asset: String, pub amount_atomic: String, pub via_tor: bool, #[serde(default)] pub gas_sponsored_by: Option<String> }
@@ -1248,10 +1243,8 @@ pub async fn send_base_transfer_over_tor_sponsored(
     let dest = to.trim(); if !is_valid_evm_address(dest) { return Err(TaskmarketError::InvalidState(format!("invalid destination address '{dest}'"))); }
     let amount: u128 = amount_atomic.trim().parse().ok().filter(|&v| v > 0).ok_or_else(|| TaskmarketError::InvalidState("transfer amount must be a positive integer".into()))?;
     let asset_up = asset.trim().to_ascii_uppercase(); if !matches!(asset_up.as_str(), "USDC" | "ETH") { return Err(TaskmarketError::InvalidState(format!("unsupported Base transfer asset '{asset}' (expected USDC or ETH)"))); }
-    validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, true)?;
-    #[cfg(unix)] let (eff_port, _bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, true)?;
-    #[cfg(not(unix))] let eff_port = tor_socks_port;
-    let client = build_isolated_http_client(profile, eff_port, true)?; let spec = network_spec_for_chain(chain_id).ok_or_else(|| TaskmarketError::InvalidState("missing Base network spec".into()))?;
+    let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, true)?; let client = &iso.client;
+    let spec = network_spec_for_chain(chain_id).ok_or_else(|| TaskmarketError::InvalidState("missing Base network spec".into()))?;
     let rpc = rpc_url_override.unwrap_or(spec.rpc_url); let from = signer.payer_address();
     let sponsor_usable = gas_sponsor.filter(|sp| !sp.payer_address().eq_ignore_ascii_case(from));
     let bal_call = format!("0x70a08231{:0>64}", from.trim_start_matches("0x").to_ascii_lowercase());
@@ -1260,15 +1253,16 @@ pub async fn send_base_transfer_over_tor_sponsored(
     let resp = client.post(rpc).json(&Value::Array(batch_vec)).send().await.map_err(|e| TaskmarketError::TransportPreSend(format!("Base RPC over Tor: {e}")))?;
     if !resp.status().is_success() { return Err(TaskmarketError::Http(format!("Base RPC HTTP {}", resp.status().as_u16()))); }
     let items: Value = resp.json().await.map_err(|e| TaskmarketError::Http(format!("Base RPC decode: {e}")))?;
-    let hex_u128 = |s: &str| u128::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X").trim_start_matches('0'), 16).unwrap_or(0);
     let (mut rpc_cid, mut nonce, mut base_fee, mut prio_fee, mut eth_bal, mut usdc_bal, mut sp_nonce, mut sp_eth) = (0u64, 0u64, 1_000_000u128, 1_000_000u128, 0u128, 0u128, 0u64, 0u128);
     for item in items.as_array().into_iter().flatten() {
         if let Some(err) = item.get("error") { return Err(TaskmarketError::Http(format!("Base RPC error: {err}"))); }
+        let hex_res = || item.get("result").and_then(Value::as_str).map(parse_rpc_hex_u128);
         match item.get("id").and_then(Value::as_u64) {
-            Some(1) => rpc_cid = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(0) as u64, Some(2) => nonce = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(0) as u64,
-            Some(3) => base_fee = item.pointer("/result/baseFeePerGas").and_then(Value::as_str).map(hex_u128).unwrap_or(1_000_000), Some(4) => prio_fee = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(1_000_000).max(100_000),
-            Some(5) => eth_bal = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(0), Some(6) => usdc_bal = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(0),
-            Some(7) => sp_nonce = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(0) as u64, Some(8) => sp_eth = item.get("result").and_then(Value::as_str).map(hex_u128).unwrap_or(0), _ => {}
+            Some(1) => rpc_cid = hex_res().unwrap_or(0) as u64, Some(2) => nonce = hex_res().unwrap_or(0) as u64,
+            Some(3) => base_fee = item.pointer("/result/baseFeePerGas").and_then(Value::as_str).map(parse_rpc_hex_u128).unwrap_or(1_000_000),
+            Some(4) => prio_fee = hex_res().unwrap_or(1_000_000).max(100_000),
+            Some(5) => eth_bal = hex_res().unwrap_or(0), Some(6) => usdc_bal = hex_res().unwrap_or(0),
+            Some(7) => sp_nonce = hex_res().unwrap_or(0) as u64, Some(8) => sp_eth = hex_res().unwrap_or(0), _ => {}
         }
     }
     if rpc_cid != chain_id { return Err(TaskmarketError::Http(format!("Base RPC chain ID mismatch: expected {chain_id}, got {rpc_cid}"))); }
@@ -1308,10 +1302,8 @@ pub async fn relay_base_usdc_permit_over_tor(
     if amount_micro_usd == 0 { return Err(TaskmarketError::InvalidState("amount must be greater than zero".into())); }
     let asset_up = destination_asset.trim().to_ascii_uppercase();
     let dst_cur = match asset_up.as_str() { "ETH" => "0x0000000000000000000000000000000000000000", "USDC" => "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", _ => return Err(TaskmarketError::InvalidState(format!("unsupported Relay destination asset '{destination_asset}' (expected ETH or USDC)"))) };
-    validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, true)?;
-    #[cfg(unix)] let (eff_port, _bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, true)?;
-    #[cfg(not(unix))] let eff_port = tor_socks_port;
-    let client = build_isolated_http_client(profile, eff_port, true)?; let base = api_base_override.unwrap_or("https://api.relay.link").trim_end_matches('/');
+    let iso = open_isolated_http_client(profile, tor_socks_port, tor_socks_unix_path, true)?; let client = &iso.client;
+    let base = api_base_override.unwrap_or("https://api.relay.link").trim_end_matches('/');
     let from = signer.payer_address(); let amt_str = amount_micro_usd.to_string();
     let q_resp = client.post(format!("{base}/quote/v2")).json(&json!({"user": from, "recipient": dest, "refundTo": from, "originChainId": TASKMARKET_BASE_CHAIN_ID, "destinationChainId": 1, "originCurrency": TASKMARKET_BASE_USDC, "destinationCurrency": dst_cur, "amount": amt_str, "tradeType": "EXACT_INPUT", "usePermit": true, "useDepositAddress": false})).send().await.map_err(|e| TaskmarketError::TransportPreSend(format!("Relay quote over Tor: {e}")))?;
     let q_status = q_resp.status(); let q_json: Value = q_resp.json().await.map_err(|e| TaskmarketError::Http(format!("Relay quote JSON: {e}")))?;
@@ -1540,6 +1532,9 @@ impl TaskmarketController {
             Ok(Self { dir, config, journal, spend_ledger, event_feed, artifacts, playbook, persisted_spend_error: persisted_spend_error.error, })
         })
     }
+    fn check_network_gate(&self) -> Result<(), TaskmarketError> {
+        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor)
+    }
     fn save_json<T: Serialize>(&self, name: &str, v: &T) -> Result<(), TaskmarketError> { with_taskmarket_lock(&self.dir, || write_json(&self.dir.join(name), v)) }
     pub fn save_config(&self) -> Result<(), TaskmarketError> { self.save_json("config.json", &self.config) }
     fn sync_spend_persist_error(&mut self) {
@@ -1597,32 +1592,30 @@ impl TaskmarketController {
     pub async fn verify_withdrawal_from_server(
         &self, chain_id: u64, adapter: &dyn TaskmarketAdapter, auth: Option<&CallerAuth>,
     ) -> Result<String, TaskmarketError> {
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?; let wallet = self.config.wallet.wallet_address.as_deref().filter(|a| is_valid_evm_address(a)).ok_or_else(|| { TaskmarketError::InvalidState("Dedicated Taskmarket wallet must be configured before verifying withdrawal pin".into(),) })?;
+        self.check_network_gate()?; let wallet = self.config.wallet.wallet_address.as_deref().filter(|a| is_valid_evm_address(a)).ok_or_else(|| { TaskmarketError::InvalidState("Dedicated Taskmarket wallet must be configured before verifying withdrawal pin".into(),) })?;
         let eff = self.resolve_read_auth(auth); let server_addr = adapter.get_withdrawal_address(wallet, chain_id, eff.as_ref()).await?;
         self.verify_withdrawal(chain_id, server_addr.as_deref())
     }
     fn wallet_seal_path(&self) -> PathBuf { self.dir.join(WALLET_SEAL_FILE) }
     fn legal_seal_path(&self) -> PathBuf { self.dir.join(LEGAL_RECEIPTS_SEAL_FILE) }
     fn pending_cred_seal_path(&self, op_id: Uuid) -> PathBuf { self.dir.join(format!("pending-pay-{op_id}.seal")) }
-    fn save_pending_credential(
-        &self, op_id: Uuid, cred: &SignedPaymentCredential,
-    ) -> Result<(), TaskmarketError> {
-        let pt = Zeroizing::new(serde_json::to_vec(cred).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?,); let ct = storage::SecretStore::new(&self.dir).protect(&pt, PENDING_CRED_AAD).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal pending pay: {e}")))?;
-        storage::write_owner_only_atomically(&self.pending_cred_seal_path(op_id), &ct).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write pending pay: {e}")))
+    fn save_pending_credential(&self, op_id: Uuid, cred: &SignedPaymentCredential) -> Result<(), TaskmarketError> {
+        storage::SecretStore::new(&self.dir).save_sealed_json(&self.pending_cred_seal_path(op_id), cred, PENDING_CRED_AAD)
+            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal pending pay: {e}")))
     }
-    fn load_pending_credential(
-        &self, op_id: Uuid,
-    ) -> Result<Option<SignedPaymentCredential>, TaskmarketError> {
-        let p = self.pending_cred_seal_path(op_id);
-        if !p.exists() { return Ok(None); }
-        let ct = std::fs::read(&p).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("read pending pay: {e}")))?; let pt = Zeroizing::new(storage::SecretStore::new(&self.dir).unprotect(&ct, PENDING_CRED_AAD).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("unseal pending pay: {e}")))?,);
-        serde_json::from_slice(&pt).map(Some).map_err(|e| TaskmarketError::InvalidState(format!("decode pending pay: {e}")))
+    fn load_pending_credential(&self, op_id: Uuid) -> Result<Option<SignedPaymentCredential>, TaskmarketError> {
+        storage::SecretStore::new(&self.dir).load_sealed_json(&self.pending_cred_seal_path(op_id), PENDING_CRED_AAD)
+            .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("unseal pending pay: {e}")))
     }
     fn wipe_pending_credential(&self, op_id: Uuid) { let _ = std::fs::remove_file(self.pending_cred_seal_path(op_id)); }
-    fn load_legal_receipts(&self) -> Vec<SealedLegalReceipt> { let p = self.legal_seal_path(); if !p.exists() { return Vec::new(); } let Ok(ct) = std::fs::read(&p) else { return Vec::new(); }; let Ok(pt) = storage::SecretStore::new(&self.dir).unprotect(&ct, LEGAL_RECEIPTS_AAD) else { return Vec::new(); }; serde_json::from_slice(&pt).unwrap_or_default() }
+    fn load_legal_receipts(&self) -> Vec<SealedLegalReceipt> {
+        storage::SecretStore::new(&self.dir).load_sealed_json(&self.legal_seal_path(), LEGAL_RECEIPTS_AAD).ok().flatten().unwrap_or_default()
+    }
     fn save_legal_receipts(&self, receipts: &[SealedLegalReceipt]) -> Result<(), TaskmarketError> {
-        let pt = Zeroizing::new(serde_json::to_vec(receipts).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?,); let ct = storage::SecretStore::new(&self.dir).protect(&pt, LEGAL_RECEIPTS_AAD).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal legal: {e}")))?;
-        with_taskmarket_lock(&self.dir, || { storage::write_owner_only_atomically(&self.legal_seal_path(), &ct).map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("write legal: {e}"))) })
+        with_taskmarket_lock(&self.dir, || {
+            storage::SecretStore::new(&self.dir).save_sealed_json(&self.legal_seal_path(), &receipts, LEGAL_RECEIPTS_AAD)
+                .map_err(|e| TaskmarketError::JournalPersistenceFailed(format!("seal legal: {e}")))
+        })
     }
     fn active_legal_receipt_for(&self, wallet: &str) -> Option<SealedLegalReceipt> { let base = self.config.base_url.trim_end_matches('/').to_ascii_lowercase(); let w = wallet.trim().to_ascii_lowercase(); self.load_legal_receipts().into_iter().find(|r| { r.base_url.trim_end_matches('/').eq_ignore_ascii_case(&base) && r.wallet_address.trim().eq_ignore_ascii_case(&w) }) }
     fn legal_cache_path(&self) -> PathBuf { self.dir.join("legal-cache.json") }
@@ -1639,7 +1632,7 @@ impl TaskmarketController {
     }
     /// Bug 3: Reads `/legal/current` and checks whether Cloak holds a matching sealed receipt for `(base_url, wallet_address, bundle_digest)`.
     pub async fn get_legal_status(&self, adapter: &dyn TaskmarketAdapter) -> Result<LegalStatusSummary, TaskmarketError> {
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor)?;
+        self.check_network_gate()?;
         let current = adapter.get_legal_current().await?; let wallet = self.config.wallet.wallet_address.clone(); let local = wallet.as_deref().and_then(|w| self.active_legal_receipt_for(w));
         let matches_digest = local.as_ref().is_some_and(|r| !current.bundle_digest.is_empty() && r.bundle_digest == current.bundle_digest);
         let cached = self.load_cached_legal_document();
@@ -1650,7 +1643,7 @@ impl TaskmarketController {
     /// Fetches all 4 live legal documents, verifies each SHA-256 against `contentHash`, caches atomically (`legal-cache.json`), and flags version/enforcement upgrades.
     pub async fn get_combined_legal_document(&self, adapter: &dyn TaskmarketAdapter) -> Result<CombinedLegalDocument, TaskmarketError> {
         let prev = self.load_cached_legal_document();
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor)?;
+        self.check_network_gate()?;
         let current = adapter.get_legal_current().await?; let mut sections = Vec::with_capacity(current.policies.len());
         let mut combined = format!("# Taskmarket Legal Terms & Policies\n\nVersion: {} · Status: {}\nBundle Digest: `{}`\n", current.bundle_version, current.bundle_status.as_deref().unwrap_or("active"), current.bundle_digest);
         if let Some(ref stmt) = current.acceptance_statement { combined.push_str(&format!("\n> {stmt}\n")); }
@@ -1682,7 +1675,7 @@ impl TaskmarketController {
     pub async fn request_legal_challenge(
         &self, adapter: &dyn TaskmarketAdapter,
     ) -> Result<LegalChallenge, TaskmarketError> {
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?; let signer = self.load_vault_signer()?.ok_or_else(|| { TaskmarketError::InvalidState("Create or import a dedicated Taskmarket wallet before accepting legal terms.".into(),) })?;
+        self.check_network_gate()?; let signer = self.load_vault_signer()?.ok_or_else(|| { TaskmarketError::InvalidState("Create or import a dedicated Taskmarket wallet before accepting legal terms.".into(),) })?;
         adapter.post_legal_challenge(signer.payer_address()).await
     }
     /// Bug 3: Explicitly confirmed by human operator — signs exact challenge `message` via EIP-191,
@@ -1693,7 +1686,7 @@ impl TaskmarketController {
         &self, adapter: &dyn TaskmarketAdapter, confirmed_by_human: bool,
     ) -> Result<LegalStatusSummary, TaskmarketError> {
         if !confirmed_by_human { return Err(TaskmarketError::ApprovalRequired("Explicit human review and confirmation of Taskmarket legal policies is required (never silently auto-accepted).".into(),)); }
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?; let signer = self.load_vault_signer()?.ok_or_else(|| { TaskmarketError::InvalidState("Create or import a dedicated Taskmarket wallet before accepting legal terms.".into(),) })?;
+        self.check_network_gate()?; let signer = self.load_vault_signer()?.ok_or_else(|| { TaskmarketError::InvalidState("Create or import a dedicated Taskmarket wallet before accepting legal terms.".into(),) })?;
         if let Ok(current) = adapter.get_legal_current().await && !current.acceptance_available {
             let wallet_norm = signer.payer_address().to_string();
             if !current.enforcement_enabled {
@@ -1783,7 +1776,7 @@ impl TaskmarketController {
             AdapterKind::DirectApi => Ok(Box::new(self.build_direct_adapter()?)),
             AdapterKind::BundledCli => {
                 let cli_path = self.config.bundled_cli_path.clone().ok_or_else(|| { TaskmarketError::InvalidState("bundledCliPath is required for BundledCli adapter".into(),) })?; let wallet_dir = self.config.bundled_cli_wallet_dir.clone().ok_or_else(|| { TaskmarketError::InvalidState("bundledCliWalletDir is required for BundledCli adapter".into(),) })?;
-                BundledCliAdapter::validate_isolated_wallet_dir(&wallet_dir, &self.dir.join("workspaces"),)?; validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?;
+                BundledCliAdapter::validate_isolated_wallet_dir(&wallet_dir, &self.dir.join("workspaces"),)?; self.check_network_gate()?;
                 Ok(Box::new(BundledCliAdapter { cli_path, wallet_dir, base_url: self.config.base_url.clone(), chain_id: self.config.chain_id, max_debit_ceiling_micro_usd: max_debit_ceiling, security_profile: self.config.security_profile, tor_socks_port: self.config.tor_socks_port, tor_socks_unix_path: self.config.tor_socks_unix_path.clone(), require_tor: self.config.require_tor, }))
             }
         }
@@ -2010,7 +2003,7 @@ impl TaskmarketController {
         let hash_matched = expected_sha256.as_deref().is_none_or(|exp| exp.trim().trim_start_matches("0x").eq_ignore_ascii_case(&actual_sha256));
         let check_report = run_narrow_checks(bytes, checks);
         let safety = scan_submission_bytes_for_safety(bytes);
-        let is_binary_or_exec = bytes.contains(&0) || bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce]) || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf]) || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe]) || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]);
+        let is_binary_or_exec = bytes.contains(&0) || has_executable_magic(bytes);
         let (preview_text, preview_truncated) = if is_binary_or_exec { (None, false) } else {
             match std::str::from_utf8(bytes) {
                 Ok(s) => {
@@ -2036,7 +2029,8 @@ impl TaskmarketController {
             let manifest = self.inspect_submission_manifest(task_id, submission_id, auth).await?;
             let vl: VerificationLevel = serde_json::from_value(manifest["verificationLevel"].clone()).unwrap_or(VerificationLevel::LocalBytesChecked);
             let cv = manifest["commitmentVerified"].as_bool().unwrap_or(false);
-            let client = build_isolated_http_client(self.config.security_profile, self.config.tor_socks_port, self.config.require_tor)?;
+            let iso = open_isolated_http_client(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor)?;
+            let client = &iso.client;
             let raw_arts = manifest.pointer("/raw/artifacts").or_else(|| manifest.pointer("/raw/manifest/artifacts")).and_then(Value::as_array).cloned().unwrap_or_default();
             for (idx, a) in raw_arts.iter().take(12).enumerate() {
                 let fname = j_str(a, &["fileName", "name"]).unwrap_or_else(|| format!("artifact-{idx}.bin"));
@@ -2331,7 +2325,7 @@ impl TaskmarketController {
         &mut self, op_id: Uuid, adapter: &dyn TaskmarketAdapter, signer: &dyn PaymentSigner, auth: Option<&CallerAuth>, policy: &SpendPolicy,
     ) -> Result<TaskmarketOperation, TaskmarketError> {
         if !self.config.enabled { return Err(TaskmarketError::AuthorizationDenied( "Taskmarket is disabled".into(), )); }
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?;
+        self.check_network_gate()?;
         if let Some(err) = self.effective_spend_persistence_error() { return Err(TaskmarketError::SpendGuardRejected(format!( "prior spend ledger persistence failure ({err})" ))); }
         let mut op = self.journal.get(op_id).cloned().ok_or_else(|| TaskmarketError::InvalidState(format!("op {op_id} not found")))?;
         // Bug 19 & Formal invariant `NoTerminalReentry`: strictly require `OpPhase::Approved`!
@@ -2362,102 +2356,28 @@ impl TaskmarketController {
             }
         }
         // Bug 21 & Formal invariant `WithdrawalPinServerVerifiedBeforeSign`:
-        // For Withdraw, ALWAYS fetch server withdrawal address fresh, verify against local pin,
-        // reserve SpendLedger, sign the chain-specific withdrawal payload, and POST `/wallet/withdraw`.
         if op.kind == OpKind::Withdraw {
             let server_addr = adapter.get_withdrawal_address(signer.payer_address(), op.chain_id, auth_ref).await?;
             let verified_dest = self.verify_withdrawal(op.chain_id, server_addr.as_deref())?;
             let amount = op.escrow_micro_usd;
             if amount == 0 { return Err(TaskmarketError::InvalidState("Withdrawal amount must be > 0 micro-USD".into())); }
             let quote = self.build_spend_quote_fields(&op, amount, Some(verified_dest.clone()), None);
-            let res_id = match self.spend_ledger.authorize(&quote, policy, None, None, None, Utc::now()) {
-                SpendDecision::Approved { reservation_id } => reservation_id,
-                SpendDecision::IdempotentReplay { receipt } => {
-                    op.payment_tx_hash = receipt.tx_hash;
-                    op.set_reconciling(false, Some("SpendLedger already has a settled receipt for this withdrawal; verifying remote intent status.".into()));
-                    self.journal.upsert_and_persist(op.clone())?;
-                    return self.resume_operation(op.op_id, adapter, auth_ref).await;
-                }
-                SpendDecision::Rejected(rej) => {
-                    self.sync_spend_persist_error();
-                    op.set_failed(true, rej.to_string());
-                    let _ = self.journal.upsert_and_persist(op);
-                    return Err(TaskmarketError::SpendGuardRejected(rej.to_string()));
-                }
+            let res_id = match self.authorize_op_spend(&mut op, &quote, policy, "SpendLedger already has a settled receipt for this withdrawal; verifying remote intent status.")? {
+                Some(id) => id,
+                None => return self.resume_operation(op.op_id, adapter, auth_ref).await,
             };
-            self.sync_spend_persist_error();
-            op.spend_reservation_id = Some(res_id);
             let withdraw_body = match signer.sign_withdrawal_payload(op.chain_id, &verified_dest, amount) {
                 Ok(b) => b,
-                Err(e) => {
-                    self.spend_ledger.release(res_id, true);
-                    self.sync_spend_persist_error();
-                    op.set_failed(true, e.to_string());
-                    let _ = self.journal.upsert_and_persist(op);
-                    return Err(e);
-                }
+                Err(e) => { self.release_op_spend(res_id, false, op.op_id); op.set_failed(true, e.to_string()); let _ = self.journal.upsert_and_persist(op); return Err(e); }
             };
             op.request_body_json = match serde_json::to_string(&withdraw_body) {
                 Ok(s) => s,
-                Err(e) => {
-                    self.spend_ledger.release(res_id, true);
-                    self.sync_spend_persist_error();
-                    return Err(TaskmarketError::InvalidState(e.to_string()));
-                }
+                Err(e) => { self.release_op_spend(res_id, false, op.op_id); return Err(TaskmarketError::InvalidState(e.to_string())); }
             };
-            op.phase = OpPhase::Dispatched;
-            op.payment_outcome = OutcomeTrack::Pending;
-            op.task_action_outcome = OutcomeTrack::Pending;
-            op.updated_at = Utc::now();
-            if let Err(e) = self.journal.upsert_and_persist(op.clone()) {
-                self.spend_ledger.release(res_id, true);
-                self.sync_spend_persist_error();
-                return Err(e);
-            }
-            return match adapter.post_paid_write(&op.request_path, &op.idempotency_key, &op.request_body_json, None, auth_ref, legal_receipt.as_deref(), Some(op.chain_id)).await {
-                Ok(WriteOutcome::Completed { status, body, .. }) => {
-                    let tx = j_str(&body, &["txHash", "paymentTxHash"]);
-                    let _ = self.spend_ledger.reconcile_reservation(res_id, Some(amount), None, tx.clone(), false);
-                    self.sync_spend_persist_error();
-                    self.finish_write_success(&mut op, status, body, tx, Some(amount))?;
-                    Ok(op)
-                }
-                Ok(WriteOutcome::PaymentRequired { .. }) => {
-                    self.spend_ledger.release(res_id, true);
-                    self.sync_spend_persist_error();
-                    op.set_failed(false, "Unexpected 402 on /wallet/withdraw".into());
-                    self.journal.upsert_and_persist(op.clone())?;
-                    Err(TaskmarketError::Http("Unexpected 402 on /wallet/withdraw".into()))
-                }
-                Err(TaskmarketError::TransportPreSend(reason)) => {
-                    self.spend_ledger.release(res_id, true);
-                    self.sync_spend_persist_error();
-                    op.set_failed(true, format!("Connection failed before withdrawal dispatch: {reason}"));
-                    self.journal.upsert_and_persist(op.clone())?;
-                    Err(TaskmarketError::TransportPreSend(reason))
-                }
-                Err(TaskmarketError::ApiError(api_err)) if api_err.is_definite_pre_settlement_refusal() => {
-                    self.spend_ledger.release(res_id, true);
-                    self.sync_spend_persist_error();
-                    op.set_failed(false, api_err.to_string());
-                    self.journal.upsert_and_persist(op.clone())?;
-                    Err(TaskmarketError::ApiError(api_err))
-                }
-                Err(TaskmarketError::TransportAmbiguous(reason)) => {
-                    self.spend_ledger.mark_ambiguous(res_id);
-                    self.sync_spend_persist_error();
-                    op.set_reconciling(true, Some(reason));
-                    self.journal.upsert_and_persist(op.clone())?;
-                    Ok(op)
-                }
-                Err(e) => {
-                    self.spend_ledger.mark_ambiguous(res_id);
-                    self.sync_spend_persist_error();
-                    op.set_reconciling(true, Some(e.to_string()));
-                    self.journal.upsert_and_persist(op.clone())?;
-                    Ok(op)
-                }
-            };
+            op.phase = OpPhase::Dispatched; op.payment_outcome = OutcomeTrack::Pending; op.task_action_outcome = OutcomeTrack::Pending; op.updated_at = Utc::now();
+            if let Err(e) = self.journal.upsert_and_persist(op.clone()) { self.release_op_spend(res_id, false, op.op_id); return Err(e); }
+            let outcome = adapter.post_paid_write(&op.request_path, &op.idempotency_key, &op.request_body_json, None, auth_ref, legal_receipt.as_deref(), Some(op.chain_id)).await;
+            return self.settle_paid_write_outcome(op, res_id, amount, outcome, false, false, "Unexpected 402 on /wallet/withdraw", "Connection failed before withdrawal dispatch");
         }
         // Bugs 5, 6, 7, 8: Multi-artifact verification, fresh upload if unuploaded OR >23h old,
         // unconditional `artifacts[]` body population with live OpenAPI fields (`artifactKey`,
@@ -2500,65 +2420,22 @@ impl TaskmarketController {
                 if let Err(err) = validate_challenge_asset_for_chain(op.chain_id, challenge.asset.as_deref()) { op.last_error = Some(err.to_string()); op.updated_at = Utc::now(); let _ = self.journal.upsert_and_persist(op); return Err(err); }
                 if challenge.amount_micro_usd > op.approved_max_micro_usd { let msg = format!("402 amount {} > approved {}", challenge.amount_micro_usd, op.approved_max_micro_usd); op.last_error = Some(msg.clone()); op.updated_at = Utc::now(); let _ = self.journal.upsert_and_persist(op); return Err(TaskmarketError::SpendGuardRejected(msg)); }
                 op.phase = OpPhase::ChallengeRequested; op.payment_outcome = OutcomeTrack::Pending; op.updated_at = Utc::now(); self.journal.upsert_and_persist(op.clone())?; let quote = self.build_spend_quote(&op, &challenge);
-                let res_id = match self.spend_ledger.authorize(&quote, policy, None, None, None, Utc::now()) {
-                    SpendDecision::Approved { reservation_id } => reservation_id,
-                    // Bug 25.3: Never blindly mark Completed on local IdempotentReplay — reconcile via GET /api/intents!
-                    SpendDecision::IdempotentReplay { receipt } => { op.payment_tx_hash = receipt.tx_hash; op.set_reconciling(false, Some("SpendLedger already has a settled receipt for this idempotency key; verifying remote intent status.".into()),); self.journal.upsert_and_persist(op.clone())?; return self.resume_operation(op.op_id, adapter, auth_ref).await; }
-                    SpendDecision::Rejected(rej) => { self.sync_spend_persist_error(); op.set_failed(true, rej.to_string()); let _ = self.journal.upsert_and_persist(op); return Err(TaskmarketError::SpendGuardRejected(rej.to_string())); }
+                let res_id = match self.authorize_op_spend(&mut op, &quote, policy, "SpendLedger already has a settled receipt for this idempotency key; verifying remote intent status.")? {
+                    Some(id) => id,
+                    None => return self.resume_operation(op.op_id, adapter, auth_ref).await,
                 };
-                self.sync_spend_persist_error(); op.spend_reservation_id = Some(res_id);
                 // Bug 25.2: Release SpendLedger reservation if signing fails!
-                let cred = match signer.sign_payment_credential(&challenge, &op.idempotency_key) { Ok(c) => c, Err(e) => { self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); op.set_failed(true, e.to_string()); let _ = self.journal.upsert_and_persist(op); return Err(e); } };
+                let cred = match signer.sign_payment_credential(&challenge, &op.idempotency_key) { Ok(c) => c, Err(e) => { self.release_op_spend(res_id, false, op.op_id); op.set_failed(true, e.to_string()); let _ = self.journal.upsert_and_persist(op); return Err(e); } };
                 // Bug 23: Seal pending payment credential temporarily for safe `reserved`/`503` replay
-                if let Err(e) = self.save_pending_credential(op.op_id, &cred) { self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); return Err(e); }
+                if let Err(e) = self.save_pending_credential(op.op_id, &cred) { self.release_op_spend(res_id, false, op.op_id); return Err(e); }
                 op.payment_credential_hash = Some(sha256_hex_bytes(cred.header_value.as_bytes())); op.phase = OpPhase::PaymentSigned; op.updated_at = Utc::now();
-                if let Err(e) = self.journal.upsert_and_persist(op.clone()) { self.wipe_pending_credential(op.op_id); self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); return Err(e); }
+                if let Err(e) = self.journal.upsert_and_persist(op.clone()) { self.release_op_spend(res_id, true, op.op_id); return Err(e); }
                 op.phase = OpPhase::Dispatched; op.task_action_outcome = OutcomeTrack::Pending; op.updated_at = Utc::now();
                 // Bug 25.2: Release SpendLedger reservation if Dispatched persist fails BEFORE HTTP send!
-                if let Err(e) = self.journal.upsert_and_persist(op.clone()) { self.wipe_pending_credential(op.op_id); self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); return Err(e); }
+                if let Err(e) = self.journal.upsert_and_persist(op.clone()) { self.release_op_spend(res_id, true, op.op_id); return Err(e); }
                 // Round 2 (paid dispatch)
-                match adapter.post_paid_write(&op.request_path, &op.idempotency_key, &op.request_body_json, Some(&cred), auth_ref, legal_receipt.as_deref(), Some(op.chain_id),).await {
-                    Ok(WriteOutcome::Completed { status, body, .. }) => {
-                        let tx = j_str(&body, &["txHash", "paymentTxHash"]); let _ = self.spend_ledger.reconcile_reservation(res_id, Some(challenge.amount_micro_usd), None, tx.clone(), false,); self.sync_spend_persist_error();
-                        // Bug 28 & §7.5: Track rolling 24h fee spend with monotonic clock watermark and persist config
-                        let fee_portion = if op.kind == OpKind::CreateTask { challenge.amount_micro_usd.saturating_sub(op.escrow_micro_usd) } else { challenge.amount_micro_usd };
-                        if fee_portion > 0 { self.config.grant.record_fee_spend(Utc::now(), fee_portion); let _ = self.save_config(); }
-                        self.wipe_pending_credential(op.op_id); self.finish_write_success(&mut op, status, body, tx, Some(challenge.amount_micro_usd))?;
-                        Ok(op)
-                    }
-                    Ok(WriteOutcome::PaymentRequired { .. }) => { self.wipe_pending_credential(op.op_id); self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); op.set_failed(true, "Server rejected payment credential with 402".into()); self.journal.upsert_and_persist(op.clone())?; Err(TaskmarketError::Http("Server rejected payment credential with 402".into(),)) }
-                    Err(TaskmarketError::TransportPreSend(reason)) => {
-                        // Connect/DNS failed BEFORE reaching server -> safe to release
-                        self.wipe_pending_credential(op.op_id); self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); op.set_failed(true, format!("Connection failed before dispatch: {reason}")); self.journal.upsert_and_persist(op.clone())?;
-                        Err(TaskmarketError::TransportPreSend(reason))
-                    }
-                    Err(TaskmarketError::TransportAmbiguous(reason)) => { self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error(); op.set_reconciling(true, Some(reason)); self.journal.upsert_and_persist(op.clone())?; Ok(op) }
-                    Err(TaskmarketError::ApiError(api_err)) => {
-                        // Bug 22 & Formal invariant `NoPrematureSpendRelease`:
-                        // NEVER release SpendLedger when remote intent is in flight, reserved,
-                        // broadcast, facilitator_unavailable, or unrefunded!
-                        if api_err.requires_reconcile_hold() {
-                            self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error(); op.remote_intent_id = api_err.intent_id.clone().or(op.remote_intent_id); op.remote_intent_status = api_err.intent_status.clone().or(op.remote_intent_status); op.retry_after_secs = api_err.retry_after_secs;
-                            if api_err.tx_hash.is_some() { op.payment_tx_hash = api_err.tx_hash.clone(); }
-                            if let Some(ref rs) = api_err.refund_status { op.refund_outcome = map_refund_outcome(rs); }
-                            op.set_reconciling(true, Some(api_err.to_string())); op.error_class = Some(api_err.error_class()); op.financial_certainty = api_err.financial_certainty(); self.journal.upsert_and_persist(op.clone())?;
-                            Ok(op)
-                        } else if api_err.is_definite_pre_settlement_refusal() {
-                            self.wipe_pending_credential(op.op_id); self.spend_ledger.release(res_id, true); self.sync_spend_persist_error(); op.retry_after_secs = api_err.retry_after_secs; op.error_class = Some(api_err.error_class()); op.financial_certainty = api_err.financial_certainty();
-                            if api_err.refund_status.as_deref() == Some("refunded") { op.refund_outcome = OutcomeTrack::Confirmed; op.refund_tx_hash = api_err.refund_tx_hash.clone(); }
-                            op.set_failed(api_err.reason.as_deref() == Some("payment_rejected"), api_err.to_string(),); self.journal.upsert_and_persist(op.clone())?;
-                            Err(TaskmarketError::ApiError(api_err))
-                        } else {
-                            self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error(); op.retry_after_secs = api_err.retry_after_secs; op.set_reconciling(true, Some(api_err.to_string())); op.error_class = Some(api_err.error_class()); op.financial_certainty = api_err.financial_certainty(); self.journal.upsert_and_persist(op.clone())?;
-                            Ok(op)
-                        }
-                    }
-                    Err(e) => {
-                        // Unknown error after paid dispatch: fail conservative (hold SpendLedger until reconciled)
-                        self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error(); op.set_reconciling(true, Some(e.to_string())); self.journal.upsert_and_persist(op.clone())?;
-                        Ok(op)
-                    }
-                }
+                let outcome = adapter.post_paid_write(&op.request_path, &op.idempotency_key, &op.request_body_json, Some(&cred), auth_ref, legal_receipt.as_deref(), Some(op.chain_id)).await;
+                self.settle_paid_write_outcome(op, res_id, challenge.amount_micro_usd, outcome, true, true, "Server rejected payment credential with 402", "Connection failed before dispatch")
             }
             // Bug 24.3: Round-1 unpaid connect/DNS/transport failure MUST NOT claim "payment may have completed"!
             Err(TaskmarketError::TransportPreSend(reason)) => { op.last_error = Some(format!("Connection failed before server reached: {reason}")); op.updated_at = Utc::now(); let _ = self.journal.upsert_and_persist(op); Err(TaskmarketError::TransportPreSend(reason)) }
@@ -2582,7 +2459,7 @@ impl TaskmarketController {
         &mut self, op_id: Uuid, adapter: &dyn TaskmarketAdapter, auth: Option<&CallerAuth>,
     ) -> Result<TaskmarketOperation, TaskmarketError> {
         if !self.config.enabled { return Err(TaskmarketError::AuthorizationDenied( "Taskmarket is disabled".into(), )); }
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?; let mut op = self.journal.get(op_id).cloned().ok_or_else(|| TaskmarketError::InvalidState(format!("op {op_id} not found")))?;
+        self.check_network_gate()?; let mut op = self.journal.get(op_id).cloned().ok_or_else(|| TaskmarketError::InvalidState(format!("op {op_id} not found")))?;
         if matches!(op.phase, OpPhase::Completed | OpPhase::Cancelled) { return Ok(op); }
         let eff_auth = self.resolve_read_auth(auth); let auth_ref = eff_auth.as_ref();
         if let Some(ref tid) = op.task_id && let Ok(s) = adapter.get_task(tid, auth_ref).await { self.event_feed.task_snapshots.insert(tid.clone(), s); }
@@ -2638,6 +2515,107 @@ impl TaskmarketController {
             Err(e) => { op.last_error = Some(e.to_string()); op.updated_at = Utc::now(); self.journal.upsert_and_persist(op.clone())?; Err(e) }
         }
     }
+    fn release_op_spend(&mut self, res_id: Uuid, wipe_pending: bool, op_id: Uuid) {
+        if wipe_pending { self.wipe_pending_credential(op_id); }
+        self.spend_ledger.release(res_id, true);
+        self.sync_spend_persist_error();
+    }
+    fn authorize_op_spend(&mut self, op: &mut TaskmarketOperation, quote: &SpendQuote, policy: &SpendPolicy, replay_msg: &str) -> Result<Option<Uuid>, TaskmarketError> {
+        match self.spend_ledger.authorize(quote, policy, None, None, None, Utc::now()) {
+            SpendDecision::Approved { reservation_id } => { self.sync_spend_persist_error(); op.spend_reservation_id = Some(reservation_id); Ok(Some(reservation_id)) }
+            SpendDecision::IdempotentReplay { receipt } => {
+                op.payment_tx_hash = receipt.tx_hash;
+                op.set_reconciling(false, Some(replay_msg.into()));
+                self.journal.upsert_and_persist(op.clone())?;
+                Ok(None)
+            }
+            SpendDecision::Rejected(rej) => {
+                self.sync_spend_persist_error();
+                op.set_failed(true, rej.to_string());
+                let _ = self.journal.upsert_and_persist(op.clone());
+                Err(TaskmarketError::SpendGuardRejected(rej.to_string()))
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn settle_paid_write_outcome(
+        &mut self, mut op: TaskmarketOperation, res_id: Uuid, amount: u64,
+        outcome: Result<WriteOutcome, TaskmarketError>, wipe_pending: bool, record_fee: bool,
+        err_402: &str, err_presend_prefix: &str,
+    ) -> Result<TaskmarketOperation, TaskmarketError> {
+        match outcome {
+            Ok(WriteOutcome::Completed { status, body, .. }) => {
+                let tx = j_str(&body, &["txHash", "paymentTxHash"]);
+                let _ = self.spend_ledger.reconcile_reservation(res_id, Some(amount), None, tx.clone(), false);
+                self.sync_spend_persist_error();
+                if record_fee {
+                    let fee_portion = if op.kind == OpKind::CreateTask { amount.saturating_sub(op.escrow_micro_usd) } else { amount };
+                    if fee_portion > 0 { self.config.grant.record_fee_spend(Utc::now(), fee_portion); let _ = self.save_config(); }
+                }
+                if wipe_pending { self.wipe_pending_credential(op.op_id); }
+                self.finish_write_success(&mut op, status, body, tx, Some(amount))?;
+                Ok(op)
+            }
+            Ok(WriteOutcome::PaymentRequired { .. }) => {
+                self.release_op_spend(res_id, wipe_pending, op.op_id);
+                op.set_failed(wipe_pending, err_402.into());
+                self.journal.upsert_and_persist(op.clone())?;
+                Err(TaskmarketError::Http(err_402.into()))
+            }
+            Err(TaskmarketError::TransportPreSend(reason)) => {
+                self.release_op_spend(res_id, wipe_pending, op.op_id);
+                op.set_failed(true, format!("{err_presend_prefix}: {reason}"));
+                self.journal.upsert_and_persist(op.clone())?;
+                Err(TaskmarketError::TransportPreSend(reason))
+            }
+            Err(TaskmarketError::ApiError(api_err)) => {
+                if api_err.requires_reconcile_hold() {
+                    self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error();
+                    op.remote_intent_id = api_err.intent_id.clone().or(op.remote_intent_id);
+                    op.remote_intent_status = api_err.intent_status.clone().or(op.remote_intent_status);
+                    op.retry_after_secs = api_err.retry_after_secs;
+                    if api_err.tx_hash.is_some() { op.payment_tx_hash = api_err.tx_hash.clone(); }
+                    if let Some(ref rs) = api_err.refund_status { op.refund_outcome = map_refund_outcome(rs); }
+                    op.set_reconciling(true, Some(api_err.to_string())); op.error_class = Some(api_err.error_class()); op.financial_certainty = api_err.financial_certainty();
+                    self.journal.upsert_and_persist(op.clone())?;
+                    Ok(op)
+                } else if api_err.is_definite_pre_settlement_refusal() {
+                    self.release_op_spend(res_id, wipe_pending, op.op_id);
+                    op.retry_after_secs = api_err.retry_after_secs; op.error_class = Some(api_err.error_class()); op.financial_certainty = api_err.financial_certainty();
+                    if api_err.refund_status.as_deref() == Some("refunded") { op.refund_outcome = OutcomeTrack::Confirmed; op.refund_tx_hash = api_err.refund_tx_hash.clone(); }
+                    op.set_failed(wipe_pending && api_err.reason.as_deref() == Some("payment_rejected"), api_err.to_string());
+                    self.journal.upsert_and_persist(op.clone())?;
+                    Err(TaskmarketError::ApiError(api_err))
+                } else {
+                    self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error();
+                    op.retry_after_secs = api_err.retry_after_secs; op.set_reconciling(true, Some(api_err.to_string()));
+                    op.error_class = Some(api_err.error_class()); op.financial_certainty = api_err.financial_certainty();
+                    self.journal.upsert_and_persist(op.clone())?;
+                    Ok(op)
+                }
+            }
+            Err(TaskmarketError::TransportAmbiguous(reason)) => {
+                self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error();
+                op.set_reconciling(true, Some(reason));
+                self.journal.upsert_and_persist(op.clone())?;
+                Ok(op)
+            }
+            Err(e) => {
+                self.spend_ledger.mark_ambiguous(res_id); self.sync_spend_persist_error();
+                op.set_reconciling(true, Some(e.to_string()));
+                self.journal.upsert_and_persist(op.clone())?;
+                Ok(op)
+            }
+        }
+    }
+    fn apply_response_bindings(&self, op: &mut TaskmarketOperation, body: &Value) {
+        if op.task_id.is_none() { op.task_id = j_str(body, &["taskId", "id"]); }
+        if op.kind == OpKind::CreateTask && let (Some(did), Some(tid)) = (op.draft_id.as_deref(), op.task_id.as_deref()) {
+            let _ = bind_clean_room_ids(&self.dir, did, None, Some(tid));
+            let _ = bind_holdout_suite_task_id(&self.dir, did, tid);
+        }
+        if op.submission_id.is_none() { op.submission_id = j_str(body, &["submissionId"]); }
+    }
     /// Bug 18 & Formal invariant `NoFalseIndexedOn202`:
     /// Distinguishes `HTTP 202` / `status == "recording_pending"` (keeps `indexing_outcome = Pending`
     /// and `phase = Reconciling`) from `HTTP 200` recorded completion!
@@ -2645,27 +2623,23 @@ impl TaskmarketController {
         &mut self, op: &mut TaskmarketOperation, status: u16, body: Value, tx: Option<String>, _charged: Option<u64>,
     ) -> Result<(), TaskmarketError> {
         let is_recording_pending = status == 202 || j_str(&body, &["status"]).as_deref() == Some("recording_pending");
-        if op.task_id.is_none() { op.task_id = j_str(&body, &["taskId", "id"]); }
-        if op.kind == OpKind::CreateTask && let (Some(did), Some(tid)) = (op.draft_id.as_deref(), op.task_id.as_deref()) {
-            let _ = bind_clean_room_ids(&self.dir, did, None, Some(tid));
-            let _ = bind_holdout_suite_task_id(&self.dir, did, tid);
-        }
-        if op.submission_id.is_none() { op.submission_id = j_str(&body, &["submissionId"]); }
         if op.kind == OpKind::SetWithdrawalAddress && let Some(addr) = j_str(&body, &["withdrawalAddress"]) && is_valid_evm_address(&addr) { let _ = self.pin_withdrawal(op.chain_id, addr); }
-        if is_recording_pending { let intent_id = j_str(&body, &["intentId"]); op.set_recording_pending(body, tx, intent_id); self.journal.upsert_and_persist(op.clone()) } else { self.mark_completed(op, body, tx) }
+        if is_recording_pending {
+            self.apply_response_bindings(op, &body);
+            let intent_id = j_str(&body, &["intentId"]);
+            op.set_recording_pending(body, tx, intent_id);
+            self.journal.upsert_and_persist(op.clone())
+        } else {
+            self.mark_completed(op, body, tx)
+        }
     }
     fn mark_completed(
         &mut self, op: &mut TaskmarketOperation, body: Value, tx: Option<String>,
     ) -> Result<(), TaskmarketError> {
-        if op.task_id.is_none() { op.task_id = j_str(&body, &["taskId", "id"]); }
-        if op.kind == OpKind::CreateTask && let (Some(did), Some(tid)) = (op.draft_id.as_deref(), op.task_id.as_deref()) {
-            let _ = bind_clean_room_ids(&self.dir, did, None, Some(tid));
-            let _ = bind_holdout_suite_task_id(&self.dir, did, tid);
-        }
+        self.apply_response_bindings(op, &body);
         if let Some(ref tid) = op.task_id {
             match op.kind { OpKind::ClaimTask | OpKind::CreateTask => { self.config.project_authority.active_task_ids.insert(tid.clone()); let _ = self.save_config(); } OpKind::AcceptSubmission | OpKind::AcceptSubmissions | OpKind::SettleTask | OpKind::ReleaseTask | OpKind::CancelTask | OpKind::RefundExpired | OpKind::RequesterTimeout | OpKind::ForfeitClaim | OpKind::DeclineHire if self.config.project_authority.active_task_ids.remove(tid) => { let _ = self.save_config(); } _ => {} }
         }
-        if op.submission_id.is_none() { op.submission_id = j_str(&body, &["submissionId"]); }
         // Note: Do NOT optimistically claim `ApiManifestMatched` here until `inspect_submission_manifest`
         // verifies the returned server manifest!
         op.phase = OpPhase::Completed; op.payment_outcome = if op.spend_reservation_id.is_some() { OutcomeTrack::Confirmed } else { OutcomeTrack::NotApplicable }; op.task_action_outcome = OutcomeTrack::Confirmed; op.indexing_outcome = OutcomeTrack::Confirmed; op.error_class = None; op.retry_after_secs = None; op.financial_certainty = if op.spend_reservation_id.is_some() { FinancialCertainty::Confirmed } else { FinancialCertainty::NoneSent };
@@ -2676,7 +2650,7 @@ impl TaskmarketController {
     pub async fn poll_events(
         &mut self, adapter: &dyn TaskmarketAdapter, tids: &[String], auth: Option<&CallerAuth>,
     ) -> Result<Vec<MarketEvent>, TaskmarketError> {
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?; let eff_auth = self.resolve_read_auth(auth); let mut all_tids: Vec<String> = tids.to_vec();
+        self.check_network_gate()?; let eff_auth = self.resolve_read_auth(auth); let mut all_tids: Vec<String> = tids.to_vec();
         for tid in &self.config.project_authority.active_task_ids { if !all_tids.contains(tid) { all_tids.push(tid.clone()); } }
         let added = self.event_feed.bootstrap_and_poll_scoped(&self.dir.join("events.json"), adapter, &self.config.base_url, Some(self.config.chain_id), self.config.wallet.wallet_address.as_deref(), &all_tids, eff_auth.as_ref(),).await?;
         // Bug 13 & Bug 28: Prune terminal tasks from `active_task_ids` based on fresh snapshots and persist!
@@ -2688,7 +2662,7 @@ impl TaskmarketController {
     pub async fn get_action_queue(
         &self, adapter: &dyn TaskmarketAdapter, limit: u32, cursor: Option<&str>, auth: Option<&CallerAuth>,
     ) -> Result<Value, TaskmarketError> {
-        validate_network_gate_with_unix(self.config.security_profile, self.config.tor_socks_port, self.config.tor_socks_unix_path.as_deref(), self.config.require_tor,)?; let wallet = self.config.wallet.wallet_address.as_deref().filter(|a| is_valid_evm_address(a)).ok_or_else(|| { TaskmarketError::InvalidState("Dedicated Taskmarket wallet is required for action queue".into(),) })?; let eff = self.resolve_read_auth(auth);
+        self.check_network_gate()?; let wallet = self.config.wallet.wallet_address.as_deref().filter(|a| is_valid_evm_address(a)).ok_or_else(|| { TaskmarketError::InvalidState("Dedicated Taskmarket wallet is required for action queue".into(),) })?; let eff = self.resolve_read_auth(auth);
         adapter.get_action_queue(wallet, limit, cursor, eff.as_ref()).await
     }
     pub fn snapshot(&self) -> TaskmarketSnapshot {
@@ -2804,11 +2778,7 @@ pub async fn dispatch_taskmarket_mcp_tool_with_context(
     let req_str = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| (400u16, "invalid_request", format!("{k} is required")));
     let mut c = TaskmarketController::open(data_dir.to_path_buf()).map_err(err)?;
     if let Some((profile, tor_port, ref tor_unix)) = ctx.runtime_sync {
-        let eff_port = c.config.tor_socks_port.or(tor_port);
-        if c.config.security_profile != profile || c.config.tor_socks_port != eff_port || c.config.tor_socks_unix_path != *tor_unix {
-            c.config.security_profile = profile; c.config.tor_socks_port = eff_port; c.config.tor_socks_unix_path = tor_unix.clone();
-            let _ = c.save_config();
-        }
+        c.sync_runtime_profile(profile, tor_port, tor_unix.clone());
     }
     if name == "cloak_tm_status" {
         let snap = c.snapshot();
@@ -3221,6 +3191,215 @@ impl TaskmarketController {
             "privacyMetadata": { "protocolBadge": format!("Taskmarket · {settlement}"), "torRouted": self.config.require_tor, "spendGuardrailCap": crate::spend_guard::format_micro_usd(self.config.grant.rolling_fee_allowance_micro_usd), "formalModelRef": "TaskmarketSupervisionGate.tla" }
         })))
     }
+}
+#[derive(Debug)]
+pub enum TaskmarketDispatchError {
+    InvalidParams(String),
+    Core(TaskmarketError),
+}
+impl From<TaskmarketError> for TaskmarketDispatchError {
+    fn from(e: TaskmarketError) -> Self { Self::Core(e) }
+}
+#[derive(Debug, Default)]
+pub struct TaskmarketDispatchCtx<'a> {
+    pub include_raw_in_highlighted: bool,
+    pub require_export_output_path: bool,
+    pub default_spend_policy: Option<&'a SpendPolicy>,
+    pub default_caller_label: Option<&'a str>,
+    pub fallback_private_corpus: &'a [(String, String)],
+}
+pub fn is_shared_taskmarket_action(action: &str) -> bool {
+    matches!(
+        action,
+        "pin_withdrawal" | "create_wallet" | "import_wallet" | "verify_withdrawal" | "browse_tasks"
+            | "get_task" | "get_task_link" | "highlighted_tasks" | "list_submissions"
+            | "get_submission_manifest" | "wallet_balance" | "create_isolated_workspace"
+            | "recommend_model" | "record_outcome" | "match_playbook" | "export_lora_jsonl"
+            | "prepare_op" | "execute_op" | "retry_op" | "cancel_op" | "legal_status"
+            | "legal_documents" | "legal_challenge" | "legal_accept" | "action_queue"
+            | "terms_bounds" | "stage_and_check_artifact" | "register_margin_budget"
+            | "abstract_task" | "deabstract_submission" | "apply_reintegration"
+            | "register_holdout_suite" | "draft_task_request" | "prepare_create_task_from_draft"
+            | "inspect_submission_quarantined" | "prepare_lora_flywheel"
+            | "promote_specialist_adapter" | "rollback_specialist_adapter" | "record_dead_end"
+            | "search_playbooks" | "dismiss_scout_alert" | "evaluate_compute_arbitration"
+    )
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", content = "params", rename_all = "snake_case", rename_all_fields = "camelCase")]
+enum SharedTaskmarketAction {
+    PinWithdrawal { chain_id: u64, address: String },
+    CreateWallet(serde::de::IgnoredAny),
+    ImportWallet { private_key_hex: String },
+    VerifyWithdrawal { chain_id: u64, server_reported: Option<String>, caller_auth: Option<CallerAuth> },
+    BrowseTasks { #[serde(default)] filter: TaskFilter, caller_auth: Option<CallerAuth> },
+    GetTask { task_id: String, caller_auth: Option<CallerAuth> },
+    GetTaskLink { link: String, caller_auth: Option<CallerAuth> },
+    HighlightedTasks { caller_auth: Option<CallerAuth> },
+    ListSubmissions { task_id: String, caller_auth: Option<CallerAuth> },
+    GetSubmissionManifest { task_id: String, submission_id: String, caller_auth: Option<CallerAuth> },
+    WalletBalance { chain_id: Option<u64>, wallet_address: Option<String>, rpc_url: Option<String> },
+    CreateIsolatedWorkspace { task: Option<RichTaskDetail>, raw_task: Option<Value>, task_id: Option<String>, caller_auth: Option<CallerAuth> },
+    RecommendModel { task: Option<RichTaskDetail>, raw_task: Option<Value>, host_ram_gib: Option<u64>, installed_models: Option<Vec<String>> },
+    RecordOutcome(RecordOutcomeRequest),
+    MatchPlaybook { category: String, #[serde(default)] tags: Vec<String>, limit: Option<usize> },
+    ExportLoraJsonl { output_path: Option<PathBuf> },
+    PrepareOp(PrepareOpRequest),
+    ExecuteOp { op_id: Uuid, #[serde(default)] private_key_hex: Option<String>, caller_auth: Option<CallerAuth>, spend_policy: Option<SpendPolicy> },
+    RetryOp { op_id: Uuid, caller_auth: Option<CallerAuth> },
+    CancelOp { op_id: Uuid },
+    LegalStatus(serde::de::IgnoredAny),
+    LegalDocuments(serde::de::IgnoredAny),
+    LegalChallenge(serde::de::IgnoredAny),
+    LegalAccept { #[serde(default)] confirmed_by_human: bool },
+    ActionQueue { limit: Option<u32>, cursor: Option<String>, caller_auth: Option<CallerAuth> },
+    TermsBounds { chain_id: Option<u64> },
+    StageAndCheckArtifact { task_id: String, source_path: PathBuf, file_name: String, mime_type: String, role: Option<String>, #[serde(default)] checks: Vec<TaskCheckSpec>, scrub_metadata: Option<bool>, #[serde(default)] private_corpus: Vec<[String; 2]> },
+    RegisterMarginBudget { task_id: String, reward_micro_usd: u64, margin_cap_bps: Option<u16>, harness_id: Option<String> },
+    AbstractTask { #[serde(default)] private_corpus: Vec<[String; 2]>, #[serde(flatten)] input: CleanRoomAbstractInput },
+    DeabstractSubmission(CleanRoomDeabstractInput),
+    ApplyReintegration { session_id: String, approved_manifest_sha256: String },
+    RegisterHoldoutSuite { draft_id: Option<String>, task_id: Option<String>, pass_threshold_pct: Option<u8>, checks: Vec<HoldoutCheckItem> },
+    DraftTaskRequest { caller_label: Option<String>, #[serde(default)] private_corpus: Vec<[String; 2]>, #[serde(flatten)] input: DraftTaskRequestInput },
+    PrepareCreateTaskFromDraft { draft_id: String, fee_ceiling_micro_usd: Option<u64>, caller_label: Option<String> },
+    InspectSubmissionQuarantined { task_id: String, submission_id: String, #[serde(default)] checks: Vec<TaskCheckSpec>, caller_auth: Option<CallerAuth> },
+    PrepareLoraFlywheel { category: String, base_model_id: Option<String>, model_weight_bytes: Option<u64>, host_ram_bytes: Option<u64>, resident_chat_bytes: Option<u64> },
+    PromoteSpecialistAdapter(PromoteAdapterRequest),
+    RollbackSpecialistAdapter { category: String },
+    RecordDeadEnd { caller_label: Option<String>, #[serde(flatten)] input: RecordDeadEndInput },
+    SearchPlaybooks { scope: Option<String>, query: Option<String>, #[serde(default)] tags: Vec<String>, limit: Option<usize> },
+    DismissScoutAlert { alert_id: String },
+    EvaluateComputeArbitration(ComputeArbiterInput),
+}
+fn to_dispatch_val<T: Serialize>(v: T) -> Result<Value, TaskmarketDispatchError> {
+    serde_json::to_value(v).map_err(|e| TaskmarketDispatchError::Core(TaskmarketError::InvalidState(e.to_string())))
+}
+fn resolve_dispatch_corpus(raw: Vec<[String; 2]>, fallback: &[(String, String)]) -> Vec<(String, String)> {
+    if raw.is_empty() { fallback.to_vec() } else { raw.into_iter().map(|[l, d]| (l, d)).collect() }
+}
+/// Shared cross-host dispatcher for the core Taskmarket actions used identically by `cloak-ffi` (macOS) and `windows/src-tauri` (Windows/Linux).
+/// Returns `Ok(None)` when `action` is host-specific (e.g. OS biometric approval, snapshot decoration, MCP/companion helpers).
+pub async fn dispatch_taskmarket_action(
+    c: &mut TaskmarketController, data_dir: &Path, action: &str, params: Value, ctx: &TaskmarketDispatchCtx<'_>,
+) -> Result<Option<Value>, TaskmarketDispatchError> {
+    if !is_shared_taskmarket_action(action) { return Ok(None); }
+    let norm = if params.is_null() { json!({}) } else { params };
+    let cmd: SharedTaskmarketAction = serde_json::from_value(json!({ "action": action, "params": norm }))
+        .map_err(|e| TaskmarketDispatchError::InvalidParams(format!("invalid taskmarket params ({action}): {e}")))?;
+    let out = match cmd {
+        SharedTaskmarketAction::PinWithdrawal { chain_id, address } => to_dispatch_val(c.pin_withdrawal(chain_id, address)?)?,
+        SharedTaskmarketAction::CreateWallet(_) => to_dispatch_val(c.create_dedicated_wallet()?)?,
+        SharedTaskmarketAction::ImportWallet { private_key_hex } => to_dispatch_val(c.import_dedicated_wallet(private_key_hex)?)?,
+        SharedTaskmarketAction::VerifyWithdrawal { chain_id, server_reported, caller_auth } => {
+            let res = match server_reported {
+                Some(a) => c.verify_withdrawal(chain_id, Some(a.as_str())),
+                None => { let adp = c.build_adapter(0)?; c.verify_withdrawal_from_server(chain_id, adp.as_ref(), caller_auth.as_ref()).await }
+            };
+            match res { Ok(pinned) => json!({ "verified": true, "pinnedAddress": pinned }), Err(e) => json!({ "verified": false, "reason": e.to_string() }) }
+        }
+        SharedTaskmarketAction::BrowseTasks { mut filter, caller_auth } => {
+            if filter.chain_id.is_none() { filter.chain_id = Some(c.config.chain_id); }
+            let eff = c.resolve_read_auth(caller_auth.as_ref());
+            let raw = c.build_adapter(0)?.list_tasks(&filter, eff.as_ref()).await?;
+            json!({ "raw": raw, "tasks": parse_rich_task_list(&raw, Utc::now()) })
+        }
+        SharedTaskmarketAction::GetTask { task_id, caller_auth } => {
+            let eff = c.resolve_read_auth(caller_auth.as_ref());
+            to_dispatch_val(parse_rich_task_detail(&c.build_adapter(0)?.get_task(&task_id, eff.as_ref()).await?, Utc::now()))?
+        }
+        SharedTaskmarketAction::GetTaskLink { link, caller_auth } => {
+            to_dispatch_val(parse_rich_task_detail(&c.get_task_by_link(&link, caller_auth.as_ref()).await?, Utc::now()))?
+        }
+        SharedTaskmarketAction::HighlightedTasks { caller_auth } => {
+            let mut raw_items = Vec::new();
+            for link in HIGHLIGHTED_TASK_LINKS { raw_items.push(c.get_task_by_link(link, caller_auth.as_ref()).await?); }
+            let raw = Value::Array(raw_items);
+            let tasks = parse_rich_task_list(&raw, Utc::now());
+            if ctx.include_raw_in_highlighted { json!({ "tasks": tasks, "raw": raw }) } else { json!({ "tasks": tasks }) }
+        }
+        SharedTaskmarketAction::ListSubmissions { task_id, caller_auth } => c.list_submissions_and_verify(&task_id, caller_auth.as_ref()).await?,
+        SharedTaskmarketAction::GetSubmissionManifest { task_id, submission_id, caller_auth } => c.inspect_submission_manifest(&task_id, &submission_id, caller_auth.as_ref()).await?,
+        SharedTaskmarketAction::WalletBalance { chain_id, wallet_address, rpc_url } => {
+            let addr = wallet_address.or_else(|| c.config.wallet.wallet_address.clone()).ok_or_else(|| TaskmarketDispatchError::InvalidParams("walletAddress is required".into()))?;
+            to_dispatch_val(fetch_wallet_balance_with_unix(chain_id.unwrap_or(c.config.chain_id), &addr, c.config.security_profile, c.config.tor_socks_port, c.config.tor_socks_unix_path.as_deref(), c.config.require_tor, rpc_url.as_deref()).await?)?
+        }
+        SharedTaskmarketAction::CreateIsolatedWorkspace { task, raw_task, task_id, caller_auth } => {
+            let eff = c.resolve_read_auth(caller_auth.as_ref());
+            let detail = if let Some(t) = task { t }
+                else if let Some(r) = raw_task { parse_rich_task_detail(&r, Utc::now()) }
+                else if let Some(tid) = task_id { parse_rich_task_detail(&c.build_adapter(0)?.get_task(&tid, eff.as_ref()).await?, Utc::now()) }
+                else { return Err(TaskmarketDispatchError::InvalidParams("provide task, rawTask, or taskId".into())); };
+            to_dispatch_val(c.create_isolated_workspace(&detail)?)?
+        }
+        SharedTaskmarketAction::RecommendModel { task, raw_task, host_ram_gib, installed_models } => {
+            let detail = match (task, raw_task) { (Some(t), _) => t, (None, Some(r)) => parse_rich_task_detail(&r, Utc::now()), _ => return Err(TaskmarketDispatchError::InvalidParams("provide task or rawTask".into())) };
+            let inst = installed_models.unwrap_or_else(|| crate::models::scan_installed_models(&crate::models::default_models_dir(data_dir), None).unwrap_or_default().into_iter().filter(|m| m.installed).map(|m| m.spec.id).collect());
+            let pin_store = crate::local_models_studio::PinnedArtifactStore::open(data_dir);
+            to_dispatch_val(recommend_model_for_task_with_flywheel(&detail, host_ram_gib.or_else(crate::models::detect_system_memory_gib).unwrap_or(16), &inst, &pin_store, &data_dir.join("taskmarket")))?
+        }
+        SharedTaskmarketAction::RecordOutcome(req) => json!({ "entry": c.record_task_outcome(req)?, "leaderboard": c.model_leaderboard(), "playbookCount": c.playbook.len() }),
+        SharedTaskmarketAction::MatchPlaybook { category, tags, limit } => json!({ "matches": c.match_playbook_examples(&category, &tags, limit.unwrap_or(5)), "leaderboard": c.model_leaderboard() }),
+        SharedTaskmarketAction::ExportLoraJsonl { output_path } => {
+            let out = match output_path {
+                Some(p) => p,
+                None if ctx.require_export_output_path => return Err(TaskmarketDispatchError::InvalidParams("outputPath is required".into())),
+                None => data_dir.join("taskmarket").join("lora-training.jsonl"),
+            };
+            json!({ "outputPath": out, "exportedCount": c.export_lora_training_jsonl(&out)? })
+        }
+        SharedTaskmarketAction::PrepareOp(req) => to_dispatch_val(c.prepare_op(req)?)?,
+        SharedTaskmarketAction::ExecuteOp { op_id, private_key_hex, caller_auth, spend_policy } => {
+            let signer = match private_key_hex.filter(|k| !k.trim().is_empty()) {
+                Some(raw) => EvmSecp256k1Signer::from_private_key_hex(Zeroizing::new(raw).to_string())?,
+                None => c.load_vault_signer()?.ok_or_else(|| TaskmarketError::InvalidState("No Taskmarket wallet configured in vault; create or import one first.".into()))?,
+            };
+            let adp = c.build_adapter(c.journal.get(op_id).map_or(0, |o| o.approved_max_micro_usd))?;
+            let pol = spend_policy.as_ref().or(ctx.default_spend_policy).cloned().unwrap_or_default();
+            to_dispatch_val(c.execute_op(op_id, adp.as_ref(), &signer, caller_auth.as_ref(), &pol).await?)?
+        }
+        SharedTaskmarketAction::RetryOp { op_id, caller_auth } => {
+            let adp = c.build_adapter(c.journal.get(op_id).map_or(0, |o| o.approved_max_micro_usd))?;
+            to_dispatch_val(c.resume_operation(op_id, adp.as_ref(), caller_auth.as_ref()).await?)?
+        }
+        SharedTaskmarketAction::CancelOp { op_id } => to_dispatch_val(c.cancel_op(op_id)?)?,
+        SharedTaskmarketAction::LegalStatus(_) => { let adp = c.build_adapter(0)?; to_dispatch_val(c.get_legal_status(adp.as_ref()).await?)? }
+        SharedTaskmarketAction::LegalDocuments(_) => to_dispatch_val(c.get_combined_legal_document_or_cache().await?)?,
+        SharedTaskmarketAction::LegalChallenge(_) => { let adp = c.build_adapter(0)?; to_dispatch_val(c.request_legal_challenge(adp.as_ref()).await?)? }
+        SharedTaskmarketAction::LegalAccept { confirmed_by_human } => { let adp = c.build_adapter(0)?; to_dispatch_val(c.accept_legal_bundle(adp.as_ref(), confirmed_by_human).await?)? }
+        SharedTaskmarketAction::ActionQueue { limit, cursor, caller_auth } => { let adp = c.build_adapter(0)?; c.get_action_queue(adp.as_ref(), limit.unwrap_or(20), cursor.as_deref(), caller_auth.as_ref()).await? }
+        SharedTaskmarketAction::TermsBounds { chain_id } => c.build_adapter(0)?.terms_bounds(chain_id.or(Some(c.config.chain_id))).await?,
+        SharedTaskmarketAction::StageAndCheckArtifact { task_id, source_path, file_name, mime_type, role, checks, scrub_metadata, private_corpus } => {
+            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus);
+            to_dispatch_val(c.stage_artifact_with_options(&task_id, &source_path, &file_name, &mime_type, role.as_deref().unwrap_or("final"), &checks, scrub_metadata.unwrap_or(true), &corpus)?)?
+        }
+        SharedTaskmarketAction::RegisterMarginBudget { task_id, reward_micro_usd, margin_cap_bps, harness_id } => {
+            to_dispatch_val(register_task_margin_budget(data_dir, &task_id, reward_micro_usd, margin_cap_bps.unwrap_or(c.config.worker_margin_cap_bps), harness_id.as_deref())?)?
+        }
+        SharedTaskmarketAction::AbstractTask { private_corpus, input } => {
+            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus);
+            to_dispatch_val(c.compile_clean_room(input, data_dir, &corpus)?)?
+        }
+        SharedTaskmarketAction::DeabstractSubmission(input) => to_dispatch_val(c.deabstract_submission(input, false)?)?,
+        SharedTaskmarketAction::ApplyReintegration { session_id, approved_manifest_sha256 } => to_dispatch_val(c.apply_clean_room_reintegration(&session_id, &approved_manifest_sha256)?)?,
+        SharedTaskmarketAction::RegisterHoldoutSuite { draft_id, task_id, pass_threshold_pct, checks } => to_dispatch_val(c.register_holdout_suite(draft_id, task_id, pass_threshold_pct.unwrap_or(100), checks)?)?,
+        SharedTaskmarketAction::DraftTaskRequest { caller_label, private_corpus, input } => {
+            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus);
+            to_dispatch_val(c.draft_task_request(input, caller_label.as_deref(), false, data_dir, &corpus)?)?
+        }
+        SharedTaskmarketAction::PrepareCreateTaskFromDraft { draft_id, fee_ceiling_micro_usd, caller_label } => to_dispatch_val(c.prepare_create_task_from_draft(&draft_id, fee_ceiling_micro_usd.unwrap_or(10_000), caller_label.as_deref())?)?,
+        SharedTaskmarketAction::InspectSubmissionQuarantined { task_id, submission_id, checks, caller_auth } => to_dispatch_val(c.inspect_submission_quarantined(&task_id, &submission_id, &checks, None, caller_auth.as_ref()).await?)?,
+        SharedTaskmarketAction::PrepareLoraFlywheel { category, base_model_id, model_weight_bytes, host_ram_bytes, resident_chat_bytes } => {
+            let ram = host_ram_bytes.unwrap_or_else(|| crate::models::detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824));
+            to_dispatch_val(c.prepare_lora_flywheel(data_dir, &category, base_model_id.as_deref(), model_weight_bytes.unwrap_or(4 * 1_073_741_824), ram, resident_chat_bytes.unwrap_or(0))?)?
+        }
+        SharedTaskmarketAction::PromoteSpecialistAdapter(req) => { let (decision, adapter) = c.promote_specialist_adapter(req)?; json!({ "decision": decision, "promotedAdapter": adapter }) }
+        SharedTaskmarketAction::RollbackSpecialistAdapter { category } => json!({ "rolledBack": c.rollback_specialist_adapter(&category)? }),
+        SharedTaskmarketAction::RecordDeadEnd { caller_label, input } => to_dispatch_val(c.record_dead_end(input, caller_label.as_deref().or(ctx.default_caller_label))?)?,
+        SharedTaskmarketAction::SearchPlaybooks { scope, query, tags, limit } => to_dispatch_val(c.search_playbooks_and_dead_ends(scope.as_deref(), query.as_deref(), &tags, limit.unwrap_or(8)))?,
+        SharedTaskmarketAction::DismissScoutAlert { alert_id } => json!({ "dismissed": c.dismiss_scout_alert(&alert_id)? }),
+        SharedTaskmarketAction::EvaluateComputeArbitration(input) => to_dispatch_val(evaluate_compute_arbitration(&input))?,
+    };
+    Ok(Some(out))
 }
 #[path = "taskmarket_disclosure.rs"] mod disclosure;
 pub use disclosure::*;

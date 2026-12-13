@@ -90,7 +90,7 @@ struct NetworkTrafficSigil: View {
         if kb < 1_024 { return kb < 10 ? String(format: "%.1fK", kb) : "\(Int(kb.rounded()))K" }
         let mb = kb / 1_024.0; return mb < 10 ? String(format: "%.1fM", mb) : "\(Int(mb.rounded()))M"
     }
-    static func compactBytes(_ bytes: UInt64) -> String { bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file) }
+    static func compactBytes(_ bytes: UInt64) -> String { CloakByteFormat.string(bytes) }
 }
 
 struct NetworkTrafficTopStrip: View {
@@ -272,8 +272,7 @@ struct NetworkTrafficInspectorPopover: View {
     }
     private func copySnapshot() {
         let socks = snapshot.externalSockets.map { "\($0.isTor ? "tor" : "direct"):\($0.processName)(\($0.pid))->\($0.remoteAddress):\($0.remotePort)" }.joined(separator: ", ")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("Cloak Network Watcher | policy=\(snapshot.policyRaw) verdict=\(snapshot.verdict.rawValue) tor=\(snapshot.torState.rawValue) live=up:\(snapshot.uploadBps)B/s,down:\(snapshot.downloadBps)B/s torTotal=up:\(snapshot.torTotalUploadBytes)B,down:\(snapshot.torTotalDownloadBytes)B directTotal=up:\(snapshot.directTotalUploadBytes)B,down:\(snapshot.directTotalDownloadBytes)B sockets=[\(socks)]", forType: .string)
+        _ = Clipboard.copy("Cloak Network Watcher | policy=\(snapshot.policyRaw) verdict=\(snapshot.verdict.rawValue) tor=\(snapshot.torState.rawValue) live=up:\(snapshot.uploadBps)B/s,down:\(snapshot.downloadBps)B/s torTotal=up:\(snapshot.torTotalUploadBytes)B,down:\(snapshot.torTotalDownloadBytes)B directTotal=up:\(snapshot.directTotalUploadBytes)B,down:\(snapshot.directTotalDownloadBytes)B sockets=[\(socks)]")
         copied = true
     }
 }

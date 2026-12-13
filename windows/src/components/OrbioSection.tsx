@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ArrowUpRight, CheckCircle2, Lock, RefreshCw, ShieldCheck } from "lucide-react";
 import type {
   OrbioGatewayModelDto, OrbioInfraToolSpecDto, OrbioPrivateModelDto, OrbioPrivateTextResultDto,
@@ -6,6 +6,7 @@ import type {
 } from "../types/cloak";
 import { cloakIpc, plural } from "../lib/ipc";
 import { errText, formatInt } from "../lib/format";
+import { useFilteredPage } from "../lib/hooks";
 import { Modal, SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, CollapsiblePills, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, ToggleRow } from "./primitives";
 import { InlineTorBanner } from "./NetworkTrafficSigil";
@@ -28,6 +29,45 @@ function formatBalanceUsd(val: number | null | undefined): string {
   return USD_FMT.format(val);
 }
 
+function OrbioCatalogRunner<T extends { name: string; description: string }>({
+  intro, name, setName, namePlaceholder, loadLabel, loadDisabled, onLoad, items, filterPlaceholder,
+  renderBadge, args, setArgs, output, children,
+}: {
+  intro: ReactNode; name: string; setName: (v: string) => void; namePlaceholder: string; loadLabel: string;
+  loadDisabled: boolean; onLoad: () => void; items: readonly T[]; filterPlaceholder: string;
+  renderBadge: (item: T) => ReactNode; args: string; setArgs: (v: string) => void; output: string | null; children: ReactNode;
+}) {
+  const page = useFilteredPage(items, (t, q) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q), PAGE_STEP);
+  const selected = useMemo(() => items.find((t) => t.name === name), [items, name]);
+  return (
+    <div className="space-y-3 text-[12px]">
+      <p className="text-sec [overflow-wrap:anywhere]">{intro}</p>
+      <div className="flex flex-wrap gap-2">
+        <input value={name} onChange={(e) => setName(e.target.value)} className="cloak-input min-w-0 flex-1 font-mono-cloak" placeholder={namePlaceholder} />
+        <button type="button" disabled={loadDisabled} className="cloak-btn-secondary shrink-0" onClick={() => { page.resetPage(); onLoad(); }}>{loadLabel}</button>
+      </div>
+      {items.length > 0 && (
+        <div className="space-y-2">
+          <input value={page.query} onChange={(e) => page.setQuery(e.target.value)} placeholder={filterPlaceholder} className="cloak-input w-full text-[12px]" />
+          <div className="max-h-40 overflow-y-auto space-y-1">
+            {page.filtered.slice(0, page.shown).map((t) => (
+              <button key={t.name} type="button" onClick={() => setName(t.name)} className={`flex w-full items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-start text-[11.5px] cursor-pointer ${name === t.name ? "border-strong bg-hover font-medium" : "border-hairline bg-card"}`}>
+                <span title={t.name} className="min-w-0 flex-1 truncate font-mono-cloak">{t.name}</span>
+                {renderBadge(t)}
+              </button>
+            ))}
+          </div>
+          <ShowMoreFooter shown={page.shown} total={page.filtered.length} step={PAGE_STEP} onMore={page.showMore} />
+          {selected?.description && <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{selected.description}</p>}
+        </div>
+      )}
+      <textarea rows={3} value={args} onChange={(e) => setArgs(e.target.value)} className="cloak-input w-full font-mono-cloak text-[11.5px]" />
+      {children}
+      {output && <pre className="max-h-40 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere]">{output}</pre>}
+    </div>
+  );
+}
+
 export function OrbioSection({
   profile, orbioTor = false, torRunning = false, torBusy = false, onToggleOrbioTor, onStartTor, onOpenWebsite, onAnnounce,
 }: {
@@ -46,14 +86,8 @@ export function OrbioSection({
   const [maxTokens, setMaxTokens] = useState("1024");
   const [privateModels, setPrivateModels] = useState<OrbioPrivateModelDto[]>([]);
   const [gatewayModels, setGatewayModels] = useState<OrbioGatewayModelDto[]>([]);
-  const [gatewayQuery, setGatewayQuery] = useState("");
-  const [gatewayShown, setGatewayShown] = useState(PAGE_STEP);
   const [tools, setTools] = useState<OrbioToolSpecDto[]>([]);
-  const [toolQuery, setToolQuery] = useState("");
-  const [toolShown, setToolShown] = useState(PAGE_STEP);
   const [infraTools, setInfraTools] = useState<OrbioInfraToolSpecDto[]>([]);
-  const [infraQuery, setInfraQuery] = useState("");
-  const [infraShown, setInfraShown] = useState(PAGE_STEP);
   const [receiptsShown, setReceiptsShown] = useState(6);
   const [lastResult, setLastResult] = useState<OrbioPrivateTextResultDto | null>(null);
   const [inspectReceipt, setInspectReceipt] = useState<OrbioVerificationReceiptDto | null>(null);
@@ -102,19 +136,7 @@ export function OrbioSection({
   const providerMeta = SERVING_PROVIDERS.find((p) => p.id === provider) ?? SERVING_PROVIDERS[0];
 
   const providerPrivateModels = useMemo(() => privateModels.filter((m) => m.provider === provider), [privateModels, provider]);
-  const filteredGateway = useMemo(() => {
-    const q = gatewayQuery.trim().toLowerCase();
-    return q ? gatewayModels.filter((m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)) : gatewayModels;
-  }, [gatewayModels, gatewayQuery]);
-  const filteredTools = useMemo(() => {
-    const q = toolQuery.trim().toLowerCase();
-    return q ? tools.filter((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) : tools;
-  }, [tools, toolQuery]);
-  const filteredInfra = useMemo(() => {
-    const q = infraQuery.trim().toLowerCase();
-    return q ? infraTools.filter((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) : infraTools;
-  }, [infraTools, infraQuery]);
-  const selectedToolMeta = useMemo(() => tools.find((t) => t.name === toolName), [tools, toolName]);
+  const gwPage = useFilteredPage(gatewayModels, (m, q) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q), PAGE_STEP);
   const selectedInfraMeta = useMemo(() => infraTools.find((t) => t.name === infraName), [infraTools, infraName]);
 
   const parsedMaxTokens = maxTokens.trim() === "" ? undefined : Number(maxTokens.trim());
@@ -293,17 +315,17 @@ export function OrbioSection({
           <p className="text-sec [overflow-wrap:anywhere]">Standard OpenAI (<code className="font-mono-cloak">/api/v1</code>) and Anthropic (<code className="font-mono-cloak">/api/v1/messages</code>) gateway billed to your Orbio balance. Plaintext is visible to Orbio and the serving host (<code className="font-mono-cloak">verificationStatus: none</code>).</p>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="tabular-nums">Loaded: {plural(gatewayModels.length, "model", "models")}</span>
-            <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioGatewayModelDto[]>("Loading gateway models…", "list_gateway_models").then((m) => { if (m) { setGatewayModels(m); setGatewayShown(PAGE_STEP); } })}>Refresh Gateway Catalog</button>
+            <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioGatewayModelDto[]>("Loading gateway models…", "list_gateway_models").then((m) => { if (m) { setGatewayModels(m); gwPage.resetPage(); } })}>Refresh Gateway Catalog</button>
           </div>
           {gatewayModels.length > 0 && (
             <div className="space-y-2">
-              <input value={gatewayQuery} onChange={(e) => { setGatewayQuery(e.target.value); setGatewayShown(PAGE_STEP); }} placeholder="Filter models by ID or name…" className="cloak-input w-full text-[12px]" />
-              <p className="text-[11px] text-muted tabular-nums">Showing {formatInt(Math.min(gatewayShown, filteredGateway.length))} of {formatInt(filteredGateway.length)}</p>
-              {filteredGateway.length === 0 ? (
-                <p className="text-[12px] text-muted">No gateway models match &ldquo;{gatewayQuery}&rdquo;.</p>
+              <input value={gwPage.query} onChange={(e) => gwPage.setQuery(e.target.value)} placeholder="Filter models by ID or name…" className="cloak-input w-full text-[12px]" />
+              <p className="text-[11px] text-muted tabular-nums">Showing {formatInt(Math.min(gwPage.shown, gwPage.filtered.length))} of {formatInt(gwPage.filtered.length)}</p>
+              {gwPage.filtered.length === 0 ? (
+                <p className="text-[12px] text-muted">No gateway models match &ldquo;{gwPage.query}&rdquo;.</p>
               ) : (
                 <ul className="max-h-56 overflow-y-auto space-y-1">
-                  {filteredGateway.slice(0, gatewayShown).map((m) => (
+                  {gwPage.filtered.slice(0, gwPage.shown).map((m) => (
                     <li key={m.id} className="flex items-center justify-between gap-2 rounded border border-hairline bg-card px-2.5 py-1.5 font-mono-cloak text-[11px]">
                       <span title={m.id} className="min-w-0 flex-1 truncate">{m.id}</span>
                       <span className="shrink-0 whitespace-nowrap text-muted">{[m.supportsTools && "tools", m.supportsVision && "vision"].filter(Boolean).join(" · ")}</span>
@@ -311,66 +333,35 @@ export function OrbioSection({
                   ))}
                 </ul>
               )}
-              <ShowMoreFooter shown={gatewayShown} total={filteredGateway.length} step={PAGE_STEP} onMore={() => setGatewayShown((n) => n + PAGE_STEP)} />
+              <ShowMoreFooter shown={gwPage.shown} total={gwPage.filtered.length} step={PAGE_STEP} onMore={gwPage.showMore} />
             </div>
           )}
         </div>
       )}
 
       {tab === "tools" && (
-        <div className="space-y-3 text-[12px]">
-          <p className="text-sec [overflow-wrap:anywhere]">External tools run outside the confidential enclave. Publishing tools (<code className="font-mono-cloak">social.post</code>) require the <code className="font-mono-cloak">social</code> scope and explicit confirmation.</p>
-          <div className="flex flex-wrap gap-2">
-            <input value={toolName} onChange={(e) => setToolName(e.target.value)} className="cloak-input min-w-0 flex-1 font-mono-cloak" placeholder="Tool name" />
-            <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioToolSpecDto[]>("Loading hosted tools…", "list_tools").then((t) => { if (t) { setTools(t); setToolShown(PAGE_STEP); } })}>Load Tools</button>
-          </div>
-          {tools.length > 0 && (
-            <div className="space-y-2">
-              <input value={toolQuery} onChange={(e) => { setToolQuery(e.target.value); setToolShown(PAGE_STEP); }} placeholder="Filter hosted tools…" className="cloak-input w-full text-[12px]" />
-              <div className="max-h-40 overflow-y-auto space-y-1">
-                {filteredTools.slice(0, toolShown).map((t) => (
-                  <button key={t.name} type="button" onClick={() => setToolName(t.name)} className={`flex w-full items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-start text-[11.5px] cursor-pointer ${toolName === t.name ? "border-strong bg-hover font-medium" : "border-hairline bg-card"}`}>
-                    <span title={t.name} className="min-w-0 flex-1 truncate font-mono-cloak">{t.name}</span>
-                    {t.requiresPublishConsent && <StatusPill tone="amber">Publish</StatusPill>}
-                  </button>
-                ))}
-              </div>
-              <ShowMoreFooter shown={toolShown} total={filteredTools.length} step={PAGE_STEP} onMore={() => setToolShown((n) => n + PAGE_STEP)} />
-              {selectedToolMeta?.description && <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{selectedToolMeta.description}</p>}
-            </div>
-          )}
-          <textarea rows={3} value={toolArgs} onChange={(e) => setToolArgs(e.target.value)} className="cloak-input w-full font-mono-cloak text-[11.5px]" />
+        <OrbioCatalogRunner
+          intro={<>External tools run outside the confidential enclave. Publishing tools (<code className="font-mono-cloak">social.post</code>) require the <code className="font-mono-cloak">social</code> scope and explicit confirmation.</>}
+          name={toolName} setName={setToolName} namePlaceholder="Tool name" loadLabel="Load Tools" loadDisabled={Boolean(busy)}
+          onLoad={() => void runAction<OrbioToolSpecDto[]>("Loading hosted tools…", "list_tools").then((t) => { if (t) setTools(t); })}
+          items={tools} filterPlaceholder="Filter hosted tools…" renderBadge={(t) => t.requiresPublishConsent && <StatusPill tone="amber">Publish</StatusPill>}
+          args={toolArgs} setArgs={setToolArgs} output={toolOutput}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="inline-flex items-center gap-1.5 text-[11.5px]"><input type="checkbox" checked={toolPublishConfirmed} onChange={(e) => setToolPublishConfirmed(e.target.checked)} />Confirm public social publish</label>
             <button type="button" disabled={!connected || Boolean(busy)} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(toolArgs); void runAction<{ result: unknown }>(`Running ${toolName}…`, "call_tool", { toolName, arguments: parsed, publishConfirmed: toolPublishConfirmed }).then((r) => { if (r) setToolOutput(JSON.stringify(r.result, null, 2)); }); } catch { setError("Tool arguments must be valid JSON."); } }}>Run Tool</button>
           </div>
-          {toolOutput && <pre className="max-h-40 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere]">{toolOutput}</pre>}
-        </div>
+        </OrbioCatalogRunner>
       )}
 
       {tab === "infra" && (
-        <div className="space-y-3 text-[12px]">
-          <p className="text-sec [overflow-wrap:anywhere]">Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key before dispatch and are never auto-replayed.</p>
-          <div className="flex flex-wrap gap-2">
-            <input value={infraName} onChange={(e) => setInfraName(e.target.value)} className="cloak-input min-w-0 flex-1 font-mono-cloak" placeholder="Infra tool" />
-            <button type="button" disabled={!connected || Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioInfraToolSpecDto[]>("Loading infra tools…", "list_infra_tools").then((t) => { if (t) { setInfraTools(t); setInfraShown(PAGE_STEP); } })}>Load Infra</button>
-          </div>
-          {infraTools.length > 0 && (
-            <div className="space-y-2">
-              <input value={infraQuery} onChange={(e) => { setInfraQuery(e.target.value); setInfraShown(PAGE_STEP); }} placeholder="Filter infra operations…" className="cloak-input w-full text-[12px]" />
-              <div className="max-h-40 overflow-y-auto space-y-1">
-                {filteredInfra.slice(0, infraShown).map((t) => (
-                  <button key={t.name} type="button" onClick={() => setInfraName(t.name)} className={`flex w-full items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-start text-[11.5px] cursor-pointer ${infraName === t.name ? "border-strong bg-hover font-medium" : "border-hairline bg-card"}`}>
-                    <span title={t.name} className="min-w-0 flex-1 truncate font-mono-cloak">{t.name}</span>
-                    <StatusPill tone={t.mutatesRemoteState ? "amber" : "neutral"}>{t.mutatesRemoteState ? "Funded" : "Read-only"}</StatusPill>
-                  </button>
-                ))}
-              </div>
-              <ShowMoreFooter shown={infraShown} total={filteredInfra.length} step={PAGE_STEP} onMore={() => setInfraShown((n) => n + PAGE_STEP)} />
-              {selectedInfraMeta?.description && <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{selectedInfraMeta.description}</p>}
-            </div>
-          )}
-          <textarea rows={3} value={infraArgs} onChange={(e) => setInfraArgs(e.target.value)} className="cloak-input w-full font-mono-cloak text-[11.5px]" />
+        <OrbioCatalogRunner
+          intro="Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key before dispatch and are never auto-replayed."
+          name={infraName} setName={setInfraName} namePlaceholder="Infra tool" loadLabel="Load Infra" loadDisabled={!connected || Boolean(busy)}
+          onLoad={() => void runAction<OrbioInfraToolSpecDto[]>("Loading infra tools…", "list_infra_tools").then((t) => { if (t) setInfraTools(t); })}
+          items={infraTools} filterPlaceholder="Filter infra operations…" renderBadge={(t) => <StatusPill tone={t.mutatesRemoteState ? "amber" : "neutral"}>{t.mutatesRemoteState ? "Funded" : "Read-only"}</StatusPill>}
+          args={infraArgs} setArgs={setInfraArgs} output={infraOutput}
+        >
           <div className="space-y-1 text-[11.5px]">
             <label className="flex items-start gap-1.5"><input type="checkbox" className="mt-0.5 shrink-0" checked={infraExpiryAccepted} onChange={(e) => setInfraExpiryAccepted(e.target.checked)} /><span>I accept funded workspaces may be deleted upon expiry.</span></label>
             <label className="flex items-start gap-1.5"><input type="checkbox" className="mt-0.5 shrink-0" checked={infraNonAbortableAccepted} onChange={(e) => setInfraNonAbortableAccepted(e.target.checked)} /><span>I accept local cancel does not stop remote resources.</span></label>
@@ -378,8 +369,7 @@ export function OrbioSection({
           <div className="flex justify-end">
             <button type="button" disabled={!connected || Boolean(busy) || ((selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted))} title={(selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : undefined} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Execute Infra</button>
           </div>
-          {infraOutput && <pre className="max-h-40 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere]">{infraOutput}</pre>}
-        </div>
+        </OrbioCatalogRunner>
       )}
 
       {recentReceipts.length > 0 && (

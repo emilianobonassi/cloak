@@ -405,9 +405,6 @@ macro_rules! parity_cmds {
     (store $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, $k:ident, $lbl:expr, $lk:ident, $err:ident, |$s:ident| $b:expr;)*) => {
         $( tauri_rt_cmd!(pub $n($($a: $t),*) -> $r, |rt| { let _ = rt.parity.capture_snapshot(KnowledgeSnapshotKind::$k, $lbl, None); let mut $s = rt.parity.$lk()?; $b.map_err($err) }); )*
     };
-    ($($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$rt:ident| $b:expr;)*) => {
-        $( tauri_rt_cmd!(pub $n($($a: $t),*) -> $r, |$rt| $b); )*
-    };
 }
 parity_cmds! { store
     add_private_inbox_item(title: Option<String>, content: String, source: PrivateInboxSource, source_label: Option<String>) -> PrivateInboxItem, Inbox, "Before adding inbox item", lock_inbox, input_err, |s| s.add_item(title, content, source, source_label);
@@ -454,7 +451,7 @@ fn restore_memory_pair(rt: &CloakRuntime, user_md: &str, memory_md: &str, backup
 
 tauri_async_cmd!(pub run_secret_firewall_demo() -> Result<SecretFirewallDemoResult, AppError> => Ok(core_run_secret_firewall_demo()));
 
-parity_cmds! {
+rt_cmds! { pub async
     list_private_inbox() -> Vec<PrivateInboxItem>, |rt| Ok(rt.parity.lock_inbox()?.list());
     set_private_inbox_status(id: Uuid, status: PrivateInboxStatus) -> PrivateInboxItem, |rt| rt.parity.lock_inbox()?.set_status(id, status).map_err(not_found_err);
     get_ai_profile() -> AiProfileData, |rt| Ok(rt.parity.lock_profile()?.snapshot());

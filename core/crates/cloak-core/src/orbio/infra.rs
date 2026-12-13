@@ -195,6 +195,8 @@ pub async fn call_infra_tool_with_sink(
             spend_sink,
             spend_policy,
             &idempotency_key,
+            None,
+            "orbio_gateway",
             format!("orbio.infra.{tool_name}"),
             max_micro_usd,
             format!("Funded Orbio managed infrastructure operation '{tool_name}'."),
@@ -222,13 +224,7 @@ pub async fn call_infra_tool_with_sink(
         }
     };
 
-    let mut drop_guard = ReservationDropGuard {
-        journal: Some((journal, op_rec.operation_id)),
-        spend_sink,
-        reservation_id,
-        dispatched: false,
-        armed: true,
-    };
+    let mut drop_guard = ReservationDropGuard::new(Some((journal, op_rec.operation_id)), spend_sink, reservation_id);
 
     let token = oauth.access_token(profile, req.via_tor, now).await?;
 
@@ -236,7 +232,7 @@ pub async fn call_infra_tool_with_sink(
     if let Ok(mut j) = journal.lock() {
         let _ = j.transition(op_rec.operation_id, OperationState::Accepted, Some(CostStatus::CostPending), Utc::now());
     }
-    drop_guard.dispatched = true;
+    drop_guard.mark_dispatched();
 
     let (status, parsed) = match post_orbio_tool_json(
         profile, broker, api_v1_base, &format!("/infra/tools/{tool_name}"), &payload, &idempotency_key, token.as_str(), req.via_tor,
@@ -245,7 +241,7 @@ pub async fn call_infra_tool_with_sink(
     {
         Ok(r) => r,
         Err(e) => {
-            drop_guard.armed = false;
+            drop_guard.disarm();
             if let Ok(mut j) = journal.lock() {
                 let _ = j.transition(op_rec.operation_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending), Utc::now());
             }
@@ -257,7 +253,7 @@ pub async fn call_infra_tool_with_sink(
             });
         }
     };
-    drop_guard.armed = false;
+    drop_guard.disarm();
 
     if !(200..300).contains(&status) {
         let (st, cost) = if status < 500 {
@@ -273,7 +269,7 @@ pub async fn call_infra_tool_with_sink(
     }
 
     let cost_status = reservation_id
-        .map(|rid| settle_tool_cost(spend_sink, rid, &parsed, req.max_cost_micro_usd))
+        .map(|rid| settle_tool_cost(spend_sink, rid, &parsed, req.max_cost_micro_usd, None))
         .unwrap_or(CostStatus::Settled);
 
     if let Ok(mut j) = journal.lock() {

@@ -326,10 +326,10 @@ pub use sidecar_integrity::{
 };
 pub use spend_guard::{
     AppSpendSummary, CloudSpendProviderBreakdown, CloudSpendSummary, CorruptLedgerState,
-    PaymentNetworkId, SpendCostSource, SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy,
-    SpendQuote, SpendReceipt, SpendReceiptStatus, SpendRejection, SpendSnapshot,
-    export_spend_receipts_csv, export_spend_receipts_json, format_diem, format_micro_usd,
-    parse_usd_to_micro, summarize_spend_receipts,
+    NoopSpendSink, PaymentNetworkId, SpendCostSource, SpendDecision, SpendFundingKind, SpendLedger,
+    SpendPolicy, SpendQuote, SpendReceipt, SpendReceiptStatus, SpendRejection, SpendSink,
+    SpendSnapshot, export_spend_receipts_csv, export_spend_receipts_json, format_diem,
+    format_micro_usd, parse_usd_to_micro, summarize_spend_receipts,
 };
 pub use state::{
     ActivityEntryDto, CURRENT_ANON_FUNDS_TERMS_VERSION, CURRENT_WALLET_TERMS_VERSION,
@@ -341,12 +341,12 @@ pub use state::{
     hash_api_key, sha256,
 };
 pub use storage::{
-    FINANCIAL_STATE_REL_PATHS, NON_FINANCIAL_DATA_REL_PATHS, ProcessJobObject, SecretBacking,
-    SecretBackingStatus, SecretStore, StorageError, append_owner_only_line, command_line,
-    configure_child_death_signal, default_config_dir, default_data_dir, default_runtime_dir,
-    file_stamp, make_owner_only_dir, purge_non_financial_app_data, set_owner_only_file_permissions,
-    spawn_managed_child, user_home_dir, with_file_lock, worker_sandbox_posture_summary,
-    write_owner_only_atomically,
+    FINANCIAL_STATE_REL_PATHS, NON_FINANCIAL_DATA_REL_PATHS, PathKeyedCache, ProcessJobObject,
+    SecretBacking, SecretBackingStatus, SecretStore, StorageError, append_owner_only_line,
+    command_line, configure_child_death_signal, default_config_dir, default_data_dir,
+    default_runtime_dir, file_stamp, make_owner_only_dir, purge_non_financial_app_data,
+    set_owner_only_file_permissions, spawn_managed_child, user_home_dir, with_file_lock,
+    worker_sandbox_posture_summary, write_owner_only_atomically,
 };
 pub use ai_profile::{
     AiProfileCategory, AiProfileData, AiProfileEntry, AiProfileEntryStatus, AiProfileError,

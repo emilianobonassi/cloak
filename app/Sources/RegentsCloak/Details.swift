@@ -85,7 +85,7 @@ struct DetailsView: View {
         return Section {
             if stalePacks.count > 1 {
                 let totalBytes = stalePacks.reduce(Int64(0)) { $0 + Int64($1.archiveSize) }
-                let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                let sizeText = CloakByteFormat.string(totalBytes)
                 HStack(spacing: 10) {
                     Label("\(stalePacks.count) runtime packs have newer verified pins.", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                         .font(.callout.weight(.medium)).foregroundStyle(.orange)
@@ -101,35 +101,16 @@ struct DetailsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(pack.title).font(.callout.weight(.medium))
-                                runtimePackPill(packState)
-                                if case .installed(let bytes) = packState {
-                                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                } else if case .stalePin(let bytes) = packState {
-                                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                }
+                                RuntimePackStatusPill(state: packState)
+                                if case .installed(let bytes) = packState { Text(CloakByteFormat.string(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                                else if case .stalePin(let bytes) = packState { Text(CloakByteFormat.string(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                             }
                             Text(pack.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             DownloadSourceLink(url: pack.archiveURL)
                         }
                         Spacer(minLength: 8); runtimePackAction(pack: pack, state: packState)
                     }
-                    if case .downloading(let done, let total) = packState {
-                        if total > 0 {
-                            let pct = min(100, Int((Double(done) / Double(total)) * 100.0))
-                            HStack(spacing: 8) {
-                                ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel("Download")
-                                Text("\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) (\(pct)%)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                        } else {
-                            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Connecting and downloading…").font(.caption).foregroundStyle(.secondary) }
-                        }
-                    } else if case .extracting = packState {
-                        HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Verifying SHA-256 and unpacking…").font(.caption).foregroundStyle(.secondary) }
-                    } else if case .stalePin = packState {
-                        Text("Installed files match an earlier Cloak release. Update to match this version’s verified pin.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    } else if case .failed(let message) = packState {
-                        Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    }
+                    RuntimePackStateDetail(state: packState, staleNote: "Installed files match an earlier Cloak release. Update to match this version’s verified pin.")
                 }.padding(.vertical, 2)
             }
         } header: { Text("Runtimes") } footer: {
@@ -137,15 +118,6 @@ struct DetailsView: View {
                 Text("Downloaded only when needed, and checked against fingerprints built into Cloak.")
                 InfoButton("About Runtimes", note: "Each download is checked against a SHA-256 pin in Cloak's Apple-notarized manifest.")
             }
-        }
-    }
-
-    private func runtimePackPill(_ state: RuntimePackManager.PackState) -> StatusPill {
-        switch state {
-        case .bundled: StatusPill("Bundled", .ready); case .installed: StatusPill("Installed", .ready)
-        case .stalePin: StatusPill("Update required", .attention)
-        case .notInstalled: StatusPill("Not installed", .off); case .downloading: StatusPill("Downloading", .working)
-        case .extracting: StatusPill("Checking", .working); case .failed: StatusPill("Failed", .attention)
         }
     }
 
@@ -159,14 +131,12 @@ struct DetailsView: View {
                 .tip(vmRunning ? "Stop Cloak before removing the Linux sandbox runtime." : "Remove downloaded runtime pack from disk.")
         case .stalePin:
             let offline = AppSettings.standard.securityProfile == .localOnly
-            Button("Update \(ByteCountFormatter.string(fromByteCount: Int64(pack.archiveSize), countStyle: .file))") { supervisor.runtimePacks.startDownload(pack.id) }
+            Button("Update \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }
                 .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
                 .tip(offline ? "Switch Connections out of Local only to update runtime packs." : "Download verified update from GitHub.")
         case .notInstalled, .failed:
             let offline = AppSettings.standard.securityProfile == .localOnly
-            let action = state == .notInstalled ? "Download" : "Retry"
-            let size = ByteCountFormatter.string(fromByteCount: Int64(pack.archiveSize), countStyle: .file)
-            Button("\(action) \(size)") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline)
+            Button("\(state == .notInstalled ? "Download" : "Retry") \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline)
                 .tip(offline ? "Switch Connections out of Local only to download runtime packs." : "Download verified runtime pack from GitHub.")
         case .downloading, .extracting:
             Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)

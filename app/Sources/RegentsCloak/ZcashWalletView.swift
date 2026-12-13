@@ -221,7 +221,7 @@ struct ZcashWalletView: View {
             if wallet.history.isEmpty {
                 VStack(alignment: .leading, spacing: 4) { Text("No shielded Zcash transactions synced yet.").font(.callout).foregroundStyle(.secondary); Text("Share your shielded Unified Address above to receive Testnet ZEC, then click Sync.").font(.caption).foregroundStyle(.tertiary) }.padding(.vertical, 4)
             } else {
-                let shown = Array(wallet.history.prefix(historyLimit)), rem = wallet.history.count - shown.count
+                let shown = Array(wallet.history.prefix(historyLimit))
                 ForEach(shown) { item in
                     let isIn = item.direction.lowercased() == "incoming" || item.direction.lowercased() == "received", expanded = expandedMemos.contains(item.id)
                     let trimmedMemo = item.memoUntrusted?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", longMemo = trimmedMemo.count > 55 || (item.memoUntrusted?.contains("\n") ?? false)
@@ -248,7 +248,7 @@ struct ZcashWalletView: View {
                         }
                     }.padding(.vertical, 3)
                 }
-                if rem > 0 { Button("Show \(min(50, rem)) more (\(rem.formatted()) remaining)") { historyLimit += 50 }.buttonStyle(.cloakPush).controlSize(.small).frame(maxWidth: .infinity) }
+                PagedListFooter(total: wallet.history.count, visible: $historyLimit, step: 50, style: .pushFullWidth)
             }
         }
     }
@@ -280,25 +280,6 @@ struct ZcashWalletView: View {
     }
 }
 
-private struct ZcashPhraseGrid: View {
-    let words: [String]
-    @ScaledMetric(relativeTo: .caption) private var indexWidth: CGFloat = 24
-    private var columns: [GridItem] { [GridItem(.adaptive(minimum: 120), spacing: 8, alignment: .leading)] }
-    var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
-            ForEach(Array(words.enumerated()), id: \.offset) { i, word in
-                HStack(spacing: 4) {
-                    Text("\(i + 1).").font(.caption).monospacedDigit().foregroundStyle(.secondary).frame(width: indexWidth, alignment: .trailing)
-                    Text(verbatim: word).font(.caption.monospaced().weight(.medium)).lineLimit(1).minimumScaleFactor(0.85)
-                }
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            }
-        }.privacySensitive()
-    }
-}
-
 private struct ZcashRevealedSeedSheet: View {
     let record: ZcashSeedRecord; let onDone: () -> Void
     var body: some View {
@@ -311,7 +292,7 @@ private struct ZcashRevealedSeedSheet: View {
         ) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    ZcashPhraseGrid(words: record.mnemonic24.split(separator: " ").map(String.init))
+                    PhraseGrid(words: record.mnemonic24.split(separator: " ").map(String.init), compact: true)
                     Text("Network: \(record.metadata.network.title) · Birthday height: \(record.metadata.birthdayHeight.formatted()) · Quantum-safe key (QSK): \(record.metadata.useQsk ? "Enabled" : "Off")")
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Text("Write down all 24 words and your birthday height offline. Copied secrets clear automatically after 30 seconds.")
@@ -373,7 +354,7 @@ private struct ZcashCreateSheet: View {
                         #endif
                     } else if let created {
                         if hideWords { HStack { Text("24-word seed hidden.").font(.callout).foregroundStyle(.secondary); Spacer(); Button("Show Words") { hideWords = false }.controlSize(.small).fixedSize() }.padding(14).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8)) }
-                        else { ZcashPhraseGrid(words: created.mnemonic24.split(separator: " ").map(String.init)) }
+                        else { PhraseGrid(words: created.mnemonic24.split(separator: " ").map(String.init), compact: true) }
                         let metaText = Text("Birthday height: \(created.birthdayHeight.formatted()) · QSK: \(created.useQsk ? "Enabled" : "Off")").font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         let metaControls = HStack(spacing: 8) {
                             Button(hideWords ? "Show" : "Hide") { hideWords.toggle() }.controlSize(.small).fixedSize()

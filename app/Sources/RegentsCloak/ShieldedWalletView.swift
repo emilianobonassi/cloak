@@ -611,24 +611,6 @@ private struct AddWallet: View {
         problem = nil; adding = true; Task { defer { adding = false }; do { try await wallet.add(entry); dismiss() } catch { problem = ShieldedWallet.message(for: error) } }
     }
 }
-private struct PhraseGrid: View {
-    let words: [String]
-    @ScaledMetric(relativeTo: .body) private var indexWidth: CGFloat = 22
-    var body: some View {
-        if words.isEmpty {
-            Text("No recovery phrase words available.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 12)], alignment: .leading, spacing: 10) {
-                ForEach(Array(words.enumerated()), id: \.offset) { i, word in
-                    HStack(spacing: 6) {
-                        Text("\(i + 1)").monospacedDigit().foregroundStyle(.secondary).frame(minWidth: indexWidth, alignment: .trailing)
-                        Text(word).monospaced().lineLimit(1).minimumScaleFactor(0.85)
-                    }
-                }
-            }.privacySensitive().padding(.vertical, 6)
-        }
-    }
-}
 private struct ProblemText: View { let wallet: ShieldedWallet; let place: ShieldedWallet.Place; var body: some View { if let p = wallet.problem, p.place == place { ShieldedWalletProblemText(message: p.message) } } }
 struct ShieldedWalletOfflineNote: View { let wallet: ShieldedWallet; var body: some View { if !wallet.online { Text("Local only blocks all network access. Choose Anon only (Tor) or All modes in Settings to sync.").fixedSize(horizontal: false, vertical: true) } } }
 struct ShieldedWalletProblemText: View {

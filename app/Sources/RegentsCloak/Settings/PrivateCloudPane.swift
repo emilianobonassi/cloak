@@ -7,18 +7,7 @@ import SwiftUI
 struct PrivateCloudDisabledPane: View {
     let profile: SecurityProfile; let showGeneral: () -> Void
     var body: some View {
-        Form {
-            Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: profile.symbol).font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) { Text("Cloud").font(.headline); StatusPill("Off", .off) }
-                        Text("\(profile.title) turns off every cloud provider and wallet.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Button("Open Connections…", action: showGeneral).buttonStyle(.cloakProminent).controlSize(.small)
-                    }
-                }.padding(.vertical, 4)
-            }
-        }
+        LocalOnlyDisabledPane(title: "Cloud", message: "\(profile.title) turns off every cloud provider and wallet.", profile: profile, showGeneral: showGeneral)
     }
 }
 
@@ -109,7 +98,7 @@ struct PrivateCloudPane: View {
         else {
             if !ready { Section { StartRow(supervisor: supervisor, download: download, showDetails: showStatus) } }
             content()
-            Section { DisclosureGroup("Connection · \(settings.tokenTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced) { tokenTorToggle } }
+            Section { DisclosureGroup("Connection · \(settings.tokenTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced) { TokenTorToggleRow(settings: settings) } }
         }
     }
 
@@ -216,17 +205,8 @@ struct PrivateCloudPane: View {
             } else if let stop = phala.checkStop {
                 Text(PhalaMode.words(for: stop, viaTor: settings.tokenTor)).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
-            tokenTorToggle
+            TokenTorToggleRow(settings: settings)
         } footer: { Text("Phala's hardware check proves the gateway and its public code, not the model.") }
-    }
-
-    private var tokenTorToggle: some View {
-        Toggle(isOn: $settings.tokenTor) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Route through Tor")
-                Text(settings.tokenTor ? "Hides your IP from the cloud provider, but causes slower requests." : "Direct HTTPS: faster, but the cloud provider sees your IP.").font(.caption).foregroundStyle(.secondary)
-            }
-        }
     }
 
     private var walletTermsPrompt: some View {

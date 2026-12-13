@@ -69,6 +69,53 @@ struct RuntimePackInstallCard: View {
     }
 }
 
+/// Shared status pill for a runtime pack across Details and Settings.
+struct RuntimePackStatusPill: View {
+    let state: RuntimePackManager.PackState; var verifiedLabel = false
+    var body: some View {
+        switch state {
+        case .bundled: StatusPill(verifiedLabel ? "Verified" : "Bundled", .ready)
+        case .installed: StatusPill(verifiedLabel ? "Verified" : "Installed", .ready)
+        case .stalePin: StatusPill("Update required", .attention)
+        case .notInstalled: StatusPill("Not installed", .off)
+        case .downloading: StatusPill("Downloading", .working)
+        case .extracting: StatusPill(verifiedLabel ? "Verifying SHA-256" : "Checking", .working)
+        case .failed: StatusPill("Failed", .attention)
+        }
+    }
+}
+
+/// Shared download/extract/stale/failed detail row for runtime pack lists and banners.
+struct RuntimePackStateDetail: View {
+    let state: RuntimePackManager.PackState
+    var subject: String? = nil; var progressLabel = "Download"; var staleNote: String? = nil; var verifiedNote: String? = nil
+    var body: some View {
+        let suffix = subject.map { " \($0)" } ?? ""
+        switch state {
+        case .downloading(let done, let total):
+            if total > 0 {
+                let pct = min(100, Int((Double(done) / Double(total)) * 100.0))
+                HStack(spacing: 8) {
+                    ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel(progressLabel)
+                    Text("\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)) (\(pct)%)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Connecting and downloading\(suffix)…").font(.caption).foregroundStyle(.secondary) }
+            }
+        case .extracting:
+            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Verifying SHA-256 and unpacking\(suffix)…").font(.caption).foregroundStyle(.secondary) }
+        case .stalePin:
+            if let staleNote { Text(staleNote).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+        case .failed(let message):
+            Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        case .installed, .bundled:
+            if let verifiedNote { Text(verifiedNote).font(.caption).foregroundStyle(.green) }
+        case .notInstalled:
+            EmptyView()
+        }
+    }
+}
+
 /// Displays the full, untruncated clickable source/download URL beside any app download.
 struct DownloadSourceLink: View {
     let url: URL

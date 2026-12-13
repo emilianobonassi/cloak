@@ -107,7 +107,7 @@ enum Commands {
     /// Run zero-network local verification demos (such as Secret Firewall Demo 03).
     Demo { #[command(subcommand)] action: DemoAction },
     /// Interact with Cloak's supervised Taskmarket engine (JSON-first for agents & power users).
-    Taskmarket { #[arg(long)] data_dir: Option<PathBuf>, #[command(subcommand)] action: TaskmarketAction },
+    Taskmarket { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: TaskmarketAction },
     /// Manage native Cloak SIWA agent identities, Regents pairing, and grant-controlled typed signing.
     Siwa { #[arg(long)] data_dir: Option<PathBuf>, #[command(subcommand)] action: SiwaAction },
     /// Check a signed record of a Sealed VM job, or show this computer's record key.
@@ -338,31 +338,28 @@ enum DemoAction { Firewall { #[arg(long)] json: bool } }
 
 #[derive(Debug, Subcommand)]
 enum TaskmarketAction {
-    Snapshot { #[arg(long)] json: bool },
-    Browse { #[arg(long)] status: Option<String>, #[arg(long)] mode: Option<String>, #[arg(long)] tags: Option<String>, #[arg(long)] q: Option<String>, #[arg(long)] limit: Option<u32>, #[arg(long)] chain_id: Option<u64>, #[arg(long)] json: bool },
-    Inspect { task_id: String, #[arg(long)] json: bool },
-    Workspace { task_id: String, #[arg(long)] brief_file: Option<PathBuf>, #[arg(long)] json: bool },
-    Stage { #[arg(long)] task_id: String, #[arg(long)] file: PathBuf, #[arg(long)] name: Option<String>, #[arg(long, default_value = "application/octet-stream")] mime: String, #[arg(long, default_value = "final")] role: String, #[arg(long)] checks_json: Option<String>, #[arg(long)] json: bool },
-    Propose { #[arg(long)] kind: String, #[arg(long)] task_id: Option<String>, #[arg(long)] worker_address: Option<String>, #[arg(long)] submission_id: Option<String>, #[arg(long)] artifact_id: Option<String>, #[arg(long, default_value = "{}")] body_json: String, #[arg(long, default_value_t = 0)] escrow_micro_usd: u64, #[arg(long, default_value_t = 0)] fee_ceiling_micro_usd: u64, #[arg(long)] json: bool },
-    Retry { op_id: String, #[arg(long)] json: bool },
-    Cancel { op_id: String, #[arg(long)] json: bool },
-    ActionQueue { #[arg(long, default_value_t = 20)] limit: u32, #[arg(long)] json: bool },
-    Events { #[arg(long = "task-id")] task_ids: Vec<String>, #[arg(long)] json: bool },
-    Recommend { #[arg(long)] task_id: Option<String>, #[arg(long)] category: Option<String>, #[arg(long)] tags: Vec<String>, #[arg(long)] description: Option<String>, #[arg(long)] ram_gib: Option<u64>, #[arg(long)] json: bool },
-    Playbook { #[arg(long)] category: Option<String>, #[arg(long)] tags: Vec<String>, #[arg(long, default_value_t = 5)] limit: usize, #[arg(long)] json: bool },
-    ExportLora { output: PathBuf, #[arg(long)] json: bool },
+    Snapshot,
+    Browse { #[arg(long)] status: Option<String>, #[arg(long)] mode: Option<String>, #[arg(long)] tags: Option<String>, #[arg(long)] q: Option<String>, #[arg(long)] limit: Option<u32>, #[arg(long)] chain_id: Option<u64> },
+    Inspect { task_id: String },
+    Workspace { task_id: String, #[arg(long)] brief_file: Option<PathBuf> },
+    Stage { #[arg(long)] task_id: String, #[arg(long)] file: PathBuf, #[arg(long)] name: Option<String>, #[arg(long, default_value = "application/octet-stream")] mime: String, #[arg(long, default_value = "final")] role: String, #[arg(long)] checks_json: Option<String> },
+    Propose { #[arg(long)] kind: String, #[arg(long)] task_id: Option<String>, #[arg(long)] worker_address: Option<String>, #[arg(long)] submission_id: Option<String>, #[arg(long)] artifact_id: Option<String>, #[arg(long, default_value = "{}")] body_json: String, #[arg(long, default_value_t = 0)] escrow_micro_usd: u64, #[arg(long, default_value_t = 0)] fee_ceiling_micro_usd: u64 },
+    Retry { op_id: String },
+    Cancel { op_id: String },
+    ActionQueue { #[arg(long, default_value_t = 20)] limit: u32 },
+    Events { #[arg(long = "task-id")] task_ids: Vec<String> },
+    Recommend { #[arg(long)] task_id: Option<String>, #[arg(long)] category: Option<String>, #[arg(long)] tags: Vec<String>, #[arg(long)] description: Option<String>, #[arg(long)] ram_gib: Option<u64> },
+    Playbook { #[arg(long)] category: Option<String>, #[arg(long)] tags: Vec<String>, #[arg(long, default_value_t = 5)] limit: usize },
+    ExportLora { output: PathBuf },
     Wallet { #[command(subcommand)] action: TaskmarketWalletAction },
-    Submissions { task_id: String, #[arg(long)] manifest: Option<String>, #[arg(long)] json: bool },
-    OpStatus { op_id: String, #[arg(long)] json: bool },
-    LegalStatus { #[arg(long)] json: bool },
-    AgentConfig { #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16, #[arg(long)] json: bool },
+    Submissions { task_id: String, #[arg(long)] manifest: Option<String> },
+    OpStatus { op_id: String },
+    LegalStatus,
+    AgentConfig { #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16 },
 }
 
 #[derive(Debug, Subcommand)]
-enum TaskmarketWalletAction {
-    Status { #[arg(long)] json: bool },
-    Create { #[arg(long)] json: bool },
-}
+enum TaskmarketWalletAction { Status, Create }
 
 #[derive(Debug)]
 struct CliErr(ExitCode, String);
@@ -400,6 +397,14 @@ fn emit_json_or<T: Serialize>(json: bool, value: &T, human: impl FnOnce(&T)) -> 
 
 fn parse_uuid_arg(raw: &str, kind: &str) -> Result<uuid::Uuid, CliErr> {
     uuid::Uuid::parse_str(raw.trim()).map_err(|_| CliErr::fail(format!("Invalid {kind}UUID '{raw}'.")))
+}
+
+fn new_current_thread_rt(ctx: &str) -> Result<tokio::runtime::Runtime, CliErr> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().ctx(ctx)
+}
+
+fn block_on_current_thread<F: std::future::Future>(ctx: &str, fut: F) -> Result<F::Output, CliErr> {
+    Ok(new_current_thread_rt(ctx)?.block_on(fut))
 }
 
 fn data_dir(dir: Option<PathBuf>) -> PathBuf { dir.unwrap_or_else(storage::default_data_dir) }
@@ -447,7 +452,7 @@ fn main() -> ExitCode {
         Commands::Inbox { data_dir: d, action } => run_cli(|| run_inbox(d, action)),
         Commands::Permissions { data_dir: d, action } => run_cli(|| run_permissions(d, action)),
         Commands::Demo { action } => run_demo(action),
-        Commands::Taskmarket { data_dir: d, action } => run_cli(|| run_taskmarket(d, action)),
+        Commands::Taskmarket { data_dir: d, json: _, action } => run_cli(|| run_taskmarket(d, action)),
         Commands::Siwa { data_dir: d, action } => run_cli(|| run_siwa(d, action)),
         Commands::Record { action } => run_cli(|| run_record(action)),
     }
@@ -791,7 +796,7 @@ fn run_mcp_bridge(args: McpBridgeArgs) -> CliRes {
         .ok_or_else(|| CliErr::fail("cloak mcp-bridge: no Cloak API key found. Wire the agent with `cloak agents wire <tool>` or set CLOAK_API_KEY."))?;
     let task_id = args.task.or_else(|| std::env::var("CLOAK_TASK_ID").ok());
     let grant_id = args.grant.or_else(|| std::env::var("CLOAK_GRANT_ID").ok());
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak mcp-bridge: runtime")?;
+    let rt = new_current_thread_rt("cloak mcp-bridge: runtime")?;
     let (stdin, stdout) = (io::stdin(), io::stdout());
     pump_lines(stdin.lock(), 5 * 1024 * 1024, |line| {
         let mut out = stdout.lock();
@@ -976,8 +981,7 @@ fn run_models(action: ModelsAction) -> CliRes {
             Ok(emit_json_or(json, &status, |s| println!("Pulled {} ({} bytes).", s.spec.id, s.installed_bytes)))
         }
         ModelsAction::Ps { timeout_ms, json } => {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak models ps")?;
-            let list = rt.block_on(discover_loopback_servers(Duration::from_millis(timeout_ms.clamp(100, 5000))));
+            let list = block_on_current_thread("cloak models ps", discover_loopback_servers(Duration::from_millis(timeout_ms.clamp(100, 5000))))?;
             Ok(emit_json_or(json, &list, |l| if l.is_empty() { println!("No running local model servers."); } else { for s in l { println!("{} ({}): {}", s.kind, s.base_url, s.models.join(", ")); } }))
         }
         ModelsAction::Load { model_id, auto, models_dir, ram_gib, kv_type, parallel, json } => {
@@ -1007,8 +1011,7 @@ fn run_models(action: ModelsAction) -> CliRes {
             let cfg = CloakConfig::load_or_default(&config.unwrap_or_else(CloakConfig::default_path));
             let inst = scan_installed_models(&mdir(models_dir), None).ctx("cloak models update")?;
             let base = base_url.unwrap_or_else(|| cloak_core::DEFAULT_HUGGINGFACE_BASE_URL.into());
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak models update")?;
-            let updates = rt.block_on(check_model_updates(cfg.security_profile(), &inst, &base)).ctx("cloak models update")?;
+            let updates = block_on_current_thread("cloak models update", check_model_updates(cfg.security_profile(), &inst, &base))?.ctx("cloak models update")?;
             Ok(emit_json_or(json, &updates, |l| for u in l.iter().filter(|u| u.update_available) { println!("Update: {} ({}) {} B", u.model_id, u.file_path, u.delta_bytes); }))
         }
         ModelsAction::Inspect { path, json } => {
@@ -1056,13 +1059,12 @@ fn run_models(action: ModelsAction) -> CliRes {
         }
         ModelsAction::OpenfaceSearch { query, health, mirror, max_gb, safe_only, limit, config, json } => {
             let cfg = CloakConfig::load_or_default(&config.unwrap_or_else(CloakConfig::default_path));
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak models openface-search")?;
             let q = cloak_model_share::openface::OpenFaceBrowseQuery {
                 mirror_url: mirror, query, repo_type: Some("model".into()), health,
                 sort_by: Some("seeders_desc".into()), limit: Some(limit), offset: None,
                 max_size_bytes: max_gb.map(|g| g.saturating_mul(1_000_000_000)), safe_only,
             };
-            let res = rt.block_on(cloak_model_share::openface::fetch_openface_browse(&q, cfg.security_profile(), cfg.offline_session_enforced))
+            let res = block_on_current_thread("cloak models openface-search", cloak_model_share::openface::fetch_openface_browse(&q, cfg.security_profile(), cfg.offline_session_enforced))?
                 .ctx("cloak models openface-search")?;
             Ok(emit_json_or(json, &res, |r| {
                 println!("OpenFace mirror {} ({} on this page)", r.mirror_url, r.items.len());
@@ -1134,8 +1136,7 @@ fn run_bridge(action: BridgeAction) -> CliRes {
             Err(cloak_door::DoorFailure::invalid("cloak-sender binary not found; provide --sender-tcp or build guest/sender"))
         };
         if let Ok(client) = client_res {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak bridge quote: runtime error")?;
-            let q = rt.block_on(client.relay_quote(orig, dest, u, r, &atomic)).map_err(|e| CliErr::fail(format!("cloak bridge quote: {}", e.message)))?;
+            let q = block_on_current_thread("cloak bridge quote: runtime error", client.relay_quote(orig, dest, u, r, &atomic))?.map_err(|e| CliErr::fail(format!("cloak bridge quote: {}", e.message)))?;
             let cfg = CloakConfig::load_or_default(&CloakConfig::default_path());
             match CrossRailBridgePolicy::validate(cfg.security_profile(), &SpendPolicy::default(), orig, dest, r, &q) {
                 Ok(()) => policy_valid = Some(true),
@@ -1708,94 +1709,93 @@ fn run_demo(action: DemoAction) -> ExitCode {
 fn run_taskmarket(d: Option<PathBuf>, action: TaskmarketAction) -> CliRes {
     let dir = data_dir(d);
     let mut c = TaskmarketController::open(dir.clone()).ctx("cloak taskmarket")?;
-    let rt = || tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak taskmarket runtime");
     let emit = |v: serde_json::Value| { println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()); Ok(ExitCode::SUCCESS) };
     fn val<T: Serialize>(t: &T) -> Result<serde_json::Value, CliErr> { serde_json::to_value(t).ctx("serialize") }
     match action {
-        TaskmarketAction::Snapshot { .. } => emit(val(&c.snapshot())?),
-        TaskmarketAction::Browse { status, mode, tags, q, limit, chain_id, .. } => {
+        TaskmarketAction::Snapshot => emit(val(&c.snapshot())?),
+        TaskmarketAction::Browse { status, mode, tags, q, limit, chain_id } => {
             let f = TaskFilter { chain_id: chain_id.or(Some(c.config.chain_id)), status, mode, limit, tags, q, ..Default::default() };
             let auth = c.resolve_read_auth(None);
-            let raw = rt()?.block_on(c.build_adapter(0).ctx("browse")?.list_tasks(&f, auth.as_ref())).ctx("browse")?;
+            let raw = block_on_current_thread("cloak taskmarket runtime", c.build_adapter(0).ctx("browse")?.list_tasks(&f, auth.as_ref()))?.ctx("browse")?;
             let tasks = parse_rich_task_list(&raw, chrono::Utc::now());
             emit(json!({ "count": tasks.len(), "tasks": tasks }))
         }
-        TaskmarketAction::Inspect { task_id, .. } => {
+        TaskmarketAction::Inspect { task_id } => {
             let auth = c.resolve_read_auth(None);
-            let raw = rt()?.block_on(c.build_adapter(0).ctx("inspect")?.get_task(&task_id, auth.as_ref())).ctx("inspect")?;
+            let raw = block_on_current_thread("cloak taskmarket runtime", c.build_adapter(0).ctx("inspect")?.get_task(&task_id, auth.as_ref()))?.ctx("inspect")?;
             emit(val(&parse_rich_task_detail(&raw, chrono::Utc::now()))?)
         }
-        TaskmarketAction::Workspace { task_id, brief_file, .. } => {
+        TaskmarketAction::Workspace { task_id, brief_file } => {
             let auth = c.resolve_read_auth(None);
             let raw: serde_json::Value = match brief_file {
                 Some(p) => serde_json::from_slice(&fs::read(&p).ctx("read brief")?).ctx("parse brief")?,
-                None => rt()?.block_on(c.build_adapter(0).ctx("workspace")?.get_task(&task_id, auth.as_ref())).ctx("workspace")?,
+                None => block_on_current_thread("cloak taskmarket runtime", c.build_adapter(0).ctx("workspace")?.get_task(&task_id, auth.as_ref()))?.ctx("workspace")?,
             };
             emit(val(&c.create_isolated_workspace(&parse_rich_task_detail(&raw, chrono::Utc::now())).ctx("workspace")?)?)
         }
-        TaskmarketAction::Stage { task_id, file, name, mime, role, checks_json, .. } => {
+        TaskmarketAction::Stage { task_id, file, name, mime, role, checks_json } => {
             let fname = name.or_else(|| file.file_name().and_then(|n| n.to_str()).map(str::to_string)).unwrap_or_else(|| "artifact.bin".into());
             let checks: Vec<TaskCheckSpec> = match checks_json { Some(s) => serde_json::from_str(&s).ctx("checks-json")?, None => Vec::new() };
             emit(val(&c.stage_artifact(&task_id, &file, &fname, &mime, &role, &checks).ctx("stage")?)?)
         }
-        TaskmarketAction::Propose { kind, task_id, worker_address, submission_id, artifact_id, body_json, escrow_micro_usd, fee_ceiling_micro_usd, .. } => {
+        TaskmarketAction::Propose { kind, task_id, worker_address, submission_id, artifact_id, body_json, escrow_micro_usd, fee_ceiling_micro_usd } => {
             let k: OpKind = serde_json::from_value(json!(kind)).map_err(|_| CliErr::invalid(format!("invalid --kind '{kind}'")))?;
             let body: serde_json::Value = serde_json::from_str(&body_json).ctx("body-json")?;
             emit(val(&c.prepare_op(PrepareOpRequest { kind: k, task_id, worker_address, submission_id, artifact_id, artifact_ids: Vec::new(), body, escrow_micro_usd, fee_ceiling_micro_usd }).ctx("propose")?)?)
         }
-        TaskmarketAction::Retry { op_id, .. } => {
+        TaskmarketAction::Retry { op_id } => {
             let id = parse_uuid_arg(&op_id, "op ")?;
             let adp = c.build_adapter(c.journal.get(id).map(|o| o.approved_max_micro_usd).unwrap_or(0)).ctx("retry")?;
-            emit(val(&rt()?.block_on(c.resume_operation(id, adp.as_ref(), None)).ctx("retry")?)?)
+            emit(val(&block_on_current_thread("cloak taskmarket runtime", c.resume_operation(id, adp.as_ref(), None))?.ctx("retry")?)?)
         }
-        TaskmarketAction::Cancel { op_id, .. } => {
+        TaskmarketAction::Cancel { op_id } => {
             let id = parse_uuid_arg(&op_id, "op ")?;
             emit(val(&c.cancel_op(id).ctx("cancel")?)?)
         }
-        TaskmarketAction::ActionQueue { limit, .. } => {
+        TaskmarketAction::ActionQueue { limit } => {
             let adp = c.build_adapter(0).ctx("action-queue")?;
-            emit(rt()?.block_on(c.get_action_queue(adp.as_ref(), limit, None, None)).ctx("action-queue")?)
+            emit(block_on_current_thread("cloak taskmarket runtime", c.get_action_queue(adp.as_ref(), limit, None, None))?.ctx("action-queue")?)
         }
-        TaskmarketAction::Events { task_ids, .. } => {
+        TaskmarketAction::Events { task_ids } => {
             let adp = c.build_adapter(0).ctx("events")?;
-            let added = rt()?.block_on(c.poll_events(adp.as_ref(), &task_ids, None)).ctx("events")?;
+            let added = block_on_current_thread("cloak taskmarket runtime", c.poll_events(adp.as_ref(), &task_ids, None))?.ctx("events")?;
             emit(json!({ "added": added, "totalEvents": c.event_feed.events.len() }))
         }
-        TaskmarketAction::Recommend { task_id, category, tags, description, ram_gib, .. } => {
+        TaskmarketAction::Recommend { task_id, category, tags, description, ram_gib } => {
             let auth = c.resolve_read_auth(None);
             let raw = match task_id {
-                Some(tid) => rt()?.block_on(c.build_adapter(0).ctx("recommend")?.get_task(&tid, auth.as_ref())).ctx("recommend")?,
+                Some(tid) => block_on_current_thread("cloak taskmarket runtime", c.build_adapter(0).ctx("recommend")?.get_task(&tid, auth.as_ref()))?.ctx("recommend")?,
                 None => json!({ "id": "local-query", "category": category, "tags": parse_csv_list(&tags), "description": description.unwrap_or_default() }),
             };
             let installed: Vec<String> = scan_installed_models(&default_models_dir(&dir), None).unwrap_or_default().into_iter().filter(|m| m.installed).map(|m| m.spec.id).collect();
             emit(val(&recommend_model_for_task(&parse_rich_task_detail(&raw, chrono::Utc::now()), ram_gib.or_else(detect_system_memory_gib).unwrap_or(16), &installed))?)
         }
-        TaskmarketAction::Playbook { category, tags, limit, .. } => emit(json!({
+        TaskmarketAction::Playbook { category, tags, limit } => emit(json!({
             "playbookCount": c.playbook.len(), "leaderboard": c.model_leaderboard(),
             "matches": category.as_deref().map(|cat| c.match_playbook_examples(cat, &parse_csv_list(&tags), limit)), "entries": c.playbook
         })),
-        TaskmarketAction::ExportLora { output, .. } => emit(json!({ "outputPath": output, "exportedCount": c.export_lora_training_jsonl(&output).ctx("export-lora")? })),
+        TaskmarketAction::ExportLora { output } => emit(json!({ "outputPath": output, "exportedCount": c.export_lora_training_jsonl(&output).ctx("export-lora")? })),
         TaskmarketAction::Wallet { action } => match action {
-            TaskmarketWalletAction::Status { .. } => emit(val(&c.wallet_status())?),
-            TaskmarketWalletAction::Create { .. } => emit(val(&c.create_dedicated_wallet().ctx("wallet create")?)?),
+            TaskmarketWalletAction::Status => emit(val(&c.wallet_status())?),
+            TaskmarketWalletAction::Create => emit(val(&c.create_dedicated_wallet().ctx("wallet create")?)?),
         },
-        TaskmarketAction::Submissions { task_id, manifest, .. } => {
+        TaskmarketAction::Submissions { task_id, manifest } => {
             let out = match manifest {
-                Some(sid) => rt()?.block_on(c.inspect_submission_manifest(&task_id, &sid, None)).ctx("manifest")?,
-                None => rt()?.block_on(c.list_submissions_and_verify(&task_id, None)).ctx("submissions")?,
+                Some(sid) => block_on_current_thread("cloak taskmarket runtime", c.inspect_submission_manifest(&task_id, &sid, None))?.ctx("manifest")?,
+                None => block_on_current_thread("cloak taskmarket runtime", c.list_submissions_and_verify(&task_id, None))?.ctx("submissions")?,
             };
             emit(out)
         }
-        TaskmarketAction::OpStatus { op_id, .. } => {
+        TaskmarketAction::OpStatus { op_id } => {
             let id = parse_uuid_arg(&op_id, "op ")?;
             let op = c.journal.get(id).cloned().ok_or_else(|| CliErr::fail(format!("Operation {id} not found")))?;
             emit(val(&op)?)
         }
-        TaskmarketAction::LegalStatus { .. } => {
+        TaskmarketAction::LegalStatus => {
             let adp = c.build_adapter(0).ctx("legal-status")?;
-            emit(val(&rt()?.block_on(c.get_legal_status(adp.as_ref())).ctx("legal-status")?)?)
+            emit(val(&block_on_current_thread("cloak taskmarket runtime", c.get_legal_status(adp.as_ref()))?.ctx("legal-status")?)?)
         }
-        TaskmarketAction::AgentConfig { port, .. } => emit(cloak_core::taskmarket_agent_config_snippet(port)),
+        TaskmarketAction::AgentConfig { port } => emit(cloak_core::taskmarket_agent_config_snippet(port)),
     }
 }
 
@@ -1888,7 +1888,6 @@ fn parse_grant_caller(caller_app: Option<String>) -> Result<GrantCaller, CliErr>
 
 fn run_siwa(dir: Option<PathBuf>, action: SiwaAction) -> CliRes {
     let base = data_dir(dir);
-    let rt = || tokio::runtime::Builder::new_current_thread().enable_all().build().ctx("cloak siwa runtime");
     let mgr_for = |broker_url: String, regents_url: String| {
         SiwaIdentityManager::open(
             &base,
@@ -1909,35 +1908,28 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction) -> CliRes {
         SiwaAction::List { json } => {
             let list = default_mgr().list_identities().ctx("cloak siwa list")?;
             Ok(emit_json_or(json, &list, |items| {
-                if items.is_empty() {
-                    println!("No Cloak SIWA agent identities created yet.");
-                }
+                if items.is_empty() { println!("No Cloak SIWA agent identities created yet."); }
                 for a in items {
                     println!("{}  {}  [{:?}]  {}", a.agent_id, a.subject, a.status, a.name);
                     println!("  Custody: {}", a.custody_label);
                 }
             }))
         }
-        SiwaAction::Pause { agent_id, json } => {
-            let id = parse_uuid_arg(&agent_id, "agent ")?;
-            let rec = default_mgr().pause_identity(id).ctx("cloak siwa pause")?;
-            Ok(emit_json_or(json, &rec, |r| println!("Paused local SIWA signing for {} ({})", r.name, r.agent_id)))
-        }
-        SiwaAction::Resume { agent_id, json } => {
-            let id = parse_uuid_arg(&agent_id, "agent ")?;
-            let rec = default_mgr().resume_identity(id).ctx("cloak siwa resume")?;
-            Ok(emit_json_or(json, &rec, |r| println!("Resumed local SIWA signing for {} ({})", r.name, r.agent_id)))
-        }
-        SiwaAction::Revoke { agent_id, json } => {
-            let id = parse_uuid_arg(&agent_id, "agent ")?;
-            let rec = default_mgr().revoke_identity(id).ctx("cloak siwa revoke")?;
-            Ok(emit_json_or(json, &rec, |r| println!("Revoked SIWA identity {} ({}) and erased local key", r.name, r.agent_id)))
+        SiwaAction::Pause { ref agent_id, json } | SiwaAction::Resume { ref agent_id, json } | SiwaAction::Revoke { ref agent_id, json } => {
+            let id = parse_uuid_arg(agent_id, "agent ")?;
+            let (rec, msg) = match action {
+                SiwaAction::Pause { .. } => { let r = default_mgr().pause_identity(id).ctx("cloak siwa pause")?; (r, "Paused local SIWA signing for") }
+                SiwaAction::Resume { .. } => { let r = default_mgr().resume_identity(id).ctx("cloak siwa resume")?; (r, "Resumed local SIWA signing for") }
+                _ => { let r = default_mgr().revoke_identity(id).ctx("cloak siwa revoke")?; (r, "Revoked SIWA identity") }
+            };
+            let suffix = if msg.starts_with("Revoked") { " and erased local key" } else { "" };
+            Ok(emit_json_or(json, &rec, |r| println!("{msg} {} ({}){suffix}", r.name, r.agent_id)))
         }
         SiwaAction::Pair { agent_id, code, profile, broker_url, regents_url, json } => {
             let id = parse_uuid_arg(&agent_id, "agent ")?;
             let prof = parse_profile(&profile).ok_or_else(|| CliErr::fail(format!("Invalid --profile '{profile}'")))?;
             let mgr = mgr_for(broker_url, regents_url);
-            let rec = rt()?.block_on(mgr.pair_with_regents(id, &code, prof)).ctx("cloak siwa pair")?;
+            let rec = block_on_current_thread("cloak siwa runtime", mgr.pair_with_regents(id, &code, prof))?.ctx("cloak siwa pair")?;
             Ok(emit_json_or(json, &rec, |r| println!("Paired {} ({}) with Regents account", r.name, r.subject)))
         }
         SiwaAction::Grant { agent_id, actions, caller_app, max_calls, ttl_minutes, task, origin, json } => {
@@ -1968,8 +1960,7 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction) -> CliRes {
                 None => None,
             };
             let mgr = mgr_for(broker_url, regents_url);
-            let res = rt()?
-                .block_on(mgr.execute_typed_action(aid, gid, caller, act, body.as_ref(), prof))
+            let res = block_on_current_thread("cloak siwa runtime", mgr.execute_typed_action(aid, gid, caller, act, body.as_ref(), prof))?
                 .ctx("cloak siwa exec")?;
             Ok(emit_json_or(json, &res, |r| {
                 println!("Executed {} ({} {}) -> HTTP {} (remaining calls: {})", r.action.as_str(), r.method, r.url, r.http_status, r.remaining_calls);

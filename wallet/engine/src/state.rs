@@ -192,6 +192,51 @@ pub(crate) mod csw2 {
             .unwrap_or(false);
         (magic_ok && perms_ok && dir_ok, perms, opaque_ok)
     }
+
+    /// Reusable owner-only encrypted CSW2 vault file handle shared by Privacy Pools & PQ stores.
+    pub struct SealedVaultFile {
+        path: PathBuf,
+        aad: Vec<u8>,
+        enc_key: Zeroizing<[u8; 32]>,
+        mac_key: Zeroizing<[u8; 32]>,
+        place: &'static str,
+    }
+
+    impl SealedVaultFile {
+        #[allow(clippy::too_many_arguments)]
+        pub fn open(
+            directory: &Path,
+            chain_id: u64,
+            vault_secret_key: &[u8; 32],
+            enc_domain: &[u8],
+            mac_domain: &[u8],
+            file_tag_domain: &[u8],
+            file_prefix: &str,
+            aad_prefix: &str,
+            place: &'static str,
+        ) -> Result<Self, Failure> {
+            prepare_owner_dir(directory, place)?;
+            let enc_key = derive_hmac_domain_key(vault_secret_key, enc_domain);
+            let mac_key = derive_hmac_domain_key(vault_secret_key, mac_domain);
+            let tag = hmac_tag(&mac_key, file_tag_domain, &chain_id.to_be_bytes());
+            Ok(Self {
+                path: directory.join(format!("{file_prefix}{tag}.state2")),
+                aad: format!("{aad_prefix}:{chain_id}:{tag}").into_bytes(),
+                enc_key,
+                mac_key,
+                place,
+            })
+        }
+
+        pub fn path(&self) -> &Path { &self.path }
+        pub fn tag(&self, domain: &[u8], payload: &[u8]) -> String { hmac_tag(&self.mac_key, domain, payload) }
+        pub fn encrypt<T: Serialize>(&self, value: &T) -> Result<Vec<u8>, Failure> { encrypt(&self.enc_key, &self.aad, value, self.place) }
+        pub fn decrypt<T: for<'de> Deserialize<'de>>(&self, sealed: &[u8]) -> Result<T, Failure> { decrypt(&self.enc_key, &self.aad, sealed, self.place) }
+        pub fn write_raw(&self, sealed: &[u8]) -> Result<(), Failure> { write_atomic(&self.path, sealed, self.place) }
+        pub fn save<T: Serialize>(&self, value: &T) -> Result<(), Failure> { self.write_raw(&self.encrypt(value)?) }
+        pub fn load<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>, Failure> { load_optional(&self.path, &self.enc_key, &self.aad, self.place) }
+        pub fn audit(&self, required_prefix: Option<&str>) -> (bool, String, bool) { audit_file(&self.path, required_prefix) }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -418,17 +463,8 @@ fn opaque_tag(mac_key: &[u8; 32], chain_id: u64, instance: &str) -> String {
 
 /// Creates the folder and enforces strict `0o700` owner-only permissions on Unix.
 pub fn prepare_folder(folder: &Path) -> Result<(), Failure> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder
-        .create(folder)
-        .map_err(|_| Failure::new(Code::Internal, "The wallet folder could not be created.", "state folder"))?;
-    #[cfg(unix)]
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
-        .map_err(|_| Failure::new(Code::Internal, "The wallet folder permissions could not be secured.", "state chmod"))?;
-    Ok(())
+    csw2::prepare_owner_dir(folder, "state folder")
+        .map_err(|_| Failure::new(Code::Internal, "The wallet folder could not be created.", "state folder"))
 }
 
 /// Removes state files left by earlier test-chain instances.

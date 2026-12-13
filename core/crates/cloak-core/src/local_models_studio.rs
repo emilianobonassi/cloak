@@ -511,10 +511,8 @@ pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, 
         Ok(m) => { let v = classify_gguf_compatibility(&m); (Some(m), v) } Err(v) => (None, v), };
     let default_ctx = gguf_meta.as_ref().and_then(|m| m.context_length).unwrap_or(8_192).clamp(2_048, 32_768);
     let backend = format!("{:?}", detect_gpu_backend()).to_ascii_lowercase(); let resource_estimate = estimate_gguf_memory_range(
-        &selected.files, gguf_meta.as_ref(), default_ctx, "q8_0", &backend, 1, config.host_ram_bytes, config.host_free_disk_bytes,); let mut id_hasher = Sha256::new();
-    id_hasher.update(format!("{repo_id}@{commit_sha}/{}", selected.filename).as_bytes()); let short_id = hex::encode(id_hasher.finalize())[..12].to_string();
-    let slug: String = repo_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    let artifact_id = format!("hf-{}-{}", slug.trim_matches('-').chars().take(28).collect::<String>(), short_id);
+        &selected.files, gguf_meta.as_ref(), default_ctx, "q8_0", &backend, 1, config.host_ram_bytes, config.host_free_disk_bytes,);
+    let artifact_id = make_hf_artifact_id("hf", &repo_id, &format!("{repo_id}@{commit_sha}/{}", selected.filename));
     let display_name = gguf_meta.as_ref().and_then(|m| m.name.clone()).filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{} ({})", repo_id.split('/').next_back().unwrap_or(&repo_id), selected.quant_label)); let artifact = ModelArtifact { artifact_id, display_name,
         format: ArtifactFormat::Gguf, provenance: ArtifactProvenance::HuggingFace { repo_id: repo_id.clone(), revision: commit_sha.clone(), gated, browser_url: browser_url.clone(),
@@ -526,18 +524,52 @@ pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, 
         inspect_stats: Some(stats), compatibility, privacy_notice: HF_PRIVACY_NOTICE.into(), }) }
 #[derive(Debug, Deserialize)] struct HfApiSearchRow { id: String, #[serde(default)] author: Option<String>, #[serde(default)] downloads: u64, #[serde(default)] likes: u64,
     #[serde(default)] gated: serde_json::Value, #[serde(default, rename = "lastModified")] last_modified: Option<String>, #[serde(default)] tags: Vec<String>, }
-pub async fn search_hf_gguf_repos(query: &str, limit: usize, config: &HfInspectConfig,) -> Result<HfSearchResponse, StudioError> {
-    check_provisioning_allowed(config.security_profile, config.offline_session_enforced, "Hugging Face model search").map_err(StudioError::PolicyBlocked)?;
-    let trimmed = query.trim(); if trimmed.is_empty() { return Ok(HfSearchResponse { query: String::new(), hits: Vec::new(), privacy_notice: HF_PRIVACY_NOTICE.into() }); }
-    let capped = limit.clamp(1, 20); let client = build_hf_client()?; let url = format!("{}/api/models", config.base_url.trim_end_matches('/')); let resp = client.get(&url)
-        .query(&[("search", trimmed), ("filter", "gguf"), ("sort", "downloads"), ("direction", "-1"), ("limit", &capped.to_string())]).header(ACCEPT, "application/json")
-        .send().await.map_err(|e| StudioError::Network(e.to_string()))?; if !resp.status().is_success() {
-        return Err(StudioError::Network(format!("Hugging Face search returned HTTP {}", resp.status().as_u16()))); }
-    let rows: Vec<HfApiSearchRow> = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?; let hits = rows.into_iter().map(|r| { let gated = match &r.gated {
-            serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false, };
-        let author = r.author.unwrap_or_else(|| r.id.split('/').next().unwrap_or("").to_string()); let browser_url = format!("https://huggingface.co/{}", r.id);
+fn make_hf_artifact_id(prefix: &str, repo_id: &str, hash_input: &str) -> String {
+    let short_id = &hex::encode(Sha256::digest(hash_input.as_bytes()))[..12];
+    let slug: String = repo_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    format!("{prefix}-{}-{short_id}", slug.trim_matches('-').chars().take(28).collect::<String>())
+}
+fn smoke_check_item(id: &str, title: &str, outcome: CheckOutcome, duration_ms: u64, detail: impl Into<String>, capability_tag: Option<&str>) -> EvaluationCheckResult {
+    EvaluationCheckResult { id: id.into(), title: title.into(), outcome, duration_ms, detail: detail.into(), capability_tag: capability_tag.map(str::to_string) }
+}
+async fn search_hf_repos(query: &str, limit: usize, config: &HfInspectConfig, filter: &str, action_label: &str, err_label: &str) -> Result<HfSearchResponse, StudioError> {
+    check_provisioning_allowed(config.security_profile, config.offline_session_enforced, action_label).map_err(StudioError::PolicyBlocked)?;
+    let trimmed = query.trim();
+    if trimmed.is_empty() { return Ok(HfSearchResponse { query: String::new(), hits: Vec::new(), privacy_notice: HF_PRIVACY_NOTICE.into() }); }
+    let capped = limit.clamp(1, 20);
+    let client = build_hf_client()?;
+    let url = format!("{}/api/models", config.base_url.trim_end_matches('/'));
+    let resp = client.get(&url)
+        .query(&[("search", trimmed), ("filter", filter), ("sort", "downloads"), ("direction", "-1"), ("limit", &capped.to_string())])
+        .header(ACCEPT, "application/json").send().await.map_err(|e| StudioError::Network(e.to_string()))?;
+    if !resp.status().is_success() { return Err(StudioError::Network(format!("{err_label} returned HTTP {}", resp.status().as_u16()))); }
+    let rows: Vec<HfApiSearchRow> = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?;
+    let hits = rows.into_iter().map(|r| {
+        let gated = match &r.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
+        let author = r.author.unwrap_or_else(|| r.id.split('/').next().unwrap_or("").to_string());
+        let browser_url = format!("https://huggingface.co/{}", r.id);
         HfSearchHit { repo_id: r.id, author, downloads: r.downloads, likes: r.likes, gated, last_modified: r.last_modified, tags: r.tags.into_iter().take(6).collect(), browser_url }
-    }).collect(); Ok(HfSearchResponse { query: trimmed.to_string(), hits, privacy_notice: HF_PRIVACY_NOTICE.into() }) }
+    }).collect();
+    Ok(HfSearchResponse { query: trimmed.to_string(), hits, privacy_notice: HF_PRIVACY_NOTICE.into() })
+}
+fn finalize_mlx_inspection(
+    meta: &mut MlxSnapshotMetadata, present_names: &BTreeSet<String>, shard_count: u32,
+    index_bytes: Option<&[u8]>, files: &[ArtifactFileEntry], is_apple_silicon: bool,
+    host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,
+) -> (Vec<String>, CompatibilityVerdict, EstimatedMemoryRange) {
+    meta.shard_count = shard_count;
+    meta.has_tokenizer = present_names.contains("tokenizer.json") || present_names.contains("tokenizer_config.json");
+    meta.has_chat_template = present_names.contains("chat_template.jinja") || present_names.contains("chat_template.json") || present_names.contains("tokenizer_config.json");
+    meta.has_vision_processor = present_names.contains("preprocessor_config.json") || present_names.contains("processor_config.json");
+    let missing_shards: Vec<String> = index_bytes.map(|b| parse_safetensors_index_shards(b).into_iter().filter(|s| !present_names.contains(s)).collect()).unwrap_or_default();
+    let compatibility = classify_mlx_compatibility(meta, is_apple_silicon, &missing_shards);
+    let ctx = meta.max_position_embeddings.unwrap_or(8_192).clamp(2_048, 32_768);
+    let resource_estimate = estimate_mlx_memory_range(files, Some(meta), ctx, 1, host_ram_bytes, host_free_disk_bytes);
+    (missing_shards, compatibility, resource_estimate)
+}
+pub async fn search_hf_gguf_repos(query: &str, limit: usize, config: &HfInspectConfig,) -> Result<HfSearchResponse, StudioError> {
+    search_hf_repos(query, limit, config, "gguf", "Hugging Face model search", "Hugging Face search").await
+}
 // ---- Short Loopback Smoke Check (Per-Check Evidence; Timeout is Never a Pass) ----
 #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct SmokeCheckRequest { pub base_url: String, pub model_id: String,
     pub artifact_id: String, pub profile: ExecutionProfile, pub hardware_summary: String, #[serde(default)] pub cold_load: bool, #[serde(default)] pub timeout_secs: Option<u64>,
@@ -550,50 +582,51 @@ pub async fn run_loopback_smoke_check(req: SmokeCheckRequest) -> Result<Evaluati
     let client = reqwest::Client::builder().timeout(timeout).no_proxy().build().map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
     let mut checks = Vec::new(); let mut load_ms = None; let mut ttft_ms = None; let mut tok_per_sec = None;
     // 1. Endpoint availability (/v1/models)
-    let t0 = Instant::now(); let models_res = client.get(format!("{base}/v1/models")).send().await; let m_ms = t0.elapsed().as_millis() as u64; let endpoint_ok = match models_res {
-        Ok(r) if r.status().is_success() => { load_ms = Some(m_ms); checks.push(EvaluationCheckResult { id: "endpoint_ready".into(), title: "Local endpoint responds".into(),
-                outcome: CheckOutcome::Passed, duration_ms: m_ms, detail: format!("GET /v1/models returned 200 in {m_ms} ms."), capability_tag: None, }); true } Ok(r) => {
-            checks.push(EvaluationCheckResult { id: "endpoint_ready".into(), title: "Local endpoint responds".into(), outcome: CheckOutcome::Failed, duration_ms: m_ms,
-                detail: format!("GET /v1/models returned HTTP {}.", r.status().as_u16()), capability_tag: None, }); false } Err(e) => {
-            let outcome = if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }; checks.push(EvaluationCheckResult {
-                id: "endpoint_ready".into(), title: "Local endpoint responds".into(), outcome, duration_ms: m_ms,
-                detail: format!("Could not reach loopback endpoint: {e}"), capability_tag: None, }); false } };
+    let t0 = Instant::now(); let models_res = client.get(format!("{base}/v1/models")).send().await; let m_ms = t0.elapsed().as_millis() as u64;
+    let endpoint_ok = match models_res {
+        Ok(r) if r.status().is_success() => { load_ms = Some(m_ms); checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Passed, m_ms, format!("GET /v1/models returned 200 in {m_ms} ms."), None)); true }
+        Ok(r) => { checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", CheckOutcome::Failed, m_ms, format!("GET /v1/models returned HTTP {}.", r.status().as_u16()), None)); false }
+        Err(e) => { checks.push(smoke_check_item("endpoint_ready", "Local endpoint responds", if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }, m_ms, format!("Could not reach loopback endpoint: {e}"), None)); false }
+    };
     // 2. Short completion smoke test
-    if !endpoint_ok { checks.push(EvaluationCheckResult { id: "basic_response".into(), title: "Short text response".into(),
-            outcome: CheckOutcome::Skipped, duration_ms: 0, detail: "Skipped because endpoint was unavailable.".into(), capability_tag: None, }); } else { let t1 = Instant::now();
+    if !endpoint_ok { checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Skipped, 0, "Skipped because endpoint was unavailable.", None)); } else {
+        let t1 = Instant::now();
         let body = serde_json::json!({ "model": req.model_id, "messages": [{"role": "user", "content": "Reply with the single word: OK"}], "max_tokens": 24, "temperature": 0.0 });
-        let chat_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await; let dur_ms = t1.elapsed().as_millis() as u64; match chat_res {
-            Ok(r) if r.status().is_success() => { let parsed = r.json::<serde_json::Value>().await.ok(); let text = parsed.as_ref()
-                    .and_then(|v| v.pointer("/choices/0/message/content")).and_then(|v| v.as_str()).unwrap_or("").trim(); let completion_tokens = parsed.as_ref()
-                    .and_then(|v| v.pointer("/usage/completion_tokens")).and_then(|v| v.as_u64()); if !text.is_empty() { ttft_ms = Some(dur_ms);
-                    if let Some(toks) = completion_tokens && dur_ms > 0 { tok_per_sec = Some((toks as f64) / (dur_ms as f64 / 1000.0)); } checks.push(EvaluationCheckResult {
-                        id: "basic_response".into(), title: "Short text response".into(), outcome: CheckOutcome::Passed, duration_ms: dur_ms,
-                        detail: format!("Received non-empty reply in {dur_ms} ms under this execution profile."), capability_tag: Some("text".into()), }); } else {
-                    checks.push(EvaluationCheckResult { id: "basic_response".into(), title: "Short text response".into(), outcome: CheckOutcome::Failed, duration_ms: dur_ms,
-                        detail: "Model returned an empty response.".into(), capability_tag: None, }); } } Ok(r) => checks.push(EvaluationCheckResult {
-                id: "basic_response".into(), title: "Short text response".into(), outcome: CheckOutcome::Failed, duration_ms: dur_ms,
-                detail: format!("POST /v1/chat/completions returned HTTP {}.", r.status().as_u16()), capability_tag: None, }), Err(e) => checks.push(EvaluationCheckResult {
-                id: "basic_response".into(), title: "Short text response".into(), outcome: if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed },
-                duration_ms: dur_ms, detail: if e.is_timeout() { format!("Timed out after {}s (never counted as pass).", timeout.as_secs()) } else { e.to_string() },
-                capability_tag: None, }), } }
+        let chat_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await; let dur_ms = t1.elapsed().as_millis() as u64;
+        match chat_res {
+            Ok(r) if r.status().is_success() => {
+                let parsed = r.json::<serde_json::Value>().await.ok();
+                let text = parsed.as_ref().and_then(|v| v.pointer("/choices/0/message/content")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                let completion_tokens = parsed.as_ref().and_then(|v| v.pointer("/usage/completion_tokens")).and_then(|v| v.as_u64());
+                if !text.is_empty() {
+                    ttft_ms = Some(dur_ms);
+                    if let Some(toks) = completion_tokens && dur_ms > 0 { tok_per_sec = Some((toks as f64) / (dur_ms as f64 / 1000.0)); }
+                    checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Passed, dur_ms, format!("Received non-empty reply in {dur_ms} ms under this execution profile."), Some("text")));
+                } else {
+                    checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Failed, dur_ms, "Model returned an empty response.", None));
+                }
+            }
+            Ok(r) => checks.push(smoke_check_item("basic_response", "Short text response", CheckOutcome::Failed, dur_ms, format!("POST /v1/chat/completions returned HTTP {}.", r.status().as_u16()), None)),
+            Err(e) => checks.push(smoke_check_item("basic_response", "Short text response", if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }, dur_ms, if e.is_timeout() { format!("Timed out after {}s (never counted as pass).", timeout.as_secs()) } else { e.to_string() }, None)),
+        }
+    }
     // 3. Optional short strict JSON fixture (only grants `json_schema` on actual parse pass)
-    if req.run_json_fixture { if !endpoint_ok { checks.push(EvaluationCheckResult { id: "json_fixture".into(), title: "Strict JSON fixture".into(),
-                outcome: CheckOutcome::Skipped, duration_ms: 0, detail: "Skipped because endpoint was unavailable.".into(), capability_tag: None, }); } else {
+    if req.run_json_fixture {
+        if !endpoint_ok { checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", CheckOutcome::Skipped, 0, "Skipped because endpoint was unavailable.", None)); } else {
             let t2 = Instant::now(); let body = serde_json::json!({ "model": req.model_id, "messages": [{"role": "user", "content": "Return only valid JSON: {\"status\":\"ok\"}"}],
                 "response_format": {"type": "json_object"}, "max_tokens": 32, "temperature": 0.0 });
-            let json_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await; let dur_ms = t2.elapsed().as_millis() as u64; match json_res {
-                Ok(r) if r.status().is_success() => { let content = r.json::<serde_json::Value>().await.ok()
-                        .and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string)).unwrap_or_default();
-                    let valid_obj = serde_json::from_str::<serde_json::Value>(content.trim()).ok()
-                        .is_some_and(|v| v.as_object().is_some_and(|o| o.get("status").and_then(|s| s.as_str()) == Some("ok"))); checks.push(EvaluationCheckResult {
-                        id: "json_fixture".into(), title: "Strict JSON fixture".into(), outcome: if valid_obj { CheckOutcome::Passed } else { CheckOutcome::Failed },
-                        duration_ms: dur_ms,
-                        detail: if valid_obj { "Returned valid JSON matching fixture schema.".into() } else { "Output did not match required JSON fixture.".into() },
-                        capability_tag: valid_obj.then(|| "json_schema".into()), }); } Ok(r) => checks.push(EvaluationCheckResult {
-                    id: "json_fixture".into(), title: "Strict JSON fixture".into(), outcome: CheckOutcome::Failed, duration_ms: dur_ms,
-                    detail: format!("JSON fixture returned HTTP {}.", r.status().as_u16()), capability_tag: None, }), Err(e) => checks.push(EvaluationCheckResult {
-                    id: "json_fixture".into(), title: "Strict JSON fixture".into(), outcome: if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed },
-                    duration_ms: dur_ms, detail: if e.is_timeout() { "JSON fixture timed out (inconclusive).".into() } else { e.to_string() }, capability_tag: None, }), } } }
+            let json_res = client.post(format!("{base}/v1/chat/completions")).json(&body).send().await; let dur_ms = t2.elapsed().as_millis() as u64;
+            match json_res {
+                Ok(r) if r.status().is_success() => {
+                    let content = r.json::<serde_json::Value>().await.ok().and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string)).unwrap_or_default();
+                    let valid_obj = serde_json::from_str::<serde_json::Value>(content.trim()).ok().is_some_and(|v| v.as_object().is_some_and(|o| o.get("status").and_then(|s| s.as_str()) == Some("ok")));
+                    checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", if valid_obj { CheckOutcome::Passed } else { CheckOutcome::Failed }, dur_ms, if valid_obj { "Returned valid JSON matching fixture schema." } else { "Output did not match required JSON fixture." }, valid_obj.then_some("json_schema")));
+                }
+                Ok(r) => checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", CheckOutcome::Failed, dur_ms, format!("JSON fixture returned HTTP {}.", r.status().as_u16()), None)),
+                Err(e) => checks.push(smoke_check_item("json_fixture", "Strict JSON fixture", if e.is_timeout() { CheckOutcome::Inconclusive } else { CheckOutcome::Failed }, dur_ms, if e.is_timeout() { "JSON fixture timed out (inconclusive).".into() } else { e.to_string() }, None)),
+            }
+        }
+    }
     let fp = req.profile.compute_fingerprint(); Ok(EvaluationRun { run_id: Uuid::new_v4().to_string(), artifact_id: req.artifact_id, profile_id: req.profile.profile_id,
         profile_fingerprint: fp, suite_version: "smoke-v1".into(), hardware_summary: req.hardware_summary, cold_load: req.cold_load, recorded_at: Utc::now(), load_ms, ttft_ms,
         tok_per_sec, checks, }) }
@@ -652,13 +685,8 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
             if role == "weights" { shard_count += 1; } let sz = Some(sym.len());
             let sha = if name == "config.json" { Some(cfg_sha.clone()) } else { None };
             files.push(ArtifactFileEntry { path: name, size_bytes: sz, sha256: sha, role: role.into() }); } } files.sort_by(|a, b| a.path.cmp(&b.path));
-    meta.shard_count = shard_count; meta.has_tokenizer = present_names.contains("tokenizer.json") || present_names.contains("tokenizer_config.json");
-    meta.has_chat_template = present_names.contains("chat_template.jinja") || present_names.contains("chat_template.json") || present_names.contains("tokenizer_config.json");
-    meta.has_vision_processor = present_names.contains("preprocessor_config.json") || present_names.contains("processor_config.json"); let mut missing_shards = Vec::new();
-    let index_path = dir.join("model.safetensors.index.json"); if index_path.is_file() && let Ok(idx_bytes) = fs::read(&index_path) && idx_bytes.len() <= MAX_MLX_INDEX_BYTES {
-        for req_shard in parse_safetensors_index_shards(&idx_bytes) { if !present_names.contains(&req_shard) { missing_shards.push(req_shard); } } }
-    let compatibility = classify_mlx_compatibility(&meta, is_apple_silicon, &missing_shards); let ctx = meta.max_position_embeddings.unwrap_or(8_192).clamp(2_048, 32_768);
-    let resource_estimate = estimate_mlx_memory_range(&files, Some(&meta), ctx, 1, host_ram_bytes, host_free_disk_bytes);
+    let idx_bytes = dir.join("model.safetensors.index.json").is_file().then(|| fs::read(dir.join("model.safetensors.index.json")).ok()).flatten().filter(|b| b.len() <= MAX_MLX_INDEX_BYTES);
+    let (missing_shards, compatibility, resource_estimate) = finalize_mlx_inspection(&mut meta, &present_names, shard_count, idx_bytes.as_deref(), &files, is_apple_silicon, host_ram_bytes, host_free_disk_bytes);
     let folder_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("mlx-snapshot").to_string(); let mut id_h = Sha256::new();
     id_h.update(format!("{}|{}|{}", dir.display(), cfg_sha, shard_count).as_bytes()); let artifact_id = format!("local-mlx-{}", &hex::encode(id_h.finalize())[..16]);
     // Local MLX inspection hashes config.json only; do NOT claim files_verified until every shard is hashed.
@@ -703,18 +731,12 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
             compatibility: CompatibilityVerdict::Unsupported { reason }, privacy_notice: HF_PRIVACY_NOTICE.into(), }); }
     let cfg_url = format!("{base}/{repo_id}/resolve/{commit_sha}/config.json");
     let cfg_bytes = fetch_bounded_small_file(&client, &cfg_url, config.bearer_token.as_deref(), MAX_MLX_CONFIG_BYTES).await?; let mut meta = parse_mlx_config_json(&cfg_bytes)?;
-    meta.shard_count = shard_count; meta.has_tokenizer = present_names.contains("tokenizer.json") || present_names.contains("tokenizer_config.json");
-    meta.has_chat_template = present_names.contains("chat_template.jinja") || present_names.contains("chat_template.json") || present_names.contains("tokenizer_config.json");
-    meta.has_vision_processor = present_names.contains("preprocessor_config.json") || present_names.contains("processor_config.json"); let mut missing_indexed_shards = Vec::new();
-    if present_names.contains("model.safetensors.index.json") { let idx_url = format!("{base}/{repo_id}/resolve/{commit_sha}/model.safetensors.index.json");
-        if let Ok(idx_bytes) = fetch_bounded_small_file(&client, &idx_url, config.bearer_token.as_deref(), MAX_MLX_INDEX_BYTES).await {
-            for shard in parse_safetensors_index_shards(&idx_bytes) { if !present_names.contains(&shard) { missing_indexed_shards.push(shard); } } } }
-    let compatibility = classify_mlx_compatibility(&meta, config.is_apple_silicon, &missing_indexed_shards);
-    let ctx = meta.max_position_embeddings.unwrap_or(8_192).clamp(2_048, 32_768);
-    let resource_estimate = estimate_mlx_memory_range(&files, Some(&meta), ctx, 1, config.host_ram_bytes, config.host_free_disk_bytes); let mut id_h = Sha256::new();
-    id_h.update(format!("mlx:{repo_id}@{commit_sha}").as_bytes()); let short_id = hex::encode(id_h.finalize())[..12].to_string();
-    let slug: String = repo_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    let artifact_id = format!("mlx-{}-{}", slug.trim_matches('-').chars().take(28).collect::<String>(), short_id);
+    let idx_bytes = if present_names.contains("model.safetensors.index.json") {
+        let idx_url = format!("{base}/{repo_id}/resolve/{commit_sha}/model.safetensors.index.json");
+        fetch_bounded_small_file(&client, &idx_url, config.bearer_token.as_deref(), MAX_MLX_INDEX_BYTES).await.ok()
+    } else { None };
+    let (missing_indexed_shards, compatibility, resource_estimate) = finalize_mlx_inspection(&mut meta, &present_names, shard_count, idx_bytes.as_deref(), &files, config.is_apple_silicon, config.host_ram_bytes, config.host_free_disk_bytes);
+    let artifact_id = make_hf_artifact_id("mlx", &repo_id, &format!("mlx:{repo_id}@{commit_sha}"));
     let quant_note = meta.quantization_bits.map(|b| format!(" ({b}-bit MLX)")).unwrap_or_else(|| " (MLX)".into());
     let display_name = format!("{}{}", repo_id.split('/').next_back().unwrap_or(&repo_id), quant_note); let artifact = ModelArtifact {
         artifact_id, display_name, format: ArtifactFormat::MlxSnapshot,
@@ -726,17 +748,8 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
         repo_id, commit_sha, browser_url, gated, gated_notice: gated.then(|| HF_GATED_NOTICE.into()), license,
         mlx_metadata: Some(meta), artifact: Some(artifact), download_specs, missing_indexed_shards, compatibility, privacy_notice: HF_PRIVACY_NOTICE.into(), }) }
 pub async fn search_hf_mlx_repos(query: &str, limit: usize, config: &HfInspectConfig,) -> Result<HfSearchResponse, StudioError> {
-    check_provisioning_allowed(config.security_profile, config.offline_session_enforced, "Hugging Face MLX model search").map_err(StudioError::PolicyBlocked)?;
-    let trimmed = query.trim(); if trimmed.is_empty() { return Ok(HfSearchResponse { query: String::new(), hits: Vec::new(), privacy_notice: HF_PRIVACY_NOTICE.into() }); }
-    let capped = limit.clamp(1, 20); let client = build_hf_client()?; let url = format!("{}/api/models", config.base_url.trim_end_matches('/')); let resp = client.get(&url)
-        .query(&[("search", trimmed), ("filter", "mlx"), ("sort", "downloads"), ("direction", "-1"), ("limit", &capped.to_string())]).header(ACCEPT, "application/json")
-        .send().await.map_err(|e| StudioError::Network(e.to_string()))?; if !resp.status().is_success() {
-        return Err(StudioError::Network(format!("Hugging Face MLX search returned HTTP {}", resp.status().as_u16()))); }
-    let rows: Vec<HfApiSearchRow> = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?; let hits = rows.into_iter().map(|r| { let gated = match &r.gated {
-            serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false, };
-        let author = r.author.unwrap_or_else(|| r.id.split('/').next().unwrap_or("").to_string()); let browser_url = format!("https://huggingface.co/{}", r.id);
-        HfSearchHit { repo_id: r.id, author, downloads: r.downloads, likes: r.likes, gated, last_modified: r.last_modified, tags: r.tags.into_iter().take(6).collect(), browser_url }
-    }).collect(); Ok(HfSearchResponse { query: trimmed.to_string(), hits, privacy_notice: HF_PRIVACY_NOTICE.into() }) }
+    search_hf_repos(query, limit, config, "mlx", "Hugging Face MLX model search", "Hugging Face MLX search").await
+}
 #[cfg(test)]
 mod tests { use super::*; use axum::{Router, http::{HeaderMap, StatusCode, Uri}, routing::{get, post}};
     fn ps(b: &mut Vec<u8>, s: &str) { b.extend_from_slice(&(s.len() as u64).to_le_bytes()); b.extend_from_slice(s.as_bytes()); }

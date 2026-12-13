@@ -105,7 +105,7 @@ struct VeniceAccountCreditSection: View {
                 }
                 if !compact, let limits = account?.rateLimits, !limits.isEmpty {
                     let sortedLimits = limits.sorted { $0.model < $1.model }
-                    let shown = Array(sortedLimits.prefix(rateLimitsLimit)), rem = sortedLimits.count - shown.count
+                    let shown = Array(sortedLimits.prefix(rateLimitsLimit))
                     DisclosureGroup("Model rate limits (\(limits.count.formatted()))", isExpanded: $showAllRateLimits) {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(shown, id: \.model) { e in
@@ -117,10 +117,7 @@ struct VeniceAccountCreditSection: View {
                                     }
                                 }
                             }
-                            if rem > 0 {
-                                Button("Show \(min(50, rem)) more (\(rem.formatted()) remaining)") { rateLimitsLimit += 50 }
-                                    .buttonStyle(.cloakPush).controlSize(.small).frame(maxWidth: .infinity)
-                            }
+                            PagedListFooter(total: sortedLimits.count, visible: $rateLimitsLimit, style: .pushFullWidth)
                         }.padding(.top, 4)
                     }.font(.callout)
                 }

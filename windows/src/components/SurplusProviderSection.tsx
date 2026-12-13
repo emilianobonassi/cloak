@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { KeyRound, Play, QrCode, RefreshCw, ShieldCheck, Sparkles, Wallet } from "lucide-react";
 import {
   formatMicroUsd, parseUsdToMicro, type AppStateSnapshot, type ProviderCredentialsStatusDto,
@@ -6,7 +6,7 @@ import {
   type SurplusRouteObjective, type SurplusRouteProbeResult, type VaultWalletDto,
 } from "../types/cloak";
 import { cloakIpc, SURPLUS_DEFAULT_MODEL } from "../lib/ipc";
-import { useAsyncAction, useKeyedAsync } from "../lib/hooks";
+import { useAsyncAction, useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
 import { Disclosure, SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, CopyButton, FormRow, SectionCard, SubtlePanel, ToggleRow } from "./primitives";
 
@@ -43,21 +43,12 @@ export function SurplusProviderSection({
   onStateUpdated: (next: AppStateSnapshot) => void; onCredentialsUpdated: (next: ProviderCredentialsStatusDto) => void;
   onCreateSurplusWallet: () => void; onShowWalletQr: (wallet: VaultWalletDto) => void; onRevealWalletKey: (wallet: VaultWalletDto) => void; onAnnounce: (msg: string) => void;
 }) {
-  const [drafts, setDrafts] = useState({ cap: ((state.surplusMaxTurnMicroUSD ?? 250_000) / 1_000_000).toFixed(2), disc: state.surplusMinDiscountPct != null ? String(state.surplusMinDiscountPct) : "", pin: state.surplusProviderPin ?? "" });
-  const dirtyRef = useRef(new Set<"cap" | "disc" | "pin">());
+  const { drafts, setDraft, clearDirty } = useDirtyDrafts({ cap: ((state.surplusMaxTurnMicroUSD ?? 250_000) / 1_000_000).toFixed(2), disc: state.surplusMinDiscountPct != null ? String(state.surplusMinDiscountPct) : "", pin: state.surplusProviderPin ?? "" });
   const [providers, setProviders] = useState<SurplusProviderCatalog | null>(null), [permit2, setPermit2] = useState<SurplusPermit2Status | null>(null);
   const [permit2CapMicro, setPermit2CapMicro] = useState<number>(50_000_000);
   const [probeResult, setProbeResult] = useState<SurplusRouteProbeResult | null>(null), [showRouting, setShowRouting] = useState(false);
   const act = useKeyedAsync();
 
-  useEffect(() => {
-    const incoming = { cap: ((state.surplusMaxTurnMicroUSD ?? 250_000) / 1_000_000).toFixed(2), disc: state.surplusMinDiscountPct != null ? String(state.surplusMinDiscountPct) : "", pin: state.surplusProviderPin ?? "" };
-    setDrafts((cur) => {
-      const next = { ...cur }; let changed = false;
-      for (const k of ["cap", "disc", "pin"] as const) if (!dirtyRef.current.has(k) && cur[k] !== incoming[k]) { next[k] = incoming[k]; changed = true; }
-      return changed ? next : cur;
-    });
-  }, [state.surplusMaxTurnMicroUSD, state.surplusMinDiscountPct, state.surplusProviderPin]);
   const patchSettings = (patch: Partial<import("../types/cloak").AppSettingsPatch>, msg?: string) => void act.run("settings", async () => { onStateUpdated(await cloakIpc.updateSettings(patch)); if (msg) onAnnounce(msg); });
   const saveKey = async (key: string | null) => { const n = await cloakIpc.setSurplusApiKey(key); onCredentialsUpdated(n); onAnnounce(n.hasSurplusKey ? "Saved Surplus API key." : "Cleared Surplus API key."); };
   const runPermit2 = (amountMicroUsd: number | null) => void act.run("permit2", async () => {
@@ -108,14 +99,14 @@ export function SurplusProviderSection({
           <FormRow label="Minimum privacy tier"><SegmentedControl ariaLabel="Surplus minimum privacy tier" value={state.surplusPrivacyLevel ?? "zero_retention"} options={PRIVACY_LEVELS} onChange={(v) => patchSettings({ surplusPrivacyLevel: v })} /></FormRow>
           <FormRow label="Route objective"><SegmentedControl ariaLabel="Surplus route objective" value={state.surplusRouteObjective ?? "price"} options={ROUTE_OBJECTIVES} onChange={(v) => patchSettings({ surplusRouteObjective: v })} /></FormRow>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <InlineField label="Per-turn cap (USD)" btn="Save" onApply={() => { const m = parseUsdToMicro(drafts.cap); if (!m || m <= 0) return act.setError("Enter a positive USD amount (e.g. 0.25)."); dirtyRef.current.delete("cap"); patchSettings({ surplusMaxTurnMicroUSD: m }, `Updated Surplus per-turn cap to ${formatMicroUsd(m)}.`); }}>
-              <input type="text" inputMode="decimal" value={drafts.cap} onChange={(e) => { dirtyRef.current.add("cap"); setDrafts((d) => ({ ...d, cap: e.target.value })); }} className="cloak-input min-w-0 w-full" placeholder="0.25" />
+            <InlineField label="Per-turn cap (USD)" btn="Save" onApply={() => { const m = parseUsdToMicro(drafts.cap); if (!m || m <= 0) return act.setError("Enter a positive USD amount (e.g. 0.25)."); clearDirty("cap"); patchSettings({ surplusMaxTurnMicroUSD: m }, `Updated Surplus per-turn cap to ${formatMicroUsd(m)}.`); }}>
+              <input type="text" inputMode="decimal" value={drafts.cap} onChange={(e) => setDraft({ cap: e.target.value })} className="cloak-input min-w-0 w-full" placeholder="0.25" />
             </InlineField>
-            <InlineField label="Min discount % (1–99)" btn="Set" onApply={() => { const r = drafts.disc.trim(), p = r === "" ? null : Number.parseInt(r, 10); if (p !== null && (!Number.isInteger(p) || p < 1 || p > 99)) return act.setError("Minimum discount must be 1–99% or blank."); dirtyRef.current.delete("disc"); patchSettings({ surplusMinDiscountPct: p }, "Updated Surplus minimum discount."); }}>
-              <input type="number" min={1} max={99} value={drafts.disc} onChange={(e) => { dirtyRef.current.add("disc"); setDrafts((d) => ({ ...d, disc: e.target.value })); }} className="cloak-input min-w-0 w-full" placeholder="Any" />
+            <InlineField label="Min discount % (1–99)" btn="Set" onApply={() => { const r = drafts.disc.trim(), p = r === "" ? null : Number.parseInt(r, 10); if (p !== null && (!Number.isInteger(p) || p < 1 || p > 99)) return act.setError("Minimum discount must be 1–99% or blank."); clearDirty("disc"); patchSettings({ surplusMinDiscountPct: p }, "Updated Surplus minimum discount."); }}>
+              <input type="number" min={1} max={99} value={drafts.disc} onChange={(e) => setDraft({ disc: e.target.value })} className="cloak-input min-w-0 w-full" placeholder="Any" />
             </InlineField>
-            <InlineField label="Pin upstream provider" btn="Set" onApply={() => { dirtyRef.current.delete("pin"); patchSettings({ surplusProviderPin: drafts.pin.trim() || null }, "Updated Surplus provider pin."); }}>
-              <input type="text" maxLength={200} value={drafts.pin} onChange={(e) => { dirtyRef.current.add("pin"); setDrafts((d) => ({ ...d, pin: e.target.value })); }} list="surplus-provider-pin-options" className="cloak-input min-w-0 w-full" placeholder="Auto" />
+            <InlineField label="Pin upstream provider" btn="Set" onApply={() => { clearDirty("pin"); patchSettings({ surplusProviderPin: drafts.pin.trim() || null }, "Updated Surplus provider pin."); }}>
+              <input type="text" maxLength={200} value={drafts.pin} onChange={(e) => setDraft({ pin: e.target.value })} list="surplus-provider-pin-options" className="cloak-input min-w-0 w-full" placeholder="Auto" />
               <datalist id="surplus-provider-pin-options">{providers?.providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</datalist>
             </InlineField>
           </div>

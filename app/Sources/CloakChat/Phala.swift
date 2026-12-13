@@ -82,10 +82,7 @@ extension Near {
             return ["request": "phala_ask", "route": route.line, "proof_age": proofAge.rawValue, "key": secret, "body": payload]
         }
         switch try decoded(line, asking: true) as PhalaAnswer {
-        case .replied(let proof, let receipt?):
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let reply = obj["reply"] as? [String: Any],
-                  let completion = try? JSONSerialization.data(withJSONObject: reply, options: [.withoutEscapingSlashes]) else { throw NearStop(kind: .helper, sent: true, text: "the helper's reply did not read") }
-            return (completion, proof, receipt)
+        case .replied(let proof, let receipt?): return (try Self.extractReplyJSON(from: line), proof, receipt)
         case .replied(_, nil):
             throw NearStop(kind: .receipt, sent: true, text: "the reply is withheld because Phala's receipt did not read; the message was already sent and may have been charged")
         case .stopped(let s): throw s
@@ -104,7 +101,7 @@ private enum PhalaAnswer: Decodable {
         case "models": self = .models(try c.decode(List.self, forKey: .models).data)
         case "passed": self = .passed(try c.decode(PhalaProof.self, forKey: .proof))
         case "replied": self = .replied(try c.decode(PhalaProof.self, forKey: .proof), try? c.decode(PhalaReceipt.self, forKey: .receipt))
-        case "stopped": self = .stopped(NearStop(kind: try c.decode(NearStop.Kind.self, forKey: .stop), code: try c.decodeIfPresent(Int.self, forKey: .code), sent: try c.decode(Bool.self, forKey: .sent), text: try c.decode(String.self, forKey: .text)))
+        case "stopped": self = .stopped(try NearStop.decodeHelperStop(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .answer, in: c, debugDescription: "not an answer")
         }
     }

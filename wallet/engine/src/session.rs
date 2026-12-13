@@ -10,7 +10,7 @@ use std::{
 use alloy::{
     eips::BlockId,
     network::TransactionBuilder,
-    primitives::{Address, B256, Bytes, U256},
+    primitives::{Address, B256, U256},
     providers::Provider,
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
@@ -98,6 +98,9 @@ impl Session {
             pp.evict_worker_if_idle();
         }
         let Header { op } = parse(line)?;
+        macro_rules! parse_do {
+            ($req:ty, |$r:ident| $expr:expr) => {{ let $r: $req = parse(line)?; $expr }};
+        }
         match op {
             Op::Phrase => phrase(),
             Op::Open => {
@@ -108,18 +111,9 @@ impl Session {
                 Ok(Reply::Opened(opened))
             }
             Op::Sync => self.wallet()?.sync(report).await.map(Reply::Snapshot),
-            Op::Prewarm => {
-                let req: PrewarmRequest = parse(line)?;
-                self.wallet()?.prewarm(req.circuits.as_deref(), report).await.map(Reply::Artifacts)
-            }
-            Op::Quote => {
-                let req: QuoteRequest = parse(line)?;
-                self.wallet()?.quote(&req.action, &req.broadcast).await.map(|q| Reply::Quote(Box::new(q)))
-            }
-            Op::Send => {
-                let req: SendRequest = parse(line)?;
-                self.wallet()?.send(&req.quote, report).await.map(Reply::Sent)
-            }
+            Op::Prewarm => parse_do!(PrewarmRequest, |r| self.wallet()?.prewarm(r.circuits.as_deref(), report).await.map(Reply::Artifacts)),
+            Op::Quote => parse_do!(QuoteRequest, |r| self.wallet()?.quote(&r.action, &r.broadcast).await.map(|q| Reply::Quote(Box::new(q)))),
+            Op::Send => parse_do!(SendRequest, |r| self.wallet()?.send(&r.quote, report).await.map(Reply::Sent)),
             Op::Faucet => self.wallet()?.faucet().await.map(Reply::Snapshot),
             Op::PoolStats => {
                 let req: PoolStatsRequest = parse(line).unwrap_or_default();
@@ -128,128 +122,34 @@ impl Session {
             Op::NotesAndUtxos => Ok(Reply::Notes(self.wallet()?.notes_and_utxos().await)),
             Op::ActivityHistory => Ok(Reply::Activity(self.wallet()?.activity_history())),
             Op::SupportedChains => Ok(Reply::SupportedChains(chains::supported_chains_response())),
-            Op::PrivateSwapQuote => {
-                let req: PrivateSwapQuoteRequest = parse(line)?;
-                self.wallet()?.private_swap_quote(&req).await.map(|q| Reply::PrivateSwapQuote(Box::new(q)))
-            }
-            Op::PrivateSwapExecute => {
-                let req: PrivateSwapExecuteRequest = parse(line)?;
-                self.wallet()?.private_swap_execute(&req, report).await.map(Reply::PrivateSwapExecute)
-            }
-            Op::PrivateAiFundQuote => {
-                let req: PrivateAIFundingQuoteRequest = parse(line)?;
-                self.wallet()?.private_ai_fund_quote(&req).await.map(|q| Reply::PrivateAIFundingQuote(Box::new(q)))
-            }
-            Op::PrivateAiFundExecute => {
-                let req: PrivateAIFundingExecuteRequest = parse(line)?;
-                self.wallet()?.private_ai_fund_execute(&req, report).await.map(Reply::PrivateAIFundingExecute)
-            }
+            Op::PrivateSwapQuote => parse_do!(PrivateSwapQuoteRequest, |r| self.wallet()?.private_swap_quote(&r).await.map(|q| Reply::PrivateSwapQuote(Box::new(q)))),
+            Op::PrivateSwapExecute => parse_do!(PrivateSwapExecuteRequest, |r| self.wallet()?.private_swap_execute(&r, report).await.map(Reply::PrivateSwapExecute)),
+            Op::PrivateAiFundQuote => parse_do!(PrivateAIFundingQuoteRequest, |r| self.wallet()?.private_ai_fund_quote(&r).await.map(|q| Reply::PrivateAIFundingQuote(Box::new(q)))),
+            Op::PrivateAiFundExecute => parse_do!(PrivateAIFundingExecuteRequest, |r| self.wallet()?.private_ai_fund_execute(&r, report).await.map(Reply::PrivateAIFundingExecute)),
             Op::EphemeralVaults => self.wallet()?.ephemeral_vaults().await.map(Reply::EphemeralVaults),
-            Op::SweepEphemeral => {
-                let req: SweepEphemeralRequest = parse(line)?;
-                self.wallet()?.sweep_ephemeral(req.address_index, report).await.map(Reply::SweepEphemeral)
-            }
-            Op::AllocateEphemeralRecipient => {
-                let req: crate::protocol::AllocateEphemeralRecipientRequest = parse(line)?;
-                self.wallet()?.allocate_ephemeral_recipient(&req).map(Reply::AllocatedEphemeral)
-            }
-            Op::PrivacyAudit => self
-                .wallet()?
-                .privacy_audit()
-                .await
-                .map(|r| Reply::PrivacyAudit(Box::new(r))),
-            Op::HardwareDevices => {
-                let req: hardware::HardwareDevicesRequest = parse(line)?;
-                Ok(Reply::HardwareDevices(hardware::hardware_devices(&req)))
-            }
-            Op::HardwareDeriveWallet => {
-                let req: hardware::HardwareDeriveWalletRequest = parse(line)?;
-                hardware::hardware_derive_wallet(&req).map(Reply::HardwareDeriveWallet)
-            }
-            Op::PrivacyPoolsManifests => {
-                Ok(Reply::PrivacyPoolsManifests(crate::privacy_pools_tx::manifests_reply()))
-            }
-            Op::PrivacyPoolsRoutes => {
-                let req: crate::privacy_pools_tx::PrivacyPoolsRoutesRequest = parse(line)?;
-                crate::privacy_pools_tx::routes_reply(req.chain_id).map(Reply::PrivacyPoolsRoutes)
-            }
-            Op::PrivacyPoolsPhase2Plan => {
-                let req: crate::privacy_pools_phase2::Phase2HandoffPlanRequest = parse(line)?;
-                crate::privacy_pools_phase2::build_phase2_handoff_plan(&req)
-                    .map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))
-            }
-            Op::PrivacyPoolsState => Ok(Reply::PrivacyPoolsLiveState(Box::new(
-                self.wallet()?.privacy_pools_state(),
-            ))),
-            Op::PrivacyPoolsPrewarm => {
-                let req: crate::privacy_pools_live::PrivacyPoolsPrewarmRequest = parse(line)?;
-                self.wallet()?
-                    .privacy_pools_prewarm(req.circuits.as_deref(), report)
-                    .await
-                    .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
-            }
-            Op::PrivacyPoolsSync => self
-                .wallet()?
-                .privacy_pools_sync()
-                .await
-                .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s))),
-            Op::PrivacyPoolsPrepare => {
-                let req: crate::privacy_pools_live::PrivacyPoolsPrepareRequest = parse(line)?;
-                self.wallet()?
-                    .privacy_pools_prepare(&req)
-                    .await
-                    .map(|p| Reply::PrivacyPoolsPreparedPlan(Box::new(p)))
-            }
-            Op::PrivacyPoolsExecute => {
-                let req: crate::privacy_pools_live::PrivacyPoolsExecuteRequest = parse(line)?;
-                self.wallet()?
-                    .privacy_pools_execute(&req, report)
-                    .await
-                    .map(|r| Reply::PrivacyPoolsExecuted(Box::new(r)))
-            }
-            Op::PrivacyPoolsReconcile => {
-                let req: crate::privacy_pools_live::PrivacyPoolsReconcileRequest = parse(line)?;
-                self.wallet()?
-                    .privacy_pools_reconcile(req.op_id.as_deref())
-                    .await
-                    .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
-            }
-            Op::PqFramesCapabilities => {
-                let req: crate::frames_account::PqFramesCapabilitiesRequest = parse(line)?;
-                Ok(Reply::PqFramesCapabilities(crate::frames_account::capabilities_reply(req.chain_id)))
-            }
-            Op::PqFramesPlanPreview => {
-                let req: crate::frames_account::PqFramesPlanPreviewRequest = parse(line)?;
-                crate::frames_account::build_dev_plan_preview(&req)
-                    .map(|p| Reply::PqFramesPlanPreview(Box::new(p)))
-            }
-            Op::LeanPcsStatus => {
-                let req: crate::lean_pcs::LeanPcsStatusRequest = parse(line)?;
-                let w = self.wallet()?;
-                crate::lean_pcs::handle_status(&w.keys, w.network.chain_id(), &req).map(Reply::LeanPcsStatus)
-            }
-            Op::LeanPcsProvePrototypeMembership => {
-                let req: crate::lean_pcs::LeanPcsProveRequest = parse(line)?;
-                let w = self.wallet()?;
-                crate::lean_pcs::handle_prove_prototype(w.network.chain_id(), w.meta.recovery_complete, &req)
-                    .map(Reply::LeanPcsProvePrototypeMembership)
-            }
-            Op::LeanPcsProveWhirClaim => {
-                let req: crate::lean_pcs::LeanPcsWhirRequest = parse(line)?;
-                let w = self.wallet()?;
-                crate::lean_pcs::handle_prove_whir(w.network.chain_id(), w.meta.recovery_complete, &req)
-                    .map(Reply::LeanPcsProveWhirClaim)
-            }
+            Op::SweepEphemeral => parse_do!(SweepEphemeralRequest, |r| self.wallet()?.sweep_ephemeral(r.address_index, report).await.map(Reply::SweepEphemeral)),
+            Op::AllocateEphemeralRecipient => parse_do!(crate::protocol::AllocateEphemeralRecipientRequest, |r| self.wallet()?.allocate_ephemeral_recipient(&r).map(Reply::AllocatedEphemeral)),
+            Op::PrivacyAudit => self.wallet()?.privacy_audit().await.map(|r| Reply::PrivacyAudit(Box::new(r))),
+            Op::HardwareDevices => parse_do!(hardware::HardwareDevicesRequest, |r| Ok(Reply::HardwareDevices(hardware::hardware_devices(&r)))),
+            Op::HardwareDeriveWallet => parse_do!(hardware::HardwareDeriveWalletRequest, |r| hardware::hardware_derive_wallet(&r).map(Reply::HardwareDeriveWallet)),
+            Op::PrivacyPoolsManifests => Ok(Reply::PrivacyPoolsManifests(crate::privacy_pools_tx::manifests_reply())),
+            Op::PrivacyPoolsRoutes => parse_do!(crate::privacy_pools_tx::PrivacyPoolsRoutesRequest, |r| crate::privacy_pools_tx::routes_reply(r.chain_id).map(Reply::PrivacyPoolsRoutes)),
+            Op::PrivacyPoolsPhase2Plan => parse_do!(crate::privacy_pools_phase2::Phase2HandoffPlanRequest, |r| crate::privacy_pools_phase2::build_phase2_handoff_plan(&r).map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))),
+            Op::PrivacyPoolsState => Ok(Reply::PrivacyPoolsLiveState(Box::new(self.wallet()?.privacy_pools_state()))),
+            Op::PrivacyPoolsPrewarm => parse_do!(crate::privacy_pools_live::PrivacyPoolsPrewarmRequest, |r| self.wallet()?.privacy_pools_prewarm(r.circuits.as_deref(), report).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))),
+            Op::PrivacyPoolsSync => self.wallet()?.privacy_pools_sync().await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s))),
+            Op::PrivacyPoolsPrepare => parse_do!(crate::privacy_pools_live::PrivacyPoolsPrepareRequest, |r| self.wallet()?.privacy_pools_prepare(&r).await.map(|p| Reply::PrivacyPoolsPreparedPlan(Box::new(p)))),
+            Op::PrivacyPoolsExecute => parse_do!(crate::privacy_pools_live::PrivacyPoolsExecuteRequest, |r| self.wallet()?.privacy_pools_execute(&r, report).await.map(|r| Reply::PrivacyPoolsExecuted(Box::new(r)))),
+            Op::PrivacyPoolsReconcile => parse_do!(crate::privacy_pools_live::PrivacyPoolsReconcileRequest, |r| self.wallet()?.privacy_pools_reconcile(r.op_id.as_deref()).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))),
+            Op::PqFramesCapabilities => parse_do!(crate::frames_account::PqFramesCapabilitiesRequest, |r| Ok(Reply::PqFramesCapabilities(crate::frames_account::capabilities_reply(r.chain_id)))),
+            Op::PqFramesPlanPreview => parse_do!(crate::frames_account::PqFramesPlanPreviewRequest, |r| crate::frames_account::build_dev_plan_preview(&r).map(|p| Reply::PqFramesPlanPreview(Box::new(p)))),
+            Op::LeanPcsStatus => parse_do!(crate::lean_pcs::LeanPcsStatusRequest, |r| { let w = self.wallet()?; crate::lean_pcs::handle_status(&w.keys, w.network.chain_id(), &r).map(Reply::LeanPcsStatus) }),
+            Op::LeanPcsProvePrototypeMembership => parse_do!(crate::lean_pcs::LeanPcsProveRequest, |r| { let w = self.wallet()?; crate::lean_pcs::handle_prove_prototype(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProvePrototypeMembership) }),
+            Op::LeanPcsProveWhirClaim => parse_do!(crate::lean_pcs::LeanPcsWhirRequest, |r| { let w = self.wallet()?; crate::lean_pcs::handle_prove_whir(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProveWhirClaim) }),
             Op::LeanPcsBuildEnvelope => {
                 let req: crate::lean_pcs::LeanPcsBuildEnvelopeRequest = parse(line)?;
                 let w = self.wallet()?;
-                let resp = crate::lean_pcs::handle_build_envelope(
-                    &w.keys,
-                    w.network.chain_id(),
-                    w.meta.recovery_complete,
-                    &req,
-                )
-                .await?;
+                let resp = crate::lean_pcs::handle_build_envelope(&w.keys, w.network.chain_id(), w.meta.recovery_complete, &req).await?;
                 w.meta.lean_pcs_submissions.push(LeanPcsSubmissionRecord {
                     profile_id: resp.profile_id.clone(),
                     spec_digest_hex: resp.spec_digest_hex.clone(),
@@ -262,32 +162,12 @@ impl Session {
                 let _ = w.persist_metadata_if_saved();
                 Ok(Reply::LeanPcsBuildEnvelope(resp))
             }
-            Op::LeanPcsBenchmark => {
-                let w = self.wallet()?;
-                crate::lean_pcs::handle_benchmark(&w.keys, w.network.chain_id()).map(Reply::LeanPcsBenchmark)
-            }
-            Op::SyncCacheStatus => {
-                let w = self.wallet()?;
-                Ok(Reply::SyncCacheStatus(w.sync_cache.status(w.network.chain_id())))
-            }
-            Op::InstallSyncCache => {
-                let req: crate::sync_cache::InstallSyncCacheRequest = parse(line)?;
-                self.wallet()?
-                    .install_sync_cache(&req)
-                    .await
-                    .map(Reply::SyncCacheStatus)
-            }
+            Op::LeanPcsBenchmark => { let w = self.wallet()?; crate::lean_pcs::handle_benchmark(&w.keys, w.network.chain_id()).map(Reply::LeanPcsBenchmark) }
+            Op::SyncCacheStatus => { let w = self.wallet()?; Ok(Reply::SyncCacheStatus(w.sync_cache.status(w.network.chain_id()))) }
+            Op::InstallSyncCache => parse_do!(crate::sync_cache::InstallSyncCacheRequest, |r| self.wallet()?.install_sync_cache(&r).await.map(Reply::SyncCacheStatus)),
             Op::StealthAddress => self.wallet()?.stealth_address().map(Reply::StealthAddress),
-            Op::ResolveEns => {
-                let req: crate::stealth::ResolveEnsRequest = parse(line)?;
-                self.wallet()?.resolve_ens(&req).await.map(Reply::ResolvedEns)
-            }
-            Op::PrepareTypedIntent => {
-                let req: crate::typed_intents::PrepareTypedIntentRequest = parse(line)?;
-                self.wallet()?
-                    .prepare_typed_intent(&req)
-                    .map(Reply::TypedIntentDryRun)
-            }
+            Op::ResolveEns => parse_do!(crate::stealth::ResolveEnsRequest, |r| self.wallet()?.resolve_ens(&r).await.map(Reply::ResolvedEns)),
+            Op::PrepareTypedIntent => parse_do!(crate::typed_intents::PrepareTypedIntentRequest, |r| self.wallet()?.prepare_typed_intent(&r).map(Reply::TypedIntentDryRun)),
             Op::Bn254Advisory => Ok(Reply::Bn254Advisory(crate::typed_intents::bn254_advisory())),
         }
     }
@@ -312,6 +192,7 @@ fn phrase() -> Result<Reply, Failure> {
 }
 
 /// Persisted wallet metadata bundled cleanly while preserving `Saved`'s exact wire schema.
+#[derive(Default)]
 struct WalletMeta {
     tokens: BTreeMap<Address, Token>,
     recovery_rows: BTreeMap<String, RecoveryRow>,
@@ -328,83 +209,34 @@ struct WalletMeta {
     stealth_start_block: Option<u64>,
 }
 
+macro_rules! wallet_meta_fields {
+    ($cb:ident $(, $arg:expr)*) => {
+        $cb!(
+            $($arg,)*
+            recovery_rows, activity_history, next_ephemeral_index, used_ephemeral_addresses,
+            consumed_quote_hashes, ephemeral_vaults, cached_pool_stats, lean_pcs_submissions,
+            pq_key_reservations, recovery_complete, snapshot_stale, stealth_start_block
+        )
+    };
+}
+
 impl WalletMeta {
     fn from_saved(saved: Option<Saved>) -> (Option<Checkpoint>, Option<Snapshot>, Self) {
+        macro_rules! move_fields { ($s:expr, $($f:ident),+) => { Self { tokens: $s.tokens, $($f: $s.$f),+ } }; }
         match saved {
-            Some(s) => (
-                Some(s.checkpoint),
-                (!s.snapshot_stale).then_some(s.snapshot),
-                Self {
-                    tokens: s.tokens,
-                    recovery_rows: s.recovery_rows,
-                    activity_history: s.activity_history,
-                    next_ephemeral_index: s.next_ephemeral_index,
-                    used_ephemeral_addresses: s.used_ephemeral_addresses,
-                    consumed_quote_hashes: s.consumed_quote_hashes,
-                    ephemeral_vaults: s.ephemeral_vaults,
-                    cached_pool_stats: s.cached_pool_stats,
-                    lean_pcs_submissions: s.lean_pcs_submissions,
-                    pq_key_reservations: s.pq_key_reservations,
-                    recovery_complete: s.recovery_complete,
-                    snapshot_stale: s.snapshot_stale,
-                    stealth_start_block: s.stealth_start_block,
-                },
-            ),
-            None => (
-                None,
-                None,
-                Self {
-                    tokens: BTreeMap::new(),
-                    recovery_rows: BTreeMap::new(),
-                    activity_history: Vec::new(),
-                    next_ephemeral_index: 0,
-                    used_ephemeral_addresses: Vec::new(),
-                    consumed_quote_hashes: Vec::new(),
-                    ephemeral_vaults: Vec::new(),
-                    cached_pool_stats: None,
-                    lean_pcs_submissions: Vec::new(),
-                    pq_key_reservations: BTreeMap::new(),
-                    recovery_complete: true,
-                    snapshot_stale: false,
-                    stealth_start_block: None,
-                },
-            ),
+            Some(s) => (Some(s.checkpoint), (!s.snapshot_stale).then_some(s.snapshot), wallet_meta_fields!(move_fields, s)),
+            None => (None, None, Self { recovery_complete: true, ..Self::default() }),
         }
     }
 
     fn to_saved(&self, checkpoint: Checkpoint, snapshot: Snapshot) -> Saved {
-        Saved {
-            checkpoint,
-            snapshot,
-            tokens: self.tokens.clone(),
-            recovery_rows: self.recovery_rows.clone(),
-            activity_history: self.activity_history.clone(),
-            next_ephemeral_index: self.next_ephemeral_index,
-            used_ephemeral_addresses: self.used_ephemeral_addresses.clone(),
-            consumed_quote_hashes: self.consumed_quote_hashes.clone(),
-            ephemeral_vaults: self.ephemeral_vaults.clone(),
-            cached_pool_stats: self.cached_pool_stats.clone(),
-            lean_pcs_submissions: self.lean_pcs_submissions.clone(),
-            pq_key_reservations: self.pq_key_reservations.clone(),
-            recovery_complete: self.recovery_complete,
-            snapshot_stale: self.snapshot_stale,
-            stealth_start_block: self.stealth_start_block,
-        }
+        macro_rules! clone_fields { ($s:expr, $cp:expr, $sn:expr, $($f:ident),+) => { Saved { checkpoint: $cp, snapshot: $sn, tokens: $s.tokens.clone(), $($f: $s.$f.clone()),+ } }; }
+        wallet_meta_fields!(clone_fields, self, checkpoint, snapshot)
     }
 
     fn apply_metadata(&self, saved: &mut Saved) {
-        saved.recovery_rows = self.recovery_rows.clone();
-        saved.activity_history = self.activity_history.clone();
-        saved.next_ephemeral_index = self.next_ephemeral_index;
-        saved.used_ephemeral_addresses = self.used_ephemeral_addresses.clone();
-        saved.consumed_quote_hashes = self.consumed_quote_hashes.clone();
-        saved.ephemeral_vaults = self.ephemeral_vaults.clone();
-        saved.cached_pool_stats = self.cached_pool_stats.clone();
-        saved.lean_pcs_submissions = self.lean_pcs_submissions.clone();
-        saved.pq_key_reservations = self.pq_key_reservations.clone();
-        saved.recovery_complete = self.recovery_complete;
-        saved.snapshot_stale = self.snapshot_stale;
-        saved.stealth_start_block = self.stealth_start_block;
+        macro_rules! copy_fields { ($s:expr, $dst:expr, $($f:ident),+) => { $($dst.$f = $s.$f.clone();)+ }; }
+        wallet_meta_fields!(copy_fields, self, saved);
     }
 }
 
@@ -423,24 +255,12 @@ struct Wallet {
     pending_quote: Option<(Quote, u64)>,
     stuck_self_eoa: Option<StuckSelfEoa>,
     pending_swap_quotes: BTreeMap<String, PrivateSwapQuote>,
-    pending_across_quotes: BTreeMap<String, AcrossQuoteMeta>,
     pending_ai_fund_quotes: BTreeMap<String, PrivateAIFundingQuote>,
     pp_live: Option<crate::privacy_pools_live::PrivacyPoolsLiveSession>,
 }
 
 #[derive(Clone)]
 struct StuckSelfEoa { action: Action, nonce: u64, max_fee: u128, priority_fee: u128 }
-
-/// Across v3 quote parameters captured at quote time for exact `SpokePool.depositV3` encoding.
-#[derive(Clone, Debug)]
-struct AcrossQuoteMeta {
-    output_token: Address,
-    output_decimals: u8,
-    quote_timestamp: u32,
-    fill_deadline: u32,
-    exclusive_relayer: Address,
-    exclusivity_deadline: u32,
-}
 
 struct GasFigures {
     limit: u64,
@@ -553,7 +373,6 @@ impl Wallet {
             pending_quote: None,
             stuck_self_eoa: None,
             pending_swap_quotes: BTreeMap::new(),
-            pending_across_quotes: BTreeMap::new(),
             pending_ai_fund_quotes: BTreeMap::new(),
             pp_live,
         };
@@ -691,8 +510,6 @@ impl Wallet {
 
     fn sweep_expired_phase3_quotes(&mut self, now_unix: i64) {
         self.pending_swap_quotes.retain(|_, q| now_unix < q.expires_at_unix);
-        let live_swaps: BTreeSet<String> = self.pending_swap_quotes.keys().cloned().collect();
-        self.pending_across_quotes.retain(|id, _| live_swaps.contains(id));
         self.pending_ai_fund_quotes.retain(|_, q| now_unix < q.expires_at_unix);
     }
 
@@ -1877,7 +1694,7 @@ impl Wallet {
         let http_scope = isolated_circuit.as_deref().unwrap_or("direct-swap");
         let quote_id = random_id("swap-q")?;
 
-        let mut across_meta: Option<AcrossQuoteMeta> = None;
+        let mut across_buy_addr: Option<Address> = None;
         let (expected_buy_dec, fee_dec, price_impact_bps, router_addr, buy_precision_dec) =
             if let Some(swap_url) = self.network.test_chain().and_then(|t| t.swap_url.as_deref()) {
                 let ext = phase3_swap_ai::fetch_external_swap_quote(
@@ -1956,21 +1773,7 @@ impl Wallet {
                 )
                 .await?;
                 let relay_fee = across.total_relay_fee.total.parse::<u128>().unwrap_or(0);
-                across_meta = Some(AcrossQuoteMeta {
-                    output_token: buy_addr,
-                    output_decimals: buy_dec,
-                    quote_timestamp: across.timestamp.parse().unwrap_or(u32::try_from(now_unix).unwrap_or(0)),
-                    fill_deadline: across
-                        .fill_deadline
-                        .parse()
-                        .unwrap_or(u32::try_from(now_unix.saturating_add(21_600)).unwrap_or(u32::MAX)),
-                    exclusive_relayer: across
-                        .exclusive_relayer
-                        .as_deref()
-                        .and_then(hex_address)
-                        .unwrap_or(Address::ZERO),
-                    exclusivity_deadline: across.exclusivity_deadline.unwrap_or(0),
-                });
+                across_buy_addr = Some(buy_addr);
                 (
                     format_units_decimal(net_sell.saturating_sub(relay_fee), buy_dec),
                     format_units_decimal(relay_fee, sell_dec),
@@ -2010,9 +1813,8 @@ impl Wallet {
             sell_token_symbol: req.sell_token_symbol.to_uppercase(),
             sell_token_address: req.sell_token_address.clone(),
             buy_token_symbol: req.buy_token_symbol.to_uppercase(),
-            buy_token_address: across_meta
-                .as_ref()
-                .map(|m| m.output_token.to_checksum(None))
+            buy_token_address: across_buy_addr
+                .map(|addr| addr.to_checksum(None))
                 .or_else(|| req.buy_token_address.clone()),
             sell_amount_decimal: req.sell_amount_decimal.trim().to_owned(),
             expected_buy_amount_decimal: expected_buy_dec,
@@ -2030,9 +1832,6 @@ impl Wallet {
         quote.exact_quote_sha256 = compute_swap_quote_sha256(&quote);
         verify_swap_quote(req, &quote, now_unix, &self.meta.consumed_quote_hashes)?;
         self.sweep_expired_phase3_quotes(now_unix);
-        if let Some(meta) = across_meta {
-            self.pending_across_quotes.insert(quote_id.clone(), meta);
-        }
         self.pending_swap_quotes.insert(quote_id, quote.clone());
         Ok(quote)
     }
@@ -2088,7 +1887,6 @@ impl Wallet {
 
         // Single-use consumption persisted BEFORE broadcast so replay is impossible even after crash.
         self.pending_swap_quotes.remove(&req.quote_id);
-        let across_meta = self.pending_across_quotes.remove(&req.quote_id);
         self.meta.consumed_quote_hashes.push(quote.exact_quote_sha256.clone());
         self.persist_metadata_if_saved()?;
 
@@ -2097,43 +1895,29 @@ impl Wallet {
             .clone()
             .unwrap_or_else(|| "swap-direct".to_owned());
 
-        let (tx_hash, mode) = if self.network.is_test() {
-            let (hash, mode) = self
-                .execute_testchain_unshield(sell_token_addr, sell_units, router, report)
-                .await?;
-            if let Some(swap_url) = self.network.test_chain().and_then(|t| t.swap_url.as_deref()) {
-                let execute_url = format!("{}/execute", swap_url.trim_end_matches('/'));
-                let recipient = quote.recipient_address.as_deref().unwrap_or(router_str);
-                let _settled = phase3_swap_ai::post_isolated_swap_execute(
-                    &execute_url,
-                    &circuit_id,
-                    &ExternalSwapExecutePayload {
-                        quote_id: &quote.quote_id,
-                        exact_quote_sha256: &quote.exact_quote_sha256,
-                        tx_hash: &hash,
-                        sell_token: &quote.sell_token_symbol,
-                        buy_token: &quote.buy_token_symbol,
-                        sell_amount_decimal: &quote.sell_amount_decimal,
-                        min_buy_amount_decimal: &quote.min_buy_amount_decimal,
-                        recipient,
-                        isolated_tor_circuit_id: &circuit_id,
-                    },
-                )
-                .await?;
-            }
-            (hash, mode)
-        } else {
-            self.execute_live_protocol_swap(
-                &quote,
-                across_meta.as_ref(),
-                sell_token_addr,
-                sell_units,
+        let (tx_hash, mode) = self
+            .execute_testchain_unshield(sell_token_addr, sell_units, router, report)
+            .await?;
+        if let Some(swap_url) = self.network.test_chain().and_then(|t| t.swap_url.as_deref()) {
+            let execute_url = format!("{}/execute", swap_url.trim_end_matches('/'));
+            let recipient = quote.recipient_address.as_deref().unwrap_or(router_str);
+            let _settled = phase3_swap_ai::post_isolated_swap_execute(
+                &execute_url,
                 &circuit_id,
-                now_unix,
-                report,
+                &ExternalSwapExecutePayload {
+                    quote_id: &quote.quote_id,
+                    exact_quote_sha256: &quote.exact_quote_sha256,
+                    tx_hash: &tx_hash,
+                    sell_token: &quote.sell_token_symbol,
+                    buy_token: &quote.buy_token_symbol,
+                    sell_amount_decimal: &quote.sell_amount_decimal,
+                    min_buy_amount_decimal: &quote.min_buy_amount_decimal,
+                    recipient,
+                    isolated_tor_circuit_id: &circuit_id,
+                },
             )
-            .await?
-        };
+            .await?;
+        }
 
         self.push_activity(
             "swap",
@@ -2938,150 +2722,6 @@ impl Wallet {
         Ok(hashes.last().map(ToString::to_string).unwrap_or_default())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_live_protocol_swap(
-        &mut self,
-        quote: &PrivateSwapQuote,
-        across_meta: Option<&AcrossQuoteMeta>,
-        sell_token_addr: Address,
-        sell_units: u128,
-        circuit_id: &str,
-        now_unix: i64,
-        report: &Report,
-    ) -> Result<(String, BroadcastMode), Failure> {
-        let main_eoa = self.sender()?.address();
-        let (idx, ephemeral_signer) = self.next_fresh_ephemeral(main_eoa, None, "swap ephemeral hd")?;
-        let ephemeral_addr = ephemeral_signer.address();
-        self.meta.used_ephemeral_addresses.push(format!("{ephemeral_addr:#x}"));
-        self.meta.next_ephemeral_index = self.meta.next_ephemeral_index.max(idx.saturating_add(1));
-        let swap_vault_idx = self.push_ephemeral_vault(
-            idx,
-            ephemeral_addr.to_checksum(None),
-            format!("swap:{}", quote.rail),
-            quote.destination_chain_id,
-            quote.sell_token_symbol.clone(),
-            quote.sell_amount_decimal.clone(),
-            quote.exact_quote_sha256.clone(),
-            String::new(),
-            quote.recipient_address.clone(),
-            now_unix,
-        );
-        if let Some(vault) = self.meta.ephemeral_vaults.get_mut(swap_vault_idx) {
-            vault.status = "funding_in_flight".to_owned();
-            vault.activation_status = Some("funding_in_flight".to_owned());
-        }
-        self.persist_metadata_if_saved()?;
-
-        let (unshield_hash, mode) = self
-            .execute_testchain_unshield(sell_token_addr, sell_units, ephemeral_addr, report)
-            .await?;
-        if let Some(vault) = self.meta.ephemeral_vaults.get_mut(swap_vault_idx) {
-            vault.funding_tx_hash = unshield_hash.clone();
-            vault.status = "funded".to_owned();
-            vault.activation_status = Some("funded_ephemeral_only".to_owned());
-        }
-        self.persist_metadata_if_saved()?;
-
-        let (buy_token_addr, buy_decimals) = if quote.rail == "across" {
-            match across_meta {
-                Some(m) => (m.output_token, m.output_decimals),
-                None => resolve_destination_chain_token(
-                    quote.destination_chain_id,
-                    &quote.buy_token_symbol,
-                    quote.buy_token_address.as_deref(),
-                )?,
-            }
-        } else {
-            self.resolve_token_by_symbol_or_addr(&quote.buy_token_symbol, quote.buy_token_address.as_deref())?
-        };
-        let min_buy_units = parse_decimal_to_units(&quote.min_buy_amount_decimal, buy_decimals)?;
-        let receiver = quote.recipient_address.as_deref().and_then(hex_address).unwrap_or(ephemeral_addr);
-
-        let arrived_u128: u128 = self
-            .rpc
-            .read_required(sell_token_addr, Erc20::balanceOfCall { owner: ephemeral_addr }, BlockId::latest())
-            .await?
-            .try_into()
-            .unwrap_or(0);
-        if arrived_u128 == 0 {
-            return Err(Failure::rejected("No arrived balance on ephemeral swap signer.", "swap arrived zero"));
-        }
-
-        if quote.rail == "cow" {
-            let approve_tx = chain::approve(sell_token_addr, real_rails::COW_VAULT_RELAYER, arrived_u128)
-                .from(ephemeral_addr);
-            self.simulate_price_and_submit(&ephemeral_signer, vec![approve_tx], 46_000, report).await?;
-            let order = real_rails::Order {
-                sellToken: sell_token_addr,
-                buyToken: buy_token_addr,
-                receiver,
-                sellAmount: U256::from(arrived_u128),
-                buyAmount: U256::from(min_buy_units),
-                validTo: u32::try_from(quote.expires_at_unix.max(now_unix + 300)).unwrap_or(u32::MAX),
-                appData: real_rails::cloak_cow_app_data_hash(),
-                feeAmount: U256::ZERO,
-                kind: "sell".to_owned(),
-                partiallyFillable: false,
-                sellTokenBalance: "erc20".to_owned(),
-                buyTokenBalance: "erc20".to_owned(),
-            };
-            let signed = real_rails::sign_cow_order(self.network.chain_id(), &order, &ephemeral_signer)?;
-            let order_uid =
-                real_rails::submit_cow_order(self.network.chain_id(), circuit_id, &order, &signed).await?;
-            if let Some(rec) = self.meta.ephemeral_vaults.iter_mut().find(|v| v.address_index == idx) {
-                rec.activation_tx_hash = Some(order_uid.clone());
-                rec.activation_status = Some("order_submitted".to_owned());
-                rec.status = "order_submitted".to_owned();
-            }
-            return Ok((order_uid, mode));
-        }
-
-        if quote.rail == "across"
-            && let Some(spoke_pool) = real_rails::across_spoke_pool(self.network.chain_id())
-        {
-            let (exclusive_relayer, quote_timestamp, fill_deadline, exclusivity_deadline) = match across_meta {
-                Some(m) => (m.exclusive_relayer, m.quote_timestamp, m.fill_deadline, m.exclusivity_deadline),
-                None => (
-                    Address::ZERO,
-                    u32::try_from(now_unix).unwrap_or(0),
-                    u32::try_from(now_unix.saturating_add(21_600)).unwrap_or(u32::MAX),
-                    0,
-                ),
-            };
-            let params = real_rails::AcrossDepositV3Params {
-                depositor: ephemeral_addr,
-                recipient: receiver,
-                input_token: sell_token_addr,
-                output_token: buy_token_addr,
-                input_amount: U256::from(arrived_u128),
-                output_amount: U256::from(min_buy_units),
-                destination_chain_id: quote.destination_chain_id,
-                exclusive_relayer,
-                quote_timestamp,
-                fill_deadline,
-                exclusivity_deadline,
-                message: Bytes::new(),
-            };
-            let raw_txs = vec![
-                chain::approve(sell_token_addr, spoke_pool, arrived_u128).from(ephemeral_addr),
-                TransactionRequest::default()
-                    .from(ephemeral_addr)
-                    .to(spoke_pool)
-                    .input(real_rails::encode_across_deposit_v3(&params).into()),
-            ];
-            let hashes = self.simulate_price_and_submit(&ephemeral_signer, raw_txs, 46_000, report).await?;
-            let bridge_hash = hashes.last().map(ToString::to_string).unwrap_or(unshield_hash);
-            if let Some(rec) = self.meta.ephemeral_vaults.iter_mut().find(|v| v.address_index == idx) {
-                rec.activation_tx_hash = Some(bridge_hash.clone());
-                rec.activation_status = Some("activated".to_owned());
-                rec.status = "activated".to_owned();
-            }
-            return Ok((bridge_hash, mode));
-        }
-
-        Ok((unshield_hash, mode))
-    }
-
     async fn sync_to(&mut self, target: u64, report: &Report) -> Result<(), Failure> {
         if !self.network.has_railgun_pool() {
             self.railgun.sync_history_to(target).await?;
@@ -3347,23 +2987,24 @@ impl Wallet {
         }
     }
 
+    fn pp_live_mut(&mut self) -> Result<&mut crate::privacy_pools_live::PrivacyPoolsLiveSession, Failure> {
+        self.pp_live.as_mut().ok_or_else(|| {
+            Failure::rejected("Switch to Base, Ethereum, or Sepolia for Privacy Pools v2.", "pp unsupported_chain")
+        })
+    }
+
     async fn privacy_pools_prewarm(
         &mut self,
         circuits: Option<&[String]>,
         report: &Report,
     ) -> Result<crate::privacy_pools_live::PrivacyPoolsLiveState, Failure> {
-        let pp = self.pp_live.as_mut().ok_or_else(|| {
-            Failure::rejected("Switch to Base, Ethereum, or Sepolia for Privacy Pools v2.", "pp unsupported_chain")
-        })?;
-        pp.prewarm(circuits, report).await
+        self.pp_live_mut()?.prewarm(circuits, report).await
     }
 
     async fn privacy_pools_sync(&mut self) -> Result<crate::privacy_pools_live::PrivacyPoolsLiveState, Failure> {
         let signer = self.sender()?;
         let rpc_primary = self.rpc.primary().clone();
-        let pp = self.pp_live.as_mut().ok_or_else(|| {
-            Failure::rejected("Switch to Base, Ethereum, or Sepolia for Privacy Pools v2.", "pp unsupported_chain")
-        })?;
+        let pp = self.pp_live_mut()?;
         let mut live = pp.sync(&signer).await?;
         if live.synced_block > 0 {
             let asp_leaves = (pp.asp_leaf_count() > 0).then(|| pp.asp_leaf_count());
@@ -3388,10 +3029,7 @@ impl Wallet {
     ) -> Result<crate::privacy_pools_live::PrivacyPoolsPreparedPlan, Failure> {
         let signer = self.sender()?;
         let rpc = self.rpc.clone();
-        let pp = self.pp_live.as_mut().ok_or_else(|| {
-            Failure::rejected("Switch to Base, Ethereum, or Sepolia for Privacy Pools v2.", "pp unsupported_chain")
-        })?;
-        pp.prepare(req, &signer, &rpc).await
+        self.pp_live_mut()?.prepare(req, &signer, &rpc).await
     }
 
     async fn privacy_pools_execute(
@@ -3401,9 +3039,7 @@ impl Wallet {
     ) -> Result<crate::privacy_pools_live::PrivacyPoolsExecutedReply, Failure> {
         let signer = self.sender()?;
         let rpc = self.rpc.clone();
-        let pp = self.pp_live.as_mut().ok_or_else(|| {
-            Failure::rejected("Switch to Base, Ethereum, or Sepolia for Privacy Pools v2.", "pp unsupported_chain")
-        })?;
+        let pp = self.pp_live_mut()?;
         let wd_info = pp.prepared_withdraw_info(&req.op_id);
         let reply = pp.execute(req, &signer, &rpc, report).await?;
         if let Some((rcpt, sym, amt)) = wd_info
@@ -3424,10 +3060,7 @@ impl Wallet {
         op_id: Option<&str>,
     ) -> Result<crate::privacy_pools_live::PrivacyPoolsLiveState, Failure> {
         let signer = self.sender()?;
-        let pp = self.pp_live.as_mut().ok_or_else(|| {
-            Failure::rejected("Switch to Base, Ethereum, or Sepolia for Privacy Pools v2.", "pp unsupported_chain")
-        })?;
-        pp.reconcile(op_id, &signer).await
+        self.pp_live_mut()?.reconcile(op_id, &signer).await
     }
 }
 

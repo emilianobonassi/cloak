@@ -113,20 +113,40 @@ impl QuorumRpc {
         Ok(())
     }
 
+    async fn collect_quorum<T, F, Fut>(&self, mut query: F) -> Vec<T>
+    where
+        F: FnMut(DynProvider) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        let mut answers = Vec::with_capacity(self.providers.len());
+        for p in &self.providers {
+            if let Some(val) = query(p.clone()).await {
+                answers.push(val);
+            }
+        }
+        answers
+    }
+
+    async fn quorum_exact<T, F, Fut>(&self, single_place: &'static str, quorum_place: &'static str, mut query: F) -> Result<T, Failure>
+    where
+        T: PartialEq + Clone,
+        F: FnMut(DynProvider) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        if !self.quorum_active() {
+            return query(self.primary().clone()).await.ok_or_else(|| Failure::network(single_place));
+        }
+        let answers = self.collect_quorum(query).await;
+        require_quorum_agreement(&answers, quorum_place)
+    }
+
     pub async fn block_number(&self) -> Result<u64, Failure> {
         if !self.quorum_active() {
             return block_number(self.primary()).await;
         }
-        let mut blocks = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Ok(num) = p.get_block_number().await {
-                blocks.push(num);
-            }
-        }
+        let mut blocks = self.collect_quorum(|p| async move { p.get_block_number().await.ok() }).await;
         quorum_within_window(
-            &mut blocks,
-            32,
-            false,
+            &mut blocks, 32, false,
             "Could not reach at least two RPC endpoints for quorum.",
             "RPC endpoints disagreed on the current block height.",
             "eth_blockNumber quorum",
@@ -135,24 +155,16 @@ impl QuorumRpc {
 
     pub async fn block_timestamp(&self, number: u64) -> Result<u64, Failure> {
         if !self.quorum_active() {
-            let block = self
-                .primary()
-                .get_block_by_number(number.into())
-                .await
+            let block = self.primary().get_block_by_number(number.into()).await
                 .map_err(|_| Failure::network("eth_getBlockByNumber"))?
                 .ok_or_else(|| Failure::network("eth_getBlockByNumber"))?;
             return Ok(block.header.timestamp);
         }
-        let mut timestamps = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Ok(Some(b)) = p.get_block_by_number(number.into()).await {
-                timestamps.push(b.header.timestamp);
-            }
-        }
+        let mut timestamps = self.collect_quorum(|p| async move {
+            p.get_block_by_number(number.into()).await.ok().flatten().map(|b| b.header.timestamp)
+        }).await;
         quorum_within_window(
-            &mut timestamps,
-            60,
-            true,
+            &mut timestamps, 60, true,
             "Could not reach at least two RPC endpoints for block timestamp quorum.",
             "RPC endpoints disagreed on the block timestamp.",
             "eth_getBlockByNumber quorum",
@@ -163,104 +175,52 @@ impl QuorumRpc {
         if !self.quorum_active() {
             return eth_balance(self.primary(), owner, block).await;
         }
-        let mut answers = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Ok(val) = p.get_balance(owner).block_id(block).await {
-                answers.push(val);
-            }
-        }
-        require_quorum_agreement(&answers, "eth_getBalance quorum")
+        self.quorum_exact("eth_getBalance", "eth_getBalance quorum", |p| async move {
+            p.get_balance(owner).block_id(block).await.ok()
+        }).await
     }
 
-    pub async fn read_required<C: SolCall>(
-        &self,
-        contract: Address,
-        call: C,
-        block: BlockId,
-    ) -> Result<C::Return, Failure> {
+    pub async fn read_required<C: SolCall>(&self, contract: Address, call: C, block: BlockId) -> Result<C::Return, Failure> {
         if !self.quorum_active() {
             return read_required(self.primary(), contract, call, block).await;
         }
         let encoded = Bytes::from(call.abi_encode());
-        let mut raw_answers = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
+        let agreed = self.quorum_exact("eth_call", "eth_call quorum", |p| {
             let req = TransactionRequest::default().to(contract).input(encoded.clone().into());
-            if let Ok(output) = p.call(req).block(block).await {
-                raw_answers.push(output);
-            }
-        }
-        let agreed = require_quorum_agreement(&raw_answers, "eth_call quorum")?;
+            async move { p.call(req).block(block).await.ok() }
+        }).await?;
         C::abi_decode_returns(&agreed)
             .map_err(|_| Failure::new(Code::Network, "The network gave a wrong answer.", "contract call quorum"))
     }
 
     /// Reads the canonical block hash at `number`, requiring multi-RPC agreement when quorum is active.
     pub async fn block_hash(&self, number: u64) -> Result<B256, Failure> {
-        if !self.quorum_active() {
-            let block = self
-                .primary()
-                .get_block_by_number(number.into())
-                .await
-                .map_err(|_| Failure::network("eth_getBlockByNumber hash"))?
-                .ok_or_else(|| Failure::network("eth_getBlockByNumber hash"))?;
-            return Ok(block.header.hash);
-        }
-        let mut hashes = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Ok(Some(b)) = p.get_block_by_number(number.into()).await {
-                hashes.push(b.header.hash);
-            }
-        }
-        require_quorum_agreement(&hashes, "eth_getBlockByNumber hash quorum")
+        self.quorum_exact("eth_getBlockByNumber hash", "eth_getBlockByNumber hash quorum", |p| async move {
+            p.get_block_by_number(number.into()).await.ok().flatten().map(|b| b.header.hash)
+        }).await
     }
 
     /// Reads on-chain bytecode at `address`, requiring multi-RPC agreement when quorum is active.
     pub async fn code_at(&self, address: Address, block: BlockId) -> Result<Bytes, Failure> {
-        if !self.quorum_active() {
-            return self
-                .primary()
-                .get_code_at(address)
-                .block_id(block)
-                .await
-                .map_err(|_| Failure::network("eth_getCode"));
-        }
-        let mut codes = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Ok(code) = p.get_code_at(address).block_id(block).await {
-                codes.push(code);
-            }
-        }
-        require_quorum_agreement(&codes, "eth_getCode quorum")
+        self.quorum_exact("eth_getCode", "eth_getCode quorum", |p| async move {
+            p.get_code_at(address).block_id(block).await.ok()
+        }).await
     }
 
     /// Reads a transaction receipt, enforcing agreement on `(status, block_hash, block_number)`
     /// across >= 2 RPC endpoints when quorum is active.
-    pub async fn transaction_receipt(
-        &self,
-        tx_hash: B256,
-    ) -> Result<Option<alloy::rpc::types::TransactionReceipt>, Failure> {
+    pub async fn transaction_receipt(&self, tx_hash: B256) -> Result<Option<alloy::rpc::types::TransactionReceipt>, Failure> {
         if !self.quorum_active() {
-            return self
-                .primary()
-                .get_transaction_receipt(tx_hash)
-                .await
+            return self.primary().get_transaction_receipt(tx_hash).await
                 .map_err(|_| Failure::network("eth_getTransactionReceipt"));
         }
-        let mut receipts = Vec::with_capacity(self.providers.len());
-        let mut keys = Vec::with_capacity(self.providers.len());
-        for p in &self.providers {
-            if let Ok(Some(r)) = p.get_transaction_receipt(tx_hash).await {
-                keys.push((r.status(), r.block_hash, r.block_number));
-                receipts.push(r);
-            }
-        }
+        let receipts = self.collect_quorum(|p| async move { p.get_transaction_receipt(tx_hash).await.ok().flatten() }).await;
         if receipts.is_empty() {
             return Ok(None);
         }
+        let keys: Vec<_> = receipts.iter().map(|r| (r.status(), r.block_hash, r.block_number)).collect();
         let agreed_key = require_quorum_agreement(&keys, "eth_getTransactionReceipt quorum")?;
-        let matched = receipts
-            .into_iter()
-            .find(|r| (r.status(), r.block_hash, r.block_number) == agreed_key)
+        let matched = receipts.into_iter().find(|r| (r.status(), r.block_hash, r.block_number) == agreed_key)
             .ok_or_else(|| Failure::network("eth_getTransactionReceipt quorum"))?;
         Ok(Some(matched))
     }

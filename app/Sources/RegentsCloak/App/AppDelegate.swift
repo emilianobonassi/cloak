@@ -248,9 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeDoor() -> Door {
         let supervisor = Launch.supervisor, conversations = Launch.layout.conversations, manifest = Launch.manifest, near = self.near, nearMode = self.nearMode
-        let makeExchange: @Sendable (Bool) -> Exchange = { useTor in
-            { req, keep in useTor ? try await supervisor.exchange(request: req, keep: keep) : try await supervisor.exchangeDirect(request: req, keep: keep) }
-        }
+        let makeExchange: @Sendable (Bool) -> Exchange = { supervisor.tokenExchange(useTor: $0) }
         let makeVeniceTransport: @Sendable (Bool, String) -> VeniceTransport = { useTor, id in
             Remote.veniceTransport(identity: id) { useTor ? try await supervisor.venice($0) : try await supervisor.veniceDirect($0) }
         }
@@ -604,10 +602,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return instance
     }
 
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? { nil }
-    }
-
     private nonisolated static func mapOrbioFFIError(_ err: CloakFFIError) -> CloakDoor.Failure {
         switch err.code {
         case "capability_unsupported": return CloakDoor.Failure(422, "capability_unsupported", err.message)
@@ -635,7 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     nonisolated private static func ffiTorContext(useOrbioTor: Bool) async -> (dataDir: String, profile: String, viaTor: Bool, torProxy: String?) {
         await MainActor.run {
             let wantTor = useOrbioTor ? AppSettings.standard.orbioTor : AppSettings.standard.tokenTor
-            let proxy = wantTor ? Launch.supervisor.torSocket.map { ($0.hasPrefix("/") || $0.hasPrefix("socks") || $0.hasPrefix("unix://")) ? $0 : "socks5h://\($0)" } : nil
+            let proxy = Launch.supervisor.torProxyURL(enabled: wantTor)
             return (Launch.layout.support.path, AppSettings.standard.securityProfile.rawValue, wantTor, proxy)
         }
     }
@@ -733,7 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         throw CloakDoor.Failure(402, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first.")
                     }
                     payload["walletAddress"] = addr
-                    payload["privateKeyHex"] = key.map { String(format: "%02x", $0) }.joined()
+                    payload["privateKeyHex"] = key.cloakHexString
                     op = "opengradient.run_verified_chat"
                 } else {
                     op = "opengradient.run_private_chat"
@@ -789,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
         if let key = try? spec.kc.key(), !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         else if method == "POST" { throw LocalServerDiscovery.DiscoveryError.unreachable("Save a \(route.providerName) API key in Settings → Cloud first.") }
-        let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil); defer { session.finishTasksAndInvalidate() }
+        let session = URLSession(configuration: config, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil); defer { session.finishTasksAndInvalidate() }
         let (data, resp) = try await session.data(for: req); let code = (resp as? HTTPURLResponse)?.statusCode ?? 502
         var postParams = cfg; postParams["route"] = spec.doorRoute; postParams["status"] = code; postParams["isModels"] = (suffix == "/models"); postParams["bodyBase64"] = data.base64EncodedString()
         do {

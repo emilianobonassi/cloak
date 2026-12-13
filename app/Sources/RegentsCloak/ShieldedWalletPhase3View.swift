@@ -1,5 +1,5 @@
 import CloakChat
-import LocalAuthentication
+import CloakControl
 import OSLog
 import SwiftUI
 
@@ -11,7 +11,7 @@ private enum ShieldedPhase3Telemetry {
 @MainActor
 enum ShieldedOwnerAuthenticator {
     static func authenticate(reason: String) async -> Bool {
-        (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false
+        (try? await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)) != nil
     }
 }
 

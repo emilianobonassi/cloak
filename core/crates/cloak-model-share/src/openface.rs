@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1009,26 +1008,7 @@ fn finish_file_hashes(
 }
 
 fn hash_file_bep52_and_v1(data: &[u8], piece_length: u64, pad_final_piece: bool) -> FileHashOutput {
-    let pl = piece_length as usize;
-    let blocks_per_piece = pl / BEP52_BLOCK_SIZE;
-    let mut roots = Vec::new();
-    let mut v1_pieces = Vec::new();
-    for piece in data.chunks(pl) {
-        push_piece_root(&mut roots, piece, blocks_per_piece);
-        if pad_final_piece && piece.len() < pl {
-            let mut buf = vec![0u8; pl];
-            buf[..piece.len()].copy_from_slice(piece);
-            v1_pieces.extend_from_slice(&hex::decode(sha1_hex(&buf)).expect("valid sha1"));
-        } else {
-            v1_pieces.extend_from_slice(&hex::decode(sha1_hex(piece)).expect("valid sha1"));
-        }
-    }
-    finish_file_hashes(
-        hex::encode(Sha256::digest(data)),
-        &roots,
-        blocks_per_piece,
-        v1_pieces,
-    )
+    hash_reader_bep52_and_v1(&mut &data[..], piece_length, pad_final_piece).expect("in-memory read").1
 }
 
 fn benc_bytes(out: &mut Vec<u8>, b: &[u8]) {
@@ -1111,28 +1091,23 @@ pub struct PackedOpenFaceHybrid {
     pub files: Vec<OpenFaceFileEntry>,
 }
 
-/// Streaming single-pass BEP-52 Merkle + SHA-256 + Hybrid v1 SHA-1 file hasher (`O(numPieces)` RAM, `SM-10`).
-fn hash_file_streaming(path: &Path, piece_length: u64, pad_final_piece: bool) -> Result<(u64, FileHashOutput), OpenFaceError> {
-    let mut file = fs::File::open(path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+/// Streaming single-pass BEP-52 Merkle + SHA-256 + Hybrid v1 SHA-1 reader hasher (`O(numPieces)` RAM, `SM-10`).
+fn hash_reader_bep52_and_v1<R: std::io::Read>(reader: &mut R, piece_length: u64, pad_final_piece: bool) -> Result<(u64, FileHashOutput), OpenFaceError> {
     let pl = piece_length as usize;
     let blocks_per_piece = pl / BEP52_BLOCK_SIZE;
-
-    let mut file_sha = Sha256::new();
-    let mut total_bytes: u64 = 0;
+    let (mut file_sha, mut total_bytes) = (Sha256::new(), 0u64);
     let mut piece_buf = Vec::with_capacity(pl.min(1024 * 1024));
-    let mut piece_hashes: Vec<[u8; 32]> = Vec::new();
-    let mut v1_pieces = Vec::new();
+    let (mut piece_hashes, mut v1_pieces) = (Vec::new(), Vec::new());
     let mut chunk = vec![0u8; 64 * 1024];
 
     loop {
-        let n = file.read(&mut chunk).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+        let n = reader.read(&mut chunk).map_err(|e| OpenFaceError::Io(e.to_string()))?;
         if n == 0 { break; }
         let mut slice = &chunk[..n];
         file_sha.update(slice);
         total_bytes = total_bytes.saturating_add(n as u64);
         while !slice.is_empty() {
-            let need = pl - piece_buf.len();
-            let take = slice.len().min(need);
+            let take = slice.len().min(pl - piece_buf.len());
             piece_buf.extend_from_slice(&slice[..take]);
             slice = &slice[take..];
             if piece_buf.len() == pl {
@@ -1142,22 +1117,17 @@ fn hash_file_streaming(path: &Path, piece_length: u64, pad_final_piece: bool) ->
             }
         }
     }
-
     if !piece_buf.is_empty() {
         push_piece_root(&mut piece_hashes, &piece_buf, blocks_per_piece);
-        if pad_final_piece && piece_buf.len() < pl {
-            piece_buf.resize(pl, 0);
-        }
+        if pad_final_piece && piece_buf.len() < pl { piece_buf.resize(pl, 0); }
         v1_pieces.extend_from_slice(&hex::decode(sha1_hex(&piece_buf)).expect("valid sha1"));
     }
+    Ok((total_bytes, finish_file_hashes(hex::encode(file_sha.finalize()), &piece_hashes, blocks_per_piece, v1_pieces)))
+}
 
-    let hashes = finish_file_hashes(
-        hex::encode(file_sha.finalize()),
-        &piece_hashes,
-        blocks_per_piece,
-        v1_pieces,
-    );
-    Ok((total_bytes, hashes))
+fn hash_file_streaming(path: &Path, piece_length: u64, pad_final_piece: bool) -> Result<(u64, FileHashOutput), OpenFaceError> {
+    let mut file = fs::File::open(path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+    hash_reader_bep52_and_v1(&mut file, piece_length, pad_final_piece)
 }
 
 /// Packs `(relative_path, bytes)` into a deterministic OpenFace Spec v1 Hybrid BitTorrent v1+v2

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { AlertTriangle, CheckCircle2, Copy, Info, Loader2, RefreshCw, ShieldAlert, Usb } from "lucide-react";
 import { StatusPill } from "./Controls";
 import { AlertBanner, FormRow, KvList, SectionCard, SubtlePanel } from "./primitives";
@@ -7,7 +7,7 @@ import { formatHardwareModelName, formatHardwareTransport, shortShieldedAddress 
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { deviceNoun, secretBackingName, type CloakPlatform } from "../lib/platform";
 import { errText, formatInt } from "../lib/format";
-import { useAsyncAction } from "../lib/hooks";
+import { useAsyncAction, useSeqGuard } from "../lib/hooks";
 
 const MonoInput = ({ id, label, value, placeholder, type = "text", onChange }: { id: string; label: string; value: string; placeholder: string; type?: string; onChange: (v: string) => void }) => (
   <FormRow label={label} htmlFor={id}><input id={id} type={type} autoComplete="off" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} className="cloak-input font-mono-cloak w-full" /></FormRow>
@@ -23,16 +23,16 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
   const [accountIndex, setAccountIndex] = useState(0), [selectedId, setSelectedId] = useState("");
   const [form, setForm] = useState({ address: "", sig: "", fw: "", app: "", ack: false });
   const [scanErr, setScanErr] = useState<string | null>(null), [showMinVer, setShowMinVer] = useState(false);
-  const id = useId(), scanSeqRef = useRef(0);
+  const id = useId(), scanSeq = useSeqGuard();
 
   const refreshDevices = useCallback(async (idx: number) => {
-    const seq = ++scanSeqRef.current; setLoading(true); setScanErr(null);
+    const seq = scanSeq.next(); setLoading(true); setScanErr(null);
     try {
       const resp = await shieldedWalletIpc.hardwareDevices(idx);
-      if (scanSeqRef.current !== seq) return;
+      if (!scanSeq.isCurrent(seq)) return;
       setData(resp); setSelectedId((prev) => prev && resp.devices.some((d) => d.deviceId === prev && d.versionAllowed) ? prev : (resp.devices.find((d) => d.versionAllowed)?.deviceId ?? ""));
-    } catch (err) { if (scanSeqRef.current === seq) setScanErr(errText(err)); } finally { if (scanSeqRef.current === seq) setLoading(false); }
-  }, []);
+    } catch (err) { if (scanSeq.isCurrent(seq)) setScanErr(errText(err)); } finally { if (scanSeq.isCurrent(seq)) setLoading(false); }
+  }, [scanSeq]);
   useEffect(() => { void refreshDevices(accountIndex); }, [accountIndex, refreshDevices]);
 
   const sel: HardwareDeviceDto | null = data?.devices.find((d) => d.deviceId === selectedId && d.versionAllowed) ?? null;

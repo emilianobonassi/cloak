@@ -58,7 +58,7 @@ pub fn detect_clipboard_secret_kinds(text: &str) -> Vec<String> {
 #[cfg(not(windows))] fn hash_marker(text: &str) -> u64 {
     let d = ClipboardGuardState::hash_text(text); u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
-#[cfg(any(not(windows), test))] fn should_clear_clipboard_by_hash(current_text: Option<&str>, expected_hash: [u8; 32]) -> bool {
+#[cfg(test)] fn should_clear_clipboard_by_hash(current_text: Option<&str>, expected_hash: [u8; 32]) -> bool {
     current_text.is_some_and(|text| ClipboardGuardState::hash_text(text) == expected_hash)
 }
 
@@ -117,17 +117,8 @@ impl AutoClearClipboard {
 
 #[tauri::command]
 pub async fn copy_private_key(private_key_hex: String, app: AppHandle, guard_state: State<'_, Arc<ClipboardGuardState>>) -> Result<(), AppError> {
-    guard_state.mark_seen(&private_key_hex);
-    #[cfg(not(windows))] let expected_hash = ClipboardGuardState::hash_text(&private_key_hex);
-    write_text_raw(&app, private_key_hex, true).map_err(clipboard_failed("copy the key"))?;
-    #[cfg(windows)] let copied = clipboard_change_count();
-    let guard_after = Arc::clone(&guard_state);
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        #[cfg(windows)] let should_clear = clipboard_change_count() == copied;
-        #[cfg(not(windows))] let should_clear = should_clear_clipboard_by_hash(app.clipboard().read_text().ok().as_deref(), expected_hash);
-        if should_clear { guard_after.mark_seen(""); let _ = app.clipboard().clear(); }
-    });
+    let cb = Arc::new(AutoClearClipboard::new(Arc::new(SystemClipboardBacking::with_guard(app, Arc::clone(&guard_state))), Duration::from_secs(60)));
+    cb.copy_with_auto_clear(&private_key_hex, true).map_err(clipboard_failed("copy the key"))?;
     Ok(())
 }
 pub fn spawn_clipboard_secret_guard(app: AppHandle, runtime: Arc<CloakRuntime>, guard_state: Arc<ClipboardGuardState>) {

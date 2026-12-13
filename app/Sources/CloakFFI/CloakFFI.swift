@@ -28,6 +28,7 @@ private struct AnyEncodableJSON: Encodable {
         }
     }
 }
+public struct CloakFFIDataDirParams: Encodable, Sendable { public let dataDir: String; public init(dataDir: String) { self.dataDir = dataDir } }
 public enum CloakFFI {
     private final class CodecBox: @unchecked Sendable {
         let encoder: JSONEncoder, decoder: JSONDecoder
@@ -44,9 +45,17 @@ public enum CloakFFI {
     private static let codec = Mutex(CodecBox())
     public static var abiVersion: String { takeString(cloak_ffi_version()) ?? "unknown" }
     public static func invoke<P: Encodable, R: Decodable>(_ op: String, params: P) throws -> R { let reqStr = try encodeJSON(InvokeEnvelope(op: op, params: params)); return try decodeResponse(reqStr.withCString { takeString(cloak_ffi_invoke($0)) }) }
-    public static func invokeRaw<R: Decodable>(_ op: String, rawParamsJSON: String = "{}") throws -> R { let reqStr = "{\"op\":\(try encodeJSON(op)),\"params\":\(rawParamsJSON)}"; return try decodeResponse(reqStr.withCString { takeString(cloak_ffi_invoke($0)) }) }
     public static func invoke<R: Decodable>(_ op: String) throws -> R { try invoke(op, params: EmptyParams()) }
     public static func invokeVoid<P: Encodable>(_ op: String, params: P) throws { let _: AnyCodableNull? = try invoke(op, params: params) }
+    public static func invokeDetached<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P) async throws -> R {
+        try await Task.detached(priority: .userInitiated) { try invoke(op, params: params) }.value
+    }
+    public static func invokeDetached<R: Decodable & Sendable>(_ op: String) async throws -> R {
+        try await Task.detached(priority: .userInitiated) { try invoke(op) }.value
+    }
+    public static func invokeRawJSONData<P: Encodable>(_ op: String, params: P) throws -> Data {
+        try invokeRawJSONData(op, rawParamsJSON: try encodeJSON(params))
+    }
     public static func invokeRawJSONData(_ op: String, rawParamsJSON: String = "{}") throws -> Data {
         let reqStr = "{\"op\":\(try encodeJSON(op)),\"params\":\(rawParamsJSON)}"
         guard let raw = reqStr.withCString({ takeString(cloak_ffi_invoke($0)) }), let data = raw.data(using: .utf8), let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CloakFFIError(code: "null_response", message: "cloak-ffi returned invalid JSON") }
@@ -179,10 +188,6 @@ public struct MobileMeshPinnedModelDTO: Codable, Equatable, Sendable, Identifiab
     public let id, name, family, format: String; public let commitSha: String?; public let sizeBytes: UInt64
     public let loaded, pinned, activeForConnectedApps, appleSiliconMlx: Bool; public let contextWindow: UInt32; public let capabilities, verifiedChecks: [String]; public let measuredTokPerSec: Double?
 }
-public struct CloudEscalationBundleDTO: Codable, Equatable, Sendable {
-    public let destinationRoute, destinationHost, targetModel, outboundPayload: String; public let includedSections, secretKinds, allowedFallbackRoutes: [String]
-    public let omittedEarlierTurns, secretsScrubbedCount, entitiesMaskedCount: Int; public let completenessWarning: String?; public let spendLimitMicroUsd: UInt64?; public let singleTurnOnly: Bool; public let approvalFingerprint: String
-}
 public struct HermesProfileStatusDTO: Codable, Equatable, Sendable, Identifiable { public let name, homeDir, configPath: String; public let isActive, providerWired, activeModelRouted, localAuxEnabled, contextMcpWired, pluginInstalled, hasMemories: Bool; public var id: String { name } }
 public struct HermesInstallationStatusDTO: Codable, Equatable, Sendable { public let detected, hasDesktopApp: Bool; public let desktopAppPath, desktopVariant: String?; public let hasCli: Bool; public let cliPath: String?; public let activeProfile: String; public let profiles: [HermesProfileStatusDTO] }
 public struct HermesWireOptionsDTO: Codable, Equatable, Sendable {
@@ -221,9 +226,7 @@ public struct ModelMatrixRefreshResultDTO: Codable, Equatable, Sendable { public
 public struct RepetitionGuardResultDTO: Codable, Equatable, Sendable { public let loopDetected: Bool; public let cleanedText: String; public let trimmedTokens: Int; public let reason: String?; public let suggestedPresencePenalty: Float? }
 public struct AdoptableWeightCandidateDTO: Codable, Equatable, Sendable, Identifiable { public let id, source, displayName, format, path: String; public let sizeBytes: UInt64; public let alreadyPinned, fitsRam: Bool }
 public struct AgentSessionImportReportDTO: Codable, Equatable, Sendable { public let conversations: [RecipeConversationInputDTO]; public let sourcesScanned: [String]; public let filesScanned, secretsRedacted, piiMasked: Int }
-public struct PrefixCacheDiagnosticDTO: Codable, Equatable, Sendable { public let promptTokens, cachedTokens: UInt64?; public let hitRatePct: UInt8?; public let stablePrefixMessages: Int; public let cacheBusters: [String] }
 public struct LoraMetricsPointDTO: Codable, Equatable, Sendable, Identifiable { public let iter: UInt32; public let trainLoss, valLoss, tokensPerSec: Double?; public let etaSeconds: UInt64?; public var id: UInt32 { iter } }
-public struct LoraPromotionDecisionDTO: Codable, Equatable, Sendable { public let promoteRecommended: Bool; public let qualityDeltaPct, speedRatio: Double; public let summary: String }
 public struct SpeculativeQualificationReportDTO: Codable, Equatable, Sendable { public let keepEnabled: Bool; public let baselineTokPerSec, draftTokPerSec, speedupRatio: Double; public let summary: String }
 public struct LocalRoutineSpecDTO: Codable, Equatable, Sendable, Identifiable {
     public let id, title, scheduleCron, prompt: String; public let allowWebResearch, enabled: Bool; public let lastRunAt, lastSummary: String?
@@ -268,8 +271,8 @@ public extension CloakFFI {
     static func platformIsolationPosture() throws -> PlatformIsolationPostureDTO { try invoke("models.platform_isolation_posture") }
     static func mobileCompanionPinnedModels(dataDir: String? = nil) throws -> [MobileMeshPinnedModelDTO] { struct R: Encodable { let dataDir: String? }; return try invoke("models.export_mobile_mesh_models", params: R(dataDir: dataDir)) }
     static func exportModelRecipeJSON(artifactID: String, sourceDeviceLabel: String, dataDir: String? = nil) throws -> String {
-        let req = try encodeJSON(["dataDir": dataDir as Any, "artifactId": artifactID, "sourceDeviceLabel": sourceDeviceLabel].compactMapValues { $0 as? String })
-        return String(data: try invokeRawJSONData("models.export_recipe_bundle", rawParamsJSON: req), encoding: .utf8) ?? "{}"
+        struct R: Encodable { let dataDir: String?; let artifactId, sourceDeviceLabel: String }
+        return String(data: try invokeRawJSONData("models.export_recipe_bundle", params: R(dataDir: dataDir, artifactId: artifactID, sourceDeviceLabel: sourceDeviceLabel)), encoding: .utf8) ?? "{}"
     }
     static func importModelRecipeJSON(_ recipeJSON: String, dataDir: String? = nil) throws -> PinnedArtifactStoreDTO { struct R: Encodable { let dataDir: String?; let recipeJson: String }; struct O: Decodable { let store: PinnedArtifactStoreDTO }; return try (invoke("models.import_recipe_bundle", params: R(dataDir: dataDir, recipeJson: recipeJSON)) as O).store }
     static func recommendedModels(ramBytes: UInt64, engineBuild: UInt32? = nil) throws -> [CatalogModelPick] { struct R: Encodable { let ramBytes: UInt64; let engineBuild: UInt32? }; return try invoke("models.recommended", params: R(ramBytes: ramBytes, engineBuild: engineBuild)) }
@@ -360,9 +363,6 @@ public extension CloakFFI {
     static func parseLoraMetricLine(_ line: String, totalIters: UInt32, step1StartedMs: UInt64?, nowMs: UInt64) throws -> LoraMetricsPointDTO? {
         struct R: Encodable { let line: String; let totalIters: UInt32; let step1StartedMs: UInt64?; let nowMs: UInt64 }; return try invoke("local_ai.lora_parse_metric", params: R(line: line, totalIters: totalIters, step1StartedMs: step1StartedMs, nowMs: nowMs))
     }
-    static func evaluateLoraPromotion(basePassPct: Double, adapterPassPct: Double, baseTps: Double, adapterTps: Double) throws -> LoraPromotionDecisionDTO {
-        struct R: Encodable { let basePassPct, adapterPassPct, baseTps, adapterTps: Double }; return try invoke("local_ai.lora_evaluate_promotion", params: R(basePassPct: basePassPct, adapterPassPct: adapterPassPct, baseTps: baseTps, adapterTps: adapterTps))
-    }
     static func qualifySpeculativeLoopback(baseURL: String, targetModel: String, draftModel: String) throws -> SpeculativeQualificationReportDTO {
         struct R: Encodable { let baseUrl, targetModel, draftModel: String }; return try invoke("local_ai.speculative_qualify", params: R(baseUrl: baseURL, targetModel: targetModel, draftModel: draftModel))
     }
@@ -398,7 +398,7 @@ public extension CloakFFI {
     }
     static func registerTaskMarginBudget(dataDir: String, taskID: String, rewardMicroUSD: UInt64, marginCapBps: UInt16, harnessID: String? = nil) throws {
         struct R: Encodable { let dataDir, taskId: String; let rewardMicroUsd: UInt64; let marginCapBps: UInt16; let harnessId: String? }
-        let _: EmptyObj = try invoke("taskmarket.register_margin_budget", params: R(dataDir: dataDir, taskId: taskID, rewardMicroUsd: rewardMicroUSD, marginCapBps: marginCapBps, harnessId: harnessID))
+        try invokeVoid("taskmarket.register_margin_budget", params: R(dataDir: dataDir, taskId: taskID, rewardMicroUsd: rewardMicroUSD, marginCapBps: marginCapBps, harnessId: harnessID))
     }
     static func checkTaskMarginBudget(dataDir: String, taskID: String, estimatedMicroUSD: UInt64) throws -> TaskMarginCheckDTO? {
         struct R: Encodable { let dataDir, taskId: String; let estimatedMicroUsd: UInt64 }
@@ -407,17 +407,16 @@ public extension CloakFFI {
     }
     static func recordTaskCloudSpend(dataDir: String, taskID: String, spentMicroUSD: UInt64, harnessID: String? = nil) throws {
         struct R: Encodable { let dataDir, taskId: String; let spentMicroUsd: UInt64; let harnessId: String? }
-        let _: EmptyObj = try invoke("taskmarket.record_cloud_spend", params: R(dataDir: dataDir, taskId: taskID, spentMicroUsd: spentMicroUSD, harnessId: harnessID))
+        try invokeVoid("taskmarket.record_cloud_spend", params: R(dataDir: dataDir, taskId: taskID, spentMicroUsd: spentMicroUSD, harnessId: harnessID))
     }
     static func runLocalDisclosureReview(baseURL: String, modelID: String, draftText: String, userRule: String) throws -> AdvisoryDisclosureReviewDTO {
         struct R: Encodable { let baseUrl, modelId, draftText, userRule: String }
         return try invoke("taskmarket.run_local_disclosure_review", params: R(baseUrl: baseURL, modelId: modelID, draftText: draftText, userRule: userRule))
     }
     static func prepareTaskmarketCompanionApprovalData(dataDir: String, opID: String) throws -> Data? {
-        let req = try JSONSerialization.data(withJSONObject: ["dataDir": dataDir, "opId": opID])
-        let raw = try invokeRawJSONData("taskmarket.prepare_companion_approval", rawParamsJSON: String(decoding: req, as: UTF8.self))
+        struct R: Encodable { let dataDir, opId: String }
+        let raw = try invokeRawJSONData("taskmarket.prepare_companion_approval", params: R(dataDir: dataDir, opId: opID))
         guard let obj = try JSONSerialization.jsonObject(with: raw) as? [String: Any], let appObj = obj["approval"], !(appObj is NSNull) else { return nil }
         return try JSONSerialization.data(withJSONObject: appObj)
     }
-    private struct EmptyObj: Decodable {}
 }

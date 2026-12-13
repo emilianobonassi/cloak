@@ -1,27 +1,9 @@
 import Foundation
 
-public struct SurplusRequest: Sendable, Equatable {
-    public let method: String, url: URL, headers: [String: String], body: Data?
-    public init(method: String, url: URL, headers: [String: String], body: Data?) { self.method = method; self.url = url; self.headers = headers; self.body = body }
-}
-
-extension SurplusRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "\(method) \(url.path)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: ["request": description]) }
-}
-
-public struct SurplusResponse: Sendable {
-    public let status: Int, headers: [String: String], body: AsyncThrowingStream<Data, any Error>
-    public init(status: Int, headers: [String: String], body: AsyncThrowingStream<Data, any Error>) { self.status = status; self.headers = headers; self.body = body }
-}
-
-public struct SurplusUnreachable: Error, Sendable {
-    public let sent: Bool
-    public init(sent: Bool) { self.sent = sent }
-}
-
-public typealias SurplusTransport = @Sendable (SurplusRequest) async throws(SurplusUnreachable) -> SurplusResponse
+public typealias SurplusRequest = VeniceRequest
+public typealias SurplusResponse = VeniceResponse
+public typealias SurplusUnreachable = VeniceUnreachable
+public typealias SurplusTransport = VeniceTransport
 
 public enum SurplusAuth: Sendable {
     case key(String), wallet(VeniceSigner, permit2Typed: (@Sendable (Data) async throws -> String)? = nil)
@@ -415,21 +397,15 @@ public struct Surplus: Sendable {
     }
 
     static func carry(_ request: SurplusRequest, _ transport: SurplusTransport) async throws(SurplusStop) -> SurplusResponse {
-        guard !Task.isCancelled else { throw SurplusStop(.cancelled, sent: false, "cancelled before sending") }
-        do { return try await transport(request) } catch {
-            throw Task.isCancelled ? SurplusStop(.cancelled, sent: error.sent, "cancelled while waiting") : SurplusStop(.unreachable, sent: error.sent, "transport did not carry \(request)")
+        try await StreamHTTP.carry(request, transport) { sent, cancelled, detail in
+            SurplusStop(cancelled ? .cancelled : .unreachable, sent: sent, detail)
         }
     }
 
     static func whole(_ response: SurplusResponse, maxBytes: Int = 1 << 20) async throws(SurplusStop) -> Data {
-        var body = Data()
-        do {
-            for try await piece in response.body { body += piece; guard body.count <= maxBytes else { throw SurplusStop(.failed, sent: true, "response exceeded \(maxBytes) bytes") } }
-        } catch let stop as SurplusStop { throw stop } catch {
-            throw Task.isCancelled ? SurplusStop(.cancelled, sent: true, "cancelled while reading") : SurplusStop(.unreachable, sent: true, "the response broke off")
+        try await StreamHTTP.whole(response, maxBytes: maxBytes) { kind, detail in
+            switch kind { case .tooLarge: SurplusStop(.failed, sent: true, detail); case .cancelled: SurplusStop(.cancelled, sent: true, detail); case .broken: SurplusStop(.unreachable, sent: true, detail) }
         }
-        guard !Task.isCancelled else { throw SurplusStop(.cancelled, sent: true, "cancelled while reading") }
-        return body
     }
 
     static func readStream(_ response: SurplusResponse, model: String, now: Date, partial: @Sendable (String) -> Void) async throws(SurplusStop) -> SurplusAnswer {

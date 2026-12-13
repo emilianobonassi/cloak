@@ -478,7 +478,7 @@ struct AntseedMarketSection: View {
             if !offer.categories.isEmpty { Text(offer.categories.joined(separator: " · ")).foregroundStyle(.secondary) }
             Text(offer.route).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             TMFlowLayout(spacing: 8) {
-                Button("Copy route") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(offer.route, forType: .string) }
+                Button("Copy route") { _ = Clipboard.copy(offer.route) }
                 if offer.chat {
                     Button(mode.marketFailure == nil ? "Review in Use" : "Refresh offers") {
                         if mode.marketFailure == nil { choose(offer.key) } else { refresh() }

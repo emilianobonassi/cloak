@@ -139,7 +139,7 @@ struct GeneralPane: View {
                 HStack(alignment: .center, spacing: 10) {
                     if !stalePacks.isEmpty {
                         let totalBytes = stalePacks.reduce(Int64(0)) { $0 + Int64($1.archiveSize) }
-                        let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                        let sizeText = CloakByteFormat.string(totalBytes)
                         VStack(alignment: .leading, spacing: 2) {
                             Label("\(stalePacks.count) runtime \(stalePacks.count == 1 ? "pack needs" : "packs need") updating", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                                 .font(.callout.weight(.semibold)).foregroundStyle(.orange)
@@ -180,11 +180,11 @@ struct GeneralPane: View {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(alignment: .center, spacing: 8) {
                             Text(pack.title).font(.callout.weight(.medium))
-                            runtimePackStatusPill(st)
+                            RuntimePackStatusPill(state: st, verifiedLabel: true)
                             Spacer(minLength: 8)
                             switch st {
                             case .stalePin:
-                                Button("Update \(ByteCountFormatter.string(fromByteCount: Int64(pack.archiveSize), countStyle: .file))") {
+                                Button("Update \(CloakByteFormat.string(pack.archiveSize))") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
                                 }.controlSize(.small).disabled(profile == .localOnly)
                             case .downloading, .extracting:
@@ -193,49 +193,17 @@ struct GeneralPane: View {
                                 Button("Retry") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
                                 }.controlSize(.small).disabled(profile == .localOnly)
-                            case .installed, .bundled, .notInstalled:
-                                EmptyView()
+                            case .installed, .bundled, .notInstalled: EmptyView()
                             }
                         }
-                        switch st {
-                        case .downloading(let done, let total):
-                            if total > 0 {
-                                let pct = min(100, Int((Double(done) / Double(total)) * 100.0))
-                                HStack(spacing: 8) {
-                                    ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel("Downloading \(pack.title)")
-                                    Text("\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) (\(pct)%)")
-                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                            } else {
-                                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Connecting and downloading…").font(.caption).foregroundStyle(.secondary) }
-                            }
-                        case .extracting:
-                            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Verifying SHA-256 and unpacking…").font(.caption).foregroundStyle(.secondary) }
-                        case .stalePin:
-                            Text("Installed files match an earlier Cloak release. Update to match this build’s verified SHA-256 pin.")
-                                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        case .failed(let message):
-                            Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        case .installed, .bundled:
-                            Text("SHA-256 verified and installed.").font(.caption).foregroundStyle(.green)
-                        case .notInstalled:
-                            EmptyView()
-                        }
+                        RuntimePackStateDetail(
+                            state: st, progressLabel: "Downloading \(pack.title)",
+                            staleNote: "Installed files match an earlier Cloak release. Update to match this build’s verified SHA-256 pin.",
+                            verifiedNote: "SHA-256 verified and installed.")
                         DownloadSourceLink(url: pack.archiveURL)
                     }.padding(.vertical, 2)
                 }
             }
-        }
-    }
-
-    private func runtimePackStatusPill(_ state: RuntimePackManager.PackState) -> StatusPill {
-        switch state {
-        case .bundled, .installed: StatusPill("Verified", .ready)
-        case .stalePin: StatusPill("Update required", .attention)
-        case .downloading: StatusPill("Downloading", .working)
-        case .extracting: StatusPill("Verifying SHA-256", .working)
-        case .failed: StatusPill("Failed", .attention)
-        case .notInstalled: StatusPill("Not installed", .off)
         }
     }
 

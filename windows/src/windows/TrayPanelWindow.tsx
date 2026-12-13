@@ -13,7 +13,7 @@ import {
 } from "../types/cloak";
 import { cloakIpc, isTauriRuntime, plural, type TrayScreen } from "../lib/ipc";
 import { downloadWord, errText, formatBytesProgress } from "../lib/format";
-import { useAsyncAction, useTauriEvent, useWindowReady } from "../lib/hooks";
+import { useAsyncAction, useCopyText, useSeqGuard, useTauriEvent, useWindowReady } from "../lib/hooks";
 import { CloakTileLogo } from "../components/BrandMark";
 import { StatusPill, Switch } from "../components/Controls";
 import { ProgressBar, ShowMoreFooter } from "../components/primitives";
@@ -65,16 +65,16 @@ export function TrayPanelWindow() {
   const [pinned, setPinned] = useState<PinnedAppDto[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]), [phase3, setPhase3] = useState<Phase3RuntimeStatusDto | null>(null);
   const [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null), [models, setModels] = useState<GgufModelStatusDto[]>([]), [downloads, setDownloads] = useState<Record<string, ModelDownloadProgressEvent>>({});
   const [version, setVersion] = useState("0.11.0"), [draft, setDraft] = useState(""), [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null);
-  const [pinnedLimit, setPinnedLimit] = useState(50), [submittingDraft, setSubmittingDraft] = useState(false), [showEndpoints, setShowEndpoints] = useState(false), [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const refreshSeqRef = useRef(0), submittingDraftRef = useRef(false), copyTimerRef = useRef<number | null>(null);
+  const [pinnedLimit, setPinnedLimit] = useState(50), [submittingDraft, setSubmittingDraft] = useState(false), [showEndpoints, setShowEndpoints] = useState(false);
+  const refreshSeq = useSeqGuard(), submittingDraftRef = useRef(false), { copiedKey, copy: copyText } = useCopyText();
 
   const fail = (e: unknown) => setProblem(errText(e)), run = <T,>(p: Promise<T>, onOk?: (v: T) => void) => { setProblem(null); p.then(onOk, fail); };
   const refresh = useEffectEvent(() => {
-    const seq = ++refreshSeqRef.current;
+    const seq = refreshSeq.next();
     run(
       Promise.all([cloakIpc.getAppState(), cloakIpc.listConnectedApps(), cloakIpc.listPermissionGrants(), cloakIpc.getPinnedApps(), cloakIpc.listRecentActivity(), cloakIpc.getPhase3RuntimeStatus(), cloakIpc.getManagedLlamaStatus(), cloakIpc.listGgufCatalog()]),
       ([snap, connected, permGrants, pins, recent, p3, managed, catalog]) => {
-        if (refreshSeqRef.current !== seq) return;
+        if (!refreshSeq.isCurrent(seq)) return;
         setState(snap); setApps(connected); setGrants(permGrants); setPinned(pins); setActivity(recent); setPhase3(p3); setLlama(managed); setModels(catalog.models);
         setDownloads((prev) => syncActiveDownloads(prev, catalog));
       },
@@ -98,7 +98,7 @@ export function TrayPanelWindow() {
     refresh(); let stopFocus: (() => void) | undefined, live = true;
     if (isTauriRuntime()) { void getCurrentWindow().onFocusChanged(({ payload: f }) => { if (f) refresh(); else { setChoosingFor(null); setShowEndpoints(false); } }).then((u) => { if (live) stopFocus = u; else u(); }); getVersion().then(setVersion, () => {}); }
     const onKey = (e: KeyboardEvent) => onKeyDown(e); window.addEventListener("keydown", onKey);
-    return () => { live = false; stopFocus?.(); window.removeEventListener("keydown", onKey); if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); };
+    return () => { live = false; stopFocus?.(); window.removeEventListener("keydown", onKey); };
   }, []);
 
   const openMain = (screen: TrayScreen) => { dismiss().then(() => cloakIpc.openMainWindow(screen)).catch(fail); };
@@ -107,12 +107,7 @@ export function TrayPanelWindow() {
     try { setPhase3(part === "tor" ? await cloakIpc.startTorDaemon() : await cloakIpc.startZkapiVm()); }
     catch (err) { const r = await cloakIpc.getPhase3RuntimeStatus(); setPhase3(r); if (!(part === "tor" ? r.torStop : r.vmStop)) fail(err); }
   });
-  const copyFlash = (key: string, text: string) => {
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1500);
-  };
+  const copyFlash = (key: string, text: string) => { void copyText(text, undefined, key); };
   const submitDraft = async (e: FormEvent) => {
     e.preventDefault(); const text = draft.trim();
     if (!text || submittingDraftRef.current) return;

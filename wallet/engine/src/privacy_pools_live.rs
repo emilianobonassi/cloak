@@ -29,16 +29,16 @@ use crate::{
     chain::{Erc20, QuorumRpc},
     phase3_swap_ai::{format_units_decimal, parse_decimal_to_units},
     privacy_pools::{
-        AssetRoute, BrokerHttpRequest, BrokerPolicy, BrokerRole, CeremonyTier,
-        PINNED_APP_IDENTIFIER, PrivacyPoolsBroker, PrivacyPoolsChainManifest, PrivacyPoolsOpKind,
-        SandboxedPrivacyPoolsWorker, VerifiedArtifactCache, VerifiedCircuitFiles, base64_decode,
-        base64_encode, frozen_chain_manifests, pinned_circuit_artifacts,
+        AssetRoute, BrokerPolicy, BrokerRole, CeremonyTier, PINNED_APP_IDENTIFIER,
+        PrivacyPoolsBroker, PrivacyPoolsChainManifest, PrivacyPoolsOpKind,
+        SandboxedPrivacyPoolsWorker, VerifiedArtifactCache, VerifiedCircuitFiles,
+        pinned_circuit_artifacts,
     },
     privacy_pools_lifecycle::{
         PrivacyPoolsNoteRecord, PrivacyPoolsNoteStatus, PrivacyPoolsRecoveryRow,
-        PrivacyPoolsVaultState, PrivacyPoolsVaultStore,
+        PrivacyPoolsVaultState, PrivacyPoolsVaultStore, random_bn254_scalar_hex,
     },
-    privacy_pools_tx::{BuildSignedTxRequest, build_and_sign_eip1559_tx},
+    privacy_pools_tx::{BuildSignedTxRequest, SignedPrivacyPoolsTx, build_and_sign_eip1559_tx},
     protocol::{Code, Failure, PoolStatsSnapshot, Progress, Step},
     session::Report,
 };
@@ -298,7 +298,7 @@ pub fn unsupported_chain_state(chain_id: u64, chain_name: &str) -> PrivacyPoolsL
 
 impl PrivacyPoolsLiveSession {
     pub fn open_if_supported(chain_id: u64, rpc_url: String, state_dir: &Path, vault_secret: &[u8; 32]) -> Result<Option<Self>, Failure> {
-        let Some(manifest) = frozen_chain_manifests().into_iter().find(|m| m.chain_id == chain_id) else { return Ok(None); };
+        let Some(manifest) = PrivacyPoolsChainManifest::find_chain(chain_id) else { return Ok(None); };
         let mut policy = BrokerPolicy::new(Duration::from_secs(45));
         policy.allow_url(BrokerRole::PpRpc, &rpc_url)?;
         policy.allow_url(BrokerRole::PpAsp, manifest.asp_base_url)?;
@@ -551,9 +551,7 @@ impl PrivacyPoolsLiveSession {
                 }
             }
         }
-        self.cached_asp_leaves = asp["leavesHex"].as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
+        self.cached_asp_leaves = parse_string_array(&asp["leavesHex"]);
         let leaf_count = asp["leafCount"].as_u64().unwrap_or(self.cached_asp_leaves.len() as u64);
         if leaf_count > 0 { self.state.last_asp_leaf_count = leaf_count; }
         let snapshot_block = self.refresh_merkle_trees(&op_id, latest_block).await?;
@@ -580,7 +578,7 @@ impl PrivacyPoolsLiveSession {
                     let status = if item["spent"] == Value::Bool(true) { PrivacyPoolsNoteStatus::Spent }
                         else if self.is_commitment_label_in_asp(c, Some(lbl)) { PrivacyPoolsNoteStatus::AspApprovedSpendable }
                         else { PrivacyPoolsNoteStatus::AspScreeningPending };
-                    self.state.notes.push(PrivacyPoolsNoteRecord {
+                    self.state.push_note_unique(PrivacyPoolsNoteRecord {
                         commitment: c.to_owned(), nullifier: nf.to_owned(), label: lbl.to_owned(),
                         asset_symbol: self.symbol_for_pool_asset(tok), pool_asset_address: tok.to_owned(), amount_raw: val,
                         status, deposit_tx_hash: item["txHash"].as_str().map(str::to_owned),
@@ -595,9 +593,7 @@ impl PrivacyPoolsLiveSession {
             }
         }
 
-        let approved: BTreeSet<String> = asp["approvedLabels"].as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
+        let approved: BTreeSet<String> = parse_string_array(&asp["approvedLabels"]).into_iter().collect();
         for note in &mut self.state.notes {
             if note.status == PrivacyPoolsNoteStatus::AspScreeningPending && approved.contains(&note.label) {
                 note.status = transition_note_status(note.status, PrivacyPoolsNoteStatus::AspApprovedSpendable)?;
@@ -637,10 +633,7 @@ impl PrivacyPoolsLiveSession {
             .map(|n| n.nullifier.clone())
             .collect();
         if !active_nfs.is_empty() {
-            let spent_res = self.call_worker("check_nullifiers_spent", json!({
-                "rpcUrl": self.rpc_url, "poolVault": self.manifest.pool_vault,
-                "nullifiers": active_nfs, "opId": op_id,
-            })).await?;
+            let spent_res = self.check_nullifiers_spent_worker(&op_id, &active_nfs).await?;
             if let Some(map) = spent_res["results"].as_object() {
                 for note in &mut self.state.notes {
                     if matches!(note.status, PrivacyPoolsNoteStatus::AspScreeningPending | PrivacyPoolsNoteStatus::AspApprovedSpendable)
@@ -672,12 +665,8 @@ impl PrivacyPoolsLiveSession {
                 "pp trees unknown_root",
             ));
         }
-        self.cached_state_leaves = trees["stateLeavesHex"].as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
-        self.cached_keystore_leaves = trees["keystoreLeavesHex"].as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
+        self.cached_state_leaves = parse_string_array(&trees["stateLeavesHex"]);
+        self.cached_keystore_leaves = parse_string_array(&trees["keystoreLeavesHex"]);
         Ok(trees["snapshotBlockNumber"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
     }
 
@@ -730,10 +719,7 @@ impl PrivacyPoolsLiveSession {
         let op_id = format!("prep-{}", random_hex_tag());
         let now = unix_now();
         self.prepared.retain(|_, p| p.plan.expires_at_unix > now);
-        let in_flight_nullifiers: BTreeSet<&str> = self.state.recovery_rows.values()
-            .filter(|r| matches!(r.status.as_str(), "in_flight" | "outcome_unknown"))
-            .flat_map(|r| r.input_nullifiers.iter().map(String::as_str))
-            .collect();
+        let in_flight_nullifiers = self.in_flight_nullifiers();
         let (processor, pool_amount_raw, display_amount_decimal, fee_raw, fee_sym, expires, fee_exp_opt, summary, selected_note, signed_fee, recipient_vk, max_in, min_out) = match req.kind {
             PrivacyPoolsOpKind::Deposit => {
                 let (max_fee, _) = self.broker_fees(&op_id).await?;
@@ -748,12 +734,7 @@ impl PrivacyPoolsLiveSession {
                     }
                     AssetRoute::YieldShareWrapped { external_symbol, share_symbol, share_token_address, pp_router_address, .. } => {
                         self.ensure_worker_unlocked(signer).await?;
-                        let yq = self.call_worker("quote_yield_deposit", json!({
-                            "rpcUrl": self.rpc_url, "shareTokenAddress": share_token_address,
-                            "ppRouterAddress": pp_router_address, "underlyingBudgetRaw": parsed_input_raw.to_string(), "opId": op_id,
-                        })).await?;
-                        let shares_raw = yq["sharesRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote shares"))?;
-                        let max_in_raw = yq["maxUnderlyingInRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote max_in"))?;
+                        let (shares_raw, max_in_raw) = self.quote_yield_deposit_raw(&op_id, share_token_address, pp_router_address, parsed_input_raw).await?;
                         if shares_raw < min_pool_raw {
                             return Err(Failure::rejected(format!("Minimum yield deposit is {} {} shares (budget of {} {} mints {} {}).", format_units_decimal(min_pool_raw, pool_decimals), share_symbol, format_units_decimal(parsed_input_raw, external_decimals), external_symbol, format_units_decimal(shares_raw, pool_decimals), share_symbol), "pp prepare min_amount"));
                         }
@@ -952,95 +933,7 @@ impl PrivacyPoolsLiveSession {
             PrivacyPoolsOpKind::Deposit => {
                 let files = self.verified_circuit_on_disk(tier, "deposit")
                     .ok_or_else(|| Failure::rejected("Missing pre-warmed deposit circuit.", "pp exec missing_circuit"))?;
-                let note_secret = random_bn254_scalar_hex()?;
-                let deposit_secret = random_bn254_scalar_hex()?;
-                let (router_mode, value_wei, to_contract) = match &prep.route {
-                    AssetRoute::DirectPoolAsset { pool_asset_address, .. } => {
-                        let is_eth = pool_asset_address.eq_ignore_ascii_case("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
-                        (Value::Null, if is_eth { prep.amount_raw } else { 0 }, self.manifest.entrypoint.to_owned())
-                    }
-                    AssetRoute::YieldShareWrapped { pp_router_address, native_mode, .. } => {
-                        if *native_mode { (json!("native"), prep.max_underlying_in.unwrap_or(prep.amount_raw), pp_router_address.clone()) }
-                        else { (json!("erc20"), 0, pp_router_address.clone()) }
-                    }
-                };
-                let dep = self.call_worker("prove_and_encode_deposit", json!({
-                    "circuitFiles": circuit_files_json(&files),
-                    "ownerAddress": owner_checksum,
-                    "noteSecretHex": note_secret,
-                    "depositSecretHex": deposit_secret,
-                    "aspPublicKey": self.manifest.asp_x25519_public_key,
-                    "routerMode": router_mode,
-                    "maxUnderlyingIn": prep.max_underlying_in.map(|v| v.to_string()),
-                    "witness": { "tokenId": prep.pool_asset_addr, "value": format!("0x{:x}", prep.amount_raw), "context": "auto" },
-                    "verifyOnChain": { "rpcUrl": self.rpc_url, "verifierAddress": self.manifest.deposit_verifier, "opId": exec_op_id },
-                })).await?;
-                if dep["localVerified"] != Value::Bool(true) || dep["onChainVerified"] != Value::Bool(true) {
-                    return Err(Failure::rejected("Deposit Groth16 proof failed verification.", "pp deposit proof_failed"));
-                }
-                let commitment = dep["commitment"].as_str().unwrap_or_default().to_owned();
-                let nullifier = dep["nullifier"].as_str().unwrap_or_default().to_owned();
-                let label = dep["label"].as_str().unwrap_or_default().to_owned();
-                let label_hash = dep["labelHash"].as_str().unwrap_or_default().to_owned();
-                report(Progress::Step { step: Step::Sending });
-                let mut nonce = self.broker_nonce(&exec_op_id, owner_addr).await?;
-                let (max_fee, prio_fee) = self.broker_fees(&exec_op_id).await?;
-                let allow_mainnet = self.allow_mainnet_signing();
-                // Ensure on-chain Keystore registration (authPolicy + viewingKey) BEFORE deposit so
-                // Ragequit, private spends, and inbound private transfers work on fresh accounts.
-                self.ensure_keystore_registered(&exec_op_id, signer, &mut nonce, max_fee, prio_fee, allow_mainnet, report).await?;
-                // Complete ERC-20 allowance approval BEFORE consuming plan_sha256 / committing preflight row.
-                if let Some((erc20_addr, spender)) = erc20_approval_target(&prep.route, self.manifest.entrypoint) {
-                    let allow = self.broker_erc20_allowance(&exec_op_id, erc20_addr, owner_addr, spender).await?;
-                    let needed = prep.max_underlying_in.unwrap_or(prep.amount_raw);
-                    if allow < U256::from(needed) {
-                        report(Progress::Step { step: Step::Confirming });
-                        self.broker_approve_and_confirm(&exec_op_id, erc20_addr, spender, needed, nonce, max_fee, prio_fee, allow_mainnet, signer).await?;
-                        nonce = nonce.saturating_add(1);
-                        report(Progress::Step { step: Step::Sending });
-                    }
-                }
-                // Sign deposit transaction FIRST so its deterministic tx_hash and nonce are persisted
-                // in CSW2 BEFORE broadcast — preventing secret loss if the broadcast reply drops.
-                let signed = build_and_sign_eip1559_tx(&BuildSignedTxRequest {
-                    chain_id: self.manifest.chain_id, to: to_contract,
-                    calldata_hex: dep["calldata"].as_str().unwrap_or("").to_owned(),
-                    value_wei: value_wei.to_string(), nonce, gas_limit: 1_500_000,
-                    max_fee_per_gas_wei: max_fee.max(1_000_000), max_priority_fee_per_gas_wei: prio_fee.min(max_fee.max(1_000_000)),
-                    allow_mainnet_signing: allow_mainnet,
-                }, signer)?;
-                let in_flight_note = PrivacyPoolsNoteRecord {
-                    commitment: commitment.clone(), nullifier, label,
-                    asset_symbol: prep.plan.asset_symbol.clone(), pool_asset_address: prep.pool_asset_addr.clone(),
-                    amount_raw: prep.amount_raw, status: PrivacyPoolsNoteStatus::InFlight,
-                    deposit_tx_hash: Some(signed.tx_hash.clone()), created_at_unix: unix_now(),
-                };
-                self.state.note_secrets.insert(commitment.clone(), note_secret);
-                if !label_hash.is_empty() {
-                    self.state.note_label_hashes.insert(commitment.clone(), label_hash);
-                }
-                if !self.state.notes.iter().any(|n| n.commitment == in_flight_note.commitment) {
-                    self.state.notes.push(in_flight_note.clone());
-                }
-                let row_key = self.persist_preflight(
-                    &exec_op_id,
-                    &prep,
-                    vec![],
-                    vec![commitment.clone()],
-                    Some(in_flight_note),
-                    Some(signed.tx_hash.clone()),
-                    Some(nonce),
-                    None,
-                    Some(owner_checksum.clone()),
-                )?;
-                let hash = self.broadcast_and_reconcile_signed(&exec_op_id, &row_key, &signed.tx_hash, &signed.raw_tx_hex, report).await?;
-                let out_status = match self.state.recovery_rows.get(&row_key).map(|r| r.status.as_str()) {
-                    Some("deposit_asp_screening_pending") => "asp_screening_pending",
-                    Some("confirmed_on_chain") => "confirmed_on_chain",
-                    Some("deposit_reverted") => "deposit_reverted",
-                    _ => "in_flight_submitted",
-                };
-                (hash, out_status.to_owned())
+                self.execute_deposit_core(&exec_op_id, &prep, &files, &owner_checksum, signer, true, report).await?
             }
             PrivacyPoolsOpKind::RagequitPublicExit => {
                 let files = self.verified_circuit_on_disk(tier, "ragequit")
@@ -1064,7 +957,7 @@ impl PrivacyPoolsLiveSession {
                 }
                 let created_ts = self.state.note_created_timestamps.get(&note.commitment).copied().unwrap_or(0);
                 let rq = self.call_worker("prove_and_encode_ragequit", json!({
-                    "circuitFiles": circuit_files_json(&files), "ownerAddress": owner_checksum,
+                    "circuitFiles": files.to_worker_json(), "ownerAddress": owner_checksum,
                     "tokenId": note.pool_asset_address, "valueHex": format!("0x{:x}", note.amount_raw),
                     "labelHex": label_hex, "noteSecretHex": secret_hex,
                     "keystoreLeavesHex": self.cached_keystore_leaves,
@@ -1077,13 +970,12 @@ impl PrivacyPoolsLiveSession {
                     return Err(Failure::rejected("Ragequit Groth16 proof failed verification.", "pp ragequit proof_failed"));
                 }
                 report(Progress::Step { step: Step::Sending });
-                let signed = build_and_sign_eip1559_tx(&BuildSignedTxRequest {
-                    chain_id: self.manifest.chain_id, to: self.manifest.pool_vault.to_owned(),
-                    calldata_hex: rq["calldata"].as_str().unwrap_or("").to_owned(),
-                    value_wei: "0".to_owned(), nonce, gas_limit: 1_000_000,
-                    max_fee_per_gas_wei: max_fee.max(1_000_000), max_priority_fee_per_gas_wei: prio_fee.min(max_fee.max(1_000_000)),
-                    allow_mainnet_signing: allow_mainnet,
-                }, signer)?;
+                let signed = self.sign_eip1559(
+                    self.manifest.pool_vault.to_owned(),
+                    rq["calldata"].as_str().unwrap_or("").to_owned(),
+                    "0".to_owned(),
+                    nonce, 1_000_000, max_fee, prio_fee, allow_mainnet, signer,
+                )?;
                 let row_key = self.persist_preflight(
                     &exec_op_id,
                     &prep,
@@ -1167,7 +1059,7 @@ impl PrivacyPoolsLiveSession {
                     (None, None, None, None, format!("0x{:x}", prep.amount_raw.saturating_add(prep.fee_raw)), Some(payout))
                 };
                 let tx_res = self.call_worker("prove_and_encode_transact", json!({
-                    "circuitFiles": circuit_files_json(&files), "ownerAddress": owner_checksum,
+                    "circuitFiles": files.to_worker_json(), "ownerAddress": owner_checksum,
                     "tokenId": note.pool_asset_address, "inputValueHex": format!("0x{:x}", note.amount_raw),
                     "changeValueHex": format!("0x{:x}", change_raw),
                     "amountOutHex": amount_out_hex,
@@ -1223,9 +1115,7 @@ impl PrivacyPoolsLiveSession {
                     if let Some(lh) = self.state.note_label_hashes.get(&note.commitment).cloned() {
                         self.state.note_label_hashes.insert(change_commitment.clone(), lh);
                     }
-                    if !self.state.notes.iter().any(|n| n.commitment == change_commitment) {
-                        self.state.notes.push(change_note.clone());
-                    }
+                    self.state.push_note_unique(change_note.clone());
                     output_commitments.push(change_commitment);
                     Some(change_note)
                 } else {
@@ -1249,7 +1139,7 @@ impl PrivacyPoolsLiveSession {
                     self.manifest.chain_id,
                     if prep.plan.kind == PrivacyPoolsOpKind::RelayedWithdraw { "withdrawal" } else { "transfer" }
                 );
-                let resp = self.broker_post_json(BrokerRole::PpRelayer, &exec_op_id, endpoint, &tx_res["relayPayload"]).await
+                let resp = self.broker.post_json(BrokerRole::PpRelayer, &exec_op_id, endpoint, &tx_res["relayPayload"], "pp broker json").await
                     .map_err(|_| Failure::new(Code::Network, "Relayer submission timed out or failed; recovery row saved in CSW2. Run Reconcile before retrying.", "pp relayer submit_ambiguous"))?;
                 let hash = resp["txHash"].as_str().or_else(|| resp["hash"].as_str()).unwrap_or("").trim().to_owned();
                 if !hash.starts_with("0x") || hash.len() != 66 {
@@ -1289,6 +1179,94 @@ impl PrivacyPoolsLiveSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_deposit_core(
+        &mut self, exec_op_id: &str, prep: &PreparedLiveOp, files: &VerifiedCircuitFiles,
+        owner_checksum: &str, funding_signer: &PrivateKeySigner, register_keystore: bool, report: &Report,
+    ) -> Result<(String, String), Failure> {
+        let (note_secret, deposit_secret) = (random_bn254_scalar_hex()?, random_bn254_scalar_hex()?);
+        let (router_mode, value_wei, to_contract) = match &prep.route {
+            AssetRoute::DirectPoolAsset { pool_asset_address, .. } => {
+                (Value::Null, if AssetRoute::is_native_eth(pool_asset_address) { prep.amount_raw } else { 0 }, self.manifest.entrypoint.to_owned())
+            }
+            AssetRoute::YieldShareWrapped { pp_router_address, native_mode, .. } => {
+                if *native_mode { (json!("native"), prep.max_underlying_in.unwrap_or(prep.amount_raw), pp_router_address.clone()) }
+                else { (json!("erc20"), 0, pp_router_address.clone()) }
+            }
+        };
+        let dep = self.call_worker("prove_and_encode_deposit", json!({
+            "circuitFiles": files.to_worker_json(),
+            "ownerAddress": owner_checksum,
+            "noteSecretHex": note_secret,
+            "depositSecretHex": deposit_secret,
+            "aspPublicKey": self.manifest.asp_x25519_public_key,
+            "routerMode": router_mode,
+            "maxUnderlyingIn": prep.max_underlying_in.map(|v| v.to_string()),
+            "witness": { "tokenId": prep.pool_asset_addr, "value": format!("0x{:x}", prep.amount_raw), "context": "auto" },
+            "verifyOnChain": { "rpcUrl": self.rpc_url, "verifierAddress": self.manifest.deposit_verifier, "opId": exec_op_id },
+        })).await?;
+        if dep["localVerified"] != Value::Bool(true) || dep["onChainVerified"] != Value::Bool(true) {
+            return Err(Failure::rejected("Deposit Groth16 proof failed verification.", "pp deposit proof_failed"));
+        }
+        let (commitment, nullifier, label, label_hash) = (
+            dep["commitment"].as_str().unwrap_or_default().to_owned(),
+            dep["nullifier"].as_str().unwrap_or_default().to_owned(),
+            dep["label"].as_str().unwrap_or_default().to_owned(),
+            dep["labelHash"].as_str().unwrap_or_default().to_owned(),
+        );
+        report(Progress::Step { step: Step::Sending });
+        let funding_addr = funding_signer.address();
+        let (mut nonce, (max_fee, prio_fee), allow_mainnet) = (
+            self.broker_nonce(exec_op_id, funding_addr).await?,
+            self.broker_fees(exec_op_id).await?,
+            self.allow_mainnet_signing(),
+        );
+        if register_keystore {
+            // Ensure on-chain Keystore registration (authPolicy + viewingKey) BEFORE deposit so
+            // Ragequit, private spends, and inbound private transfers work on fresh accounts.
+            self.ensure_keystore_registered(exec_op_id, funding_signer, &mut nonce, max_fee, prio_fee, allow_mainnet, report).await?;
+        }
+        // Complete ERC-20 allowance approval BEFORE consuming plan_sha256 / committing preflight row.
+        if let Some((erc20_addr, spender)) = erc20_approval_target(&prep.route, self.manifest.entrypoint) {
+            let needed = prep.max_underlying_in.unwrap_or(prep.amount_raw);
+            if self.broker_erc20_allowance(exec_op_id, erc20_addr, funding_addr, spender).await? < U256::from(needed) {
+                report(Progress::Step { step: Step::Confirming });
+                self.broker_approve_and_confirm(exec_op_id, erc20_addr, spender, needed, nonce, max_fee, prio_fee, allow_mainnet, funding_signer).await?;
+                nonce = nonce.saturating_add(1);
+                report(Progress::Step { step: Step::Sending });
+            }
+        }
+        // Sign deposit transaction FIRST so its deterministic tx_hash and nonce are persisted
+        // in CSW2 BEFORE broadcast — preventing secret loss if the broadcast reply drops.
+        let signed = self.sign_eip1559(
+            to_contract, dep["calldata"].as_str().unwrap_or("").to_owned(), value_wei.to_string(),
+            nonce, 1_500_000, max_fee, prio_fee, allow_mainnet, funding_signer,
+        )?;
+        let in_flight_note = PrivacyPoolsNoteRecord {
+            commitment: commitment.clone(), nullifier, label,
+            asset_symbol: prep.plan.asset_symbol.clone(), pool_asset_address: prep.pool_asset_addr.clone(),
+            amount_raw: prep.amount_raw, status: PrivacyPoolsNoteStatus::InFlight,
+            deposit_tx_hash: Some(signed.tx_hash.clone()), created_at_unix: unix_now(),
+        };
+        self.state.note_secrets.insert(commitment.clone(), note_secret);
+        if !label_hash.is_empty() {
+            self.state.note_label_hashes.insert(commitment.clone(), label_hash);
+        }
+        self.state.push_note_unique(in_flight_note.clone());
+        let row_key = self.persist_preflight(
+            exec_op_id, prep, vec![], vec![commitment], Some(in_flight_note),
+            Some(signed.tx_hash.clone()), Some(nonce), None, Some(funding_addr.to_checksum(None)),
+        )?;
+        let hash = self.broadcast_and_reconcile_signed(exec_op_id, &row_key, &signed.tx_hash, &signed.raw_tx_hex, report).await?;
+        let out_status = match self.state.recovery_rows.get(&row_key).map(|r| r.status.as_str()) {
+            Some("deposit_asp_screening_pending") => "asp_screening_pending",
+            Some("confirmed_on_chain") => "confirmed_on_chain",
+            Some("deposit_reverted") => "deposit_reverted",
+            _ => "in_flight_submitted",
+        };
+        Ok((hash, out_status.to_owned()))
+    }
+
     /// Deposits directly into Privacy Pools v2 from an isolated ephemeral `funding_signer`
     /// while binding private note ownership to `main_owner_signer` (zero on-chain main-EOA tx).
     pub async fn deposit_from_funding_signer(
@@ -1302,57 +1280,39 @@ impl PrivacyPoolsLiveSession {
         if !self.state.verifier_codehash_verified || self.state.last_verified_asp_root.is_empty() { return Err(Failure::rejected("Run Privacy Pools Sync to verify the ASP root and verifiers first.", "pp ephemeral sync_required")); }
         let (route, pool_asset_addr, external_decimals, pool_decimals, min_pool_raw, route_label) = self.select_route(asset_symbol, false)?;
         self.ensure_worker_unlocked(main_owner_signer).await?;
-        let (exec_op_id, owner_checksum, funding_addr) = (format!("exec-eph-{}", random_hex_tag()), main_owner_signer.address().to_checksum(None), funding_signer.address());
-        let funding_checksum = funding_addr.to_checksum(None);
-        let (router_mode, pool_amount_raw, max_underlying_in, value_wei, to_contract, display_amount) = match &route {
-            AssetRoute::DirectPoolAsset { pool_asset_address, .. } => {
+        let (exec_op_id, owner_checksum) = (format!("exec-eph-{}", random_hex_tag()), main_owner_signer.address().to_checksum(None));
+        let (pool_amount_raw, max_underlying_in, to_contract, display_amount) = match &route {
+            AssetRoute::DirectPoolAsset { .. } => {
                 if amount_units < min_pool_raw { return Err(Failure::rejected(format!("Minimum Privacy Pools deposit is {} {}.", format_units_decimal(min_pool_raw, pool_decimals), asset_symbol.to_uppercase()), "pp ephemeral min_amount")); }
-                let is_eth = pool_asset_address.eq_ignore_ascii_case("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
-                (Value::Null, amount_units, None, if is_eth { amount_units } else { 0 }, self.manifest.entrypoint.to_owned(), format_units_decimal(amount_units, external_decimals))
+                (amount_units, None, self.manifest.entrypoint.to_owned(), format_units_decimal(amount_units, external_decimals))
             }
-            AssetRoute::YieldShareWrapped { external_symbol, share_symbol, share_token_address, pp_router_address, native_mode, .. } => {
-                let mut quote = self.call_worker("quote_yield_deposit", json!({ "rpcUrl": self.rpc_url, "shareTokenAddress": share_token_address, "ppRouterAddress": pp_router_address, "underlyingBudgetRaw": amount_units.to_string(), "opId": exec_op_id })).await?;
-                let mut max_in_raw = quote["maxUnderlyingInRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote max_in"))?;
+            AssetRoute::YieldShareWrapped { external_symbol, share_symbol, share_token_address, pp_router_address, .. } => {
+                let (mut shares_raw, mut max_in_raw) = self.quote_yield_deposit_raw(&exec_op_id, share_token_address, pp_router_address, amount_units).await?;
                 if max_in_raw > amount_units {
-                    quote = self.call_worker("quote_yield_deposit", json!({ "rpcUrl": self.rpc_url, "shareTokenAddress": share_token_address, "ppRouterAddress": pp_router_address, "underlyingBudgetRaw": (amount_units.saturating_mul(995) / 1000).to_string(), "opId": exec_op_id })).await?;
-                    max_in_raw = quote["maxUnderlyingInRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote max_in"))?;
+                    (shares_raw, max_in_raw) = self.quote_yield_deposit_raw(&exec_op_id, share_token_address, pp_router_address, amount_units.saturating_mul(995) / 1000).await?;
                 }
-                let shares_raw = quote["sharesRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote shares"))?;
                 if shares_raw < min_pool_raw || max_in_raw > amount_units { return Err(Failure::rejected(format!("Minimum Privacy Pools deposit is {} {} shares (available {} {}).", format_units_decimal(min_pool_raw, pool_decimals), share_symbol, format_units_decimal(amount_units, external_decimals), external_symbol), "pp ephemeral min_amount")); }
-                (if *native_mode { json!("native") } else { json!("erc20") }, shares_raw, Some(max_in_raw), if *native_mode { max_in_raw } else { 0 }, pp_router_address.clone(), format_units_decimal(max_in_raw, external_decimals))
+                (shares_raw, Some(max_in_raw), pp_router_address.clone(), format_units_decimal(max_in_raw, external_decimals))
             }
         };
         report(Progress::Step { step: Step::Proving });
-        let (note_secret, deposit_secret) = (random_bn254_scalar_hex()?, random_bn254_scalar_hex()?);
-        let dep = self.call_worker("prove_and_encode_deposit", json!({ "circuitFiles": circuit_files_json(&files), "ownerAddress": owner_checksum, "noteSecretHex": note_secret, "depositSecretHex": deposit_secret, "aspPublicKey": self.manifest.asp_x25519_public_key, "routerMode": router_mode, "maxUnderlyingIn": max_underlying_in.map(|v| v.to_string()), "witness": { "tokenId": pool_asset_addr, "value": format!("0x{:x}", pool_amount_raw), "context": "auto" }, "verifyOnChain": { "rpcUrl": self.rpc_url, "verifierAddress": self.manifest.deposit_verifier, "opId": exec_op_id } })).await?;
-        if dep["localVerified"] != Value::Bool(true) || dep["onChainVerified"] != Value::Bool(true) { return Err(Failure::rejected("Deposit Groth16 proof failed verification.", "pp deposit proof_failed")); }
-        let (commitment, nullifier, label, label_hash) = (dep["commitment"].as_str().unwrap_or_default().to_owned(), dep["nullifier"].as_str().unwrap_or_default().to_owned(), dep["label"].as_str().unwrap_or_default().to_owned(), dep["labelHash"].as_str().unwrap_or_default().to_owned());
-        report(Progress::Step { step: Step::Sending });
-        let (mut nonce, (max_fee, prio_fee), allow_mainnet) = (self.broker_nonce(&exec_op_id, funding_addr).await?, self.broker_fees(&exec_op_id).await?, self.allow_mainnet_signing());
-        if let Some((erc20_addr, spender)) = erc20_approval_target(&route, self.manifest.entrypoint) {
-            let needed = max_underlying_in.unwrap_or(pool_amount_raw);
-            if self.broker_erc20_allowance(&exec_op_id, erc20_addr, funding_addr, spender).await? < U256::from(needed) {
-                report(Progress::Step { step: Step::Confirming });
-                self.broker_approve_and_confirm(&exec_op_id, erc20_addr, spender, needed, nonce, max_fee, prio_fee, allow_mainnet, funding_signer).await?;
-                nonce = nonce.saturating_add(1);
-                report(Progress::Step { step: Step::Sending });
-            }
-        }
-        let signed = build_and_sign_eip1559_tx(&BuildSignedTxRequest { chain_id: self.manifest.chain_id, to: to_contract.clone(), calldata_hex: dep["calldata"].as_str().unwrap_or("").to_owned(), value_wei: value_wei.to_string(), nonce, gas_limit: 1_500_000, max_fee_per_gas_wei: max_fee.max(1_000_000), max_priority_fee_per_gas_wei: prio_fee.min(max_fee.max(1_000_000)), allow_mainnet_signing: allow_mainnet }, funding_signer)?;
-        let in_flight_note = PrivacyPoolsNoteRecord { commitment: commitment.clone(), nullifier, label, asset_symbol: asset_symbol.to_uppercase(), pool_asset_address: pool_asset_addr.clone(), amount_raw: pool_amount_raw, status: PrivacyPoolsNoteStatus::InFlight, deposit_tx_hash: Some(signed.tx_hash.clone()), created_at_unix: unix_now() };
-        self.state.note_secrets.insert(commitment.clone(), note_secret);
-        if !label_hash.is_empty() { self.state.note_label_hashes.insert(commitment.clone(), label_hash); }
-        if !self.state.notes.iter().any(|n| n.commitment == in_flight_note.commitment) { self.state.notes.push(in_flight_note.clone()); }
-        let synth_prep = PreparedLiveOp { plan: PrivacyPoolsPreparedPlan { op_id: exec_op_id.clone(), chain_id: self.manifest.chain_id, kind: PrivacyPoolsOpKind::Deposit, asset_symbol: asset_symbol.to_uppercase(), route_label, amount_decimal: display_amount.clone(), recipient: None, processor_address: to_contract, fee_decimal: "0".into(), fee_symbol: "ETH".into(), expires_at_unix: unix_now() + 300, plan_sha256: format!("eph-{exec_op_id}"), privacy_impact_summary: "Ephemeral funding vault deposit into Privacy Pools v2 over Tor.".into(), tor_circuit_scope: format!("pp-{exec_op_id}"), requires_ragequit_ack: false }, route, pool_asset_addr, amount_raw: pool_amount_raw, fee_raw: 0, asp_root_at_prepare: self.state.last_verified_asp_root.clone(), selected_note: None, signed_fee_commitment: None, fee_commitment_expires_at_unix: None, recipient_viewing_public_key: None, max_underlying_in, min_underlying_out: None };
-        let row_key = self.persist_preflight(&exec_op_id, &synth_prep, vec![], vec![commitment], Some(in_flight_note), Some(signed.tx_hash.clone()), Some(nonce), None, Some(funding_checksum))?;
-        let hash = self.broadcast_raw_tx(&exec_op_id, &signed.raw_tx_hex).await?;
-        if hash != signed.tx_hash { if let Some(r) = self.state.recovery_rows.get_mut(&row_key) { r.tx_hash = Some(hash.clone()); } self.vault_store.save(&self.state)?; }
-        report(Progress::Step { step: Step::Confirming });
-        self.reconcile_after_broadcast(&exec_op_id, &row_key).await;
-        self.vault_store.save(&self.state)?;
+        let synth_prep = PreparedLiveOp {
+            plan: PrivacyPoolsPreparedPlan {
+                op_id: exec_op_id.clone(), chain_id: self.manifest.chain_id, kind: PrivacyPoolsOpKind::Deposit,
+                asset_symbol: asset_symbol.to_uppercase(), route_label, amount_decimal: display_amount.clone(),
+                recipient: None, processor_address: to_contract, fee_decimal: "0".into(), fee_symbol: "ETH".into(),
+                expires_at_unix: unix_now() + 300, plan_sha256: format!("eph-{exec_op_id}"),
+                privacy_impact_summary: "Ephemeral funding vault deposit into Privacy Pools v2 over Tor.".into(),
+                tor_circuit_scope: format!("pp-{exec_op_id}"), requires_ragequit_ack: false,
+            },
+            route, pool_asset_addr, amount_raw: pool_amount_raw, fee_raw: 0,
+            asp_root_at_prepare: self.state.last_verified_asp_root.clone(), selected_note: None,
+            signed_fee_commitment: None, fee_commitment_expires_at_unix: None,
+            recipient_viewing_public_key: None, max_underlying_in, min_underlying_out: None,
+        };
+        let (hash, out_status) = self.execute_deposit_core(&exec_op_id, &synth_prep, &files, &owner_checksum, funding_signer, false, report).await?;
         self.evict_worker();
-        let out_status = match self.state.recovery_rows.get(&row_key).map(|r| r.status.as_str()) { Some("deposit_asp_screening_pending") => "asp_screening_pending", Some("confirmed_on_chain") => "confirmed_on_chain", Some("deposit_reverted") => "deposit_reverted", _ => "in_flight_submitted" };
-        Ok((hash, display_amount, out_status.to_owned()))
+        Ok((hash, display_amount, out_status))
     }
 
     pub async fn reconcile(&mut self, op_id: Option<&str>, signer: &PrivateKeySigner) -> Result<PrivacyPoolsLiveState, Failure> {
@@ -1395,10 +1355,7 @@ impl PrivacyPoolsLiveSession {
                 "pp exec note_status_stale",
             ));
         }
-        if self.state.recovery_rows.values().any(|r| {
-            matches!(r.status.as_str(), "in_flight" | "outcome_unknown")
-                && r.input_nullifiers.iter().any(|nf| nf == &live.nullifier)
-        }) {
+        if self.in_flight_nullifiers().contains(live.nullifier.as_str()) {
             return Err(Failure::rejected(
                 "Prepared note nullifier is already locked by an in-flight Privacy Pools operation.",
                 "pp exec note_in_flight",
@@ -1453,10 +1410,7 @@ impl PrivacyPoolsLiveSession {
                 self.reconcile_deposit_row(&row_key, &row).await?;
                 continue;
             }
-            let check = self.call_worker("check_nullifiers_spent", json!({
-                "rpcUrl": self.rpc_url, "poolVault": self.manifest.pool_vault,
-                "nullifiers": row.input_nullifiers, "opId": format!("reconcile-{}", random_hex_tag()),
-            })).await?;
+            let check = self.check_nullifiers_spent_worker(&format!("reconcile-{}", random_hex_tag()), &row.input_nullifiers).await?;
             let spent = check["anySpent"] == Value::Bool(true);
             let is_rq = row.kind == PrivacyPoolsOpKind::RagequitPublicExit;
             if spent {
@@ -1480,10 +1434,7 @@ impl PrivacyPoolsLiveSession {
                             if nonce_consumed || vanished_after_grace {
                                 // TOCTOU guard: our own tx may have mined between the receipt check and nonce check!
                                 // Re-verify spentNullifiers AND receipt AFTER observing confirmed_nonce > tx_nonce.
-                                let recheck_nf = self.call_worker("check_nullifiers_spent", json!({
-                                    "rpcUrl": self.rpc_url, "poolVault": self.manifest.pool_vault,
-                                    "nullifiers": row.input_nullifiers, "opId": format!("reconcile-recheck-{}", random_hex_tag()),
-                                })).await?;
+                                let recheck_nf = self.check_nullifiers_spent_worker(&format!("reconcile-recheck-{}", random_hex_tag()), &row.input_nullifiers).await?;
                                 if recheck_nf["anySpent"] == Value::Bool(true) {
                                     self.confirm_spent_row(&row_key, &row).await?;
                                     continue;
@@ -1582,14 +1533,12 @@ impl PrivacyPoolsLiveSession {
                 if n.deposit_tx_hash.is_none() { n.deposit_tx_hash = row.tx_hash.clone(); }
             }
         }
-        if let Some(mut change_note) = row.pending_output_note.clone()
-            && !self.state.notes.iter().any(|n| n.commitment == change_note.commitment)
-        {
+        if let Some(mut change_note) = row.pending_output_note.clone() {
             if change_note.status != PrivacyPoolsNoteStatus::AspApprovedSpendable {
                 change_note.status = transition_note_status(change_note.status, PrivacyPoolsNoteStatus::AspApprovedSpendable)?;
             }
             if change_note.deposit_tx_hash.is_none() { change_note.deposit_tx_hash = row.tx_hash.clone(); }
-            self.state.notes.push(change_note);
+            self.state.push_note_unique(change_note);
         }
         if let Some(entry) = self.state.recovery_rows.get_mut(row_key) {
             entry.status = "confirmed_on_chain".to_owned();
@@ -1619,13 +1568,38 @@ impl PrivacyPoolsLiveSession {
     }
 
     fn cleanup_reverted_in_flight_outputs(&mut self, output_commitments: &[String]) {
+        self.cleanup_in_flight_outputs(output_commitments, true);
+    }
+
+    fn cleanup_in_flight_outputs(&mut self, output_commitments: &[String], remove_secrets: bool) {
         self.state.notes.retain(|n| !(output_commitments.contains(&n.commitment) && n.status == PrivacyPoolsNoteStatus::InFlight));
-        for c in output_commitments {
-            if !self.state.notes.iter().any(|n| &n.commitment == c) {
-                self.state.note_secrets.remove(c);
-                self.state.note_label_hashes.remove(c);
+        if remove_secrets {
+            for c in output_commitments {
+                if !self.state.notes.iter().any(|n| &n.commitment == c) {
+                    self.state.note_secrets.remove(c);
+                    self.state.note_label_hashes.remove(c);
+                }
             }
         }
+    }
+
+    fn promote_deposit_commitment(
+        &mut self, comm: &str, target_status: PrivacyPoolsNoteStatus, tx_hash: Option<&str>,
+        pending_note: Option<&PrivacyPoolsNoteRecord>, in_flight_only: bool,
+    ) -> Result<(), Failure> {
+        for n in &mut self.state.notes {
+            let eligible = if in_flight_only { n.status == PrivacyPoolsNoteStatus::InFlight } else { n.status != target_status };
+            if n.commitment == comm && eligible {
+                n.status = transition_note_status(n.status, target_status)?;
+                if let Some(txh) = tx_hash { n.deposit_tx_hash = Some(txh.to_owned()); }
+            }
+        }
+        if let Some(mut pending) = pending_note.cloned() && pending.commitment == comm {
+            pending.status = target_status;
+            if let Some(txh) = tx_hash { pending.deposit_tx_hash = Some(txh.to_owned()); }
+            self.state.push_note_unique(pending);
+        }
+        Ok(())
     }
 
     async fn reconcile_deposit_row(&mut self, row_key: &str, row: &PrivacyPoolsRecoveryRow) -> Result<(), Failure> {
@@ -1650,20 +1624,7 @@ impl PrivacyPoolsLiveSession {
                     let approved = self.is_commitment_label_in_asp(comm, row.pending_output_note.as_ref().map(|n| n.label.as_str()));
                     if !approved { all_approved = false; }
                     let target_status = if approved { PrivacyPoolsNoteStatus::AspApprovedSpendable } else { PrivacyPoolsNoteStatus::AspScreeningPending };
-                    for n in &mut self.state.notes {
-                        if &n.commitment == comm && n.status == PrivacyPoolsNoteStatus::InFlight {
-                            n.status = transition_note_status(n.status, target_status)?;
-                            n.deposit_tx_hash = Some(txh.to_owned());
-                        }
-                    }
-                    if let Some(mut pending) = row.pending_output_note.clone()
-                        && &pending.commitment == comm
-                        && !self.state.notes.iter().any(|n| n.commitment == pending.commitment)
-                    {
-                        pending.status = target_status;
-                        pending.deposit_tx_hash = Some(txh.to_owned());
-                        self.state.notes.push(pending);
-                    }
+                    self.promote_deposit_commitment(comm, target_status, Some(txh), row.pending_output_note.as_ref(), true)?;
                 }
                 if let Some(e) = self.state.recovery_rows.get_mut(row_key) {
                     e.status = if all_approved { "confirmed_on_chain" } else { "deposit_asp_screening_pending" }.to_owned();
@@ -1682,7 +1643,7 @@ impl PrivacyPoolsLiveSession {
 
         // Receipt not available yet (or tx_hash missing from pre-fix vault).
         // Query PoolVault.commitments(commitment) on-chain AND check Poseidon labelHash in ASP!
-        if let Some(mut pending) = row.pending_output_note.clone() {
+        if let Some(pending) = row.pending_output_note.clone() {
             let on_chain_ts = self.fetch_commitment_timestamp(&rec_op, &pending.commitment).await.ok()
                 .filter(|&t| t >= MIN_PLAUSIBLE_NOTE_TIMESTAMP_SECS);
             if let Some(ts) = on_chain_ts {
@@ -1691,15 +1652,7 @@ impl PrivacyPoolsLiveSession {
             let in_asp = self.is_commitment_label_in_asp(&pending.commitment, Some(&pending.label));
             if in_asp || on_chain_ts.is_some() {
                 let target_status = if in_asp { PrivacyPoolsNoteStatus::AspApprovedSpendable } else { PrivacyPoolsNoteStatus::AspScreeningPending };
-                for n in &mut self.state.notes {
-                    if n.commitment == pending.commitment && n.status != target_status {
-                        n.status = transition_note_status(n.status, target_status)?;
-                    }
-                }
-                pending.status = target_status;
-                if !self.state.notes.iter().any(|n| n.commitment == pending.commitment) {
-                    self.state.notes.push(pending);
-                }
+                self.promote_deposit_commitment(&pending.commitment, target_status, None, Some(&pending), false)?;
                 if let Some(e) = self.state.recovery_rows.get_mut(row_key) {
                     e.status = if in_asp { "confirmed_on_chain" } else { "deposit_asp_screening_pending" }.to_owned();
                     e.pending_output_note = None;
@@ -1732,17 +1685,7 @@ impl PrivacyPoolsLiveSession {
                 if recheck_ts.is_some() {
                     return Box::pin(self.reconcile_deposit_row(row_key, row)).await;
                 }
-                self.state.notes.retain(|n| {
-                    !(row.output_commitments.contains(&n.commitment) && n.status == PrivacyPoolsNoteStatus::InFlight)
-                });
-                if nonce_consumed {
-                    for c in &row.output_commitments {
-                        if !self.state.notes.iter().any(|n| &n.commitment == c) {
-                            self.state.note_secrets.remove(c);
-                            self.state.note_label_hashes.remove(c);
-                        }
-                    }
-                }
+                self.cleanup_in_flight_outputs(&row.output_commitments, nonce_consumed);
                 if let Some(e) = self.state.recovery_rows.get_mut(row_key) {
                     e.status = "deposit_dropped".to_owned();
                     e.pending_output_note = None;
@@ -1847,8 +1790,45 @@ impl PrivacyPoolsLiveSession {
         Ok(KeystoreCheckOutcome { keystore_leaf, sent_tx })
     }
 
+    fn in_flight_nullifiers(&self) -> BTreeSet<&str> {
+        self.state.recovery_rows.values()
+            .filter(|r| matches!(r.status.as_str(), "in_flight" | "outcome_unknown"))
+            .flat_map(|r| r.input_nullifiers.iter().map(String::as_str))
+            .collect()
+    }
+
+    async fn check_nullifiers_spent_worker(&mut self, op_id: &str, nullifiers: &[String]) -> Result<Value, Failure> {
+        self.call_worker("check_nullifiers_spent", json!({
+            "rpcUrl": self.rpc_url, "poolVault": self.manifest.pool_vault,
+            "nullifiers": nullifiers, "opId": op_id,
+        })).await
+    }
+
+    async fn quote_yield_deposit_raw(&mut self, op_id: &str, share_token: &str, router: &str, budget_raw: u128) -> Result<(u128, u128), Failure> {
+        let yq = self.call_worker("quote_yield_deposit", json!({
+            "rpcUrl": self.rpc_url, "shareTokenAddress": share_token,
+            "ppRouterAddress": router, "underlyingBudgetRaw": budget_raw.to_string(), "opId": op_id,
+        })).await?;
+        let shares_raw = yq["sharesRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote shares"))?;
+        let max_in_raw = yq["maxUnderlyingInRaw"].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(|| Failure::network("pp yield quote max_in"))?;
+        Ok((shares_raw, max_in_raw))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_eip1559(
+        &self, to: String, calldata_hex: String, value_wei: String, nonce: u64, gas_limit: u64,
+        max_fee: u128, prio_fee: u128, allow_mainnet: bool, signer: &PrivateKeySigner,
+    ) -> Result<SignedPrivacyPoolsTx, Failure> {
+        let capped_max_fee = max_fee.max(1_000_000);
+        build_and_sign_eip1559_tx(&BuildSignedTxRequest {
+            chain_id: self.manifest.chain_id, to, calldata_hex, value_wei, nonce, gas_limit,
+            max_fee_per_gas_wei: capped_max_fee, max_priority_fee_per_gas_wei: prio_fee.min(capped_max_fee),
+            allow_mainnet_signing: allow_mainnet,
+        }, signer)
+    }
+
     async fn broker_rpc(&mut self, op_id: &str, method: &str, params: Value) -> Result<Value, Failure> {
-        let resp = self.broker_post_json(BrokerRole::PpRpc, op_id, self.rpc_url.clone(), &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })).await?;
+        let resp = self.broker.post_json(BrokerRole::PpRpc, op_id, self.rpc_url.clone(), &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), "pp broker json").await?;
         if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
             let detail = err["message"].as_str().unwrap_or("RPC error");
             return Err(Failure::new(Code::Network, format!("Privacy Pools RPC {method} error: {detail}"), "pp rpc error"));
@@ -1856,14 +1836,17 @@ impl PrivacyPoolsLiveSession {
         Ok(resp["result"].clone())
     }
 
+    async fn broker_nonce_tag(&mut self, op_id: &str, addr: Address, tag: &str, place: &'static str) -> Result<u64, Failure> {
+        let res = self.broker_rpc(op_id, "eth_getTransactionCount", json!([format!("{addr:#x}"), tag])).await?;
+        parse_hex_u64_strict(res.as_str()).ok_or_else(|| Failure::network(place))
+    }
+
     async fn broker_nonce(&mut self, op_id: &str, addr: Address) -> Result<u64, Failure> {
-        let res = self.broker_rpc(op_id, "eth_getTransactionCount", json!([format!("{addr:#x}"), "pending"])).await?;
-        parse_hex_u64_strict(res.as_str()).ok_or_else(|| Failure::network("pp nonce"))
+        self.broker_nonce_tag(op_id, addr, "pending", "pp nonce").await
     }
 
     async fn broker_confirmed_nonce(&mut self, op_id: &str, addr: Address) -> Result<u64, Failure> {
-        let res = self.broker_rpc(op_id, "eth_getTransactionCount", json!([format!("{addr:#x}"), "latest"])).await?;
-        parse_hex_u64_strict(res.as_str()).ok_or_else(|| Failure::network("pp confirmed_nonce"))
+        self.broker_nonce_tag(op_id, addr, "latest", "pp confirmed_nonce").await
     }
 
     async fn broker_fees(&mut self, op_id: &str) -> Result<(u128, u128), Failure> {
@@ -1883,14 +1866,17 @@ impl PrivacyPoolsLiveSession {
         Erc20::allowanceCall::abi_decode_returns(&bytes).map_err(|_| Failure::network("pp allowance abi"))
     }
 
-    async fn broker_tx_receipt(&mut self, op_id: &str, tx_hash: &str) -> Result<Option<Value>, Failure> {
-        let res = self.broker_rpc(op_id, "eth_getTransactionReceipt", json!([tx_hash])).await?;
+    async fn broker_tx_lookup(&mut self, op_id: &str, method: &str, tx_hash: &str) -> Result<Option<Value>, Failure> {
+        let res = self.broker_rpc(op_id, method, json!([tx_hash])).await?;
         Ok((!res.is_null()).then_some(res))
     }
 
+    async fn broker_tx_receipt(&mut self, op_id: &str, tx_hash: &str) -> Result<Option<Value>, Failure> {
+        self.broker_tx_lookup(op_id, "eth_getTransactionReceipt", tx_hash).await
+    }
+
     async fn broker_tx_by_hash(&mut self, op_id: &str, tx_hash: &str) -> Result<Option<Value>, Failure> {
-        let res = self.broker_rpc(op_id, "eth_getTransactionByHash", json!([tx_hash])).await?;
-        Ok((!res.is_null()).then_some(res))
+        self.broker_tx_lookup(op_id, "eth_getTransactionByHash", tx_hash).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1898,12 +1884,7 @@ impl PrivacyPoolsLiveSession {
         &mut self, op_id: &str, to: &str, calldata_hex: &str, value_wei: &str, nonce: u64, gas_limit: u64,
         max_fee: u128, prio_fee: u128, allow_mainnet: bool, signer: &PrivateKeySigner, revert_place: &'static str,
     ) -> Result<String, Failure> {
-        let signed = build_and_sign_eip1559_tx(&BuildSignedTxRequest {
-            chain_id: self.manifest.chain_id, to: to.to_owned(), calldata_hex: calldata_hex.to_owned(),
-            value_wei: value_wei.to_owned(), nonce, gas_limit,
-            max_fee_per_gas_wei: max_fee.max(1_000_000), max_priority_fee_per_gas_wei: prio_fee.min(max_fee.max(1_000_000)),
-            allow_mainnet_signing: allow_mainnet,
-        }, signer)?;
+        let signed = self.sign_eip1559(to.to_owned(), calldata_hex.to_owned(), value_wei.to_owned(), nonce, gas_limit, max_fee, prio_fee, allow_mainnet, signer)?;
         let tx_hash = self.broadcast_raw_tx(op_id, &signed.raw_tx_hex).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
@@ -1926,7 +1907,7 @@ impl PrivacyPoolsLiveSession {
     }
 
     async fn broadcast_raw_tx(&mut self, op_id: &str, raw_tx_hex: &str) -> Result<String, Failure> {
-        let resp = self.broker_post_json(BrokerRole::PpRpc, op_id, self.rpc_url.clone(), &json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw_tx_hex] })).await?;
+        let resp = self.broker.post_json(BrokerRole::PpRpc, op_id, self.rpc_url.clone(), &json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw_tx_hex] }), "pp broker json").await?;
         if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
             let detail = err["message"].as_str().unwrap_or("broadcast rejected");
             return Err(Failure::new(Code::Network, format!("Privacy Pools RPC broadcast error: {detail}"), "pp rpc broadcast error"));
@@ -1934,16 +1915,6 @@ impl PrivacyPoolsLiveSession {
         let hash = resp["result"].as_str().unwrap_or("").trim().to_owned();
         if !hash.starts_with("0x") || hash.len() != 66 { return Err(Failure::network("pp rpc tx_hash")); }
         Ok(hash)
-    }
-
-    async fn broker_post_json(&mut self, role: BrokerRole, op_id: &str, url: String, body: &Value) -> Result<Value, Failure> {
-        let resp = self.broker.execute(&BrokerHttpRequest {
-            role, op_id: op_id.to_owned(), method: "POST".to_owned(), url,
-            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
-            body_base64: Some(base64_encode(body.to_string().as_bytes())),
-        }).await?;
-        let bytes = base64_decode(&resp.body_base64).ok_or_else(|| Failure::internal("pp broker decode"))?;
-        serde_json::from_slice(&bytes).map_err(|_| Failure::network("pp broker json"))
     }
 
     async fn ensure_worker_unlocked(&mut self, signer: &PrivateKeySigner) -> Result<(), Failure> {
@@ -1992,18 +1963,14 @@ impl PrivacyPoolsLiveSession {
     }
 
     fn symbol_for_pool_asset(&self, token_addr: &str) -> String {
-        self.manifest.asset_routes.iter().find_map(|r| match r {
-            AssetRoute::DirectPoolAsset { symbol, pool_asset_address, .. } if pool_asset_address.eq_ignore_ascii_case(token_addr) => Some(symbol.clone()),
-            AssetRoute::YieldShareWrapped { external_symbol, share_token_address, .. } if share_token_address.eq_ignore_ascii_case(token_addr) => Some(external_symbol.clone()),
-            _ => None,
-        }).unwrap_or_else(|| "TOKEN".to_owned())
+        self.manifest.asset_routes.iter()
+            .find(|r| r.pool_asset_address().eq_ignore_ascii_case(token_addr))
+            .map(|r| r.external_symbol().to_owned())
+            .unwrap_or_else(|| "TOKEN".to_owned())
     }
 
     fn select_spendable_note(&self, pool_asset_addr: &str, min_raw: u128, requested_commitment: Option<&str>) -> Result<PrivacyPoolsNoteRecord, Failure> {
-        let in_flight_nullifiers: BTreeSet<&str> = self.state.recovery_rows.values()
-            .filter(|r| matches!(r.status.as_str(), "in_flight" | "outcome_unknown"))
-            .flat_map(|r| r.input_nullifiers.iter().map(String::as_str))
-            .collect();
+        let in_flight_nullifiers = self.in_flight_nullifiers();
         let mut eligible = self.state.notes.iter().filter(|n| {
             n.pool_asset_address.eq_ignore_ascii_case(pool_asset_addr)
                 && n.status == PrivacyPoolsNoteStatus::AspApprovedSpendable
@@ -2024,31 +1991,14 @@ impl PrivacyPoolsLiveSession {
     }
 
     fn decimals_for_asset(&self, sym: &str) -> u8 {
-        self.manifest.asset_routes.iter().find_map(|r| match r {
-            AssetRoute::DirectPoolAsset { symbol, decimals, .. } if symbol.eq_ignore_ascii_case(sym) => Some(*decimals),
-            AssetRoute::YieldShareWrapped { external_symbol, share_symbol, share_decimals, .. }
-                if external_symbol.eq_ignore_ascii_case(sym) || share_symbol.eq_ignore_ascii_case(sym) =>
-            {
-                Some(*share_decimals)
-            }
-            _ => None,
-        }).unwrap_or(18)
+        self.manifest.asset_routes.iter().find(|r| r.matches_symbol(sym)).map_or(18, AssetRoute::pool_decimals)
     }
 
     fn decimals_for_note(&self, note: &PrivacyPoolsNoteRecord) -> u8 {
-        self.manifest.asset_routes.iter().find_map(|r| match r {
-            AssetRoute::DirectPoolAsset { pool_asset_address, decimals, .. }
-                if pool_asset_address.eq_ignore_ascii_case(&note.pool_asset_address) =>
-            {
-                Some(*decimals)
-            }
-            AssetRoute::YieldShareWrapped { share_token_address, share_decimals, .. }
-                if share_token_address.eq_ignore_ascii_case(&note.pool_asset_address) =>
-            {
-                Some(*share_decimals)
-            }
-            _ => None,
-        }).unwrap_or_else(|| self.decimals_for_asset(&note.asset_symbol))
+        self.manifest.asset_routes.iter()
+            .find(|r| r.pool_asset_address().eq_ignore_ascii_case(&note.pool_asset_address))
+            .map(AssetRoute::pool_decimals)
+            .unwrap_or_else(|| self.decimals_for_asset(&note.asset_symbol))
     }
 
     fn select_route(&self, symbol: &str, prefer_yield: bool) -> Result<(AssetRoute, String, u8, u8, u128, String), Failure> {
@@ -2104,14 +2054,14 @@ fn sign_pp_secret_derivation(signer: &PrivateKeySigner) -> Result<(String, Strin
 
 fn erc20_approval_target(route: &AssetRoute, entrypoint: &str) -> Option<(Address, Address)> {
     match route {
-        AssetRoute::DirectPoolAsset { pool_asset_address, .. } if !pool_asset_address.eq_ignore_ascii_case("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") => Some((pool_asset_address.parse().ok()?, entrypoint.parse().ok()?)),
+        AssetRoute::DirectPoolAsset { pool_asset_address, .. } if !AssetRoute::is_native_eth(pool_asset_address) => Some((pool_asset_address.parse().ok()?, entrypoint.parse().ok()?)),
         AssetRoute::YieldShareWrapped { external_token_address, pp_router_address, native_mode: false, .. } => Some((external_token_address.parse().ok()?, pp_router_address.parse().ok()?)),
         _ => None,
     }
 }
 
-fn circuit_files_json(f: &VerifiedCircuitFiles) -> Value {
-    json!({ "wasmPath": f.wasm_path, "wasmSha256": f.wasm_sha256, "provingKeyPath": f.proving_key_path, "provingKeySha256": f.proving_key_sha256, "verificationKeyPath": f.verification_key_path, "verificationKeySha256": f.verification_key_sha256 })
+fn parse_string_array(val: &Value) -> Vec<String> {
+    val.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2155,7 +2105,6 @@ fn parse_bn254_label_hex(raw: &str) -> Result<String, Failure> {
 
 fn parse_hex_u64_strict(raw: Option<&str>) -> Option<u64> { u64::from_str_radix(raw?.trim().strip_prefix("0x")?, 16).ok() }
 fn parse_hex_u128(raw: Option<&str>) -> Option<u128> { u128::from_str_radix(raw?.trim().strip_prefix("0x")?, 16).ok() }
-fn random_bn254_scalar_hex() -> Result<String, Failure> { let mut b = [0u8; 32]; SysRng.try_fill_bytes(&mut b).map_err(|_| Failure::internal("pp rng"))?; b[0] &= 0x1f; Ok(format!("0x{}", hex::encode(b))) }
 fn random_hex_tag() -> String { let mut b = [0u8; 6]; let _ = SysRng.try_fill_bytes(&mut b); hex::encode(b) }
 fn short_prefix(s: &str) -> String { if s.len() > 14 { format!("{}…{}", &s[..6], &s[s.len() - 6..]) } else { s.to_owned() } }
 fn has_https_proxy() -> bool { std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.trim().is_empty()) }

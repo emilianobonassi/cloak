@@ -36,17 +36,7 @@ struct ShieldedAnonFundsTermsGateView: View {
                 if !readOnly {
                     Section("Sign Locally") {
                         toggles
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 10) {
-                                Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize()
-                                Spacer(minLength: 8)
-                                Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).fixedSize()
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                HStack { Spacer(minLength: 0); Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).fixedSize() }
-                            }
-                        }
+                        localFooter { Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).fixedSize() }
                     }
                 }
             }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
@@ -65,37 +55,29 @@ struct ShieldedAnonFundsTermsGateView: View {
                     }.padding(.horizontal, 22).padding(.vertical, 16)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).textSelection(.enabled)
                 Divider()
-                if readOnly {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize()
-                            Spacer(minLength: 8)
-                            Button("Done") { onClose?() }.keyboardShortcut(.cancelAction).fixedSize()
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            HStack { Spacer(minLength: 0); Button("Done") { onClose?() }.keyboardShortcut(.cancelAction).fixedSize() }
-                        }
-                    }.padding(.horizontal, 22).padding(.vertical, 14)
-                } else {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize()
-                            Spacer(minLength: 8)
-                            if let onClose { Button("Cancel", action: onClose).keyboardShortcut(.cancelAction).fixedSize() }
-                            Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).keyboardShortcut(.defaultAction).fixedSize()
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 10) {
-                                Spacer(minLength: 0)
-                                if let onClose { Button("Cancel", action: onClose).keyboardShortcut(.cancelAction).fixedSize() }
-                                Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).keyboardShortcut(.defaultAction).fixedSize()
-                            }
-                        }
-                    }.padding(.horizontal, 22).padding(.vertical, 14)
-                }
+                localFooter {
+                    if readOnly {
+                        Button("Done") { onClose?() }.keyboardShortcut(.cancelAction).fixedSize()
+                    } else {
+                        if let onClose { Button("Cancel", action: onClose).keyboardShortcut(.cancelAction).fixedSize() }
+                        Button("Sign & Continue") { onAccept?() }.buttonStyle(.cloakProminent).disabled(!canSign).keyboardShortcut(.defaultAction).fixedSize()
+                    }
+                }.padding(.horizontal, 22).padding(.vertical, 14)
             }.frame(maxWidth: .infinity, maxHeight: .infinity).onExitCommand { if readOnly { onClose?() } }
+        }
+    }
+
+    private func localFooter<Actions: View>(@ViewBuilder actions: () -> Actions) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize()
+                Spacer(minLength: 8)
+                actions()
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) { Spacer(minLength: 0); actions() }
+            }
         }
     }
 
@@ -633,13 +615,7 @@ private struct PrivacyPoolsOperationSheet: View {
                                             resolvingEns = true; errorMessage = nil
                                             Task {
                                                 defer { resolvingEns = false }
-                                                do {
-                                                    let rec = try await wallet.resolveEnsOverTor(name: trimmedRcpt)
-                                                    guard let addr = rec.address, case .valid(let cc) = ShieldedEIP55.validate(addr) else {
-                                                        errorMessage = "ENS name \(trimmedRcpt) did not resolve to a valid Ethereum address."; return
-                                                    }
-                                                    resolvedEnsPreview = (trimmedRcpt, cc); resolvedEnsNote = trimmedRcpt
-                                                } catch { errorMessage = ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor." }
+                                                if let cc = await resolveEnsAddressOverTor(trimmedRcpt) { resolvedEnsPreview = (trimmedRcpt, cc); resolvedEnsNote = trimmedRcpt }
                                             }
                                         }.controlSize(.small).fixedSize().disabled(resolvingEns || preparing || !wallet.online).tip("Resolve this .eth name over Tor and verify the checksummed 0x address before quoting.")
                                     }
@@ -754,10 +730,20 @@ private struct PrivacyPoolsOperationSheet: View {
         }
     }
 
-    private static func formatExpiry(_ rem: Int64) -> String {
-        if rem == 0 { return "Expired — refresh quote below" }
+    fileprivate static func formatExpiry(_ rem: Int64, expiredLabel: String = "Expired — refresh quote below") -> String {
+        if rem == 0 { return expiredLabel }
         if rem >= 3600 { return "In \(NoteLockReason.formatCountdown(rem))" }
         return rem >= 60 ? "In \(rem / 60)m \(rem % 60)s" : "In \(rem)s"
+    }
+
+    private func resolveEnsAddressOverTor(_ name: String) async -> String? {
+        do {
+            let rec = try await wallet.resolveEnsOverTor(name: name)
+            guard let addr = rec.address, case .valid(let cc) = ShieldedEIP55.validate(addr) else {
+                errorMessage = "ENS name \(name) did not resolve to a valid Ethereum address."; return nil
+            }
+            return cc
+        } catch { errorMessage = ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor."; return nil }
     }
 
     private func runPrepare() async {
@@ -770,13 +756,8 @@ private struct PrivacyPoolsOperationSheet: View {
             let raw = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
             if raw.lowercased().hasSuffix(".eth") {
                 resolvedEnsNote = nil
-                do {
-                    let rec = try await wallet.resolveEnsOverTor(name: raw)
-                    guard let addr = rec.address, case .valid(let cc) = ShieldedEIP55.validate(addr) else {
-                        errorMessage = "ENS name \(raw) did not resolve to a valid Ethereum address."; return
-                    }
-                    resolvedRecipient = cc; resolvedEnsNote = raw
-                } catch { errorMessage = ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor."; return }
+                guard let cc = await resolveEnsAddressOverTor(raw) else { return }
+                resolvedRecipient = cc; resolvedEnsNote = raw
             } else {
                 if raw != ephemeralRecipientAddress { resolvedEnsNote = nil }
                 switch ShieldedEIP55.validate(raw) {
@@ -838,10 +819,7 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                 if let p2 = phase2Plan { Label("Phase 2 x402 verified (\(ShieldedWalletAddress.short(p2.planSha256))) · Zero ETH on ephemeral EOA", systemImage: "checkmark.shield").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true).tip(p2.honestScopeNote) }
                 if let plan = prepared {
                     let rem = max(0, plan.expiresAtUnix - nowUnix)
-                    let remText: String = rem == 0 ? "Expired — click Back to refresh"
-                        : (rem >= 3600 ? "In \(NoteLockReason.formatCountdown(rem))"
-                            : (rem >= 60 ? "In \(rem / 60)m \(rem % 60)s" : "In \(rem)s"))
-                    LabeledContent("Quote expires") { Text(remText).monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary) }
+                    LabeledContent("Quote expires") { Text(PrivacyPoolsOperationSheet.formatExpiry(rem, expiredLabel: "Expired — click Back to refresh")).monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary) }
                 }
                 ShieldedPrivacyChecksCard(report: liveReport, onSelectAmount: busy ? nil : { amount = $0; clearQuote() })
                 if liveReport.requiresExplicitAck {

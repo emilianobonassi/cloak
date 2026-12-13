@@ -4,9 +4,61 @@ import Foundation
 import Observation
 import os
 
+/// Shared Tor identity pair + Keychain lifecycle for NEAR-helper-backed modes (`NearMode`, `PhalaMode`).
+@MainActor
+protocol NearKeyedMode: AnyObject {
+    var supervisor: Supervisor { get }
+    var hasKey: Bool? { get set }
+    var keyGeneration: UInt64 { get set }
+    var serviceIdentity: String { get set }
+    var intelIdentity: String { get set }
+    var modeLogger: Logger { get }
+    static var keyLabel: String { get }
+    static func checkHasKey() async throws(Keychain.Failure) -> Bool
+    static func storeKey(_ key: String) async throws(Keychain.Failure)
+    static func removeKey() async throws(Keychain.Failure)
+    func didSaveKey()
+    func didRemoveKey()
+}
+
+extension NearKeyedMode {
+    func rotateTorIdentities() { serviceIdentity = Chat.newIdentity(); intelIdentity = Chat.newIdentity() }
+    func rotateTorIfNeeded(after stop: NearStop, useTor: Bool) {
+        if useTor, [.fetch, .connect, .send, .status].contains(stop.kind) { rotateTorIdentities() }
+    }
+    func resolveRoute(allowed: Bool, useTor: Bool) -> NearRoute? {
+        guard allowed else { return nil }
+        guard useTor else { return .direct }
+        return supervisor.torSocket.map { .tor(socket: $0, service: serviceIdentity, intel: intelIdentity) }
+    }
+    func find() async throws(Keychain.Failure) {
+        keyGeneration &+= 1; let gen = keyGeneration
+        do throws(Keychain.Failure) {
+            let found = try await Self.checkHasKey()
+            if keyGeneration == gen { hasKey = found }
+        } catch { modeLogger.error("cannot read whether a \(Self.keyLabel, privacy: .public) key is kept: \(error.description, privacy: .public)"); throw error }
+    }
+    func save(_ key: String) async throws(Keychain.Failure) {
+        do throws(Keychain.Failure) {
+            try await Self.storeKey(key); keyGeneration &+= 1; hasKey = true; didSaveKey()
+        } catch { modeLogger.error("cannot keep the \(Self.keyLabel, privacy: .public) key: \(error.description, privacy: .public)"); throw error }
+    }
+    func remove() async throws(Keychain.Failure) {
+        do throws(Keychain.Failure) {
+            try await Self.removeKey(); keyGeneration &+= 1; hasKey = false; didRemoveKey()
+        } catch { modeLogger.error("cannot remove the \(Self.keyLabel, privacy: .public) key: \(error.description, privacy: .public)"); throw error }
+    }
+    func didSaveKey() {}
+    func didRemoveKey() {}
+}
+
 @MainActor
 @Observable
-final class NearMode {
+final class NearMode: NearKeyedMode {
+    static let keyLabel = "NEAR"
+    static func checkHasKey() async throws(Keychain.Failure) -> Bool { try await NearKeychain.has() }
+    static func storeKey(_ key: String) async throws(Keychain.Failure) { try await NearKeychain.store(key) }
+    static func removeKey() async throws(Keychain.Failure) { try await NearKeychain.remove() }
     enum KeyVerification: Equatable, Sendable { case unchecked, verified, rejected }
     struct CryptoSessionEntry: Identifiable, Sendable, Equatable {
         let id = UUID(); let recordedAt: Date; let routeLabel, tlsProtocol, tlsKeyExchange: String
@@ -14,7 +66,7 @@ final class NearMode {
     }
 
     let near: Near; let supervisor: Supervisor; let settings: AppSettings; let traces: NearTraces
-    private(set) var hasKey: Bool?
+    var hasKey: Bool?
     private(set) var keyVerification = KeyVerification.unchecked
     private(set) var cryptoSessions: [CryptoSessionEntry] = []
     private(set) var models: [NearModel] = NearModel.defaultCatalog
@@ -26,10 +78,10 @@ final class NearMode {
     private(set) var checkStop: NearStop?
     @ObservationIgnored private var checks = 0
     @ObservationIgnored private var checkGeneration = 0
-    @ObservationIgnored private var keyGeneration: UInt64 = 0
-    private var nearIdentity = Chat.newIdentity()
-    private var intelIdentity = Chat.newIdentity()
-    @ObservationIgnored private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "near")
+    @ObservationIgnored var keyGeneration: UInt64 = 0
+    var serviceIdentity = Chat.newIdentity()
+    var intelIdentity = Chat.newIdentity()
+    @ObservationIgnored let modeLogger = Logger(subsystem: "sh.regents.cloak.app", category: "near")
     private static let maxCryptoSessions = 12
 
     init(near: Near, supervisor: Supervisor, settings: AppSettings) {
@@ -63,13 +115,7 @@ final class NearMode {
     var proof: NearProof? { proofsByModel[selectedModelID] }
     func proof(for modelID: String) -> NearProof? { proofsByModel[modelID] }
 
-    private func rotateTorIdentities() { nearIdentity = Chat.newIdentity(); intelIdentity = Chat.newIdentity() }
-
-    var route: NearRoute? {
-        guard settings.securityProfile.allowsNear else { return nil }
-        guard settings.nearTor else { return .direct }
-        return supervisor.torSocket.map { .tor(socket: $0, service: nearIdentity, intel: intelIdentity) }
-    }
+    var route: NearRoute? { resolveRoute(allowed: settings.securityProfile.allowsNear, useTor: settings.nearTor) }
 
     func clearSensitiveState() { checkGeneration += 1; checks = 0; proofsByModel = [:]; checkStop = nil; checking = nil; keyVerification = .unchecked; cryptoSessions = []; modelsError = nil; hasLoadedLiveModels = false; models = NearModel.defaultCatalog }
     func noteKeyVerified() { if hasKey == true { keyVerification = .verified } }
@@ -85,7 +131,7 @@ final class NearMode {
             models = live; hasLoadedLiveModels = true; modelsError = nil
         } catch {
             guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
-            logger.error("NEAR model catalog refresh stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
+            modeLogger.error("NEAR model catalog refresh stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
             modelsError = "Couldn't refresh live NEAR catalog; showing verified default models."
         }
     }
@@ -110,8 +156,8 @@ final class NearMode {
             proofsByModel[target] = verified; recordCryptoSession(from: verified, route: route); checkStop = nil
         } catch {
             guard gen == checkGeneration, !Task.isCancelled else { return }
-            logger.error("a NEAR check stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
-            if settings.nearTor, [.fetch, .connect, .send, .status].contains(error.kind) { rotateTorIdentities() }
+            modeLogger.error("a NEAR check stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
+            rotateTorIfNeeded(after: error, useTor: settings.nearTor)
             proofsByModel.removeValue(forKey: target); checkStop = error
         }
     }
@@ -127,7 +173,7 @@ final class NearMode {
             return (answer.text, answer.tokens, answer.signature)
         } catch {
             if self.route == route && checkGeneration == gen {
-                if settings.nearTor, [.fetch, .connect, .send, .status].contains(error.kind) { rotateTorIdentities() }
+                rotateTorIfNeeded(after: error, useTor: settings.nearTor)
                 switch error.kind {
                 case .fetch, .refused, .pin, .helper, .ended: proofsByModel.removeValue(forKey: target); checkStop = error
                 case .key: keyVerification = .rejected
@@ -138,25 +184,8 @@ final class NearMode {
         }
     }
 
-    func find() async throws(Keychain.Failure) {
-        keyGeneration &+= 1; let gen = keyGeneration
-        do throws(Keychain.Failure) {
-            let found = try await NearKeychain.has()
-            if keyGeneration == gen { hasKey = found }
-        } catch { logger.error("cannot read whether a NEAR key is kept: \(error.description, privacy: .public)"); throw error }
-    }
-
-    func save(_ key: String) async throws(Keychain.Failure) {
-        do throws(Keychain.Failure) {
-            try await NearKeychain.store(key); keyGeneration &+= 1; checkGeneration += 1; rotateTorIdentities(); hasKey = true; keyVerification = .unchecked; checkStop = nil
-        } catch { logger.error("cannot keep the NEAR key: \(error.description, privacy: .public)"); throw error }
-    }
-
-    func remove() async throws(Keychain.Failure) {
-        do throws(Keychain.Failure) {
-            try await NearKeychain.remove(); keyGeneration &+= 1; checkGeneration += 1; rotateTorIdentities(); hasKey = false; keyVerification = .unchecked; proofsByModel = [:]; checkStop = nil
-        } catch { logger.error("cannot remove the NEAR key: \(error.description, privacy: .public)"); throw error }
-    }
+    func didSaveKey() { checkGeneration += 1; rotateTorIdentities(); keyVerification = .unchecked; checkStop = nil }
+    func didRemoveKey() { checkGeneration += 1; rotateTorIdentities(); keyVerification = .unchecked; proofsByModel = [:]; checkStop = nil }
 }
 
 extension ProofFreshness {

@@ -2,7 +2,6 @@ import AppKit
 import CloakChat
 import CloakControl
 import CloakFFI
-import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 struct WalletRecoverySheet: View {
@@ -109,7 +108,7 @@ struct WalletRecoverySheet: View {
                 if payload.entries.isEmpty {
                     Text("This backup file contains no wallet entries.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    let shown = Array(payload.entries.prefix(restoreLimit)), rem = payload.entries.count - shown.count
+                    let shown = Array(payload.entries.prefix(restoreLimit))
                     ForEach(shown) { entry in
                         let st = existingStatus(for: entry)
                         VStack(alignment: .leading, spacing: 4) {
@@ -125,10 +124,7 @@ struct WalletRecoverySheet: View {
                             Text(entry.address).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 2)
                     }
-                    if rem > 0 {
-                        Button("Show \(min(50, rem)) more (\(rem.formatted()) remaining)") { restoreLimit += 50 }
-                            .buttonStyle(.cloakPush).controlSize(.small).frame(maxWidth: .infinity)
-                    }
+                    PagedListFooter(total: payload.entries.count, visible: $restoreLimit, style: .pushFullWidth)
                     HStack {
                         Spacer()
                         Button(busy ? "Restoring…" : "Restore Missing Wallets") { restoreMissingWallets(from: payload) }
@@ -154,10 +150,9 @@ struct WalletRecoverySheet: View {
         let targets = exportableWallets, secretPass = passphrase
         Task {
             defer { busy = false }
-            let ctx = LAContext(); var authErr: NSError?
-            guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authErr) else { errorMessage = "Device authentication is unavailable."; return }
-            do { guard try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Authenticate to export an encrypted backup of your Cloak wallet keys.") else { return } }
-            catch let e as LAError where e.code == .userCancel || e.code == .appCancel || e.code == .systemCancel { return }
+            do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to export an encrypted backup of your Cloak wallet keys.", bypassGrace: true) }
+            catch OwnerAuth.Failure.cancelled { return }
+            catch OwnerAuth.Failure.unavailable { errorMessage = "Device authentication is unavailable."; return }
             catch { errorMessage = "Authentication failed."; return }
             let sealedData: Data
             let dataDir = Launch.layout.support.path
@@ -172,7 +167,7 @@ struct WalletRecoverySheet: View {
                         }
                         var keyData: Data = switch item.kind { case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .tempo: try WalletKeychain.key(); case .arc: try ArcWalletKeychain.key(); case .opengradient: try OpenGradientWalletKeychain.key(); case .taskmarket: Data() }
                         defer { Places.zeroize(&keyData) }
-                        return WalletRecoveryVault.Entry(kind: item.kind, address: item.address, privateKeyHex: "0x" + keyData.map { String(format: "%02x", $0) }.joined())
+                        return WalletRecoveryVault.Entry(kind: item.kind, address: item.address, privateKeyHex: "0x" + keyData.cloakHexString)
                     }
                     return try WalletRecoveryVault.seal(entries: entries, passphrase: secretPass)
                 }.value

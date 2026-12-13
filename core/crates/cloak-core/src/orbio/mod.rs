@@ -152,88 +152,7 @@ pub fn split_incognito_model_id(raw: &str) -> (OrbioServingProvider, String) {
     (OrbioServingProvider::Phala, trimmed.to_string())
 }
 
-/// Abstraction over a synchronized `SpendLedger` so callers (DoorState, FFI, Tauri, tests)
-/// never hold a mutex across `.await` and never spin up conflicting file-backed ledgers.
-pub trait OrbioSpendSink: Send + Sync {
-    fn authorize(
-        &self,
-        quote: &crate::spend_guard::SpendQuote,
-        policy: &crate::spend_guard::SpendPolicy,
-        now: DateTime<Utc>,
-    ) -> crate::spend_guard::SpendDecision;
-    fn release(&self, reservation_id: Uuid, failed: bool);
-    fn mark_ambiguous(&self, reservation_id: Uuid, source: Option<crate::spend_guard::SpendCostSource>);
-    fn settle(
-        &self,
-        reservation_id: Uuid,
-        actual_micro_usd: u64,
-        source: crate::spend_guard::SpendCostSource,
-        tx_hash: Option<String>,
-    );
-}
-
-impl OrbioSpendSink for std::sync::Mutex<crate::spend_guard::SpendLedger> {
-    fn authorize(
-        &self,
-        quote: &crate::spend_guard::SpendQuote,
-        policy: &crate::spend_guard::SpendPolicy,
-        now: DateTime<Utc>,
-    ) -> crate::spend_guard::SpendDecision {
-        self.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .authorize(quote, policy, None, None, None, now)
-    }
-    fn release(&self, reservation_id: Uuid, failed: bool) {
-        self.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(reservation_id, failed);
-    }
-    fn mark_ambiguous(&self, reservation_id: Uuid, source: Option<crate::spend_guard::SpendCostSource>) {
-        let mut g = self.lock().unwrap_or_else(|e| e.into_inner());
-        match source {
-            Some(s) => g.mark_ambiguous_with_source(reservation_id, s),
-            None => g.mark_ambiguous(reservation_id),
-        }
-    }
-    fn settle(
-        &self,
-        reservation_id: Uuid,
-        actual_micro_usd: u64,
-        source: crate::spend_guard::SpendCostSource,
-        tx_hash: Option<String>,
-    ) {
-        self.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settle_detailed(reservation_id, actual_micro_usd, None, tx_hash, Some(source), None, None);
-    }
-}
-
-/// No-op sink for paths (such as `cloak-door` `CompositeUpstreamAdapter`) where `DoorState`
-/// already owns the outer `SpendLedger` reservation and settlement for the HTTP turn.
-pub struct NoopOrbioSpendSink;
-
-impl OrbioSpendSink for NoopOrbioSpendSink {
-    fn authorize(
-        &self,
-        _quote: &crate::spend_guard::SpendQuote,
-        _policy: &crate::spend_guard::SpendPolicy,
-        _now: DateTime<Utc>,
-    ) -> crate::spend_guard::SpendDecision {
-        crate::spend_guard::SpendDecision::Approved {
-            reservation_id: Uuid::new_v4(),
-        }
-    }
-    fn release(&self, _reservation_id: Uuid, _failed: bool) {}
-    fn mark_ambiguous(&self, _reservation_id: Uuid, _source: Option<crate::spend_guard::SpendCostSource>) {}
-    fn settle(
-        &self,
-        _reservation_id: Uuid,
-        _actual_micro_usd: u64,
-        _source: crate::spend_guard::SpendCostSource,
-        _tx_hash: Option<String>,
-    ) {
-    }
-}
+pub use crate::spend_guard::{NoopSpendSink as NoopOrbioSpendSink, SpendSink as OrbioSpendSink};
 
 #[derive(Debug, Error)]
 pub enum OrbioError {
@@ -679,13 +598,16 @@ pub(super) fn extract_upstream_error(status: u16, parsed: &Value, default_code: 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn worker_get_bytes(
+pub(super) async fn worker_request_bytes(
     profile: crate::security_profile::SecurityProfile,
     feature: &str,
     oauth: &oauth::OrbioOAuthManager,
     broker: &broker::OrbioNetworkBroker,
     api_v1_base: Option<&str>,
+    method: &str,
     path: &str,
+    headers: std::collections::BTreeMap<String, String>,
+    body: Option<&[u8]>,
     require_auth: bool,
     err_code: &str,
     via_tor: bool,
@@ -700,8 +622,9 @@ pub(super) async fn worker_get_bytes(
         Err(_) => None,
     };
     let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
+    let suffix = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     let req = broker::WorkerHttpRequest {
-        method: "GET".into(), url: format!("{base}{path}"), headers: std::collections::BTreeMap::new(), body_base64: None,
+        method: method.to_ascii_uppercase(), url: format!("{base}{suffix}"), headers, body_base64: body.map(|b| BASE64.encode(b)),
     };
     let resp = broker.execute_worker_request(profile, &req, token.as_deref().map(String::as_str), via_tor).await?;
     let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
@@ -713,17 +636,33 @@ pub(super) async fn worker_get_bytes(
     Ok(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn worker_get_bytes(
+    profile: crate::security_profile::SecurityProfile,
+    feature: &str,
+    oauth: &oauth::OrbioOAuthManager,
+    broker: &broker::OrbioNetworkBroker,
+    api_v1_base: Option<&str>,
+    path: &str,
+    require_auth: bool,
+    err_code: &str,
+    via_tor: bool,
+) -> Result<Vec<u8>, OrbioError> {
+    worker_request_bytes(profile, feature, oauth, broker, api_v1_base, "GET", path, std::collections::BTreeMap::new(), None, require_auth, err_code, via_tor).await
+}
+
 pub(super) fn settle_tool_cost(
     spend_sink: &dyn OrbioSpendSink,
     reservation_id: Uuid,
     parsed: &Value,
     fallback_est: Option<u64>,
+    tx_hash: Option<String>,
 ) -> CostStatus {
     if let Some(actual) = extract_reported_cost_micro_usd(parsed) {
-        spend_sink.settle(reservation_id, actual, crate::spend_guard::SpendCostSource::Reported, None);
+        spend_sink.settle(reservation_id, actual, crate::spend_guard::SpendCostSource::Reported, tx_hash);
         CostStatus::Settled
     } else if let Some(est) = fallback_est {
-        spend_sink.settle(reservation_id, est, crate::spend_guard::SpendCostSource::Estimated, None);
+        spend_sink.settle(reservation_id, est, crate::spend_guard::SpendCostSource::Estimated, tx_hash);
         CostStatus::Estimated
     } else {
         spend_sink.mark_ambiguous(reservation_id, Some(crate::spend_guard::SpendCostSource::Unknown));
@@ -736,6 +675,8 @@ pub(super) fn authorize_orbio_spend(
     spend_sink: &dyn OrbioSpendSink,
     spend_policy: &crate::spend_guard::SpendPolicy,
     idempotency_key: &str,
+    app_id: Option<Uuid>,
+    provider: &str,
     service: String,
     max_micro_usd: u64,
     leaves_this_device: String,
@@ -745,9 +686,9 @@ pub(super) fn authorize_orbio_spend(
     use crate::spend_guard::{SpendDecision, SpendFundingKind, SpendQuote};
     let quote = SpendQuote {
         idempotency_key: idempotency_key.to_string(),
-        app_id: None,
+        app_id,
         service,
-        provider: "orbio_gateway".into(),
+        provider: provider.into(),
         recipient: None,
         network: None,
         expected_chain_id: None,
@@ -810,17 +751,43 @@ impl Drop for TempLedgerSink<'_> {
 }
 
 pub(super) struct ReservationDropGuard<'a> {
-    pub journal: Option<(&'a std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
-    pub spend_sink: &'a dyn OrbioSpendSink,
-    pub reservation_id: Option<Uuid>,
-    pub dispatched: bool,
-    pub armed: bool,
+    journal: Option<(&'a std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
+    spend_sink: &'a dyn OrbioSpendSink,
+    reservation_id: Option<Uuid>,
+    dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl<'a> ReservationDropGuard<'a> {
+    pub fn new(
+        journal: Option<(&'a std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
+        spend_sink: &'a dyn OrbioSpendSink,
+        reservation_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            journal,
+            spend_sink,
+            reservation_id,
+            dispatched: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            armed: true,
+        }
+    }
+    pub fn dispatched_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.dispatched)
+    }
+    pub fn mark_dispatched(&self) {
+        self.dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for ReservationDropGuard<'_> {
     fn drop(&mut self) {
         if !self.armed { return; }
-        let (state, cost) = if self.dispatched {
+        let dispatched = self.dispatched.load(std::sync::atomic::Ordering::SeqCst);
+        let (state, cost) = if dispatched {
             (crate::task_grant::OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
         } else {
             (crate::task_grant::OperationState::Cancelled, None)
@@ -829,7 +796,7 @@ impl Drop for ReservationDropGuard<'_> {
             let _ = j.transition(op_id, state, cost, Utc::now());
         }
         if let Some(rid) = self.reservation_id {
-            if self.dispatched {
+            if dispatched {
                 self.spend_sink.mark_ambiguous(rid, Some(crate::spend_guard::SpendCostSource::Unknown));
             } else {
                 self.spend_sink.release(rid, true);

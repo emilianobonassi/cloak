@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
+use crate::asked::{ParsedOpenAiCompletion, parse_bridge_request_object, push_sse_event};
 use crate::error::DoorFailure;
 
 #[derive(Debug, Clone)]
@@ -15,11 +15,8 @@ pub struct AnthropicBridge;
 
 impl AnthropicBridge {
     pub fn translate_request(bytes: &[u8]) -> Result<TranslatedAnthropic, DoorFailure> {
-        let bad_body = || DoorFailure::invalid("The body must be a JSON object.");
-        let Value::Object(root) = std::str::from_utf8(bytes).ok().and_then(|s| serde_json::from_str::<Value>(s).ok()).ok_or_else(bad_body)? else { return Err(bad_body()); };
-        let model = root.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty() && m.len() <= 256).ok_or_else(|| DoorFailure::invalid("model is required."))?.to_string();
+        let (root, model, streaming) = parse_bridge_request_object(bytes)?;
         let raw_messages = root.get("messages").and_then(Value::as_array).filter(|m| !m.is_empty()).ok_or_else(|| DoorFailure::invalid("messages must be a nonempty array."))?;
-        let streaming = match root.get("stream") { None => false, Some(Value::Bool(b)) => *b, Some(_) => return Err(DoorFailure::invalid("stream must be a boolean.")) };
         let mut openai_messages: Vec<Value> = Vec::new();
         if let Some(system) = root.get("system") { let s = extract_system_text(system)?; if !s.trim().is_empty() { openai_messages.push(json!({"role": "system", "content": s})); } }
         for raw in raw_messages {
@@ -52,63 +49,40 @@ impl AnthropicBridge {
         Ok(((chars.saturating_add(3)) / 4).max(1))
     }
     pub fn translate_response(completion: &[u8], requested_model: &str, streaming: bool) -> Result<(&'static str, Vec<u8>), DoorFailure> {
-        let root = serde_json::from_slice::<Value>(completion).map_err(|_| DoorFailure::invalid_upstream())?;
-        let first = root.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or_else(DoorFailure::invalid_upstream)?;
-        let message = first.get("message").and_then(Value::as_object).ok_or_else(DoorFailure::invalid_upstream)?;
-        let raw_id = root.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-        let message_id = if raw_id.starts_with("msg_") { raw_id } else { format!("msg_{}", raw_id.replace("chatcmpl-", "")) };
+        let c = ParsedOpenAiCompletion::parse(completion, "toolu_")?;
+        let message_id = if c.raw_id.starts_with("msg_") { c.raw_id } else { format!("msg_{}", c.raw_id.replace("chatcmpl-", "")) };
         let mut blocks: Vec<Value> = Vec::new();
-        if let Some(content) = message.get("content") {
-            if let Some(text) = content.as_str() { if !text.is_empty() { blocks.push(json!({"type": "text", "text": text})); } }
-            else if let Some(parts) = content.as_array() {
-                let joined: String = parts.iter().filter_map(|p| p.get("text")?.as_str()).collect();
-                if !joined.is_empty() { blocks.push(json!({"type": "text", "text": joined})); }
-            }
-        }
-        let mut has_tool_use = false;
-        if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for (idx, call) in tool_calls.iter().enumerate() {
-                let Some(fn_obj) = call.get("function").and_then(Value::as_object) else { continue };
-                let Some(name) = fn_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-                let call_id = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
-                    .unwrap_or_else(|| format!("toolu_{idx}_{}", &Uuid::new_v4().simple().to_string()[..8]));
-                let input = match serde_json::from_str::<Value>(fn_obj.get("arguments").and_then(Value::as_str).unwrap_or("{}")) { Ok(v @ Value::Object(_)) => v, _ => json!({}) };
-                blocks.push(json!({"type": "tool_use", "id": call_id, "name": name, "input": input}));
-                has_tool_use = true;
-            }
+        if !c.text.is_empty() { blocks.push(json!({"type": "text", "text": c.text})); }
+        let has_tool_use = !c.tool_calls.is_empty();
+        for (call_id, name, args) in c.tool_calls {
+            let input = match serde_json::from_str::<Value>(&args) { Ok(v @ Value::Object(_)) => v, _ => json!({}) };
+            blocks.push(json!({"type": "tool_use", "id": call_id, "name": name, "input": input}));
         }
         if blocks.is_empty() { blocks.push(json!({"type": "text", "text": ""})); }
-        let stop_reason = match first.get("finish_reason").and_then(Value::as_str) {
+        let stop_reason = match c.finish_reason.as_deref() {
             Some("tool_calls" | "function_call") => "tool_use", Some("length") => "max_tokens", _ => if has_tool_use { "tool_use" } else { "end_turn" },
         };
-        let usage = root.get("usage").and_then(Value::as_object);
-        let usage_u64 = |a: &str, b: &str| usage.and_then(|u| u.get(a).or_else(|| u.get(b))).and_then(Value::as_u64).unwrap_or(0);
-        let (input_tokens, output_tokens) = (usage_u64("prompt_tokens", "input_tokens"), usage_u64("completion_tokens", "output_tokens"));
+        let (input_tokens, output_tokens) = (c.input_tokens, c.output_tokens);
         if !streaming {
             let response = json!({ "id": message_id, "type": "message", "role": "assistant", "model": requested_model, "content": blocks, "stop_reason": stop_reason, "stop_sequence": null, "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens } });
             return Ok(("application/json", serde_json::to_vec(&response).map_err(|_| DoorFailure::invalid_upstream())?));
         }
         let mut sse = Vec::new();
-        let emit = |buf: &mut Vec<u8>, event: &str, payload: Value| -> Result<(), DoorFailure> {
-            buf.extend_from_slice(format!("event: {event}\ndata: ").as_bytes());
-            buf.extend_from_slice(&serde_json::to_vec(&payload).map_err(|_| DoorFailure::invalid_upstream())?);
-            buf.extend_from_slice(b"\n\n"); Ok(())
-        };
-        emit(&mut sse, "message_start", json!({ "type": "message_start", "message": { "id": message_id, "type": "message", "role": "assistant", "content": [], "model": requested_model, "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": input_tokens, "output_tokens": 0 } } }))?;
+        push_sse_event(&mut sse, "message_start", json!({ "type": "message_start", "message": { "id": message_id, "type": "message", "role": "assistant", "content": [], "model": requested_model, "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": input_tokens, "output_tokens": 0 } } }))?;
         for (index, block) in blocks.iter().enumerate() {
             if block.get("type").and_then(Value::as_str) == Some("tool_use") && let (Some(id), Some(name)) = (block.get("id").and_then(Value::as_str), block.get("name").and_then(Value::as_str)) {
-                emit(&mut sse, "content_block_start", json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}))?;
+                push_sse_event(&mut sse, "content_block_start", json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}))?;
                 let input_json = block.get("input").and_then(|v| serde_json::to_string(v).ok()).unwrap_or_else(|| "{}".into());
-                if !input_json.is_empty() { emit(&mut sse, "content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input_json}}))?; }
+                if !input_json.is_empty() { push_sse_event(&mut sse, "content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input_json}}))?; }
             } else {
                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                emit(&mut sse, "content_block_start", json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}))?;
-                if !text.is_empty() { emit(&mut sse, "content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}))?; }
+                push_sse_event(&mut sse, "content_block_start", json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}))?;
+                if !text.is_empty() { push_sse_event(&mut sse, "content_block_delta", json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}))?; }
             }
-            emit(&mut sse, "content_block_stop", json!({"type": "content_block_stop", "index": index}))?;
+            push_sse_event(&mut sse, "content_block_stop", json!({"type": "content_block_stop", "index": index}))?;
         }
-        emit(&mut sse, "message_delta", json!({ "type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": null}, "usage": {"output_tokens": output_tokens} }))?;
-        emit(&mut sse, "message_stop", json!({"type": "message_stop"}))?;
+        push_sse_event(&mut sse, "message_delta", json!({ "type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": null}, "usage": {"output_tokens": output_tokens} }))?;
+        push_sse_event(&mut sse, "message_stop", json!({"type": "message_stop"}))?;
         Ok(("text/event-stream", sse))
     }
 }

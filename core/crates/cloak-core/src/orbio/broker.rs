@@ -16,7 +16,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use reqwest::{Client, Method, Url, redirect};
+use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize};
 
 use super::OrbioError;
@@ -254,26 +254,15 @@ impl OrbioNetworkBroker {
         }
     }
 
-    fn resolve_tor_proxy_url(&self) -> Result<String, OrbioError> {
-        self.tor
-            .resolve_proxy_url("Tor routing was requested, but Cloak's managed Tor proxy is not running.")
-            .map_err(OrbioError::TorNotQualified)
-    }
-
     pub fn build_http_client(&self, via_tor: bool) -> Result<Client, OrbioError> {
-        let mut builder = Client::builder()
-            .redirect(redirect::Policy::none())
-            .timeout(BROKER_TIMEOUT)
-            .user_agent("RegentsCloak-Orbio/0.9");
-        if via_tor {
-            let proxy_url = self.resolve_tor_proxy_url()?;
-            let proxy = reqwest::Proxy::all(&proxy_url)
-                .map_err(|e| OrbioError::TorNotQualified(format!("invalid Tor proxy URL: {e}")))?;
-            builder = builder.proxy(proxy);
-        }
-        builder
-            .build()
-            .map_err(|e| OrbioError::BrokerBlocked(format!("failed to build HTTP client: {e}")))
+        self.tor.build_http_client(
+            via_tor,
+            BROKER_TIMEOUT,
+            Some("RegentsCloak-Orbio/0.9"),
+            "Tor routing was requested, but Cloak's managed Tor proxy is not running.",
+            OrbioError::TorNotQualified,
+            |e| OrbioError::BrokerBlocked(format!("failed to build HTTP client: {e}")),
+        )
     }
 
     /// Executes an HTTP request on behalf of the sandboxed Incognito worker.

@@ -71,10 +71,6 @@ export const formatDecimalString = (raw: string | null | undefined, maxDecimals 
   const n = Number(raw.replaceAll(",", ""));
   return Number.isFinite(n) ? n.toLocaleString(undefined, { maximumFractionDigits: maxDecimals }) : raw;
 };
-export const isSafeHttpsUrl = (raw: string | null | undefined): boolean => {
-  if (!raw) return false;
-  try { return new URL(raw).protocol === "https:"; } catch { return false; }
-};
 export const memoryDetail = (m: { parts: Array<{ name: string; bytes: number | null }>; total: number | null }) => `${m.parts.map((p) => `${p.name} ${p.bytes === null ? "cannot be read" : formatBytes(p.bytes)}`).join(", ")}; ${m.total === null ? "no total, as a part cannot be read" : `${formatBytes(m.total)} in all`}`;
 export const lastCheckText = (c: { passed: boolean; at: string } | null) => {
   if (!c) return "Not yet";

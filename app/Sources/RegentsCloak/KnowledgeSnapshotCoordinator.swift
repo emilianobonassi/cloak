@@ -189,12 +189,7 @@ struct KnowledgeHistorySheet: View {
                                     }
                                 }
                             }
-                            if snap.projects.count > projectsLimit {
-                                let remaining = snap.projects.count - projectsLimit
-                                Button("Show \(min(50, remaining).formatted()) more (\(remaining.formatted()) remaining)") {
-                                    projectsLimit += 50
-                                }.controlSize(.small).buttonStyle(.link).monospacedDigit()
-                            }
+                            PagedListFooter(total: snap.projects.count, visible: $projectsLimit, style: .link)
                         }
                     }
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)

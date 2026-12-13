@@ -1,3 +1,4 @@
+import CloakControl
 import Foundation
 import Network
 
@@ -23,17 +24,10 @@ public enum VeniceBaseTokens {
         let t = rawHex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.hasPrefix("0x") || t.hasPrefix("0X") else { return nil }
         let hexDigits = t.dropFirst(2)
-        guard !hexDigits.isEmpty, hexDigits.count <= 64, hexDigits.allSatisfy(\.isHexDigit) else { return nil }
-        var dec: [UInt8] = [0]
-        for ch in hexDigits {
-            guard var carry = ch.hexDigitValue else { return nil }
-            for i in dec.indices {
-                let v = Int(dec[i]) * 16 + carry; dec[i] = UInt8(v % 10); carry = v / 10
-            }
-            while carry > 0 { dec.append(UInt8(carry % 10)); carry /= 10 }
-        }
-        while dec.count > 1 && dec.last == 0 { dec.removeLast() }
-        return dec.reversed().map(String.init).joined()
+        guard !hexDigits.isEmpty, hexDigits.count <= 64 else { return nil }
+        let nibbles = hexDigits.compactMap(\.hexDigitValue)
+        guard nibbles.count == hexDigits.count else { return nil }
+        return SurplusWallet.bigEndianDecimal(digits: nibbles, base: 16)
     }
 
     public static func format18Decimal(_ weiDecimal: String, maxFractionDigits: Int = 4) -> String {
@@ -126,23 +120,15 @@ public enum VeniceTokenHoldingsClient {
         return VeniceOnChainHoldings(address: address, vvvWei: vvv, svvvWei: svvv, diemWei: diem, checkedAt: now, viaTor: viaTor)
     }
 
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
     private static func makeSessionTransport(torSocket: String?) -> RPCTransport {
         { url, body in
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 15; config.timeoutIntervalForResource = 20
-            config.httpCookieStorage = nil; config.httpShouldSetCookies = false; config.urlCache = nil
-            if let torSocket, !torSocket.isEmpty {
-                let proxy = ProxyConfiguration(socksv5Proxy: .unix(path: torSocket))
-                proxy.applyCredential(username: UUID().uuidString.replacingOccurrences(of: "-", with: ""), password: "cloak")
-                config.proxyConfigurations = [proxy]
+            let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 15, resourceTimeout: 20) { config in
+                if let torSocket, !torSocket.isEmpty {
+                    let proxy = ProxyConfiguration(socksv5Proxy: .unix(path: torSocket))
+                    proxy.applyCredential(username: UUID().uuidString.replacingOccurrences(of: "-", with: ""), password: "cloak")
+                    config.proxyConfigurations = [proxy]
+                }
             }
-            let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
             defer { session.finishTasksAndInvalidate() }
             var req = URLRequest(url: url); req.httpMethod = "POST"; req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

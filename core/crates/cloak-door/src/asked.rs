@@ -1,8 +1,10 @@
 //! Sanitized chat request validation, per-client rewording transcript cache, and SSE framing.
 
+use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::StatusCode;
 use cloak_core::sha256;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::cloud::cloak_stopped;
 use crate::error::DoorFailure;
@@ -34,13 +36,7 @@ struct Draft {
 
 impl Asked {
     pub fn read(bytes: &[u8]) -> Result<Self, DoorFailure> {
-        let Ok(Value::Object(mut values)) = serde_json::from_slice::<Value>(bytes) else {
-            return Err(DoorFailure::invalid("The body must be a JSON object."));
-        };
-        let model = match values.get("model") {
-            Some(Value::String(m)) if !m.trim().is_empty() && m.len() <= 256 => m.clone(),
-            _ => return Err(DoorFailure::invalid("model is required.")),
-        };
+        let (mut values, model, streaming) = parse_bridge_request_object(bytes)?;
         let items = match values.remove("messages") {
             Some(Value::Array(items)) if !items.is_empty() => items,
             _ => return Err(DoorFailure::invalid("messages must be a nonempty array.")),
@@ -48,11 +44,6 @@ impl Asked {
         if items.len() > MAX_MESSAGES {
             return Err(DoorFailure::invalid("At most 4,096 messages go in one request."));
         }
-        let streaming = match values.get("stream") {
-            None => false,
-            Some(Value::Bool(s)) => *s,
-            Some(_) => return Err(DoorFailure::invalid("stream must be a boolean.")),
-        };
         match values.get("n") {
             None | Some(Value::Null) => {}
             Some(Value::Number(n)) if n.as_u64() == Some(1) => {}
@@ -251,6 +242,74 @@ pub(crate) fn answer(completion: Vec<u8>, streaming: bool) -> Result<(&'static s
     body.extend(serde_json::to_vec(&chunk).map_err(|_| DoorFailure::invalid_upstream())?);
     body.extend_from_slice(b"\n\ndata: [DONE]\n\n");
     Ok(("text/event-stream", body))
+}
+
+pub(crate) fn parse_bridge_request_object(bytes: &[u8]) -> Result<(Map<String, Value>, String, bool), DoorFailure> {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
+        return Err(DoorFailure::invalid("The body must be a JSON object."));
+    };
+    let model = root.get("model").and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty() && m.len() <= 256)
+        .ok_or_else(|| DoorFailure::invalid("model is required."))?.to_string();
+    let streaming = match root.get("stream") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(DoorFailure::invalid("stream must be a boolean.")),
+    };
+    Ok((root, model, streaming))
+}
+
+pub(crate) struct ParsedOpenAiCompletion {
+    pub raw_id: String,
+    pub created_at: u64,
+    pub text: String,
+    pub finish_reason: Option<String>,
+    pub tool_calls: Vec<(String, String, String)>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl ParsedOpenAiCompletion {
+    pub fn parse(completion: &[u8], fallback_call_prefix: &str) -> Result<Self, DoorFailure> {
+        let root = serde_json::from_slice::<Value>(completion).map_err(|_| DoorFailure::invalid_upstream())?;
+        let first = root.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or_else(DoorFailure::invalid_upstream)?;
+        let message = first.get("message").and_then(Value::as_object).ok_or_else(DoorFailure::invalid_upstream)?;
+        let raw_id = root.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let created_at = root.get("created").and_then(Value::as_u64)
+            .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        let text = match message.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text")?.as_str()).collect(),
+            _ => String::new(),
+        };
+        let mut tool_calls = Vec::new();
+        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            for (idx, call) in calls.iter().enumerate() {
+                let Some(fn_obj) = call.get("function").and_then(Value::as_object) else { continue };
+                let Some(name) = fn_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+                let call_id = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+                    .unwrap_or_else(|| format!("{fallback_call_prefix}{idx}_{}", &Uuid::new_v4().simple().to_string()[..8]));
+                let args = fn_obj.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
+                tool_calls.push((call_id, name.to_string(), args));
+            }
+        }
+        let usage = root.get("usage").and_then(Value::as_object);
+        let usage_u64 = |a: &str, b: &str| usage.and_then(|u| u.get(a).or_else(|| u.get(b))).and_then(Value::as_u64).unwrap_or(0);
+        Ok(Self {
+            raw_id, created_at, text,
+            finish_reason: first.get("finish_reason").and_then(Value::as_str).map(str::to_string),
+            tool_calls,
+            input_tokens: usage_u64("prompt_tokens", "input_tokens"),
+            output_tokens: usage_u64("completion_tokens", "output_tokens"),
+        })
+    }
+}
+
+pub(crate) fn push_sse_event(buf: &mut Vec<u8>, event: &str, payload: Value) -> Result<(), DoorFailure> {
+    buf.extend_from_slice(format!("event: {event}\ndata: ").as_bytes());
+    buf.extend_from_slice(&serde_json::to_vec(&payload).map_err(|_| DoorFailure::invalid_upstream())?);
+    buf.extend_from_slice(b"\n\n");
+    Ok(())
 }
 
 fn delta_choice(mut choice: Map<String, Value>) -> Value {

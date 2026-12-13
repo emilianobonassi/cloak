@@ -57,6 +57,29 @@ impl FfiError {
 
 pub type FfiResult<T = Value> = Result<T, FfiError>;
 
+pub(crate) fn val<T: Serialize>(v: T) -> FfiResult {
+    serde_json::to_value(v).map_err(|e| FfiError::failed("serialize", e))
+}
+
+unsafe fn parse_optional_json_arg(ptr: *const c_char, field: &str, label: &str) -> FfiResult<Value> {
+    if ptr.is_null() {
+        return Ok(Value::Object(Default::default()));
+    }
+    let raw = unsafe { read_c_str(ptr, field) }?;
+    if raw.trim().is_empty() {
+        Ok(Value::Object(Default::default()))
+    } else {
+        serde_json::from_str::<Value>(&raw).map_err(|e| FfiError::invalid(format!("invalid {label} JSON: {e}")))
+    }
+}
+
+fn finish_json_call(out: std::thread::Result<FfiResult<Value>>) -> *mut c_char {
+    match out {
+        Ok(res) => to_c_string(response_json(res)),
+        Err(_) => to_c_string(response_json(Err(FfiError::new("panic", "internal FFI panic")))),
+    }
+}
+
 pub(crate) fn parse_params<T: DeserializeOwned>(value: Value) -> FfiResult<T> {
     serde_json::from_value(value).map_err(|e| FfiError::invalid(format!("invalid params: {e}")))
 }
@@ -153,16 +176,12 @@ pub extern "C" fn cloak_ffi_version() -> *mut c_char {
 /// `request_json` must be a valid, NUL-terminated UTF-8 C string (or null, which returns an error JSON).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cloak_ffi_invoke(request_json: *const c_char) -> *mut c_char {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    finish_json_call(catch_unwind(AssertUnwindSafe(|| {
         let raw = unsafe { read_c_str(request_json, "request_json") }?;
         let req: InvokeRequest = serde_json::from_str(&raw)
             .map_err(|e| FfiError::invalid(format!("invalid request JSON: {e}")))?;
         dispatch::dispatch(&req.op, req.params)
-    }));
-    match out {
-        Ok(res) => to_c_string(response_json(res)),
-        Err(_) => to_c_string(response_json(Err(FfiError::new("panic", "internal FFI panic")))),
-    }
+    })))
 }
 
 /// Open a stateful engine handle. Returns handle > 0 on success, 0 on error.
@@ -177,36 +196,18 @@ pub unsafe extern "C" fn cloak_ffi_handle_open(
 ) -> u64 {
     let write_err = |err: FfiError| {
         if !out_error_json.is_null() {
-            unsafe {
-                *out_error_json = to_c_string(response_json(Err(err)));
-            }
+            unsafe { *out_error_json = to_c_string(response_json(Err(err))); }
         }
     };
     let out = catch_unwind(AssertUnwindSafe(|| {
         let kind_str = unsafe { read_c_str(kind, "kind") }?;
-        let cfg = if config_json.is_null() {
-            Value::Object(Default::default())
-        } else {
-            let raw = unsafe { read_c_str(config_json, "config_json") }?;
-            if raw.trim().is_empty() {
-                Value::Object(Default::default())
-            } else {
-                serde_json::from_str::<Value>(&raw)
-                    .map_err(|e| FfiError::invalid(format!("invalid config JSON: {e}")))?
-            }
-        };
+        let cfg = unsafe { parse_optional_json_arg(config_json, "config_json", "config") }?;
         handles::open(&kind_str, cfg)
     }));
     match out {
         Ok(Ok(id)) => id,
-        Ok(Err(err)) => {
-            write_err(err);
-            0
-        }
-        Err(_) => {
-            write_err(FfiError::new("panic", "internal FFI panic"));
-            0
-        }
+        Ok(Err(err)) => { write_err(err); 0 }
+        Err(_) => { write_err(FfiError::new("panic", "internal FFI panic")); 0 }
     }
 }
 
@@ -220,25 +221,11 @@ pub unsafe extern "C" fn cloak_ffi_handle_invoke(
     op: *const c_char,
     params_json: *const c_char,
 ) -> *mut c_char {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    finish_json_call(catch_unwind(AssertUnwindSafe(|| {
         let op_str = unsafe { read_c_str(op, "op") }?;
-        let params = if params_json.is_null() {
-            Value::Object(Default::default())
-        } else {
-            let raw = unsafe { read_c_str(params_json, "params_json") }?;
-            if raw.trim().is_empty() {
-                Value::Object(Default::default())
-            } else {
-                serde_json::from_str::<Value>(&raw)
-                    .map_err(|e| FfiError::invalid(format!("invalid params JSON: {e}")))?
-            }
-        };
+        let params = unsafe { parse_optional_json_arg(params_json, "params_json", "params") }?;
         handles::invoke(handle, &op_str, params)
-    }));
-    match out {
-        Ok(res) => to_c_string(response_json(res)),
-        Err(_) => to_c_string(response_json(Err(FfiError::new("panic", "internal FFI panic")))),
-    }
+    })))
 }
 
 /// Close and drop an open handle. Returns 1 if existed, 0 otherwise.

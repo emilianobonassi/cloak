@@ -299,4 +299,28 @@ impl TorSocksResolver {
         }
         Ok(if trimmed.contains("://") { trimmed.to_string() } else { format!("socks5h://{trimmed}") })
     }
+
+    pub fn build_http_client<E>(
+        &self,
+        via_tor: bool,
+        timeout: Duration,
+        user_agent: Option<&str>,
+        missing_tor_msg: &str,
+        map_tor_err: impl Fn(String) -> E,
+        map_build_err: impl Fn(String) -> E,
+    ) -> Result<reqwest::Client, E> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout);
+        if let Some(ua) = user_agent {
+            builder = builder.user_agent(ua);
+        }
+        if via_tor {
+            let proxy_url = self.resolve_proxy_url(missing_tor_msg).map_err(&map_tor_err)?;
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| map_tor_err(format!("invalid Tor proxy URL: {e}")))?;
+            builder = builder.proxy(proxy);
+        }
+        builder.build().map_err(|e| map_build_err(e.to_string()))
+    }
 }
