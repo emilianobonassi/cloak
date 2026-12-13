@@ -681,6 +681,19 @@ mod tests {
         assert_eq!(blocked["ok"], false);
         assert_eq!(blocked["error"]["code"], "security_profile_blocked");
 
+        // Omitted or malformed profile must fail closed to LocalOnly on all orbio.* ops.
+        for bad_params in [
+            json!({ "dataDir": data_dir, "method": "GET", "suffix": "models" }),
+            json!({ "dataDir": data_dir, "profile": "notARealProfile", "method": "GET", "suffix": "models" }),
+        ] {
+            let gw = call("orbio.gateway_http", bad_params);
+            assert_eq!(gw["ok"], false);
+            assert_eq!(gw["error"]["code"], "security_profile_blocked");
+        }
+        let default_st = call("orbio.status", json!({ "dataDir": data_dir }));
+        assert_eq!(default_st["ok"], true);
+        assert_eq!(default_st["result"]["connection"]["allowedInCurrentProfile"], false);
+
         let started = call("orbio.start_oauth", json!({
             "dataDir": data_dir, "profile": "privateCloud", "redirectUri": "cloak://oauth/orbio/callback",
             "extraScopes": ["tools", "infra"]

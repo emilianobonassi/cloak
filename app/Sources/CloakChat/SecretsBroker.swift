@@ -299,8 +299,12 @@ public final class SecretsBroker: @unchecked Sendable {
         public let opRemote: String
     }
 
-    public static func clientScripts() -> ClientScripts {
-        (try? CloakFFI.invoke("secrets_broker.client_scripts")) ?? ClientScripts(agentInstructions: "", gitSshSign: "", opRemote: "")
+    public static func clientScripts() throws -> ClientScripts {
+        let scripts: ClientScripts = try CloakFFI.invoke("secrets_broker.client_scripts")
+        guard !scripts.opRemote.isEmpty, !scripts.gitSshSign.isEmpty, !scripts.agentInstructions.isEmpty else {
+            throw SecretsBrokerError("Secrets broker client scripts returned empty content from FFI.")
+        }
+        return scripts
     }
 
     public static func clean(_ text: String, limit: Int) -> String {

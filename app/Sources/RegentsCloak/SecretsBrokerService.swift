@@ -87,8 +87,9 @@ final class SecretsBrokerService {
         do {
             let fm = FileManager.default, binDir = fm.homeDirectoryForCurrentUser.appending(path: ".local/bin", directoryHint: .isDirectory)
             try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
-            try Self.writeExecutable(Self.opRemoteScript, to: binDir.appending(path: "op-remote"))
-            try Self.writeExecutable(Self.gitSSHSignScript, to: binDir.appending(path: "git-ssh-sign"))
+            let scripts = try SecretsBroker.clientScripts()
+            try Self.writeExecutable(scripts.opRemote, to: binDir.appending(path: "op-remote"))
+            try Self.writeExecutable(scripts.gitSshSign, to: binDir.appending(path: "git-ssh-sign"))
             linkLocalCompatSockets(); statusMessage = "Installed op-remote & git-ssh-sign into ~/.local/bin and linked ~/.op-broker sockets for local agents."; refresh()
         } catch { errorMessage = "Local install failed: \(error.localizedDescription)" }
     }
@@ -97,8 +98,11 @@ final class SecretsBrokerService {
         guard AppSettings.standard.securityProfile.allowsAnyCloud else { errorMessage = "Remote host install is disabled in Local-only mode."; return }
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty, !host.hasPrefix("-") else { errorMessage = "Enter a valid SSH host alias from ~/.ssh/config."; return }
+        let scripts: SecretsBroker.ClientScripts
+        do { scripts = try SecretsBroker.clientScripts() }
+        catch { errorMessage = "Remote install aborted: \(error.localizedDescription)"; return }
         errorMessage = nil; statusMessage = nil; busyMessage = "Installing op-remote on \(host)…"
-        let opRemoteB64 = Data(Self.opRemoteScript.utf8).base64EncodedString(), gitSignB64 = Data(Self.gitSSHSignScript.utf8).base64EncodedString()
+        let opRemoteB64 = Data(scripts.opRemote.utf8).base64EncodedString(), gitSignB64 = Data(scripts.gitSshSign.utf8).base64EncodedString()
         Task.detached(priority: .userInitiated) {
             let remoteScript = """
             set -eu
@@ -235,8 +239,5 @@ final class SecretsBrokerService {
 
     // MARK: - Single-Source Client Scripts (loaded from `cloak-core` via FFI)
 
-    private nonisolated static let clientScripts = SecretsBroker.clientScripts()
-    nonisolated static var agentInstructionsSnippet: String { clientScripts.agentInstructions }
-    nonisolated static var gitSSHSignScript: String { clientScripts.gitSshSign }
-    nonisolated static var opRemoteScript: String { clientScripts.opRemote }
+    nonisolated static var agentInstructionsSnippet: String { (try? SecretsBroker.clientScripts())?.agentInstructions ?? "" }
 }

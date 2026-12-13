@@ -555,8 +555,8 @@ fn send_agent_msg(w: &mut impl Write, b: &[u8]) -> io::Result<()> { w.write_all(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))] fn verify_peer_uid(_: &UnixStream) -> bool { true }
     pub fn is_hung_up(s: &UnixStream) -> bool {
-        #[cfg(target_os = "linux")] { use std::os::unix::io::AsRawFd; let mut b = 0u8; let n = unsafe { libc::recv(s.as_raw_fd(), (&mut b as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) }; n == 0 || (n < 0 && !matches!(io::Error::last_os_error().raw_os_error(), Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK)) }
-        #[cfg(not(target_os = "linux"))] { s.peer_addr().is_err() }
+        #[cfg(any(target_os = "linux", target_os = "macos"))] { use std::os::unix::io::AsRawFd; let mut b = 0u8; let n = unsafe { libc::recv(s.as_raw_fd(), (&mut b as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) }; n == 0 || (n < 0 && !matches!(io::Error::last_os_error().raw_os_error(), Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK)) }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))] { s.peer_addr().is_err() }
     }
     pub fn connect_upstream(path: &str) -> Option<UpstreamAgent> { UnixStream::connect(path).ok() }
 }

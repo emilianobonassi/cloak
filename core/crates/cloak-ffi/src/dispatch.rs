@@ -1165,7 +1165,7 @@ fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
     let profile: SecurityProfile = params
         .get("profile")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(SecurityProfile::PrivateCloud);
+        .unwrap_or(SecurityProfile::LocalOnly);
     let via_tor = params.get("viaTor").and_then(Value::as_bool).unwrap_or(false);
 
     match action {
