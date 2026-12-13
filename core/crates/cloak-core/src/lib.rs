@@ -31,6 +31,7 @@ pub mod ai_profile;
 pub mod app_platform;
 pub mod arkhai;
 pub mod attachments;
+pub mod benchmarks;
 pub mod bridge;
 pub mod cloud_usage;
 pub mod control;
@@ -190,6 +191,20 @@ pub use hermes::{
 pub use attachments::{
     PdfPages, extract_docx_text, extract_odt_text, extract_rtf_text, inspect_image_attachment,
     read_pdf_pages,
+};
+pub use benchmarks::{
+    BENCH_MAX_CANONICAL_PAYLOAD_BYTES, BENCH_SCHEMA, BENCH_SIGNING_DOMAIN_PREFIX,
+    BENCH_TRUST_BOUNDARIES_URL, BenchAttribution, BenchEnvelope, BenchError, BenchHardware,
+    BenchMetrics, BenchModel, BenchPayload, BenchRunConfig, BenchRuntime, BenchSignature,
+    BenchStore, BenchSubmissionReceipt, BenchSuite, BenchSuiteKind, BenchVerification,
+    DEFAULT_BENCH_API_URL, SPEED_MEM_DIGEST_INPUT, SPEED_MEM_PROMPT, SPEED_MEM_SUITE_ID,
+    SPEED_MEM_SUITE_VERSION, StoredBenchReceipt, TOOL_CALL_CASES, TOOL_CALL_DIGEST_INPUT,
+    TOOL_CALL_SUITE_ID, TOOL_CALL_SUITE_VERSION, ToolCallBenchCase, ToolCallInvocation,
+    ToolCallResponse, canonical_payload_json, chat_completions_url, check_string_safety,
+    check_submission_allowed, is_strict_loopback_bench_url, load_or_create_signing_key,
+    machine_slug_for, run_benchmark, score_tool_call_response, sign_payload,
+    sign_payload_with_key, submission_endpoint_url, submit_envelope, validate_payload,
+    verify_envelope,
 };
 pub use bridge::{
     ArcBridgeJournal, ArcBridgeSnapshot, BAD_QUOTE_WORDS, BridgeAsset, BridgeExecutionKind,

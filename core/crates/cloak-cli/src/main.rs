@@ -28,6 +28,11 @@ use cloak_core::{
     run_secret_firewall_demo, scan_installed_models, sha256_file_hex, storage,
     verify_minisign_signature, verify_receipt_bundle_file, worker_sandbox_posture_summary,
 };
+use cloak_core::benchmarks::{
+    BENCH_TRUST_BOUNDARIES_URL, BenchAttribution, BenchEnvelope, BenchRunConfig, BenchStore,
+    BenchSuiteKind, DEFAULT_BENCH_API_URL, check_submission_allowed, run_benchmark, sign_payload,
+    submit_envelope, verify_envelope,
+};
 use cloak_core::job_record::{self, RecordCheck};
 use cloak_door::{
     CloudRouteSettings, CompositeUpstreamAdapter, DoorServer, DoorState, LoopbackUpstreamAdapter,
@@ -114,6 +119,13 @@ enum Commands {
     Record { #[arg(long, global = true)] json: bool, #[command(subcommand)] action: RecordAction },
     /// Inspect Pearl Inference Platform status, cached catalog, local schema validation, and audit receipts.
     Pearl { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: PearlAction },
+    /// Run 100% offline local LLM benchmarks, inspect/verify signed cloak-bench/1 receipts, or opt-in submit.
+    Bench {
+        #[arg(long, global = true)]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: BenchAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -293,6 +305,64 @@ enum RecordAction {
     Key { #[arg(long)] data_dir: Option<PathBuf> },
 }
 
+#[derive(Debug, Subcommand)]
+enum BenchAction {
+    /// Run an offline loopback benchmark (`speed-mem-v1` or 12-case `tool-call-v1`) and save a signed receipt.
+    Run {
+        #[arg(long, default_value = "speed-mem-v1")]
+        suite: String,
+        #[arg(long, default_value = "http://127.0.0.1:8742")]
+        endpoint: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        quant: Option<String>,
+        #[arg(long, default_value = "Local server")]
+        runtime: String,
+        #[arg(long)]
+        adapter: Option<String>,
+        #[arg(long)]
+        draft_model: Option<String>,
+        #[arg(long)]
+        thinking: bool,
+        /// Optional environment variable holding a loopback Bearer API key (never stored in receipts).
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Optional path to write the signed cloak-bench/1 JSON envelope.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List locally saved signed cloak-bench/1 receipts.
+    List { #[arg(long)] json: bool },
+    /// Inspect a cloak-bench/1 receipt file (displays decoded redacted payload and trust metadata).
+    Inspect { file: PathBuf, #[arg(long)] json: bool },
+    /// Cryptographically verify a cloak-bench/1 receipt's SHA-256 digest, privacy rules, and Ed25519 signature.
+    Verify { file: PathBuf, #[arg(long)] json: bool },
+    /// Preview exact redacted JSON and explicitly submit a signed receipt to regents.sh (requires --yes).
+    Submit {
+        file: PathBuf,
+        /// Confirm sending the previewed redacted JSON to the benchmark API. Without --yes, prints preview only.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        handle: Option<String>,
+        #[arg(long)]
+        x_handle: Option<String>,
+        #[arg(long)]
+        source_url: Option<String>,
+        #[arg(long, default_value = DEFAULT_BENCH_API_URL)]
+        api_url: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Debug, Args)]
 struct VerifyReleaseArgs {
     #[arg(long)] installer: PathBuf,
@@ -467,6 +537,7 @@ fn main() -> ExitCode {
         Commands::Siwa { data_dir: d, json, action } => run_cli(|| run_siwa(d, action, json)),
         Commands::Record { json, action } => run_cli(|| run_record(action, json)),
         Commands::Pearl { data_dir: d, json, action } => run_cli(|| run_pearl(d, json, action)),
+        Commands::Bench { data_dir: d, action } => run_cli(|| run_bench(d, action)),
     }
 }
 
@@ -1997,6 +2068,237 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction, json: bool) -> CliRes {
     }
 }
 
+fn load_bench_envelope_file(path: &Path) -> Result<BenchEnvelope, CliErr> {
+    let bytes = fs::read(path)
+        .map_err(|e| CliErr::fail(format!("cloak bench: failed reading {}: {e}", path.display())))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CliErr::fail(format!("cloak bench: invalid cloak-bench/1 JSON in {}: {e}", path.display())))
+}
+
+fn run_bench(dir: Option<PathBuf>, action: BenchAction) -> CliRes {
+    let base = data_dir(dir);
+    match action {
+        BenchAction::Run {
+            suite,
+            endpoint,
+            model,
+            quant,
+            runtime,
+            adapter,
+            draft_model,
+            thinking,
+            api_key_env,
+            out,
+            json,
+        } => {
+            let parsed_suite = BenchSuiteKind::parse(&suite).ok_or_else(|| {
+                CliErr::invalid(format!(
+                    "cloak bench run: unsupported --suite '{suite}' (expected speed-mem-v1 or tool-call-v1)"
+                ))
+            })?;
+            let api_key = api_key_env
+                .as_deref()
+                .and_then(|var| std::env::var(var).ok())
+                .filter(|v| !v.trim().is_empty());
+            let cfg = BenchRunConfig {
+                suite: parsed_suite,
+                endpoint,
+                model_id: model.unwrap_or_default(),
+                quantization: quant,
+                runtime_engine: runtime,
+                adapter_name: adapter,
+                draft_model,
+                thinking_enabled: thinking,
+                api_key,
+                ..BenchRunConfig::default()
+            };
+            let saved = block_on_current_thread("cloak bench run", run_benchmark(&base, &cfg))?
+                .ctx("cloak bench run")?;
+            if let Some(ref out_path) = out {
+                let bytes = serde_json::to_vec_pretty(&saved.envelope).ctx("cloak bench encode")?;
+                storage::write_owner_only_atomically(out_path, &bytes)
+                    .map_err(|e| CliErr::fail(format!("cloak bench run: failed writing {}: {e}", out_path.display())))?;
+            }
+            let payload = &saved.verification.payload;
+            Ok(emit_json_or(json, &saved.envelope, |_| {
+                println!("Cloak Local Benchmark complete (0 bytes out during run)");
+                println!("  Suite:      {} ({})", payload.suite.id, payload.suite.used_for);
+                println!("  Model:      {} ({})", payload.model.display_name, payload.runtime.setup_label);
+                println!("  Machine:    {} · {} GB RAM ({})", payload.hardware.chip, payload.hardware.ram_gib, payload.hardware.os);
+                println!("  Result:     {}  (peak RAM {:.2} GB, duration {} ms)", payload.metrics.headline_value, payload.metrics.peak_ram_gb, payload.metrics.duration_ms);
+                if let Some(ttft) = payload.metrics.ttft_ms {
+                    println!("  TTFT:       {} ms", ttft);
+                }
+                println!("  Trust tier: {} (SHA-256: {})", saved.verification.evidence_tier, saved.envelope.payload_sha256);
+                println!("  Saved:      {}", saved.path.display());
+                if let Some(ref out_path) = out {
+                    println!("  Exported:   {}", out_path.display());
+                }
+            }))
+        }
+        BenchAction::List { json } => {
+            let items = BenchStore::new(&base).list().ctx("cloak bench list")?;
+            Ok(emit_json_or(json, &items, |list| {
+                if list.is_empty() {
+                    println!("No local benchmark receipts found in {}.", BenchStore::new(&base).receipts_dir().display());
+                    return;
+                }
+                for item in list {
+                    let p = &item.verification.payload;
+                    let sub_badge = item.submission.as_ref().map(|s| format!("  [published: {}]", s.permalink)).unwrap_or_default();
+                    println!(
+                        "{}  {}  {}  {}  ({}){}  {}",
+                        p.recorded_at,
+                        p.suite.id,
+                        p.model.display_name,
+                        p.metrics.headline_value,
+                        item.verification.evidence_tier,
+                        sub_badge,
+                        item.path.display()
+                    );
+                }
+            }))
+        }
+        BenchAction::Inspect { file, json } => {
+            let env = load_bench_envelope_file(&file)?;
+            let verified = verify_envelope(&env).ctx("cloak bench inspect")?;
+            Ok(emit_json_or(json, &json!({
+                "envelope": env,
+                "payload": verified.payload,
+                "evidence_tier": verified.evidence_tier,
+                "signer_key_id": verified.signer_key_id,
+            }), |_| {
+                let p = &verified.payload;
+                println!("Schema:         {}", env.schema);
+                println!("Payload SHA256: {}", verified.payload_sha256);
+                println!("Evidence tier:  {}", verified.evidence_tier);
+                if let Some(ref kid) = verified.signer_key_id {
+                    println!("Signer key ID:  {}", kid);
+                }
+                println!("Machine:        {} ({} GB, {} {})", p.hardware.chip, p.hardware.ram_gib, p.hardware.os, p.hardware.os_version);
+                println!("Model:          {} ({})", p.model.id, p.runtime.setup_label);
+                println!("Suite:          {} v{} (digest {})", p.suite.id, p.suite.version, p.suite.digest_sha256);
+                println!("Headline:       {}  (peak RAM {:.2} GB, duration {} ms)", p.metrics.headline_value, p.metrics.peak_ram_gb, p.metrics.duration_ms);
+                println!("\nRedacted Payload JSON:");
+                if let Ok(pretty) = serde_json::to_string_pretty(&verified.payload) {
+                    println!("{pretty}");
+                }
+            }))
+        }
+        BenchAction::Verify { file, json } => {
+            let env = load_bench_envelope_file(&file)?;
+            match verify_envelope(&env) {
+                Ok(v) => Ok(emit_json_or(json, &json!({
+                    "valid": true,
+                    "schema": env.schema,
+                    "payload_sha256": v.payload_sha256,
+                    "evidence_tier": v.evidence_tier,
+                    "signer_key_id": v.signer_key_id,
+                    "suite": v.payload.suite.id,
+                    "headline_value": v.payload.metrics.headline_value,
+                }), |_| {
+                    println!("VALID  tier={}  sha256={}", v.evidence_tier, v.payload_sha256);
+                    if let Some(ref kid) = v.signer_key_id {
+                        println!("  signer_key_id: {kid}");
+                    }
+                    println!("  suite:         {}  headline: {}", v.payload.suite.id, v.payload.metrics.headline_value);
+                })),
+                Err(err) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&json!({
+                            "valid": false,
+                            "error": err.to_string(),
+                        })).unwrap_or_default());
+                        Ok(ExitCode::FAILURE)
+                    } else {
+                        Err(CliErr::fail(format!("INVALID receipt: {err}")))
+                    }
+                }
+            }
+        }
+        BenchAction::Submit {
+            file,
+            yes,
+            handle,
+            x_handle,
+            source_url,
+            api_url,
+            config,
+            profile,
+            json,
+        } => {
+            let mut env = load_bench_envelope_file(&file)?;
+            let mut verified = verify_envelope(&env).ctx("cloak bench submit")?;
+
+            // Re-sign cleanly if explicit attribution flags were supplied.
+            if handle.is_some() || x_handle.is_some() || source_url.is_some() {
+                let mut updated = verified.payload.clone();
+                updated.attribution = BenchAttribution::normalized(false, handle, x_handle, source_url);
+                env = sign_payload(&base, &updated).ctx("cloak bench submit (re-sign attribution)")?;
+                verified = verify_envelope(&env).ctx("cloak bench submit (verify re-signed)")?;
+            }
+
+            let loaded_cfg = CloakConfig::load_or_default(&config.unwrap_or_else(CloakConfig::default_path));
+            let effective_profile = if loaded_cfg.offline_session_enforced {
+                SecurityProfile::LocalOnly
+            } else {
+                match profile {
+                    Some(ref raw) => parse_profile(raw).ok_or_else(|| {
+                        CliErr::invalid(format!(
+                            "cloak bench submit: invalid --profile '{raw}' (expected localOnly|anonCloud|privateCloud)"
+                        ))
+                    })?,
+                    None => loaded_cfg.security_profile(),
+                }
+            };
+
+            if !yes {
+                let preview = json!({
+                    "dry_run": true,
+                    "security_profile": effective_profile,
+                    "submission_allowed": check_submission_allowed(effective_profile).is_ok(),
+                    "target_url": format!("{}/api/v1/cloak/benchmarks", api_url.trim_end_matches('/')),
+                    "trust_boundaries": BENCH_TRUST_BOUNDARIES_URL,
+                    "payload": verified.payload,
+                    "envelope": env,
+                });
+                return Ok(emit_json_or(json, &preview, |_| {
+                    println!("=== Cloak Benchmark Submission Preview (DRY RUN — 0 bytes sent) ===");
+                    println!("Target:  {}/api/v1/cloak/benchmarks", api_url.trim_end_matches('/'));
+                    println!("Profile: {:?}{}", effective_profile, if effective_profile != SecurityProfile::PrivateCloud { "  [BLOCKED: direct HTTPS submission requires privateCloud]" } else { "" });
+                    println!("Tier:    {}  (see {})", verified.evidence_tier, BENCH_TRUST_BOUNDARIES_URL);
+                    println!("\nExact Redacted Payload JSON:");
+                    if let Ok(pretty) = serde_json::to_string_pretty(&verified.payload) {
+                        println!("{pretty}");
+                    }
+                    println!("\nRe-run with --yes to submit this exact signed receipt.");
+                }));
+            }
+
+            check_submission_allowed(effective_profile).ctx("cloak bench submit")?;
+            let receipt = block_on_current_thread(
+                "cloak bench submit",
+                submit_envelope(&env, effective_profile, &api_url),
+            )?
+            .ctx("cloak bench submit")?;
+            let _ = BenchStore::new(&base).record_submission(&env.payload_sha256, receipt.clone());
+
+            Ok(emit_json_or(json, &receipt, |r| {
+                println!("Submitted signed benchmark receipt!");
+                println!("  ID:          {}", r.id);
+                println!("  Permalink:   {}", r.permalink);
+                if let Some(ref card) = r.card_png_url {
+                    println!("  Card PNG:    {card}");
+                }
+                if let Some(ref poster) = r.poster_png_url {
+                    println!("  Poster PNG:  {poster}");
+                }
+                println!("  Trust tier:  {}", r.evidence_tier);
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2049,6 +2351,11 @@ mod tests {
             &["cloak", "siwa", "grant", "00000000-0000-0000-0000-000000000001", "--actions", "regents_check_in", "--max-calls", "5", "--json"],
             &["cloak", "siwa", "exec", "00000000-0000-0000-0000-000000000001", "--grant", "00000000-0000-0000-0000-000000000002", "--action", "regents_check_in", "--json"],
             &["cloak", "siwa", "audit", "--limit", "10", "--json"],
+            &["cloak", "bench", "run", "--suite", "speed-mem-v1", "--endpoint", "http://127.0.0.1:8742", "--model", "qwen4", "--quant", "4-bit", "--runtime", "MLX", "--adapter", "pi-lora-v1", "--out", "receipt.json"],
+            &["cloak", "bench", "list", "--json"],
+            &["cloak", "bench", "inspect", "receipt.json", "--json"],
+            &["cloak", "bench", "verify", "receipt.json", "--json"],
+            &["cloak", "bench", "submit", "receipt.json", "--yes", "--handle", "alice", "--x-handle", "alice_ai", "--api-url", "https://regents.sh"],
         ];
         for argv in cases { Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed {argv:?}: {e}")); }
     }
@@ -2087,5 +2394,95 @@ mod tests {
         let res = run_models(ModelsAction::Unload { json: false });
         assert!(res.is_err());
         assert_eq!(run_models(ModelsAction::Unload { json: true }).unwrap(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn bench_cli_verify_inspect_list_and_submit_security_profile_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = cloak_core::BenchPayload {
+            recorded_at: "2026-12-13T19:30:00Z".into(),
+            machine_slug: "apple-m5-pro-64gb".into(),
+            hardware: cloak_core::BenchHardware {
+                chip: "Apple M5 Pro".into(),
+                chip_family: "M5 Pro".into(),
+                ram_gib: 64,
+                gpu_vram_gib: Some(48),
+                os: "macOS".into(),
+                os_version: "26.2".into(),
+                arch: "arm64".into(),
+                form_factor: Some("Mac mini".into()),
+            },
+            model: cloak_core::BenchModel::infer("mlx-community/Qwen4-35B-A3B-4bit", Some("4-bit"), None, None, None),
+            runtime: cloak_core::BenchRuntime {
+                engine: "MLX".into(),
+                engine_version: None,
+                cloak_version: "0.11.0-beta.1".into(),
+                cloak_channel: "cli-macos".into(),
+                setup_label: "MLX 4-bit".into(),
+            },
+            suite: BenchSuiteKind::SpeedMem.metadata(),
+            metrics: cloak_core::BenchMetrics {
+                headline_value: "121.2 tok/s".into(),
+                headline_numeric: 121.2,
+                headline_unit: "tok/s".into(),
+                decode_tok_s: Some(121.2),
+                prefill_tok_s: Some(890.4),
+                ttft_ms: Some(210),
+                peak_ram_gb: 22.4,
+                context_tokens: 512,
+                duration_ms: 14_820,
+                cases_ok: None,
+                cases_total: None,
+                tokens_used: 1024,
+                thermal_state: "nominal".into(),
+                thinking_enabled: false,
+            },
+            attribution: BenchAttribution::default(),
+        };
+        let env = sign_payload(dir.path(), &payload).unwrap();
+        let saved = BenchStore::new(dir.path()).save(&env).unwrap();
+
+        // Verify & inspect & list succeed cleanly
+        assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::Verify { file: saved.path.clone(), json: true }).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::Inspect { file: saved.path.clone(), json: true }).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::List { json: true }).unwrap(), ExitCode::SUCCESS);
+
+        // Submit without --yes is a dry-run preview (exits 0 without network)
+        assert_eq!(
+            run_bench(
+                Some(dir.path().to_path_buf()),
+                BenchAction::Submit {
+                    file: saved.path.clone(),
+                    yes: false,
+                    handle: None,
+                    x_handle: None,
+                    source_url: None,
+                    api_url: DEFAULT_BENCH_API_URL.into(),
+                    config: None,
+                    profile: Some("localOnly".into()),
+                    json: true,
+                }
+            ).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        // Submit with --yes under localOnly or anonCloud fails closed before network!
+        for blocked_profile in ["localOnly", "anonCloud"] {
+            let blocked = run_bench(
+                Some(dir.path().to_path_buf()),
+                BenchAction::Submit {
+                    file: saved.path.clone(),
+                    yes: true,
+                    handle: None,
+                    x_handle: None,
+                    source_url: None,
+                    api_url: DEFAULT_BENCH_API_URL.into(),
+                    config: None,
+                    profile: Some(blocked_profile.into()),
+                    json: false,
+                },
+            );
+            assert!(blocked.is_err(), "expected {blocked_profile} to fail closed");
+        }
     }
 }

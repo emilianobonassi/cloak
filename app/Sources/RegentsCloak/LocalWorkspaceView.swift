@@ -18,19 +18,19 @@ struct LocalWorkspaceView: View {
         var defaultPage: Page { switch self { case .models: .models; case .swarm: .swarm; case .files: .library; case .voiceMedia: .voiceNotes; case .inboxProfile: .inbox; case .secretsBroker: .secretsBroker; case .offlinePacks: .datasets } }
         var subPages: [Page] {
             switch self {
-            case .models: [.models]; case .swarm: [.swarm]; case .files: [.library, .notebooks, .recipes]; case .voiceMedia: Places.isDev ? [.voiceNotes, .media] : [.voiceNotes]
+            case .models: [.models, .benchmarks]; case .swarm: [.swarm]; case .files: [.library, .notebooks, .recipes]; case .voiceMedia: Places.isDev ? [.voiceNotes, .media] : [.voiceNotes]
             case .inboxProfile: [.inbox, .aiProfile, .memoryProjects]; case .secretsBroker: [.secretsBroker]; case .offlinePacks: [.datasets, .archive, .localAccess, .overview]
             }
         }
     }
     enum Page: String, CaseIterable, Identifiable {
-        case models = "Models", swarm = "Swarm", overview = "Summary", library = "Files & Search", notebooks = "Notebooks", inbox = "Private Inbox", aiProfile = "AI Profile"
+        case models = "Models", benchmarks = "Benchmarks", swarm = "Swarm", overview = "Summary", library = "Files & Search", notebooks = "Notebooks", inbox = "Private Inbox", aiProfile = "AI Profile"
         case memoryProjects = "Memory & Projects", recipes = "Recipes", voiceNotes = "Voice Notes", media = "Media"
         case secretsBroker = "Secrets & SSH", localAccess = "Local Access", datasets = "Offline Packs", archive = "Backup & Restore"
         var id: Self { self }
         var pillar: Pillar {
             switch self {
-            case .models: .models; case .swarm: .swarm; case .library, .notebooks, .recipes: .files; case .voiceNotes, .media: .voiceMedia
+            case .models, .benchmarks: .models; case .swarm: .swarm; case .library, .notebooks, .recipes: .files; case .voiceNotes, .media: .voiceMedia
             case .inbox, .aiProfile, .memoryProjects: .inboxProfile; case .secretsBroker: .secretsBroker; case .datasets, .archive, .localAccess, .overview: .offlinePacks
             }
         }
@@ -77,6 +77,7 @@ struct LocalWorkspaceView: View {
     @ViewBuilder private func pageContent(for active: Page) -> some View {
         switch active {
         case .models: LlamaPane(settings: chat.settings, downloads: downloads, adapterDownloads: adapterDownloads, rewording: supervisor.manifest.rewordingModel, onOpenSwarm: { selection.page = .swarm }).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
+        case .benchmarks: LocalBenchmarksView(settings: chat.settings, downloads: downloads, door: door).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
         case .swarm: Form { ModelSharingSection(settings: chat.settings, chatDownloads: downloads.filter { !$0.rewords }, initialExpanded: true, standalonePage: true) }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
         case .overview: overview
         case .library: LibraryAnswersView(chat: chat) { openModelsFromCurrentPage() }
