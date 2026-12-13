@@ -518,17 +518,19 @@ enum BreakUISnapshotRunner {
         let prevProf = set.securityProfile, prevOff = set.offlineSessionEnforced
         defer { set.securityProfile = prevProf; set.offlineSessionEnforced = prevOff }
         set.securityProfile = .privateCloud; set.offlineSessionEnforced = false
-        let mk = { (m: BreakUIFixtureMode) in Form { ModelSharingSection(settings: set, initialExpanded: true, initialBreakUIMode: m) }.formStyle(.grouped) }
-        snap("17_model_share_worst_680", out, w: 680, h: 1220, mk(.worst))
-        snap("17_model_share_worst_360", out, w: 360, h: 1460, mk(.worst))
-        snap("17_model_share_worst_xxl_680", out, w: 680, h: 1520, ts: .accessibility3, mk(.worst))
-        snap("17_model_share_worst_rtl_680", out, w: 680, h: 1220, dir: .rightToLeft, mk(.worst))
-        snap("17_model_share_worst_light_680", out, w: 680, h: 1220, scheme: .light, mk(.worst))
-        snap("17_model_share_empty_680", out, w: 680, h: 620, mk(.empty))
-        snap("17_model_share_one_680", out, w: 680, h: 780, mk(.one))
+        let mk = { (m: BreakUIFixtureMode) in Form { ModelSharingSection(settings: set, initialExpanded: true, standalonePage: true, initialBreakUIMode: m) }.formStyle(.grouped) }
+        snap("17_swarm_demo_680", out, w: 680, h: 1220, mk(.demo))
+        snap("17_swarm_worst_680", out, w: 680, h: 1620, mk(.worst))
+        snap("17_swarm_worst_320", out, w: 320, h: 1880, mk(.worst))
+        snap("17_swarm_worst_360", out, w: 360, h: 1760, mk(.worst))
+        snap("17_swarm_worst_xxl_680", out, w: 680, h: 1920, ts: .accessibility3, mk(.worst))
+        snap("17_swarm_worst_rtl_680", out, w: 680, h: 1620, dir: .rightToLeft, mk(.worst))
+        snap("17_swarm_worst_light_680", out, w: 680, h: 1620, scheme: .light, mk(.worst))
+        snap("17_swarm_empty_680", out, w: 680, h: 720, mk(.empty))
+        snap("17_swarm_one_680", out, w: 680, h: 980, mk(.one))
         let t0 = Date()
-        snap("17_model_share_100plus_680", out, w: 680, h: 1220, mk(.many))
-        try? "model_share_100plus_ms=\(Int(Date().timeIntervalSince(t0) * 1000))\n".write(to: out.appending(path: "model_share_timings.txt"), atomically: true, encoding: .utf8)
+        snap("17_swarm_1000_680", out, w: 680, h: 1320, mk(.many))
+        try? "swarm_1000_ms=\(Int(Date().timeIntervalSince(t0) * 1000))\n".write(to: out.appending(path: "model_share_timings.txt"), atomically: true, encoding: .utf8)
     }
 
     private static func runZcashBreakUISnapshots(out: URL, store s: BreakUIStore) {

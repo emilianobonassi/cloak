@@ -711,13 +711,15 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 security_profile: Option<SecurityProfile>,
                 #[serde(default)] offline_session_enforced: bool
             );
-            let (prof, off) = match p.security_profile {
-                Some(sp) => (sp, p.offline_session_enforced),
-                None => {
-                    let st = active_model_policy().lock().unwrap_or_else(|e| e.into_inner());
-                    (st.security_profile, st.offline_session_enforced || p.offline_session_enforced)
-                }
-            };
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if synced.synced {
+                cloak_core::check_model_transfer_allowed(
+                    synced.security_profile, synced.offline_session_enforced,
+                    cloak_core::ModelTransferSource::HttpsProvisioning, "OpenFace catalog & package access",
+                ).map_err(|e| FfiError::new("openface_browse_error", e))?;
+            }
+            let prof = p.security_profile.unwrap_or(synced.security_profile);
+            let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
             let q = cloak_model_share::openface::OpenFaceBrowseQuery {
                 mirror_url: p.mirror_url, query: p.query, repo_type: p.repo_type, health: p.health,
                 sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes, safe_only: p.safe_only,
@@ -735,11 +737,17 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] offline_session_enforced: bool,
                 #[serde(default)] explicit_p2p_consent: bool
             );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let src = if p.use_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
+            if synced.synced {
+                cloak_core::check_model_transfer_allowed(synced.security_profile, synced.offline_session_enforced, src, "OpenFace model download")
+                    .map_err(|e| FfiError::new("openface_download_error", e))?;
+            }
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
             let rt = cloak_model_share::runtime::global_share_runtime();
             let res = ffi_runtime().block_on(rt.start_openface_download(
                 dir, p.selection, p.use_p2p, p.allow_dht,
-                p.security_profile, p.offline_session_enforced, p.explicit_p2p_consent,
+                p.security_profile, p.offline_session_enforced || (synced.synced && synced.offline_session_enforced), p.explicit_p2p_consent,
             )).map_err(|e| {
                 use cloak_model_share::openface::OpenFaceError;
                 let code = match e {
@@ -761,11 +769,18 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] offline_session_enforced: bool,
                 #[serde(default)] explicit_seed_consent: bool
             );
+            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if synced.synced {
+                cloak_core::check_model_transfer_allowed(
+                    synced.security_profile, synced.offline_session_enforced,
+                    cloak_core::ModelTransferSource::P2pSeeding, "OpenFace/ModelTorrent swarm seeding",
+                ).map_err(|e| FfiError::new("share_seed_error", e))?;
+            }
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
             let rt = cloak_model_share::runtime::global_share_runtime();
             let res = ffi_runtime().block_on(rt.start_seed_for_install(
                 dir, p.install_id, p.upload_cap_bps, p.allow_dht,
-                p.security_profile, p.offline_session_enforced, p.explicit_seed_consent,
+                p.security_profile, p.offline_session_enforced || (synced.synced && synced.offline_session_enforced), p.explicit_seed_consent,
             )).map_err(|e| FfiError::new("share_seed_error", e))?;
             val(res)
         }

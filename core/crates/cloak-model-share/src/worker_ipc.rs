@@ -198,7 +198,13 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
             stdin,
             stdout: BufReader::new(stdout),
         };
-        let ack = handle.send_request(&WorkerIpcRequest::Handshake { nonce: nonce.clone(), job_id: cfg.job_id }).await?;
+        let ack = match handle.send_request(&WorkerIpcRequest::Handshake { nonce: nonce.clone(), job_id: cfg.job_id }).await {
+            Ok(ack) => ack,
+            Err(e) => {
+                let _ = handle.force_stop().await;
+                return Err(e);
+            }
+        };
         match ack {
             WorkerIpcResponse::HandshakeAck { nonce: ack_n, job_id: ack_j, worker_pid, capabilities, sandbox } => {
                 if ack_n != nonce || ack_j != handle.job_id {
@@ -264,6 +270,9 @@ impl WorkerClientHandle {
             Duration::from_millis(750),
             self.send_request(&WorkerIpcRequest::Stop { nonce: self.nonce.clone(), job_id: self.job_id.clone() }),
         ).await;
+        // Close stdin so the worker's dedicated EOF supervisor thread exits immediately if the async loop is blocked.
+        #[cfg(unix)]
+        let _ = self.stdin.shutdown().await;
         let exited = match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await {
             Ok(Ok(_)) => true,
             _ => matches!(tokio::time::timeout(Duration::from_millis(1000), self.child.kill()).await, Ok(Ok(()))),

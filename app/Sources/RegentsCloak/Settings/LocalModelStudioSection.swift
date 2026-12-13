@@ -29,6 +29,9 @@ struct LocalModelStudioSection: View {
     @State private var inspection: HfRepoInspectionDTO?; @State private var mlxInspection: HfMlxInspectionDTO?; @State private var selectedCandidateID: String?
     @State private var searchResults: HfSearchResponseDTO?; @State private var pinnedStore: PinnedArtifactStoreDTO?; @State private var busyAction: String?
     @State private var errorText: String?; @State private var statusText: String?; @State private var downloadTaskID: String?
+    @State private var startingDownload = false
+    @State private var inspectSeq = 0
+    @State private var searchSeq = 0
     @State private var downloadProgress: ModelDownloadTaskSnapshotDTO?
     @State private var diagnostic: Diagnostic?
     @State private var readinessReport: OfflineReadinessReportDTO?; @State private var isolationPosture: PlatformIsolationPostureDTO?
@@ -119,11 +122,11 @@ struct LocalModelStudioSection: View {
             }
 
             if let errorText {
-                Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                Label { Text(verbatim: errorText) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             if let statusText {
-                Text(statusText).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: statusText).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
 
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -140,10 +143,10 @@ struct LocalModelStudioSection: View {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 5) {
-                                    Text(hit.repoId).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).tip(hit.repoId)
+                                    Text(verbatim: hit.repoId).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).tip(hit.repoId)
                                     if hit.gated { StatusPill("Gated", .attention).fixedSize() }
                                 }
-                                Text("\(hit.downloads.formatted()) downloads · \(hit.likes.formatted()) likes").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                Text("\(hit.downloads.formatted()) \(hit.downloads == 1 ? "download" : "downloads") · \(hit.likes.formatted()) \(hit.likes == 1 ? "like" : "likes")").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                             }
                             Spacer(minLength: 6)
                             Button("Inspect") { repoInput = hit.repoId; studioFormat == .gguf ? inspectHFRepo() : inspectHFMLXRepo() }
@@ -169,7 +172,7 @@ struct LocalModelStudioSection: View {
                     }
                     if let p = snap.progress, p.overallTotalBytes > 0 {
                         ProgressView(value: Double(p.overallBytesDownloaded), total: Double(p.overallTotalBytes))
-                        Text("\(CloakByteFormat.string(p.overallBytesDownloaded)) of \(CloakByteFormat.string(p.overallTotalBytes)) · \(p.filePath)")
+                        Text(verbatim: "\(CloakByteFormat.string(p.overallBytesDownloaded)) of \(CloakByteFormat.string(p.overallTotalBytes)) · \(p.filePath)")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
@@ -202,6 +205,11 @@ struct LocalModelStudioSection: View {
             Text("Connected Apps can use the active pin’s limits at setup. A paired phone can list details for pins marked “Files verified”. Taskmarket can suggest those that fit your Mac and task. Pinning sends no model files.")
         }
         .onAppear { loadPinnedStore(); isolationPosture = try? CloakFFI.platformIsolationPosture() }
+        .onChange(of: studioFormat) {
+            searchSeq += 1
+            searchResults = nil
+            showAllHits = false
+        }
         .sheet(isPresented: $showingDataRecipe) {
             LocalDataRecipeSheet(settings: settings, initialConversations: [], onClose: { showingDataRecipe = false })
         }
@@ -215,19 +223,19 @@ struct LocalModelStudioSection: View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .top, spacing: 6) {
-                    Text(insp.repoId).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.middle).tip(insp.repoId).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(verbatim: insp.repoId).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.middle).tip(insp.repoId).frame(maxWidth: .infinity, alignment: .leading)
                     if let url = URL(string: insp.browserUrl) { Link("Open HF", destination: url).font(.caption).fixedSize() }
                 }
                 TMFlowLayout(spacing: 6) {
                     verdictPill(insp.compatibility).fixedSize()
-                    if !insp.commitSha.isEmpty { Text("commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
+                    if !insp.commitSha.isEmpty { Text(verbatim: "commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
                 }
             }
             if let notice = insp.gatedNotice {
-                Text(notice).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: notice).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let reason = insp.compatibility.reason {
-                Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if insp.candidates.count > 1 {
                 let rankMap = Dictionary(uniqueKeysWithValues: ranks.map { ($0.candidateId, $0) })
@@ -242,7 +250,7 @@ struct LocalModelStudioSection: View {
                                     .controlSize(.mini).buttonStyle(.bordered).fixedSize()
                             }
                         }
-                        Text(best.rationale).font(.caption2).foregroundStyle(.secondary).lineLimit(2).tip(best.rationale)
+                        Text(verbatim: best.rationale).font(.caption2).foregroundStyle(.secondary).lineLimit(2).tip(best.rationale)
                     }
                 }
                 Picker("GGUF variant", selection: Binding(
@@ -252,7 +260,7 @@ struct LocalModelStudioSection: View {
                     ForEach(insp.candidates) { c in
                         let r = rankMap[c.id]
                         let tag = r.map { " [\($0.badge)]" } ?? ""
-                        Text("\(c.quantLabel)\(tag) · \(c.filename)\(c.splitShardCount > 1 ? " (\(c.splitShardCount) shards)" : "")").tag(c.id)
+                        Text(verbatim: "\(c.quantLabel)\(tag) · \(c.filename)\(c.splitShardCount > 1 ? " (\(c.splitShardCount) shards)" : "")").tag(c.id)
                     }
                 }.controlSize(.small)
             }
@@ -274,7 +282,7 @@ struct LocalModelStudioSection: View {
                     if let cand = insp.candidates.first(where: { $0.id == (selectedCandidateID ?? insp.selectedCandidateId) }), !cand.downloadSpecs.isEmpty, insp.compatibility.isInstallable, !insp.gated {
                         Button("Install & Pin GGUF") { startInstallAndPin(artifact: art, specs: cand.downloadSpecs) }
                             .controlSize(.small).buttonStyle(.borderedProminent)
-                            .disabled(downloadTaskID != nil || !onlineAllowed)
+                            .disabled(startingDownload || downloadTaskID != nil || !onlineAllowed)
                     } else if insp.compatibility.isInstallable {
                         Button("Pin Metadata Only") { pinArtifactOnly(art) }
                             .controlSize(.small)
@@ -294,7 +302,7 @@ struct LocalModelStudioSection: View {
         let history = store.evaluations.filter { $0.artifactId == art.artifactId }
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
-                Text(pinLabel).font(.callout.weight(isActive ? .semibold : .medium)).lineLimit(sameName ? nil : 2)
+                Text(verbatim: pinLabel).font(.callout.weight(isActive ? .semibold : .medium)).lineLimit(sameName ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true).tip(pinLabel).frame(maxWidth: .infinity, alignment: .leading)
                 Button(role: .destructive) { removePin(art.artifactId) } label: { Label("Remove pin \(pinLabel)", systemImage: "trash").labelStyle(.iconOnly) }
                     .controlSize(.mini).buttonStyle(.borderless).fixedSize().help("Remove pinned configuration")
@@ -314,7 +322,7 @@ struct LocalModelStudioSection: View {
             if !history.isEmpty {
                 DisclosureGroup("Previous checks (\(history.count)) · Server unknown") {
                     ForEach(history.reversed()) { run in
-                        Text("\(run.recordedAt) · \(run.suiteVersion) · Recorded profile \(run.profileId)")
+                        Text(verbatim: "\(run.recordedAt) · \(run.suiteVersion) · Recorded profile \(run.profileId)")
                             .font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                         checkDetails(run)
                     }
@@ -359,48 +367,58 @@ struct LocalModelStudioSection: View {
 
     private func inspectHFRepo(preferredFile: String? = nil) {
         let ref = repoInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ref.isEmpty, onlineAllowed else { return }
+        guard !ref.isEmpty, onlineAllowed, busyAction == nil else { return }
+        inspectSeq += 1
+        let seq = inspectSeq
         let profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, ram = hardwareRamBytes, free = freeDiskBytes
         runStudioTask(busyKey: "inspect", provisioning: true) {
             let res = try CloakFFI.inspectHFRepo(repoRef: ref, preferredFile: preferredFile, securityProfile: profile, offlineSessionEnforced: offline, hostRamBytes: ram, hostFreeDiskBytes: free)
             let ranked = (try? CloakFFI.rankGGUFPareto(candidates: res.candidates, hostRamBytes: ram, hostFreeDiskBytes: free)) ?? []
             return (res, ranked)
-        } onSuccess: { res, ranked in inspection = res; paretoRanks = ranked; selectedCandidateID = res.selectedCandidateId }
+        } onSuccess: { res, ranked in
+            guard seq == inspectSeq else { return }
+            inspection = res; paretoRanks = ranked; selectedCandidateID = res.selectedCandidateId
+        }
     }
 
     private func searchHF() {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, onlineAllowed else { return }
+        guard !q.isEmpty, onlineAllowed, busyAction == nil else { return }
+        searchSeq += 1
+        let seq = searchSeq
         let profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, isMLX = studioFormat == .mlx
         runStudioTask(busyKey: "search", provisioning: true, clearMessages: false) {
             isMLX ? try CloakFFI.searchHFMLX(query: q, limit: 8, securityProfile: profile, offlineSessionEnforced: offline)
                   : try CloakFFI.searchHFGGUF(query: q, limit: 8, securityProfile: profile, offlineSessionEnforced: offline)
-        } onSuccess: { searchResults = $0 }
+        } onSuccess: { if seq == searchSeq { searchResults = $0 } }
     }
 
     @ViewBuilder
     private func mlxInspectionCard(_ insp: HfMlxInspectionDTO) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(insp.repoId).font(.callout.weight(.semibold))
-                verdictPill(insp.compatibility)
-                StatusPill("MLX Snapshot", .off)
-                if !insp.commitSha.isEmpty { Text("commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary) }
-                Spacer()
-                if let url = URL(string: insp.browserUrl) { Link("Open HF", destination: url).font(.caption) }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(verbatim: insp.repoId).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.middle).tip(insp.repoId).frame(maxWidth: .infinity, alignment: .leading)
+                    if let url = URL(string: insp.browserUrl) { Link("Open HF", destination: url).font(.caption).fixedSize() }
+                }
+                TMFlowLayout(spacing: 6) {
+                    verdictPill(insp.compatibility).fixedSize()
+                    StatusPill("MLX Snapshot", .off).fixedSize()
+                    if !insp.commitSha.isEmpty { Text(verbatim: "commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
+                }
             }
-            if let notice = insp.gatedNotice { Text(notice).font(.caption).foregroundStyle(.orange) }
-            if let reason = insp.compatibility.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
+            if let notice = insp.gatedNotice { Text(verbatim: notice).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            if let reason = insp.compatibility.reason { Text(verbatim: reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             if let art = insp.artifact {
                 if let bytes = art.resourceEstimate.downloadBytesKnown {
-                    Text("Download size: \(CloakByteFormat.string(bytes)) · \(art.splitShardCount) shard(s)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    Text("Download size: \(CloakByteFormat.string(bytes)) · \(art.splitShardCount.formatted()) \(art.splitShardCount == 1 ? "shard" : "shards")").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
-                Text(art.resourceEstimate.fitSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Text(art.resourceEstimate.fitSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 appleSiliconLoraPlanDisclosure(weightBytes: art.resourceEstimate.downloadBytesKnown ?? (4 * 1_073_741_824), contextLen: art.mlxMetadata?.maxPositionEmbeddings ?? 4096)
                 HStack(spacing: 8) {
                     if !insp.downloadSpecs.isEmpty && insp.compatibility.isInstallable && !insp.gated {
                         Button("Install & Pin MLX") { startInstallAndPin(artifact: art, specs: insp.downloadSpecs) }
-                            .controlSize(.small).buttonStyle(.borderedProminent).disabled(downloadTaskID != nil || !onlineAllowed)
+                            .controlSize(.small).buttonStyle(.borderedProminent).disabled(startingDownload || downloadTaskID != nil || !onlineAllowed)
                     } else if insp.compatibility.isInstallable {
                         Button("Pin Metadata Only") { pinArtifactOnly(art) }.controlSize(.small)
                     }
@@ -412,25 +430,26 @@ struct LocalModelStudioSection: View {
     @ViewBuilder
     private func readinessCard(_ r: OfflineReadinessReportDTO) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(r.summary).font(.caption.weight(.semibold))
-                Spacer()
-                StatusPill(r.readyOffline ? "Ready Offline" : "Action Needed", r.readyOffline ? .ready : .attention)
+            HStack(alignment: .top, spacing: 6) {
+                Text(r.summary).font(.caption.weight(.semibold)).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                StatusPill(r.readyOffline ? "Ready Offline" : "Action Needed", r.readyOffline ? .ready : .attention).fixedSize()
             }
             ForEach(r.items) { item in
-                Label("\(item.label): \(item.detail)", systemImage: item.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
-                    .font(.caption2).foregroundStyle(item.ready ? Color.green : Color.orange)
+                Label { Text(verbatim: "\(item.label): \(item.detail)") } icon: { Image(systemName: item.ready ? "checkmark.circle.fill" : "exclamationmark.circle") }
+                    .font(.caption2).foregroundStyle(item.ready ? Color.green : Color.orange).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func inspectHFMLXRepo() {
         let ref = repoInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ref.isEmpty, onlineAllowed else { return }
+        guard !ref.isEmpty, onlineAllowed, busyAction == nil else { return }
+        inspectSeq += 1
+        let seq = inspectSeq
         inspection = nil; let profile = settings.securityProfile.rawValue, offline = settings.offlineSessionEnforced, ram = hardwareRamBytes, free = freeDiskBytes
         runStudioTask(busyKey: "inspect", provisioning: true) {
             try CloakFFI.inspectHFMLXRepo(repoRef: ref, securityProfile: profile, offlineSessionEnforced: offline, hostRamBytes: ram, hostFreeDiskBytes: free)
-        } onSuccess: { mlxInspection = $0 }
+        } onSuccess: { if seq == inspectSeq { mlxInspection = $0 } }
     }
 
     private struct Diagnostic {
@@ -466,11 +485,11 @@ struct LocalModelStudioSection: View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(run.checks) { check in
                 if check.id == "sampled_perf" && check.outcome == "passed" {
-                    Text("\(check.title) · \(check.detail)")
+                    Text(verbatim: "\(check.title) · \(check.detail)")
                 } else if check.outcome == "passed" {
-                    Text("\(check.title) · Passed · \(check.durationMs) ms")
+                    Text(verbatim: "\(check.title) · Passed · \(check.durationMs) ms")
                 } else {
-                    Text("\(check.title) · \(check.outcome.capitalized) — \(check.detail)")
+                    Text(verbatim: "\(check.title) · \(check.outcome.capitalized) — \(check.detail)")
                 }
             }
             if let rate = run.tokPerSec {
@@ -499,15 +518,15 @@ struct LocalModelStudioSection: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         if let diagnostic {
-            Text("\(diagnostic.reference == nil ? "Quick Smoke Check" : "Extended Bench") · Requested \(diagnostic.target)")
+            Text(verbatim: "\(diagnostic.reference == nil ? "Quick Smoke Check" : "Extended Bench") · Requested \(diagnostic.target)")
                 .font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             if let profile = diagnostic.reference {
-                Text("Reference only · \(profile.referenceLabel)").font(.caption).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "Reference only · \(profile.referenceLabel)").font(.caption).fixedSize(horizontal: false, vertical: true)
             }
             switch diagnostic.result {
             case nil: ProgressView("Checking…")
             case .success(let run): checkDetails(run)
-            case .failure(let error): Text("Check failed. \(error.localizedDescription)").foregroundStyle(.red)
+            case .failure(let error): Text(verbatim: "Check failed. \(error.localizedDescription)").foregroundStyle(.red)
             }
         } else if busyAction == "diagnostic" {
             ProgressView("Finishing the previous check. Its results will be discarded.")
@@ -542,7 +561,7 @@ struct LocalModelStudioSection: View {
                     comparisonAnswer("First", report.baseline)
                     comparisonAnswer("Second", report.candidate)
                 case .failure(let error):
-                    Text("Comparison failed. \(error.localizedDescription) Check the servers and try again.").foregroundStyle(.red)
+                    Text(verbatim: "Comparison failed. \(error.localizedDescription) Check the servers and try again.").foregroundStyle(.red)
                 case nil: EmptyView()
                 }
             }
@@ -574,7 +593,7 @@ struct LocalModelStudioSection: View {
             }.fixedSize().disabled(targets.isEmpty)
             if let model = selection.wrappedValue {
                 let available = targets.contains { $0.id == model.id }
-                Text(available ? model.serverLabel : "Unavailable · \(model.serverLabel)")
+                Text(verbatim: available ? model.serverLabel : "Unavailable · \(model.serverLabel)")
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -582,9 +601,9 @@ struct LocalModelStudioSection: View {
 
     private func comparisonAnswer(_ title: String, _ side: CompareSideResultDTO) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(title) · Requested \(side.label)").font(.caption.weight(.semibold))
-            if side.outcome == "passed" { Text(side.reply).textSelection(.enabled) }
-            else { Text(side.error ?? "No answer returned. Check the server and try again.").foregroundStyle(.red) }
+            Text(verbatim: "\(title) · Requested \(side.label)").font(.caption.weight(.semibold))
+            if side.outcome == "passed" { Text(verbatim: side.reply).textSelection(.enabled) }
+            else { Text(verbatim: side.error ?? "No answer returned. Check the server and try again.").foregroundStyle(.red) }
         }.fixedSize(horizontal: false, vertical: true)
     }
 
@@ -634,15 +653,17 @@ struct LocalModelStudioSection: View {
     }
 
     private func startInstallAndPin(artifact: ModelArtifactDTO, specs: [ModelFileSpecDTO]) {
-        guard downloadTaskID == nil, onlineAllowed else { return }
-        errorText = nil; statusText = nil
+        guard !startingDownload, downloadTaskID == nil, onlineAllowed else { return }
+        startingDownload = true
+        errorText = nil
+        statusText = nil
         let mdir = modelsDirPath, ddir = dataDirPath, secProfile = settings.securityProfile.rawValue, offlineEnf = settings.offlineSessionEnforced
         Launch.networkMonitor.beginProvisioning()
         Task.detached(priority: .userInitiated) {
-            defer { Task { @MainActor in Launch.networkMonitor.endProvisioning() } }
+            defer { Task { @MainActor in startingDownload = false; Launch.networkMonitor.endProvisioning() } }
             do {
                 let started = try CloakFFI.startCustomModelDownload(modelsDir: mdir, modelID: artifact.artifactId, files: specs, securityProfile: secProfile, offlineSessionEnforced: offlineEnf)
-                await MainActor.run { downloadTaskID = started.taskId }
+                await MainActor.run { downloadTaskID = started.taskId; startingDownload = false }
                 while true {
                     try await Task.sleep(for: .milliseconds(400))
                     let snap = try CloakFFI.pollCustomModelDownload(taskID: started.taskId)

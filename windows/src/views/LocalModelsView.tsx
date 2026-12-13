@@ -696,15 +696,19 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
     setDownloadError(null); setMsg(null);
     setChecking(prev => [...prev, selection]);
     void cloakIpc.startOpenFaceDownload({ selection, useP2p, allowDht: true, explicitP2pConsent: useP2p })
-      .then(() => setMsg(`Started ${useP2p ? "P2P" : "HTTPS"} for ${selection.repoId}.`), e => {
+      .then((transfer) => {
+        setStatus((prev) => prev ? { ...prev, liveTransfers: [transfer, ...(prev.liveTransfers ?? []).filter((t) => t.id !== transfer.id)] } : prev);
+        setMsg(`Started ${useP2p ? "P2P" : "HTTPS"} for ${selection.repoId}.`);
+      }, e => {
         const current = seq === browseSeqRef.current && Boolean(browseRef.current?.items.some(row => row.selection.id === selection.id));
         const { repoId, revision, subset, partIndex, partTotal, mirrorUrl } = selection;
         const part = partTotal > 0 ? ` · Part ${partIndex} of ${partTotal}` : "";
         const attempt = `${useP2p ? "P2P" : "HTTPS"} download failed for ${repoId} at ${revision} ${subset}${part} from ${mirrorUrl}.`;
-        setDownloadError({ attempt, reason: errText(e), earlier: !current });
-        if (current) setBrowse(null);
+        const reason = errText(e);
+        setDownloadError({ attempt, reason, earlier: !current });
+        if (current && /changed|no longer available/i.test(reason)) setBrowse(null);
       })
-      .finally(() => { setChecking(prev => prev.filter(c => c.id !== selection.id)); refreshStatus(); });
+      .finally(() => { setChecking(prev => prev.filter(c => c.id !== selection.id)); void refreshStatus(); });
   };
   const startSeed = (installId: string) => {
     setErr(null); setMsg(null); setStopResult(null);
@@ -756,6 +760,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
             </div>
           )}
           {(unavailable || p2pAllowed) && <p className="text-[11.5px] text-sec">{unavailable ?? status?.posture.detail}</p>}
+          {status?.fsProbe?.warning && <p role="status" className="text-[11.5px] text-warn">{status.fsProbe.warning}</p>}
           {stopResult && <p role="status" className="text-sec">{stopResult}</p>}
           {sharing.error && <p role="alert" className="text-err">{sharing.error}</p>}
           {checking.filter(c => !live.some(t => t.phase === "checking" && t.selection?.id === c.id)).map(c =>
@@ -802,7 +807,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
               <select value={health} onChange={(e) => { invalidateBrowse(); setHealth(e.target.value); }} className="cloak-input w-28 shrink-0">
                 <option value="all">All health</option><option value="endangered">Endangered</option><option value="vulnerable">Vulnerable</option>
               </select>
-              <label className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-sec"><input type="checkbox" checked={safeOnly} onChange={(e) => { invalidateBrowse(); setSafeOnly(e.target.checked); }} />Hide pickle files</label>
+              <label className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-sec"><input type="checkbox" checked={safeOnly} onChange={(e) => { invalidateBrowse(); setSafeOnly(e.target.checked); }} />Hide pickle &amp; Python code</label>
               <button type="submit" disabled={browsing || !httpsAllowed} className="cloak-btn-secondary shrink-0">{browsing ? "Loading…" : "Browse OpenFace"}</button>
             </form>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -827,7 +832,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                       return (
                         <SubtlePanel key={selection.id} className="p-2.5 space-y-1">
                           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                            <span className="font-semibold [overflow-wrap:anywhere]">{item.repoId}</span>
+                            <span dir="auto" className="font-semibold [overflow-wrap:anywhere]">{item.repoId}</span>
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-[11px] tabular-nums text-muted">{formatBytes(item.totalSizeBytes)}</span>
                               <button type="button" disabled={active || !!downloadIssue || !httpsAllowed} onClick={() => startDl(selection, false)} className="cloak-btn-secondary text-[11px]">HTTPS</button>
@@ -840,17 +845,19 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                             {active && <p>A transfer for these files is in progress.</p>}
                             {(!httpsAllowed || peerIssue) && <p className="text-sec">{!httpsAllowed ? "Downloads require Local-only or All modes with Offline off." : peerIssue}</p>}
                             <details><summary>{plural(item.files.length, "file", "files")}</summary>
-                              {item.files.map(file => <p key={file.path} className="[overflow-wrap:anywhere]">
+                              {item.files.slice(0, 25).map(file => <p key={file.path} className="[overflow-wrap:anywhere]">
                                 <a href={file.url} target="_blank" rel="noreferrer" className="underline">{file.url}</a> · {plural(file.size, "byte", "bytes")} · SHA-256 {file.sha256}
                               </p>)}
+                              {item.files.length > 25 && <p className="text-muted">+{formatInt(item.files.length - 25)} more files in archive manifest.</p>}
                             </details>
                           </>}
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted tabular-nums">
-                            <StatusPill tone={item.health === "endangered" ? "amber" : "green"}>{item.health || "Availability unknown"}</StatusPill>
+                            <StatusPill tone={item.health.trim() === "endangered" ? "amber" : "green"}>{item.health.trim() || "Availability unknown"}</StatusPill>
                             {item.pickleWarningFiles.length > 0 && <StatusPill tone="amber">Caution: Pickle ({item.pickleWarningFiles.length})</StatusPill>}
-                            <span>License: {item.license || "Unspecified"}</span>
+                            {(item.hasPythonCode || (item.pythonWarningFiles?.length ?? 0) > 0) && <StatusPill tone="amber">Caution: Python ({item.pythonWarningFiles?.length ?? 1})</StatusPill>}
+                            <span>License: {item.license?.trim() || "Unspecified"}</span>
                             <span>· {plural(item.seederCount, "seeder", "seeders")}</span>
-                            <span>· {item.locallyVerifiedWitnesses > 0 ? `OpenFace: ${plural(item.locallyVerifiedWitnesses, "witness", "witnesses")} verified` : item.validSignatureCount ? "Valid signature · Unapproved signer" : "No verified signature"}</span>
+                            <span title={item.verifiedWitnessLabels?.join(", ") || undefined}>· {item.locallyVerifiedWitnesses > 0 ? `OpenFace: ${plural(item.locallyVerifiedWitnesses, "witness", "witnesses")} verified` : item.validSignatureCount ? "Valid signature · Unapproved signer" : "No verified signature"}</span>
                             {item.formats.length > 0 && <span className="font-mono-cloak">· {item.formats.slice(0, 4).join(", ")}{extraFmts > 0 ? ` +${extraFmts}` : ""}</span>}
                           </div>
                         </SubtlePanel>
@@ -873,7 +880,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                   <SubtlePanel key={inst.installId} className="p-2 flex flex-wrap items-center justify-between gap-2 text-[11px] min-w-0">
                     <div className="min-w-0 flex-1 basis-48">
                       <p dir="auto" className="font-semibold">{inst.repoId || inst.installId}</p>
-                      <p dir="ltr" className="font-mono-cloak text-muted tabular-nums">{inst.installId}{inst.licenseSpdx ? ` · ${inst.licenseSpdx}` : ""} · {formatBytes(inst.totalBytes)}</p>
+                      <p dir="ltr" className="font-mono-cloak text-muted tabular-nums">{inst.installId}{inst.licenseSpdx?.trim() ? ` · ${inst.licenseSpdx.trim()}` : ""} · {formatBytes(inst.totalBytes)}</p>
                       {!starting && reason && <p className="text-sec">{reason}</p>}
                     </div>
                     <button type="button" aria-label={`Show ${inst.repoId ?? inst.installId} in ${fileManagerLabel(platform)}`} title={`Show in ${fileManagerLabel(platform)}`} onClick={() => { setErr(null); void cloakIpc.showModelShareInstall(inst.installId).catch((e) => setErr(errText(e))); }} className="cloak-btn-secondary shrink-0"><FolderOpen aria-hidden="true" className="h-3.5 w-3.5" /></button>
@@ -893,7 +900,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
             </> : <>{downloadError.attempt} {downloadError.reason}</>}
           </div>}
           <form className="flex gap-1.5 border-t border-hairline pt-2.5" onSubmit={(e) => { e.preventDefault(); inspect(); }}>
-            <input value={input} onChange={(e) => setInput(e.target.value)} maxLength={2048} placeholder="Local .torrent (v1 or OpenFace hybrid v2) or magnet: URI (100% offline, zero sockets)…" className="cloak-input font-mono-cloak min-w-0 flex-1" />
+            <input value={input} onChange={(e) => { inspectSeqRef.current++; setInput(e.target.value); setResult(null); setErr(null); }} maxLength={2048} placeholder="Local .torrent (v1 or OpenFace hybrid v2) or magnet: URI (100% offline, zero sockets)…" className="cloak-input font-mono-cloak min-w-0 flex-1" />
             <button type="submit" disabled={!input.trim()} className="cloak-btn-secondary shrink-0">Inspect</button>
           </form>
           {result && (
@@ -904,7 +911,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 const p = result.torrent.pickleWarningFiles ?? [];
                 return (
                   <>
-                    <p className="font-semibold [overflow-wrap:anywhere]">{result.torrent.name} · {plural(result.torrent.fileCount, "file", "files")} · {sizeText} · {result.torrent.isHybridV2 ? "Hybrid v1+v2" : "v1"} · Inspect Only</p>
+                    <p dir="auto" className="font-semibold [overflow-wrap:anywhere]">{result.torrent.name} · {plural(result.torrent.fileCount, "file", "files")} · {sizeText} · {result.torrent.isHybridV2 ? "Hybrid v1+v2" : "v1"} · Inspect Only</p>
                     <p className="font-mono-cloak text-[11px] text-muted break-all">infohash_v1: {result.torrent.infohashV1}</p>
                     {result.torrent.infohashV2 && <p className="font-mono-cloak text-[11px] text-muted break-all">infohash_v2: {result.torrent.infohashV2}</p>}
                     {p.length > 0 && <p className="text-[11px] text-warn [overflow-wrap:anywhere]" title={p.join("\n")}>Caution: {plural(p.length, "pickle file", "pickle files")} ({p.slice(0, 3).join(", ")}{p.length > 3 ? ` +${p.length - 3} more` : ""})</p>}

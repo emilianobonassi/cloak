@@ -1441,6 +1441,11 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
     runtime.save_config_and_sync(&updated)?;
     let tor_changed = updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor;
     if tor_changed { runtime.invalidate_sender_client().await; }
+    if updated.security_profile() != prev.security_profile() {
+        let _ = cloak_model_share::runtime::global_share_runtime()
+            .sync_policy(&runtime.data_dir, updated.security_profile(), updated.offline_session_enforced)
+            .await;
+    }
     if updated.security_profile() != prev.security_profile() || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
         stop_all_wallet_sessions(&app).await;
         runtime.trust_state.clear_checks();
@@ -1527,12 +1532,9 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     if check_updates { tauri::async_runtime::spawn(look_for_update(app.clone())); }
     if patch.offline_session_enforced.is_some() {
         let cfg = runtime.door_state.config();
-        let data_dir = runtime.data_dir.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = cloak_model_share::runtime::global_share_runtime()
-                .sync_policy(&data_dir, cfg.security_profile(), cfg.offline_session_enforced)
-                .await;
-        });
+        let _ = cloak_model_share::runtime::global_share_runtime()
+            .sync_policy(&runtime.data_dir, cfg.security_profile(), cfg.offline_session_enforced)
+            .await;
     }
     Ok(snap)
 }

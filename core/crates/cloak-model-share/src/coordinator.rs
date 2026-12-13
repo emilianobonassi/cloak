@@ -658,7 +658,10 @@ impl ModelDistributionCoordinator {
         sandbox_enforced: bool,
         grant_ttl_secs: u64,
     ) -> Result<TransferJobRecord, CoordinatorError> {
-        if let Some(existing) = self.journal.jobs.values().find(|j| j.idempotency_key == idempotency_key) {
+        if let Some(existing) = self.journal.jobs.values().find(|j| {
+            j.idempotency_key == idempotency_key
+                && !matches!(j.phase, TransferJobPhase::Cancelled | TransferJobPhase::Failed)
+        }) {
             return Ok(existing.clone());
         }
         check_model_transfer_allowed(self.journal.security_profile, self.journal.offline_session_enforced, source, "Model install")
@@ -674,10 +677,12 @@ impl ModelDistributionCoordinator {
         if plan.policy_epoch != self.journal.policy_epoch {
             return Err(CoordinatorError::PolicyRevoked("stale install plan: policy epoch changed".into()));
         }
-        // Single-writer check per (artifact_id, group_id) staging target!
+        // Single-writer check per (artifact_id, group_id) staging target, including unconfirmed-stop job leases.
         let writer_conflict = self.journal.jobs.values().any(|j| {
             j.artifact_id == plan.artifact_id && j.group_id == plan.group_id
                 && matches!(j.phase, TransferJobPhase::Downloading | TransferJobPhase::Verifying)
+        }) || self.journal.leases.values().any(|l| {
+            l.kind == LeaseKind::ActiveJob && l.artifact_id == plan.artifact_id && l.group_id == plan.group_id
         });
         if writer_conflict {
             return Err(CoordinatorError::Conflict("another active writer is already downloading this artifact group".into()));
@@ -718,6 +723,9 @@ impl ModelDistributionCoordinator {
 
     fn stop_job(&mut self, job_id: &str, phase: TransferJobPhase, only_active: bool, event: &str, msg: &str) -> Result<TransferJobRecord, CoordinatorError> {
         let job = self.journal.jobs.get_mut(job_id).ok_or_else(|| CoordinatorError::NotFound(job_id.into()))?;
+        if job.phase == TransferJobPhase::Completed {
+            return Ok(job.clone());
+        }
         if !only_active || matches!(job.phase, TransferJobPhase::Downloading | TransferJobPhase::Verifying) {
             job.phase = phase;
             job.updated_at = Utc::now();
@@ -727,6 +735,28 @@ impl ModelDistributionCoordinator {
         self.emit_event(Some(job_id.into()), event, msg);
         self.persist()?;
         Ok(snap)
+    }
+
+    /// Records a download job stop once: confirmed exits cancel and release `lease-job-<id>`, while
+    /// unconfirmed exits mark the job `Failed` and KEEP `lease-job-<id>` until restart recovery.
+    pub fn record_job_stop(&mut self, job_id: &str, confirmed: bool, reason: &str) -> Result<bool, CoordinatorError> {
+        let job = self.journal.jobs.get_mut(job_id).ok_or_else(|| CoordinatorError::NotFound(job_id.into()))?;
+        if matches!(job.phase, TransferJobPhase::Completed | TransferJobPhase::Cancelled | TransferJobPhase::Failed) {
+            return Ok(false);
+        }
+        if confirmed {
+            job.phase = TransferJobPhase::Cancelled;
+            self.journal.leases.remove(&format!("lease-job-{job_id}"));
+        } else {
+            job.phase = TransferJobPhase::Failed;
+            job.failure_code = Some("UnconfirmedStop".into());
+            job.failure_message = Some(reason.into());
+        }
+        job.updated_at = Utc::now();
+        let kind = if confirmed { "job_cancelled" } else { "job_stop_unconfirmed" };
+        self.emit_event(Some(job_id.into()), kind, reason);
+        self.persist()?;
+        Ok(true)
     }
 
     pub fn pause_job(&mut self, job_id: &str) -> Result<TransferJobRecord, CoordinatorError> {
@@ -741,8 +771,10 @@ impl ModelDistributionCoordinator {
     /// Deletes ONLY an unleased, stopped job's private staging directory (`LIFE-02`).
     pub fn discard_staging(&mut self, job_id: &str) -> Result<bool, CoordinatorError> {
         let job = self.journal.jobs.get(job_id).ok_or_else(|| CoordinatorError::NotFound(job_id.into()))?;
-        if matches!(job.phase, TransferJobPhase::Downloading | TransferJobPhase::Verifying) {
-            return Err(CoordinatorError::Conflict("cannot discard staging while job writer is active".into()));
+        if matches!(job.phase, TransferJobPhase::Downloading | TransferJobPhase::Verifying)
+            || self.journal.leases.contains_key(&format!("lease-job-{job_id}"))
+        {
+            return Err(CoordinatorError::Conflict("cannot discard staging while job writer or lease is active".into()));
         }
         let dir = job.staging_dir.clone();
         let removed = if dir.exists() { fs::remove_dir_all(&dir).map_err(|e| CoordinatorError::StorageIo(e.to_string()))?; true } else { false };
@@ -811,21 +843,33 @@ impl ModelDistributionCoordinator {
         }
 
         // Step 2: Confined complete SHA-256 verification of EVERY mapped payload file in staging!
-        let art_pins: BTreeMap<&str, &crate::contracts::ArtifactFilePin> = artifact.files.iter().map(|f| (f.path.as_str(), f)).collect();
-        let mut verified_files = Vec::with_capacity(binding.torrent_to_artifact_path_mapping.len());
-        let mut total_bytes: u64 = 0;
-        for m in &binding.torrent_to_artifact_path_mapping {
-            let pin = art_pins.get(m.artifact_path.as_str()).ok_or_else(|| CoordinatorError::HashMismatch(m.artifact_path.clone()))?;
-            let expected_size = parse_uint64_decimal(&pin.size_decimal).map_err(|e| CoordinatorError::HashMismatch(e.to_string()))?;
-            let (actual_size, actual_sha) = sha256_file_confined(&job.staging_dir, &m.torrent_path)?;
-            if actual_size != expected_size || actual_sha != pin.sha256 {
-                return Err(CoordinatorError::HashMismatch(format!(
-                    "file '{}' failed verification (size {actual_size}/{expected_size}, sha {actual_sha}/{})", m.torrent_path, pin.sha256
-                )));
+        let verify_res: Result<(Vec<VerifiedFileRecord>, u64), CoordinatorError> = (|| {
+            let art_pins: BTreeMap<&str, &crate::contracts::ArtifactFilePin> = artifact.files.iter().map(|f| (f.path.as_str(), f)).collect();
+            let mut verified_files = Vec::with_capacity(binding.torrent_to_artifact_path_mapping.len());
+            let mut total_bytes: u64 = 0;
+            for m in &binding.torrent_to_artifact_path_mapping {
+                let pin = art_pins.get(m.artifact_path.as_str()).ok_or_else(|| CoordinatorError::HashMismatch(m.artifact_path.clone()))?;
+                let expected_size = parse_uint64_decimal(&pin.size_decimal).map_err(|e| CoordinatorError::HashMismatch(e.to_string()))?;
+                let (actual_size, actual_sha) = sha256_file_confined(&job.staging_dir, &m.torrent_path)?;
+                if actual_size != expected_size || actual_sha != pin.sha256 {
+                    return Err(CoordinatorError::HashMismatch(format!(
+                        "file '{}' failed verification (size {actual_size}/{expected_size}, sha {actual_sha}/{})", m.torrent_path, pin.sha256
+                    )));
+                }
+                total_bytes = total_bytes.checked_add(actual_size).ok_or_else(|| CoordinatorError::HashMismatch("byte overflow".into()))?;
+                verified_files.push(VerifiedFileRecord { path: m.artifact_path.clone(), size_bytes: actual_size, sha256: actual_sha });
             }
-            total_bytes = total_bytes.checked_add(actual_size).ok_or_else(|| CoordinatorError::HashMismatch("byte overflow".into()))?;
-            verified_files.push(VerifiedFileRecord { path: m.artifact_path.clone(), size_bytes: actual_size, sha256: actual_sha });
-        }
+            Ok((verified_files, total_bytes))
+        })();
+        let (verified_files, total_bytes) = match verify_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.journal.pending_txs.remove(&tx_id);
+                if let Some(j) = self.journal.jobs.get_mut(job_id) { j.phase = TransferJobPhase::Downloading; j.updated_at = Utc::now(); }
+                let _ = self.persist();
+                return Err(e);
+            }
+        };
         if let Some(tx) = self.journal.pending_txs.get_mut(&tx_id) { tx.stage = TxStage::VerifiedStaged; }
         self.persist()?;
         if inject_crash == Some(CrashPoint::AfterVerifyStaged) {
@@ -1168,13 +1212,7 @@ mod tests {
         assert!(inst.payload_dir.join("LICENSE").is_file() && inst.metainfo_path.is_file());
         // Mark runtime Ready + start sharing -> remove_install MUST NOT delete leased files!
         c.mark_runtime_ready(&inst.install_id).unwrap();
-        let idle_arb = evaluate_compute_arbitration(&ComputeArbiterInput {
-            host_ram_bytes: 32 << 30, free_ram_bytes: 20 << 30, memory_pressure: MemoryPressureLevel::Normal,
-            foreground_human_active: false, active_coding_turns: 0, active_paid_commitments: 0, nearest_commitment_deadline_secs: None,
-            darkbloom_serving_active: false, yukon_sprint_active: false, on_ac_power: true, thermal_nominal: true,
-            user_idle_secs: 600, min_idle_secs_for_yield: 180, metered_or_unknown_network: false, disk_pressure_high: false,
-            requested_upload_cap_bps: None, active_model_install: false,
-        });
+        let idle_arb = arbiter(true, false);
         let share = c.start_share(&inst.install_id, &art, &rights, None, &idle_arb, true, None, 10 << 30, 24).unwrap();
         assert_eq!(share.state, SharingState::Active);
         assert!(!c.remove_install(&inst.install_id).unwrap(), "GC MUST NOT delete files held by active runtime/seed leases");
@@ -1293,13 +1331,7 @@ mod tests {
         assert!(!inst.runtime_view_dir.join("LICENSE").exists());
 
         // Step 3: Separate explicitly consented read-only seed session serving a second downloader!
-        let idle_arb = evaluate_compute_arbitration(&ComputeArbiterInput {
-            host_ram_bytes: 32 << 30, free_ram_bytes: 20 << 30, memory_pressure: MemoryPressureLevel::Normal,
-            foreground_human_active: false, active_coding_turns: 0, active_paid_commitments: 0, nearest_commitment_deadline_secs: None,
-            darkbloom_serving_active: false, yukon_sprint_active: false, on_ac_power: true, thermal_nominal: true,
-            user_idle_secs: 600, min_idle_secs_for_yield: 180, metered_or_unknown_network: false, disk_pressure_high: false,
-            requested_upload_cap_bps: None, active_model_install: false,
-        });
+        let idle_arb = arbiter(true, false);
         let share = coord.start_share(&inst.install_id, &art, &rights, None, &idle_arb, true, Some(DEFAULT_MODEL_SEEDING_UPLOAD_BPS), 10 << 30, 24).unwrap();
         assert_eq!(share.state, SharingState::Active);
         let peer_seeder = RqbitTransport::start_session(TransferSessionSpec {

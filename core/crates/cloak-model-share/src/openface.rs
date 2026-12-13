@@ -17,7 +17,10 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
-use crate::bencode::{ParsedTorrentV1, compare_canonical_paths, parse_v1_torrent_bytes, sha1_hex, validate_safe_relative_path};
+use crate::bencode::{
+    ParsedTorrentV1, compare_canonical_paths, enc_bytes as benc_bytes, enc_int as benc_int,
+    parse_v1_torrent_bytes, sha1_hex, validate_safe_relative_path,
+};
 use crate::contracts::{
     ArtifactContentV1, ArtifactFilePin, ArtifactSourcePin, DiscoveryPolicy, ModelTorrentCompatFile,
     ModelTorrentCompatManifest, OriginPolicy, RedistributionRightsDecision, RedistributionScope,
@@ -1111,17 +1114,6 @@ fn hash_file_bep52_and_v1(data: &[u8], piece_length: u64, pad_final_piece: bool)
     hash_reader_bep52_and_v1(&mut &data[..], piece_length, pad_final_piece).expect("in-memory read").1
 }
 
-fn benc_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(b.len().to_string().as_bytes());
-    out.push(b':');
-    out.extend_from_slice(b);
-}
-fn benc_int(out: &mut Vec<u8>, n: u64) {
-    out.push(b'i');
-    out.extend_from_slice(n.to_string().as_bytes());
-    out.push(b'e');
-}
-
 enum FileTreeNode {
     Dir(BTreeMap<String, FileTreeNode>),
     File { length: u64, pieces_root: Option<[u8; 32]> },
@@ -1447,7 +1439,10 @@ pub fn collect_local_dir_for_packing(dir: &Path) -> Result<Vec<(String, PathBuf,
             let rel = path.strip_prefix(root).map_err(|e| OpenFaceError::Io(e.to_string()))?
                 .to_string_lossy().replace('\\', "/");
             if should_exclude_from_pack(&rel) { continue; }
-            let meta = fs::metadata(&path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+            let meta = fs::symlink_metadata(&path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+            if meta.file_type().is_symlink() {
+                return Err(OpenFaceError::InvalidPayload(format!("symlinks are not allowed when packing '{rel}'")));
+            }
             if meta.is_dir() {
                 walk(root, &path, visited, out)?;
             } else if meta.is_file() {
