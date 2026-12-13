@@ -215,9 +215,9 @@ pub async fn check_broadcaster_fee_sanity(
         }
         let num = gas_ceiling_wei
             .saturating_mul(eth.answer)
-            .saturating_mul(U256::from(10u64).pow(U256::from(6u8 + usdc_r.decimals)));
+            .saturating_mul(U256::from(10u64).saturating_pow(U256::from(6u16 + u16::from(usdc_r.decimals))));
         let den = U256::from(10u64)
-            .pow(U256::from(18u8 + eth.decimals))
+            .saturating_pow(U256::from(18u16 + u16::from(eth.decimals)))
             .saturating_mul(usdc_r.answer);
         let fair_u256 = if den.is_zero() { U256::ZERO } else { num.div_ceil(den) };
         (fair_u256.try_into().unwrap_or(u128::MAX), MIN_USDC_FEE_FLOOR, "chainlink-eth-usdc")

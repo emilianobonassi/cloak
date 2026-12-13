@@ -2,6 +2,7 @@ import CloakChat
 import CloakControl
 import CryptoKit
 import Foundation
+import OSLog
 import Security
 
 enum ShieldedWalletSecret: Codable {
@@ -49,6 +50,7 @@ enum ShieldedWalletVault {
         return "\(KeychainStore.service("sh.regents.cloak.shielded-wallet")).se.\(hex)"
     }
 
+    private static let logger = Logger(subsystem: "sh.regents.cloak", category: "ShieldedWalletVault")
     private static var custodyMetadataURL: URL { Places.support.appending(path: "Shielded Wallet/custody-metadata.json") }
     private static var previewVaultURL: URL { Places.support.appending(path: "Shielded Wallet/.preview-vault") }
 
@@ -119,7 +121,8 @@ enum ShieldedWalletVault {
         let status = KeychainStore.addUnique(base: item, label: "Cloak shielded wallet (USB hardware-derived)", data: payloadToStore)
         if status == errSecDuplicateItem { throw .walletSaved }
         guard status == errSecSuccess else { throw .keychain }
-        if let metaBytes = try? JSONEncoder().encode(effectiveMeta) { try? Places.writeOwnerOnlyAtomically(metaBytes, to: custodyMetadataURL) }
+        do { try Places.writeOwnerOnlyAtomically(try JSONEncoder().encode(effectiveMeta), to: custodyMetadataURL) }
+        catch { logger.error("Failed to write hardware custody metadata: \(error.localizedDescription, privacy: .public)") }
     }
 
     static func delete() throws(ShieldedWalletProblem) {

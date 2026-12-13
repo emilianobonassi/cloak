@@ -4,8 +4,8 @@ import Security
 
 public enum ShieldedHardwareDisclosure {
     public static let custodyModel = "hardware_derived_software"
-    public static let summary = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing."
-    public static let detailedNotice = "Because RAILGUN Groth16 zero-knowledge proofs cannot yet execute inside Ledger or Trezor secure elements, Cloak uses your USB hardware wallet to sign a one-time domain-separated message and deterministically derive your 0zk keys. Your hardware wallet's root seed phrase never leaves the device, but derived 0zk spending happens in software on this Mac (protected at rest by Secure Enclave / Touch ID Keychain wrapping)."
+    public static let summary = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing. Physical USB signing has not yet been independently verified on real hardware."
+    public static let detailedNotice = "Because RAILGUN Groth16 zero-knowledge proofs cannot yet execute inside Ledger or Trezor secure elements, Cloak uses your USB hardware wallet to sign a one-time domain-separated message and deterministically derive your 0zk keys. Your hardware wallet's root seed phrase never leaves the device, but derived 0zk spending happens in software on this Mac (protected at rest by Secure Enclave / Touch ID Keychain wrapping). Note: physical USB signing flows have not yet been verified on real Ledger/Trezor hardware."
     public static func challengeMessage(accountIndex: UInt32) -> String { "Cloak Shielded Wallet Key Derivation v1\nAccount: \(accountIndex)\nChain: RAILGUN 0zk\nOnly sign this message in Cloak to derive your shielded wallet viewing and spending keys." }
     public static func derivationPath(accountIndex: UInt32) -> String { "m/44'/60'/0'/0/\(accountIndex)" }
 }
@@ -45,10 +45,10 @@ public enum ShieldedHardwarePolicy {
         }
         let vendor = rawVendor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let model = rawModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_")
+        if vendor == "ledger" && model == "nano_s" { return .blocked(reason: "Legacy Ledger Nano S firmware is end-of-life and blocked for hardware-derived custody.") }
         guard let fw = HardwareSemVer(parsing: rawFirmware) else { return .blocked(reason: "Hardware firmware version could not be verified. Update device firmware and retry.") }
         switch vendor {
         case "ledger":
-            if model == "nano_s" { return .blocked(reason: "Legacy Ledger Nano S firmware is end-of-life and blocked for hardware-derived custody.") }
             guard let minFw = ["nano_s_plus": minLedgerNanoSPlus, "nano_x": minLedgerNanoX, "stax": minLedgerStax, "flex": minLedgerFlex][model] else { return .blocked(reason: "Unsupported or unrecognized Ledger hardware model.") }
             guard fw >= minFw else { return .blocked(reason: "Ledger \(model) firmware \(fw) is below the minimum safe version \(minFw).") }
             guard let appStr = rawApp?.trimmingCharacters(in: .whitespacesAndNewlines), !appStr.isEmpty else { return .blocked(reason: "Ledger Ethereum app version is required and must be >= \(minLedgerEthereumApp).") }

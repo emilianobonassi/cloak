@@ -1,7 +1,63 @@
+import AppKit
 import CloakChat
 import Darwin
 import Foundation
 import os
+
+/// Shared sleep + 60-minute inactivity lock monitor for Private Funds wallets (EVM & Zcash).
+@MainActor
+final class PrivateWalletIdleSleepMonitor {
+    static let defaultIdleLockSeconds: TimeInterval = 3_600
+    private var sleepObserversInstalled = false
+    private var lastActivityAt = Date.now
+    private var idleLockTask: Task<Void, Never>?
+    private let onLock: @MainActor (String) -> Void
+
+    init(onLock: @escaping @MainActor (String) -> Void) {
+        self.onLock = onLock
+    }
+
+    func installSleepObservers() {
+        guard !sleepObserversInstalled else { return }
+        sleepObserversInstalled = true
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.onLock("Locked when Mac went to sleep")
+                }
+            }
+        }
+    }
+
+    func touchActivity() {
+        installSleepObservers()
+        lastActivityAt = .now
+        idleLockTask?.cancel()
+        idleLockTask = Task { [weak self] in
+            var lastTick = Date.now
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let self else { break }
+                let now = Date.now
+                if now.timeIntervalSince(lastTick) >= 120 {
+                    self.onLock("Locked when Mac went to sleep")
+                    break
+                }
+                lastTick = now
+                if now.timeIntervalSince(self.lastActivityAt) >= Self.defaultIdleLockSeconds {
+                    self.onLock("Locked after 60 minutes of inactivity")
+                    break
+                }
+            }
+        }
+    }
+
+    func cancelTimer() {
+        idleLockTask?.cancel()
+        idleLockTask = nil
+    }
+}
 
 /// Bundled `tor` process for Shielded Wallet on an owner-only data dir and Unix SOCKS5 socket.
 final class ShieldedWalletTor: Sendable {
@@ -130,8 +186,17 @@ final class SingleFlightTorLauncher {
         onConnected: () -> Void,
         onError: (any Error) -> Void
     ) async throws -> ShieldedWalletTor {
-        if let existing = running, existing.isRunning { onConnected(); return existing }
-        if let task = inFlight { return try await task.value }
+        if let existing = running, existing.isRunning {
+            guard stillValid() else { throw CancellationError() }
+            onConnected()
+            return existing
+        }
+        if let task = inFlight {
+            let started = try await task.value
+            guard stillValid(), running === started, started.isRunning else { throw CancellationError() }
+            onConnected()
+            return started
+        }
         onStart()
         let exe = ShieldedWalletTor.bundledExecutable
         let task = Task { try await ShieldedWalletTor.start(executable: exe, dataDirectory: dataDirectory) }

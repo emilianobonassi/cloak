@@ -36,7 +36,7 @@ use crate::{
 type HmacSha256 = Hmac<Sha256>;
 
 /// Canonical honest disclosure required before persisting hardware-derived keys.
-pub const HARDWARE_CUSTODY_DISCLOSURE: &str = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing.";
+pub const HARDWARE_CUSTODY_DISCLOSURE: &str = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing. Physical USB device signing has not yet been independently verified on real hardware.";
 
 /// Explicit minimum safe versions (fail-closed allowlist).
 pub const MIN_LEDGER_ETH_APP: SemVer = SemVer::new(1, 11, 0);
@@ -266,15 +266,21 @@ pub fn validate_device_policy(
 
     let vendor = vendor_raw.trim().to_ascii_lowercase();
     let model = model_raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    if vendor == "ledger" && model == "nano_s" {
+        return Err(Failure::rejected(
+            "Legacy Ledger Nano S firmware is end-of-life and blocked for hardware-derived custody.",
+            "hw ledger eol",
+        ));
+    }
     let firmware = SemVer::parse(firmware_raw).ok_or_else(|| {
-        Failure::rejected("Hardware firmware version could not be verified. Update device firmware and retry.", "hw firmware parse")
+        Failure::rejected(
+            "Hardware firmware version could not be verified. Update device firmware and retry.",
+            "hw firmware parse",
+        )
     })?;
 
     match vendor.as_str() {
         "ledger" => {
-            if model == "nano_s" {
-                return Err(Failure::rejected("Legacy Ledger Nano S firmware is end-of-life and blocked for hardware-derived custody.", "hw ledger eol"));
-            }
             let min_fw = match model.as_str() {
                 "nano_s_plus" => MIN_LEDGER_NANO_S_PLUS_FW,
                 "nano_x" => MIN_LEDGER_NANO_X_FW,
@@ -354,37 +360,43 @@ pub fn inspect_device_status(
 }
 
 /// Returns USB-only hardware policy, canonical EIP-191 challenge, and any local
-/// mock-HID test devices configured via `CLOAK_WALLET_MOCK_HID_DEVICES` (empty by
-/// default; real host USB HID enumeration runs in the unsandboxed macOS/Windows app).
+/// mock-HID test devices configured via `CLOAK_WALLET_MOCK_HID_DEVICES` in
+/// debug/test builds only (release builds always return an empty device list).
 pub fn hardware_devices(req: &HardwareDevicesRequest) -> HardwareDevicesResponse {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct MockDeviceSpec {
-        device_id: String,
-        vendor: String,
-        model: String,
-        transport: String,
-        firmware_version: String,
-        #[serde(default)]
-        app_version: Option<String>,
-    }
+    #[cfg(any(test, debug_assertions))]
+    let devices: Vec<HardwareDeviceInfo> = {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MockDeviceSpec {
+            device_id: String,
+            vendor: String,
+            model: String,
+            transport: String,
+            firmware_version: String,
+            #[serde(default)]
+            app_version: Option<String>,
+        }
 
-    let devices: Vec<HardwareDeviceInfo> = std::env::var("CLOAK_WALLET_MOCK_HID_DEVICES")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<MockDeviceSpec>>(&raw).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| {
-            inspect_device_status(
-                d.device_id,
-                d.vendor,
-                d.model,
-                d.transport,
-                d.firmware_version,
-                d.app_version,
-            )
-        })
-        .collect();
+        std::env::var("CLOAK_WALLET_MOCK_HID_DEVICES")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<MockDeviceSpec>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| {
+                inspect_device_status(
+                    d.device_id,
+                    d.vendor,
+                    d.model,
+                    d.transport,
+                    d.firmware_version,
+                    d.app_version,
+                )
+            })
+            .collect()
+    };
+
+    #[cfg(not(any(test, debug_assertions)))]
+    let devices: Vec<HardwareDeviceInfo> = Vec::new();
 
     HardwareDevicesResponse {
         usb_only: true,

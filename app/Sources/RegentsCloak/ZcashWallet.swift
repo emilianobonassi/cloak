@@ -33,6 +33,10 @@ final class ZcashWallet {
     @ObservationIgnored private var reviewSessionGen: UInt64 = 0; @ObservationIgnored private var reviewRouteEpoch = ""
     @ObservationIgnored private var activeTask: Task<Void, Never>?; @ObservationIgnored private var activeTaskID: UUID?
     @ObservationIgnored private var activeSendCancel: (() -> Void)?
+    @ObservationIgnored private var activeSendID: UUID?
+    @ObservationIgnored private lazy var idleSleepMonitor = PrivateWalletIdleSleepMonitor { [weak self] _ in
+        self?.lock()
+    }
     private static let directOptInKey = "zcashWalletAllowDirectWithoutTor", customEndpointPrefix = "zcashWalletCustomEndpoint."
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var breakUITransportOverride: ShieldedWalletTransportDecision?; @ObservationIgnored private var breakUIEndpointOverride: ShieldedWalletEndpoint?; @ObservationIgnored private var breakUIHasHelperOverride: Bool?
@@ -70,8 +74,20 @@ final class ZcashWallet {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
         guard let idx = s.lastIndex(of: ":") else { return nil }
         let host = String(s[..<idx]).lowercased()
-        guard let port = UInt16(s[s.index(after: idx)...]), !host.isEmpty, !host.contains("/"), !host.contains(where: \.isWhitespace), ShieldedWalletEndpoint.validatedTLSPort(port) else { return nil }
+        guard let port = UInt16(s[s.index(after: idx)...]), Self.isValidDomainHost(host), ShieldedWalletEndpoint.validatedTLSPort(port) else { return nil }
         return ShieldedWalletEndpoint(host: host, port: port)
+    }
+    static func isValidDomainHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253, host.contains("."), !host.hasPrefix("."), !host.hasSuffix("."),
+              !host.contains(":"), !host.contains("/"), !host.contains(where: \.isWhitespace) else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || host.hasSuffix(".internal") { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        let allNumeric = labels.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy((48...57).contains) }
+        guard !allNumeric else { return false }
+        return labels.allSatisfy { l in
+            !l.isEmpty && l.count <= 63 && !l.hasPrefix("-") && !l.hasSuffix("-") && l.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) || $0 == 45 }
+        }
     }
     var dataDirectory: URL { Places.support.appending(path: "Zcash Wallet/\(network.rawValue)") }
     var torDirectory: URL { Places.support.appending(path: "Zcash Wallet/tor") }
@@ -86,11 +102,23 @@ final class ZcashWallet {
     private func stopTor() { torLauncher.stop(); torBootstrapping = false }
     func lock() {
         sessionGen += 1
-        activeTask?.cancel(); activeTask = nil; activeTaskID = nil
-        activeSendCancel?(); activeSendCancel = nil
-        proving = false; busy = false; pendingReview = nil; opened = nil; receiveAddress = nil
+        idleSleepMonitor.cancelTimer()
+        activeTask?.cancel()
+        activeTask = nil
+        activeTaskID = nil
+        activeSendCancel?()
+        activeSendCancel = nil
+        activeSendID = nil
+        proving = false
+        busy = false
+        pendingReview = nil
+        opened = nil
+        receiveAddress = nil
         ShieldedWalletClipboard.shared.clearNowIfOwned()
-        if let eng = engine { engine = nil; Task { await eng.stop() } }
+        if let eng = engine {
+            engine = nil
+            Task { await eng.stop() }
+        }
         stopTor()
         state = online ? .locked : .offline
     }
@@ -197,11 +225,14 @@ final class ZcashWallet {
     func unlock() async throws {
         lastError = nil; busy = true; defer { busy = false }
         guard try vault.exists(network: network) else { throw ZcashWalletError.noWallet }
-        do { try await OwnerAuth.authenticateForSigning(reason: "unlock your Cloak Zcash wallet", bypassGrace: true) }
-        catch { throw ZcashWalletError.authenticationCancelled }
+        try await authenticateOwner(reason: "unlock your Cloak Zcash wallet")
         guard let dbKey = try vault.readDBKeyHex(network: network) else { throw ZcashWalletError.noWallet }
         let eng = try await startEngine(online: online), res = try await eng.openWallet(dbKeyHex: dbKey, endpoint: online ? activeEndpoint.map { "https://\($0.host):\($0.port)" } : nil)
-        await eng.setWalletId(res.walletId); opened = res; applyPostOpenState(res); await refreshBalancesAndHistory()
+        await eng.setWalletId(res.walletId)
+        opened = res
+        applyPostOpenState(res)
+        idleSleepMonitor.touchActivity()
+        await refreshBalancesAndHistory()
     }
     private func applyPostOpenState(_ res: ZcashWalletOpened) { pendingTxids = res.pendingTxids ?? []; state = !pendingTxids.isEmpty ? .outcomeUnknown(txids: pendingTxids) : (!online ? .offline : .ready) }
     func startSync() async {
@@ -238,7 +269,18 @@ final class ZcashWallet {
         activeTask = task
         await task.value
     }
-    func pauseSync() async { guard let eng = engine else { return }; do { syncState = try await eng.pauseSync(); state = online ? .ready : .offline } catch { lastError = error.localizedDescription } }
+    func pauseSync() async {
+        guard let eng = engine, state != .locked else { return }
+        let gen = sessionGen
+        do {
+            let st = try await eng.pauseSync()
+            guard ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: sessionGen, isLocked: state == .locked) else { return }
+            syncState = st
+            state = !pendingTxids.isEmpty ? .outcomeUnknown(txids: pendingTxids) : (online ? .ready : .offline)
+        } catch {
+            if sessionGen == gen, state != .locked { lastError = error.localizedDescription }
+        }
+    }
     func refreshBalancesAndHistory() async {
         guard let eng = engine else { return }
         if let b = try? await eng.getBalances() { balances = b }; if let a = try? await eng.newReceiveAddress(), a.shieldedOnly { receiveAddress = a }
@@ -299,24 +341,52 @@ final class ZcashWallet {
                 throw error
             }
         }
+        let sendID = UUID()
+        activeSendID = sendID
         activeSendCancel = { sendTask.cancel() }
-        defer { proving = false; activeSendCancel = nil }
+        defer {
+            if activeSendID == sendID {
+                proving = false
+                activeSendCancel = nil
+                activeSendID = nil
+            }
+        }
         return try await sendTask.value
     }
     func cancelPreparedOrProving() {
         pendingReview = nil
-        activeTask?.cancel(); activeTask = nil; activeTaskID = nil
-        activeSendCancel?(); activeSendCancel = nil
-        if proving { proving = false; lock() }
+        activeTask?.cancel()
+        activeTask = nil
+        activeTaskID = nil
+        activeSendCancel?()
+        activeSendCancel = nil
+        activeSendID = nil
+        if proving {
+            proving = false
+            lock()
+        }
     }
     func reconcilePending() async {
-        guard online, !pendingTxids.isEmpty else { return }; lastError = nil; busy = true; defer { busy = false }
+        guard online, state != .locked, !pendingTxids.isEmpty else { return }
+        let gen = sessionGen
+        lastError = nil
+        busy = true
+        idleSleepMonitor.touchActivity()
+        defer {
+            if sessionGen == gen {
+                busy = false
+            }
+        }
         do {
-            let res = try await startEngine(online: true).reconcile(transactionIds: pendingTxids); pendingTxids = res.outcomeUnknown
+            let res = try await startEngine(online: true).reconcile(transactionIds: pendingTxids)
+            guard ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: sessionGen, isLocked: state == .locked) else { return }
+            pendingTxids = res.outcomeUnknown
             state = !res.outcomeUnknown.isEmpty ? .outcomeUnknown(txids: res.outcomeUnknown) : (!res.pending.isEmpty ? .pendingOutgoing : .ready)
             if res.outcomeUnknown.isEmpty && res.pending.isEmpty { lastBroadcastNotice = "Reconciliation complete (\(res.confirmed.count) confirmed, \(res.expired.count) expired)." }
             await refreshBalancesAndHistory()
-        } catch { lastError = error.localizedDescription }
+        } catch {
+            if sessionGen == gen, state != .locked { lastError = error.localizedDescription }
+        }
     }
     func revealRecoveryPhrase() async throws -> ZcashSeedRecord {
         try await authenticateOwner(reason: "reveal your isolated 24-word Zcash recovery phrase")

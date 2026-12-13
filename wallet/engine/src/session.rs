@@ -113,6 +113,12 @@ impl Session {
         }
         match op {
             Op::Phrase => phrase(),
+            Op::ExportViewingKey => {
+                let mut vk = self.wallet()?.keys.export_viewing_key()?;
+                Ok(Reply::ViewingKey(crate::protocol::ExportedViewingKey {
+                    viewing_key: std::mem::take(&mut *vk),
+                }))
+            }
             Op::Open => {
                 // Drop any prior Wallet first so fixed loopback artifact ports are released before rebind.
                 self.wallet = None;
@@ -443,10 +449,22 @@ impl Wallet {
             pp.spawn_idle_reaper();
         }
         let wallet = Self {
-            network, rpc, keys, state, artifacts, sync_cache, _artifact_server: artifact_server,
-            railgun, last_snapshot: snapshot, meta, pending_quote: None, stuck_self_eoa: None,
-            pending_swap_quotes: BTreeMap::new(), pending_ai_fund_quotes: BTreeMap::new(),
-            pp_live, poi_synced: false,
+            network,
+            rpc,
+            keys,
+            state,
+            artifacts,
+            sync_cache,
+            _artifact_server: artifact_server,
+            railgun,
+            last_snapshot: snapshot,
+            meta,
+            pending_quote: None,
+            stuck_self_eoa: None,
+            pending_swap_quotes: BTreeMap::new(),
+            pending_ai_fund_quotes: BTreeMap::new(),
+            pp_live,
+            poi_synced: false,
         };
         Ok((wallet, opened))
     }
@@ -651,6 +669,12 @@ impl Wallet {
     /// shared-nullifier mutual exclusion on alternate-broadcaster retries.
     async fn send(&mut self, quote: &Quote, report: &Report) -> Result<Sent, Failure> {
         self.ensure_railgun_pool()?;
+        if !real_rails::execution_allowed_on_chain(self.network.chain_id()) {
+            return Err(Failure::rejected(
+                "Mainnet RAILGUN execution is compile-time locked pending independent cryptographic & protocol audit. Use Test Chain or Sepolia for testing, or Privacy Pools v2 Relayed Withdraw.",
+                "railgun mainnet lock",
+            ));
+        }
         let signer = self.sender()?;
         let owner = signer.address();
         let chosen = Move::parse(&quote.action, self.network.chain_id())?;
@@ -2500,14 +2524,23 @@ impl Wallet {
         let rpc_quorum_count = self.rpc.endpoint_count();
         let rpc_quorum_agreed = self.rpc.block_number().await.is_ok();
 
+        let has_usdc_feed = self.network.oracle_feeds().usdc_usd.is_some();
         let (chainlink_live, eth_usd_price, usdc_usd_price, oracle_age_seconds) =
             match self.read_chainlink_feeds().await {
-                Ok((eth, usdc, block_ts)) => (
-                    true,
-                    Some(format_units_decimal(eth.answer.try_into().unwrap_or(0), eth.decimals)),
-                    Some(format_units_decimal(usdc.answer.try_into().unwrap_or(0), usdc.decimals)),
-                    Some(block_ts.saturating_sub(eth.updated_at as i64).max(0)),
-                ),
+                Ok((eth, usdc, block_ts)) => {
+                    let eth_age = block_ts.saturating_sub(eth.updated_at as i64).max(0);
+                    let worst_age = if has_usdc_feed {
+                        eth_age.max(block_ts.saturating_sub(usdc.updated_at as i64).max(0))
+                    } else {
+                        eth_age
+                    };
+                    (
+                        true,
+                        Some(format_units_decimal(eth.answer.try_into().unwrap_or(0), eth.decimals)),
+                        has_usdc_feed.then(|| format_units_decimal(usdc.answer.try_into().unwrap_or(0), usdc.decimals)),
+                        Some(worst_age),
+                    )
+                }
                 Err(_) => (false, None, None, None),
             };
 
@@ -2882,6 +2915,7 @@ impl Wallet {
         if synced_block > last_saved_block {
             self.save_checkpoint_progress();
         }
+        self.poi_synced = false;
         beating(self.railgun.refresh_proofs(), report, Progress::Sync { block: synced_block, target }).await?;
         self.poi_synced = true;
         Ok(())

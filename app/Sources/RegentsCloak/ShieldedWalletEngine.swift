@@ -25,7 +25,7 @@ final class ShieldedWalletEngine {
     }
 
     static func start(network: ShieldedWalletNetworkConfig?, transport: ShieldedWalletTransport? = nil, allowArtifactLoopback: Bool = false) async throws -> ShieldedWalletEngine {
-        let artifactPort = allowArtifactLoopback ? reserveLoopbackPort() : nil
+        let artifactPort = allowArtifactLoopback ? SandboxedWalletProcess.reserveLoopbackPort() : nil
         guard let network else { return try ShieldedWalletEngine(tunnel: nil, loopbackPorts: [], artifactPort: artifactPort) }
         guard let transport else { throw ShieldedWalletProblem.torUnavailable }
         let tunnel = try await ShieldedWalletTunnel.start(allowing: network.hosts, transport: transport)
@@ -34,7 +34,6 @@ final class ShieldedWalletEngine {
     }
 
     private init(tunnel: ShieldedWalletTunnel?, loopbackPorts: [UInt16], artifactPort: UInt16?) throws {
-        var policy = "(version 1)(allow default)(deny network*)(allow network-bind (local unix-socket))(allow network-inbound (local unix-socket))"
         var env: [String: String] = [
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
             "CLOAK_APP_SUPPORT_DIR": Places.support.path,
@@ -44,36 +43,52 @@ final class ShieldedWalletEngine {
             if let v = ProcessInfo.processInfo.environment[key], !v.isEmpty { env[key] = v }
         }
         #endif
-        if let tunnel { policy += "(allow network-outbound (remote tcp \"localhost:\(tunnel.port)\"))"; env["HTTPS_PROXY"] = "http://127.0.0.1:\(tunnel.port)" }
-        for port in loopbackPorts { policy += "(allow network-outbound (remote tcp \"localhost:\(port)\"))" }
+        if let tunnel { env["HTTPS_PROXY"] = "http://127.0.0.1:\(tunnel.port)" }
         var bypass = loopbackPorts
         if let artifactPort {
-            policy += "(allow network-bind (local tcp \"localhost:\(artifactPort)\"))(allow network-inbound (local tcp \"localhost:\(artifactPort)\"))(allow network-outbound (remote tcp \"localhost:\(artifactPort)\"))"
-            env["CLOAK_WALLET_ARTIFACT_PORT"] = String(artifactPort); bypass.append(artifactPort)
+            env["CLOAK_WALLET_ARTIFACT_PORT"] = String(artifactPort)
+            bypass.append(artifactPort)
         }
-        if tunnel != nil, !bypass.isEmpty { env["CLOAK_WALLET_NO_PROXY"] = bypass.flatMap { ["127.0.0.1:\($0)", "localhost:\($0)"] }.joined(separator: ",") }
-        let requests = Pipe(), answers = Pipe()
-        guard fcntl(requests.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw ShieldedWalletProblem.cannotStart }
-        let p = Process()
-        p.executableURL = URL(filePath: "/usr/bin/sandbox-exec")
-        p.arguments = ["-p", policy, Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloak-wallet").path]
-        p.environment = env; p.standardInput = requests.fileHandleForReading; p.standardOutput = answers.fileHandleForWriting; p.standardError = FileHandle.nullDevice
-        do { try p.run(); try requests.fileHandleForReading.close(); try answers.fileHandleForWriting.close() }
-        catch { if p.isRunning { p.terminate() }; throw ShieldedWalletProblem.cannotStart }
-        self.process = p; self.input = requests.fileHandleForWriting; self.tunnel = tunnel
-        let output = answers.fileHandleForReading
+        if tunnel != nil, !bypass.isEmpty {
+            env["CLOAK_WALLET_NO_PROXY"] = bypass.flatMap { ["127.0.0.1:\($0)", "localhost:\($0)"] }.joined(separator: ",")
+        }
+        let policy = SandboxedWalletProcess.sandboxPolicy(
+            tunnelPort: tunnel?.port,
+            loopbackPorts: loopbackPorts,
+            bindLoopbackPort: artifactPort
+        )
+        let helperPath = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloak-wallet").path
+        let spawned = try SandboxedWalletProcess.spawn(binaryPath: helperPath, policy: policy, env: env)
+        self.process = spawned.process
+        self.input = spawned.stdin
+        self.tunnel = tunnel
+        let output = spawned.stdout
         Task { [weak self] in
-            var bytes = output.bytes.makeAsyncIterator(), line = Data()
+            var bytes = output.bytes.makeAsyncIterator()
+            var line = Data()
             while let byte = try? await bytes.next() {
-                guard byte == 0x0A else { line.append(byte); continue }
-                self?.receive(line); Places.zeroize(&line); line = Data()
+                guard byte == 0x0A else {
+                    line.append(byte)
+                    continue
+                }
+                self?.receive(line)
+                Places.zeroize(&line)
+                line = Data()
             }
-            Places.zeroize(&line); self?.stop(with: ShieldedWalletProblem.stopped)
+            Places.zeroize(&line)
+            self?.stop(with: ShieldedWalletProblem.stopped)
         }
     }
 
     func end() { stop(with: CancellationError()) }
-    func phrase() async throws -> String { struct A: Decodable { let phrase: String }; return try decode(A.self, from: await request("phrase")).phrase }
+    func phrase() async throws -> String {
+        struct Answer: Decodable { let phrase: String }
+        return try decode(Answer.self, from: await request("phrase")).phrase
+    }
+    func exportViewingKey() async throws -> String {
+        struct Answer: Decodable { let viewingKey: String }
+        return try decode(Answer.self, from: await request("exportViewingKey")).viewingKey
+    }
 
     func open(secret: Data, network: Data, stateDirectory: URL, requirePrewarmedArtifacts: Bool = false) async throws -> ShieldedWalletOpened {
         var f: [(key: String, value: Data)] = [("secret", secret), ("network", network), ("stateDirectory", try ShieldedWalletJSON.value(stateDirectory.path))]
@@ -273,15 +288,4 @@ final class ShieldedWalletEngine {
 
     private func decode<A: Decodable>(_ type: A.Type, from data: Data) throws -> A { do { return try JSONDecoder().decode(type, from: data) } catch { throw ShieldedWalletProblem.unreadable } }
     private func decodeRPC<A>(_ data: Data, _ dec: (Data) throws -> A) throws -> A { do { return try dec(data) } catch { throw ShieldedWalletProblem.unreadable } }
-
-    private static func reserveLoopbackPort() -> UInt16? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { return nil }; defer { Darwin.close(fd) }
-        var reuse: Int32 = 1; _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in(); addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET); addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bindRes = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
-        guard bindRes == 0 else { return nil }
-        var bound = sockaddr_in(), len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRes = withUnsafeMutablePointer(to: &bound) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
-        return nameRes == 0 ? UInt16(bigEndian: bound.sin_port) : nil
-    }
 }

@@ -55,7 +55,7 @@ struct ShieldedWalletPoolView: View {
                 let tokenStats = snapshot.tokenStats(forSymbol: activeSymbol)
                 let myDeposits = ownDepositAmounts[activeSymbol.uppercased()] ?? ownDepositAmounts[activeSymbol == "ETH" ? "WETH" : activeSymbol] ?? []
 
-                HStack(spacing: 12) {
+                TMFlowLayout(spacing: 8, lineSpacing: 6) {
                     if symbols.count > 1 {
                         let binding = Binding(get: { resolveSelectedSymbol(from: symbols) }, set: { selectedToken = $0; selectedTree = nil; inspectedExactId = nil })
                         if symbols.count <= 3 {
@@ -72,9 +72,8 @@ struct ShieldedWalletPoolView: View {
                     Menu("At least \(minExactCount)") {
                         ForEach([2, 5, 10, 30], id: \.self) { n in Button("At least \(n)") { minExactCount = n } }
                     }.controlSize(.small).fixedSize()
-                    Spacer()
                     if !myDeposits.isEmpty {
-                        Toggle("Include my notes", isOn: $includeMyNotes).toggleStyle(.switch).controlSize(.mini).font(.caption)
+                        Toggle("Include my notes", isOn: $includeMyNotes).toggleStyle(.switch).controlSize(.mini).font(.caption).fixedSize()
                     }
                 }
 
@@ -133,11 +132,14 @@ struct ShieldedWalletPoolView: View {
     }
 
     private func summaryStrip(ts: PoolTokenStats, snapshot: PoolAnonymitySnapshot) -> some View {
-        HStack(spacing: 18) {
+        let cells = Group {
             metricCell("Pool balance", value: "\(ShieldedDecimalParser.formattedDisplay(ts.poolBalanceDecimal, maxFractionDigits: 2)) \(ts.tokenSymbol)")
             metricCell("Deposits", value: "\(ts.deposits24h.formatted()) 24h · \(ts.deposits30d.formatted()) 30d")
             metricCell("Exits", value: "\(ts.exits24h.formatted()) 24h · \(ts.exits30d.formatted()) 30d")
-            Spacer()
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) { cells; Spacer(minLength: 0) }
+            TMFlowLayout(spacing: 14, lineSpacing: 8) { cells }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -205,7 +207,13 @@ struct ShieldedWalletPoolView: View {
     }
 
     private func resolveSelectedSymbol(from symbols: [String]) -> String { (!selectedToken.isEmpty && symbols.contains(selectedToken)) ? selectedToken : (symbols.first ?? "") }
-    private func formatRelativeAge(_ s: Int64) -> String { s < 60 ? "just now" : (s < 3600 ? "\(s / 60)m ago" : (s < 86400 ? "\(s / 3600)h ago" : "\(s / 86400)d ago")) }
+    private func formatRelativeAge(_ s: Int64) -> String {
+        if s < 0 { return "ahead of clock" }
+        if s < 60 { return "just now" }
+        if s < 3600 { return "\(s / 60)m ago" }
+        if s < 86400 { return "\(s / 3600)h ago" }
+        return "\(s / 86400)d ago"
+    }
     private func formatCutOff(_ s: Int) -> String { s < 60 ? "\(s)s" : (s < 3600 ? "\(s / 60) minutes" : (s / 3600 == 1 ? "1 hour" : "\(s / 3600) hours")) }
 }
 
@@ -359,23 +367,14 @@ struct ShieldedPrivacyChecksCard: View {
                     case .high: ("High linkability risk", .red)
                 }
                 let waitLabel = report.recommendedWaitHours.map { $0 >= 48 ? "Wait ~\($0 / 24)d+" : "Wait ~\($0)h+" }
-                ViewThatFits(in: .horizontal) {
+                ShieldedAdaptivePair {
                     HStack(spacing: 6) {
                         ShieldedWalletPill(words: label, color: tint).fixedSize()
                         if let waitLabel { ShieldedWalletPill(words: waitLabel, color: .orange).fixedSize() }
-                        Spacer(minLength: 6)
-                        if let safe = report.suggestedSafeAmount, let onSelectAmount {
-                            Button("Snap to \(safe) \(report.tokenSymbol)") { onSelectAmount(safe) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
-                        }
                     }
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            ShieldedWalletPill(words: label, color: tint).fixedSize()
-                            if let waitLabel { ShieldedWalletPill(words: waitLabel, color: .orange).fixedSize() }
-                        }
-                        if let safe = report.suggestedSafeAmount, let onSelectAmount {
-                            Button("Snap to \(safe) \(report.tokenSymbol)") { onSelectAmount(safe) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
-                        }
+                } trailing: {
+                    if let safe = report.suggestedSafeAmount, let onSelectAmount {
+                        Button("Snap to \(safe) \(report.tokenSymbol)") { onSelectAmount(safe) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                     }
                 }
                 ForEach(report.factors) { row in
@@ -559,7 +558,7 @@ struct ShieldedWalletNotesView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Text("Spent notes").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                                Text("\(spent.count)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                Text(spent.count.formatted()).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -574,7 +573,7 @@ struct ShieldedWalletNotesView: View {
 
     private func noteGroup(title: String, emptyText: String, notes: [ShieldedNoteRecord], visibleCount: Binding<Int>, nowUnix: Int64) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) { Text(title).font(.subheadline.weight(.semibold)); Text("\(notes.count)").font(.caption).monospacedDigit().foregroundStyle(.secondary) }
+            HStack(spacing: 6) { Text(title).font(.subheadline.weight(.semibold)); Text(notes.count.formatted()).font(.caption).monospacedDigit().foregroundStyle(.secondary) }
             if notes.isEmpty { Text(emptyText).font(.caption).foregroundStyle(.secondary).padding(.vertical, 2) }
             else { pagedNotesList(notes, visibleCount: visibleCount, nowUnix: nowUnix) }
         }
@@ -592,27 +591,85 @@ struct ShieldedWalletNotesView: View {
     }
 }
 
+struct ShieldedAdaptivePair<Leading: View, Trailing: View>: View {
+    let leading: Leading
+    let trailing: Trailing
+    var stackedLeadingPad: CGFloat = 0
+
+    init(
+        stackedLeadingPad: CGFloat = 0,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.stackedLeadingPad = stackedLeadingPad
+        self.leading = leading()
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                leading
+                Spacer(minLength: 8)
+                trailing
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                leading
+                trailing.padding(.leading, stackedLeadingPad)
+            }
+        }
+    }
+}
+
+private struct ShieldedSafeTimestampText: View {
+    let unix: Int64
+    let nowUnix: Int64
+
+    var body: some View {
+        if unix <= 0 {
+            Text("Unknown time")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        } else {
+            let dt = Date(timeIntervalSince1970: TimeInterval(unix))
+            if abs(nowUnix - unix) < 7 * 86_400 {
+                Text(dt, format: .relative(presentation: .named))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .tip(dt.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                Text(dt.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+}
+
 private struct ShieldedNoteRow: View {
     let note: ShieldedNoteRecord; let nowUnix: Int64
     private var statusColor: Color { switch note.lockReason { case .spendable: .green; case .poiStandby, .unconfirmedBlock: .orange; case .inFlightBroadcast: .blue; case .spent: .secondary } }
     private var showsPill: Bool { note.lockReason != .spendable && note.lockReason != .spent }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: note.lockReason.systemImage).font(.callout).foregroundStyle(showsPill ? statusColor : .secondary).accessibilityHidden(true)
-                Text(note.formattedAmount).font(.body.weight(.medium)).monospacedDigit().privacySensitive()
-                if showsPill { ShieldedWalletPill(words: note.lockReason.shortTitle, color: statusColor) }
-                Spacer()
+            ShieldedAdaptivePair(stackedLeadingPad: 22) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: note.lockReason.systemImage).font(.callout).foregroundStyle(showsPill ? statusColor : .secondary).accessibilityHidden(true)
+                    Text(note.formattedAmount).font(.body.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).privacySensitive()
+                    if showsPill { ShieldedWalletPill(words: note.lockReason.shortTitle, color: statusColor, flexible: true) }
+                }
+            } trailing: {
                 HStack(spacing: 4) {
-                    Text(ShieldedActivityRedactor.shortenIdentifier(note.commitmentPrefix)).font(.caption.monospaced()).foregroundStyle(.secondary).tip("Note commitment prefix: \(note.commitmentPrefix)")
+                    Text(ShieldedActivityRedactor.shortenIdentifier(note.commitmentPrefix)).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).tip("Note commitment prefix: \(note.commitmentPrefix)")
                     ShieldedCopyButton(text: note.commitmentPrefix, sensitive: true).buttonStyle(.borderless).accessibilityLabel("Copy commitment prefix")
                 }
             }
-            HStack(spacing: 8) {
+            ShieldedAdaptivePair {
                 Text(note.lockReason.liveDetail(nowUnix: nowUnix)).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                if note.receivedAtUnix > 0 { Text(Date(timeIntervalSince1970: TimeInterval(note.receivedAtUnix)), format: .relative(presentation: .named)).font(.caption).monospacedDigit().foregroundStyle(.tertiary) }
-                else { Text("Unknown time").font(.caption).foregroundStyle(.tertiary) }
+            } trailing: {
+                ShieldedSafeTimestampText(unix: note.receivedAtUnix, nowUnix: nowUnix)
             }.padding(.leading, 22)
         }.padding(.vertical, 8).accessibilityElement(children: .contain)
     }
@@ -681,10 +738,10 @@ private struct ActivityFilterChip: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 if isSelected { Image(systemName: "checkmark").font(.caption2.weight(.semibold)).accessibilityHidden(true) }
-                Text(title); Text("\(count)").monospacedDigit().foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
+                Text(title); Text(count.formatted()).monospacedDigit().foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
             }.font(.caption.weight(isSelected ? .semibold : .regular)).foregroundStyle(isSelected ? Color.white : .primary)
                 .padding(.horizontal, 10).padding(.vertical, 4).background(isSelected ? Color.accentColor : Color.primary.opacity(0.06), in: Capsule())
-        }.buttonStyle(.plain).accessibilityAddTraits(isSelected ? [.isSelected] : []).accessibilityLabel("\(title), \(count) \(count == 1 ? "entry" : "entries")")
+        }.buttonStyle(.plain).accessibilityAddTraits(isSelected ? [.isSelected] : []).accessibilityLabel("\(title), \(count.formatted()) \(count == 1 ? "entry" : "entries")")
     }
 }
 
@@ -692,36 +749,38 @@ private struct ShieldedActivityRow: View {
     let entry: ShieldedActivityEntry
     private var statusColor: Color { switch entry.status { case .confirmed: .green; case .poiStandby, .pending: .orange; case .failed: .red } }
     var body: some View {
+        let nowUnix = Int64(Date().timeIntervalSince1970)
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: entry.kind.systemImage).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
-                Text(entry.kind.title).font(.body.weight(.medium))
-                if entry.status != .confirmed { ShieldedWalletPill(words: entry.status.title, color: statusColor) }
-                Spacer()
-                Text(entry.formattedSignedAmount).font(.body.weight(.medium)).monospacedDigit().privacySensitive()
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(entry.broadcastMode.title).font(.caption).foregroundStyle(.secondary)
-                if !entry.counterpartyLabel.isEmpty {
-                    let red = ShieldedActivityRedactor.redactFreeText(entry.counterpartyLabel)
-                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
-                    Text(red).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).tip(red).privacySensitive()
+            ShieldedAdaptivePair(stackedLeadingPad: 22) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: entry.kind.systemImage).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text(entry.kind.title).font(.body.weight(.medium))
+                    if entry.status != .confirmed { ShieldedWalletPill(words: entry.status.title, color: statusColor, flexible: true) }
                 }
-                Spacer()
+            } trailing: {
+                Text(entry.formattedSignedAmount).font(.body.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).privacySensitive()
+            }
+            ShieldedAdaptivePair {
+                HStack(spacing: 6) {
+                    Text(entry.broadcastMode.title).font(.caption).foregroundStyle(.secondary)
+                    if !entry.counterpartyLabel.isEmpty {
+                        let red = ShieldedActivityRedactor.redactFreeText(entry.counterpartyLabel)
+                        Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                        Text(verbatim: red).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).tip(red).privacySensitive()
+                    }
+                }
+            } trailing: {
                 if !entry.txHash.isEmpty {
                     HStack(spacing: 3) {
-                        Text(ShieldedActivityRedactor.shortenIdentifier(entry.txHash)).font(.caption.monospaced()).foregroundStyle(.secondary).tip(entry.txHash)
+                        Text(ShieldedActivityRedactor.shortenIdentifier(entry.txHash)).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).tip(entry.txHash)
                         ShieldedCopyButton(text: entry.txHash, sensitive: true).buttonStyle(.borderless).accessibilityLabel("Copy transaction hash")
                     }
                 }
             }.padding(.leading, 22)
-            HStack(spacing: 8) {
+            ShieldedAdaptivePair {
                 Text("Fee: \(ShieldedDecimalParser.formattedDisplay(entry.feeDecimal)) \(entry.tokenSymbol)").font(.caption).monospacedDigit().foregroundStyle(.tertiary)
-                Spacer()
-                if entry.timestampUnix > 0 {
-                    let dt = Date(timeIntervalSince1970: TimeInterval(entry.timestampUnix))
-                    Text(dt, format: .relative(presentation: .named)).font(.caption).monospacedDigit().foregroundStyle(.tertiary).tip(dt.formatted(date: .abbreviated, time: .shortened))
-                } else { Text("Unknown time").font(.caption).foregroundStyle(.tertiary) }
+            } trailing: {
+                ShieldedSafeTimestampText(unix: entry.timestampUnix, nowUnix: nowUnix)
             }.padding(.leading, 22)
         }.padding(.vertical, 8).accessibilityElement(children: .contain)
     }
@@ -866,7 +925,9 @@ struct ShieldedWalletPhase2Panel: View {
     let dataSource: any ShieldedWalletPhase2DataSource; let chainId: UInt64; let onSelectBucketAmount: ((String, String) -> Void)?
     @State private var selectedTab: Tab = .pool
     @State private var poolSnapshot: PoolAnonymitySnapshot?; @State private var notesSnapshot: ShieldedNotesSnapshot?; @State private var activitySnapshot: ShieldedActivitySnapshot?
-    @State private var loadingTab: Tab?; @State private var errorByTab: [Tab: String] = [:]
+    @State private var loadingTabs: Set<Tab> = []
+    @State private var loadSeqByTab: [Tab: Int] = [:]
+    @State private var errorByTab: [Tab: String] = [:]
 
     init(dataSource: any ShieldedWalletPhase2DataSource, chainId: UInt64, onSelectBucketAmount: ((String, String) -> Void)? = nil) {
         self.dataSource = dataSource; self.chainId = chainId; self.onSelectBucketAmount = onSelectBucketAmount
@@ -888,12 +949,19 @@ struct ShieldedWalletPhase2Panel: View {
             Picker("Section", selection: $selectedTab) { ForEach(Tab.allCases) { Text($0.rawValue).tag($0) } }
                 .pickerStyle(.segmented).labelsHidden().accessibilityLabel("Cloak Private Funds Wallet details")
             switch selectedTab {
-            case .pool: ShieldedWalletPoolView(snapshot: poolSnapshot, isLoading: loadingTab == .pool, errorMessage: errorByTab[.pool], ownDepositAmounts: ownDepositsByToken, onRefresh: { Task { await load(.pool) } }, onSelectBucketAmount: onSelectBucketAmount)
-            case .notes: ShieldedWalletNotesView(snapshot: notesSnapshot, isLoading: loadingTab == .notes, errorMessage: errorByTab[.notes], onRefresh: { Task { await load(.notes) } })
-            case .activity: ShieldedWalletActivityView(snapshot: activitySnapshot, isLoading: loadingTab == .activity, errorMessage: errorByTab[.activity], onRefresh: { Task { await load(.activity) } })
+            case .pool: ShieldedWalletPoolView(snapshot: poolSnapshot, isLoading: loadingTabs.contains(.pool), errorMessage: errorByTab[.pool], ownDepositAmounts: ownDepositsByToken, onRefresh: { Task { await load(.pool) } }, onSelectBucketAmount: onSelectBucketAmount)
+            case .notes: ShieldedWalletNotesView(snapshot: notesSnapshot, isLoading: loadingTabs.contains(.notes), errorMessage: errorByTab[.notes], onRefresh: { Task { await load(.notes) } })
+            case .activity: ShieldedWalletActivityView(snapshot: activitySnapshot, isLoading: loadingTabs.contains(.activity), errorMessage: errorByTab[.activity], onRefresh: { Task { await load(.activity) } })
             }
         }
-        .onChange(of: chainId) { poolSnapshot = nil; notesSnapshot = nil; activitySnapshot = nil; errorByTab = [:] }
+        .onChange(of: chainId) {
+            poolSnapshot = nil
+            notesSnapshot = nil
+            activitySnapshot = nil
+            loadingTabs = []
+            loadSeqByTab = [:]
+            errorByTab = [:]
+        }
         .task(id: "\(chainId)-\(selectedTab.rawValue)") {
             let loaded = switch selectedTab { case .pool: poolSnapshot != nil; case .notes: notesSnapshot != nil; case .activity: activitySnapshot != nil }
             if !loaded { await load(selectedTab) }
@@ -902,22 +970,34 @@ struct ShieldedWalletPhase2Panel: View {
 
     private func load(_ tab: Tab) async {
         let targetChain = chainId
-        let iv = ShieldedPhase2Telemetry.signposter.beginInterval("LoadPhase2Tab"); defer { ShieldedPhase2Telemetry.signposter.endInterval("LoadPhase2Tab", iv) }
-        loadingTab = tab; errorByTab[tab] = nil; defer { if loadingTab == tab { loadingTab = nil } }
+        let seq = (loadSeqByTab[tab] ?? 0) + 1
+        loadSeqByTab[tab] = seq
+        let iv = ShieldedPhase2Telemetry.signposter.beginInterval("LoadPhase2Tab")
+        defer { ShieldedPhase2Telemetry.signposter.endInterval("LoadPhase2Tab", iv) }
+        loadingTabs.insert(tab)
+        errorByTab[tab] = nil
+        defer {
+            if loadSeqByTab[tab] == seq {
+                loadingTabs.remove(tab)
+            }
+        }
         do {
             switch tab {
             case .pool:
                 let s = try await dataSource.loadPoolStats(chainId: targetChain)
-                guard chainId == targetChain else { return }; poolSnapshot = s
+                guard chainId == targetChain, loadSeqByTab[tab] == seq else { return }
+                poolSnapshot = s
             case .notes:
                 let n = try await dataSource.loadNotesAndUTXOs(chainId: targetChain)
-                guard chainId == targetChain else { return }; notesSnapshot = n
+                guard chainId == targetChain, loadSeqByTab[tab] == seq else { return }
+                notesSnapshot = n
             case .activity:
                 let a = try await dataSource.loadActivityHistory(chainId: targetChain)
-                guard chainId == targetChain else { return }; activitySnapshot = a
+                guard chainId == targetChain, loadSeqByTab[tab] == seq else { return }
+                activitySnapshot = a
             }
         } catch {
-            guard chainId == targetChain else { return }
+            guard chainId == targetChain, loadSeqByTab[tab] == seq else { return }
             errorByTab[tab] = ShieldedWallet.message(for: error) ?? error.localizedDescription
         }
     }

@@ -147,22 +147,19 @@ public actor SandboxedZcashTransport: ZcashEngineTransport {
         guard a.count == e.count && diff == 0 else { throw .pinVerificationFailed("SHA-256 mismatch (got \(actual.prefix(12)), expected \(exp.prefix(12)))") }
     }
     public static func sandboxPolicy(tunnelPort: UInt16?) -> String {
-        let base = "(version 1)(allow default)(deny network*)(allow network-bind (local unix-socket))(allow network-inbound (local unix-socket))"
-        return tunnelPort.map { base + "(allow network-outbound (remote tcp \"localhost:\($0)\"))" } ?? base
+        SandboxedWalletProcess.sandboxPolicy(tunnelPort: tunnelPort)
     }
     public init(binaryURL: URL, expectedSHA256: String, tunnel: ShieldedWalletTunnel?, dataDirectory: URL) throws(ZcashWalletError) {
         try Self.verifyBinaryPin(at: binaryURL, expectedSHA256: expectedSHA256)
-        let reqPipe = Pipe(), resPipe = Pipe(), wakePipe = Pipe()
-        guard fcntl(reqPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0,
-              fcntl(wakePipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw .cannotStart }
+        let wakePipe = Pipe()
+        guard fcntl(wakePipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw .cannotStart }
         var env = ["HOME": FileManager.default.homeDirectoryForCurrentUser.path, "CLOAK_ZCASH_DATA_DIR": dataDirectory.path]
         if let tunnel { env["HTTPS_PROXY"] = "http://127.0.0.1:\(tunnel.port)" } else { env["HTTPS_PROXY"] = "http://127.0.0.1:9"; env["HTTP_PROXY"] = "http://127.0.0.1:9" }
-        let proc = Process(); proc.executableURL = URL(filePath: "/usr/bin/sandbox-exec"); proc.arguments = ["-p", Self.sandboxPolicy(tunnelPort: tunnel?.port), binaryURL.path]
-        proc.environment = env; proc.standardInput = reqPipe.fileHandleForReading; proc.standardOutput = resPipe.fileHandleForWriting; proc.standardError = FileHandle.nullDevice
-        do { try proc.run(); try reqPipe.fileHandleForReading.close(); try resPipe.fileHandleForWriting.close() }
-        catch { if proc.isRunning { proc.terminate() }; throw .cannotStart }
+        let spawned: SandboxedWalletProcess.Spawned
+        do { spawned = try SandboxedWalletProcess.spawn(binaryPath: binaryURL.path, policy: Self.sandboxPolicy(tunnelPort: tunnel?.port), env: env) }
+        catch { throw .cannotStart }
         self.session = BlockingPipeSession(
-            process: proc, stdinHandle: reqPipe.fileHandleForWriting, stdoutHandle: resPipe.fileHandleForReading,
+            process: spawned.process, stdinHandle: spawned.stdin, stdoutHandle: spawned.stdout,
             wakeReadHandle: wakePipe.fileHandleForReading, wakeWriteHandle: wakePipe.fileHandleForWriting, tunnel: tunnel)
     }
     public var isRunning: Bool { session.isRunning }

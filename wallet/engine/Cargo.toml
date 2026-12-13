@@ -12,6 +12,7 @@ path = "src/main.rs"
 [features]
 default = []
 lean-pcs-experimental = ["cloak-lean-interop/leanpcs-proto", "cloak-lean-interop/leanpcs-whir"]
+railgun-mainnet-audited = []
 
 [dependencies]
 aes-gcm = "0.10.3"

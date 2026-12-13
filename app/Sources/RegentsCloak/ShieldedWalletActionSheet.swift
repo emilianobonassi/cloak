@@ -9,9 +9,17 @@ struct ShieldedWalletActionSheet: View {
     @State private var broadcastMode: ShieldedWalletBroadcastMode = .selfEoa
     @State private var broadcasterFee = "0.20"; @State private var broadcasterMaxCap = "0.25"; @State private var tipCapEth = "0.005"
     @State private var selectedRetryRecoveryKey = ""; @State private var problem: Problem?
-    @State private var quotes = 0; @State private var review: Review?; @State private var sends = 0
-    @State private var step: ShieldedWalletSendStep?; @State private var transactions: [String] = []
-    @State private var privacyRiskAck = false; @State private var allocatingFresh = false
+    @State private var quotes = 0
+    @State private var quoteSeq = 0
+    @State private var review: Review?
+    @State private var sends = 0
+    @State private var step: ShieldedWalletSendStep?
+    @State private var transactions: [String] = []
+    @State private var privacyRiskAck = false
+    @State private var allocatingFresh = false
+    private var isMainnetRailgunLocked: Bool {
+        wallet.network != .testChain && wallet.network != .sepolia
+    }
 
     private enum Field { case amount, to, broadcast, action }
     private struct Problem { let field: Field; let message: String }
@@ -32,18 +40,41 @@ struct ShieldedWalletActionSheet: View {
         }
         .frame(minWidth: 340, idealWidth: 560, minHeight: 420, idealHeight: kind == .deposit ? 520 : 640)
         .dismissOnSheetRequest { if sends == 0 && quotes == 0 && !allocatingFresh { dismiss() } }
-        .modalEditingGuard(sends > 0 || quotes > 0 || allocatingFresh)
-        .onChange(of: wallet.network) { review = nil; problem = nil; privacyRiskAck = false; if sends == 0 { dismiss() } }
+        .modalEditingGuard(sends > 0 || quotes > 0 || allocatingFresh || review != nil || !amount.isEmpty || !recipient.isEmpty)
+        .onChange(of: wallet.network) {
+            quoteSeq += 1
+            review = nil
+            problem = nil
+            privacyRiskAck = false
+            if sends == 0 { dismiss() }
+        }
         .onChange(of: tokenID) {
-            problem = nil; privacyRiskAck = false
+            quoteSeq += 1
+            review = nil
+            problem = nil
+            privacyRiskAck = false
             if let s = tokens.first(where: { $0.id == tokenID }) {
                 let isEth = s.symbol.uppercased() == "ETH" || s.symbol.uppercased() == "WETH"
-                broadcasterFee = isEth ? "0.0005" : "0.20"; broadcasterMaxCap = isEth ? "0.001" : "0.25"
+                broadcasterFee = isEth ? "0.0005" : "0.20"
+                broadcasterMaxCap = isEth ? "0.001" : "0.25"
             }
         }
-        .onChange(of: broadcastMode) { problem = nil; privacyRiskAck = false }
-        .onChange(of: amount) { privacyRiskAck = false }
-        .onChange(of: recipient) { privacyRiskAck = false }
+        .onChange(of: broadcastMode) {
+            quoteSeq += 1
+            review = nil
+            problem = nil
+            privacyRiskAck = false
+        }
+        .onChange(of: amount) {
+            quoteSeq += 1
+            review = nil
+            privacyRiskAck = false
+        }
+        .onChange(of: recipient) {
+            quoteSeq += 1
+            review = nil
+            privacyRiskAck = false
+        }
         .onChange(of: tokens.map(\.id)) {
             if tokenID == nil || !tokens.contains(where: { $0.id == tokenID }) {
                 tokenID = initialTokenSymbol.flatMap { sym in tokens.first { $0.symbol.caseInsensitiveCompare(sym) == .orderedSame }?.id } ?? tokens.first?.id
@@ -223,14 +254,44 @@ struct ShieldedWalletActionSheet: View {
                     if mode == .selfEoa { LabeledContent("Network fee") { Text("Up to \(netVal.formattedCeiling)").monospacedDigit() } }
                     LabeledContent("Arrives") { Text(arrVal.formatted).monospacedDigit().tip(arrVal.isSubMicroDust ? "\(arrVal.entry) \(arrVal.symbol)" : "") }
                 } footer: { Text(kind.visibility(for: mode, on: chain)) }
+                if isMainnetRailgunLocked {
+                    Section {
+                        InlineNoticeBanner("Mainnet RAILGUN execution is disabled pending independent security audit. Quotes preview fees and privacy checks locally, but live mainnet signing is blocked before Touch ID.", title: "Mainnet RAILGUN Locked (Preview Only)", tone: .off, symbol: "lock.fill")
+                    }
+                }
                 if let problem { Section { ShieldedWalletProblemText(message: problem.message) } }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
             VStack(alignment: .leading, spacing: 10) {
                 ShieldedWalletOfflineNote(wallet: wallet).font(.callout).foregroundStyle(.secondary)
-                HStack {
-                    progress; Spacer()
-                    Button("Back") { self.review = nil; problem = nil }.keyboardShortcut(.cancelAction).disabled(sends > 0).fixedSize()
-                    Button(kind == .deposit ? "Deposit" : "Confirm & \(kind.title)") { confirm(review) }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!wallet.online || sends > 0).fixedSize()
+                let backBtn = Button("Back") {
+                    self.review = nil
+                    problem = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(sends > 0)
+                .fixedSize()
+                let confirmTitle = isMainnetRailgunLocked ? "Mainnet Locked" : (kind == .deposit ? "Deposit" : "Confirm & \(kind.title)")
+                let confirmBtn = Button(confirmTitle) { confirm(review) }
+                    .buttonStyle(.cloakProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!wallet.online || sends > 0 || isMainnetRailgunLocked)
+                    .fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        progress
+                        Spacer()
+                        backBtn
+                        confirmBtn
+                    }
+                    VStack(alignment: .trailing, spacing: 8) {
+                        progress
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            backBtn
+                            confirmBtn
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }.padding(20)
         }
@@ -299,15 +360,21 @@ struct ShieldedWalletActionSheet: View {
         }
 
         let action = ShieldedWalletAction(kind: kind, token: token.address, amount: units, to: normalizedRecipient)
+        quoteSeq += 1
+        let seq = quoteSeq
         quotes += 1
         Task {
             defer { quotes -= 1 }
             do {
                 let quote = try await wallet.quote(action, broadcast: broadcast)
+                guard quoteSeq == seq else { return }
                 guard quote.terms.action.matches(action) else { problem = Problem(field: .action, message: "The quote didn’t match your request. Review again."); return }
                 guard review == nil, transactions.isEmpty else { return }
                 review = Review(quote: quote, token: token)
-            } catch { show(error) }
+            } catch {
+                guard quoteSeq == seq else { return }
+                show(error)
+            }
         }
     }
 

@@ -20,7 +20,7 @@ use kohaku_railgun::{
     crypto::keys::{ByteKey, SpendingKey, SpendingPublicKey, SpendingSignature, ViewingKey},
 };
 use rand::{TryRng, rngs::SysRng};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -77,6 +77,20 @@ impl Keys {
             b"cloak-erc5564-scheme1:viewing:v1",
         );
         crate::stealth::StealthKeySet::from_raw_keys(spend_raw, view_raw)
+    }
+
+    /// Exports the canonical RAILGUN shareable viewing key (hex of a MessagePack map
+    /// holding `vpriv` and packed `spub`) that round-trips cleanly with `from_viewing_key`.
+    pub fn export_viewing_key(&self) -> Result<Zeroizing<String>, crate::protocol::Failure> {
+        #[derive(Serialize)]
+        struct Shared<'a> { vpriv: &'a str, spub: &'a str }
+        let vpriv = Zeroizing::new(hex::encode(self.viewing.as_bytes()));
+        let spub = hex::encode(pack_spending_public_key(&self.railgun.spending_public_key()));
+        let bytes = Zeroizing::new(
+            rmp_serde::to_vec_named(&Shared { vpriv: &vpriv, spub: &spub })
+                .map_err(|_| crate::protocol::Failure::internal("export viewing key"))?,
+        );
+        Ok(Zeroizing::new(hex::encode(bytes.as_slice())))
     }
 }
 

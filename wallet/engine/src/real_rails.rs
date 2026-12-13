@@ -82,8 +82,8 @@ pub const ACROSS_SPOKE_POOL_BASE: Address = address!("0x09aea4b2242abC8bb4BB78D5
 pub const ACROSS_SPOKE_POOL_SEPOLIA: Address =
     address!("0x5ef6C01E11889d86803e0B23e3cB3F9E9d97B662");
 
-/// Environment variable required to opt into live mainnet swap / Private AI rail execution.
-/// Mainnet execution ALWAYS fails closed unless explicitly set to `"1"`.
+/// Legacy environment variable name retained for diagnostics only; mainnet execution is
+/// compile-time gated on the default-off `railgun-mainnet-audited` Cargo feature.
 pub const MAINNET_EXECUTE_ENV: &str = "CLOAK_SHIELDED_MAINNET_EXECUTE";
 
 sol! {
@@ -140,13 +140,10 @@ sol! {
 
 /// Returns whether real protocol execution is permitted on `chain_id`.
 /// - Local testchain (`31337`) and Sepolia testnet (`11155111`): permitted.
-/// - Mainnet networks (`1`, `42161`, `137`, `8453`, etc.): FAIL-CLOSED unless
-///   `CLOAK_SHIELDED_MAINNET_EXECUTE=1` is explicitly set.
+/// - Mainnet networks (`1`, `42161`, `137`, `8453`, etc.): COMPILE-TIME FAIL-CLOSED
+///   unless built with `--features railgun-mainnet-audited` (never env-var overridable).
 pub fn execution_allowed_on_chain(chain_id: u64) -> bool {
-    if matches!(chain_id, 31_337 | 11_155_111) {
-        return true;
-    }
-    std::env::var(MAINNET_EXECUTE_ENV).as_deref() == Ok("1")
+    matches!(chain_id, 31_337 | 11_155_111) || cfg!(feature = "railgun-mainnet-audited")
 }
 
 /// Canonical CoW Orderbook API base URL for `chain_id`.
@@ -544,11 +541,18 @@ mod tests {
     fn mainnet_execution_fails_closed_by_default_while_sepolia_and_testchain_allowed() {
         assert!(execution_allowed_on_chain(31_337));
         assert!(execution_allowed_on_chain(11_155_111));
-        if std::env::var(MAINNET_EXECUTE_ENV).as_deref() != Ok("1") {
-            assert!(!execution_allowed_on_chain(1));
-            assert!(!execution_allowed_on_chain(42_161));
-            assert!(!execution_allowed_on_chain(137));
-        }
+        assert_eq!(
+            execution_allowed_on_chain(1),
+            cfg!(feature = "railgun-mainnet-audited")
+        );
+        assert_eq!(
+            execution_allowed_on_chain(42_161),
+            cfg!(feature = "railgun-mainnet-audited")
+        );
+        assert_eq!(
+            execution_allowed_on_chain(137),
+            cfg!(feature = "railgun-mainnet-audited")
+        );
     }
 
     #[test]

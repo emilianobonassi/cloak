@@ -31,10 +31,14 @@ enum ShieldedMacUSBHardwareScanner {
             let transport = isUSB ? "usb_hid" : transportRaw.lowercased()
             let (vendor, model) = identifyModel(vendorID: vid, productID: pid, productName: productName)
             let decision = ShieldedHardwarePolicy.evaluate(vendor: vendor, model: model, transport: transport, firmwareVersion: "0.0.0", appVersion: nil)
+            let isEolOrStaticBlock = vendor == "ledger" && model == "nano_s"
+            let usbGuidance = vendor == "trezor"
+                ? "Unlock your Trezor over USB to verify firmware version."
+                : "Unlock your Ledger and open the Ethereum app over USB to verify firmware & app version."
+            let reason = isEolOrStaticBlock ? (decision.blockReason ?? "Legacy Ledger Nano S is end-of-life and blocked.") : (isUSB ? usbGuidance : (decision.blockReason ?? "Non-USB transport blocked."))
             results.append(HardwareDeviceInfo(
                 deviceId: deviceId, vendor: vendor, model: model, transport: transport, firmwareVersion: "unverified",
-                appVersion: nil, versionAllowed: false,
-                blockReason: isUSB ? "Unlock device and open the Ethereum app over USB to verify firmware & app version." : (decision.blockReason ?? "Non-USB transport blocked.")
+                appVersion: nil, versionAllowed: false, blockReason: reason
             ))
         }
         return results
@@ -77,9 +81,29 @@ struct ShieldedWalletHardwareSheet: View {
     @State private var signatureHex = ""
     @State private var disclosureAcknowledged = false
     @State private var isScanning = false
+    @State private var scanSeq = 0
     @State private var lastScannedAt: Date?
     @State private var isDeriving = false
     @State private var errorMessage: String?
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    private let previewOnly: Bool
+    init(
+        wallet: ShieldedWallet,
+        previewDevices: [HardwareDeviceInfo] = [],
+        previewVendor: String = "ledger",
+        previewModel: String = "nano_x",
+        previewFirmware: String = "",
+        previewApp: String = ""
+    ) {
+        self.wallet = wallet
+        _usbDevices = State(initialValue: previewDevices)
+        _vendor = State(initialValue: previewVendor)
+        _model = State(initialValue: previewModel)
+        _firmwareVersion = State(initialValue: previewFirmware)
+        _appVersion = State(initialValue: previewApp)
+        self.previewOnly = !previewDevices.isEmpty
+    }
+    #endif
 
     private var availableModels: [(id: String, title: String)] {
         vendor == "ledger"
@@ -135,17 +159,17 @@ struct ShieldedWalletHardwareSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     let transportLabel = Self.formattedTransport(dev.transport)
                                     let headerText = [dev.displayName, transportLabel].filter { !$0.isEmpty }.joined(separator: " · ")
-                                    Text(headerText).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                                    Text(verbatim: headerText).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                                     let detailText = Self.deviceDetailText(for: dev)
                                     if !detailText.isEmpty {
-                                        Text(detailText).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                        Text(verbatim: detailText).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                                 Spacer(minLength: 4)
                             }
                         }
                     } else {
-                        Text("No USB Ledger or Trezor detected yet. Connect directly via USB cable (never Bluetooth), unlock your device, and open the Ethereum app.")
+                        Text("No USB Ledger or Trezor detected yet. Connect directly via USB cable (never Bluetooth) and unlock your device (open the Ethereum app on Ledger).")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Picker("Hardware vendor", selection: $vendor) {
@@ -162,7 +186,7 @@ struct ShieldedWalletHardwareSheet: View {
                 Section {
                     LabeledContent("Path") { Text(ShieldedHardwareDisclosure.derivationPath(accountIndex: accountIndex)).font(.caption.monospaced()) }
                     HStack(alignment: .top, spacing: 8) {
-                        Text(challengeText).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: challengeText).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 6)
                         ShieldedCopyButton(text: challengeText, sensitive: false, label: "Copy").fixedSize()
                     }
@@ -171,18 +195,12 @@ struct ShieldedWalletHardwareSheet: View {
                         TextField("", text: $deviceAddress, prompt: Text("0x… (EIP-55)"))
                             .labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder)
                             .accessibilityLabel("USB device Ethereum address").disabled(isDeriving)
-                            .onChange(of: deviceAddress) { _, next in
-                                if next.count > 42 { deviceAddress = String(next.trimmingCharacters(in: .whitespacesAndNewlines).prefix(42)) }
-                            }
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("USB personal_sign signature").font(.caption).foregroundStyle(.secondary)
                         SecureField("", text: $signatureHex, prompt: Text("0x… (65-byte ECDSA)"))
                             .labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder)
                             .privacySensitive().accessibilityLabel("USB personal_sign signature").disabled(isDeriving)
-                            .onChange(of: signatureHex) { _, next in
-                                if next.count > 132 { signatureHex = String(next.trimmingCharacters(in: .whitespacesAndNewlines).prefix(132)) }
-                            }
                     }
                 } header: { Text("One-Time USB Signature Challenge") } footer: {
                     Text("Minimum versions enforced fail-closed: Ledger Eth App >= \(ShieldedHardwarePolicy.minLedgerEthereumApp.description), Nano X >= \(ShieldedHardwarePolicy.minLedgerNanoX.description), Trezor Safe 3/5 >= \(ShieldedHardwarePolicy.minTrezorSafe3.description).")
@@ -217,7 +235,17 @@ struct ShieldedWalletHardwareSheet: View {
                     deriveBtn
                 }.frame(maxWidth: .infinity, alignment: .trailing)
             }
-        }.modalEditingGuard(isDeriving).task { await refreshDevices() }
+        }
+        .modalEditingGuard(isDeriving || !deviceAddress.isEmpty || !signatureHex.isEmpty)
+        .onChange(of: accountIndex) {
+            policyResponse = nil
+            Task { await refreshDevices() }
+        }
+        .onDisappear {
+            signatureHex = ""
+            deviceAddress = ""
+        }
+        .task { await refreshDevices() }
     }
 
     private static func formattedTransport(_ raw: String) -> String {
@@ -257,10 +285,23 @@ struct ShieldedWalletHardwareSheet: View {
     }
 
     private func refreshDevices() async {
-        errorMessage = nil; isScanning = true; defer { isScanning = false; lastScannedAt = .now }
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if previewOnly { return }
+        #endif
+        scanSeq += 1
+        let seq = scanSeq
+        errorMessage = nil
+        isScanning = true
+        defer {
+            if scanSeq == seq {
+                isScanning = false
+                lastScannedAt = .now
+            }
+        }
         let hostDevices = ShieldedMacUSBHardwareScanner.scanUSBDevices()
         do {
             let engineResp = try await wallet.queryHardwareDevices(accountIndex: accountIndex)
+            guard scanSeq == seq else { return }
             policyResponse = engineResp
             var seen: Set<String> = []
             usbDevices = (engineResp.devices + hostDevices).filter { seen.insert($0.deviceId).inserted }
@@ -268,6 +309,7 @@ struct ShieldedWalletHardwareSheet: View {
                 vendor = verified.vendor; model = verified.model; firmwareVersion = verified.firmwareVersion; appVersion = verified.appVersion ?? ""
             }
         } catch {
+            guard scanSeq == seq else { return }
             usbDevices = hostDevices
             errorMessage = "Engine device query failed: \(ShieldedWallet.message(for: error) ?? error.localizedDescription)"
         }

@@ -3,8 +3,22 @@ import SwiftUI
 
 struct ShieldedPrivacyAuditSheet: View {
     let wallet: ShieldedWallet; @Environment(\.dismiss) private var dismiss
-    @State private var report: PrivacyAuditReport?; @State private var isRunning = false; @State private var errorMessage: String?
-    @State private var whirNumVariables: UInt8 = 15; @State private var whirResult: LeanPcsWhirResponse?; @State private var whirRunning = false; @State private var whirError: String?
+    @State private var report: PrivacyAuditReport?
+    @State private var isRunning = false
+    @State private var auditSeq = 0
+    @State private var errorMessage: String?
+    @State private var whirNumVariables: UInt8 = 15
+    @State private var whirResult: LeanPcsWhirResponse?
+    @State private var whirRunning = false
+    @State private var whirError: String?
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    private let previewOnly: Bool
+    init(wallet: ShieldedWallet, previewReport: PrivacyAuditReport? = nil) {
+        self.wallet = wallet
+        _report = State(initialValue: previewReport)
+        self.previewOnly = (previewReport != nil)
+    }
+    #endif
 
     private var torStatusLabel: String {
         switch wallet.torPosture { case .connected: "Tor Isolated (IsolateSOCKSAuth · Remote DNS)"; case .bootstrapping: "Tor Connecting"; case .directClearnet: "Direct HTTPS (Degraded · No Tor)"; case .offline: "Offline (Local only)"; case .failed(let m): "Tor Failed (\(m))" }
@@ -24,7 +38,10 @@ struct ShieldedPrivacyAuditSheet: View {
                     Section("Cryptography & Storage") {
                         AuditCheckRow(title: "Encrypted Local State (CSW2 AEAD)", detail: r.stateFileEncryptedV2 ? "Verified CSW2 magic · POSIX \(r.statePermissionsOctal) · opaque HMAC filename" : "State \(r.statePermissionsOctal) · opaque filename \(r.opaqueStateFilename ? "ready" : "invalid")", passed: r.opaqueStateFilename && (r.stateFileEncryptedV2 || r.statePermissionsOctal == "unsaved"))
                         AuditCheckRow(title: "Groth16 Circuit Artifacts (SHA-256)", detail: artifactsDetail(r), status: !r.tamperedArtifactPaths.isEmpty ? .attention : (r.artifactsVerifiedCount == 0 && r.artifactsTotalPinned > 0 ? .pending : .passed))
-                        AuditCheckRow(title: "Chainlink On-Chain Oracles", detail: !wallet.online ? "Offline — check when online" : oracleDetail(r), status: r.chainlinkLive ? .passed : (!wallet.online ? .pending : .attention))
+                        let isFeedlessTestChain = wallet.network == .testChain
+                        let oracleStatus: AuditCheckRow.Status = r.chainlinkLive ? .passed : ((!wallet.online || isFeedlessTestChain) ? .pending : .attention)
+                        let oracleText = !wallet.online ? "Offline — check when online" : (isFeedlessTestChain && !r.chainlinkLive ? "Local test chain (no external Chainlink oracle feeds)" : oracleDetail(r))
+                        AuditCheckRow(title: "Chainlink On-Chain Oracles", detail: oracleText, status: oracleStatus)
                         let poiStatus: AuditCheckRow.Status = {
                             let p = r.poiPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             if p.isEmpty || p == "disabled" || p == "none" || p == "unverified" { return .attention }
@@ -35,7 +52,8 @@ struct ShieldedPrivacyAuditSheet: View {
                         let poiDetail: String = switch r.poiPosture {
                         case "local-merkle-poi": r.poiSynced == true ? "Range-synced local Merkle POI (zero per-note blinded queries)" : "Local Merkle POI not synced yet — sync wallet to verify"
                         case "privacy-pools-asp-only": r.poiSynced == true ? "Privacy Pools v2 bulk ASP (root & verifier codehash verified on-chain)" : "Privacy Pools v2 ASP not synced yet — run Sync ASP"
-                        default: "Local test chain (no external POI)"
+                        case "local-testchain", "disabled-testchain", "test-chain-no-poi": "Local test chain (no external POI)"
+                        default: "POI unavailable or unverified (\(r.poiPosture.isEmpty ? "unknown" : r.poiPosture))"
                         }
                         AuditCheckRow(title: "Proof of Innocence", detail: poiDetail, status: poiStatus)
                     }
@@ -110,10 +128,31 @@ struct ShieldedPrivacyAuditSheet: View {
                 }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         } footer: {
-            if let r = report { ShieldedCopyButton(text: r.redactedProofSummary(torStatus: torStatusLabel, securityProfileTitle: wallet.securityProfile.title), sensitive: false, label: "Copy redacted proof").fixedSize() }
-            Spacer()
-            Button("Re-run") { Task { await runAudit() } }.disabled(isRunning).fixedSize()
-            Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(whirRunning).fixedSize()
+            let copyBtn = Group { if let r = report { ShieldedCopyButton(text: r.redactedProofSummary(torStatus: torStatusLabel, securityProfileTitle: wallet.securityProfile.title), sensitive: false, label: "Copy redacted proof").fixedSize() } }
+            let rerunBtn = Button("Re-run") { Task { await runAudit() } }.disabled(isRunning || whirRunning).fixedSize()
+            let doneBtn = Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(whirRunning).fixedSize()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    copyBtn
+                    Spacer(minLength: 4)
+                    rerunBtn
+                    doneBtn
+                }
+                VStack(alignment: .trailing, spacing: 6) {
+                    if report != nil {
+                        HStack {
+                            copyBtn
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        rerunBtn
+                        doneBtn
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }.modalEditingGuard(whirRunning).task { await runAudit() }
     }
     private var whirVariablesPicker: some View {
@@ -142,13 +181,31 @@ struct ShieldedPrivacyAuditSheet: View {
         return "\(r.artifactsVerifiedCount.formatted())/\(r.artifactsTotalPinned.formatted()) pinned .br files actively re-hashed with 0 mismatches"
     }
     private func oracleDetail(_ r: PrivacyAuditReport) -> String {
-        guard r.chainlinkLive, let eth = r.ethUsdPrice, let usdc = r.usdcUsdPrice else {
+        guard r.chainlinkLive, let eth = r.ethUsdPrice else {
             return "Live Chainlink feed check unavailable (offline or unsupported chain)"
         }
         let ageSuffix = r.oracleAgeSeconds.map { " · age \(NoteLockReason.formatCountdown(Int64(max(0, $0))))" } ?? ""
-        return "ETH/USD $\(ShieldedDecimalParser.formattedDisplay(eth, maxFractionDigits: 2)) · USDC/USD $\(ShieldedDecimalParser.formattedDisplay(usdc, maxFractionDigits: 4))\(ageSuffix)"
+        let usdcText = r.usdcUsdPrice.map { "USDC/USD $\(ShieldedDecimalParser.formattedDisplay($0, maxFractionDigits: 4))" } ?? "USDC/USD unavailable (no feed)"
+        return "ETH/USD $\(ShieldedDecimalParser.formattedDisplay(eth, maxFractionDigits: 2)) · \(usdcText)\(ageSuffix)"
     }
-    private func runAudit() async { isRunning = true; errorMessage = nil; defer { isRunning = false }; do { report = try await wallet.runPrivacyAudit() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+    private func runAudit() async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if previewOnly { return }
+        #endif
+        auditSeq += 1
+        let seq = auditSeq
+        isRunning = true
+        errorMessage = nil
+        defer { if auditSeq == seq { isRunning = false } }
+        do {
+            let next = try await wallet.runPrivacyAudit()
+            guard auditSeq == seq else { return }
+            report = next
+        } catch {
+            guard auditSeq == seq else { return }
+            errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
+        }
+    }
     private func runWhir() async { whirRunning = true; whirError = nil; defer { whirRunning = false }; do { whirResult = try await wallet.runLeanPcsWhirClaim(numVariables: whirNumVariables) } catch { whirError = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
 }
 
@@ -164,8 +221,8 @@ private struct AuditCheckRow: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: symbol).font(.body).foregroundStyle(tint).padding(.top, 1).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                Text(detail).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: title).font(.body.weight(.medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: detail).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 2).accessibilityElement(children: .combine).accessibilityLabel("\(title): \(statusWord). \(detail)")
     }

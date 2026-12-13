@@ -156,10 +156,9 @@ final class ShieldedWallet {
     struct PendingPrivateFund: Equatable, Sendable { let network: ShieldedWalletNetwork; let target: String; let createdAt: Date = .now }
     var pendingPrivateFund: PendingPrivateFund?
 
-    private static let idleLockSeconds: TimeInterval = 3_600
-    @ObservationIgnored private var lastActivityAt: Date = .now
-    @ObservationIgnored private var idleLockTask: Task<Void, Never>?
-    @ObservationIgnored private var sleepObserversInstalled = false
+    @ObservationIgnored private lazy var idleSleepMonitor = PrivateWalletIdleSleepMonitor { [weak self] reason in
+        self?.lock(reason: reason)
+    }
 
     @ObservationIgnored private var showing = false
     @ObservationIgnored private var standaloneOpen = false
@@ -192,28 +191,37 @@ final class ShieldedWallet {
     private func prefStr(_ key: String, _ kp: KeyPath<ShieldedWallet, String>) -> String { access(keyPath: kp); return UserDefaults.standard.string(forKey: key) ?? "" }
     private func setPref<V>(_ val: V, _ key: String, _ kp: KeyPath<ShieldedWallet, V>) { withMutation(keyPath: kp) { UserDefaults.standard.set(val, forKey: key) } }
 
+    private func setPrefAndReopen<V>(_ val: V, _ key: String, _ kp: KeyPath<ShieldedWallet, V>) {
+        setPref(val, key, kp)
+        if transportDecision != .torRequired {
+            stopTor()
+        }
+        endSession(reopenIfOpening: false)
+        reopen()
+    }
+
     var network: ShieldedWalletNetwork {
         get { access(keyPath: \.network); return UserDefaults.standard.string(forKey: Self.networkKey).flatMap { ShieldedWalletNetwork(rawValue: $0) } ?? .ethereum }
         set { withMutation(keyPath: \.network) { UserDefaults.standard.set(newValue.rawValue, forKey: Self.networkKey) }; reopen() }
     }
     var allowDirectWithoutTor: Bool {
         get { access(keyPath: \.allowDirectWithoutTor); return UserDefaults.standard.bool(forKey: Self.directOptInKey) }
-        set { setPref(newValue, Self.directOptInKey, \.allowDirectWithoutTor); if transportDecision != .torRequired { stopTor() }; endSession(); reopen() }
+        set { setPrefAndReopen(newValue, Self.directOptInKey, \.allowDirectWithoutTor) }
     }
     var requirePrewarmedArtifacts: Bool {
         get { access(keyPath: \.requirePrewarmedArtifacts); return UserDefaults.standard.bool(forKey: Self.requirePrewarmedKey) }
-        set { setPref(newValue, Self.requirePrewarmedKey, \.requirePrewarmedArtifacts); endSession(); reopen() }
+        set { setPrefAndReopen(newValue, Self.requirePrewarmedKey, \.requirePrewarmedArtifacts) }
     }
     var customRPCsText: String {
         get { prefStr(Self.customRPCsPrefix + network.rawValue, \.customRPCsText) }
-        set { setPref(newValue, Self.customRPCsPrefix + network.rawValue, \.customRPCsText); endSession(); reopen() }
+        set { setPrefAndReopen(newValue, Self.customRPCsPrefix + network.rawValue, \.customRPCsText) }
     }
     var configuredCustomRPCs: [String] {
         ShieldedWalletNetworkConfig.validatedHTTPSRPCs(customRPCsText.components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: ","))))
     }
     var configuredBroadcasterURL: String {
         get { access(keyPath: \.configuredBroadcasterURL); if network == .testChain, let l = testChainMetadata?.broadcasterURL { return l }; return UserDefaults.standard.string(forKey: Self.broadcasterURLKey) ?? "" }
-        set { setPref(newValue, Self.broadcasterURLKey, \.configuredBroadcasterURL); endSession(); reopen() }
+        set { setPrefAndReopen(newValue, Self.broadcasterURLKey, \.configuredBroadcasterURL) }
     }
     var configuredBroadcasterAddress: String {
         get { access(keyPath: \.configuredBroadcasterAddress); if network == .testChain, let l = testChainMetadata?.broadcasterAddress { return l }; return UserDefaults.standard.string(forKey: Self.broadcasterAddressKey) ?? "" }
@@ -221,7 +229,7 @@ final class ShieldedWallet {
     }
     var configuredFallbackBroadcastersText: String {
         get { prefStr(Self.fallbackBroadcastersKey, \.configuredFallbackBroadcastersText) }
-        set { setPref(newValue, Self.fallbackBroadcastersKey, \.configuredFallbackBroadcastersText); endSession(); reopen() }
+        set { setPrefAndReopen(newValue, Self.fallbackBroadcastersKey, \.configuredFallbackBroadcastersText) }
     }
     var configuredFallbackBroadcasters: [ShieldedBroadcasterFallback] {
         configuredFallbackBroadcastersText.components(separatedBy: .newlines).compactMap { raw in
@@ -238,7 +246,7 @@ final class ShieldedWallet {
     }
     var configured7702BuilderRPC: String {
         get { prefStr(Self.relayAdapt7702BuilderKey, \.configured7702BuilderRPC) }
-        set { setPref(newValue, Self.relayAdapt7702BuilderKey, \.configured7702BuilderRPC); endSession(); reopen() }
+        set { setPrefAndReopen(newValue, Self.relayAdapt7702BuilderKey, \.configured7702BuilderRPC) }
     }
 
     func updatePrivacyNodes(customRPCs: String, broadcasterURL: String?, broadcasterAddress: String?, fallbackBroadcasters: String, contract7702: String, builderRPC: String, requirePrewarmed: Bool? = nil) {
@@ -249,7 +257,8 @@ final class ShieldedWallet {
         setPref(contract7702, Self.relayAdapt7702ContractKey, \.configured7702Contract)
         setPref(builderRPC, Self.relayAdapt7702BuilderKey, \.configured7702BuilderRPC)
         if let requirePrewarmed { setPref(requirePrewarmed, Self.requirePrewarmedKey, \.requirePrewarmedArtifacts) }
-        endSession(); reopen()
+        endSession(reopenIfOpening: false)
+        reopen()
     }
 
     var securityProfile: SecurityProfile { AppSettings.standard.securityProfile }
@@ -278,28 +287,40 @@ final class ShieldedWallet {
             if transportDecision != .torRequired { stopTor() }
             return
         }
-        endSession(); reopen()
+        endSession(reopenIfOpening: false)
+        reopen()
     }
     func open() {
         guard !showing else { return }
-        installSleepObservers(); showing = true; touchActivity()
+        idleSleepMonitor.installSleepObservers()
+        showing = true
+        touchActivity()
         if case .locked = phase { return }
         reopen()
     }
     func close() {
         showing = false; startingTestChain = false; resetBusyFlags()
-        idleLockTask?.cancel(); idleLockTask = nil
+        idleSleepMonitor.cancelTimer()
         ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine(); stopTor(); stopWatching()
         if case .locked = phase { resetSnapshots(); artifactProgress = nil; visit += 1; return }
         phase = .closed; resetSnapshots(); artifactProgress = nil; visit += 1
     }
-    func touchActivity() { lastActivityAt = .now; armIdleLockTimer() }
+    func touchActivity() { idleSleepMonitor.touchActivity() }
     func lock(reason: String) {
-        switch phase { case .ready, .opening: break; default: return }
+        switch phase {
+        case .ready, .opening: break
+        default: return
+        }
         resetBusyFlags()
-        idleLockTask?.cancel(); idleLockTask = nil; lockError = nil
-        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine(); stopTor()
-        phase = .locked(reason); resetSnapshots(); artifactProgress = nil; visit += 1
+        idleSleepMonitor.cancelTimer()
+        lockError = nil
+        ShieldedWalletClipboard.shared.clearNowIfOwned()
+        stopEngine()
+        stopTor()
+        phase = .locked(reason)
+        resetSnapshots()
+        artifactProgress = nil
+        visit += 1
     }
     func unlock() {
         guard !unlocking else { return }
@@ -312,31 +333,6 @@ final class ShieldedWallet {
                 touchActivity(); reopen()
             } catch {
                 lockError = Self.message(for: error) ?? "Unlock was canceled."
-            }
-        }
-    }
-    private func installSleepObservers() {
-        guard !sleepObserversInstalled else { return }; sleepObserversInstalled = true
-        let nc = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
-            nc.addObserver(forName: name, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { ShieldedWallet.shared.lock(reason: "Locked when Mac went to sleep") }
-            }
-        }
-    }
-    private func armIdleLockTimer() {
-        idleLockTask?.cancel()
-        idleLockTask = Task { [weak self] in
-            var lastTick = Date.now
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
-                guard !Task.isCancelled, let self else { break }
-                let now = Date.now
-                if now.timeIntervalSince(lastTick) >= 120 { self.lock(reason: "Locked when Mac went to sleep"); break }
-                lastTick = now
-                if now.timeIntervalSince(self.lastActivityAt) >= Self.idleLockSeconds {
-                    self.lock(reason: "Locked after 60 minutes of inactivity"); break
-                }
             }
         }
     }
@@ -365,14 +361,14 @@ final class ShieldedWallet {
         }
     }
 
-    func endSession() {
+    func endSession(reopenIfOpening: Bool = true) {
         resetBusyFlags(clearProgress: true)
         ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine()
         if transportDecision != .torRequired { stopTor() }
         if ShieldedWalletSessionGate.phaseAfterEndSession(phase.gateKind) == .closed {
             let wasOpening: Bool = if case .opening = phase { true } else { false }
             phase = .closed
-            if wasOpening { reopen() }
+            if reopenIfOpening && wasOpening { reopen() }
         }
     }
 
@@ -381,42 +377,69 @@ final class ShieldedWallet {
         return try await e.phrase()
     }
     func create(phrase: String) throws {
-        var secret = try ShieldedWalletJSON.value(ShieldedWalletSecret.phrase(phrase)); defer { Places.zeroize(&secret) }
-        try ShieldedWalletVault.add(secret); reopen()
+        var secret = try ShieldedWalletJSON.value(ShieldedWalletSecret.phrase(phrase))
+        defer { Places.zeroize(&secret) }
+        stopEngine()
+        try ShieldedWalletVault.add(secret)
+        reopen()
     }
     func add(_ secret: ShieldedWalletSecret) async throws {
-        var data = try ShieldedWalletJSON.value(secret); defer { Places.zeroize(&data) }
+        let gen = sessionGeneration
+        var data = try ShieldedWalletJSON.value(secret)
+        defer { Places.zeroize(&data) }
         if try ShieldedWalletVault.exists() { throw ShieldedWalletProblem.walletSaved }
-        let cfg = try activeNetworkConfig(), folder = try preparedFolder()
-        let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: true); defer { e.end() }
+        let cfg = try activeNetworkConfig()
+        let folder = try preparedFolder()
+        let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: true)
+        defer { e.end() }
         _ = try await e.open(secret: data, network: cfg.json, stateDirectory: folder)
-        try ShieldedWalletVault.add(data); reopen()
+        guard sessionGeneration == gen else { throw CancellationError() }
+        stopEngine()
+        try ShieldedWalletVault.add(data)
+        reopen()
+    }
+
+    private func runEngineSync(generation gen: Int, reportProgress: Bool) async -> Bool {
+        guard syncs == 0 else { return false }
+        syncs += 1
+        defer {
+            if sessionGeneration == gen {
+                syncs = max(0, syncs - 1)
+                if syncs == 0 {
+                    syncProgress = nil
+                }
+            }
+        }
+        do {
+            let snap = try await engine().sync { p in
+                guard reportProgress, self.sessionGeneration == gen else { return }
+                self.syncProgress = p
+                self.syncedCheckpointBlock = max(self.syncedCheckpointBlock, p.block)
+            }
+            guard sessionGeneration == gen else { return false }
+            apply(snap, justSaved: true)
+            return true
+        } catch {
+            if sessionGeneration == gen {
+                show(error, at: .sync)
+            }
+            return false
+        }
     }
 
     func sync() {
-        guard online else { show(ShieldedWalletProblem.offline, at: .sync); return }
+        guard online else {
+            show(ShieldedWalletProblem.offline, at: .sync)
+            return
+        }
         guard syncs == 0 else { return }
         let gen = sessionGeneration
-        syncs += 1; problem = nil
+        problem = nil
         Task {
-            defer {
-                if self.sessionGeneration == gen {
-                    self.syncs = max(0, self.syncs - 1)
-                    if self.syncs == 0 { self.syncProgress = nil }
-                }
-            }
-            do {
-                let snap = try await engine().sync { p in
-                    guard self.sessionGeneration == gen else { return }
-                    self.syncProgress = p
-                    self.syncedCheckpointBlock = max(self.syncedCheckpointBlock, p.block)
-                }
-                guard self.sessionGeneration == gen else { return }
-                apply(snap, justSaved: true); await refreshPhase2ReadModelsQuietly()
-                if self.sessionGeneration == gen, self.privacyPoolsState != nil { await self.refreshPrivacyPoolsState() }
-            } catch {
-                guard self.sessionGeneration == gen else { return }
-                show(error, at: .sync)
+            guard await runEngineSync(generation: gen, reportProgress: true) else { return }
+            await refreshPhase2ReadModelsQuietly()
+            if sessionGeneration == gen, privacyPoolsState != nil {
+                await refreshPrivacyPoolsState()
             }
         }
     }
@@ -508,22 +531,7 @@ final class ShieldedWallet {
 
     private func syncAfterMutation(generation gen: Int, reloadVaults: Bool = false) async {
         guard showing, sessionGeneration == gen else { return }
-        if syncs == 0 {
-            syncs += 1
-            defer {
-                if self.sessionGeneration == gen {
-                    self.syncs = max(0, self.syncs - 1)
-                    if self.syncs == 0 { self.syncProgress = nil }
-                }
-            }
-            do {
-                let snap = try await engine().sync(progress: { _ in })
-                guard showing, sessionGeneration == gen else { return }
-                apply(snap, justSaved: true)
-            } catch {
-                if showing, sessionGeneration == gen { show(error, at: .sync) }
-            }
-        }
+        _ = await runEngineSync(generation: gen, reportProgress: false)
         guard showing, sessionGeneration == gen else { return }
         await refreshPhase2ReadModelsQuietly()
         if reloadVaults, showing, sessionGeneration == gen { _ = try? await loadEphemeralVaults() }
@@ -625,12 +633,16 @@ final class ShieldedWallet {
     }
 
     func deriveAndSaveHardwareWallet(_ req: HardwareDeriveWalletRequest) async throws {
+        let gen = sessionGeneration
         let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: false); defer { e.end() }
         let d = try await e.hardwareDeriveWallet(req)
+        guard sessionGeneration == gen else { throw CancellationError() }
         var secret = try ShieldedWalletJSON.value(ShieldedWalletSecret.phrase(d.phrase)); defer { Places.zeroize(&secret) }
         let meta = HardwareCustodyMetadata(custodyModel: d.custodyModel, vendor: d.vendor, model: d.model, transport: d.transport, firmwareVersion: d.firmwareVersion, appVersion: d.appVersion, accountIndex: d.accountIndex, derivationPath: d.derivationPath, deviceAddress: d.deviceAddress, secureEnclaveWrapped: false)
+        stopEngine()
         try ShieldedWalletVault.addHardwareDerived(secret, metadata: meta)
-        custodyMetadata = ShieldedWalletVault.custodyMetadata() ?? meta; reopen()
+        custodyMetadata = ShieldedWalletVault.custodyMetadata() ?? meta
+        reopen()
     }
 
     func suggestedAIDestinationAddress(for target: PrivateAIFundingTarget) async -> String? {
@@ -649,8 +661,25 @@ final class ShieldedWallet {
             defer { Places.zeroize(&data) }
             guard case .phrase(let phrase) = try JSONDecoder().decode(ShieldedWalletSecret.self, from: data) else { throw ShieldedWalletProblem.noPhrase }
             return phrase
-        } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message { return nil }
-        catch { show(error, at: .recoveryPhrase); return nil }
+        } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
+            return nil
+        } catch {
+            show(error, at: .recoveryPhrase)
+            return nil
+        }
+    }
+
+    func exportViewingKey() async -> String? {
+        problem = nil
+        do {
+            try await authenticateOwner(reason: "export your RAILGUN read-only viewing key")
+            return try await engine().exportViewingKey()
+        } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
+            return nil
+        } catch {
+            show(error, at: .recoveryPhrase)
+            return nil
+        }
     }
 
     private func authenticateOwner(reason: String) async throws {

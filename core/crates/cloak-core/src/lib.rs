@@ -38,6 +38,7 @@ pub mod firewall;
 pub mod firewall_demo;
 pub mod gguf;
 pub mod gguf_scan;
+pub mod hardware_policy;
 pub mod hermes;
 pub mod hyperv_guest;
 #[cfg(windows)]

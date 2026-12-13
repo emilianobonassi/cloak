@@ -171,13 +171,13 @@ struct ShieldedPrivateSwapView: View {
                 if !verification.isApproved { ShieldedWalletPill(words: "Blocked", color: .red) }
             }
             if let c = quote.isolatedTorCircuitId, !c.isEmpty { LabeledContent("Transport") { ShieldedIsolatedTorBadge(circuitId: c) } }
-            LabeledContent("Expected receive") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.expectedBuyAmountDecimal)) \(quote.buyTokenSymbol)").fontWeight(.medium).monospacedDigit() }
-            LabeledContent("Minimum received") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.minBuyAmountDecimal)) \(quote.buyTokenSymbol)").monospacedDigit() }
+            LabeledContent("Expected receive") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.expectedBuyAmountDecimal)) \(quote.buyTokenSymbol)").fontWeight(.medium).monospacedDigit().lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.trailing) }
+            LabeledContent("Minimum received") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.minBuyAmountDecimal)) \(quote.buyTokenSymbol)").monospacedDigit().lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.trailing) }
             LabeledContent("Chainlink reference") {
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.chainlinkOracle.referenceRateDecimal)) (\(quote.chainlinkOracle.pairLabel))").monospacedDigit()
+                    Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.chainlinkOracle.referenceRateDecimal)) (\(quote.chainlinkOracle.pairLabel))").monospacedDigit().lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.trailing)
                     Text("Oracle updated \(NoteLockReason.formatCountdown(quote.chainlinkOracle.ageSeconds(nowUnix: nowUnix))) ago").font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                }
+                }.tip("Chainlink aggregator \(quote.chainlinkOracle.feedAddress)\(quote.chainlinkOracle.roundId.map { " · round \($0)" } ?? "")")
             }
             LabeledContent("Price impact") { Text(String(format: "%.2f%%", Double(quote.priceImpactBps) / 100.0)).monospacedDigit() }
             LabeledContent("Fee") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sellTokenSymbol)").monospacedDigit() }
@@ -215,17 +215,26 @@ struct ShieldedPrivateSwapView: View {
     }
 
     private func confirmSwap(quote: PrivateSwapQuote, request: PrivateSwapQuoteRequest) {
-        guard !isSubmitting else { return }
-        errorMessage = nil; isSubmitting = true; isAuthenticating = (onAuthenticateOwner != nil)
+        guard !isSubmitting, !isMainnetPreviewOnly else { return }
+        let seq = quoteSeq
+        errorMessage = nil
+        isSubmitting = true
+        isAuthenticating = (onAuthenticateOwner != nil)
         Task {
             defer { isSubmitting = false; isAuthenticating = false }
             if let authenticate = onAuthenticateOwner {
                 let authed = await authenticate("confirm private swap of \(ShieldedDecimalParser.formattedDisplay(quote.sellAmountDecimal)) \(quote.sellTokenSymbol) to \(quote.buyTokenSymbol)")
                 isAuthenticating = false
-                guard authed else { return }
+                guard authed, quoteSeq == seq else { return }
             }
             let preCheck = await ledger.verifyAndConsumeSwap(quote: quote, against: request, securityProfile: securityProfile, nowUnix: Int64(Date().timeIntervalSince1970))
             consumedHashesSnapshot = await ledger.snapshotConsumedHashes()
+            guard quoteSeq == seq else {
+                if let sha = preCheck.verifiedQuoteSha256 {
+                    await ledger.releaseQuoteHash(sha)
+                }
+                return
+            }
             guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Quote failed fail-closed verification."; return }
             do {
                 let res = try await dataSource.executePrivateSwap(PrivateSwapExecuteRequest(quoteId: quote.quoteId, exactQuoteSha256: sha, isolatedTorCircuitId: quote.isolatedTorCircuitId))
@@ -424,17 +433,25 @@ struct ShieldedFundPrivateAIView: View {
     }
 
     private func confirmFunding(quote: PrivateAIFundingQuote, request: PrivateAIFundingQuoteRequest) {
-        guard !isSubmitting else { return }
-        errorMessage = nil; isSubmitting = true; isAuthenticating = (onAuthenticateOwner != nil)
+        guard !isSubmitting, !isMainnetPreviewOnly else { return }
+        let seq = quoteSeq
+        errorMessage = nil
+        isSubmitting = true
+        isAuthenticating = (onAuthenticateOwner != nil)
         Task {
             defer { isSubmitting = false; isAuthenticating = false }
             if let authenticate = onAuthenticateOwner {
                 let authed = await authenticate("fund \(quote.target.title) with \(ShieldedDecimalParser.formattedDisplay(quote.sourceAmountDecimal)) \(quote.sourceTokenSymbol) from shielded pool")
                 isAuthenticating = false
-                guard authed else { return }
+                guard authed, quoteSeq == seq else { return }
             }
             let preCheck = await ledger.verifyAndConsumePrivateAIFunding(quote: quote, against: request, securityProfile: securityProfile, knownPublicEOAs: knownPublicEOAs, nowUnix: Int64(Date().timeIntervalSince1970))
             consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
+            guard quoteSeq == seq else {
+                if let sha = preCheck.verifiedQuoteSha256 { await ledger.releaseQuoteHash(sha) }
+                if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
+                return
+            }
             guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Private AI funding quote failed verification."; return }
             func releaseReservation() async {
                 await ledger.releaseQuoteHash(sha)

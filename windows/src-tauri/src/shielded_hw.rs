@@ -3,6 +3,12 @@
 
 use std::{fmt, fs, path::{Path, PathBuf}};
 use cloak_core::{make_owner_only_dir, write_owner_only_atomically};
+pub use cloak_core::hardware_policy::{
+    HW_CUSTODY_MODEL, HW_DISCLOSURE_SUMMARY, HardwarePolicyError, HardwareTransport,
+    HardwareVendor, LEDGER_USB_VID, TREZOR_LEGACY_USB_VID, TREZOR_USB_VID,
+    hardware_challenge_message, hardware_derivation_path, hardware_minimum_versions_json,
+    has_reported_versions, identify_usb_hardware_wallet, parse_semver,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -10,28 +16,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::shielded_phase3::to_eip55_checksum;
 use crate::wallet_vault::{ShieldedSecret, ShieldedWalletVault, WalletVaultError};
 
-pub const HW_CUSTODY_MODEL: &str = "hardware_derived_software";
-pub const HW_DISCLOSURE_SUMMARY: &str = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing.";
 const CUSTODY_META_FILE_NAME: &str = "custody-meta.json";
-pub const LEDGER_USB_VID: u16 = 0x2C97;
-pub const TREZOR_LEGACY_USB_VID: u16 = 0x534C;
-pub const TREZOR_USB_VID: u16 = 0x1209;
-const MIN_LEDGER_ETH_APP: &str = "1.11.0";
-
-const MIN_FW_VERSIONS: &[(HardwareVendor, &str, &str, &str)] = &[
-    (HardwareVendor::Ledger, "nano_s_plus", "ledgerNanoSPlus", "1.1.0"), (HardwareVendor::Ledger, "nano_x", "ledgerNanoX", "2.2.3"),
-    (HardwareVendor::Ledger, "stax", "ledgerStax", "1.3.0"), (HardwareVendor::Ledger, "flex", "ledgerFlex", "1.1.0"),
-    (HardwareVendor::Trezor, "trezor_one", "trezorOne", "1.12.1"), (HardwareVendor::Trezor, "trezor_model_t", "trezorModelT", "2.6.4"),
-    (HardwareVendor::Trezor, "trezor_safe_3", "trezorSafe3", "2.7.0"), (HardwareVendor::Trezor, "trezor_safe_5", "trezorSafe5", "2.7.0"),
-];
 fn default_true() -> bool { true }
-
-pub fn hardware_minimum_versions_json() -> Value {
-    let mut map = serde_json::Map::with_capacity(MIN_FW_VERSIONS.len() + 1);
-    map.insert("ledgerEthereumApp".into(), MIN_LEDGER_ETH_APP.into());
-    for &(_, _, key, ver) in MIN_FW_VERSIONS { map.insert(key.into(), ver.into()); }
-    Value::Object(map)
-}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum HardwareCustodyError {
@@ -41,35 +27,12 @@ pub enum HardwareCustodyError {
     #[error("Vault error: {0}")] Vault(String),
 }
 impl From<WalletVaultError> for HardwareCustodyError { fn from(err: WalletVaultError) -> Self { Self::Vault(err.to_string()) } }
-
-pub fn hardware_challenge_message(account_index: u32) -> String {
-    format!("Cloak Shielded Wallet Key Derivation v1\nAccount: {account_index}\nChain: RAILGUN 0zk\nOnly sign this message in Cloak to derive your shielded wallet viewing and spending keys.")
-}
-pub fn hardware_derivation_path(account_index: u32) -> String { format!("m/44'/60'/0'/0/{account_index}") }
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let s = raw.trim();
-    let mut p = s.strip_prefix('v').unwrap_or(s).split(['-', '+']).next()?.trim().split('.');
-    let ver = (p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?);
-    p.next().is_none().then_some(ver)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HardwareVendor { Ledger, Trezor }
-impl HardwareVendor {
-    pub fn as_str(self) -> &'static str { match self { Self::Ledger => "ledger", Self::Trezor => "trezor" } }
-    pub fn from_str_strict(raw: &str) -> Option<Self> { match raw.trim().to_ascii_lowercase().as_str() { "ledger" => Some(Self::Ledger), "trezor" => Some(Self::Trezor), _ => None } }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HardwareTransport { UsbHid, Bluetooth, Network, Nfc, Unknown }
-impl HardwareTransport {
-    pub fn as_str(self) -> &'static str { match self { Self::UsbHid => "usb_hid", Self::Bluetooth => "bluetooth", Self::Network => "network", Self::Nfc => "nfc", Self::Unknown => "unknown" } }
-    pub fn parse_loose(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "usb_hid" | "usbhid" | "usb" => Self::UsbHid, "bluetooth" | "ble" | "bt" | "bth" => Self::Bluetooth,
-            "network" | "tcp" | "udp" | "http" | "https" | "ws" | "wifi" | "bridge" => Self::Network, "nfc" => Self::Nfc, _ => Self::Unknown,
+impl From<HardwarePolicyError> for HardwareCustodyError {
+    fn from(err: HardwarePolicyError) -> Self {
+        match err {
+            HardwarePolicyError::TransportBlocked(m) => Self::TransportBlocked(m),
+            HardwarePolicyError::ModelBlocked(m) => Self::ModelBlocked(m),
+            HardwarePolicyError::VersionBlocked(m) => Self::VersionBlocked(m),
         }
     }
 }
@@ -142,49 +105,8 @@ pub struct RawHidDescriptor {
 }
 pub trait HidDeviceEnumerator: Send + Sync { fn enumerate(&self) -> Vec<RawHidDescriptor>; }
 
-pub fn identify_usb_hardware_wallet(vid: u16, pid: u16, name: Option<&str>) -> Option<(HardwareVendor, &'static str, Option<&'static str>)> {
-    match vid {
-        LEDGER_USB_VID => match pid {
-            0x0001 | 0x1000..=0x101F => Some((HardwareVendor::Ledger, "nano_s", Some("Ledger Nano S is end-of-life and blocked fail-closed for Shielded Wallet key derivation. Use Nano S Plus, Nano X (USB-only), Stax, or Flex."))),
-            0x0004 | 0x4000..=0x401F => Some((HardwareVendor::Ledger, "nano_x", None)),
-            0x0005 | 0x5000..=0x501F => Some((HardwareVendor::Ledger, "nano_s_plus", None)),
-            0x0006 | 0x6000..=0x601F => Some((HardwareVendor::Ledger, "stax", None)),
-            0x0007 | 0x7000..=0x701F => Some((HardwareVendor::Ledger, "flex", None)),
-            _ => None,
-        },
-        TREZOR_LEGACY_USB_VID if pid == 0x0001 => Some((HardwareVendor::Trezor, "trezor_one", None)),
-        TREZOR_USB_VID if pid == 0x53C0 => Some((HardwareVendor::Trezor, "trezor_bootloader", Some("Trezor is connected in bootloader mode. Reconnect in normal firmware mode."))),
-        TREZOR_USB_VID if pid == 0x53C1 => {
-            let n = name.unwrap_or("").to_ascii_lowercase();
-            Some((HardwareVendor::Trezor, if n.contains("safe 5") { "trezor_safe_5" } else if n.contains("safe 3") { "trezor_safe_3" } else { "trezor_model_t" }, None))
-        }
-        _ => None,
-    }
-}
-
-fn check_min_ver(raw: Option<&str>, min: &str, missing: String, bad_prefix: &str, old_prefix: &str) -> Result<(), HardwareCustodyError> {
-    let t = raw.map(str::trim).filter(|s| !s.is_empty()).ok_or(HardwareCustodyError::VersionBlocked(missing))?;
-    let parsed = parse_semver(t).ok_or_else(|| HardwareCustodyError::VersionBlocked(format!("{bad_prefix} '{t}'. Update to >= {min}.")))?;
-    if parsed < parse_semver(min).expect("const semver") { return Err(HardwareCustodyError::VersionBlocked(format!("{old_prefix} {t}. Minimum allowed version is {min}; update over USB and retry."))); }
-    Ok(())
-}
-
 pub fn evaluate_hardware_policy(vendor: HardwareVendor, model: &str, transport: HardwareTransport, fw: Option<&str>, app: Option<&str>) -> Result<(), HardwareCustodyError> {
-    if transport != HardwareTransport::UsbHid {
-        return Err(HardwareCustodyError::TransportBlocked(format!("Refused {} transport: Shielded Wallet hardware custody is USB-only (`usb_hid`). Bluetooth/BLE, wireless, NFC, and network bridges are disabled fail-closed. Connect your device directly with a USB cable.", transport.as_str())));
-    }
-    let m = model.trim().to_ascii_lowercase();
-    if m == "nano_s" { return Err(HardwareCustodyError::ModelBlocked("Ledger Nano S is end-of-life and blocked fail-closed. Upgrade to Nano S Plus, Nano X (USB-only), Stax, or Flex.".into())); }
-    let min_fw = MIN_FW_VERSIONS.iter().find(|&&(v, mn, _, _)| v == vendor && mn == m).map(|r| r.3).ok_or_else(|| HardwareCustodyError::ModelBlocked(format!("Unsupported or unrecognized {} hardware model '{model}'.", vendor.as_str())))?;
-    let label = format!("{} ({m})", vendor.as_str());
-    check_min_ver(fw, min_fw, format!("Device firmware version could not be read. Update {label} to firmware >= {min_fw} before deriving a wallet."), &format!("Unrecognized firmware version for {label}:"), &format!("Blocked outdated {label} firmware"))?;
-    if vendor == HardwareVendor::Ledger { check_min_ver(app, MIN_LEDGER_ETH_APP, format!("Open the Ethereum app (v{MIN_LEDGER_ETH_APP} or newer) on your Ledger over USB before deriving a Shielded Wallet."), "Unrecognized Ledger Ethereum app version:", "Blocked unsafe Ledger Ethereum app")?; }
-    Ok(())
-}
-
-pub fn has_reported_versions(vendor: HardwareVendor, fw: Option<&str>, app: Option<&str>) -> bool {
-    let ok = |o: Option<&str>| o.map(str::trim).is_some_and(|s| parse_semver(s).is_some());
-    ok(fw) && (vendor != HardwareVendor::Ledger || ok(app))
+    cloak_core::hardware_policy::evaluate_hardware_policy(vendor, model, transport, fw, app).map_err(Into::into)
 }
 pub fn policy_block_reason(vendor: HardwareVendor, model: &str, transport: HardwareTransport, fw: Option<&str>, app: Option<&str>) -> Option<String> {
     evaluate_hardware_policy(vendor, model, transport, fw, app).err().map(|e| e.to_string())

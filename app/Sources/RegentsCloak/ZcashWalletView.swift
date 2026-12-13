@@ -388,8 +388,13 @@ private struct ZcashCreateSheet: View {
 }
 
 private struct ZcashRestoreSheet: View {
-    @Bindable var wallet: ZcashWallet; @Environment(\.dismiss) private var dismiss
-    @State private var phrase = ""; @State private var birthday = ""; @State private var passphrase = ""; @State private var showPhrase = false; @State private var busy = false; @State private var error: String?
+    @Bindable var wallet: ZcashWallet
+    @Environment(\.dismiss) private var dismiss
+    @State private var phrase = ""
+    @State private var birthday = ""
+    @State private var showPhrase = false
+    @State private var busy = false
+    @State private var error: String?
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     init(wallet: ZcashWallet, previewPhrase: String = "", previewBirthday: String = "", previewError: String? = nil) { self.wallet = wallet; _phrase = State(initialValue: previewPhrase); _birthday = State(initialValue: previewBirthday); _error = State(initialValue: previewError) }
     #endif
@@ -399,7 +404,7 @@ private struct ZcashRestoreSheet: View {
     var body: some View {
         let packState = Launch.supervisor.runtimePacks.state(for: .zcash), needsPack = !wallet.hasLocalHelperBinary
         let busyNow = busy || wallet.busy || packState.isBusy
-        let hasInput = !phrase.isEmpty || !birthday.isEmpty || !passphrase.isEmpty
+        let hasInput = !phrase.isEmpty || !birthday.isEmpty
         ActionSheetChrome(
             title: "Restore 24-Word Zcash Wallet",
             subtitle: needsPack ? "Install the verified Zcash runtime pack first before restoring your 24-word seed." : "12-word EVM Private Funds Wallet phrases are never valid for Zcash.",
@@ -435,10 +440,8 @@ private struct ZcashRestoreSheet: View {
                             TextField("Birthday height", text: $birthday, prompt: Text("e.g. 2800000")).labelsHidden().accessibilityLabel("Zcash wallet birthday height").monospacedDigit().textFieldStyle(.roundedBorder)
                             if case .invalid(let msg) = birthdayCheck { Text(msg).font(.caption2).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("BIP-39 passphrase (unsupported in Beta v1 — leave blank)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            SecureField("BIP-39 passphrase", text: $passphrase, prompt: Text("Leave blank")).labelsHidden().accessibilityLabel("BIP-39 passphrase").textFieldStyle(.roundedBorder)
-                        }
+                        Text("BIP-39 25th-word passphrases are not supported in Zcash Beta v1 (standard 24-word seeds only).")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let error { ShieldedWalletProblemText(message: error) }
                     }
                 }.padding(20)
@@ -447,11 +450,32 @@ private struct ZcashRestoreSheet: View {
             Spacer()
             Button(needsPack ? "Close" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction).fixedSize().disabled(busyNow)
             if !needsPack {
-                Button(busy ? "Restoring…" : "Restore Wallet") { guard case .valid(let b) = birthdayCheck else { return }; busy = true; error = nil; Task { defer { busy = false }; do { try await wallet.restoreWallet(mnemonic24: phrase, birthdayHeight: b, passphrase: passphrase.isEmpty ? nil : passphrase); phrase = ""; birthday = ""; passphrase = ""; dismiss() } catch { self.error = error.localizedDescription } } }.buttonStyle(.cloakProminent).fixedSize().disabled(wordCount != 24 || busyNow || birthdayInvalid)
+                Button(busy ? "Restoring…" : "Restore Wallet") {
+                    guard case .valid(let b) = birthdayCheck else { return }
+                    busy = true
+                    error = nil
+                    Task {
+                        defer { busy = false }
+                        do {
+                            try await wallet.restoreWallet(mnemonic24: phrase, birthdayHeight: b, passphrase: nil)
+                            phrase = ""
+                            birthday = ""
+                            dismiss()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.cloakProminent)
+                .fixedSize()
+                .disabled(wordCount != 24 || busyNow || birthdayInvalid)
             }
         }
         .modalEditingGuard(busyNow || hasInput)
-        .onDisappear { phrase = ""; birthday = ""; passphrase = "" }
+        .onDisappear {
+            phrase = ""
+            birthday = ""
+        }
     }
 }
 
@@ -547,7 +571,7 @@ private struct ZcashSendSheet: View {
                 }.frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .modalEditingGuard(busy || wallet.proving || prepared != nil)
+        .modalEditingGuard(busy || wallet.proving || prepared != nil || !recipient.isEmpty || !amount.isEmpty || !memo.isEmpty)
         .onDisappear { if !didSend && (prepared != nil || wallet.proving) { wallet.cancelPreparedOrProving() } }
     }
 }

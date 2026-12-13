@@ -19,6 +19,8 @@ pub struct Header {
 #[serde(rename_all = "camelCase")]
 pub enum Op {
     Phrase,
+    #[serde(alias = "export_viewing_key")]
+    ExportViewingKey,
     Open,
     Sync,
     #[serde(alias = "prewarmArtifacts", alias = "prewarm_artifacts")]
@@ -857,11 +859,24 @@ pub struct PrivacyAuditReport {
     pub bn254_advisory: Option<crate::typed_intents::Bn254AdvisoryReply>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedViewingKey {
+    pub viewing_key: String,
+}
+
+impl Drop for ExportedViewingKey {
+    fn drop(&mut self) {
+        self.viewing_key.zeroize();
+    }
+}
+
 /// The value of an `ok` line.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Reply {
     Phrase(NewPhrase),
+    ViewingKey(ExportedViewingKey),
     Opened(Opened),
     Snapshot(Snapshot),
     Artifacts(ArtifactStatus),
