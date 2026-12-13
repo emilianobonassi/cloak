@@ -176,7 +176,7 @@ struct SurplusFundsSections: View {
             if !surplus.hasPermit2Gas, surplus.baseEthBalanceWei != nil { Label("Add ~$0.01 of ETH on Base to this address to pay one-time Permit2 approval gas (gasless `exact` works now without ETH).", systemImage: "fuelpump").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             if let tx = surplus.permit2ApprovalTx {
                 HStack(spacing: 6) {
-                    Label("Permit2 approval confirmed (\(shortAddress(tx))).", systemImage: "checkmark.circle.fill")
+                    Label("Permit2 approval confirmed (\(cloakShortMiddle(tx, head: 6, tail: 4))).", systemImage: "checkmark.circle.fill")
                         .font(.caption2).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true).help(tx)
                     CopyButton("Copy Permit2 approval transaction hash", side: 20, text: tx)
                 }
@@ -222,6 +222,4 @@ struct SurplusFundsSections: View {
         if let keyError { Label(keyError, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
         if let stop = surplus.keyAccountStop { Label(stop.message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
     }
-
-    private func shortAddress(_ a: String) -> String { a.count > 12 ? "\(a.prefix(6))…\(a.suffix(4))" : a }
 }

@@ -218,8 +218,16 @@ export function PrivateCloudView({
     setCompatTest(null);
     try {
       const raw = await cloakIpc.listProviderModels(route), ms = Math.max(1, Math.trunc(performance.now() - started)), list = (raw as { data?: unknown } | null)?.data;
-      const text = `Connected · ${ms} ms${Array.isArray(list) ? ` · ${plural(list.length, "model", "models")}` : ""}`;
-      if (compatTestSeqRef.current === seq) { setCompatTest({ ok: true, text }); onAnnounce(text); }
+      const models = Array.isArray(list) ? list : [];
+      const firstId = typeof (models[0] as { id?: unknown } | undefined)?.id === "string" ? (models[0] as { id: string }).id : null;
+      const preview = firstId ? ` · e.g. ${firstId}` : "";
+      const e2eeBlocked = route === "chutes" && Boolean(state.chutesE2eeEnabled);
+      const ok = !e2eeBlocked && models.length > 0;
+      const text = e2eeBlocked
+        ? `E2EE required (chat blocked 501) · HTTPS catalog only (${ms} ms · ${plural(models.length, "model", "models")})`
+        : models.length === 0 ? `Catalog reachable · ${ms} ms · 0 models returned`
+        : `Catalog reachable · ${ms} ms · ${plural(models.length, "model", "models")}${preview}`;
+      if (compatTestSeqRef.current === seq) { setCompatTest({ ok, text }); onAnnounce(text); }
     } catch (err) { if (compatTestSeqRef.current === seq) setCompatTest({ ok: false, text: errText(err) }); }
   });
   const enableAllZdr = () => void cloakIpc.updateSettings({ openrouterRequireZdr: true, engyRequireZdr: true, surplusRequireZdr: true }).then((next) => { onStateUpdated(next); onAnnounce("ZDR required for OpenRouter, Engy, and Surplus"); }, (err) => onAnnounce(errText(err)));
@@ -321,15 +329,14 @@ export function PrivateCloudView({
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">{filteredGalleryProviders.map((tab) => {
                         const r = providerRowsByTab[tab], siteUrl = CLOUD_PROVIDER_URLS[tab], dm = displayModeFor(tab), tags = dm?.enforcedTags ?? ["standard" as CloudPrivacyTag];
                         return (
-                          <div key={tab} onClick={() => setSelectedTab(tab)} className="group flex flex-col justify-between gap-2 rounded-[11px] border border-hairline bg-subtle/60 p-3 min-h-[138px] cursor-pointer transition-colors hover:border-[var(--accent)] hover:bg-hover/70">
+                          <div key={tab} onClick={() => setSelectedTab(tab)} className="group flex flex-col justify-between gap-2 rounded-[11px] border border-hairline bg-subtle/60 p-3 min-h-[138px] cursor-pointer transition-colors hover:border-[var(--accent)] hover:bg-hover/70 focus-within:border-[var(--accent)]">
                             <div className="flex items-start justify-between gap-2"><span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-hairline bg-card text-ink"><CloudProviderLogo id={tab} /></span>
                               <div className="flex items-center gap-1 pt-1">{tags.map((t) => { const m = PRIVACY_TAG_FALLBACK[t]; return <span key={t} title={`${m.label}${dm ? ` (${dm.label})` : ""}: ${m.tooltip}`} aria-label={m.label} className="h-[5px] w-3 rounded-full" style={{ backgroundColor: m.darkHex, opacity: selectedTags.length > 0 && !selectedTags.includes(t) ? 0.25 : 0.95 }} />; })}</div>
                             </div>
                             <div className="min-w-0 space-y-0.5"><p className="text-[13px] font-semibold truncate">{r.title}</p>
-                              <p className="text-[11px] text-sec line-clamp-2 group-hover:hidden">{selectedTags.length > 0 && dm && modesFor(tab).filter((x) => x.runnable).length > 1 ? `Via ${dm.label}` : r.rail}</p>
-                              <div className="hidden group-hover:block pt-0.5"><button type="button" onClick={(e) => { e.stopPropagation(); setSelectedTab(tab); }} className="cloak-btn-primary text-[11px] py-0.5 px-2">Configure…</button></div>
+                              <p className="text-[11px] text-sec line-clamp-2">{selectedTags.length > 0 && dm && modesFor(tab).filter((x) => x.runnable).length > 1 ? `Via ${dm.label}` : r.rail}</p>
                             </div>
-                            <div className="flex items-center justify-end gap-1.5 pt-1">{r.status}<button type="button" onClick={(e) => { e.stopPropagation(); setPendingExternalUrl(siteUrl); }} aria-label={`Open ${r.title} website`} title={`Open ${siteUrl} in default browser…`} className="inline-flex h-6 w-6 items-center justify-center rounded-[6px] border border-hairline bg-card text-sec hover:border-[var(--accent)] hover:text-ink cursor-pointer"><ArrowUpRight aria-hidden="true" className="h-3 w-3" /></button></div>
+                            <div className="flex items-center justify-between gap-1.5 pt-1"><button type="button" onClick={(e) => { e.stopPropagation(); setSelectedTab(tab); }} className="cloak-btn-secondary text-[11px] py-0.5 px-2">Configure…</button><div className="flex items-center gap-1.5">{r.status}<button type="button" onClick={(e) => { e.stopPropagation(); setPendingExternalUrl(siteUrl); }} aria-label={`Open ${r.title} website`} title={`Open ${siteUrl} in default browser…`} className="inline-flex h-6 w-6 items-center justify-center rounded-[6px] border border-hairline bg-card text-sec hover:border-[var(--accent)] hover:text-ink cursor-pointer"><ArrowUpRight aria-hidden="true" className="h-3 w-3" /></button></div></div>
                           </div>);
                       })}</div>
                     )}
@@ -508,13 +515,14 @@ export function PrivateCloudView({
                       <ToggleRow bordered title="Request TOPLOC proof (unverified)" description="Requests TOPLOC receipt metadata; verifying TOPLOC requires rerunning the model on suitable hardware." checked={state.engyRequestToploc ?? false} onChange={(v) => void cloakIpc.updateSettings({ engyRequestToploc: v }).then(onStateUpdated)} />
                       <InlineSaveRow value={engyRegionsDraft} onChange={setEngyRegionsDraft} placeholder="Allowed regions (comma-separated, e.g. eu-west, us-east)" btn="Save Regions" onSave={() => void cloakIpc.updateSettings({ engyAllowedRegions: engyRegionsDraft.split(",").map((s) => s.trim()).filter(Boolean) }).then(onStateUpdated)} />
                     </>}
-                    {activeTab !== "prime_inference" && activeTab !== "openrouter" && activeTab !== "engy" && <p className="text-[12px] text-sec">Origin-pinned direct HTTPS transport (`redirect::Policy::none()`). Interrupted streams mark usage CostPending/unresolved.</p>}
+                    {activeTab === "chutes" && <ToggleRow title="Require Attested ML-KEM-768 E2EE (fail-closed)" description={state.platform === "windows" ? "Chutes Attested E2EE is unavailable on Windows. Standard HTTPS only." : "Live E2EE session negotiation is not yet wired; turning this on blocks Standard HTTPS fallback with HTTP 501."} disabled={state.platform === "windows"} checked={Boolean(state.chutesE2eeEnabled)} onChange={(chutesE2eeEnabled) => void cloakIpc.updateSettings({ chutesE2eeEnabled }).then(onStateUpdated)} />}
+                    {activeTab !== "prime_inference" && activeTab !== "openrouter" && activeTab !== "engy" && activeTab !== "chutes" && <p className="text-[12px] text-sec">Origin-pinned direct HTTPS transport (`redirect::Policy::none()`). Interrupted streams mark usage CostPending/unresolved.</p>}
                   </div>
                 }>
                 {def && <PrivacyFactMatrix def={def} disclaimer={disclaimer} modes={modesFor(activeTab)} />}
                 {profile === "privateCloud" && activeTab === "prime_inference" && state.primeTor && <InlineTorBanner message="Tor routing is enabled for Prime, but Tor is currently stopped." running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
                 <ProviderApiKeyForm key={activeTab} id={`${activeTab}-api-key`} label={`${def?.displayName ?? activeTab} API key`} hasKey={hasKey} onSave={(k) => saveCompatKey(activeTab, k)} onClear={() => saveCompatKey(activeTab, null)}
-                  extra={hasKey ? <button type="button" disabled={compatSaving || compatTestAct.busy} title="Check live API key, transport policy, and model catalog." className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void compatTestAct.run(activeTab)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${compatTestAct.busy ? "animate-spin" : ""}`} />{compatTestAct.busy ? "Testing…" : "Test"}</button> : undefined} />
+                  extra={hasKey ? <button type="button" disabled={compatSaving || compatTestAct.busy || profile !== "privateCloud" || (activeTab === "prime_inference" && Boolean(state.primeTor) && !torRunning)} title={profile !== "privateCloud" ? "Switch Connections to All modes to test this provider." : activeTab === "prime_inference" && state.primeTor && !torRunning ? "Start Tor or disable Prime Tor routing first." : "Check live API key, transport policy, and model catalog."} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void compatTestAct.run(activeTab)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${compatTestAct.busy ? "animate-spin" : ""}`} />{compatTestAct.busy ? "Testing…" : "Test"}</button> : undefined} />
                 {compatTest && <p role={compatTest.ok ? undefined : "alert"} className={`flex items-start gap-1.5 text-[12px] [overflow-wrap:anywhere] ${compatTest.ok ? "text-ok" : "text-warn"}`}>{compatTest.ok ? <CheckCircle2 aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" /> : <AlertCircle aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" />}<span>{compatTest.text}</span></p>}
                 {compatNote && <p className="text-[12px] text-sec break-all">{compatNote}</p>}
               </ProviderCard>

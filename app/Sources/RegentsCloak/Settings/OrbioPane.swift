@@ -298,30 +298,18 @@ struct OrbioReceiptSheet: View {
     @State private var checksLimit = 20
 
     private func detailRow(_ title: String, value: String, monospaced: Bool = false, lineLimit: Int = 2, selectable: Bool = false) -> some View {
-        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shown = clean.isEmpty ? "—" : clean
-        let valueText = Text(shown)
-            .font(monospaced ? .callout.monospaced() : .callout)
-            .lineLimit(lineLimit)
-            .truncationMode(.middle)
-            .help(shown)
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines), shown = clean.isEmpty ? "—" : clean
+        let valueText = Text(shown).font(monospaced ? .callout.monospaced() : .callout).lineLimit(lineLimit).truncationMode(.middle).help(shown)
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(title).font(.callout).foregroundStyle(.secondary).fixedSize()
-                Spacer(minLength: 8)
-                if selectable {
-                    valueText.textSelection(.enabled).multilineTextAlignment(.trailing).frame(minWidth: 120, alignment: .trailing)
-                } else {
-                    valueText.multilineTextAlignment(.trailing).frame(minWidth: 120, alignment: .trailing)
-                }
+                Text(title).font(.callout).foregroundStyle(.secondary).fixedSize(); Spacer(minLength: 8)
+                if selectable { valueText.textSelection(.enabled).multilineTextAlignment(.trailing).frame(minWidth: 120, alignment: .trailing) }
+                else { valueText.multilineTextAlignment(.trailing).frame(minWidth: 120, alignment: .trailing) }
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if selectable {
-                    valueText.textSelection(.enabled).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    valueText.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                }
+                if selectable { valueText.textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                else { valueText.fixedSize(horizontal: false, vertical: true) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }

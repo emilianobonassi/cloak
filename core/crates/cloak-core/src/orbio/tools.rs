@@ -6,24 +6,21 @@
 //! - `SpendLedger` budget admission before paid invocation
 //! - Strictly outside the confidential enclave envelope (plain inputs are sent to the target tool).
 
-use std::collections::BTreeMap;
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    ORBIO_API_V1_BASE, ORBIO_SCOPE_SOCIAL, ORBIO_SCOPE_TOOLS, OrbioError, OrbioSpendSink,
-    OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec, ReservationDropGuard,
-    broker::{OrbioNetworkBroker, WorkerHttpRequest},
-    extract_upstream_error, format_micro_usd_credit, oauth::OrbioOAuthManager,
-    parse_credit_to_micro_usd, parse_json_items, parse_object_args_and_max_cost,
-    settle_tool_cost, validate_tool_name, worker_get_bytes,
+    ORBIO_SCOPE_SOCIAL, ORBIO_SCOPE_TOOLS, OrbioError, OrbioSpendSink, OrbioToolCallRequest,
+    OrbioToolCallResult, OrbioToolSpec, ReservationDropGuard, authorize_orbio_spend,
+    broker::OrbioNetworkBroker, extract_upstream_error, format_micro_usd_credit,
+    oauth::OrbioOAuthManager, parse_credit_to_micro_usd, parse_json_items,
+    parse_object_args_and_max_cost, post_orbio_tool_json, settle_tool_cost, validate_tool_name,
+    worker_get_bytes,
 };
 use crate::{
     security_profile::SecurityProfile,
-    spend_guard::{SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote},
+    spend_guard::{SpendLedger, SpendPolicy},
 };
 
 fn is_publish_tool(name: &str) -> bool {
@@ -167,26 +164,16 @@ pub async fn call_tool_with_sink(
         (None, None) => 50_000,
     };
 
-    let quote = SpendQuote {
-        idempotency_key: idem.clone(),
-        app_id: None,
-        service: format!("orbio.tool.{tool_name}"),
-        provider: "orbio_gateway".into(),
-        recipient: None,
-        network: None,
-        expected_chain_id: None,
-        asset: "Orbio USD".into(),
+    let reservation_id = authorize_orbio_spend(
+        spend_sink,
+        spend_policy,
+        &idem,
+        format!("orbio.tool.{tool_name}"),
         max_micro_usd,
-        leaves_this_device: format!("Plaintext tool arguments sent to Orbio tool '{tool_name}' (outside enclave)."),
-        funding_kind: SpendFundingKind::AccountCredit,
-    };
-    let reservation_id = match spend_sink.authorize(&quote, spend_policy, now) {
-        SpendDecision::Approved { reservation_id } => reservation_id,
-        SpendDecision::IdempotentReplay { .. } => {
-            return Err(OrbioError::BudgetRejected("Duplicate tool idempotency key already settled.".into()));
-        }
-        SpendDecision::Rejected(rej) => return Err(OrbioError::BudgetRejected(rej.to_string())),
-    };
+        format!("Plaintext tool arguments sent to Orbio tool '{tool_name}' (outside enclave)."),
+        "Duplicate tool idempotency key already settled.",
+        now,
+    )?;
 
     let mut res_guard = ReservationDropGuard {
         journal: None,
@@ -198,27 +185,17 @@ pub async fn call_tool_with_sink(
 
     let token = oauth.access_token(profile, req.via_tor, now).await?;
 
-    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
     // Unconditionally stamp the SpendLedger-authorized ceiling so body `max_cost` can never exceed it.
     if let Some(obj) = body_val.as_object_mut() {
         obj.insert("max_cost".into(), Value::String(format_micro_usd_credit(max_micro_usd)));
     }
     let payload = serde_json::to_vec(&body_val).map_err(|e| OrbioError::BrokerBlocked(e.to_string()))?;
-    let mut headers = BTreeMap::new();
-    headers.insert("content-type".into(), "application/json".into());
-    headers.insert("idempotency-key".into(), idem);
-
-    let http_req = WorkerHttpRequest {
-        method: "POST".into(),
-        url: format!("{base}/tools/{tool_name}"),
-        headers,
-        body_base64: Some(BASE64.encode(&payload)),
-    };
 
     res_guard.dispatched = true;
-    let resp = match broker
-        .execute_worker_request(profile, &http_req, Some(token.as_str()), req.via_tor)
-        .await
+    let (status, parsed) = match post_orbio_tool_json(
+        profile, broker, api_v1_base, &format!("/tools/{tool_name}"), &payload, &idem, token.as_str(), req.via_tor,
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => {
@@ -227,16 +204,14 @@ pub async fn call_tool_with_sink(
             return Err(e);
         }
     };
-    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
     res_guard.armed = false;
-    if !(200..300).contains(&resp.status) {
-        if resp.status < 500 {
+    if !(200..300).contains(&status) {
+        if status < 500 {
             spend_sink.release(reservation_id, true);
         } else {
             spend_sink.mark_ambiguous(reservation_id, None);
         }
-        return Err(extract_upstream_error(resp.status, &parsed, "tool_error", "Orbio tool call failed"));
+        return Err(extract_upstream_error(status, &parsed, "tool_error", "Orbio tool call failed"));
     }
 
     let cost_status = settle_tool_cost(spend_sink, reservation_id, &parsed, req.max_cost_micro_usd);

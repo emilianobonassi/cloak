@@ -255,7 +255,7 @@ struct PrivateCloudPane: View {
             }
         }
         Section { PrivacyFactMatrixView(providerID: providerID, context: ctx) }
-        Section { CompatKeyRow(providerID: providerID, keychain: keychain, providerLabel: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference) } footer: { Text(note) }
+        Section { CompatKeyRow(providerID: providerID, keychain: keychain, providerLabel: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled) } footer: { Text(note) }
         compatRoutingSection(providerID: providerID)
     }
 
@@ -288,7 +288,7 @@ struct PrivateCloudPane: View {
 private struct CompatExternalURL: Identifiable { let url: URL; var id: String { url.absoluteString } }
 
 private struct CompatKeyRow: View {
-    let providerID: String; let keychain: ProviderKeychain; let providerLabel: String; let allowNetwork: Bool
+    let providerID: String; let keychain: ProviderKeychain; let providerLabel: String; let allowNetwork: Bool; var chutesE2EE: Bool = false
     @State private var hasKey = false; @State private var draft = ""; @State private var busy = false; @State private var testing = false
     @State private var errorMessage: String?; @State private var testStatus: (ok: Bool, text: String)?
     @FocusState private var keyFocused: Bool
@@ -316,9 +316,17 @@ private struct CompatKeyRow: View {
                 let data = try await AppDelegate.compatDoorHTTP(route: route, suffix: "/models", method: "GET", body: nil)
                 let ms = Int((started.duration(to: .now).components.seconds * 1000) + (started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000))
                 let root = try? JSONSerialization.jsonObject(with: data)
-                let count = ((root as? [String: Any])?["data"] as? [Any])?.count ?? (root as? [Any])?.count
-                let detail = count.map { " · \($0) models" } ?? ""
-                testStatus = (true, "Connected · \(max(1, ms)) ms\(detail)")
+                let list = ((root as? [String: Any])?["data"] as? [Any]) ?? (root as? [Any])
+                let count = list?.count ?? 0
+                let firstModel = (list?.first as? [String: Any])?["id"] as? String
+                let preview = firstModel.map { " · e.g. \($0)" } ?? ""
+                if chutesE2EE {
+                    testStatus = (false, "E2EE required (chat blocked 501) · HTTPS catalog only (\(max(1, ms)) ms · \(count) models)")
+                } else if count == 0 {
+                    testStatus = (false, "Catalog reachable · \(max(1, ms)) ms · 0 models returned")
+                } else {
+                    testStatus = (true, "Catalog reachable · \(max(1, ms)) ms · \(count) \(count == 1 ? "model" : "models")\(preview)")
+                }
             } catch {
                 testStatus = (false, error.localizedDescription)
             }

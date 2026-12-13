@@ -193,9 +193,7 @@ pub fn classify_url(
 
 #[derive(Clone)]
 pub struct OrbioNetworkBroker {
-    tor_socks_proxy: Arc<Mutex<Option<String>>>,
-    #[cfg(unix)]
-    unix_tor_bridge: Arc<Mutex<Option<(String, crate::taskmarket_tempo::UnixTorBridge)>>>,
+    tor: Arc<crate::taskmarket_tempo::TorSocksResolver>,
     test_api_origin: Option<String>,
     test_collateral_origin: Option<String>,
     trace: Arc<Mutex<Vec<OrbioBrokerTraceEntry>>>,
@@ -204,9 +202,7 @@ pub struct OrbioNetworkBroker {
 impl OrbioNetworkBroker {
     pub fn new(tor_socks_proxy: Option<String>) -> Self {
         Self {
-            tor_socks_proxy: Arc::new(Mutex::new(tor_socks_proxy.filter(|s| !s.trim().is_empty()))),
-            #[cfg(unix)]
-            unix_tor_bridge: Arc::new(Mutex::new(None)),
+            tor: Arc::new(crate::taskmarket_tempo::TorSocksResolver::new(tor_socks_proxy)),
             test_api_origin: None,
             test_collateral_origin: None,
             trace: Arc::new(Mutex::new(Vec::new())),
@@ -216,9 +212,7 @@ impl OrbioNetworkBroker {
     #[cfg(test)]
     pub fn with_test_origins(api_origin: Option<String>, collateral_origin: Option<String>) -> Self {
         Self {
-            tor_socks_proxy: Arc::new(Mutex::new(None)),
-            #[cfg(unix)]
-            unix_tor_bridge: Arc::new(Mutex::new(None)),
+            tor: Arc::new(crate::taskmarket_tempo::TorSocksResolver::new(None)),
             test_api_origin: api_origin,
             test_collateral_origin: collateral_origin,
             trace: Arc::new(Mutex::new(Vec::new())),
@@ -226,28 +220,11 @@ impl OrbioNetworkBroker {
     }
 
     pub fn set_tor_socks_proxy(&self, tor_socks_proxy: Option<String>) {
-        let next = tor_socks_proxy.filter(|s| !s.trim().is_empty());
-        #[cfg_attr(not(unix), allow(unused_variables))]
-        let changed = if let Ok(mut g) = self.tor_socks_proxy.lock() {
-            let c = *g != next;
-            *g = next;
-            c
-        } else {
-            false
-        };
-        #[cfg(unix)]
-        if changed && let Ok(mut b) = self.unix_tor_bridge.lock() {
-            *b = None;
-        }
+        self.tor.set(tor_socks_proxy);
     }
 
-    pub fn tor_socks_proxy(&self) -> Option<String> {
-        self.tor_socks_proxy.lock().ok().and_then(|g| g.clone())
-    }
-
-    pub fn tor_qualified(&self) -> bool {
-        self.tor_socks_proxy().is_some()
-    }
+    pub fn tor_socks_proxy(&self) -> Option<String> { self.tor.raw() }
+    pub fn tor_qualified(&self) -> bool { self.tor.is_configured() }
 
     pub fn trace(&self) -> Vec<OrbioBrokerTraceEntry> {
         self.trace.lock().map(|g| g.clone()).unwrap_or_default()
@@ -278,41 +255,9 @@ impl OrbioNetworkBroker {
     }
 
     fn resolve_tor_proxy_url(&self) -> Result<String, OrbioError> {
-        let Some(raw) = self.tor_socks_proxy() else {
-            return Err(OrbioError::TorNotQualified(
-                "Tor routing was requested, but Cloak's managed Tor proxy is not running.".into(),
-            ));
-        };
-        let trimmed = raw.trim();
-        #[cfg(unix)]
-        {
-            let unix_path = trimmed
-                .strip_prefix("unix://")
-                .or_else(|| trimmed.strip_prefix("socks5h://").filter(|rest| rest.starts_with('/')))
-                .or_else(|| trimmed.strip_prefix("socks5://").filter(|rest| rest.starts_with('/')))
-                .or_else(|| trimmed.starts_with('/').then_some(trimmed));
-            if let Some(sock_path) = unix_path {
-                let mut g = self
-                    .unix_tor_bridge
-                    .lock()
-                    .map_err(|_| OrbioError::TorNotQualified("Tor bridge lock poisoned".into()))?;
-                if let Some((cached, bridge)) = g.as_ref()
-                    && cached == sock_path
-                {
-                    return Ok(format!("socks5h://127.0.0.1:{}", bridge.loopback_port()));
-                }
-                let bridge = crate::taskmarket_tempo::UnixTorBridge::start(sock_path.to_string())
-                    .map_err(|e| OrbioError::TorNotQualified(format!("Tor Unix socket bridge failed: {e}")))?;
-                let port = bridge.loopback_port();
-                *g = Some((sock_path.to_string(), bridge));
-                return Ok(format!("socks5h://127.0.0.1:{port}"));
-            }
-        }
-        if trimmed.contains("://") {
-            Ok(trimmed.to_string())
-        } else {
-            Ok(format!("socks5h://{trimmed}"))
-        }
+        self.tor
+            .resolve_proxy_url("Tor routing was requested, but Cloak's managed Tor proxy is not running.")
+            .map_err(OrbioError::TorNotQualified)
     }
 
     pub fn build_http_client(&self, via_tor: bool) -> Result<Client, OrbioError> {

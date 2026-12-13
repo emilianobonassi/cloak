@@ -7,7 +7,7 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -148,9 +148,7 @@ impl OpenGradientSpendSink for Mutex<SpendLedger> {
 pub struct OpenGradientService {
     data_dir: PathBuf,
     secret_store: SecretStore,
-    tor_socks_proxy: Mutex<Option<String>>,
-    #[cfg(unix)]
-    unix_tor_bridge: Mutex<Option<(String, crate::taskmarket_tempo::UnixTorBridge)>>,
+    tor: crate::taskmarket_tempo::TorSocksResolver,
     settings: Mutex<OpenGradientSettings>,
     tee_cache: Mutex<TeeCache>,
     journal: Mutex<OperationJournal>,
@@ -177,9 +175,7 @@ impl OpenGradientService {
         Self {
             secret_store: SecretStore::new(data_dir.clone()),
             data_dir,
-            tor_socks_proxy: Mutex::new(tor_socks_proxy.filter(|s| !s.trim().is_empty())),
-            #[cfg(unix)]
-            unix_tor_bridge: Mutex::new(None),
+            tor: crate::taskmarket_tempo::TorSocksResolver::new(tor_socks_proxy),
             settings: Mutex::new(settings),
             tee_cache: Mutex::new(TeeCache::default()),
             journal: Mutex::new(journal),
@@ -190,57 +186,36 @@ impl OpenGradientService {
         }
     }
 
-    pub fn set_tor_socks_proxy(&self, tor_socks_proxy: Option<String>) {
-        let next = tor_socks_proxy.filter(|s| !s.trim().is_empty());
-        #[cfg_attr(not(unix), allow(unused_variables))]
-        let changed = if let Ok(mut g) = self.tor_socks_proxy.lock() {
-            let c = *g != next;
-            *g = next;
-            c
-        } else {
-            false
-        };
-        #[cfg(unix)]
-        if changed && let Ok(mut b) = self.unix_tor_bridge.lock() {
-            *b = None;
-        }
-    }
-
-    fn tor_socks_proxy_raw(&self) -> Option<String> {
-        self.tor_socks_proxy.lock().ok().and_then(|g| g.clone())
-    }
+    pub fn set_tor_socks_proxy(&self, tor_socks_proxy: Option<String>) { self.tor.set(tor_socks_proxy); }
 
     fn resolve_tor_proxy_url(&self) -> Result<String, OpenGradientError> {
-        let Some(raw) = self.tor_socks_proxy_raw() else {
-            return Err(OpenGradientError::TorNotQualified("Tor required but SOCKS5 proxy is not active".into()));
+        self.tor
+            .resolve_proxy_url("Tor required but SOCKS5 proxy is not active")
+            .map_err(OpenGradientError::TorNotQualified)
+    }
+
+    fn require_private_cloud(profile: SecurityProfile, feature: &str) -> Result<(), OpenGradientError> {
+        if profile != SecurityProfile::PrivateCloud {
+            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message(feature)));
+        }
+        Ok(())
+    }
+
+    fn update_settings(&self, mutate: impl FnOnce(&mut OpenGradientSettings)) -> Result<OpenGradientSettings, OpenGradientError> {
+        let snap = {
+            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            mutate(&mut s);
+            s.clone()
         };
-        let trimmed = raw.trim();
-        #[cfg(unix)]
-        {
-            let unix_path = trimmed
-                .strip_prefix("unix://")
-                .or_else(|| trimmed.strip_prefix("socks5h://").filter(|rest| rest.starts_with('/')))
-                .or_else(|| trimmed.strip_prefix("socks5://").filter(|rest| rest.starts_with('/')))
-                .or_else(|| trimmed.starts_with('/').then_some(trimmed));
-            if let Some(sock_path) = unix_path {
-                let mut g = self.unix_tor_bridge.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cached, bridge)) = g.as_ref()
-                    && cached == sock_path
-                {
-                    return Ok(format!("socks5h://127.0.0.1:{}", bridge.loopback_port()));
-                }
-                let bridge = crate::taskmarket_tempo::UnixTorBridge::start(sock_path.to_string())
-                    .map_err(|e| OpenGradientError::TorNotQualified(format!("Tor Unix socket bridge failed: {e}")))?;
-                let port = bridge.loopback_port();
-                *g = Some((sock_path.to_string(), bridge));
-                return Ok(format!("socks5h://127.0.0.1:{port}"));
-            }
-        }
-        if trimmed.contains("://") {
-            Ok(trimmed.to_string())
-        } else {
-            Ok(format!("socks5h://{trimmed}"))
-        }
+        self.save_settings(&snap)?;
+        Ok(snap)
+    }
+
+    fn fail_refresh_uncertain(&self, auth: &SealedOpenGradientAuth, reason: String) -> OpenGradientError {
+        let mut mutated = auth.clone();
+        mutated.refresh_uncertain_reason = Some(reason.clone());
+        let _ = self.save_auth(&mutated);
+        OpenGradientError::RefreshUncertain(reason)
     }
 
     pub fn settings(&self) -> OpenGradientSettings {
@@ -292,32 +267,20 @@ impl OpenGradientService {
                 return Err(OpenGradientError::UnsupportedRequest("expected_pcr_hash must be a 32-byte 0x hex string".into()));
             }
         }
-        let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-        s.expected_pcr_hash = cleaned.map(|p| if p.starts_with("0x") { p } else { format!("0x{p}") });
-        let snap = s.clone();
-        drop(s);
-        self.save_settings(&snap)?;
+        let snap = self.update_settings(|s| {
+            s.expected_pcr_hash = cleaned.map(|p| if p.starts_with("0x") { p } else { format!("0x{p}") });
+        })?;
         self.tee_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate(None);
         Ok(snap)
     }
 
     pub fn set_settlement_mode(&self, mode: OpenGradientSettlementMode) -> Result<OpenGradientSettings, OpenGradientError> {
-        let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-        s.settlement_mode = mode;
-        let snap = s.clone();
-        drop(s);
-        self.save_settings(&snap)?;
-        Ok(snap)
+        self.update_settings(|s| s.settlement_mode = mode)
     }
 
     pub fn set_relay_url(&self, relay_url: &str) -> Result<OpenGradientSettings, OpenGradientError> {
         let valid = validate_opengradient_relay_url(relay_url)?;
-        let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-        s.relay_url = valid.to_string();
-        let snap = s.clone();
-        drop(s);
-        self.save_settings(&snap)?;
-        Ok(snap)
+        self.update_settings(|s| s.relay_url = valid.to_string())
     }
 
     pub fn clear_expired_or_reconciled_guard(&self) {
@@ -403,7 +366,7 @@ impl OpenGradientService {
             settlement_mode: s.settlement_mode,
             send_model_hint: s.send_model_hint,
             verify_before_release: s.verify_before_release,
-            tor_qualified: self.tor_socks_proxy_raw().is_some(),
+            tor_qualified: self.tor.is_configured(),
             wallet_address,
             payment_uncertain_pending: self.has_pending_payment_guard(),
             unresolved_operations,
@@ -434,6 +397,82 @@ impl OpenGradientService {
         format!("{OG_CLI_AUTH_URL}?callback=http%3A%2F%2F127.0.0.1%3A{callback_port}%2Fcallback&app=regents-cloak")
     }
 
+    pub async fn bind_cli_auth_listener(port: u16) -> Result<(tokio::net::TcpListener, u16, String), String> {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => l,
+            Err(_) if port != 0 => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::net::TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .map_err(|e| format!("Could not listen on 127.0.0.1:{port} for OpenGradient sign-in: {e}"))?
+            }
+            Err(e) => return Err(format!("Could not listen on 127.0.0.1:{port} for OpenGradient sign-in: {e}")),
+        };
+        let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        Ok((listener, bound_port, Self::build_cli_auth_url(bound_port)))
+    }
+
+    /// Accepts loopback `/callback` browser sign-in requests with strict origin & `Sec-Fetch-Site` checks.
+    /// Returns `true` if a valid `opengradient-cli-auth` bundle was ingested.
+    pub async fn accept_cli_auth_loopback(listener: tokio::net::TcpListener, svc: Arc<Self>) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else { return false };
+            let (mut buf, mut chunk, mut expected_len) = (Vec::with_capacity(4096), [0u8; 4096], None::<usize>);
+            while buf.len() < 32_768 {
+                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await else { break };
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected_len.is_none() && let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..idx]);
+                    let cl = if headers.starts_with("OPTIONS ") { 0 } else {
+                        headers.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                        }).unwrap_or(0)
+                    };
+                    expected_len = Some(idx + 4 + cl);
+                }
+                if expected_len.is_some_and(|want| buf.len() >= want) { break; }
+            }
+            let req = String::from_utf8_lossy(&buf);
+            let Some(idx) = req.find("\r\n\r\n") else { continue };
+            let head = &req[..idx];
+            let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+            let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").split('?').next().unwrap_or(""));
+            let hdr = |name: &str| head.lines().skip(1).find_map(|l| { let (k, v) = l.split_once(':')?; k.trim().eq_ignore_ascii_case(name).then(|| v.trim()) });
+            let cors = match hdr("origin") {
+                Some(o) if matches!(o.trim_end_matches('/').to_ascii_lowercase().as_str(),
+                    "https://chat.opengradient.ai" | "https://app.opengradient.ai" | "https://hub.opengradient.ai"
+                    | "https://opengradient.ai" | "https://chat.memchat.io" | "https://memchat.io") => {
+                    format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n")
+                }
+                Some(_) => { let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"error\":\"invalid_origin\"}").await; continue; }
+                None if hdr("sec-fetch-site").is_some_and(|s| s.eq_ignore_ascii_case("cross-site")) => {
+                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"error\":\"invalid_origin\"}").await; continue;
+                }
+                None => String::new(),
+            };
+            if path != "/callback" {
+                let _ = stream.write_all(format!("HTTP/1.1 404 Not Found\r\n{cors}Content-Length: 0\r\n\r\n").as_bytes()).await;
+                continue;
+            }
+            if method == "OPTIONS" {
+                let _ = stream.write_all(format!("HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
+                continue;
+            }
+            if method == "POST"
+                && let Ok(bundle) = serde_json::from_str::<Value>(req[idx + 4..].trim())
+                && svc.ingest_cli_auth_bundle(&bundle).is_ok()
+            {
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{cors}Content-Type: application/json\r\nContent-Length: 11\r\n\r\n{{\"ok\":true}}").as_bytes()).await;
+                return true;
+            }
+            let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\n{cors}Content-Length: 12\r\n\r\n{{\"ok\":false}}").as_bytes()).await;
+        }
+        false
+    }
+
     /// Persists an `opengradient-cli-auth` JSON bundle received over the loopback listener.
     pub fn ingest_cli_auth_bundle(&self, bundle: &Value) -> Result<(), OpenGradientError> {
         if bundle.get("type").and_then(Value::as_str) != Some("opengradient-cli-auth") {
@@ -462,12 +501,10 @@ impl OpenGradientService {
         };
         if let Some(rpc) = cfg.and_then(|c| c.get("tee_registry_rpc_url")).and_then(Value::as_str) {
             validate_registry_rpc_url(rpc)?;
-            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            s.registry_rpc_url = rpc.to_string();
-            s.registry_address = OG_TEE_REGISTRY_ADDRESS.to_string();
-            let snap = s.clone();
-            drop(s);
-            let _ = self.save_settings(&snap);
+            let _ = self.update_settings(|s| {
+                s.registry_rpc_url = rpc.to_string();
+                s.registry_address = OG_TEE_REGISTRY_ADDRESS.to_string();
+            });
         }
 
         let mut auth = self.load_auth();
@@ -529,41 +566,22 @@ impl OpenGradientService {
         let valid_sb = validate_supabase_url(sb_url)?;
         let client = self.build_standard_http_client(via_tor)?;
         let endpoint = format!("{}/auth/v1/token?grant_type=refresh_token", valid_sb.as_str().trim_end_matches('/'));
-        let resp = match client
+        let resp = client
             .post(&endpoint)
             .header("apikey", anon_key)
             .json(&json!({ "refresh_token": refresh_tok }))
             .send()
             .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let mut mutated = auth.clone();
-                mutated.refresh_uncertain_reason = Some(format!("refresh network interruption: {e}"));
-                let _ = self.save_auth(&mutated);
-                return Err(OpenGradientError::RefreshUncertain(format!("refresh interrupted: {e}")));
-            }
-        };
+            .map_err(|e| self.fail_refresh_uncertain(&auth, format!("refresh network interruption: {e}")))?;
         if !resp.status().is_success() {
-            let mut mutated = auth.clone();
-            mutated.refresh_uncertain_reason = Some(format!("HTTP {}", resp.status()));
-            let _ = self.save_auth(&mutated);
-            return Err(OpenGradientError::RefreshUncertain(format!("HTTP {}", resp.status())));
+            return Err(self.fail_refresh_uncertain(&auth, format!("HTTP {}", resp.status())));
         }
-        let body: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                let mut mutated = auth.clone();
-                mutated.refresh_uncertain_reason = Some(format!("refresh reply parse failed: {e}"));
-                let _ = self.save_auth(&mutated);
-                return Err(OpenGradientError::RefreshUncertain(e.to_string()));
-            }
-        };
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| self.fail_refresh_uncertain(&auth, format!("refresh reply parse failed: {e}")))?;
         let Some(new_access) = body.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else {
-            let mut mutated = auth.clone();
-            mutated.refresh_uncertain_reason = Some("missing access_token in refresh reply".into());
-            let _ = self.save_auth(&mutated);
-            return Err(OpenGradientError::RefreshUncertain("missing access_token in refresh reply".into()));
+            return Err(self.fail_refresh_uncertain(&auth, "missing access_token in refresh reply".into()));
         };
         let new_refresh = body.get("refresh_token").and_then(Value::as_str).map(str::to_string).or(auth.refresh_token.clone());
         let mut updated = auth;
@@ -577,9 +595,7 @@ impl OpenGradientService {
     }
 
     pub async fn list_active_tees(&self, profile: SecurityProfile, via_tor: bool) -> Result<Vec<OpenGradientTeeSummary>, OpenGradientError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message("OpenGradient")));
-        }
+        Self::require_private_cloud(profile, "OpenGradient")?;
         let tees = self.load_or_fetch_tees(via_tor, true).await?;
         Ok(tees.into_iter().map(|t| t.summary()).collect())
     }
@@ -596,9 +612,7 @@ impl OpenGradientService {
     }
 
     pub async fn opg_wallet_status(&self, profile: SecurityProfile, address: &str, via_tor: bool) -> Result<OpenGradientOpgWalletStatus, OpenGradientError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message("OpenGradient")));
-        }
+        Self::require_private_cloud(profile, "OpenGradient")?;
         let client = self.build_standard_http_client(via_tor)?;
         fetch_opg_wallet_status(&client, &self.settings().base_rpc_url, address).await
     }
@@ -611,9 +625,7 @@ impl OpenGradientService {
         opg_cap_decimal: &str,
         via_tor: bool,
     ) -> Result<Value, OpenGradientError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message("OpenGradient")));
-        }
+        Self::require_private_cloud(profile, "OpenGradient")?;
         let _x402_lock = self.x402_gate.lock().await;
         if self.has_pending_payment_guard() {
             return Err(OpenGradientError::PaymentUncertainPending(
@@ -627,9 +639,7 @@ impl OpenGradientService {
     }
 
     pub async fn doctor(&self, profile: SecurityProfile, wallet_address: Option<&str>, via_tor: bool) -> Result<Value, OpenGradientError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message("OpenGradient")));
-        }
+        Self::require_private_cloud(profile, "OpenGradient")?;
         let s = self.settings();
         let tees = self.load_or_fetch_tees(via_tor, true).await?;
         let ohttp_ok = select_tee(&tees, true, false, s.expected_pcr_hash.as_deref()).ok();
@@ -659,9 +669,7 @@ impl OpenGradientService {
         spend_policy: &SpendPolicy,
         spend_sink: Option<&dyn OpenGradientSpendSink>,
     ) -> Result<OpenGradientChatResult, OpenGradientError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message("OpenGradient Private")));
-        }
+        Self::require_private_cloud(profile, "OpenGradient Private")?;
         let call = prepare_chat_call(openai_body)?;
         let (bearer, relay_url) = self.resolve_bearer_and_relay(via_tor).await?;
         let s = self.settings();
@@ -788,9 +796,7 @@ impl OpenGradientService {
         spend_policy: &SpendPolicy,
         spend_sink: Option<&dyn OpenGradientSpendSink>,
     ) -> Result<OpenGradientChatResult, OpenGradientError> {
-        if profile != SecurityProfile::PrivateCloud {
-            return Err(OpenGradientError::ProfileBlocked(profile.refusal_message("OpenGradient Verified")));
-        }
+        Self::require_private_cloud(profile, "OpenGradient Verified")?;
         let _x402_lock = self.x402_gate.lock().await;
         if self.has_pending_payment_guard() {
             return Err(OpenGradientError::PaymentUncertainPending(

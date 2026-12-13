@@ -53,9 +53,9 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     assert!(!provider_matches_tags(&og, &[CloudPrivacyTag::E2ee]));
     assert!(!provider_matches_tags(&og, &[CloudPrivacyTag::Attested]));
 
-    // zkAPI: Unlinkable + AnonNet (never E2EE/Attested/ZDR).
+    // zkAPI: requires Tor running (not runnable when tor_running = false); never E2EE/Attested/ZDR.
     let zk = modes_of("zkapi");
-    assert!(provider_matches_tags(&zk, &[CloudPrivacyTag::Unlinkable, CloudPrivacyTag::AnonNet]));
+    assert!(!provider_matches_tags(&zk, &[CloudPrivacyTag::Unlinkable, CloudPrivacyTag::AnonNet]));
     assert!(!provider_matches_tags(&zk, &[CloudPrivacyTag::E2ee]));
     assert!(!provider_matches_tags(&zk, &[CloudPrivacyTag::Zdr]));
 
@@ -91,4 +91,10 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     assert!(provider_matches_tags(&live_of("openrouter"), &[CloudPrivacyTag::Zdr]));
     assert!(provider_matches_tags(&live_of("phala"), &[CloudPrivacyTag::Attested, CloudPrivacyTag::Zdr, CloudPrivacyTag::AnonNet]));
     assert!(provider_matches_tags(&live_of("venice"), &[CloudPrivacyTag::AnonNet, CloudPrivacyTag::Zdr]));
+    if cfg!(target_os = "macos") {
+        assert!(provider_matches_tags(&live_of("zkapi"), &[CloudPrivacyTag::Unlinkable, CloudPrivacyTag::AnonNet]));
+    }
+    ctx.chutes_e2ee_enabled = true;
+    let chutes_e2ee = reg.evaluated_modes_for("chutes", &ctx);
+    assert!(chutes_e2ee.iter().all(|m| !m.runnable));
 }

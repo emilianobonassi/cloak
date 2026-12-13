@@ -119,6 +119,7 @@ struct DarkbloomView: View {
 
 private struct DarkbloomSetupSection: View {
     let mode: DarkbloomMode
+    private static let downloadURL = URL(string: "https://darkbloom.dev")!
     private static let runtimeBullets = [
         "Download and install the official Apple-signed Darkbloom app manually from darkbloom.dev. Cloak verifies the installed binary is signed by developer team SLDQ2GJ6TL before connecting.",
         "Starts Darkbloom's local control service, but serves nothing until you choose My apps or Earn.",
@@ -134,13 +135,13 @@ private struct DarkbloomSetupSection: View {
                 switch mode.state {
                 case .notSetUp:
                     HStack(spacing: 8) {
-                        Text("From darkbloom.dev").foregroundStyle(.secondary)
-                        Button("Install") { mode.install() }.buttonStyle(.cloakProminent).controlSize(.small)
+                        StatusPill("Not installed", .off)
+                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small)
                     }
                 case .needsUpdate(let version):
                     HStack(spacing: 8) {
                         StatusPill("Update needed", .attention).tip("Darkbloom \(version) is installed; Cloak requires 0.10.16 or later.")
-                        Button("Update") { mode.install(updating: true) }.buttonStyle(.cloakProminent).controlSize(.small)
+                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small)
                     }
                 case .installing(let step):
                     HStack(spacing: 8) {
@@ -165,6 +166,17 @@ private struct DarkbloomSetupSection: View {
                 HStack(spacing: 2) {
                     Text("Runtime")
                     InfoButton("About Runtime", hint: Self.runtimeBullets.joined(separator: " ")) { BulletNote("Darkbloom Runtime", bullets: Self.runtimeBullets) }
+                }
+            }
+            if case .notSetUp = mode.state {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Install the Apple-signed Darkbloom app manually, then click Check Again. Cloak verifies team SLDQ2GJ6TL before connecting.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    DownloadSourceLink(url: Self.downloadURL)
+                }
+            } else if case .needsUpdate(let version) = mode.state {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Darkbloom \(version) is installed; download 0.10.16 or later manually, then click Check Again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    DownloadSourceLink(url: Self.downloadURL)
                 }
             }
         }

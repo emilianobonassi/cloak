@@ -3,26 +3,6 @@ import CloakControl
 import CloakSupervisor
 import SwiftUI
 
-private struct ZcashFlow: SwiftUI.Layout {
-    var spacing: CGFloat = 8; var rowSpacing: CGFloat = 6
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxW = proposal.width ?? .infinity; var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
-        for v in subviews {
-            let s = v.sizeThatFits(.init(width: maxW.isFinite ? maxW : nil, height: nil)), w = maxW.isFinite ? min(s.width, maxW) : s.width
-            if x > 0 && x + spacing + w > maxW { y += rowH + rowSpacing; x = 0; rowH = 0 }
-            x += (x == 0 ? 0 : spacing) + w; usedW = max(usedW, x); rowH = max(rowH, s.height)
-        }
-        return CGSize(width: maxW.isFinite ? min(usedW, maxW) : usedW, height: y + rowH)
-    }
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let maxW = bounds.width; var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0
-        for v in subviews {
-            let s = v.sizeThatFits(.init(width: maxW, height: nil)), w = min(s.width, maxW)
-            if x > 0 && x + spacing + w > maxW { y += rowH + rowSpacing; x = 0; rowH = 0 }
-            let dx = x == 0 ? 0 : spacing; v.place(at: CGPoint(x: bounds.minX + x + dx, y: bounds.minY + y), proposal: .init(width: w, height: s.height)); x += dx + w; rowH = max(rowH, s.height)
-        }
-    }
-}
 private func zcashEndpointText(_ ep: ShieldedWalletEndpoint) -> String { "\(ep.host):\(String(ep.port))" }
 private func zcashHumanToken(_ raw: String) -> String {
     let l = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,6 +24,7 @@ private let zcashReleasesFallbackURL = URL(string: "https://github.com/regents-a
 private struct ZcashRuntimePackInstallView: View {
     @Bindable var wallet: ZcashWallet
     var purpose: String = "creating, restoring, or unlocking a Zcash wallet"
+    var onDismiss: (() -> Void)? = nil
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     var previewPack: Manifest.RuntimePack? = nil
     var previewState: RuntimePackManager.PackState? = nil
@@ -62,70 +43,19 @@ private struct ZcashRuntimePackInstallView: View {
             #endif
             return Launch.supervisor.runtimePacks.state(for: .zcash)
         }()
-        let sourceURL = pack?.archiveURL ?? zcashReleasesFallbackURL
         let routeLabel = wallet.transportDecision == .directClearnetOptIn ? "Direct (no Tor)" : "over Tor"
-
-        VStack(alignment: .leading, spacing: 10) {
-            if let pack {
-                let sizeText = CloakByteFormat.string(pack.archiveSize)
-                Text("Download the SHA-256-verified Zcash runtime pack (\(pack.id.rawValue), \(sizeText)) before \(purpose).")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                DownloadSourceLink(url: sourceURL)
-                if case .downloading(let done, let total) = packState, total > 0 {
-                    let clampedDone = min(max(Int64(0), done), total)
-                    let pct = Int((Double(clampedDone) / Double(total) * 100).rounded())
-                    let progressLabel = Text("Downloading \(CloakByteFormat.string(clampedDone)) / \(CloakByteFormat.string(total)) (\(pct)%) \(routeLabel)…").font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    let cancelBtn = Button("Cancel Download") { Launch.supervisor.runtimePacks.cancel(.zcash) }.controlSize(.small).fixedSize()
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: Double(clampedDone), total: Double(total)).controlSize(.small).accessibilityLabel("Zcash runtime pack download")
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) { progressLabel.frame(minWidth: 140, idealWidth: 200, maxWidth: .infinity, alignment: .leading); cancelBtn }
-                            VStack(alignment: .leading, spacing: 6) { progressLabel; HStack { Spacer(minLength: 0); cancelBtn } }
-                        }
-                    }
-                } else if case .extracting = packState {
-                    let extractLabel = HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Verifying SHA-256 and unpacking Zcash runtime…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                    let cancelBtn = Button("Cancel Download") { Launch.supervisor.runtimePacks.cancel(.zcash) }.controlSize(.small).fixedSize()
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { extractLabel.frame(minWidth: 140, idealWidth: 200, maxWidth: .infinity, alignment: .leading); cancelBtn }
-                        VStack(alignment: .leading, spacing: 6) { extractLabel; HStack { Spacer(minLength: 0); cancelBtn } }
-                    }
-                } else if wallet.busy {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(wallet.torBootstrapping ? "Starting isolated Tor circuit before download…" : "Preparing verified download \(routeLabel)…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    if case .failed(let msg) = packState {
-                        Text(msg).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    } else if let err = wallet.lastError {
-                        Text(err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                    }
-                    if !wallet.online {
-                        InlineNoticeBanner("Local only blocks downloading the Zcash runtime pack. Switch Connections to Anon only or All modes to download over Tor.", title: "Offline (Local Only)", tone: .off, symbol: "lock.fill")
-                    }
-                    let dlLabel: String = {
-                        if case .stalePin = packState { return "Update \(sizeText) \(routeLabel)" }
-                        if case .failed = packState { return "Retry Download (\(sizeText))" }
-                        return "Download \(sizeText) \(routeLabel)"
-                    }()
-                    ZcashFlow(spacing: 8, rowSpacing: 6) {
-                        Button(dlLabel) {
-                            Task { await wallet.installRuntimePack() }
-                        }
-                        .buttonStyle(.cloakProminent).controlSize(.regular).disabled(!wallet.online || wallet.busy)
-                    }
-                }
-            } else {
-                InlineNoticeBanner(
-                    "This Cloak build does not include a downloadable Zcash runtime pack (anon_funds_zcash) in its manifest yet. Install a release with the Zcash runtime pack from GitHub before \(purpose).",
-                    title: "Zcash Runtime Pack Unavailable in This Build",
-                    tone: .attention,
-                    symbol: "exclamationmark.triangle.fill"
-                )
-                DownloadSourceLink(url: sourceURL)
-            }
-        }
+        let summary = pack.map { "Download the SHA-256-verified Zcash runtime pack (\($0.id.rawValue), \(CloakByteFormat.string($0.archiveSize))) before \(purpose)." }
+            ?? "This Cloak build does not include a downloadable Zcash runtime pack (anon_funds_zcash) in its manifest yet. Install a release with the Zcash runtime pack from GitHub before \(purpose)."
+        let busyNote = wallet.busy ? (wallet.torBootstrapping ? "Starting isolated Tor circuit before download…" : "Preparing verified download \(routeLabel)…") : nil
+        RuntimePackInstallCard(
+            title: "Zcash runtime pack", pack: pack, state: packState, fallbackURL: zcashReleasesFallbackURL,
+            summary: summary, offlineNotice: "Local only blocks downloading the Zcash runtime pack. Switch Connections to Anon only or All modes to download over Tor.",
+            online: wallet.online, busyNote: busyNote, routeLabel: routeLabel, errorDetail: wallet.lastError,
+            readyDetail: "Zcash runtime pack (anon_funds_zcash) verified against this build’s SHA-256 pin and ready for \(purpose).",
+            onStart: { Task { await wallet.installRuntimePack() } },
+            onCancel: { Launch.supervisor.runtimePacks.cancel(.zcash) },
+            onDismiss: onDismiss
+        )
     }
 }
 
@@ -142,19 +72,19 @@ struct ZcashWalletView: View {
     private var activeWallet: ZcashWallet { wallet }
     #endif
     @State private var activeSheet: ActiveSheet?; @State private var expandedMemos: Set<String> = []; @State private var historyLimit = 50
-    @State private var showAllPendingTxids = false; @State private var confirmForget = false; @State private var confirmDisableTor = false; @State private var confirmTestnetFaucet = false
+    @State private var showAllPendingTxids = false; @State private var confirmForget = false; @State private var confirmDisableTor = false; @State private var confirmTestnetFaucet = false; @State private var showPackInstalledBanner = false
 
     var body: some View {
         let wallet = activeWallet, pack = Launch.supervisor.manifest.pack(.zcash), packState = Launch.supervisor.runtimePacks.state(for: .zcash), helperMissing = !wallet.hasLocalHelperBinary, packUnavailable = helperMissing && pack == nil
         Form {
             Section {
-                ViewThatFits(in: .horizontal) { HStack(spacing: 8) { statusPills(wallet); Spacer(minLength: 8); headerActions(wallet) }; ZcashFlow(spacing: 6, rowSpacing: 6) { statusPills(wallet); headerActions(wallet) } }
+                ViewThatFits(in: .horizontal) { HStack(spacing: 8) { statusPills(wallet); Spacer(minLength: 8); headerActions(wallet) }; TMFlowLayout(spacing: 6, lineSpacing: 6) { statusPills(wallet); headerActions(wallet) } }
                 Text("Shielded-only Zcash on Testnet Beta with isolated 24-word custody and Tor-first routing. Mainnet stays locked until Phase 4 audit.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if !wallet.online { Section { InlineNoticeBanner("Local only blocks Zcash network access. Saved SQLCipher balances stay readable offline; switch Connections to Anon only or All modes to sync or send.", title: "Offline (Local Only)", tone: .off, symbol: "lock.fill") } }
-            if helperMissing || packState.isBusy {
+            if helperMissing || packState.isBusy || showPackInstalledBanner {
                 Section("Step 1 · Zcash Runtime Pack (anon_funds_zcash)") {
-                    ZcashRuntimePackInstallView(wallet: wallet)
+                    ZcashRuntimePackInstallView(wallet: wallet, onDismiss: showPackInstalledBanner && !helperMissing ? { showPackInstalledBanner = false } : nil)
                 }
             }
             if let err = wallet.lastError { Section { ShieldedWalletProblemText(message: err) } }
@@ -173,6 +103,9 @@ struct ZcashWalletView: View {
             if !wallet.hasWallet { onboardingSection(packUnavailable: packUnavailable, helperMissing: helperMissing) } else if wallet.opened == nil { lockedSection(packUnavailable: packUnavailable, helperMissing: helperMissing) } else { balanceSection; receiveSection; historySection; privacySection; recoverySection }
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
         .task { Launch.supervisor.runtimePacks.refreshAsync() }
+        .onChange(of: Launch.supervisor.runtimePacks.state(for: .zcash)) { old, next in
+            if old.isBusy && next.isReady { showPackInstalledBanner = true }
+        }
         .onChange(of: wallet.opened?.walletId) { _, _ in historyLimit = 50; showAllPendingTxids = false }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -207,7 +140,7 @@ struct ZcashWalletView: View {
                     Label("Dedicated 24-word ZIP-32 seed & encrypted SQLCipher database — isolated from 12-word EVM phrases and .cloakvault v1.", systemImage: "key.fill")
                     Label("Tor-first single-endpoint routing with inert plain-text memos never sent to Chat or MCP.", systemImage: "network.badge.shield.half.filled")
                 }.font(.caption).foregroundStyle(.secondary).padding(12).frame(maxWidth: 460, alignment: .leading).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                ZcashFlow(spacing: 10, rowSpacing: 8) {
+                TMFlowLayout(spacing: 10, lineSpacing: 8) {
                     Button("Create 24-word Wallet") { activeSheet = .create }.buttonStyle(.cloakProminent)
                     Button("Restore 24-word Seed…") { activeSheet = .restore }.buttonStyle(.cloakPush)
                 }.controlSize(.large).disabled(blocked).tip(packUnavailable ? "Zcash runtime pack (anon_funds_zcash) is not available in this build's manifest." : (blocked ? "Switch Connections out of Local only to download the Zcash runtime pack first." : (helperMissing ? "Downloads and verifies the Zcash runtime pack before generating your 24-word seed." : "")))
@@ -239,7 +172,7 @@ struct ZcashWalletView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) { Text("Spendable").font(.caption.weight(.medium)).foregroundStyle(.secondary); InfoButton("Exact zatoshis", note: "All Zcash balances, sends, and fees use exact integer zatoshis (1 ZEC = 100,000,000 zatoshis) with zero floating-point rounding.") }
                 Text(ZcashZatoshis.format(avail)).font(.largeTitle.weight(.semibold)).fontDesign(.rounded).monospacedDigit().lineLimit(1).minimumScaleFactor(0.55).privacySensitive()
-                ZcashFlow(spacing: 12, rowSpacing: 4) {
+                TMFlowLayout(spacing: 12, lineSpacing: 4) {
                     Text("Total \(ZcashZatoshis.format(total))").foregroundStyle(.secondary)
                     if pend > 0 { HStack(spacing: 4) { Circle().fill(.orange).frame(width: 6, height: 6); Text("Pending \(ZcashZatoshis.format(pend))") }.foregroundStyle(.orange) }
                     if locked > 0 { Text("Locked \(ZcashZatoshis.format(locked))").foregroundStyle(.secondary) }
@@ -249,7 +182,7 @@ struct ZcashWalletView: View {
                     VStack(alignment: .leading, spacing: 3) { if case .synchronizing = wallet.state { ProgressView(value: pct).progressViewStyle(.linear) }; Text("Synced height \(s.syncedHeight.formatted()) / \(tip.formatted()) (\(Int((pct * 100).rounded()))%)").font(.caption2).monospacedDigit().foregroundStyle(.secondary) }
                 } else { Text("Not synced yet — click Sync to scan shielded blocks over Tor.").font(.caption2).foregroundStyle(.secondary) }
             }.padding(.vertical, 2)
-            ZcashFlow(spacing: 10, rowSpacing: 8) {
+            TMFlowLayout(spacing: 10, lineSpacing: 8) {
                 Button { activeSheet = .send } label: { Label("Send ZEC", systemImage: "paperplane.fill") }.buttonStyle(.cloakProminent).disabled(!wallet.online || hasUnknownOutcome).tip(hasUnknownOutcome ? "Reconcile pending broadcast before sending again." : (!wallet.online ? "Switch Connections out of Local only to send." : ""))
                 if case .synchronizing = wallet.state { HStack(spacing: 6) { ProgressView().controlSize(.small); Button("Pause Sync") { Task { await wallet.pauseSync() } } } }
                 else { Button { Task { await wallet.startSync() } } label: { Label("Sync", systemImage: "arrow.clockwise") }.disabled(!wallet.online) }
@@ -277,7 +210,7 @@ struct ZcashWalletView: View {
             let detail = VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) { ShieldedWalletPill(words: rLabel, color: .purple, flexible: true); InfoButton("Shielded-only address", note: "Unified Addresses issued by Cloak contain shielded receivers only and never include a transparent t-address.") }
                 Text(verbatim: ua).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                ZcashFlow(spacing: 8, rowSpacing: 6) { ShieldedCopyButton(text: ua, sensitive: false, label: "Copy address"); Button { Task { await wallet.generateFreshReceiveAddress() } } label: { Label("New address", systemImage: "arrow.triangle.2.circlepath") }.controlSize(.small).tip("Derive a fresh diversified shielded Unified Address from your Zcash account.") }
+                TMFlowLayout(spacing: 8, lineSpacing: 6) { ShieldedCopyButton(text: ua, sensitive: false, label: "Copy address"); Button { Task { await wallet.generateFreshReceiveAddress() } } label: { Label("New address", systemImage: "arrow.triangle.2.circlepath") }.controlSize(.small).tip("Derive a fresh diversified shielded Unified Address from your Zcash account.") }
             }
             Section("Receive (Shielded-Only)") { ViewThatFits(in: .horizontal) { HStack(alignment: .top, spacing: 14) { qr; detail.frame(minWidth: 260, maxWidth: .infinity, alignment: .leading) }; VStack(alignment: .leading, spacing: 10) { qr; detail } }.padding(.vertical, 2) }
         }
@@ -300,11 +233,11 @@ struct ZcashWalletView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 8) { dir; stPill; pPill; Spacer(minLength: 8); amt }
-                            VStack(alignment: .leading, spacing: 4) { ZcashFlow(spacing: 6, rowSpacing: 4) { dir; stPill; pPill }; amt }
+                            VStack(alignment: .leading, spacing: 4) { TMFlowLayout(spacing: 6, lineSpacing: 4) { dir; stPill; pPill }; amt }
                         }
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 8) { txRow; Spacer(minLength: 8); if let h = item.height { Text("Block \(h.formatted())").font(.caption2).monospacedDigit().foregroundStyle(.tertiary) }; if let fee = item.feeZatoshis, fee > 0 { Text("Fee \(ZcashZatoshis.format(fee))").font(.caption2).monospacedDigit().foregroundStyle(.tertiary) } }
-                            VStack(alignment: .leading, spacing: 3) { txRow; ZcashFlow(spacing: 10, rowSpacing: 2) { if let h = item.height { Text("Block \(h.formatted())").font(.caption2).monospacedDigit().foregroundStyle(.tertiary) }; if let fee = item.feeZatoshis, fee > 0 { Text("Fee \(ZcashZatoshis.format(fee))").font(.caption2).monospacedDigit().foregroundStyle(.tertiary) } } }
+                            VStack(alignment: .leading, spacing: 3) { txRow; TMFlowLayout(spacing: 10, lineSpacing: 2) { if let h = item.height { Text("Block \(h.formatted())").font(.caption2).monospacedDigit().foregroundStyle(.tertiary) }; if let fee = item.feeZatoshis, fee > 0 { Text("Fee \(ZcashZatoshis.format(fee))").font(.caption2).monospacedDigit().foregroundStyle(.tertiary) } } }
                         }
                         if let memo = item.memoUntrusted, !trimmedMemo.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
@@ -342,7 +275,7 @@ struct ZcashWalletView: View {
             let revealBtn = Button("Reveal 24-word Seed") { Task { do { activeSheet = .revealedSeed(try await wallet.revealRecoveryPhrase()) } catch { wallet.lastError = error.localizedDescription } } }
             let exportBtn = Button("Export .cloakzcash…") { activeSheet = .recovery }.tip("Save a password-encrypted Zcash recovery file (separate from EVM .cloakvault v1 backups).")
             let forgetBtn = Button(role: .destructive) { confirmForget = true } label: { Text("Forget Zcash Wallet").foregroundStyle(.red) }.alert("Forget Zcash wallet?", isPresented: $confirmForget) { Button("Forget Wallet", role: .destructive) { wallet.forgetWallet() }; Button("Cancel", role: .cancel) {} } message: { Text("Removes local SQLCipher state and Keychain items for \(wallet.network.title). EVM wallets are unaffected. You need your 24-word Zcash seed to restore.") }
-            ViewThatFits(in: .horizontal) { HStack(spacing: 10) { revealBtn; exportBtn; Spacer(minLength: 8); forgetBtn }; ZcashFlow(spacing: 8, rowSpacing: 8) { revealBtn; exportBtn; forgetBtn } }
+            ViewThatFits(in: .horizontal) { HStack(spacing: 10) { revealBtn; exportBtn; Spacer(minLength: 8); forgetBtn }; TMFlowLayout(spacing: 8, lineSpacing: 8) { revealBtn; exportBtn; forgetBtn } }
         } header: { Text("Isolated Zcash Recovery") } footer: { Text("Zcash keys live in a dedicated Keychain namespace and are never included in EVM .cloakvault v1 exports.") }
     }
 }
@@ -648,7 +581,7 @@ private struct ZcashEndpointSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Presets (\(wallet.network.title))").font(.caption).foregroundStyle(.secondary)
-                        ZcashFlow(spacing: 8, rowSpacing: 6) {
+                        TMFlowLayout(spacing: 8, lineSpacing: 6) {
                             Button { text = ""; error = nil } label: { Text(verbatim: defStr).lineLimit(1).truncationMode(.middle) }.controlSize(.small).help(defStr)
                             Button { text = fbStr; error = nil } label: { Text(verbatim: fbStr).lineLimit(1).truncationMode(.middle) }.controlSize(.small).help(fbStr)
                         }

@@ -140,6 +140,7 @@ struct ShieldedPrivacyPoolsTabView: View {
     @State private var opSheet: OpLaunch?
     @State private var loadingPoolStats = false
     @State private var poolStatsError: String?
+    @State private var showPackInstalledBanner = false
 
     private struct OpLaunch: Identifiable {
         let id = UUID()
@@ -191,6 +192,7 @@ struct ShieldedPrivacyPoolsTabView: View {
             }
         }
         .onChange(of: Launch.supervisor.runtimePacks.state(for: .privacyPoolsV2)) { old, next in
+            if old.isBusy && next.isReady { showPackInstalledBanner = true }
             if !old.isReady && next.isReady { Task { await wallet.refreshPrivacyPoolsState() } }
         }
         .onChange(of: wallet.pendingShieldDeposit, initial: true) { _, _ in consumePendingDepositIfReady() }
@@ -215,11 +217,12 @@ struct ShieldedPrivacyPoolsTabView: View {
         let ppPackState = runtimePacks.state(for: .privacyPoolsV2)
         let isStalePack: Bool = if case .stalePin = ppPackState { true } else { false }
         return Section {
-            if !pp.workerAvailable || ppPackState.isBusy || (ppPack != nil && isStalePack) {
+            if !pp.workerAvailable || ppPackState.isBusy || (ppPack != nil && isStalePack) || showPackInstalledBanner {
                 if let pack = ppPack {
-                    runtimePackBanner(pack: pack, state: ppPackState, manager: runtimePacks)
+                    runtimePackBanner(pack: pack, state: ppPackState, manager: runtimePacks, workerReady: pp.workerAvailable)
                 } else if !pp.workerAvailable {
                     Label(pp.workerHint, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    DownloadSourceLink(url: URL(string: "https://github.com/regents-ai/cloak/releases")!)
                 }
             }
             LabeledContent("Circuits (SHA-256 pinned)") {
@@ -366,57 +369,24 @@ struct ShieldedPrivacyPoolsTabView: View {
         catch { poolStatsError = ShieldedWallet.message(for: error) ?? error.localizedDescription }
     }
 
-    @ViewBuilder private func runtimePackBanner(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState, manager: RuntimePackManager) -> some View {
-        let sizeText = CloakByteFormat.string(pack.archiveSize)
-        let isStale: Bool = if case .stalePin = state { true } else { false }
-        let isReadyPendingEngine = state.isReady
-        let waitingReason: String = wallet.syncs > 0
-            ? "Installed and verified. Waiting for the active wallet sync to finish before activating…"
-            : (loadingPoolStats ? "Installed and verified. Waiting for the pool stats check to finish…"
-                : (wallet.ppRefreshing ? "Checking installed runtime with wallet engine…" : "Installed and verified on disk. Click Refresh to activate in the wallet engine."))
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label(isStale ? "Privacy Pools v2 runtime update required"
-                            : (isReadyPendingEngine ? "Privacy Pools v2 runtime installed" : "Privacy Pools v2 runtime required"),
-                          systemImage: state.isBusy ? "arrow.down.circle" : (isReadyPendingEngine ? "checkmark.circle" : "exclamationmark.triangle"))
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(state.isBusy ? Color.primary : (isReadyPendingEngine ? .green : .orange))
-                    Text(isStale ? "Installed files match an earlier Cloak release. Update to match this version’s verified pin."
-                            : (isReadyPendingEngine ? waitingReason : pack.summary))
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: pack.archiveURL)
-                }
-                Spacer(minLength: 8)
-                switch state {
-                case .downloading, .extracting:
-                    Button("Cancel") { manager.cancel(.privacyPoolsV2) }.controlSize(.small)
-                case .stalePin:
-                    Button("Update \(sizeText)") { manager.startDownload(.privacyPoolsV2) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!wallet.online)
-                case .notInstalled, .failed:
-                    Button("Install \(sizeText)") { manager.startDownload(.privacyPoolsV2) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!wallet.online)
-                case .installed, .bundled:
-                    if wallet.ppRefreshing || wallet.syncs > 0 || loadingPoolStats {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(wallet.syncs > 0 ? "Waiting for sync…" : "Refreshing…").font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Button("Refresh") { Task { await wallet.refreshPrivacyPoolsState() } }.controlSize(.small)
-                    }
-                }
-            }
-            if case .downloading(let done, let total) = state, total > 0 {
-                HStack(spacing: 8) {
-                    ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel("Download")
-                    Text("\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                }
-            } else if case .extracting = state {
-                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Verifying SHA-256 and unpacking…").font(.caption).foregroundStyle(.secondary) }
-            } else if case .failed(let msg) = state {
-                Text(msg).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-            }
-        }.padding(.vertical, 2)
+    @ViewBuilder private func runtimePackBanner(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState, manager: RuntimePackManager, workerReady: Bool) -> some View {
+        let readyDetail: String = workerReady ? "Privacy Pools v2 runtime verified and active in the wallet engine."
+            : (wallet.syncs > 0 ? "Installed and verified. Waiting for the active wallet sync to finish before activating…"
+                : (loadingPoolStats ? "Installed and verified. Waiting for the pool stats check to finish…"
+                    : (wallet.ppRefreshing ? "Checking installed runtime with wallet engine…" : "Installed and verified on disk. Click Refresh to activate in the wallet engine.")))
+        RuntimePackInstallCard(
+            title: "Privacy Pools v2 runtime", pack: pack, state: state,
+            fallbackURL: URL(string: "https://github.com/regents-ai/cloak/releases")!,
+            summary: pack.summary,
+            offlineNotice: "Local only blocks downloading the Privacy Pools v2 runtime pack.",
+            online: wallet.online, readyDetail: readyDetail,
+            activateLabel: workerReady ? nil : "Refresh",
+            activating: !workerReady && (wallet.ppRefreshing || wallet.syncs > 0 || loadingPoolStats),
+            onStart: { manager.startDownload(.privacyPoolsV2) },
+            onCancel: { manager.cancel(.privacyPoolsV2) },
+            onActivate: workerReady ? nil : { Task { await wallet.refreshPrivacyPoolsState() } },
+            onDismiss: workerReady && state.isReady ? { showPackInstalledBanner = false } : nil
+        ).padding(.vertical, 2)
     }
 
     private func notesSection(_ pp: PrivacyPoolsLiveState) -> some View {
@@ -547,34 +517,16 @@ private struct PrivacyPoolsOperationSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if needsPack, let ppPack {
-                        let sizeText = CloakByteFormat.string(ppPack.archiveSize)
-                        let isStale: Bool = if case .stalePin = ppPackState { true } else { false }
-                        VStack(alignment: .leading, spacing: 10) {
-                            Label(isStale ? "Privacy Pools v2 runtime update required" : (ppPackState.isReady ? "Activating Privacy Pools v2 runtime…" : "Install Privacy Pools v2 runtime first"), systemImage: ppPackState.isBusy ? "arrow.down.circle" : (ppPackState.isReady ? "checkmark.circle" : "arrow.down.circle.fill"))
-                                .font(.callout.weight(.semibold)).foregroundStyle(ppPackState.isReady ? .green : Color.primary).fixedSize(horizontal: false, vertical: true)
-                            Text(isStale ? "Installed runtime files match an earlier Cloak release. Update to match this build's SHA-256 pin before quoting." : ppPack.summary)
-                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            DownloadSourceLink(url: ppPack.archiveURL)
-                            if case .downloading(let done, let total) = ppPackState, total > 0 {
-                                let clamped = min(max(0, done), total)
-                                HStack(spacing: 8) {
-                                    ProgressView(value: Double(clamped), total: Double(total)).controlSize(.small)
-                                    Text("\(CloakByteFormat.string(clamped)) / \(CloakByteFormat.string(total))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                                Button("Cancel Download") { runtimePacks.cancel(.privacyPoolsV2) }.controlSize(.small).fixedSize()
-                            } else if case .extracting = ppPackState {
-                                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Verifying SHA-256 and unpacking runtime…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                            } else if ppPackState.isReady {
-                                HStack(spacing: 8) {
-                                    if wallet.ppRefreshing { ProgressView().controlSize(.small); Text("Activating runtime…").font(.caption).foregroundStyle(.secondary) }
-                                    else { Button("Activate Runtime") { Task { await wallet.refreshPrivacyPoolsState() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
-                                }
-                            } else {
-                                if case .failed(let msg) = ppPackState { ShieldedWalletProblemText(message: msg) }
-                                Button(isStale ? "Update Runtime (\(sizeText))" : "Install Runtime (\(sizeText))") { runtimePacks.startDownload(.privacyPoolsV2) }
-                                    .buttonStyle(.cloakProminent).disabled(!wallet.online).fixedSize()
-                            }
-                        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        RuntimePackInstallCard(
+                            title: "Privacy Pools v2 runtime", pack: ppPack, state: ppPackState,
+                            fallbackURL: URL(string: "https://github.com/regents-ai/cloak/releases")!,
+                            summary: ppPack.summary, offlineNotice: "Local only blocks downloading the Privacy Pools v2 runtime pack.",
+                            online: wallet.online, readyDetail: "Installed and verified. Activate runtime to quote.",
+                            activateLabel: "Activate Runtime", activating: wallet.ppRefreshing,
+                            onStart: { runtimePacks.startDownload(.privacyPoolsV2) },
+                            onCancel: { runtimePacks.cancel(.privacyPoolsV2) },
+                            onActivate: { Task { await wallet.refreshPrivacyPoolsState() } }
+                        ).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     } else if let executed {
                         Label("Submitted via isolated Tor circuit", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.headline)
                         LabeledContent("Transaction") { ShieldedWalletAddress(address: executed.txHash, sensitive: false) }

@@ -40,6 +40,7 @@ export function PrivacyPoolsPanel({
   const [knownPersonas, setKnownPersonas] = useState<Array<{ label: string; address: string }>>([]);
   const [plan, setPlan] = useState<PrivacyPoolsPreparedPlanDto | null>(null), [executed, setExecuted] = useState<PrivacyPoolsExecutedReplyDto | null>(null);
   const [notesLimit, setNotesLimit] = useState(50), [inFlightLimit, setInFlightLimit] = useState(50);
+  const [prewarmVerifiedNotice, setPrewarmVerifiedNotice] = useState(false);
   const id = useId(), refreshLockRef = useRef(createRefreshLock()), syncingRef = useRef(syncing);
   syncingRef.current = syncing;
   const { nowUnix, secondsLeft } = useQuoteCountdown(plan?.expiresAtUnix), planExpired = plan ? isQuoteExpired(plan.expiresAtUnix, nowUnix) : false;
@@ -108,6 +109,7 @@ export function PrivacyPoolsPanel({
         const next = await fn();
         if (!refreshLockRef.current.isCurrent(seq)) return;
         setState(next); onAnnounce(msg);
+        if (kind === "prewarm" && next.artifactsReady) setPrewarmVerifiedNotice(true);
         if (kind === "sync") { const ps = await shieldedWalletIpc.poolStats("privacy_pools_v2").catch(() => null); if (refreshLockRef.current.isCurrent(seq) && ps) setPoolStats(ps); }
       } finally { if (refreshLockRef.current.isCurrent(seq)) setArtifactProg(null); }
     });
@@ -138,7 +140,16 @@ export function PrivacyPoolsPanel({
         {state && !state.workerAvailable && (
           <AlertBanner tone="warn" title="Privacy Pools v2 proving worker not ready on this device" actions={syncing || loading || loadingPoolStats ? <span className="inline-flex items-center gap-1.5 text-[12px] text-sec"><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />{syncing ? "Waiting for sync…" : "Refreshing…"}</span> : <button type="button" className="cloak-btn-secondary" onClick={() => void refreshAll()}>Refresh</button>}>
             <p className="text-sec">{syncing ? "Waiting for the active wallet sync to finish before re-checking the Privacy Pools v2 worker…" : (state.workerHint || "Install the anon_funds_ppv2 runtime pack (or bubblewrap on Linux) to generate Privacy Pools v2 proofs locally.")}</p>
+            <p className="mt-1 font-mono-cloak text-[11px] break-all text-sec">Runtime pack source: <a href="https://github.com/regents-ai/cloak/releases" target="_blank" rel="noreferrer" className="text-info hover:underline">https://github.com/regents-ai/cloak/releases</a></p>
           </AlertBanner>
+        )}
+        {prewarmVerifiedNotice && state?.artifactsReady && (
+          <AlertBanner tone="ok" title="Privacy Pools v2 circuits verified & cached" actions={<button type="button" className="cloak-btn-secondary" onClick={() => setPrewarmVerifiedNotice(false)}>Dismiss</button>}>
+            <p className="text-sec">All SHA-256-pinned Groth16 circuit artifacts are verified locally and ready for proving.</p>
+          </AlertBanner>
+        )}
+        {state && (!state.artifactsReady || panelOp.isBusy("prewarm")) && (
+          <p className="font-mono-cloak text-[11px] break-all text-sec">SHA-256 pinned circuits source: <a href="https://github.com/0xbow-io/privacy-pools-v2-monorepo/tree/61fac03acd1fc306164ddc234f7fac4147d04493/packages/circuits" target="_blank" rel="noreferrer" className="text-info hover:underline">https://github.com/0xbow-io/privacy-pools-v2-monorepo/tree/61fac03acd1fc306164ddc234f7fac4147d04493/packages/circuits</a></p>
         )}
         <MetricStrip cols="grid-cols-2 sm:grid-cols-4" items={[
           { label: "ASP synced block", value: state?.syncedBlock ? state.syncedBlock.toLocaleString() : "Not synced" },

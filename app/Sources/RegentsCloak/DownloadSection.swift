@@ -1,6 +1,74 @@
 import CloakSupervisor
 import SwiftUI
 
+/// Truncates a long hex/identifier string keeping `head` leading and `tail` trailing characters.
+func cloakShortMiddle(_ value: String, head: Int = 10, tail: Int = 6) -> String {
+    value.count > head + tail + 3 ? "\(value.prefix(head))…\(value.suffix(tail))" : value
+}
+
+/// Shared non-vanishing download/setup card for verified runtime packs: always shows the full
+/// clickable URL, exact bytes/percent + Cancel while downloading, Retry on failure, and a
+/// dismissible Verified Completion state so users never see an install banner vanish abruptly.
+struct RuntimePackInstallCard: View {
+    let title: String; let pack: Manifest.RuntimePack?; let state: RuntimePackManager.PackState
+    let fallbackURL: URL; let summary: String; let offlineNotice: String
+    let online: Bool; var busyNote: String? = nil; var routeLabel: String? = nil; var errorDetail: String? = nil
+    var readyDetail: String? = nil; var activateLabel: String? = nil; var activating: Bool = false
+    let onStart: () -> Void; let onCancel: () -> Void; var onActivate: (() -> Void)? = nil; var onDismiss: (() -> Void)? = nil
+
+    var body: some View {
+        let sourceURL = pack?.archiveURL ?? fallbackURL
+        let isStale: Bool = if case .stalePin = state { true } else { false }
+        let suffix = routeLabel.map { " \($0)" } ?? ""
+        VStack(alignment: .leading, spacing: 8) {
+            Label(
+                isStale ? "\(title) update required" : (state.isReady ? "\(title) installed & verified" : title),
+                systemImage: state.isBusy ? "arrow.down.circle" : (state.isReady ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+            ).font(.callout.weight(.semibold)).foregroundStyle(state.isReady ? .green : (state.isBusy ? Color.primary : .orange))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(isStale ? "Installed files match an earlier Cloak release. Update to match this build’s SHA-256 pin." : (state.isReady ? (readyDetail ?? "Verified against this build’s SHA-256 pin.") : summary))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            DownloadSourceLink(url: sourceURL)
+            if let pack {
+                let sizeText = CloakByteFormat.string(pack.archiveSize)
+                if case .downloading(let done, let total) = state, total > 0 {
+                    let clamped = min(max(Int64(0), done), total), pct = Int((Double(clamped) / Double(total) * 100).rounded())
+                    ProgressView(value: Double(clamped), total: Double(total)).controlSize(.small).accessibilityLabel("\(title) download")
+                    HStack(spacing: 8) {
+                        Text("Downloading \(CloakByteFormat.string(clamped)) / \(CloakByteFormat.string(total)) (\(pct)%)\(suffix)…")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("Cancel Download", action: onCancel).controlSize(.small).fixedSize()
+                    }
+                } else if case .extracting = state {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Verifying SHA-256 and unpacking…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("Cancel Download", action: onCancel).controlSize(.small).fixedSize()
+                    }
+                } else if let busyNote {
+                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busyNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                } else if state.isReady {
+                    HStack(spacing: 8) {
+                        if activating { ProgressView().controlSize(.small); Text("Activating…").font(.caption).foregroundStyle(.secondary) }
+                        else if let onActivate, let activateLabel { Button(activateLabel, action: onActivate).buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
+                        if let onDismiss { Button("Dismiss", action: onDismiss).controlSize(.small).fixedSize() }
+                    }
+                } else {
+                    if case .failed(let msg) = state { Text(msg).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                    else if let errorDetail { Text(errorDetail).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                    if !online { InlineNoticeBanner(offlineNotice, title: "Offline (Local Only)", tone: .off, symbol: "lock.fill") }
+                    let label = isStale ? "Update \(sizeText)\(suffix)" : ({ if case .failed = state { return "Retry Download (\(sizeText))" }; return "Download \(sizeText)\(suffix)" }())
+                    Button(label, action: onStart).buttonStyle(.cloakProminent).controlSize(.small).disabled(!online).fixedSize()
+                }
+            } else {
+                InlineNoticeBanner(summary, title: "\(title) Unavailable in This Build", tone: .attention, symbol: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+}
+
 /// Displays the full, untruncated clickable source/download URL beside any app download.
 struct DownloadSourceLink: View {
     let url: URL

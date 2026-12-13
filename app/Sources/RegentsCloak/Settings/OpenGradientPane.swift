@@ -59,7 +59,7 @@ struct OpenGradientPane: View {
         if let summary = og.doctorSummary {
             Section("OpenGradient Status") {
                 ScrollView { Text(summary).font(.caption.monospaced()).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }.frame(maxHeight: 130)
-                HStack(spacing: 8) { Button("Copy") { copyToPasteboard(summary) }.controlSize(.small); Button("Dismiss") { og.doctorSummary = nil }.controlSize(.small) }
+                HStack(spacing: 8) { Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(summary, forType: .string) }.controlSize(.small); Button("Dismiss") { og.doctorSummary = nil }.controlSize(.small) }
             }
         }
         let shownTab = previewTab ?? tab
@@ -68,10 +68,10 @@ struct OpenGradientPane: View {
             Section("Latest Verified Reply") {
                 ScrollView { Text(res.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 220)
                 LabeledContent("Verified Locally", value: res.receipt.verifiedLocally ? "RSA-PSS-SHA256 Verified" : "Unverified")
-                copyableMonoRow("TEE Enclave", value: res.receipt.teeId); copyableMonoRow("PCR Measurement", value: res.receipt.pcrHash)
+                CopyableMonoRow(label: "TEE Enclave", value: res.receipt.teeId); CopyableMonoRow(label: "PCR Measurement", value: res.receipt.pcrHash)
                 if let sm = res.receipt.settlementMode { LabeledContent("Settlement Mode", value: sm) }
-                if let tx = res.receipt.paymentTxHash { copyableMonoRow("Base $OPG Payment Tx", value: tx) }
-                if let stx = res.receipt.settlementTxHash { copyableMonoRow("Settlement Tx", value: stx) }
+                if let tx = res.receipt.paymentTxHash { CopyableMonoRow(label: "Base $OPG Payment Tx", value: tx) }
+                if let stx = res.receipt.settlementTxHash { CopyableMonoRow(label: "Settlement Tx", value: stx) }
             }
         }
     }
@@ -80,8 +80,8 @@ struct OpenGradientPane: View {
         Section("Track 1 · OpenGradient Private (Confidential OHTTP · No Wallet)") {
             Text("HPKE-encrypts your prompt client-side to an on-chain registered TEE (`DHKEM-X25519 + ChaCha20-Poly1305`) and verifies the enclave's RSA-PSS signature locally before releasing plaintext. Relay sees account/IP + ciphertext only; commercial upstream LLM providers (OpenAI, Anthropic, Google, xAI) still receive plaintext from the proxy enclave.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             LabeledContent("Auth Status", value: authStatusLabel(og.status?.authKind))
-            if let email = og.status?.accountEmail, !email.isEmpty { copyableMonoRow("Account", value: email) }
-            copyableMonoRow("OHTTP Relay", value: og.status?.relayUrl ?? "https://chat-api.memchat.io/api/v1/developer/ohttp")
+            if let email = og.status?.accountEmail, !email.isEmpty { CopyableMonoRow(label: "Account", value: email) }
+            CopyableMonoRow(label: "OHTTP Relay", value: og.status?.relayUrl ?? "https://chat-api.memchat.io/api/v1/developer/ohttp")
             let keyField = SecureField("Developer API Key", text: $apiKeyDraft, prompt: Text("Paste key (df_sk_…)")).labelsHidden().textFieldStyle(.roundedBorder).focused($apiKeyFocused)
                 .onSubmit { guard og.busyMessage == nil, !apiKeyDraft.trimmingCharacters(in: .whitespaces).isEmpty else { return }; og.saveApiKey(apiKeyDraft); apiKeyDraft = "" }
             let saveBtn = Button("Save Key") { og.saveApiKey(apiKeyDraft); apiKeyDraft = "" }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(og.busyMessage != nil || apiKeyDraft.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -128,13 +128,13 @@ struct OpenGradientPane: View {
                     }
                 }
                 if let addr = og.walletAddress {
-                    copyableMonoRow("Isolated Base Wallet", value: addr)
+                    CopyableMonoRow(label: "Isolated Base Wallet", value: addr)
                     HStack(spacing: 8) { ExportPrivateKeyButton(title: "OpenGradient Wallet", address: addr, loadKey: { try OpenGradientWalletKeychain.key() }); Spacer(minLength: 0) }
                     if let w = og.opgWallet {
                         LabeledContent("$OPG Balance", value: w.opgBalanceDisplay)
                         let allowance = formatPermit2Allowance(w.permit2AllowanceDisplay)
                         if allowance.isUnlimited {
-                            copyableMonoRow("Permit2 Allowance", value: w.permit2AllowanceDisplay, display: "Unlimited", tooltip: "Raw allowance: \(w.permit2AllowanceDisplay) OPG")
+                            CopyableMonoRow(label: "Permit2 Allowance", value: w.permit2AllowanceDisplay, display: "Unlimited", tooltip: "Raw allowance: \(w.permit2AllowanceDisplay) OPG")
                         } else {
                             LabeledContent("Permit2 Allowance", value: allowance.display)
                         }
@@ -198,7 +198,7 @@ struct OpenGradientPane: View {
                 VStack(alignment: .leading, spacing: 6) { pcrField; HStack { Spacer(minLength: 0); pcrBtns } }
             }
             if let activePin = og.status?.expectedPcrHash {
-                copyableMonoRow("Active PCR Pin", value: activePin)
+                CopyableMonoRow(label: "Active PCR Pin", value: activePin)
             }
         }
         if !og.activeTees.isEmpty {
@@ -221,11 +221,11 @@ struct OpenGradientPane: View {
                                     .lineLimit(1).truncationMode(.middle)
                                     .help(tee.endpoint)
                                 Spacer(minLength: 4)
-                                Button("Copy PCR") { copyToPasteboard(tee.pcrHash) }
+                                Button("Copy PCR") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(tee.pcrHash, forType: .string) }
                                     .controlSize(.mini)
                                     .help(tee.pcrHash)
                             }
-                            Text("TEE \(shortMiddle(tee.teeId)) · PCR \(shortMiddle(tee.pcrHash)) · OHTTP: \(tee.hasOhttp ? "yes" : "no") · TLS pin: \(tee.hasTlsPin ? "yes" : "no")")
+                            Text("TEE \(cloakShortMiddle(tee.teeId)) · PCR \(cloakShortMiddle(tee.pcrHash)) · OHTTP: \(tee.hasOhttp ? "yes" : "no") · TLS pin: \(tee.hasTlsPin ? "yes" : "no")")
                                 .font(.caption.monospaced()).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle)
                                 .help("TEE: \(tee.teeId)\nPCR: \(tee.pcrHash)\nPayTo: \(tee.paymentAddress)")
@@ -260,7 +260,7 @@ struct OpenGradientPane: View {
                                 .foregroundStyle(r.verifiedLocally ? .green : .red)
                                 .fixedSize()
                         }
-                        Text("TEE \(shortMiddle(r.teeId)) · req \(shortMiddle(r.requestHash)) · out \(shortMiddle(r.outputHash))")
+                        Text("TEE \(cloakShortMiddle(r.teeId)) · req \(cloakShortMiddle(r.requestHash)) · out \(cloakShortMiddle(r.outputHash))")
                             .font(.caption2.monospaced()).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                             .help("TEE: \(r.teeId)\nReq: \(r.requestHash)\nOut: \(r.outputHash)")
@@ -310,20 +310,6 @@ struct OpenGradientPane: View {
         )
     }
 
-    @ViewBuilder private func copyableMonoRow(_ label: String, value: String, display: String? = nil, tooltip: String? = nil) -> some View {
-        LabeledContent(label) {
-            HStack(spacing: 6) {
-                Text(display ?? value)
-                    .font(.caption.monospaced())
-                    .lineLimit(1).truncationMode(.middle)
-                    .textSelection(.enabled)
-                    .help(tooltip ?? value)
-                Button("Copy") { copyToPasteboard(value) }
-                    .controlSize(.mini)
-            }
-        }
-    }
-
     private func authStatusLabel(_ kind: String?) -> String {
         switch kind {
         case "developerApiKey": return "Developer API Key"
@@ -341,15 +327,5 @@ struct OpenGradientPane: View {
             return ("Unlimited", true)
         }
         return (raw, false)
-    }
-
-    private func shortMiddle(_ s: String, head: Int = 10, tail: Int = 6) -> String {
-        guard s.count > head + tail + 3 else { return s }
-        return "\(s.prefix(head))…\(s.suffix(tail))"
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
     }
 }

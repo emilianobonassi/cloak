@@ -8,25 +8,24 @@
 //! - On lost/ambiguous response after dispatch: marks `OperationState::OutcomeUnknown` +
 //!   `CostStatus::CostPending` with `"Answer unavailable. Charge status pending."` (never auto-replays).
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::sync::Mutex;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    AMBIGUOUS_CHARGE_NOTICE, ORBIO_API_V1_BASE, ORBIO_SCOPE_INFRA, OrbioError,
-    OrbioInfraCallRequest, OrbioInfraCallResult, OrbioInfraToolSpec, OrbioSpendSink,
-    ReservationDropGuard, broker::{OrbioNetworkBroker, WorkerHttpRequest},
-    extract_upstream_error, format_micro_usd_credit, oauth::OrbioOAuthManager,
-    parse_json_items, parse_object_args_and_max_cost, settle_tool_cost, validate_tool_name,
+    AMBIGUOUS_CHARGE_NOTICE, ORBIO_SCOPE_INFRA, OrbioError, OrbioInfraCallRequest,
+    OrbioInfraCallResult, OrbioInfraToolSpec, OrbioSpendSink, ReservationDropGuard,
+    authorize_orbio_spend, broker::OrbioNetworkBroker, extract_upstream_error,
+    format_micro_usd_credit, oauth::OrbioOAuthManager, parse_json_items,
+    parse_object_args_and_max_cost, post_orbio_tool_json, settle_tool_cost, validate_tool_name,
     worker_get_bytes,
 };
 use crate::{
     provider_registry::ProviderId,
     security_profile::SecurityProfile,
-    spend_guard::{SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote},
+    spend_guard::{SpendLedger, SpendPolicy},
     state::sha256,
     task_grant::{CostStatus, OperationJournal, OperationState},
 };
@@ -211,28 +210,16 @@ pub async fn call_infra_tool_with_sink(
     let args_sha = hex::encode(sha256(&payload));
 
     let reservation_id = if mutates {
-        let quote = SpendQuote {
-            idempotency_key: idempotency_key.clone(),
-            app_id: None,
-            service: format!("orbio.infra.{tool_name}"),
-            provider: "orbio_gateway".into(),
-            recipient: None,
-            network: None,
-            expected_chain_id: None,
-            asset: "Orbio USD".into(),
+        Some(authorize_orbio_spend(
+            spend_sink,
+            spend_policy,
+            &idempotency_key,
+            format!("orbio.infra.{tool_name}"),
             max_micro_usd,
-            leaves_this_device: format!("Funded Orbio managed infrastructure operation '{tool_name}'."),
-            funding_kind: SpendFundingKind::AccountCredit,
-        };
-        match spend_sink.authorize(&quote, spend_policy, now) {
-            SpendDecision::Approved { reservation_id } => Some(reservation_id),
-            SpendDecision::IdempotentReplay { .. } => {
-                return Err(OrbioError::BudgetRejected(
-                    "Orbio infra operation with this idempotency key already settled.".into(),
-                ));
-            }
-            SpendDecision::Rejected(rej) => return Err(OrbioError::BudgetRejected(rej.to_string())),
-        }
+            format!("Funded Orbio managed infrastructure operation '{tool_name}'."),
+            "Orbio infra operation with this idempotency key already settled.",
+            now,
+        )?)
     } else {
         None
     };
@@ -270,21 +257,10 @@ pub async fn call_infra_tool_with_sink(
     }
     drop_guard.dispatched = true;
 
-    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
-    let mut headers = BTreeMap::new();
-    headers.insert("content-type".into(), "application/json".into());
-    headers.insert("idempotency-key".into(), idempotency_key.clone());
-
-    let http_req = WorkerHttpRequest {
-        method: "POST".into(),
-        url: format!("{base}/infra/tools/{tool_name}"),
-        headers,
-        body_base64: Some(BASE64.encode(&payload)),
-    };
-
-    let resp = match broker
-        .execute_worker_request(profile, &http_req, Some(token.as_str()), req.via_tor)
-        .await
+    let (status, parsed) = match post_orbio_tool_json(
+        profile, broker, api_v1_base, &format!("/infra/tools/{tool_name}"), &payload, &idempotency_key, token.as_str(), req.via_tor,
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => {
@@ -300,22 +276,19 @@ pub async fn call_infra_tool_with_sink(
             });
         }
     };
-
-    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
     drop_guard.armed = false;
 
-    if !(200..300).contains(&resp.status) {
-        let (st, cost) = if resp.status < 500 {
+    if !(200..300).contains(&status) {
+        let (st, cost) = if status < 500 {
             (OperationState::Cancelled, None)
         } else {
             (OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
         };
         if let Ok(mut j) = journal.lock() { let _ = j.transition(op_rec.operation_id, st, cost, Utc::now()); }
         if let Some(rid) = reservation_id {
-            if resp.status < 500 { spend_sink.release(rid, true); } else { spend_sink.mark_ambiguous(rid, None); }
+            if status < 500 { spend_sink.release(rid, true); } else { spend_sink.mark_ambiguous(rid, None); }
         }
-        return Err(extract_upstream_error(resp.status, &parsed, "infra_error", "Orbio infra request failed"));
+        return Err(extract_upstream_error(status, &parsed, "infra_error", "Orbio infra request failed"));
     }
 
     let cost_status = reservation_id

@@ -363,12 +363,12 @@ struct ActionRow<Trailing: View>: View {
 
 /// Labeled monospaced value row with optional status pill and copy button.
 struct CopyableMonoRow: View {
-    let label: String; let value: String; var copyTitle = "Copy"; var maxWidth: CGFloat? = 230; var pill: (String, Tone)? = nil; var buttonSide: CGFloat = 26
+    let label: String; let value: String; var display: String? = nil; var tooltip: String? = nil; var copyTitle = "Copy"; var maxWidth: CGFloat? = 230; var pill: (String, Tone)? = nil; var buttonSide: CGFloat = 26
     var body: some View {
         LabeledContent(label) {
             HStack(spacing: 4) {
                 if let pill { StatusPill(pill.0, pill.1).fixedSize() }
-                Text(value).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(maxWidth: maxWidth, alignment: .trailing).help(value)
+                Text(display ?? value).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(maxWidth: maxWidth, alignment: .trailing).help(tooltip ?? value)
                 CopyButton(copyTitle, side: buttonSide, text: value).overhanging()
             }
         }

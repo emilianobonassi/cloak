@@ -27,7 +27,8 @@ extension AgentsView {
             HStack(spacing: 8) {
                 Button(yukonInstallingSkill ? "Installing…" : (yukonSkillInstalled ? "Update regents-yukon Skill" : "Install regents-yukon Skill")) {
                     installYukonSkill()
-                }.controlSize(.small).disabled(yukonInstallingSkill)
+                }.controlSize(.small).disabled(yukonInstallingSkill || !settings.securityProfile.allowsAnyCloud)
+                    .tip(settings.securityProfile.allowsAnyCloud ? "Download and install the regents-yukon SKILL.md locally." : "Switch Connections off Local only to download regents-yukon.")
                 if yukonSkillInstalled { StatusPill("Skill installed", .ready) }
                 Spacer(minLength: 4)
                 CopyButton("Copy Guarded Command", side: 22, concealed: true, text: yukonCommandText(cfg)).disabled(decision != .allow)
@@ -35,6 +36,7 @@ extension AgentsView {
                     if let url = URL(string: "https://regents.sh/keyfleet/personal") { NSWorkspace.shared.open(url) }
                 }.controlSize(.small).buttonStyle(.borderless)
             }
+            DownloadSourceLink(url: YukonRunnerConfig.skillURL)
 
             if let yukonNote {
                 Text(yukonNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

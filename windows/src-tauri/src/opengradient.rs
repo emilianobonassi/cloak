@@ -13,10 +13,6 @@ use cloak_door::providers::shared_opengradient_service;
 use serde_json::{Value, json};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-};
 
 use crate::{AppError, CloakRuntime, funds, lock_state, sync_tray_and_emit};
 
@@ -31,22 +27,6 @@ fn map_og_err(e: OpenGradientError) -> AppError {
 fn cli_auth_listener_task() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> {
     static T: OnceLock<Mutex<Option<tokio::task::JoinHandle<()>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(None))
-}
-
-fn allowed_cli_auth_origin(req: &str) -> Option<&'static str> {
-    let header_block = req.split("\r\n\r\n").next().unwrap_or(req);
-    for line in header_block.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("origin")
-        {
-            return match v.trim() {
-                "https://chat.opengradient.ai" => Some("https://chat.opengradient.ai"),
-                "https://app.opengradient.ai" => Some("https://app.opengradient.ai"),
-                _ => None,
-            };
-        }
-    }
-    None
 }
 
 pub(crate) fn opengradient_service(rt: &CloakRuntime) -> Arc<OpenGradientService> {
@@ -100,23 +80,16 @@ pub async fn opengradient_action(
                 prev.abort();
                 tokio::task::yield_now().await;
             }
-            let listener = match TcpListener::bind(("127.0.0.1", port)).await {
-                Ok(l) => l,
-                Err(_) if port != 0 => {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    TcpListener::bind(("127.0.0.1", port))
-                        .await
-                        .map_err(|e| AppError::Runtime(format!("Could not listen on 127.0.0.1:{port} for OpenGradient sign-in: {e}")))?
-                }
-                Err(e) => return Err(AppError::Runtime(format!("Could not listen on 127.0.0.1:{port} for OpenGradient sign-in: {e}"))),
-            };
-            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-            let auth_url = OpenGradientService::build_cli_auth_url(bound_port);
+            let (listener, bound_port, auth_url) = OpenGradientService::bind_cli_auth_listener(port)
+                .await
+                .map_err(AppError::Runtime)?;
             let svc_bg = Arc::clone(&svc);
             let app_bg = app.clone();
             let rt_bg = Arc::clone(&rt);
             let handle = tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(120), accept_cli_auth_callback(listener, svc_bg, app_bg, rt_bg)).await;
+                if matches!(tokio::time::timeout(Duration::from_secs(120), OpenGradientService::accept_cli_auth_loopback(listener, svc_bg)).await, Ok(true)) {
+                    sync_tray_and_emit(&app_bg, &rt_bg.snapshot());
+                }
             });
             *cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             let _ = app.opener().open_url(&auth_url, None::<&str>);
@@ -192,57 +165,5 @@ pub async fn opengradient_action(
             Ok(json!({ "cleared": true }))
         }
         _ => Err(AppError::InvalidInput(format!("Unknown opengradient action '{action}'"))),
-    }
-}
-
-async fn accept_cli_auth_callback(listener: TcpListener, svc: Arc<OpenGradientService>, app: AppHandle, rt: Arc<CloakRuntime>) {
-    for _ in 0..8 {
-        let Ok((mut stream, _)) = listener.accept().await else { return };
-        let mut buf = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 4096];
-        let mut expected_len: Option<usize> = None;
-        while buf.len() < 32_768 {
-            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await else { break };
-            if n == 0 { break; }
-            buf.extend_from_slice(&chunk[..n]);
-            if expected_len.is_none()
-                && let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                let headers = String::from_utf8_lossy(&buf[..idx]);
-                if headers.starts_with("OPTIONS ") {
-                    expected_len = Some(idx + 4);
-                } else {
-                    let cl = headers.lines().find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
-                    }).unwrap_or(0);
-                    expected_len = Some(idx + 4 + cl);
-                }
-            }
-            if expected_len.is_some_and(|want| buf.len() >= want) { break; }
-        }
-        if buf.is_empty() { continue; }
-        let req = String::from_utf8_lossy(&buf);
-        let Some(origin) = allowed_cli_auth_origin(&req) else {
-            let forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"ok\":false,\"error\":\"origin\"}";
-            let _ = stream.write_all(forbidden.as_bytes()).await;
-            continue;
-        };
-        if req.starts_with("OPTIONS ") {
-            let resp = format!("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n");
-            let _ = stream.write_all(resp.as_bytes()).await;
-            continue;
-        }
-        if let Some(idx) = req.find("\r\n\r\n") {
-            let body = &req[idx + 4..];
-            if let Ok(bundle) = serde_json::from_str::<Value>(body.trim()) && svc.ingest_cli_auth_bundle(&bundle).is_ok() {
-                let ok = format!("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{{\"ok\":true}}");
-                let _ = stream.write_all(ok.as_bytes()).await;
-                sync_tray_and_emit(&app, &rt.snapshot());
-                return;
-            }
-        }
-        let bad = format!("HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nContent-Length: 12\r\n\r\n{{\"ok\":false}}");
-        let _ = stream.write_all(bad.as_bytes()).await;
     }
 }

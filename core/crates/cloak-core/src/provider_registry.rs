@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use crate::security_profile::{DoorRoute, SecurityProfile};
+use crate::hyperv_guest::zkapi_supported_on_platform;
+use crate::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
 
 pub const BUNDLED_PROVIDER_CATALOG_JSON: &str = include_str!("../../../../reference/provider-catalog.v1.json");
 
@@ -105,6 +106,11 @@ pub struct EndpointCapabilities {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub struct PlatformSupport { pub macos: bool, pub linux: bool, pub windows: bool }
+impl PlatformSupport {
+    pub const fn supports(self, platform: PlatformKind) -> bool {
+        match platform { PlatformKind::Macos => self.macos, PlatformKind::Linux => self.linux, PlatformKind::Windows => self.windows }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub enum ExecutionLocation { ThisDevice, ExternalLoopback, DirectCloudHost, RoutedGatewayAndHost }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
@@ -225,17 +231,26 @@ impl ProviderRegistry {
         })
     }
     pub fn evaluate_taxonomy(&self, ctx: &RuntimePrivacyContext) -> EvaluatedPrivacyTaxonomy {
+        let platform = PlatformKind::current();
         let providers = self.taxonomy.providers.iter().map(|spec| {
+            let platform_ok = if spec.provider_id == "zkapi" {
+                zkapi_supported_on_platform(platform)
+            } else {
+                spec.catalog_ids.is_empty()
+                    || spec.catalog_ids.iter().any(|cid| self.providers.get(cid).is_none_or(|d| d.supported_platforms.supports(platform)))
+            };
             let modes = spec.modes.iter().map(|m| {
-                let runnable = match m.toggle_gate.as_deref() {
+                let mut runnable = platform_ok && match m.toggle_gate.as_deref() {
                     Some("veniceAllTiers") => ctx.venice_all_tiers, Some("surplusRequireZdr") => ctx.surplus_require_zdr,
                     Some("notSurplusRequireZdr") => !ctx.surplus_require_zdr, Some("engyRequireZdr") => ctx.engy_require_zdr,
                     Some("notEngyRequireZdr") => !ctx.engy_require_zdr, Some("openrouterRequireZdr") => ctx.openrouter_require_zdr,
                     Some("notOpenrouterRequireZdr") => !ctx.openrouter_require_zdr, Some("primeShowGateway") => ctx.prime_show_gateway,
                     _ => m.runnable_by_default,
                 };
+                if spec.provider_id == "chutes" && m.id == "https" && ctx.chutes_e2ee_enabled { runnable = false; }
                 let tor_active = match m.tor_gate.as_str() {
-                    "required" => true, "tokenTor" => ctx.token_tor && ctx.tor_running, "nearTor" => ctx.near_tor && ctx.tor_running,
+                    "required" => { if !ctx.tor_running { runnable = false; } ctx.tor_running }
+                    "tokenTor" => ctx.token_tor && ctx.tor_running, "nearTor" => ctx.near_tor && ctx.tor_running,
                     "orbioTor" => ctx.orbio_tor && ctx.tor_running, "primeTor" => ctx.prime_tor && ctx.tor_running, _ => false,
                 };
                 let enforced: Vec<CloudPrivacyTag> = if runnable {

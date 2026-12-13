@@ -246,3 +246,57 @@ pub fn with_taskmarket_lock<T>(tm_dir: &Path, f: impl FnOnce() -> Result<T, Task
     pub fn loopback_port(&self) -> u16 { self.port }
 }
 #[cfg(unix)] impl Drop for UnixTorBridge { fn drop(&mut self) { if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); } } }
+
+/// Shared thread-safe Tor SOCKS5 proxy resolver supporting both TCP (`socks5h://host:port`)
+/// and macOS/Linux Unix domain sockets (via a lazily cached `UnixTorBridge`).
+pub struct TorSocksResolver {
+    raw: Mutex<Option<String>>,
+    #[cfg(unix)]
+    bridge: Mutex<Option<(String, UnixTorBridge)>>,
+}
+
+impl TorSocksResolver {
+    pub fn new(proxy: Option<String>) -> Self {
+        Self {
+            raw: Mutex::new(proxy.filter(|s| !s.trim().is_empty())),
+            #[cfg(unix)]
+            bridge: Mutex::new(None),
+        }
+    }
+
+    pub fn set(&self, proxy: Option<String>) {
+        let next = proxy.filter(|s| !s.trim().is_empty());
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let changed = self.raw.lock().map(|mut g| { let c = *g != next; *g = next; c }).unwrap_or(false);
+        #[cfg(unix)]
+        if changed && let Ok(mut b) = self.bridge.lock() { *b = None; }
+    }
+
+    pub fn raw(&self) -> Option<String> { self.raw.lock().ok().and_then(|g| g.clone()) }
+    pub fn is_configured(&self) -> bool { self.raw().is_some() }
+
+    pub fn resolve_proxy_url(&self, missing_msg: &str) -> Result<String, String> {
+        let Some(raw) = self.raw() else { return Err(missing_msg.into()); };
+        let trimmed = raw.trim();
+        #[cfg(unix)]
+        {
+            let unix_path = trimmed
+                .strip_prefix("unix://")
+                .or_else(|| trimmed.strip_prefix("socks5h://").filter(|rest| rest.starts_with('/')))
+                .or_else(|| trimmed.strip_prefix("socks5://").filter(|rest| rest.starts_with('/')))
+                .or_else(|| trimmed.starts_with('/').then_some(trimmed));
+            if let Some(sock_path) = unix_path {
+                let mut g = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached, bridge)) = g.as_ref() && cached == sock_path {
+                    return Ok(format!("socks5h://127.0.0.1:{}", bridge.loopback_port()));
+                }
+                let bridge = UnixTorBridge::start(sock_path.to_string())
+                    .map_err(|e| format!("Tor Unix socket bridge failed: {e}"))?;
+                let port = bridge.loopback_port();
+                *g = Some((sock_path.to_string(), bridge));
+                return Ok(format!("socks5h://127.0.0.1:{port}"));
+            }
+        }
+        Ok(if trimmed.contains("://") { trimmed.to_string() } else { format!("socks5h://{trimmed}") })
+    }
+}

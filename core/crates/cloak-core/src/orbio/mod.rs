@@ -731,6 +731,67 @@ pub(super) fn settle_tool_cost(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn authorize_orbio_spend(
+    spend_sink: &dyn OrbioSpendSink,
+    spend_policy: &crate::spend_guard::SpendPolicy,
+    idempotency_key: &str,
+    service: String,
+    max_micro_usd: u64,
+    leaves_this_device: String,
+    replay_msg: &str,
+    now: DateTime<Utc>,
+) -> Result<Uuid, OrbioError> {
+    use crate::spend_guard::{SpendDecision, SpendFundingKind, SpendQuote};
+    let quote = SpendQuote {
+        idempotency_key: idempotency_key.to_string(),
+        app_id: None,
+        service,
+        provider: "orbio_gateway".into(),
+        recipient: None,
+        network: None,
+        expected_chain_id: None,
+        asset: "Orbio USD".into(),
+        max_micro_usd,
+        leaves_this_device,
+        funding_kind: SpendFundingKind::AccountCredit,
+    };
+    match spend_sink.authorize(&quote, spend_policy, now) {
+        SpendDecision::Approved { reservation_id } => Ok(reservation_id),
+        SpendDecision::IdempotentReplay { .. } => Err(OrbioError::BudgetRejected(replay_msg.into())),
+        SpendDecision::Rejected(rej) => Err(OrbioError::BudgetRejected(rej.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn post_orbio_tool_json(
+    profile: crate::security_profile::SecurityProfile,
+    broker: &broker::OrbioNetworkBroker,
+    api_v1_base: Option<&str>,
+    path: &str,
+    payload: &[u8],
+    idempotency_key: &str,
+    token: &str,
+    via_tor: bool,
+) -> Result<(u16, Value), OrbioError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    let base = api_v1_base.unwrap_or(ORBIO_API_V1_BASE).trim_end_matches('/');
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    headers.insert("idempotency-key".into(), idempotency_key.to_string());
+    let http_req = broker::WorkerHttpRequest {
+        method: "POST".into(),
+        url: format!("{base}{path}"),
+        headers,
+        body_base64: Some(BASE64.encode(payload)),
+    };
+    let resp = broker.execute_worker_request(profile, &http_req, Some(token), via_tor).await?;
+    let bytes = BASE64.decode(&resp.body_base64).unwrap_or_default();
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    Ok((resp.status, parsed))
+}
+
 pub(super) struct ReservationDropGuard<'a> {
     pub journal: Option<(&'a std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
     pub spend_sink: &'a dyn OrbioSpendSink,
