@@ -103,7 +103,7 @@ struct TacitWorkspaceView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(alignment: .top, spacing: 8) {
                                     Text(c.label).font(.callout.weight(.medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true).frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                    ShieldedWalletPill(words: c.category, color: .secondary)
+                                    ShieldedWalletPill(words: c.category, color: .secondary, flexible: true)
                                 }
                                 ShieldedWalletAddress(address: c.address, sensitive: false)
                                 Text(c.note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

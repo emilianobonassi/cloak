@@ -55,18 +55,22 @@ final class TacitPreviewSession {
     var selectedTab: Tab = .starfish
     let registry: TacitRegistrySnapshotDTO? = try? CloakFFI.invoke("starfish.registry")
 
-    var archiveInput = "", archiveFilter = ""
+    var archiveInput = ""
+    var archiveFilter = ""
     private(set) var archiveState: ArchiveState = .idle
     private(set) var proverState: ProverState = .unchecked
     var ceremonyTransportOptIn = false
 
     var payAsset: TacitAsset = .eth
-    var payAmount = "", payMemo = ""
+    var payAmount = ""
+    var payMemo = ""
     private(set) var payDraft: TacitPayDraft?
     private(set) var payError: String?
 
-    @ObservationIgnored private var proverTask, archiveTask: Task<Void, Never>?
-    @ObservationIgnored private var proverRunID: UInt64 = 0, archiveRunID: UInt64 = 0
+    @ObservationIgnored private var proverTask: Task<Void, Never>?
+    @ObservationIgnored private var archiveTask: Task<Void, Never>?
+    @ObservationIgnored private var proverRunID: UInt64 = 0
+    @ObservationIgnored private var archiveRunID: UInt64 = 0
 
     private init() {
         PrivateFundsLifecycle.shared.registerAdapter(.init(
