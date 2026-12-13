@@ -1013,7 +1013,7 @@ pub fn check_control_plane_policy(
 /// macOS/Linux loopback-to-Unix `UnixTorBridge` stays alive for the lifetime of the requests.
 pub(crate) struct ControlPlaneClient {
     client: reqwest::Client,
-    _tor_resolver: Option<cloak_core::taskmarket_tempo::TorSocksResolver>,
+    _tor_resolver: Option<cloak_core::TorSocksResolver>,
 }
 
 impl std::ops::Deref for ControlPlaneClient {
@@ -1031,7 +1031,7 @@ pub(crate) fn build_control_plane_client(
     via_tor: bool,
     timeout: Duration,
 ) -> Result<ControlPlaneClient, OpenFaceError> {
-    let resolver = cloak_core::taskmarket_tempo::TorSocksResolver::new(tor_socks_proxy.map(str::to_owned));
+    let resolver = cloak_core::TorSocksResolver::new(tor_socks_proxy.map(str::to_owned));
     let client = resolver.build_http_client(
         via_tor,
         timeout,
