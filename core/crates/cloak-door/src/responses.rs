@@ -60,24 +60,37 @@ impl ResponsesBridge {
         requested_model: &str,
         streaming: bool,
     ) -> Result<(&'static str, Vec<u8>), DoorFailure> {
-        let c = ParsedOpenAiCompletion::parse(completion, "call_")?;
+        let c = ParsedOpenAiCompletion::parse(completion)?;
         let resp_id = if c.raw_id.starts_with("resp_") { c.raw_id } else { format!("resp_{}", c.raw_id.replace("chatcmpl-", "")) };
-        let (created_at, text) = (c.created_at, c.text);
+        let (created_at, text, refusal) = (c.created_at, c.text, c.refusal.as_deref());
         let mut output_items: Vec<Value> = Vec::new();
         let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
-        let tool_calls_out: Vec<(String, String, String, String)> = c.tool_calls.into_iter().enumerate()
-            .map(|(idx, (call_id, name, args))| (format!("fc_{idx}_{}", &Uuid::new_v4().simple().to_string()[..12]), call_id, name, args))
-            .collect();
+        let mut tool_calls_out: Vec<(String, String, String, String)> = Vec::new();
+        for call in c.tool_calls {
+            let call_id = call.id.ok_or_else(DoorFailure::invalid_upstream)?;
+            let item_id = format!("fc_{}_{}", call.index, &Uuid::new_v4().simple().to_string()[..12]);
+            tool_calls_out.push((item_id, call_id, call.name, call.arguments));
+        }
+        let incomplete = match c.finish_reason.as_deref() {
+            Some("length") => Some("max_output_tokens"),
+            Some("content_filter") => Some("content_filter"),
+            _ => None,
+        };
+        let status = if incomplete.is_some() { "incomplete" } else { "completed" };
         let include_msg = !text.is_empty() || tool_calls_out.is_empty();
+        let part = match refusal {
+            Some(reason) => json!({"type": "refusal", "refusal": reason}),
+            None => json!({"type": "output_text", "text": text, "annotations": []}),
+        };
         if include_msg {
             output_items.push(json!({
-                "id": msg_id, "type": "message", "status": "completed", "role": "assistant",
-                "content": [{ "type": "output_text", "text": text, "annotations": [] }]
+                "id": msg_id, "type": "message", "status": status, "role": "assistant",
+                "content": [part]
             }));
         }
         for (item_id, call_id, name, args) in &tool_calls_out {
             output_items.push(json!({
-                "id": item_id, "type": "function_call", "status": "completed",
+                "id": item_id, "type": "function_call", "status": status,
                 "call_id": call_id, "name": name, "arguments": args
             }));
         }
@@ -86,7 +99,8 @@ impl ResponsesBridge {
             "total_tokens": c.input_tokens.saturating_add(c.output_tokens)
         });
         let full_response = json!({
-            "id": resp_id, "object": "response", "created_at": created_at, "status": "completed",
+            "id": resp_id, "object": "response", "created_at": created_at, "status": status,
+            "incomplete_details": incomplete.map(|reason| json!({"reason": reason})),
             "model": requested_model, "output": output_items, "output_text": text, "usage": usage_json
         });
         if !streaming {
@@ -105,23 +119,29 @@ impl ResponsesBridge {
                 "type": "response.output_item.added", "output_index": out_idx,
                 "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}
             }))?;
+            let (field, delta_event, done_event, value) = match refusal {
+                Some(reason) => ("refusal", "response.refusal.delta", "response.refusal.done", reason),
+                None => ("text", "response.output_text.delta", "response.output_text.done", text.as_str()),
+            };
+            let mut initial = part.clone();
+            initial[field] = json!("");
             push_sse_event(&mut sse, "response.content_part.added", json!({
                 "type": "response.content_part.added", "item_id": msg_id, "output_index": out_idx,
-                "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}
+                "content_index": 0, "part": initial
             }))?;
-            if !text.is_empty() {
-                push_sse_event(&mut sse, "response.output_text.delta", json!({
-                    "type": "response.output_text.delta", "item_id": msg_id, "output_index": out_idx,
-                    "content_index": 0, "delta": text
+            if !value.is_empty() {
+                push_sse_event(&mut sse, delta_event, json!({
+                    "type": delta_event, "item_id": msg_id, "output_index": out_idx,
+                    "content_index": 0, "delta": value
                 }))?;
             }
-            push_sse_event(&mut sse, "response.output_text.done", json!({
-                "type": "response.output_text.done", "item_id": msg_id, "output_index": out_idx,
-                "content_index": 0, "text": text
+            push_sse_event(&mut sse, done_event, json!({
+                "type": done_event, "item_id": msg_id, "output_index": out_idx,
+                "content_index": 0, (field): value
             }))?;
             push_sse_event(&mut sse, "response.content_part.done", json!({
                 "type": "response.content_part.done", "item_id": msg_id, "output_index": out_idx,
-                "content_index": 0, "part": {"type": "output_text", "text": text, "annotations": []}
+                "content_index": 0, "part": part
             }))?;
             push_sse_event(&mut sse, "response.output_item.done", json!({
                 "type": "response.output_item.done", "output_index": out_idx, "item": output_items[out_idx]
@@ -146,7 +166,8 @@ impl ResponsesBridge {
             }))?;
             out_idx += 1;
         }
-        push_sse_event(&mut sse, "response.completed", json!({"type": "response.completed", "response": full_response}))?;
+        let terminal = if incomplete.is_some() { "response.incomplete" } else { "response.completed" };
+        push_sse_event(&mut sse, terminal, json!({"type": terminal, "response": full_response}))?;
         Ok(("text/event-stream", sse))
     }
 }

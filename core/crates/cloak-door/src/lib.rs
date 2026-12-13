@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 mod asked;
+pub use asked::answer as chat_completion_answer;
 pub mod chat_stream;
 pub mod cloud;
 pub mod context_api;

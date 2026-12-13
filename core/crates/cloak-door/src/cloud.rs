@@ -753,9 +753,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                 return crate::providers::compat_stream(route, &s, &key, openai_body, redaction_map, transport).await;
             }
             let raw = self.complete(route, openai_body, identity).await?;
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            crate::server::emit_completion_as_stream(&tx, &raw, redaction_map.as_ref(), None).await?;
-            Ok(rx)
+            crate::provider_stream::completion_stream(raw, route.destination_host(), None, redaction_map)
         })
     }
     fn embeddings<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { self.local.embeddings(route, openai_body) } }

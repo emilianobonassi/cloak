@@ -83,6 +83,7 @@ extension Chat {
         answerStops[turn] = nil
         let lora = activeUnfilteredLora
         let warm = external != nil || builtInModel.map { supervisor.isLocalModelWarm($0, lora: lora) } == true
+        let requestID = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
             let grounding = isolated ? nil : await Task.detached(priority: .userInitiated) {
@@ -96,19 +97,21 @@ extension Chat {
             }
             let builtContext = await LocalContextBuilder.build(
                 query: promptText, options: contextOptions, attachments: attachments, visionIncluded: supportsImages)
-            guard !Task.isCancelled, self.answering[id]?.turn == turn else {
-                if self.answering[id]?.turn == turn { self.answering[id] = nil }
+            guard !Task.isCancelled, self.answering[id]?.requestID == requestID else {
+                if self.answering[id]?.requestID == requestID { self.answering[id] = nil }
                 return
             }
             let groundingBlock = grounding?.injectedSystemBlock.trimmingCharacters(in: .whitespacesAndNewlines)
             let localParts = [groundingBlock?.isEmpty == false ? groundingBlock : nil, projectNotesBlock, builtContext].compactMap { $0 }
             let localContext: String? = localParts.isEmpty ? nil : localParts.joined(separator: "\n\n")
             let messages = priorMessages + [.user(LocalContextBuilder.inject(localContext, into: promptText), images: currentImages)]
+            let partialCoalescer = self.localPartials(in: id, requestID: requestID)
+            defer { partialCoalescer.cancel() }
             let result: Result<LocalAnswer, AnswerStop>
             if let external {
                 do {
-                    let raw = try await Self.completeExternal(external, messages: messages, reasoningEffort: reasoningEffort, includeRich: true)
-                    guard !Task.isCancelled else { self.answered(turn, in: id, .failure(.stopped), model: modelName); return }
+                    let raw = try await Self.completeExternal(external, messages: messages, reasoningEffort: reasoningEffort, includeRich: true, onPartial: { partialCoalescer.push($0) })
+                    try Task.checkCancellation()
                     if let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
                        let choices = root["choices"] as? [[String: Any]],
                        let msg = choices.first?["message"] as? [String: Any],
@@ -125,16 +128,12 @@ extension Chat {
                     result = .failure(.failed(.workerUnavailable))
                 }
             } else if let model = builtInModel {
-                let partialCoalescer = PartialTokenCoalescer { [weak self] partial in
-                    guard let self, var current = self.answering[id], current.turn == turn else { return }
-                    current.stage = .answering; current.partial = partial; self.answering[id] = current
-                }
                 do throws(AnswerStop) {
                     result = .success(try await self.supervisor.answer(
                         messages, with: model, lora: lora, reasoningEffort: reasoningEffort,
                         onStage: { [weak self] stage in
                             Task { @MainActor [weak self] in
-                                guard let self, var current = self.answering[id], current.turn == turn else { return }
+                                guard let self, var current = self.answering[id], current.requestID == requestID else { return }
                                 current.stage = stage
                                 if stage == .startingModel { current.didColdStart = true }
                                 self.answering[id] = current
@@ -142,13 +141,13 @@ extension Chat {
                         },
                         onPartial: { partialCoalescer.push($0) }))
                 } catch { result = .failure(error) }
-                partialCoalescer.cancel()
             } else {
                 result = .failure(.failed(.modelMissing))
             }
-            self.answered(turn, in: id, result, model: modelName)
+            guard self.answering[id]?.requestID == requestID else { return }
+            self.answered(turn, in: id, Task.isCancelled ? .failure(.stopped) : result, model: modelName)
         }
-        answering[id] = Answering(turn: turn, started: .now, stage: warm ? .answering : .startingModel, didColdStart: !warm, partial: "", task: task)
+        answering[id] = Answering(requestID: requestID, turn: turn, started: .now, stage: warm ? .answering : .startingModel, didColdStart: !warm, partial: "", task: task)
     }
 
     func stopAnswer(in id: UUID) { answering[id]?.task.cancel() }
@@ -163,12 +162,16 @@ extension Chat {
         let external = settings.externalLocalSelection, builtIn = answerDownload?.model, lora = activeUnfilteredLora
         let modelName = activeModelName(for: .llama, conversation: conv)
         let prompt = "\(turn.original)\n\n[Partial thinking already completed — stop thinking and write the concise final answer now:]\n\(continuation)"
+        let requestID = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
+            let partialCoalescer = self.localPartials(in: id, requestID: requestID)
+            defer { partialCoalescer.cancel() }
             let result: Result<LocalAnswer, AnswerStop>
             if let external {
                 do {
-                    let raw = try await Self.completeExternal(external, messages: [.user(prompt)], reasoningEffort: .fast, includeRich: false)
+                    let raw = try await Self.completeExternal(external, messages: [.user(prompt)], reasoningEffort: .fast, includeRich: false, onPartial: { partialCoalescer.push($0) })
+                    try Task.checkCancellation()
                     let txt = ((try? JSONSerialization.jsonObject(with: raw) as? [String: Any])?["choices"] as? [[String: Any]])?.first
                         .flatMap { ($0["message"] as? [String: Any])?["content"] as? String } ?? ""
                     result = txt.isEmpty ? .failure(.emptyAnswer) : .success(LocalAnswer(text: txt, thinking: active.partial))
@@ -180,15 +183,14 @@ extension Chat {
                 }
             } else if let model = builtIn {
                 do throws(AnswerStop) {
-                    let ans = try await self.supervisor.answer([.user(prompt)], with: model, lora: lora, reasoningEffort: .fast, onStage: { _ in }, onPartial: { [weak self] p in
-                        Task { @MainActor [weak self] in if var c = self?.answering[id], c.turn == turn.id { c.partial = p; self?.answering[id] = c } }
-                    })
+                    let ans = try await self.supervisor.answer([.user(prompt)], with: model, lora: lora, reasoningEffort: .fast, onStage: { _ in }, onPartial: { partialCoalescer.push($0) })
                     result = .success(LocalAnswer(text: ans.text, thinking: active.partial))
                 } catch { result = .failure(error) }
             } else { result = .failure(.failed(.modelMissing)) }
-            self.answered(turn.id, in: id, result, model: modelName)
+            guard self.answering[id]?.requestID == requestID else { return }
+            self.answered(turn.id, in: id, Task.isCancelled ? .failure(.stopped) : result, model: modelName)
         }
-        answering[id] = Answering(turn: turn.id, started: .now, stage: .answering, didColdStart: false, partial: "", task: task)
+        answering[id] = Answering(requestID: requestID, turn: turn.id, started: .now, stage: .answering, didColdStart: false, partial: "", task: task)
     }
 
     func answerRemotePhoneTurn(
@@ -235,9 +237,19 @@ extension Chat {
             groundedFolderNames: authorizedFolders.map(\.name), latencyMs: max(0, latencyMs), completedAt: iso.string(from: .now))
     }
 
+    private func localPartials(in id: UUID, requestID: UUID) -> PartialTokenCoalescer {
+        PartialTokenCoalescer { [weak self] partial in
+            guard let self, var current = self.answering[id], current.requestID == requestID, !current.task.isCancelled else { return }
+            current.stage = .answering
+            current.partial = partial
+            self.answering[id] = current
+        }
+    }
+
     private static func completeExternal(
         _ external: AppSettings.ExternalLocalSelection, messages: [LocalMessage],
-        reasoningEffort: LocalReasoningEffort, includeRich: Bool, maxTokens: Int? = nil
+        reasoningEffort: LocalReasoningEffort, includeRich: Bool, maxTokens: Int? = nil,
+        onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> Data {
         var payload: [String: Any] = [
             "model": external.modelID, "stream": false, "reasoning_effort": reasoningEffort.rawValue,
@@ -256,7 +268,7 @@ extension Chat {
         ]
         if let maxTokens { payload["max_tokens"] = maxTokens }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
-        return try await LocalServerDiscovery.complete(baseURL: external.baseURL, modelID: external.modelID, body: body)
+        return try await LocalServerDiscovery.complete(baseURL: external.baseURL, modelID: external.modelID, body: body, onPartial: onPartial)
     }
 
     private func answered(_ turn: UUID, in id: UUID, _ result: Result<LocalAnswer, AnswerStop>, model: String) {

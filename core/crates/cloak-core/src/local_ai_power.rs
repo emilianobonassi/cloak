@@ -191,7 +191,8 @@ pub fn strip_leaked_tool_markup(text: &str) -> (String, usize) { let mut count =
 pub fn heal_local_completion_tool_calls(completion_json: &[u8], declared_tools: &[String], scan_secrets: bool,) -> ToolHealOutcome {
     let fallback_utf8 = String::from_utf8_lossy(completion_json).into_owned(); let Ok(mut root) = serde_json::from_slice::<Value>(completion_json) else { return ToolHealOutcome {
             data_utf8: fallback_utf8, healed_count: 0, stripped_markup_count: 0, blocked_execution_count: 0, blocked_secret_kinds: Vec::new(), }; };
-    let Some(msg) = root.get_mut("choices").and_then(Value::as_array_mut).and_then(|c| c.first_mut()).and_then(|c| c.get_mut("message")) else { return ToolHealOutcome {
+    let Some(msg) = root.get_mut("choices").and_then(Value::as_array_mut).and_then(|c| c.first_mut())
+        .filter(|c| c["finish_reason"] == "stop" && c["message"]["refusal"].is_null()).and_then(|c| c.get_mut("message")) else { return ToolHealOutcome {
             data_utf8: fallback_utf8, healed_count: 0, stripped_markup_count: 0, blocked_execution_count: 0, blocked_secret_kinds: Vec::new(), }; };
     let existing_calls = msg.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     let Some(content) = msg.get("content").and_then(Value::as_str).map(ToString::to_string) else { return ToolHealOutcome {

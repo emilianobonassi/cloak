@@ -27,9 +27,11 @@
 
 **[Mac 0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) is live on the separate Beta feed** (Stable remains [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919)). In Work → Taskmarket, choose Cloak Isolated Chat to open the brief and checks in an editable Local Chat draft. Your earlier draft and attachments stay in their own conversation while Cloak is open. Check the ID, network and destination before sending. If the task changes, refresh and inspect it again. Check the copy result before pasting a launch command. Opening the workspace does not run the command.
 
-**Update Cloak on Mac.** If **Connections** is set to **All modes**, choose **Check for Updates…** in the Cloak menu. Build 774 checks Stable with either channel selected. When offered **0.10.10**, choose **Install Update**, then **Install and Relaunch**. If you already have build 919, you can skip installation.
+**Update Cloak on Mac.** In **All modes**, choose **Check for Updates…** in the Cloak menu (or **Settings → General → Check Now**).
+- **Stable (`0.10.10 (919)`):** Build 774 checks Stable with either channel selected. When offered **0.10.10**, choose **Install Update**, then **Install and Relaunch**.
+- **Beta (`0.11.0 Beta (985)`):** On build 878 or 919, open **Settings → General → Update Channel**, select **Beta**, and choose **Check Now**. Build 919 updates to 985 via a 15 MB binary delta; build 878 updates on the Beta feed or via the full `Regents-Cloak-0.11.0-985.dmg` installer. If you previously clicked **Skip This Version** on builds 774–919 and **Check Now** stays on **Up to Date**, see [Skip This Version recovery](docs/release.md#updating-cloak-on-macos).
 
-**Future previews.** In **All modes**, open **Settings → General → Update Channel**. Select **Beta** or leave it selected. Choose **Stable** for public releases. See [how to confirm your build](docs/release.md#updating-cloak-on-macos).
+**Update channels.** In **All modes**, open **Settings → General → Update Channel**. Select **Beta** for previews (`0.11.0 (985)`) or **Stable** for public releases (`0.10.10 (919)`). See [how to confirm your build](docs/release.md#updating-cloak-on-macos).
 
 **Homebrew** still installs [0.10.8 (774)](https://github.com/regents-ai/cloak/releases/tag/0.10.8-774) and puts the `cloak` CLI on `PATH`.
 
@@ -142,6 +144,12 @@ Each conversation locks its mode on turn 1. The **Guarantees** pill at the botto
 2. Click **Connect** next to **Claude Code** (or **Connect App… → Create Key** for a one-time `cloak-<64 hex>` key).
 3. Click **Rules…** next to an app to pick its route under **Run with**, its **Model override**, or its **Spending Limits**. **Backup provider** never moves an app off **Local**.
 
+**Desktop inference preview (unreleased).** Mac Chat displays text as an external local server sends it. A server that returns a single answer still works. If a stream breaks, check the server and try again. Cloak does not resend the prompt automatically. Connected Apps on Mac still waits for a complete reply before translating it.
+
+In **Local Models**, reselect a previously guessed TensorFold entry after discovery. Cloak shows **Local server** when it cannot identify the software on port 8080. An engine name describes what the server reports. Another app on the same computer can still forward data elsewhere.
+
+For connected apps, Cloak checks the whole group of tool calls before passing it along. On an interrupted tool reply, check the client’s history before retrying. On Windows and Linux, Hermes may reuse a running Basalt CUDA slot for the same local chat. Its temporary identifier changes at five-minute boundaries and when Cloak restarts. This preview does not install an engine or change the default model.
+
 **Claude Code (Anthropic Messages API):**
 
 ```sh
@@ -178,7 +186,7 @@ The unreleased [LM Studio add-on](lmstudio-plugin/README.md) routes text chats t
 
 ### Work
 
-On Mac builds 878 and 919, open **Work** in **All modes**. Taskmarket starts disabled on a fresh installation. Check the status above **Earn** before searching. The Windows and Linux updates are in development.
+On Mac builds 878, 919, and 0.11.0 Beta (985), open **Work** in **All modes**. Taskmarket starts disabled on a fresh installation. Check the status above **Earn** before searching. Windows (`windows-0.11.0-beta.1`) and Linux (`linux-0.11.0-beta.1`) also ship **Work → Taskmarket** and **Arkhai SCM**.
 
 - **Taskmarket → Earn** starts on **All**, including bounties. Find **Highlighted Tasks** above Live Tasks. To open a brief, paste `taskmarket.dev/tasks/<id>` into **Search** and press Return. You can include `https://`. Keep the site name and full task ID. Switch to the task’s network before working on it. Only eligible, open Claim tasks can be claimed.
 - **[Arkhai SCM](INTEGRATIONS.md#arkhai-scm)** compares up to three quotes you enter (4,096 bytes total) for a fixed-term GPU rental. Use the price for the whole VM per hour, total fees and a UTC expiry. My deals keeps a local review. Sell estimates gross revenue. Agents & activity prepares an unsent Local Chat brief. Review any existing text in Chat before sending. Cloak makes no reservation, listing or payment.
@@ -214,11 +222,11 @@ Build 919 first shipped on Beta. [Check your channel after updating from 774 or 
 
 The **Check which model answered** warning above still applies to build 919, including loopback comparisons.
 
-### Windows and Linux 0.11.0-beta.1 candidate
+### Windows and Linux 0.11.0-beta.1
 
 **Check before sending.** A configured server can forward requests even if its address is on this computer. Choose a built-in model to keep inference on this computer. When you continue a conversation, folder search stays off. Closing Review returns to the draft.
 
-This version is under review. For current downloads, follow the [0.10.7-beta.1 instructions](#windows-and-linux-0107-beta1).
+Live prereleases are published at [windows-0.11.0-beta.1](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.0-beta.1) (NSIS Setup + MSI with signed in-app updates) and [linux-0.11.0-beta.1](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.0-beta.1) (x64/arm64 DEB/RPM + x64 AppImage). If you are migrating from an earlier preview, see the [0.10.7-beta.1 backup notes](#windows-and-linux-0107-beta1) below.
 
 **Taskmarket.** In **Work → Taskmarket → Earn**, choose **Inspect Brief** on a highlighted task or a search result. You can also paste `taskmarket.dev/tasks/<id>` into search with the full task ID. Check the network, instructions and acceptance checks. If you switch networks, reopen the task. If the brief fails to load, choose **Retry**. If the task or network differs from the card, refresh the list and inspect it again.
 

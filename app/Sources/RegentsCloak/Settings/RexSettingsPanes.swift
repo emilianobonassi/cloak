@@ -87,8 +87,7 @@ private struct RemoteHostRow: View {
                 if !isSelected, host.kind != .ssh, let url = host.normalizedURL, LocalServerDiscovery.isLoopback(url),
                    let model = host.lastModelID, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button("Use") {
-                        let kind: DiscoveredLocalModel.ServerKind = switch url.port { case 1234: .lmStudio; case 8000: .splash; case 11234: .mlxServe; case 8080: .tensorFold; default: .ollama }
-                        settings.selectExternalLocal(DiscoveredLocalModel(server: kind, baseURL: url, modelID: model))
+                        settings.selectExternalLocal(DiscoveredLocalModel(server: .compatible, baseURL: url, modelID: model))
                     }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule())
                 }
                 Button(role: .destructive) { settings.remoteHosts = settings.remoteHosts.filter { $0.id != host.id } } label: { Image(systemName: "trash").font(.caption) }.buttonStyle(.borderless).help("Remove host")

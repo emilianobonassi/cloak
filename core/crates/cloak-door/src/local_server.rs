@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet}; use std::fs; use std::path::{Path, PathBuf}; use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, BTreeSet, HashMap}; use std::fs; use std::path::{Path, PathBuf}; use std::sync::{Mutex, OnceLock}; use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cloak_core::{SecurityProfile, storage::{default_data_dir, write_owner_only_atomically}}; use hmac::{Hmac, Mac}; use reqwest::Client; use serde::{Deserialize, Serialize};
-use serde_json::Value; use sha2::Sha256; use thiserror::Error; use url::{Host, Url}; use crate::chat_stream::{ChatStreamError, read_chat_stream};
+use serde_json::Value; use sha2::Sha256; use thiserror::Error; use url::{Host, Url}; use crate::chat_stream::{ChatStreamError, local_completion_text, read_reply};
 /// Strictly validates that `raw_url` is plain HTTP targeting ONLY loopback
 /// (`127.0.0.1`, `localhost`, or `[::1]`) with no credentials/userinfo.
 /// Fail-closed: rejects HTTPS, remote IPs, RFC1918 LAN IPs, and malformed URLs.
@@ -284,20 +284,32 @@ impl CloakMeshClient {
 /// Loopback-only HTTP client for local OpenAI-compatible inference servers
 /// (`Ollama`, `LM Studio`, `llama-server`, `Jan`). Never follows redirects and
 /// never uses system HTTP proxies so local prompts cannot be diverted off-device.
-#[derive(Debug, Clone)] pub struct LocalLoopbackClient { base_url: String, http: Client, }
+#[derive(Debug, Clone)] pub struct LocalLoopbackClient { base_url: String, http: Client, affinity: Option<String>, }
 impl LocalLoopbackClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self, LocalServerError> { let raw = base_url.into(); let trimmed = raw.trim().trim_end_matches('/').to_string();
         if !is_loopback_url(&trimmed) { return Err(LocalServerError::NonLoopbackRejected(trimmed)); } let http = Client::builder().redirect(reqwest::redirect::Policy::none())
             .no_proxy().connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(300)).build().map_err(|e| LocalServerError::Unreachable(e.to_string()))?; Ok(Self {
-            base_url: trimmed, http, }) }
+            base_url: trimmed, http, affinity: None, }) }
+    pub(crate) fn with_local_identity(mut self, identity: &str) -> Self {
+        if let Some(token) = identity.strip_prefix("basalt:") {
+            use sha2::Digest;
+            let hash = Sha256::new().chain_update(token).chain_update(&self.base_url).finalize();
+            self.affinity = Some(hex::encode(hash));
+        }
+        self
+    }
     pub fn base_url(&self) -> &str { &self.base_url }
     pub async fn fetch_models(&self) -> Result<Vec<u8>, LocalServerError> { if !is_loopback_url(&self.base_url) {
             return Err(LocalServerError::NonLoopbackRejected(self.base_url.clone())); } let endpoint = format!("{}/v1/models", self.base_url); let resp = self.http.get(&endpoint)
             .send().await.map_err(|e| LocalServerError::Unreachable(e.to_string()))?; if !resp.status().is_success() {
             return Err(LocalServerError::InvalidStatus(resp.status().as_u16())); } resp.bytes().await.map(|b| b.to_vec()).map_err(|e| LocalServerError::Unreachable(e.to_string()))
     }
-    pub async fn chat_completions(&self, body: &[u8]) -> Result<Vec<u8>, LocalServerError> { self.post_chat(body).await?.bytes().await.map(|b| b.to_vec())
-            .map_err(|e| LocalServerError::Unreachable(e.to_string())) }
+    pub async fn chat_completions(&self, body: &[u8]) -> Result<Vec<u8>, LocalServerError> {
+        let model = request_model(body)?;
+        let raw = self.post_chat(body).await?.bytes().await.map_err(|_| ChatStreamError::Unfinished)?;
+        local_completion_text(&raw, &model, false)?;
+        Ok(raw.to_vec())
+    }
     pub async fn embeddings(&self, body: &[u8]) -> Result<Vec<u8>, LocalServerError> {
         if !is_loopback_url(&self.base_url) { return Err(LocalServerError::NonLoopbackRejected(self.base_url.clone())); }
         let resp = self.http.post(format!("{}/v1/embeddings", self.base_url)).header("Content-Type", "application/json").body(body.to_vec()).send().await
@@ -306,33 +318,151 @@ impl LocalLoopbackClient {
     /// Asks for a streamed reply (`body` sets `"stream": true`), hands each
     /// piece of its text to `on_text` as it arrives, and returns the whole text.
     /// Dropping the future closes the connection, which ends the reply.
-    pub async fn stream_chat_completions(&self, body: &[u8], on_text: impl FnMut(&str),) -> Result<String, LocalServerError> { let resp = self.post_chat(body).await?;
-        Ok(read_chat_stream(resp, None, on_text).await?.text) }
+    pub async fn stream_chat_completions(&self, body: &[u8], mut on_text: impl FnMut(&str)) -> Result<String, LocalServerError> {
+        let model = request_model(body)?;
+        let resp = self.post_chat(body).await?;
+        if !is_event_stream(&resp) {
+            let raw = resp.bytes().await.map_err(|_| ChatStreamError::Unfinished)?;
+            let text = local_completion_text(&raw, &model, true)?;
+            on_text(&text);
+            return Ok(text);
+        }
+        Ok(read_reply(resp, Some(&model), on_text, true).await?.text)
+    }
     pub(crate) async fn post_chat(&self, body: &[u8]) -> Result<reqwest::Response, LocalServerError> { if !is_loopback_url(&self.base_url) {
-            return Err(LocalServerError::NonLoopbackRejected(self.base_url.clone())); } let endpoint = format!("{}/v1/chat/completions", self.base_url); let resp = self.http
-            .post(&endpoint).header("Content-Type", "application/json").body(body.to_vec()).send().await.map_err(|e| LocalServerError::Unreachable(e.to_string()))?;
+            return Err(LocalServerError::NonLoopbackRejected(self.base_url.clone())); } let endpoint = format!("{}/v1/chat/completions", self.base_url);
+        let mut request = self.http.post(&endpoint).header("Content-Type", "application/json");
+        if let Some(token) = &self.affinity
+            && let Ok(model) = request_model(body)
+            && let Some(props) = cached_basalt_props(&self.http, &self.base_url).await
+            && !props.is_sleeping
+            && props.model_alias == model
+        {
+            request = request.header("X-Session-Id", token).header("X-Session-Conversations", "1");
+        }
+        let resp = request.body(body.to_vec()).send().await.map_err(|e| LocalServerError::Unreachable(e.to_string()))?;
         if !resp.status().is_success() { let status = resp.status().as_u16(); if (400..500).contains(&status) { let text = resp.text().await.unwrap_or_default();
                 let message = extract_local_error_message(&text).unwrap_or_else(|| format!("Local server rejected the request (HTTP {status})."));
                 return Err(LocalServerError::ClientError { status, message }); } return Err(LocalServerError::InvalidStatus(status)); } Ok(resp) } }
+fn request_model(body: &[u8]) -> Result<String, ChatStreamError> {
+    #[derive(Deserialize)]
+    struct Request { model: String }
+    let req = serde_json::from_slice::<Request>(body).map_err(|_| ChatStreamError::Unreadable)?;
+    if req.model.trim().is_empty() { return Err(ChatStreamError::Unreadable); }
+    Ok(req.model)
+}
+
+pub(crate) fn is_event_stream(resp: &reqwest::Response) -> bool {
+    resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+#[derive(Debug, Clone)]
+struct BasaltPropsCache {
+    model_alias: String,
+    is_sleeping: bool,
+}
+
+const BASALT_PROPS_TTL: Duration = Duration::from_secs(30);
+
+type BasaltPropsMap = HashMap<String, (Instant, Option<BasaltPropsCache>)>;
+
+fn basalt_props_cache() -> &'static Mutex<BasaltPropsMap> {
+    static CACHE: OnceLock<Mutex<BasaltPropsMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn basalt_props_from_value(props: &Value) -> Option<BasaltPropsCache> {
+    if !cuda_basalt(props) { return None; }
+    Some(BasaltPropsCache {
+        model_alias: props["model_alias"].as_str()?.to_owned(),
+        is_sleeping: props["is_sleeping"].as_bool()?,
+    })
+}
+
+fn cache_basalt_props(base_url: &str, entry: Option<BasaltPropsCache>) {
+    if let Ok(mut map) = basalt_props_cache().lock() {
+        let now = Instant::now();
+        map.retain(|_, (ts, _)| now.duration_since(*ts) < BASALT_PROPS_TTL);
+        if map.len() >= 32 { map.clear(); }
+        map.insert(base_url.to_owned(), (now, entry));
+    }
+}
+
+async fn cached_basalt_props(http: &Client, base_url: &str) -> Option<BasaltPropsCache> {
+    if let Ok(map) = basalt_props_cache().lock()
+        && let Some((ts, cached)) = map.get(base_url)
+        && ts.elapsed() < BASALT_PROPS_TTL
+    {
+        return cached.clone();
+    }
+    let fetched = tokio::time::timeout(Duration::from_millis(500), server_metadata(http, base_url, "props"))
+        .await
+        .ok()
+        .flatten();
+    let parsed = fetched.as_ref().and_then(basalt_props_from_value);
+    cache_basalt_props(base_url, parsed.clone());
+    parsed
+}
+
 fn extract_local_error_message(body: &str) -> Option<String> { let trimmed = body.trim(); if trimmed.is_empty() { return None; }
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) { if let Some(msg) = v.get("error").and_then(|e| e.get("message").or(Some(e))).and_then(Value::as_str)
             && !msg.trim().is_empty() { return Some(msg.trim().chars().take(400).collect()); }
         if let Some(msg) = v.get("message").and_then(Value::as_str) && !msg.trim().is_empty() { return Some(msg.trim().chars().take(400).collect()); } }
     Some(trimmed.chars().take(400).collect()) }
+const GENERIC_SERVER: &str = "Local server";
+
+async fn server_metadata(http: &Client, base: &str, path: &str) -> Option<Value> {
+    http.get(format!("{base}/{path}")).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+}
+
+fn cuda_basalt(props: &Value) -> bool {
+    props["basalt"]["capabilities"].is_array() && props["model_alias"].is_string()
+        && props["is_sleeping"].is_boolean()
+}
+
+// Both Basalt projects advertise owned_by=basalt. CUDA also emulates llama.cpp /props.
+async fn identify_server(http: &Client, base: &str, hint: &'static str, models: &Value) -> (&'static str, Option<Value>) {
+    let Some(rows) = models["data"].as_array().filter(|r| !r.is_empty()) else { return (GENERIC_SERVER, None); };
+    let owner = rows[0]["owned_by"].as_str().unwrap_or_default().to_ascii_lowercase();
+    if rows.iter().any(|row| !row["owned_by"].as_str().unwrap_or_default().eq_ignore_ascii_case(&owner)) {
+        return (GENERIC_SERVER, None);
+    }
+    match owner.as_str() {
+        "basalt" => {
+            let props = server_metadata(http, base, "props").await;
+            let cached = props.as_ref().and_then(basalt_props_from_value);
+            cache_basalt_props(base, cached.clone());
+            if cached.is_some() { return ("Basalt CUDA", props); }
+            if let Some(ready) = server_metadata(http, base, "health/ready").await
+                && ready["status"] == "ready" && ready["waiting"].is_array()
+            { return ("Basalt Mac", None); }
+            ("Basalt", None)
+        }
+        "llamacpp" | "llama.cpp" | "llama-server" => ("llama-server", server_metadata(http, base, "props").await),
+        "tensorfold" => ("TensorFold", None),
+        _ => (hint, None),
+    }
+}
+
 /// Probes standard loopback OpenAI-compatible local AI servers (`127.0.0.1` only).
 pub async fn discover_loopback_servers(timeout: Duration) -> Vec<DiscoveredLocalServer> { let targets = [("Ollama", "http://127.0.0.1:11434"),
-        ("LM Studio", "http://127.0.0.1:1234"), ("llama-server", "http://127.0.0.1:8080"), ("Splash", "http://127.0.0.1:8000"), ("Jan", "http://127.0.0.1:1337"),];
+        ("LM Studio", "http://127.0.0.1:1234"), (GENERIC_SERVER, "http://127.0.0.1:8080"), ("Splash", "http://127.0.0.1:8000"), ("Jan", "http://127.0.0.1:1337"),];
     let Ok(client) = Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(timeout).build() else { return Vec::new(); };
     let mut handles = Vec::with_capacity(targets.len()); for (kind, base) in targets { let http = client.clone(); handles.push(tokio::spawn(async move {
             let endpoint = format!("{base}/v1/models"); let resp = http.get(&endpoint).send().await.ok()?; if !resp.status().is_success() { return None; }
             let bytes = resp.bytes().await.ok()?; let root = serde_json::from_slice::<Value>(&bytes).ok()?;
+            let (kind, props) = identify_server(&http, base, kind, &root).await;
             let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let mut target_evidence = parse_target_evidence_from_models_list(kind, base, &root, now_unix, 300); if target_evidence.is_empty() { return None; }
             // Enrich with loopback-only, zero-prompt native metadata endpoints so external local
             // runtimes emit ProviderDeclared capabilities & serving context instead of NameInferred.
             match kind { "LM Studio" => { if let Ok(r) = http.get(format!("{base}/api/v0/models")).send().await && r.status().is_success() && let Ok(v) = r.json::<Value>().await {
-                        apply_lm_studio_v0_metadata(&mut target_evidence, &v); } } "llama-server" => { if let Ok(r) = http.get(format!("{base}/props")).send().await
-                        && r.status().is_success() && let Ok(v) = r.json::<Value>().await { apply_llama_server_props_metadata(&mut target_evidence, &v); } } "Ollama" => {
+                        apply_lm_studio_v0_metadata(&mut target_evidence, &v); } }
+                "llama-server" | "Basalt CUDA" => {
+                    if let Some(props) = props { apply_llama_server_props_metadata(&mut target_evidence, &props); }
+                } "Ollama" => {
                     for ev in target_evidence.iter_mut().take(12) { let req_body = serde_json::json!({ "name": ev.exact_model_id });
                         if let Ok(r) = http.post(format!("{base}/api/show")).json(&req_body).send().await && r.status().is_success() && let Ok(v) = r.json::<Value>().await {
                             apply_ollama_show_metadata(ev, &v); } } } _ => {} } let models: Vec<String> = target_evidence.iter().map(|t| t.exact_model_id.clone()).collect();

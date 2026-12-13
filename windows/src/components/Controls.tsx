@@ -92,15 +92,22 @@ export function Modal({ open, title, subtitle, onClose, children, footer, maxWid
   useEffect(() => () => { if (nudgeTimerRef.current !== null) window.clearTimeout(nudgeTimerRef.current); }, []);
   useEffect(() => {
     const d = dialogRef.current;
-    if (!open || !d) return;
-    setDirtyInputs(false);
+    // Hiding Chat for Work disconnects effects but keeps the same dialog and its edits.
+    if (!open || !d) {
+      setDirtyInputs(false);
+      return;
+    }
     setNudging(false);
-    baselinesRef.current = new WeakMap();
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!d.open) d.showModal();
-    d.querySelectorAll(CONTROL_SEL).forEach((el) => baselinesRef.current.set(el, readControlVal(el)));
+    d.querySelectorAll(CONTROL_SEL).forEach((el) => {
+      if (!baselinesRef.current.has(el)) baselinesRef.current.set(el, readControlVal(el));
+    });
     (d.querySelector<HTMLElement>("[data-autofocus]") ?? d).focus();
-    return () => opener?.focus();
+    return () => {
+      d.close();
+      opener?.focus();
+    };
   }, [open]);
   const syncDirty = useCallback(() => {
     const d = dialogRef.current;

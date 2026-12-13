@@ -6,6 +6,18 @@ import CloakSupervisor
 import SwiftUI
 import UniformTypeIdentifiers
 
+private extension DiscoveredLocalModel {
+    var endpointLabel: String {
+        let address = "\(baseURL.host() ?? "localhost"):\(baseURL.port ?? 80)\(baseURL.path(percentEncoded: true))"
+        return address.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+    var serverLabel: String { "\(server.rawValue) · \(endpointLabel) · \(modelID)" }
+}
+
+private extension ExecutionProfileDTO {
+    var referenceLabel: String { "\(artifactId) · \(profileId)" }
+}
+
 /// Milestone 1A Local Model Studio: offline local GGUF import, bounded Hugging Face repo inspection & search,
 /// side-by-side version pinning, honest resource ranges, and per-check loopback smoke tests.
 struct LocalModelStudioSection: View {
@@ -17,9 +29,12 @@ struct LocalModelStudioSection: View {
     @State private var inspection: HfRepoInspectionDTO?; @State private var mlxInspection: HfMlxInspectionDTO?; @State private var selectedCandidateID: String?
     @State private var searchResults: HfSearchResponseDTO?; @State private var pinnedStore: PinnedArtifactStoreDTO?; @State private var busyAction: String?
     @State private var errorText: String?; @State private var statusText: String?; @State private var downloadTaskID: String?
-    @State private var downloadProgress: ModelDownloadTaskSnapshotDTO?; @State private var smokeRunningID: String?
+    @State private var downloadProgress: ModelDownloadTaskSnapshotDTO?
+    @State private var diagnostic: Diagnostic?
     @State private var readinessReport: OfflineReadinessReportDTO?; @State private var isolationPosture: PlatformIsolationPostureDTO?
-    @State private var showCompare = false; @State private var compareReport: ProfileComparisonReportDTO?
+    @State private var firstTarget: DiscoveredLocalModel?
+    @State private var secondTarget: DiscoveredLocalModel?
+    @State private var comparison: (id: UUID, result: Result<ProfileComparisonReportDTO, Error>?)?
     @State private var comparePrompt = "Summarize the key difference between deterministic verification and probabilistic testing in 3 bullet points."
     @State private var showImportRecipe = false; @State private var recipeDraft = ""; @State private var showingDataRecipe = false
     @State private var showingPowerTools = false; @State private var paretoRanks: [QuantParetoRankDTO] = []; @State private var showLoraPlan = false
@@ -176,35 +191,8 @@ struct LocalModelStudioSection: View {
                     ForEach(filtered.prefix(pinnedLimit)) { art in pinnedArtifactRow(art, store: store) }
                     PagedListFooter(total: filtered.count, visible: $pinnedLimit, step: 20)
                 }.padding(.top, 4)
-
-                DisclosureGroup("Compare Baseline vs. Candidate (Side-by-Side)", isExpanded: $showCompare) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        TextField("Comparison prompt", text: $comparePrompt).textFieldStyle(.roundedBorder)
-                        HStack {
-                            Button(busyAction == "compare" ? "Comparing…" : "Run Comparison on Loopback") { runComparison() }
-                                .controlSize(.small).disabled(busyAction != nil || discovered.isEmpty)
-                            Text("Local API fees: $0 · Baseline stays untouched").font(.caption2).foregroundStyle(.secondary)
-                        }
-                        if let cmp = compareReport {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(cmp.baseline.label) (\(cmp.baseline.latencyMs) ms)").font(.caption.weight(.semibold))
-                                        Text(cmp.baseline.reply.isEmpty ? (cmp.baseline.error ?? cmp.baseline.outcome) : cmp.baseline.reply).font(.caption2).lineLimit(5)
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                    Divider()
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(cmp.candidate.label) (\(cmp.candidate.latencyMs) ms)").font(.caption.weight(.semibold))
-                                        Text(cmp.candidate.reply.isEmpty ? (cmp.candidate.error ?? cmp.candidate.outcome) : cmp.candidate.reply).font(.caption2).lineLimit(5)
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                Text(cmp.costNote).font(.caption2).foregroundStyle(.secondary)
-                                if let ref = cmp.referenceRateNote { Text(ref).font(.caption2).foregroundStyle(.tertiary) }
-                            }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }.padding(.top, 4)
-                }.font(.caption.weight(.semibold))
             }
+            serverSection
             if let posture = isolationPosture {
                 Text("Workspace isolation: \(posture.mechanism)").font(.caption2).foregroundStyle(.tertiary)
             }
@@ -303,9 +291,7 @@ struct LocalModelStudioSection: View {
         let isActive = store.activeArtifactId == art.artifactId
         let sameName = store.artifacts.contains { $0.displayName == art.displayName && $0.artifactId != art.artifactId }
         let pinLabel = sameName ? "\(art.displayName)\n\(art.artifactId)" : art.displayName
-        let profile = store.profiles.first { $0.artifactId == art.artifactId }
-        let validRuns = store.evaluations.filter { $0.artifactId == art.artifactId && (profile == nil || $0.profileFingerprint == profile?.fingerprint) }
-        let latestRun = validRuns.last
+        let history = store.evaluations.filter { $0.artifactId == art.artifactId }
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
                 Text(pinLabel).font(.callout.weight(isActive ? .semibold : .medium)).lineLimit(sameName ? nil : 2)
@@ -320,33 +306,19 @@ struct LocalModelStudioSection: View {
                     Button("Set Active") { setActivePin(art.artifactId) }.controlSize(.mini).fixedSize()
                         .accessibilityLabel("Set Active, \(pinLabel)")
                 }
-                Button(smokeRunningID == art.artifactId ? "Checking…" : "Quick Smoke Check") { runLoopbackEval(art, profile: nil) }
-                    .controlSize(.mini).fixedSize().disabled(smokeRunningID != nil || discovered.isEmpty)
-                if let profile {
-                    Button("Extended Bench") { runLoopbackEval(art, profile: profile) }
-                        .controlSize(.mini).fixedSize().disabled(smokeRunningID != nil || discovered.isEmpty)
-                }
                 Button("Copy Recipe") { copyRecipeToClipboard(art) }.controlSize(.mini).fixedSize()
                     .accessibilityLabel("Copy Recipe for \(pinLabel)")
             }
             Text(art.badgeText).font(.caption2.weight(.medium)).foregroundStyle(art.filesVerified ? .green : .secondary)
             Text(art.resourceEstimate.fitSummary).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            if let run = latestRun {
-                TMFlowLayout(spacing: 6) {
-                    ForEach(run.checks) { chk in
-                        Text("\(chk.title): \(chk.outcome.capitalized)")
-                            .font(.caption2).lineLimit(1)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background((chk.outcome == "passed" ? Color.green : chk.outcome == "failed" ? Color.red : Color.orange).opacity(0.14), in: Capsule())
-                            .fixedSize()
-                    }
-                    if let tps = run.tokPerSec {
-                        Text("\(tps.formatted(.number.precision(.fractionLength(1)))) tok/s").font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+            if !history.isEmpty {
+                DisclosureGroup("Previous checks (\(history.count)) · Server unknown") {
+                    ForEach(history.reversed()) { run in
+                        Text("\(run.recordedAt) · \(run.suiteVersion) · Recorded profile \(run.profileId)")
+                            .font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                        checkDetails(run)
                     }
                 }
-            } else {
-                Text("Performance: Not measured on this device under current profile · Run Quick Smoke Check when a local server is running.")
-                    .font(.caption2).foregroundStyle(.tertiary)
             }
         }
         .padding(8)
@@ -461,43 +433,176 @@ struct LocalModelStudioSection: View {
         } onSuccess: { mlxInspection = $0 }
     }
 
-    private func runLoopbackEval(_ art: ModelArtifactDTO, profile: ExecutionProfileDTO?) {
-        guard let target = discovered.first else { errorText = "Start a local model server first."; return }
-        smokeRunningID = art.artifactId; errorText = nil; statusText = nil
-        let baseURL = target.baseURL.absoluteString, modelID = target.modelID, hw = MacHardwareProfile.current.summaryBadge, dir = dataDirPath
-        Task.detached(priority: .userInitiated) {
-            do {
-                let msg: String
-                if let profile {
-                    let res = try CloakFFI.runExtendedEval(baseURL: baseURL, modelID: modelID, artifactID: art.artifactId, profile: profile, hardwareSummary: hw, dataDir: dir)
-                    let passed = res.run.checks.filter { $0.outcome == "passed" }.count
-                    let tps = res.decodeTokPerSecMedian.map { " · median \($0.formatted(.number.precision(.fractionLength(1)))) tok/s" } ?? ""
-                    msg = "Extended bench complete: \(passed)/\(res.run.checks.count) checks passed (\(res.samplesCollected) warm samples\(tps))."
-                } else {
-                    let res = try CloakFFI.smokeCheckLoopback(baseURL: baseURL, modelID: modelID, artifactID: art.artifactId, hardwareSummary: hw, runJSONFixture: true, dataDir: dir)
-                    let passed = res.run.checks.filter { $0.outcome == "passed" }.count
-                    msg = "Smoke check complete: \(passed)/\(res.run.checks.count) checks passed under current profile."
+    private struct Diagnostic {
+        let id = UUID()
+        let target: String
+        let reference: ExecutionProfileDTO?
+        var result: Result<EvaluationRunDTO, Error>?
+    }
+
+    private func runDiagnostic(_ target: DiscoveredLocalModel, reference: ExecutionProfileDTO? = nil) {
+        let request = Diagnostic(target: target.serverLabel, reference: reference)
+        diagnostic = request
+        let hardware = MacHardwareProfile.current.summaryBadge, dir = dataDirPath
+        runStudioTask(busyKey: "diagnostic", clearMessages: false) {
+            Result {
+                if let reference {
+                    return try CloakFFI.runExtendedEval(
+                        baseURL: target.baseURL.absoluteString, modelID: target.modelID, artifactID: "",
+                        profile: reference, hardwareSummary: hardware, dataDir: dir, persist: false
+                    ).run
                 }
-                let store = try CloakFFI.listPinnedArtifacts(dataDir: dir)
-                await MainActor.run { pinnedStore = store; smokeRunningID = nil; statusText = msg }
-            } catch { await MainActor.run { errorText = error.localizedDescription; smokeRunningID = nil } }
+                return try CloakFFI.smokeCheckLoopback(
+                    baseURL: target.baseURL.absoluteString, modelID: target.modelID, artifactID: "",
+                    hardwareSummary: hardware, dataDir: dir, persist: false
+                ).run
+            }
+        } onSuccess: { result in
+            if diagnostic?.id == request.id { diagnostic?.result = result }
         }
     }
 
-    private func runComparison() {
-        guard let first = discovered.first else { errorText = "Start a local model server first to compare."; return }
-        let second = discovered.dropFirst().first ?? first
-        let baseArt = pinnedStore?.artifacts.first(where: { $0.artifactId == pinnedStore?.activeArtifactId }) ?? pinnedStore?.artifacts.first
-        let candArt = pinnedStore?.artifacts.first(where: { $0.artifactId != baseArt?.artifactId }) ?? baseArt
-        let prompt = comparePrompt
+    private func checkDetails(_ run: EvaluationRunDTO) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(run.checks) { check in
+                if check.id == "sampled_perf" && check.outcome == "passed" {
+                    Text("\(check.title) · \(check.detail)")
+                } else if check.outcome == "passed" {
+                    Text("\(check.title) · Passed · \(check.durationMs) ms")
+                } else {
+                    Text("\(check.title) · \(check.outcome.capitalized) — \(check.detail)")
+                }
+            }
+            if let rate = run.tokPerSec {
+                Text("Recorded estimate · \(rate.formatted(.number.precision(.fractionLength(1)))) tok/s")
+            }
+        }.font(.caption).fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func serverChecks(_ first: DiscoveredLocalModel?) -> some View {
+        let profiles = pinnedStore?.profiles ?? []
+        if let first {
+            Text("Checks send sample prompts to the first model. Results are temporary and don’t verify pinned files.").font(.caption)
+            TMFlowLayout(spacing: 6) {
+                Button("Quick Smoke Check") { runDiagnostic(first) }
+                if !profiles.isEmpty {
+                    Menu("Extended Bench") {
+                        ForEach(profiles, id: \.referenceLabel) { profile in
+                            Button("Run with reference \(profile.referenceLabel)") { runDiagnostic(first, reference: profile) }
+                        }
+                    }
+                }
+            }.disabled(busyAction != nil)
+            Text(profiles.isEmpty ? "Extended Bench needs a saved profile for reference." :
+                    "Extended Bench uses the chosen profile for reference only. Cloak doesn’t load it or apply its settings.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let diagnostic {
+            Text("\(diagnostic.reference == nil ? "Quick Smoke Check" : "Extended Bench") · Requested \(diagnostic.target)")
+                .font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            if let profile = diagnostic.reference {
+                Text("Reference only · \(profile.referenceLabel)").font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            switch diagnostic.result {
+            case nil: ProgressView("Checking…")
+            case .success(let run): checkDetails(run)
+            case .failure(let error): Text("Check failed. \(error.localizedDescription)").foregroundStyle(.red)
+            }
+        } else if busyAction == "diagnostic" {
+            ProgressView("Finishing the previous check. Its results will be discarded.")
+        }
+    }
+
+    private var serverSection: some View {
+        var seen = Set<String>()
+        let targets = discovered.filter { seen.insert($0.id).inserted }
+        let first = targets.first { $0.id == firstTarget?.id }
+        let second = targets.first { $0.id == secondTarget?.id }
+        return DisclosureGroup("Check and compare server models") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("These servers may forward prompts off this Mac.").font(.caption).foregroundStyle(.secondary)
+                serverPicker("First", selection: $firstTarget, targets: targets)
+                serverChecks(first)
+                Divider()
+                serverPicker("Second", selection: $secondTarget, targets: targets)
+                TextField("Comparison prompt", text: $comparePrompt).textFieldStyle(.roundedBorder)
+                if let first, let second {
+                    let repeated = first.endpointLabel == second.endpointLabel && first.modelID == second.modelID
+                    Button(repeated ? "Run twice on the same model" : "Compare responses") { runComparison(first, second) }
+                        .disabled(busyAction != nil || comparePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    Text("Refresh the local server list below or choose another model.").font(.caption)
+                }
+                if busyAction == "compare" {
+                    ProgressView(comparison == nil ? "Finishing the previous comparison. Its results will be discarded." : "Comparing…")
+                }
+                switch comparison?.result {
+                case .success(let report):
+                    comparisonAnswer("First", report.baseline)
+                    comparisonAnswer("Second", report.candidate)
+                case .failure(let error):
+                    Text("Comparison failed. \(error.localizedDescription) Check the servers and try again.").foregroundStyle(.red)
+                case nil: EmptyView()
+                }
+            }
+            .controlSize(.small)
+        }
+        .onChange(of: targets.map(\.id), initial: true) {
+            if firstTarget == nil, let first = targets.first {
+                firstTarget = first
+                secondTarget = targets.dropFirst().first ?? first
+            }
+        }
+        .onChange(of: [first?.id, second?.id, comparePrompt]) { comparison = nil }
+        .onChange(of: first?.id) { diagnostic = nil }
+        .onChange(of: pinnedStore?.profiles) {
+            if let saved = diagnostic?.reference, pinnedStore?.profiles.contains(saved) != true { diagnostic = nil }
+        }
+        .onDisappear {
+            diagnostic = nil
+            comparison = nil
+        }
+    }
+
+    private func serverPicker(_ title: String, selection: Binding<DiscoveredLocalModel?>, targets: [DiscoveredLocalModel]) -> some View {
+        HStack(alignment: .top) {
+            Menu(title) {
+                ForEach(targets) { model in
+                    Button(model.serverLabel) { selection.wrappedValue = model }
+                }
+            }.fixedSize().disabled(targets.isEmpty)
+            if let model = selection.wrappedValue {
+                let available = targets.contains { $0.id == model.id }
+                Text(available ? model.serverLabel : "Unavailable · \(model.serverLabel)")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func comparisonAnswer(_ title: String, _ side: CompareSideResultDTO) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(title) · Requested \(side.label)").font(.caption.weight(.semibold))
+            if side.outcome == "passed" { Text(side.reply).textSelection(.enabled) }
+            else { Text(side.error ?? "No answer returned. Check the server and try again.").foregroundStyle(.red) }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func runComparison(_ first: DiscoveredLocalModel, _ second: DiscoveredLocalModel) {
+        let request = UUID(), prompt = comparePrompt
+        comparison = (request, nil)
         runStudioTask(busyKey: "compare", clearMessages: false) {
-            try CloakFFI.compareProfiles(
-                prompt: prompt, baselineLabel: baseArt?.displayName ?? first.displayName, baselineArtifactID: baseArt?.artifactId ?? first.modelID,
-                baselineBaseURL: first.baseURL.absoluteString, baselineModelID: first.modelID, baselineFingerprint: "baseline",
-                candidateLabel: candArt?.displayName ?? second.displayName, candidateArtifactID: candArt?.artifactId ?? second.modelID,
-                candidateBaseURL: second.baseURL.absoluteString, candidateModelID: second.modelID, candidateFingerprint: "candidate"
-            )
-        } onSuccess: { compareReport = $0 }
+            Result {
+                try CloakFFI.compareProfiles(
+                    prompt: prompt, baselineLabel: first.serverLabel, baselineArtifactID: "",
+                    baselineBaseURL: first.baseURL.absoluteString, baselineModelID: first.modelID, baselineFingerprint: "",
+                    candidateLabel: second.serverLabel, candidateArtifactID: "",
+                    candidateBaseURL: second.baseURL.absoluteString, candidateModelID: second.modelID, candidateFingerprint: ""
+                )
+            }
+        } onSuccess: { result in
+            if comparison?.id == request { comparison?.result = result }
+        }
     }
 
     private func runOfflineReadinessCheck() {

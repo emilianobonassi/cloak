@@ -77,7 +77,7 @@ struct ArkhaiDraft: Codable, Equatable {
                   ref.unicodeScalars.allSatisfy({ !$0.properties.isBidiControl && $0.properties.generalCategory != .control })
             else { return Quote(id: id, reason: "Use a public reference of 1–80 characters without control characters.") }
             func excluded(_ reason: String) -> Quote { Quote(id: id, reference: ref, reason: reason) }
-            guard rows.filter({ $0.first?.lowercased() == ref.lowercased() }).count == 1 else { return excluded("Duplicate reference.") }
+            guard rows.filter({ $0.first?.precomposedStringWithCanonicalMapping.lowercased() == ref.precomposedStringWithCanonicalMapping.lowercased() }).count == 1 else { return excluded("Duplicate reference.") }
             guard let model = GPU(rawValue: fields[1].uppercased()), let units = Self.quantity(fields[2], digits: 3),
                   let term = Self.quantity(fields[3], digits: 4) else { return excluded("Unknown GPU, count or fixed term.") }
             guard fields[4].uppercased() == "USD" else { return excluded("Only USD quotes can be compared.") }

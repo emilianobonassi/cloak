@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_timestamp, val};
 
 enum HandleInner {
+    LocalTextStream(Box<cloak_door::IncrementalSseTranslator>),
     RedactionMap(RedactionMap),
     StreamingUnscrubber(StreamingUnscrubber),
     Rag(LocalFolderRagIndex),
@@ -66,6 +67,9 @@ fn insert_handle(inner: HandleInner) -> u64 {
 
 pub fn open(kind: &str, config: Value) -> FfiResult<u64> {
     let inner = match kind {
+        "local_text_stream" => HandleInner::LocalTextStream(Box::new(
+            cloak_door::IncrementalSseTranslator::new("loopback", Some(ffi_params!(config; model: String).model), None)
+        )),
         "redaction_map" => HandleInner::RedactionMap(RedactionMap::new()),
         "rag" => {
             let c = ffi_params!(default config; in_memory: Option<bool>, db_path: Option<PathBuf>);
@@ -105,6 +109,29 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
         .ok_or_else(|| FfiError::new("invalid_handle", format!("handle {handle} not found")))?;
     let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
     match (&mut *guard, op) {
+        (HandleInner::LocalTextStream(stream), "push") => {
+            use cloak_door::StreamEvent;
+            let bytes = b64_decode(&ffi_params!(params; chunk_base64: String).chunk_base64)?;
+            let (mut text_buf, mut thinking_buf, mut finish) = (String::new(), String::new(), None);
+            for event in stream.push_bytes(&bytes) {
+                match event {
+                    StreamEvent::TextDelta { text } => text_buf.push_str(&text),
+                    StreamEvent::ReasoningDelta { text } => thinking_buf.push_str(&text),
+                    StreamEvent::Started { .. } | StreamEvent::UsageUpdate { .. } => {}
+                    StreamEvent::Completed { finish_reason, tool_calls, .. } if tool_calls.is_empty() => {
+                        finish = Some(finish_reason);
+                    }
+                    StreamEvent::Failed { message, .. } => return Err(FfiError::new("invalid_local_reply", message)),
+                    // This native Chat path offers no tools. Never execute unsolicited calls.
+                    _ => return Err(FfiError::new("invalid_local_reply", "The local answer did not finish.")),
+                }
+            }
+            let mut delta = serde_json::Map::new();
+            if !text_buf.is_empty() { delta.insert("text".into(), json!(text_buf)); }
+            if !thinking_buf.is_empty() { delta.insert("thinking".into(), json!(thinking_buf)); }
+            if let Some(f) = finish { delta.insert("finish".into(), json!(f)); }
+            Ok(Value::Object(delta))
+        }
         // ---- RedactionMap & StreamingUnscrubber ----
         (HandleInner::RedactionMap(map), "mask") => { let p = ffi_params!(params; text: String, #[serde(default)] private_terms: Vec<String>); let (t, c) = map.mask(&p.text, &p.private_terms); Ok(json!({ "text": t, "count": c })) }
         (HandleInner::RedactionMap(map), "apply_existing_aliases") => Ok(json!({ "text": map.apply_existing_aliases(&ffi_params!(params; text: String).text) })),

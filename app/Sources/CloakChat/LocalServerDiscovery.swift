@@ -1,6 +1,7 @@
 import CloakControl
 import CloakFFI
 import Foundation
+import Synchronization
 
 public enum EvidenceSource: String, Codable, Equatable, Hashable, Sendable {
     case unknown, nameInferred, providerDeclared, qualified
@@ -67,19 +68,19 @@ public struct DiscoveredLocalModel: Identifiable, Equatable, Hashable, Sendable,
     public enum ServerKind: String, CaseIterable, Codable, Sendable {
         case splash = "Splash", tensorFold = "TensorFold", mlxServe = "mlx-serve"
         case lmStudio = "LM Studio", ollama = "Ollama", darkbloomLocal = "Darkbloom Local"
+        case compatible = "Local server", llamaServer = "llama-server", jan = "Jan"
+        case basalt = "Basalt", basaltCUDA = "Basalt CUDA", basaltMac = "Basalt Mac"
 
         public var defaultPort: UInt16? {
             switch self {
             case .splash: 8000; case .tensorFold: 8080; case .mlxServe: 11234
-            case .lmStudio: 1234; case .ollama: 11434; case .darkbloomLocal: nil
+            case .lmStudio: 1234; case .ollama: 11434; case .darkbloomLocal, .compatible: nil
+            case .jan: 1337
+            case .llamaServer, .basalt, .basaltCUDA, .basaltMac: 8080
             }
         }
         static func fromFFI(_ raw: String) -> ServerKind {
-            switch raw.lowercased() {
-            case "ollama": .ollama; case "lm studio": .lmStudio; case "splash": .splash
-            case "mlx-serve": .mlxServe; case "darkbloom local": .darkbloomLocal
-            default: .tensorFold
-            }
+            allCases.first { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame } ?? .compatible
         }
     }
 
@@ -236,8 +237,9 @@ public enum LocalServerDiscovery {
         for s in ffiServers {
             guard let url = URL(string: s.baseUrl), isLoopback(url) else { continue }
             let kind = DiscoveredLocalModel.ServerKind.fromFFI(s.kind)
-            let byModel = Dictionary(uniqueKeysWithValues: (s.targetEvidence ?? []).map { ($0.exactModelId, $0) })
-            for id in s.models {
+            let byModel = Dictionary((s.targetEvidence ?? []).map { ($0.exactModelId, $0) }, uniquingKeysWith: { first, _ in first })
+            var seen = Set<String>()
+            for id in s.models where seen.insert(id).inserted {
                 let ev = byModel[id]
                 let caps = ev?.advertisedCapabilities ?? s.modelCapabilities?[id] ?? inferCapabilities(for: id)
                 if !includeAuxiliary && !caps.contains("chat") { continue }
@@ -261,13 +263,26 @@ public enum LocalServerDiscovery {
         return LocalModelRanking.sorted(collected)
     }
 
-    public static func complete(baseURL: URL, modelID: String, body: Data, bearerToken: String? = nil, timeout: TimeInterval = 180) async throws -> Data {
-        var outbound = body
-        if var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-            root["model"] = modelID; root["stream"] = false
-            if let encoded = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]) { outbound = encoded }
-        }
-        return try await postLoopback(baseURL: baseURL, path: "v1/chat/completions", body: outbound, bearerToken: bearerToken, timeout: timeout)
+    public static func complete(
+        baseURL: URL, modelID: String, body: Data, bearerToken: String? = nil, timeout: TimeInterval = 180,
+        textOnly: Bool = true, onPartial: (@Sendable (String) -> Void)? = nil
+    ) async throws -> Data {
+        guard var root = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+              !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CocoaError(.coderInvalidValue) }
+        let streaming = textOnly && onPartial != nil
+        root["model"] = modelID
+        root["stream"] = streaming
+        let outbound = try JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes])
+        let reply = try await postLoopback(
+            baseURL: baseURL, path: "v1/chat/completions", body: outbound,
+            bearerToken: bearerToken, timeout: timeout,
+            streamModel: streaming ? modelID : nil, onPartial: streaming ? onPartial : nil
+        )
+        try Task.checkCancellation()
+        struct Check: Encodable { let completionBase64, model: String; let textOnly: Bool }
+        try CloakFFI.invokeVoid("local_server.validate_completion", params: Check(
+            completionBase64: reply.base64EncodedString(), model: modelID, textOnly: textOnly))
+        return reply
     }
 
     public static func embeddings(baseURL: URL, modelID: String? = nil, body: Data, bearerToken: String? = nil, timeout: TimeInterval = 60) async throws -> Data {
@@ -279,7 +294,10 @@ public enum LocalServerDiscovery {
         return try await postLoopback(baseURL: baseURL, path: "v1/embeddings", body: outbound, bearerToken: bearerToken, timeout: timeout)
     }
 
-    private static func postLoopback(baseURL: URL, path: String, body: Data, bearerToken: String?, timeout: TimeInterval) async throws -> Data {
+    private static func postLoopback(
+        baseURL: URL, path: String, body: Data, bearerToken: String?, timeout: TimeInterval,
+        streamModel: String? = nil, onPartial: (@Sendable (String) -> Void)? = nil
+    ) async throws -> Data {
         guard isLoopback(baseURL) else { throw DiscoveryError.nonLoopbackRejected }
         var request = URLRequest(url: baseURL.appending(path: path))
         request.httpMethod = "POST"; request.timeoutInterval = timeout; request.httpBody = body
@@ -287,7 +305,24 @@ public enum LocalServerDiscovery {
         if let bearerToken, !bearerToken.isEmpty { request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization") }
         let session = loopbackSession(timeout: timeout); defer { session.invalidateAndCancel() }
         let (data, response): (Data, URLResponse)
-        do { (data, response) = try await session.data(for: request) } catch { throw DiscoveryError.unreachable(error.localizedDescription) }
+        if let streamModel {
+            // Some engines answer a streaming request with a single JSON object.
+            // Stream or buffer chunks from that same response once; retrying can duplicate work.
+            let outcome = try await streamOrBufferLoopback(session: session, request: request, model: streamModel, onPartial: onPartial)
+            try Task.checkCancellation()
+            switch outcome {
+            case .sseComplete(let json): return json
+            case .buffered(let raw, let http): (data, response) = (raw, http)
+            }
+        } else {
+            do { (data, response) = try await session.data(for: request) } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                throw DiscoveryError.unreachable(error.localizedDescription)
+            }
+        }
         guard let http = response as? HTTPURLResponse else { throw DiscoveryError.invalidResponse(0) }
         if (400...499).contains(http.statusCode) {
             let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -297,6 +332,28 @@ public enum LocalServerDiscovery {
         }
         guard (200...299).contains(http.statusCode) else { throw DiscoveryError.invalidResponse(http.statusCode) }
         return data
+    }
+
+    private static func streamOrBufferLoopback(
+        session: URLSession, request: URLRequest, model: String, onPartial: (@Sendable (String) -> Void)?
+    ) async throws -> LoopbackStreamDelegate.Outcome {
+        let taskBox = Mutex<URLSessionDataTask?>(nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let delegate = LoopbackStreamDelegate(model: model, onPartial: onPartial, continuation: continuation)
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                taskBox.withLock { $0 = task }
+                if Task.isCancelled {
+                    task.cancel()
+                    delegate.finish(.failure(CancellationError()))
+                    return
+                }
+                task.resume()
+            }
+        } onCancel: {
+            taskBox.withLock { $0 }?.cancel()
+        }
     }
 
     /// Evaluates candidate targets against exact `ExecutionRequirements` via Rust `local_server.evaluate_targets`.
@@ -337,5 +394,180 @@ public enum LocalServerDiscovery {
 
     private static func loopbackSession(timeout: TimeInterval) -> URLSession {
         URLSession.cloakEphemeralNoRedirect(requestTimeout: timeout, resourceTimeout: timeout, bypassProxies: true)
+    }
+}
+
+private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Sendable {
+    enum Outcome: Sendable {
+        case sseComplete(Data)
+        case buffered(Data, HTTPURLResponse)
+    }
+    private struct Delta: Decodable { let text, thinking, finish: String? }
+    private enum Mode {
+        case undecided
+        case buffered(HTTPURLResponse, Data)
+        case sse(parser: CloakFFIHandle, event: Data, text: String, thinking: String, emptyLine: Bool)
+    }
+    private struct State {
+        var mode: Mode = .undecided
+        var continuation: CheckedContinuation<Outcome, any Error>?
+    }
+
+    private static let maxBufferedBytes = 16 * 1024 * 1024
+    private static let maxSSEEventBytes = 4 * 1024 * 1024
+
+    private let model: String
+    private let onPartial: (@Sendable (String) -> Void)?
+    private let state: Mutex<State>
+
+    init(model: String, onPartial: (@Sendable (String) -> Void)?, continuation: CheckedContinuation<Outcome, any Error>) {
+        self.model = model
+        self.onPartial = onPartial
+        self.state = Mutex(State(continuation: continuation))
+    }
+
+    func finish(_ result: Result<Outcome, any Error>) {
+        let cont = state.withLock { s -> CheckedContinuation<Outcome, any Error>? in
+            defer { s.continuation = nil; s.mode = .undecided }
+            return s.continuation
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(.failure(LocalServerDiscovery.DiscoveryError.invalidResponse(0)))
+            completionHandler(.cancel)
+            return
+        }
+        if (200...299).contains(http.statusCode), http.mimeType?.lowercased() == "text/event-stream" {
+            do {
+                let parser = try CloakFFIHandle(kind: "local_text_stream", config: ["model": model])
+                let active = state.withLock { s -> Bool in
+                    guard s.continuation != nil else { return false }
+                    s.mode = .sse(parser: parser, event: Data(), text: "", thinking: "", emptyLine: true)
+                    return true
+                }
+                completionHandler(active ? .allow : .cancel)
+            } catch {
+                finish(.failure(error))
+                completionHandler(.cancel)
+            }
+            return
+        }
+        if response.expectedContentLength > Int64(Self.maxBufferedBytes) {
+            finish(.failure(URLError(.dataLengthExceedsMaximum)))
+            completionHandler(.cancel)
+            return
+        }
+        let active = state.withLock { s -> Bool in
+            guard s.continuation != nil else { return false }
+            s.mode = .buffered(http, Data())
+            return true
+        }
+        completionHandler(active ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let action: (partial: String?, outcome: Result<Outcome, any Error>?) = state.withLock { s in
+            guard s.continuation != nil else { return (nil, nil) }
+            let current = s.mode
+            s.mode = .undecided
+            switch current {
+            case .undecided:
+                return (nil, nil)
+            case .buffered(let http, var data):
+                if data.count + chunk.count > Self.maxBufferedBytes {
+                    return (nil, .failure(URLError(.dataLengthExceedsMaximum)))
+                }
+                data.append(chunk)
+                s.mode = .buffered(http, data)
+                return (nil, nil)
+            case .sse(let parser, var event, var text, var thinking, var emptyLine):
+                var latestPartial: String?
+                for byte in chunk {
+                    event.append(byte)
+                    if event.count > Self.maxSSEEventBytes {
+                        return (latestPartial, .failure(URLError(.dataLengthExceedsMaximum)))
+                    }
+                    if byte == 13 { continue }
+                    if byte != 10 { emptyLine = false; continue }
+                    if !emptyLine { emptyLine = true; continue }
+                    do {
+                        let delta: Delta = try parser.call("push", params: ["chunkBase64": event.base64EncodedString()])
+                        event.removeAll(keepingCapacity: true)
+                        if let reason = delta.thinking { thinking += reason }
+                        if let piece = delta.text { text += piece; latestPartial = text }
+                        if let finish = delta.finish {
+                            let payload = try Self.makeCompletion(text: text, thinking: thinking, finish: finish)
+                            return (latestPartial, .success(.sseComplete(payload)))
+                        }
+                    } catch {
+                        return (latestPartial, .failure(error))
+                    }
+                }
+                s.mode = .sse(parser: parser, event: event, text: text, thinking: thinking, emptyLine: emptyLine)
+                return (latestPartial, nil)
+            }
+        }
+        if let partial = action.partial { onPartial?(partial) }
+        if let outcome = action.outcome {
+            dataTask.cancel()
+            finish(outcome)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            finish(.failure((error as? URLError)?.code == .cancelled ? CancellationError() : error))
+            return
+        }
+        let result: (partial: String?, outcome: Result<Outcome, any Error>) = state.withLock { s in
+            let current = s.mode
+            s.mode = .undecided
+            switch current {
+            case .buffered(let http, let data):
+                return (nil, .success(.buffered(data, http)))
+            case .sse(let parser, var event, var text, var thinking, _):
+                if !event.isEmpty {
+                    let suffix: [UInt8] = event.last == 10 ? [10] : [10, 10]
+                    if event.count + suffix.count > Self.maxSSEEventBytes {
+                        return (nil, .failure(URLError(.dataLengthExceedsMaximum)))
+                    }
+                    event.append(contentsOf: suffix)
+                    do {
+                        let delta: Delta = try parser.call("push", params: ["chunkBase64": event.base64EncodedString()])
+                        var partial: String?
+                        if let reason = delta.thinking { thinking += reason }
+                        if let piece = delta.text { text += piece; partial = text }
+                        if let finish = delta.finish {
+                            let payload = try Self.makeCompletion(text: text, thinking: thinking, finish: finish)
+                            return (partial, .success(.sseComplete(payload)))
+                        }
+                        return (partial, .failure(URLError(.networkConnectionLost)))
+                    } catch {
+                        return (nil, .failure(error))
+                    }
+                }
+                return (nil, .failure(URLError(.networkConnectionLost)))
+            case .undecided:
+                return (nil, .failure(URLError(.networkConnectionLost)))
+            }
+        }
+        if let partial = result.partial { onPartial?(partial) }
+        finish(result.outcome)
+    }
+
+    private static func makeCompletion(text: String, thinking: String, finish: String) throws -> Data {
+        var message = ["role": "assistant", "content": text]
+        if !thinking.isEmpty { message["reasoning_content"] = thinking }
+        let choice: [String: Any] = ["index": 0, "message": message, "finish_reason": finish]
+        return try JSONSerialization.data(withJSONObject: ["choices": [choice]])
     }
 }

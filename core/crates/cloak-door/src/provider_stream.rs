@@ -18,6 +18,25 @@ pub enum StreamEvent {
     Cancelled { upstream_confirmed: bool },
 }
 
+/// A server may answer a stream request with one ordinary completion. Use the
+/// same framing and parser as the gateway so tools and masking follow one path.
+pub(crate) fn completion_stream(
+    raw: Vec<u8>,
+    host: &str,
+    model: Option<String>,
+    redaction_map: Option<RedactionMap>,
+) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>, DoorFailure> {
+    let (_, framed) = crate::asked::answer(raw, true)?;
+    let mut translator = IncrementalSseTranslator::new(host, model, redaction_map);
+    let events = translator.push_bytes(&framed);
+    // The receiver is handed to the caller only after all events are queued.
+    let (tx, rx) = tokio::sync::mpsc::channel(events.len().max(1));
+    for event in events {
+        tx.try_send(event).map_err(|_| DoorFailure::invalid_upstream())?;
+    }
+    Ok(rx)
+}
+
 /// Drives incremental OpenAI-compatible SSE bytes into [`StreamEvent`]s (text & reasoning alias restoration, never tool_calls).
 pub struct IncrementalSseTranslator {
     parser: ChatStream, unscrubber: Option<StreamingUnscrubber>, reasoning_unscrubber: Option<StreamingUnscrubber>,
@@ -108,6 +127,20 @@ pub fn stream_error_event(err: &ChatStreamError) -> StreamEvent {
     let code = match err { ChatStreamError::EmptyReply => "empty_reply", ChatStreamError::ContentFiltered => "content_filter", ChatStreamError::OtherModel => "other_model", ChatStreamError::Unfinished => "stream_unfinished", ChatStreamError::Unreadable => "stream_unreadable", ChatStreamError::Failed(_) => "provider_stream_error" };
     StreamEvent::Failed { code: code.into(), message: err.to_string() }
 }
+pub(crate) fn encode_gateway_frame(model: &str, event: &StreamEvent) -> Option<String> {
+    let terminal = encode_openai_sse_chunk(model, event)?;
+    let StreamEvent::Completed { tool_calls, .. } = event else { return Some(terminal); };
+    let mut frame = String::new();
+    for call in tool_calls {
+        frame.push_str(&encode_openai_sse_chunk(model, &StreamEvent::ToolCallDelta {
+            index: call.index, id: call.id.clone(), name: Some(call.name.clone()),
+            arguments_delta: call.arguments.clone(),
+        })?);
+    }
+    frame.push_str(&terminal);
+    Some(frame)
+}
+
 pub fn encode_openai_sse_chunk(model: &str, ev: &StreamEvent) -> Option<String> {
     let payload: Value = match ev {
         StreamEvent::TextDelta { text } => json!({"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
@@ -128,7 +161,7 @@ pub fn encode_openai_sse_chunk(model: &str, ev: &StreamEvent) -> Option<String> 
             return Some(format!("data: {v}\n\ndata: [DONE]\n\n"));
         }
         StreamEvent::Failed { code, message } => json!({"error":{"code":code,"message":message}}),
-        StreamEvent::Cancelled { .. } => return Some("data: [DONE]\n\n".into()),
+        StreamEvent::Cancelled { .. } => json!({"error":{"code":"cancelled","message":"The request was cancelled."}}),
         _ => return None,
     };
     Some(format!("data: {payload}\n\n"))

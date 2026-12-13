@@ -226,18 +226,24 @@ pub(crate) fn outbound(body: &[u8], model: &str) -> Result<Vec<u8>, DoorFailure>
     Ok(serde_json::to_vec(&m).unwrap_or_default())
 }
 
-pub(crate) fn answer(completion: Vec<u8>, streaming: bool) -> Result<(&'static str, Vec<u8>), DoorFailure> {
+pub fn answer(completion: Vec<u8>, streaming: bool) -> Result<(&'static str, Vec<u8>), DoorFailure> {
     let Ok(Value::Object(mut chunk)) = serde_json::from_slice::<Value>(&completion) else {
         return Err(DoorFailure::invalid_upstream());
     };
+    let Some([choice]) = chunk.get("choices").and_then(Value::as_array).map(Vec::as_slice) else {
+        return Err(DoorFailure::invalid_upstream());
+    };
+    crate::chat_stream::complete_calls(choice)?;
     if !streaming { return Ok(("application/json", completion)); }
-    let Some(Value::Array(choices)) = chunk.remove("choices") else { return Err(DoorFailure::invalid_upstream()); };
-    let choices = choices.into_iter().map(|c| match c {
-        Value::Object(choice) => Some(delta_choice(choice)),
-        _ => None,
-    }).collect::<Option<Vec<_>>>().ok_or_else(DoorFailure::invalid_upstream)?;
+    let choice = chunk["choices"][0].as_object_mut().ok_or_else(DoorFailure::invalid_upstream)?;
+    let mut delta = choice.remove("message").ok_or_else(DoorFailure::invalid_upstream)?;
+    if let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (i, call) in calls.iter_mut().enumerate() {
+            if let Value::Object(call) = call { call.entry("index").or_insert(json!(i)); }
+        }
+    }
+    choice.insert("delta".into(), delta);
     chunk.insert("object".into(), json!("chat.completion.chunk"));
-    chunk.insert("choices".into(), Value::Array(choices));
     let mut body = b"data: ".to_vec();
     body.extend(serde_json::to_vec(&chunk).map_err(|_| DoorFailure::invalid_upstream())?);
     body.extend_from_slice(b"\n\ndata: [DONE]\n\n");
@@ -263,16 +269,19 @@ pub(crate) struct ParsedOpenAiCompletion {
     pub raw_id: String,
     pub created_at: u64,
     pub text: String,
+    pub refusal: Option<String>,
     pub finish_reason: Option<String>,
-    pub tool_calls: Vec<(String, String, String)>,
+    pub tool_calls: Vec<crate::chat_stream::StreamToolCall>,
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
 
 impl ParsedOpenAiCompletion {
-    pub fn parse(completion: &[u8], fallback_call_prefix: &str) -> Result<Self, DoorFailure> {
+    pub fn parse(completion: &[u8]) -> Result<Self, DoorFailure> {
         let root = serde_json::from_slice::<Value>(completion).map_err(|_| DoorFailure::invalid_upstream())?;
-        let first = root.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or_else(DoorFailure::invalid_upstream)?;
+        let Some([first]) = root["choices"].as_array().map(Vec::as_slice) else {
+            return Err(DoorFailure::invalid_upstream());
+        };
         let message = first.get("message").and_then(Value::as_object).ok_or_else(DoorFailure::invalid_upstream)?;
         let raw_id = root.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let created_at = root.get("created").and_then(Value::as_u64)
@@ -282,21 +291,12 @@ impl ParsedOpenAiCompletion {
             Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text")?.as_str()).collect(),
             _ => String::new(),
         };
-        let mut tool_calls = Vec::new();
-        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for (idx, call) in calls.iter().enumerate() {
-                let Some(fn_obj) = call.get("function").and_then(Value::as_object) else { continue };
-                let Some(name) = fn_obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-                let call_id = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
-                    .unwrap_or_else(|| format!("{fallback_call_prefix}{idx}_{}", &Uuid::new_v4().simple().to_string()[..8]));
-                let args = fn_obj.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
-                tool_calls.push((call_id, name.to_string(), args));
-            }
-        }
+        let refusal = message.get("refusal").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
+        let tool_calls = crate::chat_stream::complete_calls(first)?;
         let usage = root.get("usage").and_then(Value::as_object);
         let usage_u64 = |a: &str, b: &str| usage.and_then(|u| u.get(a).or_else(|| u.get(b))).and_then(Value::as_u64).unwrap_or(0);
         Ok(Self {
-            raw_id, created_at, text,
+            raw_id, created_at, text, refusal,
             finish_reason: first.get("finish_reason").and_then(Value::as_str).map(str::to_string),
             tool_calls,
             input_tokens: usage_u64("prompt_tokens", "input_tokens"),
@@ -310,20 +310,6 @@ pub(crate) fn push_sse_event(buf: &mut Vec<u8>, event: &str, payload: Value) -> 
     buf.extend_from_slice(&serde_json::to_vec(&payload).map_err(|_| DoorFailure::invalid_upstream())?);
     buf.extend_from_slice(b"\n\n");
     Ok(())
-}
-
-fn delta_choice(mut choice: Map<String, Value>) -> Value {
-    let mut delta = match choice.remove("message") {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
-    };
-    if let Some(Value::Array(calls)) = delta.get_mut("tool_calls") && calls.iter().all(Value::is_object) {
-        for (i, call) in calls.iter_mut().enumerate() {
-            if let Value::Object(call) = call { call.entry("index").or_insert(json!(i)); }
-        }
-    }
-    choice.insert("delta".into(), Value::Object(delta));
-    Value::Object(choice)
 }
 
 #[cfg(test)]

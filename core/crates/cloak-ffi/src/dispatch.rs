@@ -146,7 +146,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
     match op.split_once('.').map(|(ns, _)| ns).unwrap_or("") {
         "privacy_shield" | "firewall" | "security_profile" | "scrub_engine" => dispatch_security(op, params),
         "vault" | "spend" | "bridge" | "surplus" | "trust_bundle" | "job_record" | "cloud_usage" => dispatch_funds_and_cloud(op, params),
-        "agents" | "mcp_firewall" | "anthropic" | "responses" | "diagnostics" => dispatch_agents_and_bridges(op, params),
+        "agents" | "mcp_firewall" | "chat" | "anthropic" | "responses" | "diagnostics" => dispatch_agents_and_bridges(op, params),
         "local_ai" => dispatch_local_ai(op, params),
         "models" | "gguf" => dispatch_models(op, params),
         "attachments" | "rag" | "library_archive" | "private_inbox" | "regents_account" => dispatch_workspace_and_account(op, params),
@@ -518,18 +518,22 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
             Ok(json!({ "openaiBase64": b64_encode(&out.openai_bytes), "requestedModel": out.requested_model, "streaming": out.streaming }))
         }
         "anthropic.count_tokens" => Ok(json!({ "inputTokens": AnthropicBridge::count_tokens(&b64_decode(&ffi_params!(params; body_base64: String).body_base64)?).map_err(|e| FfiError::new("anthropic_error", e.message))? })),
-        "anthropic.translate_response" => {
-            let p = ffi_params!(params; completion_base64: String, requested_model: String, streaming: bool);
-            let (ct, body) = AnthropicBridge::translate_response(&b64_decode(&p.completion_base64)?, &p.requested_model, p.streaming).map_err(|e| FfiError::new("anthropic_error", e.message))?;
-            Ok(json!({ "contentType": ct, "bodyBase64": b64_encode(&body) }))
-        }
         "responses.translate_request" => {
             let out = ResponsesBridge::translate_request(&b64_decode(&ffi_params!(params; body_base64: String).body_base64)?).map_err(|e| FfiError::new("responses_error", e.message))?;
             Ok(json!({ "openaiBase64": b64_encode(&out.openai_bytes), "requestedModel": out.requested_model, "streaming": out.streaming }))
         }
-        "responses.translate_response" => {
+        "chat.translate_response" | "anthropic.translate_response" | "responses.translate_response" => {
             let p = ffi_params!(params; completion_base64: String, requested_model: String, streaming: bool);
-            let (ct, body) = ResponsesBridge::translate_response(&b64_decode(&p.completion_base64)?, &p.requested_model, p.streaming).map_err(|e| FfiError::new("responses_error", e.message))?;
+            let bytes = b64_decode(&p.completion_base64)?;
+            let (ct, body) = match op {
+                "chat.translate_response" => cloak_door::chat_completion_answer(bytes, p.streaming),
+                "anthropic.translate_response" => AnthropicBridge::translate_response(&bytes, &p.requested_model, p.streaming),
+                _ => ResponsesBridge::translate_response(&bytes, &p.requested_model, p.streaming),
+            }.map_err(|e| FfiError::new(match op {
+                "anthropic.translate_response" => "anthropic_error",
+                "responses.translate_response" => "responses_error",
+                _ => "invalid_upstream_response",
+            }, e.message))?;
             Ok(json!({ "contentType": ct, "bodyBase64": b64_encode(&body) }))
         }
 
@@ -975,6 +979,12 @@ fn dispatch_workspace_and_account(op: &str, params: Value) -> FfiResult {
 fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
     match op {
         // ---- Local Server, Failover, Neural PII, Decisions & KV Cache ----
+        "local_server.validate_completion" => {
+            let p = ffi_params!(params; completion_base64: String, model: String, text_only: bool);
+            cloak_door::chat_stream::local_completion_text(&b64_decode(&p.completion_base64)?, &p.model, p.text_only)
+                .map_err(|e| FfiError::failed("invalid_local_reply", e))?;
+            Ok(Value::Null)
+        }
         "local_server.is_loopback_url" => Ok(json!({ "loopback": is_loopback_url(&ffi_params!(params; url: String).url) })),
         "local_server.discover" => {
             let ms = ffi_params!(default params; timeout_ms: Option<u64>).timeout_ms.unwrap_or(600).clamp(100, 5000);

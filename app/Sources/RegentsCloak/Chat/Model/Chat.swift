@@ -58,7 +58,7 @@ final class Chat {
 
     struct Stop { let reason: RewriteStop; let turn: UUID?; var back: Back? }
     struct Back { let draft: String; let picks: DetailPicks }
-    struct Answering { let turn: UUID; let started: Date; var stage: LocalAnswerStage; var didColdStart: Bool; var partial = ""; let task: Task<Void, Never> }
+    struct Answering { var requestID = UUID(); let turn: UUID; let started: Date; var stage: LocalAnswerStage; var didColdStart: Bool; var partial = ""; let task: Task<Void, Never> }
     struct AutoStart { let id: UUID; let conversation: UUID; let started: Date; let task: Task<Void, Never> }
     struct PendingProviderSwitch: Equatable {
         enum Action: Equatable { case submit(draft: String, picks: DetailPicks), send(turn: UUID), sendOriginal(turn: UUID) }

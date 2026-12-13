@@ -23,7 +23,7 @@ export function readDraft(key: string): Draft {
   if (raw === null) return initialDraft;
   const draft: Draft = JSON.parse(raw);
   if (!tabs.includes(draft.tab) || !gpus.includes(draft.gpu) || ![null, 1, 2, 3].includes(draft.review)
-    || ![draft.count, draft.hours, draft.ceiling, draft.floor, draft.sellHours].every((v) => typeof v === "string" && v.length <= 16)
+    || ![draft.count, draft.hours, draft.ceiling, draft.floor, draft.sellHours].every((v) => typeof v === "string" && new TextEncoder().encode(v).length <= 16)
     || typeof draft.quotes !== "string"
     || new TextEncoder().encode(draft.quotes).length > 4096) throw new Error("Invalid Arkhai draft");
   return draft;

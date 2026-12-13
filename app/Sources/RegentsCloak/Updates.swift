@@ -172,6 +172,7 @@ final class Updates: NSObject {
         startUpdaterIfNeeded()
         guard updaterStarted else { availability.status = .error("Update engine could not start."); return }
         guard pendingChannelCheck == nil, updater.canCheckForUpdates, !updater.sessionInProgress else { return }
+        if force { UserDefaults.standard.removeObject(forKey: "SUSkippedVersion") }
         if force || availability.status == .idle { availability.status = .checking }
         lastSilentCheck = Date()
         updater.checkForUpdateInformation()

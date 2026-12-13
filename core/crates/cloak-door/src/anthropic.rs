@@ -49,18 +49,27 @@ impl AnthropicBridge {
         Ok(((chars.saturating_add(3)) / 4).max(1))
     }
     pub fn translate_response(completion: &[u8], requested_model: &str, streaming: bool) -> Result<(&'static str, Vec<u8>), DoorFailure> {
-        let c = ParsedOpenAiCompletion::parse(completion, "toolu_")?;
+        let c = ParsedOpenAiCompletion::parse(completion)?;
         let message_id = if c.raw_id.starts_with("msg_") { c.raw_id } else { format!("msg_{}", c.raw_id.replace("chatcmpl-", "")) };
         let mut blocks: Vec<Value> = Vec::new();
         if !c.text.is_empty() { blocks.push(json!({"type": "text", "text": c.text})); }
+        if let Some(ref reason) = c.refusal {
+            blocks.push(json!({"type": "text", "text": reason}));
+        }
         let has_tool_use = !c.tool_calls.is_empty();
-        for (call_id, name, args) in c.tool_calls {
-            let input = match serde_json::from_str::<Value>(&args) { Ok(v @ Value::Object(_)) => v, _ => json!({}) };
-            blocks.push(json!({"type": "tool_use", "id": call_id, "name": name, "input": input}));
+        for call in c.tool_calls {
+            let call_id = call.id.ok_or_else(DoorFailure::invalid_upstream)?;
+            let input: Value = serde_json::from_str(&call.arguments).map_err(|_| DoorFailure::invalid_upstream())?;
+            blocks.push(json!({"type": "tool_use", "id": call_id, "name": call.name, "input": input}));
         }
         if blocks.is_empty() { blocks.push(json!({"type": "text", "text": ""})); }
         let stop_reason = match c.finish_reason.as_deref() {
-            Some("tool_calls" | "function_call") => "tool_use", Some("length") => "max_tokens", _ => if has_tool_use { "tool_use" } else { "end_turn" },
+            Some("length") => "max_tokens",
+            Some("content_filter") => "refusal",
+            _ if c.refusal.is_some() => "refusal",
+            Some("tool_calls" | "function_call" | "stop") if has_tool_use => "tool_use",
+            Some("stop") | None => "end_turn",
+            _ => return Err(DoorFailure::invalid_upstream()),
         };
         let (input_tokens, output_tokens) = (c.input_tokens, c.output_tokens);
         if !streaming {

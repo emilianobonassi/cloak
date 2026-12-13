@@ -4,6 +4,13 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- **Mac Chat.** Watch replies from compatible external local servers arrive as they are written via chunked SSE streaming (with trailing `[DONE]` EOF handling, bounded non-SSE JSON fallback, and concatenated multi-event deltas). Stopping a reply, retrying, or cutting thinking keeps late text out of the new answer while preserving Taskmarket draft isolation.
+- **Local servers.** Cloak no longer assumes every server on port 8080 is `llama-server` or `TensorFold`, identifies busy `Basalt Mac` instances accurately, and caches `/props` metadata for scoped Hermes CUDA session affinity.
+- **Connected Apps.** Cloak validates complete tool-call batches together across Chat Completions, Anthropic Messages, and OpenAI Responses (preserving legacy `function_call` finish reasons, post-finish usage deltas, repeated identical tool-call IDs, and refusal/incomplete status), carries tool calls through when a streaming request receives JSON, and reports dropped or cancelled streams instead of a clean finish.
+- **Local Model Studio (macOS).** Separates temporary loopback server checks and two-target comparisons from pinned model history, requires complete benchmark sample runs, and measures sample latency through response decoding.
+- **Chat modal (Windows and Linux).** Releases the hidden Chat dialog when Work opens and retains unsaved edits on return.
+- **macOS Updates.** Manual **Check for Updates…** / **Check Now** now clears `SUSkippedVersion` so previously skipped releases are no longer stuck on **Up to Date**; updated macOS/Windows/Linux release and skip-recovery docs.
+- **Arkhai SCM.** Aligns macOS canonical Unicode duplicate-reference detection and Windows/Linux 16-byte UTF-8 input length checks.
 - **LM Studio add-on.** The optional [add-on](lmstudio-plugin/README.md) routes text chats through Cloak Incognito on the same computer. Replies arrive in one piece. Only local stand-ins have been exercised.
 
 ## v0.11.0 (Mac Beta) — 2026-12-13

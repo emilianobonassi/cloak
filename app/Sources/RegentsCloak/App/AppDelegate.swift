@@ -267,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let localComplete: @Sendable (Data) async throws -> Data = { body in
             if let ext = AppSettings.externalLocalSelection(in: .standard) {
-                return try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: body)
+                return try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: body, textOnly: false)
             }
             let requestedModel = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["model"] as? String
             let chatModels: [Manifest.Model] = manifest.answerModels.filter { $0.name != manifest.model }
@@ -291,7 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch handoffDecision {
             case .routeViaDarkbloom(let endpoint, let darkbloomModelID):
                 let token = await { @MainActor in await AppDelegate.current?.madeDarkbloomMode?.key() }()
-                let response = try await LocalServerDiscovery.complete(baseURL: endpoint, modelID: darkbloomModelID, body: body, bearerToken: token)
+                let response = try await LocalServerDiscovery.complete(baseURL: endpoint, modelID: darkbloomModelID, body: body, bearerToken: token, textOnly: false)
                 await MainActor.run { AppDelegate.current?.madeDarkbloomMode?.recordLocalHandoff("Routed local app via Darkbloom --me-first (\(darkbloomModelID))") }
                 return response
             case .yieldDarkbloomForBuiltIn(let reason):

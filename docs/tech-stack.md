@@ -1,15 +1,15 @@
 # Regents Cloak — Architecture & Tech Stack Reference
 
-**Mac 0.11.0 Beta · pending.** Taskmarket checks the selected ID, active network and brief before calling the workspace writer. File creation, copying a command and asking macOS to open a tool have separate outcomes.
+**Mac 0.11.0 Beta (985).** Live on the separate Beta feed. Taskmarket checks the selected ID, active network and brief before calling the workspace writer. File creation, copying a command and asking macOS to open a tool have separate outcomes.
 
-**Windows and Linux 0.11.0-beta.1 · pending.** Taskmarket opens a separate editable Local Chat draft. The conversation keeps its origin when a user reviews a cloud model and returns to Local.
+**Windows and Linux 0.11.0-beta.1.** Live prereleases. Taskmarket opens a separate editable Local Chat draft. The conversation keeps its origin when a user reviews a cloud model and returns to Local.
 
-**Mac 0.10.10 (919).** Local Model Studio retains a pin’s settings on GGUF reimport only when the existing installation, location and files still match. A late evaluation cannot recreate a deleted pin.
+**Mac 0.10.10 (919).** Live Stable release. Local Model Studio retains a pin’s settings on GGUF reimport only when the existing installation, location and files still match. A late evaluation cannot recreate a deleted pin.
 
 **Mac 0.10.9 Beta (878).** Work adds public lookups and local review drafts. See [the integration guide](../INTEGRATIONS.md) for the data each provider receives. Beta and Stable use separate Sparkle feeds.
 
-> **Release scope:** Mac Stable and Beta `0.10.10-919`, Homebrew `0.10.8-774`, `windows-0.10.7-beta.1`, `linux-0.10.7-beta.1`, `regents-ai/cloak`, MIT license.
-> **Last verified against source:** `2026-12-11`.  
+> **Release scope:** Mac Stable `0.10.10-919`, Mac Beta `0.11.0-985`, Homebrew `0.10.8-774`, `windows-0.11.0-beta.1`, `linux-0.11.0-beta.1`, `regents-ai/cloak`, MIT license.
+> **Last verified against source:** `2026-12-13`.
 > **Audit status:** Beta software. Cloak includes bounded formal checks (`formal/`: **44 Everystate TLA+ models / 205 configs** + **6 OpenShell Z3 SMT checks** + **13 Lean 4 `CloakPPv2` theorems**), `scripts/check_budgets.py` (`<= 292,000` total / `<= 249,000` prod LOC), and `scripts/bench_memory.py --smoke` (`13/13 [OK]`), but its full implementation has not yet undergone an independent third-party security audit.
 
 Complete code-level map of Regents Cloak's architecture, modes, security boundaries, cryptography, wallets, local inference workers, guest microVM, shared Rust core (`core/`, `wallet/`), Go Cloak Mesh server (`handoff/`), native macOS shell (`app/`), and Windows/Linux Tauri v2 shell (`windows/`).

@@ -36,7 +36,7 @@ final class AppSettings {
         case localUseDownloadedVoice, spendGuardEnabled, spendDailyLimitUSD
         case spendMonthlyLimitUSD, spendPerCallLimitUSD, spendAllowedNetworks
         case localReasoningEffort, externalLocalServerURL, externalLocalModelID
-        case externalLocalServerName, smartPrivatePreset, smartAutoFailover
+        case externalLocalServerName, externalLocalEngine, smartPrivatePreset, smartAutoFailover
         case servingPauseOnBattery, servingPauseOnHighThermal, servingQuietHoursEnabled
         case servingQuietStartHour, servingQuietEndHour, servingInUseComputePercent
         case servingInUseMaxRAMGB, servingIdleComputePercent, servingIdleMaxRAMGB
@@ -297,9 +297,10 @@ final class AppSettings {
             if let model, LocalServerDiscovery.isLoopback(model.baseURL) {
                 defaults.set(model.baseURL.absoluteString, forKey: Key.externalLocalServerURL.rawValue)
                 defaults.set(model.modelID, forKey: Key.externalLocalModelID.rawValue)
-                defaults.set(model.server.rawValue, forKey: Key.externalLocalServerName.rawValue)
+                defaults.set(model.server.rawValue, forKey: Key.externalLocalEngine.rawValue)
+                defaults.removeObject(forKey: Key.externalLocalServerName.rawValue)
             } else {
-                for k in [Key.externalLocalServerURL, .externalLocalModelID, .externalLocalServerName] { defaults.removeObject(forKey: k.rawValue) }
+                for k in [Key.externalLocalServerURL, .externalLocalModelID, .externalLocalServerName, .externalLocalEngine] { defaults.removeObject(forKey: k.rawValue) }
             }
         }
     }
@@ -308,7 +309,10 @@ final class AppSettings {
               let url = URL(string: urlText), LocalServerDiscovery.isLoopback(url),
               let modelID = defaults.string(forKey: Key.externalLocalModelID.rawValue), !modelID.isEmpty
         else { return nil }
-        return ExternalLocalSelection(serverName: defaults.string(forKey: Key.externalLocalServerName.rawValue) ?? "Local Server", baseURL: url, modelID: modelID)
+        // Older versions used TensorFold as the fallback for every unrecognized server.
+        let legacy = defaults.string(forKey: Key.externalLocalServerName.rawValue)
+        let name = defaults.string(forKey: Key.externalLocalEngine.rawValue) ?? (legacy == "TensorFold" ? nil : legacy)
+        return ExternalLocalSelection(serverName: name ?? "Local server", baseURL: url, modelID: modelID)
     }
     var smartPrivatePreset: SmartPrivatePreset { get { raw(\.smartPrivatePreset, .smartPrivatePreset, default: .fast) } set { write(\.smartPrivatePreset, .smartPrivatePreset, newValue.rawValue) } }
     // MARK: - Inference Serving QoS Guardrails
@@ -597,7 +601,7 @@ final class AppSettings {
             case .doorNeuralPIIFailurePolicy: reset(key, \.doorNeuralPIIFailurePolicy); case .doorPrivateTerms: reset(key, \.doorPrivateTerms); case .localVoiceAutoSpeak: reset(key, \.localVoiceAutoSpeak)
             case .localUseDownloadedVoice: reset(key, \.localUseDownloadedVoice); case .spendGuardEnabled: reset(key, \.spendGuardEnabled); case .spendDailyLimitUSD: reset(key, \.spendDailyLimitUSD)
             case .spendMonthlyLimitUSD: reset(key, \.spendMonthlyLimitUSD); case .spendPerCallLimitUSD: reset(key, \.spendPerCallLimitUSD); case .spendAllowedNetworks: reset(key, \.spendAllowedNetworks)
-            case .localReasoningEffort: reset(key, \.localReasoningEffort); case .externalLocalServerURL, .externalLocalModelID, .externalLocalServerName: reset(key, \.externalLocalSelection)
+            case .localReasoningEffort: reset(key, \.localReasoningEffort); case .externalLocalServerURL, .externalLocalModelID, .externalLocalServerName, .externalLocalEngine: reset(key, \.externalLocalSelection)
             case .smartPrivatePreset: reset(key, \.smartPrivatePreset); case .smartAutoFailover: reset(key, \.smartAutoFailover); case .servingPauseOnBattery: reset(key, \.servingPauseOnBattery)
             case .servingPauseOnHighThermal: reset(key, \.servingPauseOnHighThermal); case .servingQuietHoursEnabled: reset(key, \.servingQuietHoursEnabled); case .servingQuietStartHour: reset(key, \.servingQuietStartHour)
             case .servingQuietEndHour: reset(key, \.servingQuietEndHour); case .servingInUseComputePercent: reset(key, \.servingInUseComputePercent); case .servingInUseMaxRAMGB: reset(key, \.servingInUseMaxRAMGB)

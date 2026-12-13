@@ -68,6 +68,72 @@ pub struct StreamToolCall {
     pub arguments: String,
 }
 
+/// Validate the entire batch before exposing any call to a connected app.
+fn validate_calls(calls: &[StreamToolCall], finish: Option<&str>) -> Result<(), ChatStreamError> {
+    if calls.is_empty() {
+        return if matches!(finish, Some("stop" | "length" | "content_filter") | None) {
+            Ok(())
+        } else {
+            Err(ChatStreamError::Unfinished)
+        };
+    }
+    if !matches!(finish, Some("tool_calls" | "function_call" | "stop")) {
+        return Err(ChatStreamError::Unfinished);
+    }
+    let mut ids = std::collections::HashSet::new();
+    for call in calls {
+        let id = call.id.as_deref().filter(|s| !s.trim().is_empty()).ok_or(ChatStreamError::Unfinished)?;
+        if !ids.insert(id) || call.kind != "function" || call.name.trim().is_empty()
+            || !matches!(serde_json::from_str::<Value>(&call.arguments), Ok(Value::Object(_)))
+        {
+            return Err(ChatStreamError::Unreadable);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn complete_calls(choice: &Value) -> Result<Vec<StreamToolCall>, crate::DoorFailure> {
+    let invalid = crate::DoorFailure::invalid_upstream;
+    if !choice["message"].is_object() || choice.get("index").is_some_and(|v| v.as_u64() != Some(0)) {
+        return Err(invalid());
+    }
+    let mut calls = Vec::new();
+    let items = match choice.pointer("/message/tool_calls") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(items)) => items.as_slice(),
+        _ => return Err(invalid()),
+    };
+    for (position, item) in items.iter().enumerate() {
+        let index = call_index(item, position).map_err(|_| invalid())?;
+        if calls.iter().any(|call: &StreamToolCall| call.index == index) { return Err(invalid()); }
+        calls.push(StreamToolCall {
+            index,
+            id: Some(item["id"].as_str().ok_or_else(invalid)?.to_owned()),
+            kind: match item.get("type") {
+                Some(kind) => kind.as_str().ok_or_else(invalid)?.to_owned(),
+                None => "function".into(),
+            },
+            name: item["function"]["name"].as_str().ok_or_else(invalid)?.to_owned(),
+            arguments: item["function"]["arguments"].as_str().ok_or_else(invalid)?.to_owned(),
+        });
+    }
+    if !calls.is_empty() && choice["message"]["refusal"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(invalid());
+    }
+    validate_calls(&calls, choice["finish_reason"].as_str()).map_err(|_| invalid())?;
+    calls.sort_by_key(|call| call.index);
+    Ok(calls)
+}
+
+fn call_index(item: &Value, position: usize) -> Result<usize, ChatStreamError> {
+    let index = match item.get("index") {
+        Some(value) => value.as_u64().ok_or(ChatStreamError::Unreadable)?,
+        None => position as u64,
+    };
+    if index > MAX_STREAM_TOOL_CALL_INDEX as u64 { return Err(ChatStreamError::Unreadable); }
+    Ok(index as usize)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamedReply {
     pub text: String,
@@ -96,6 +162,94 @@ pub enum ChatStreamError {
     OtherModel,
 }
 
+// Some compatible servers omit the model. A declared identity must match the
+// wire ID exactly, including a managed llama-server's configured --alias.
+fn check_envelope(reply: &Value, expected: Option<&str>) -> Result<(), ChatStreamError> {
+    if let Some(err) = reply.get("error").filter(|v| !v.is_null()) {
+        let said = err.get("message").or_else(|| err.get("code")).unwrap_or(err)
+            .as_str().unwrap_or("the provider sent an error");
+        return Err(ChatStreamError::Failed(said.to_owned()));
+    }
+    if let Some(model) = expected {
+        match reply.get("model") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(name)) if name == model => {}
+            Some(Value::String(_)) => return Err(ChatStreamError::OtherModel),
+            Some(_) => return Err(ChatStreamError::Unreadable),
+        }
+    }
+    Ok(())
+}
+
+fn visible_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+fn is_inert_post_finish_choice(choice: &Value, prev_finish: &str) -> bool {
+    if choice.get("delta").is_some_and(|v| !v.is_object() && !v.is_null()) {
+        return false;
+    }
+    let finish_ok = match choice.get("finish_reason") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(r)) => r == prev_finish,
+        Some(_) => false,
+    };
+    if !finish_ok { return false; }
+    let empty_str = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    };
+    let content_ok = match choice.pointer("/delta/content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(_) => false,
+    };
+    let tools_ok = match choice.pointer("/delta/tool_calls") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(_) => false,
+    };
+    content_ok
+        && empty_str(choice.pointer("/delta/reasoning_content"))
+        && empty_str(choice.pointer("/delta/reasoning"))
+        && empty_str(choice.pointer("/delta/refusal"))
+        && tools_ok
+        && choice.pointer("/delta/function_call").is_none_or(Value::is_null)
+}
+
+/// Validate the response before presentation, alias restoration or local tool repair.
+/// Gateway callers keep the original bytes, including refusals, limits and valid calls.
+pub fn local_completion_text(bytes: &[u8], model: &str, text_only: bool) -> Result<String, ChatStreamError> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| ChatStreamError::Unreadable)?;
+    check_envelope(&root, Some(model))?;
+    let Some([choice]) = root["choices"].as_array().map(Vec::as_slice) else { return Err(ChatStreamError::Unreadable); };
+    let msg = &choice["message"];
+    let calls = complete_calls(choice).map_err(|_| ChatStreamError::Unreadable)?;
+    if !msg["function_call"].is_null() || (text_only && !calls.is_empty()) {
+        return Err(ChatStreamError::Failed("unexpected tool call in a text reply".into()));
+    }
+    let finish = choice["finish_reason"].as_str().ok_or(ChatStreamError::Unfinished)?;
+    let text = visible_text(&msg["content"]);
+    if finish == "content_filter" || msg["refusal"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        if text_only || !calls.is_empty() { return Err(ChatStreamError::ContentFiltered); }
+    } else if text_only && text.trim().is_empty() {
+        return Err(if finish == "length" {
+            ChatStreamError::Failed("the model reached its limit before returning text".into())
+        } else {
+            ChatStreamError::EmptyReply
+        });
+    } else if !text_only && text.trim().is_empty() && calls.is_empty() && finish != "length" {
+        return Err(ChatStreamError::EmptyReply);
+    }
+    Ok(text)
+}
+
 pub(crate) trait Pieces {
     async fn next_piece(&mut self) -> Result<Option<Vec<u8>>, ChatStreamError>;
 }
@@ -107,19 +261,33 @@ impl Pieces for reqwest::Response {
 }
 
 pub(crate) async fn read_chat_stream(
+    body: impl Pieces,
+    model: Option<&str>,
+    on_text: impl FnMut(&str),
+) -> Result<StreamedReply, ChatStreamError> {
+    read_reply(body, model, on_text, false).await
+}
+
+pub(crate) async fn read_reply(
     mut body: impl Pieces,
     model: Option<&str>,
     mut on_text: impl FnMut(&str),
+    text_only: bool,
 ) -> Result<StreamedReply, ChatStreamError> {
     let mut stream = ChatStream::new(model.map(str::to_string));
     while let Some(bytes) = body.next_piece().await? {
         let piece = stream.push(&bytes)?;
+        if text_only && !stream.tool_calls.is_empty() {
+            return Err(ChatStreamError::Failed("unexpected tool call in a text reply".into()));
+        }
         if !piece.is_empty() { on_text(&piece); }
         if stream.done { break; }
     }
     if !stream.done { return Err(ChatStreamError::Unfinished); }
-    if stream.text.trim().is_empty() && stream.tool_calls.is_empty() && stream.reasoning_text.trim().is_empty() {
-        return Err(ChatStreamError::EmptyReply);
+    if text_only && stream.text.trim().is_empty() {
+        return Err(if stream.finish.as_deref() == Some("length") {
+            ChatStreamError::Failed("the model reached its limit before returning text".into())
+        } else { ChatStreamError::EmptyReply });
     }
     Ok(StreamedReply {
         text: stream.text,
@@ -169,7 +337,7 @@ impl ChatStream {
             if self.done { break; }
             if byte != b'\n' { self.line.push(byte); continue; }
             if self.line.last() == Some(&b'\r') { self.line.pop(); }
-            let line = String::from_utf8_lossy(&self.line).into_owned();
+            let line = std::str::from_utf8(&self.line).map_err(|_| ChatStreamError::Unreadable)?.to_owned();
             self.line.clear();
             if line.is_empty() {
                 if !self.data.is_empty() {
@@ -187,53 +355,84 @@ impl ChatStream {
     fn event(&mut self, event: &str) -> Result<String, ChatStreamError> {
         if event == "[DONE]" {
             if self.done { return Ok(String::new()); }
+            validate_calls(&self.tool_calls, self.finish.as_deref())?;
             return match self.finish.as_deref() {
-                Some("stop" | "length" | "tool_calls") => { self.done = true; Ok(String::new()) }
+                Some("stop") if self.tool_calls.is_empty() && self.text.trim().is_empty()
+                    && self.reasoning_text.trim().is_empty() => Err(ChatStreamError::EmptyReply),
+                Some("stop" | "length" | "tool_calls" | "function_call") => { self.done = true; Ok(String::new()) }
                 Some("content_filter") => Err(ChatStreamError::ContentFiltered),
                 other => Err(ChatStreamError::Failed(format!("finish reason {}", other.unwrap_or("missing")))),
             };
         }
         let chunk: Value = serde_json::from_str(event).map_err(|_| ChatStreamError::Unreadable)?;
         self.seen_chunk = true;
-        if let Some(err) = chunk.get("error") {
-            let said = err.get("message").or_else(|| err.get("code")).and_then(Value::as_str).unwrap_or("the provider sent an error");
-            return Err(ChatStreamError::Failed(said.to_string()));
-        }
+        check_envelope(&chunk, self.model.as_deref())?;
         if self.upstream_id.is_none() && let Some(id) = chunk.get("id").and_then(Value::as_str) {
             self.upstream_id = Some(id.to_string());
         }
         if let Some(named) = chunk.get("model").and_then(Value::as_str) {
             self.observed_model = Some(named.to_string());
         }
-        if let Some(asked) = &self.model {
-            match chunk.get("model") {
-                None | Some(Value::Null) => {}
-                Some(Value::String(named)) if named == asked => {}
-                Some(Value::String(_)) => return Err(ChatStreamError::OtherModel),
-                Some(_) => return Err(ChatStreamError::Unreadable),
-            }
-        }
         let mut piece = String::new();
-        for choice in chunk.get("choices").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(c) = choice.pointer("/delta/content").and_then(Value::as_str) { piece.push_str(c); }
+        let choices = chunk.get("choices").and_then(Value::as_array);
+        if choices.is_some_and(|items| items.len() > 1) { return Err(ChatStreamError::Unreadable); }
+        for choice in choices.into_iter().flatten() {
+            if choice.get("index").is_some_and(|i| i.as_u64() != Some(0)) {
+                return Err(ChatStreamError::Unreadable);
+            }
+            if let Some(prev_finish) = self.finish.as_deref() {
+                if !is_inert_post_finish_choice(choice, prev_finish) {
+                    return Err(ChatStreamError::Unreadable);
+                }
+                continue;
+            }
+            if !choice["delta"]["function_call"].is_null() { return Err(ChatStreamError::Unreadable); }
+            if choice["delta"]["refusal"].as_str().is_some_and(|s| !s.is_empty()) { return Err(ChatStreamError::ContentFiltered); }
+            if let Some(content) = choice.pointer("/delta/content") {
+                match content {
+                    Value::String(s) => piece.push_str(s),
+                    Value::Array(_) => piece.push_str(&visible_text(content)),
+                    _ => {}
+                }
+            }
             if let Some(r) = choice.pointer("/delta/reasoning_content").or_else(|| choice.pointer("/delta/reasoning")).and_then(Value::as_str) {
                 self.reasoning_text.push_str(r);
             }
-            if let Some(tcs) = choice.pointer("/delta/tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
-                    let raw_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(self.tool_calls.len() as u64);
-                    if raw_idx > MAX_STREAM_TOOL_CALL_INDEX as u64 {
+            if let Some(raw) = choice.pointer("/delta/tool_calls").filter(|v| !v.is_null()) {
+                let calls = raw.as_array().ok_or(ChatStreamError::Unreadable)?;
+                for (position, tc) in calls.iter().enumerate() {
+                    if !tc.is_object() || tc.get("function").is_some_and(|v| !v.is_object()) {
                         return Err(ChatStreamError::Unreadable);
                     }
-                    let idx = raw_idx as usize;
-                    while self.tool_calls.len() <= idx {
-                        self.tool_calls.push(StreamToolCall { index: self.tool_calls.len(), id: None, kind: "function".into(), name: String::new(), arguments: String::new() });
+                    let index = call_index(tc, position)?;
+                    let slot = match self.tool_calls.binary_search_by_key(&index, |call| call.index) {
+                        Ok(i) => &mut self.tool_calls[i],
+                        Err(i) => {
+                            self.tool_calls.insert(i, StreamToolCall {
+                                index, id: None, kind: "function".into(), name: String::new(), arguments: String::new(),
+                            });
+                            &mut self.tool_calls[i]
+                        }
+                    };
+                    if let Some(raw_id) = tc.get("id").filter(|v| !v.is_null()) {
+                        let id = raw_id.as_str().ok_or(ChatStreamError::Unreadable)?;
+                        if !id.is_empty() {
+                            match slot.id.as_deref() {
+                                None => slot.id = Some(id.to_owned()),
+                                Some(existing) if existing == id => {}
+                                Some(_) => return Err(ChatStreamError::Unreadable),
+                            }
+                        }
                     }
-                    let slot = &mut self.tool_calls[idx];
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) { slot.id = Some(id.to_string()); }
-                    if let Some(t) = tc.get("type").and_then(Value::as_str) { slot.kind = t.to_string(); }
-                    if let Some(n) = tc.pointer("/function/name").and_then(Value::as_str) { slot.name.push_str(n); }
-                    if let Some(a) = tc.pointer("/function/arguments").and_then(Value::as_str) { slot.arguments.push_str(a); }
+                    if let Some(kind) = tc.get("type").filter(|v| !v.is_null()) {
+                        slot.kind = kind.as_str().ok_or(ChatStreamError::Unreadable)?.to_owned();
+                    }
+                    if let Some(name) = tc.pointer("/function/name").filter(|v| !v.is_null()) {
+                        slot.name.push_str(name.as_str().ok_or(ChatStreamError::Unreadable)?);
+                    }
+                    if let Some(args) = tc.pointer("/function/arguments").filter(|v| !v.is_null()) {
+                        slot.arguments.push_str(args.as_str().ok_or(ChatStreamError::Unreadable)?);
+                    }
                 }
             }
             if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) { self.finish = Some(r.to_string()); }

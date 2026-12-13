@@ -17,7 +17,7 @@ private func wireTranslate(_ op: String, _ bytes: [UInt8], decodeErr: String) th
     catch { throw .invalid(error.localizedDescription) }
 }
 
-private func wireAnswer(_ op: String, completion: Data, requestedModel: String, streaming: Bool) throws(Failure) -> HTTPResponse {
+func wireAnswer(_ op: String, completion: Data, requestedModel: String, streaming: Bool) throws(Failure) -> HTTPResponse {
     let unreadable = Failure(502, "invalid_upstream_response", "The provider's answer did not read.")
     do {
         let res: WireAnswerRes = try CloakFFI.invoke(op, params: WireAnswerReq(completionBase64: completion.base64EncodedString(), requestedModel: requestedModel, streaming: streaming))

@@ -39,19 +39,72 @@ pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<Extende
     let load_elapsed = t0.elapsed().as_millis() as u64; let load_ms = Some(load_elapsed); checks.push(EvaluationCheckResult {
         id: "endpoint_ready".into(), title: "Local endpoint responds".into(), outcome: if ready { CheckOutcome::Passed } else { CheckOutcome::Failed }, duration_ms: load_elapsed,
         detail: if ready { "GET /v1/models returned 200.".into() } else { "Loopback /v1/models unavailable.".into() }, capability_tag: None, });
-    let warmup = req.warmup_runs.min(3); let samples = req.sample_runs.clamp(1, 10); let mut sample_latencies = Vec::new(); let mut sample_tps = Vec::new(); if ready {
-        let bench_body = serde_json::json!({ "model": req.model_id, "messages": [{"role": "user", "content": "List three prime numbers separated by commas."}], "max_tokens": 32,
-            "temperature": 0.0 }); for _ in 0..warmup { let _ = client.post(format!("{base}/v1/chat/completions")).json(&bench_body).send().await; } let mut timed_out = false;
-        for _ in 0..samples { let ts = Instant::now(); match client.post(format!("{base}/v1/chat/completions")).json(&bench_body).send().await {
-                Ok(r) if r.status().is_success() => { let dur = ts.elapsed().as_millis() as u64; if let Ok(v) = r.json::<serde_json::Value>().await {
-                        let txt = v.pointer("/choices/0/message/content").and_then(|s| s.as_str()).unwrap_or("").trim(); if !txt.is_empty() { sample_latencies.push(dur);
-                            if let Some(toks) = v.pointer("/usage/completion_tokens").and_then(|n| n.as_u64()) && dur > 0 { sample_tps.push((toks as f64) / (dur as f64 / 1000.0));
-                            } } } } Err(e) if e.is_timeout() => { timed_out = true; break; } _ => {} } }
-        let outcome = if !sample_latencies.is_empty() { CheckOutcome::Passed } else if timed_out { CheckOutcome::Inconclusive } else { CheckOutcome::Failed };
-        checks.push(EvaluationCheckResult { id: "sampled_perf".into(), title: "Warmup & sampled generation".into(), outcome,
-            duration_ms: median_u64(sample_latencies.clone()).unwrap_or(0),
-            detail: format!("{}/{samples} warm samples completed after {warmup} warmup run(s).", sample_latencies.len()),
-            capability_tag: (outcome == CheckOutcome::Passed).then(|| "text".into()), });
+    let warmup = req.warmup_runs.min(3);
+    let samples = req.sample_runs.clamp(1, 10);
+    let mut sample_latencies = Vec::new();
+    let mut sample_tps = Vec::new();
+    if ready {
+        let url = format!("{base}/v1/chat/completions");
+        let bench_body = serde_json::json!({
+            "model": req.model_id,
+            "messages": [{"role": "user", "content": "List three prime numbers separated by commas."}],
+            "max_tokens": 32,
+            "temperature": 0.0
+        });
+        for _ in 0..warmup {
+            let _ = client.post(&url).json(&bench_body).send().await;
+        }
+        let mut timed_out = false;
+        for _ in 0..samples {
+            let started = Instant::now();
+            let reply = match client.post(&url).json(&bench_body).send().await {
+                Ok(response) if response.status().is_success() => response.json::<serde_json::Value>().await,
+                Ok(_) => continue,
+                Err(error) => Err(error),
+            };
+            let body = match reply {
+                Ok(body) => body,
+                Err(error) if error.is_timeout() => {
+                    timed_out = true;
+                    break;
+                }
+                Err(_) => continue,
+            };
+            let text = body.pointer("/choices/0/message/content").and_then(|s| s.as_str());
+            if text.is_none_or(|s| s.trim().is_empty()) {
+                continue;
+            }
+            let elapsed = started.elapsed().as_millis() as u64;
+            sample_latencies.push(elapsed);
+            if let Some(tokens) = body.pointer("/usage/completion_tokens").and_then(|n| n.as_u64())
+                && elapsed > 0
+            {
+                sample_tps.push(tokens as f64 / (elapsed as f64 / 1000.0));
+            }
+        }
+        let collected = sample_latencies.len() as u32;
+        let (outcome, status) = if collected == samples {
+            (CheckOutcome::Passed, "Complete")
+        } else if timed_out {
+            (CheckOutcome::Inconclusive, "Timed out")
+        } else if collected > 0 {
+            (CheckOutcome::Inconclusive, "Partial")
+        } else {
+            (CheckOutcome::Failed, "No usable replies")
+        };
+        let median = median_u64(sample_latencies.clone());
+        let mut detail = format!("{status} · {collected}/{samples} samples completed · Warm-up attempts {warmup}");
+        if let Some(ms) = median {
+            detail.push_str(&format!(" · Median request time {ms} ms"));
+        }
+        checks.push(EvaluationCheckResult {
+            id: "sampled_perf".into(),
+            title: "Sampled generation".into(),
+            outcome,
+            duration_ms: median.unwrap_or(0),
+            detail,
+            capability_tag: (outcome == CheckOutcome::Passed).then(|| "text".into()),
+        });
         // 2. JSON schema fixture
         if req.run_json_fixture { let tj = Instant::now(); let jbody = serde_json::json!({ "model": req.model_id,
                 "messages": [{"role": "user", "content": "Return only valid JSON: {\"status\":\"ok\",\"count\":2}"}], "response_format": {"type": "json_object"}, "max_tokens": 40,

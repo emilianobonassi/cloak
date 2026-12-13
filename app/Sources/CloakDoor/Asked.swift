@@ -122,23 +122,7 @@ struct Asked: Sendable {
     }
 
     static func answer(_ completion: Data, streaming: Bool) throws(Failure) -> HTTPResponse {
-        let unreadable = Failure(502, "invalid_upstream_response", "The provider's answer did not read.")
-        guard let object = try? JSONSerialization.jsonObject(with: completion) as? [String: Any] else { throw unreadable }
-        guard streaming else { return HTTPResponse(status: 200, body: completion) }
-        guard let choices = object["choices"] as? [[String: Any]] else { throw unreadable }
-        var chunk = object
-        chunk["object"] = "chat.completion.chunk"
-        chunk["choices"] = choices.map { choice in
-            var choice = choice
-            var delta = choice.removeValue(forKey: "message") as? [String: Any] ?? [:]
-            if let calls = delta["tool_calls"] as? [[String: Any]] {
-                delta["tool_calls"] = calls.enumerated().map { index, call in call.merging(["index": index]) { kept, _ in kept } }
-            }
-            choice["delta"] = delta
-            return choice
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: chunk, options: .withoutEscapingSlashes) else { throw unreadable }
-        return HTTPResponse(status: 200, type: "text/event-stream", body: Data("data: ".utf8) + data + Data("\n\ndata: [DONE]\n\n".utf8))
+        try wireAnswer("chat.translate_response", completion: completion, requestedModel: "", streaming: streaming)
     }
 }
 

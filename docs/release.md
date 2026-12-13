@@ -4,14 +4,14 @@
 
 **[Windows (`windows-0.11.0-beta.1`)](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.0-beta.1) and [Linux (`linux-0.11.0-beta.1`)](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.0-beta.1) · Beta (2026-12-13).** Built and verified on `09cc6b75` (`Windows CI` `49097517024`, `Windows Hyper-V` `49097519003` 8/8, `Linux CI` `49097521035`, `Linux Release Bundles` `49097523421` 2/2). Windows installers are signed for in-app updates via `windows/beta-update.json`.
 
-**[Mac 0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) · Stable and Beta.** The Stable offer uses the exact build first released on Beta on 12 December 2026. Both the app and disk image passed Developer ID and notarization checks. Signed updates from 878, 774 and 743 reconstructed the same files as the full download. [Update from build 774](#updating-cloak-on-macos) without changing channels. The Homebrew tap stays at 774. Windows and Linux stay on 0.10.7-beta.1.
+**[Mac 0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) · Stable (2026-12-12).** The Stable offer uses the exact build first released on Beta on 12 December 2026 before the Beta feed advanced to [0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) on 13 December 2026. Both the app and disk image passed Developer ID and notarization checks. Signed updates from 878, 774 and 743 reconstructed the same files as the full download. [Update from build 774](#updating-cloak-on-macos) without changing channels. The Homebrew tap stays at 774. Windows and Linux live prereleases are on `windows-0.11.0-beta.1` and `linux-0.11.0-beta.1`.
 
 **[Mac 0.10.9 Beta (878)](https://github.com/regents-ai/cloak/releases/tag/0.10.9-878) · 12 December 2026.** This signed and notarized build introduced the separate Beta feed. At launch, users on 0.10.8 or earlier had to install it manually to join Beta.
 
 > **Previous Stable release · 0.10.8 (774) · 11 December 2026**
 > Build 774 shipped **signed, Apple-notarized, and stapled slim `.dmg` builds (~109 MB)** on [GitHub Releases](https://github.com/regents-ai/cloak/releases/tag/0.10.8-774), EdDSA-signed Sparkle 2 (`2.8.1`) `appcast.xml` with LZMA binary deltas, automatic `regents-ai/homebrew-tap` cask updates, and **5 SHA-256-pinned on-demand runtime packs** (`vmlx` ~22 MB, `linux_vm` ~134 MB, Apple-notarized `anon_funds_ppv2` ~91 MB, Apple-notarized `anon_funds_zcash` ~6 MB, and Apple-notarized `orbio_incognito` ~44 MB, with `scripts/verify_prod_exclusion.py` enforcing `0` dev/JS/Node/ZK artifacts in `Cloak.app`).
 > - **Quality & safety gates active on `main`:** `scripts/check_budgets.py` (`<= 292,000` total / `<= 249,000` prod LOC), `scripts/bench_memory.py --smoke` (`13/13 [OK]`, enforcing `2048 MiB` Sealed VM boot RAM / `512 MiB` idle balloon floor live-verified on Apple Silicon & Windows Hyper-V), `./formal/check.sh --require-prover` (**44 Everystate TLA+ models / 205 configs + 6 OpenShell Z3 checks + 13 Lean 4 `CloakPPv2` theorems**), `scripts/check_release_readiness.py` (enforcing `CHANGELOG.md`, `app/release-notes.md`, and repo docs/formal count freshness), and full downloaded-DMG post-release verification.
-> - **Cross-platform track:** Shared Rust core + Tauri v2 desktop shells (`windows/`), Windows Hyper-V `amd64` guest (`windows-0.10.7-beta.1`), and Linux `.deb`/`.rpm`/`.AppImage` (`linux-0.10.7-beta.1`, `glibc <= 2.39`) follow macOS; Windows & Linux prereleases publish as `--prerelease --latest=false` (`windows-<ver>-beta.N`, `linux-<ver>-beta.N`) without displacing macOS `Latest`.
+> - **Cross-platform track:** Shared Rust core + Tauri v2 desktop shells (`windows/`), Windows Hyper-V `amd64` guest (`windows-0.11.0-beta.1`), and Linux `.deb`/`.rpm`/`.AppImage` (`linux-0.11.0-beta.1`, `glibc <= 2.39`) follow macOS; Windows & Linux prereleases publish as `--prerelease --latest=false` (`windows-<ver>-beta.N`, `linux-<ver>-beta.N`) without displacing macOS `Latest`.
 > - **Still pending:** Independent third-party security audit, live funded Sepolia/Base dry runs & physical USB Ledger/Trezor checks for Cloak Private Funds, and a future Rust FIPS 204 `ml-dsa` verifier crate for Windows/Linux releases (not SLH-DSA). See [CHANGELOG.md](../CHANGELOG.md) for `v0.6.x–v0.10.10` release notes; the sections below preserve the original November 2026 Stage 1–3 release skeleton and early preview evidence.
 
 ## Mandatory Release Gates: Changelog & Changelog-Driven Docs Audit (All Platforms)
@@ -325,7 +325,9 @@ now. Choosing and paying them is Sean's.
 
 #### Updating Cloak on macOS
 
-**From 0.10.8 (774).** If **Connections** is set to **All modes**, open the Cloak menu and choose **Check for Updates…** or **Update Available**. This opens **Settings → General** and checks the Stable feed even if you selected Beta. When Cloak offers **0.10.10**, choose **Install Update**. To retry from Settings, choose **Check Now**.
+**Stable (`774 → 919`).** If **Connections** is set to **All modes**, open the Cloak menu and choose **Check for Updates…** or **Update Available**. This opens **Settings → General** and checks the Stable feed even if you selected Beta on build 774. When Cloak offers **0.10.10**, choose **Install Update**. To retry from Settings, choose **Check Now**.
+
+**Beta (`878/919 → 985`).** Build 878 and later use separate Stable and Beta Sparkle feeds. In **All modes**, open **Settings → General**, select **Update Channel → Beta**, and choose **Check Now**. Build 919 updates to **0.11.0 Beta (985)** over a 15 MB binary delta; build 878 updates on the Beta feed or via the full [0.11.0 (985) disk image](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985).
 
 **Connection requirements.** App updates use direct HTTPS. **Local only** and **Anon only** pause checks and disable the channel picker. **Strict Offline Session** in Local Models is separate. It does not block app updates in **All modes**, and turning it off cannot enable them in the other profiles.
 
@@ -337,17 +339,21 @@ now. Choosing and paying them is Sean's.
 - **Skip This Version**, when shown, declines that version and cancels its
   scheduled installation.
 
-**After relaunch**, look for **0.10.10 (919)** in **Settings → General**. If the update row only shows the check status, you can confirm the installed build in Terminal. For the standard installation, this prints `919`.
+**Recovering from Skip This Version (builds 774, 878, and 919).** If you clicked **Skip This Version** on an earlier build, Sparkle stored `SUSkippedVersion` and **Check Now** on builds 774–919 can continue reporting **Up to Date** for that build. To recover:
+1. On build 878 or 919 in **All modes**, switch **Settings → General → Update Channel** to the other channel and back (switching channels clears `SUSkippedVersion`), then choose **Check Now**.
+2. Or clear the saved preference in Terminal and choose **Check Now**:
+   ```sh
+   defaults delete sh.regents.cloak SUSkippedVersion
+   ```
+3. Or install the signed DMG manually (below). *(Unreleased builds after 985 clear `SUSkippedVersion` automatically on every manual **Check for Updates…** / **Check Now**.)*
+
+**After relaunch**, look for **0.10.10 (919)** (Stable) or **0.11.0 (985)** (Beta) in **Settings → General**. If the update row only shows the check status, confirm the installed build in Terminal. For the standard installation, this prints `919` on Stable or `985` on Beta:
 
 ```sh
 plutil -extract CFBundleVersion raw -o - /Applications/Cloak.app/Contents/Info.plist
 ```
 
-**Already on 919 from Beta?** You have the same build and can skip installation. In **All modes**, keep **Settings → General → Update Channel → Beta** selected for subsequent previews. Choose **Stable** for public releases.
-
-**From 0.10.9 Beta (878).** In **All modes**, open **Settings → General**, confirm your preferred **Update Channel** and choose **Check Now**. Build 878 and later check separate feeds. If you use Beta, you can stay on it for 919 and later previews.
-
-**Manual installation.** If the check fails or you want to keep your Mac offline, download `Regents-Cloak-0.10.10-919.dmg` from the [919 release](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) on a connected Mac. Transfer the image and the [919 checksums](https://github.com/regents-ai/cloak/releases/download/0.10.10-919/SHA256SUMS.txt) to the destination Mac. [Check the image’s SHA-256](../README.md#install) before opening it. If the hash differs, discard the download and try again. Quit Cloak, drag **Cloak** into `/Applications`, then open it and confirm the build. The Homebrew cask still installs **0.10.8 (774)**.
+**Manual installation.** If the check fails, you want to jump straight from 878 to 985, or you want to keep your Mac offline, download `Regents-Cloak-0.10.10-919.dmg` from the [919 Stable release](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) or `Regents-Cloak-0.11.0-985.dmg` from the [985 Beta release](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) on a connected Mac. Transfer the image and its matching `SHA256SUMS.txt` to the destination Mac. [Check the image’s SHA-256](../README.md#install) before opening it. If the hash differs, discard the download and try again. Quit Cloak, drag **Cloak** into `/Applications`, then open it and confirm the build. The Homebrew cask still installs **0.10.8 (774)**.
 
 You can switch during a check. Cloak closes the old
 offer and checks the new channel when the previous session ends. Keep Cloak
