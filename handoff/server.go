@@ -104,6 +104,10 @@ func reply(w http.ResponseWriter, code int, data any) {
 	}
 }
 
+func (s *server) replyPendingAccepted(w http.ResponseWriter) {
+	reply(w, 202, map[string]string{"name": s.desktop, "platform": desktopPlatform()})
+}
+
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Header.Get("Origin") != "" {
@@ -172,7 +176,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.pending != nil && now.Before(s.pending.Until) && auth(r, s.pending.InviteHash) && s.pending.Hash == digest(pair.Token) {
-			reply(w, 202, map[string]string{"name": s.desktop, "platform": desktopPlatform()})
+			s.replyPendingAccepted(w)
 			return
 		}
 		if len(db.pairedDevices()) >= maxPairedDevices || !now.Before(s.until) || !auth(r, s.inviteHash) {
@@ -185,13 +189,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Until:      s.until,
 		}
 		s.inviteHash = ""
-		reply(w, 202, map[string]string{"name": s.desktop, "platform": desktopPlatform()})
+		s.replyPendingAccepted(w)
 		return
 	}
 	dev, ok := s.pairedDeviceLocked(r)
 	if !ok {
 		if r.Method == "GET" && r.URL.Path == "/v1/device" && s.pending != nil && now.Before(s.pending.Until) && auth(r, s.pending.Hash) {
-			reply(w, 202, map[string]string{"name": s.desktop, "platform": desktopPlatform()})
+			s.replyPendingAccepted(w)
 			return
 		}
 		http.Error(w, "device not paired", 401)

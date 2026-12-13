@@ -87,6 +87,27 @@ func normalizeCapabilities(raw []string) ([]string, bool) {
 	return out, true
 }
 
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method != method {
+		http.NotFound(w, r)
+		return false
+	}
+	return true
+}
+
+func (s *server) requireUnlockedPairedLocked(w http.ResponseWriter, r *http.Request) (string, bool) {
+	deviceHash, ok := s.requirePairedLocked(w, r)
+	if !ok {
+		return "", false
+	}
+	if s.meshLocked {
+		s.mu.Unlock()
+		writeMeshLockedError(w)
+		return "", false
+	}
+	return deviceHash, true
+}
+
 func writeSignedJSON(w http.ResponseWriter, code int, deviceHashHex string, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	if deviceHashHex != "" {
@@ -523,7 +544,7 @@ func validateWalletSummary(w *walletSummary) ([]byte, error) {
 		return nil, errors.New("missing wallet summary")
 	case w.Version != 1:
 		return nil, errors.New("unsupported wallet summary version")
-	case func() bool { _, err := time.Parse(time.RFC3339, w.GeneratedAt); return err != nil }():
+	case !validRFC3339(w.GeneratedAt):
 		return nil, errors.New("invalid wallet summary timestamp")
 	case !validName(w.DeviceName):
 		return nil, errors.New("invalid device name")
@@ -940,7 +961,7 @@ func validateGuardianBundle(b *guardianBundle) ([]byte, error) {
 		return nil, errors.New("invalid bundleID")
 	case !validName(b.DeviceName):
 		return nil, errors.New("invalid deviceName")
-	case func() bool { _, err := time.Parse(time.RFC3339, b.CreatedAt); return err != nil }():
+	case !validRFC3339(b.CreatedAt):
 		return nil, errors.New("invalid createdAt timestamp")
 	case len(b.WalletKinds) == 0 || len(b.WalletKinds) > 8:
 		return nil, errors.New("guardian bundle must list 1..8 wallet kinds")
@@ -977,8 +998,7 @@ func validateGuardianBundle(b *guardianBundle) ([]byte, error) {
 }
 
 func (s *server) serveGuardianBundle(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "GET" {
-		http.NotFound(w, r)
+	if !requireMethod(w, r, "GET") {
 		return
 	}
 	deviceHash, ok := s.requirePairedLocked(w, r)
@@ -1050,21 +1070,17 @@ type companionResponse struct {
 	Body []byte `json:"body,omitempty"`
 }
 
-func (s *server) cancelActiveStreamsLocked() {
+func (s *server) cancelStreamsLocked(deviceHash string) {
 	for id, st := range s.activeStreams {
-		st.cancel()
-		delete(s.activeStreams, id)
-	}
-}
-
-func (s *server) cancelDeviceStreamsLocked(deviceHash string) {
-	for id, st := range s.activeStreams {
-		if st.deviceHash == deviceHash {
+		if deviceHash == "" || st.deviceHash == deviceHash {
 			st.cancel()
 			delete(s.activeStreams, id)
 		}
 	}
 }
+
+func (s *server) cancelActiveStreamsLocked()                  { s.cancelStreamsLocked("") }
+func (s *server) cancelDeviceStreamsLocked(deviceHash string) { s.cancelStreamsLocked(deviceHash) }
 
 func (s *server) registerStreamLocked(parent context.Context, deviceHash string) (context.Context, func()) {
 	if s.activeStreams == nil {
@@ -1106,8 +1122,7 @@ func (s *server) resetCompanionLocked() {
 }
 
 func (s *server) serveWalletsSummary(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "GET" {
-		http.NotFound(w, r)
+	if !requireMethod(w, r, "GET") {
 		return
 	}
 	deviceHash, ok := s.requirePairedLocked(w, r)
@@ -1209,8 +1224,7 @@ func validateChatTurnResponse(body []byte, expectedTurnID string) ([]byte, error
 }
 
 func (s *server) prepareChatRequest(w http.ResponseWriter, r *http.Request, allowDefaultTurnID bool) (chatTurnRequest, string, context.Context, func(), DarkbloomYieldCallback, bool) {
-	if r.Method != "POST" {
-		http.NotFound(w, r)
+	if !requireMethod(w, r, "POST") {
 		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	var req chatTurnRequest
@@ -1224,13 +1238,8 @@ func (s *server) prepareChatRequest(w http.ResponseWriter, r *http.Request, allo
 		http.Error(w, err.Error(), 400)
 		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
-	deviceHash, ok := s.requirePairedLocked(w, r)
+	deviceHash, ok := s.requireUnlockedPairedLocked(w, r)
 	if !ok {
-		return chatTurnRequest{}, "", nil, nil, nil, false
-	}
-	if s.meshLocked {
-		s.mu.Unlock()
-		writeMeshLockedError(w)
 		return chatTurnRequest{}, "", nil, nil, nil, false
 	}
 	for _, fid := range req.SharedFolderIDs {
@@ -1259,12 +1268,7 @@ func (s *server) serveChatTurn(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Cloak-Darkbloom-Yielded", "true")
 	}
 
-	if _, ok := s.requirePairedLocked(w, r); !ok {
-		return
-	}
-	if s.meshLocked {
-		s.mu.Unlock()
-		writeMeshLockedError(w)
+	if _, ok := s.requireUnlockedPairedLocked(w, r); !ok {
 		return
 	}
 	ticket := token()
@@ -1512,7 +1516,7 @@ func validateControlStatus(body []byte) ([]byte, error) {
 		return nil, errors.New("invalid securityProfile")
 	case st.ConnectedAppCount < 0 || st.ConnectedAppCount > 1000:
 		return nil, errors.New("invalid connectedAppCount")
-	case func() bool { _, err := time.Parse(time.RFC3339, st.UpdatedAt); return err != nil }():
+	case !validRFC3339(st.UpdatedAt):
 		return nil, errors.New("invalid updatedAt timestamp")
 	case len(st.Earn.Providers) > 8:
 		return nil, errors.New("too many earn providers")
@@ -1784,30 +1788,75 @@ func (s *server) emitCancelOrErr(w http.ResponseWriter, flusher http.Flusher, ct
 	}
 }
 
-func (s *server) dispatchBrokerCtx(ctx context.Context, limit int, timeout time.Duration, req companionRequest) (companionResponse, error) {
+type streamDeltaEmitter struct {
+	w         http.ResponseWriter
+	flusher   http.Flusher
+	endStream func()
+	replyBuf  *strings.Builder
+	leaked    bool
+}
+
+func (e *streamDeltaEmitter) emit(delta string) error {
+	if delta == "" {
+		return nil
+	}
+	if containsForbiddenLeak(delta) || containsForbiddenLeak(e.replyBuf.String()+delta) {
+		e.leaked = true
+		e.endStream()
+		return errStreamLeakBlocked
+	}
+	e.replyBuf.WriteString(delta)
+	return writeSSE(e.w, e.flusher, "delta", map[string]string{"text": delta})
+}
+
+func (s *server) enqueueCompanionCall(limit int, req companionRequest, streamBuf int) (*pendingCall[companionRequest, companionResponse], string, func(), bool) {
 	s.mu.Lock()
 	if len(s.companion.calls) >= limit {
 		s.mu.Unlock()
-		return companionResponse{Code: 429}, errors.New("desktop host is busy")
+		return nil, "", nil, false
 	}
 	epoch := s.companion.epoch
-	call := &pendingCall[companionRequest, companionResponse]{ticket: req.Ticket, request: req, done: make(chan companionResponse, 1)}
+	call := &pendingCall[companionRequest, companionResponse]{
+		ticket:  req.Ticket,
+		request: req,
+		done:    make(chan companionResponse, 1),
+	}
+	if streamBuf > 0 {
+		call.chunks = make(chan string, streamBuf)
+		call.closed = make(chan struct{})
+	}
 	s.companion.calls = append(s.companion.calls, call)
 	wakeDesktop()
 	s.mu.Unlock()
-	defer func() {
+	cleanup := func() {
 		s.mu.Lock()
+		if call.closed != nil {
+			close(call.closed)
+		}
 		s.companion.calls = slices.DeleteFunc(s.companion.calls, func(p *pendingCall[companionRequest, companionResponse]) bool { return p == call })
 		s.mu.Unlock()
-	}()
+	}
+	return call, epoch, cleanup, true
+}
+
+func (s *server) companionEpochCurrent(epoch string) bool {
+	s.mu.Lock()
+	current := s.companion.epoch == epoch
+	s.mu.Unlock()
+	return current
+}
+
+func (s *server) dispatchBrokerCtx(ctx context.Context, limit int, timeout time.Duration, req companionRequest) (companionResponse, error) {
+	call, epoch, cleanup, ok := s.enqueueCompanionCall(limit, req, 0)
+	if !ok {
+		return companionResponse{Code: 429}, errors.New("desktop host is busy")
+	}
+	defer cleanup()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case res := <-call.done:
-		s.mu.Lock()
-		current := s.companion.epoch == epoch
-		s.mu.Unlock()
-		if !current {
+		if !s.companionEpochCurrent(epoch) {
 			return companionResponse{Code: 403}, errors.New("companion session changed")
 		}
 		return res, nil
@@ -1819,11 +1868,7 @@ func (s *server) dispatchBrokerCtx(ctx context.Context, limit int, timeout time.
 }
 
 func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.NotFound(w, r)
-		return
-	}
-	if !s.requirePaired(w, r) {
+	if !requireMethod(w, r, "POST") || !s.requirePaired(w, r) {
 		return
 	}
 	req, deviceHash, turnCtx, endStream, yieldFn, ok := s.prepareChatRequest(w, r, true)
@@ -1856,27 +1901,20 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var replyBuf strings.Builder
+	emitter := &streamDeltaEmitter{w: w, flusher: flusher, endStream: endStream, replyBuf: &replyBuf}
 	usedFolders := append([]string{}, req.SharedFolderIDs...)
 	if usedFolders == nil {
 		usedFolders = []string{}
 	}
 
 	if cb != nil {
-		leaked := false
-		emit := func(delta string) error {
-			if err := turnCtx.Err(); err != nil || delta == "" {
+		meta, err := cb(turnCtx, &req, func(delta string) error {
+			if err := turnCtx.Err(); err != nil {
 				return err
 			}
-			if containsForbiddenLeak(delta) || containsForbiddenLeak(replyBuf.String()+delta) {
-				leaked = true
-				endStream()
-				return errStreamLeakBlocked
-			}
-			replyBuf.WriteString(delta)
-			return writeSSE(w, flusher, "delta", map[string]string{"text": delta})
-		}
-		meta, err := cb(turnCtx, &req, emit)
-		if leaked {
+			return emitter.emit(delta)
+		})
+		if emitter.leaked {
 			writeSSEErr(w, flusher, errStreamLeakBlocked.Error())
 			return
 		}
@@ -1908,7 +1946,7 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		streamedRoute, streamedModel, ok := s.serveBrokerChatStream(w, flusher, turnCtx, endStream, &req, yielded, &replyBuf)
+		streamedRoute, streamedModel, ok := s.serveBrokerChatStream(emitter, turnCtx, &req, yielded)
 		if !ok {
 			return
 		}
@@ -1939,46 +1977,28 @@ func (s *server) serveChatStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) serveBrokerChatStream(
-	w http.ResponseWriter, flusher http.Flusher, turnCtx context.Context, endStream func(),
-	req *chatTurnRequest, yielded bool, replyBuf *strings.Builder,
+	emitter *streamDeltaEmitter, turnCtx context.Context, req *chatTurnRequest, yielded bool,
 ) (string, string, bool) {
-	s.mu.Lock()
-	if len(s.companion.calls) >= 4 {
-		s.mu.Unlock()
-		writeSSEErr(w, flusher, "desktop host is busy")
+	fail := func(msg string) (string, string, bool) {
+		writeSSEErr(emitter.w, emitter.flusher, msg)
 		return "", "", false
 	}
-	epoch := s.companion.epoch
-	ticket := token()
-	call := &pendingCall[companionRequest, companionResponse]{
-		ticket:  ticket,
-		request: companionRequest{Ticket: ticket, Operation: "chat-stream", ChatTurn: req, YieldDarkbloom: yielded},
-		done:    make(chan companionResponse, 1),
-		chunks:  make(chan string, 256),
-		closed:  make(chan struct{}),
+	emitChunk := func(delta string) bool {
+		err := emitter.emit(delta)
+		if errors.Is(err, errStreamLeakBlocked) {
+			writeSSEErr(emitter.w, emitter.flusher, errStreamLeakBlocked.Error())
+		}
+		return err == nil
 	}
-	s.companion.calls = append(s.companion.calls, call)
-	wakeDesktop()
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		close(call.closed)
-		s.companion.calls = slices.DeleteFunc(s.companion.calls, func(p *pendingCall[companionRequest, companionResponse]) bool { return p == call })
-		s.mu.Unlock()
-	}()
 
-	emitDelta := func(delta string) bool {
-		if delta == "" {
-			return true
-		}
-		if containsForbiddenLeak(delta) || containsForbiddenLeak(replyBuf.String()+delta) {
-			endStream()
-			writeSSEErr(w, flusher, errStreamLeakBlocked.Error())
-			return false
-		}
-		replyBuf.WriteString(delta)
-		return writeSSE(w, flusher, "delta", map[string]string{"text": delta}) == nil
+	ticket := token()
+	call, epoch, cleanup, ok := s.enqueueCompanionCall(4, companionRequest{
+		Ticket: ticket, Operation: "chat-stream", ChatTurn: req, YieldDarkbloom: yielded,
+	}, 256)
+	if !ok {
+		return fail("desktop host is busy")
 	}
+	defer cleanup()
 
 	const idleTimeout = 75 * time.Second
 	idleTimer := time.NewTimer(idleTimeout)
@@ -1986,7 +2006,6 @@ func (s *server) serveBrokerChatStream(
 	maxTimer := time.NewTimer(10 * time.Minute)
 	defer maxTimer.Stop()
 
-	var res companionResponse
 	for {
 		select {
 		case delta := <-call.chunks:
@@ -1997,69 +2016,58 @@ func (s *server) serveBrokerChatStream(
 				}
 			}
 			idleTimer.Reset(idleTimeout)
-			if !emitDelta(delta) {
+			if !emitChunk(delta) {
 				return "", "", false
 			}
-		case res = <-call.done:
+		case res := <-call.done:
 			for len(call.chunks) > 0 {
-				if !emitDelta(<-call.chunks) {
+				if !emitChunk(<-call.chunks) {
 					return "", "", false
 				}
 			}
-			s.mu.Lock()
-			current := s.companion.epoch == epoch
-			s.mu.Unlock()
-			if !current {
-				writeSSEErr(w, flusher, "companion session changed")
-				return "", "", false
+			if !s.companionEpochCurrent(epoch) {
+				return fail("companion session changed")
 			}
 			if res.Code != 200 {
-				writeSSEErr(w, flusher, fmt.Sprintf("local model returned %d", res.Code))
-				return "", "", false
+				return fail(fmt.Sprintf("local model returned %d", res.Code))
 			}
 			clean, err := validateChatTurnResponse(res.Body, req.TurnID)
 			if err != nil {
-				writeSSEErr(w, flusher, "local model reply invalid")
-				return "", "", false
+				return fail("local model reply invalid")
 			}
 			var resp chatTurnResponse
 			if err := json.Unmarshal(clean, &resp); err != nil {
-				writeSSEErr(w, flusher, "local model reply invalid")
-				return "", "", false
+				return fail("local model reply invalid")
 			}
 			if containsForbiddenLeak(resp.Answer) {
-				writeSSEErr(w, flusher, errStreamLeakBlocked.Error())
-				return "", "", false
+				return fail(errStreamLeakBlocked.Error())
 			}
 			// Reconcile streamed chunks against the final answer before marking done:
 			// repair any missing suffix (including an empty stream) in 64-rune slices,
 			// and fail closed if streamed text diverges from the final answer.
-			streamed := replyBuf.String()
+			streamed := emitter.replyBuf.String()
 			if !strings.HasPrefix(resp.Answer, streamed) {
-				writeSSEErr(w, flusher, "incomplete companion reply stream")
-				return "", "", false
+				return fail("incomplete companion reply stream")
 			}
 			if tail := resp.Answer[len(streamed):]; tail != "" {
 				for runes, i := []rune(tail), 0; i < len(runes); i += 64 {
 					if turnCtx.Err() != nil {
-						s.emitCancelOrErr(w, flusher, turnCtx, nil)
+						s.emitCancelOrErr(emitter.w, emitter.flusher, turnCtx, nil)
 						return "", "", false
 					}
-					if !emitDelta(string(runes[i:min(i+64, len(runes))])) {
+					if !emitChunk(string(runes[i:min(i+64, len(runes))])) {
 						return "", "", false
 					}
 				}
 			}
 			return resp.Route, resp.Model, true
 		case <-turnCtx.Done():
-			s.emitCancelOrErr(w, flusher, turnCtx, turnCtx.Err())
+			s.emitCancelOrErr(emitter.w, emitter.flusher, turnCtx, turnCtx.Err())
 			return "", "", false
 		case <-idleTimer.C:
-			writeSSEErr(w, flusher, "Cloak Desktop timed out")
-			return "", "", false
+			return fail("Cloak Desktop timed out")
 		case <-maxTimer.C:
-			writeSSEErr(w, flusher, "Cloak Desktop timed out")
-			return "", "", false
+			return fail("Cloak Desktop timed out")
 		}
 	}
 }
@@ -2153,17 +2161,11 @@ func normalizeModelsResponse(raw []byte) ([]byte, error) {
 }
 
 func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "GET" {
-		http.NotFound(w, r)
+	if !requireMethod(w, r, "GET") {
 		return
 	}
-	deviceHash, ok := s.requirePairedLocked(w, r)
+	deviceHash, ok := s.requireUnlockedPairedLocked(w, r)
 	if !ok {
-		return
-	}
-	if s.meshLocked {
-		s.mu.Unlock()
-		writeMeshLockedError(w)
 		return
 	}
 	modelsCB, bridgeCB, door := s.ModelsCallback, s.ModelBridgeCallback, s.doorBaseURL()
@@ -2207,11 +2209,7 @@ func (s *server) serveModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) serveModelBridge(w http.ResponseWriter, r *http.Request, op string) {
-	if r.Method != "POST" {
-		http.NotFound(w, r)
-		return
-	}
-	if !s.requirePaired(w, r) {
+	if !requireMethod(w, r, "POST") || !s.requirePaired(w, r) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
@@ -2221,13 +2219,8 @@ func (s *server) serveModelBridge(w http.ResponseWriter, r *http.Request, op str
 		http.Error(w, "invalid request", 400)
 		return
 	}
-	deviceHash, ok := s.requirePairedLocked(w, r)
+	deviceHash, ok := s.requireUnlockedPairedLocked(w, r)
 	if !ok {
-		return
-	}
-	if s.meshLocked {
-		s.mu.Unlock()
-		writeMeshLockedError(w)
 		return
 	}
 	bridgeCB, yieldFn, door := s.ModelBridgeCallback, s.YieldDarkbloomForMeshTurn, s.doorBaseURL()
