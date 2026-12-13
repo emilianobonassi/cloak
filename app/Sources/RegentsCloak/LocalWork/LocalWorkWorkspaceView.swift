@@ -166,7 +166,7 @@ struct LocalWorkWorkspaceView: View {
             TaskmarketView(settings: settings, supervisor: supervisor, store: taskmarket)
         case .poidh:
             let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
-                allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
+                allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
             PoidhWorkspaceView(store: poidh, connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
                 let label = "POIDH \(id.label)"
                 if let brief, selection.sphere == .localWork {
@@ -177,7 +177,7 @@ struct LocalWorkWorkspaceView: View {
             }
         case .imd:
             let route = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
-                allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket)
+                allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket)
             IMDWorkspaceView(store: imd, connection: route, chatAvailable: chatAvailable) { draft in
                 openDraft(draft, from: LocalWorkTab.imd.rawValue)
             }
@@ -403,7 +403,7 @@ private struct WorkCatalogGalleryView: View {
                             WorkIntegrationCard(
                                 tab: tab,
                                 isLive: live,
-                                requiresAllModesNotice: tab != .bio && settings.securityProfile != .privateCloud,
+                                requiresAllModesNotice: tab != .bio && settings.effectiveSecurityProfile != .privateCloud,
                                 onOpen: { onOpen(tab) },
                                 onExternalURL: onExternalURL
                             )
@@ -571,7 +571,7 @@ struct TaskmarketView: View {
             store.applyBreakUIOverlay(BreakUIStore.shared.taskmarketOverlay)
         }
         #endif
-        .task(id: [settings.securityProfile.rawValue, supervisor.torSocket ?? ""]) {
+        .task(id: [settings.effectiveSecurityProfile.rawValue, supervisor.torSocket ?? ""]) {
             store.invalidateEarnReads()
             await store.syncProfileAndLoad()
         }
@@ -623,8 +623,8 @@ struct TaskmarketView: View {
                 tabPicker.pickerStyle(.segmented).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.subTabs")
                 tabPicker.pickerStyle(.menu).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.subTabs")
             }
-            if settings.securityProfile != .privateCloud {
-                bannerRow("Blocked under \(settings.securityProfile.title) even over Tor: Taskmarket requires All modes (PrivateCloud).", symbol: "hand.raised.fill", tint: .orange) {
+            if settings.effectiveSecurityProfile != .privateCloud {
+                bannerRow("Blocked under \(settings.effectiveSecurityProfile.title) even over Tor: Taskmarket requires All modes (PrivateCloud).", symbol: "hand.raised.fill", tint: .orange) {
                     Button("Open Connections…") { AppDelegate.current?.showSettings(on: .general) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                 }
             } else if let reason = store.snap?.networkGate.reason {

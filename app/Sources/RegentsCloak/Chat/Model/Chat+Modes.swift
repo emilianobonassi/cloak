@@ -56,7 +56,7 @@ extension Chat {
     }
 
     var privateCloudAvailability: PrivateCloudAvailability {
-        let profile: SecurityProfile = settings.offlineSessionEnforced ? .localOnly : settings.securityProfile
+        let profile = settings.effectiveSecurityProfile
         let veniceFunded = settings.venicePays == .key ? veniceMode.isKeyRouteAvailable() : (veniceMode.credit?.canSpend == true)
         return PrivateCloudAvailability(
             nearReady: profile.allowsNear && nearMode.hasKey == true && nearMode.keyVerification != .rejected,
@@ -69,7 +69,7 @@ extension Chat {
     func smartPrivateDecision(for preset: SmartPrivatePreset? = nil) -> SmartPrivateDecision {
         SmartPrivateRouter.resolve(
             preset: preset ?? settings.smartPrivatePreset, availability: privateCloudAvailability,
-            profile: settings.securityProfile, health: SmartRouterHealthTracker.shared.snapshot())
+            profile: settings.effectiveSecurityProfile, health: SmartRouterHealthTracker.shared.snapshot())
     }
 
     func selectProjectProfile(_ id: UUID?) {
@@ -102,7 +102,7 @@ extension Chat {
         let codingLocal = installedLocal.first { LocalModelCatalog.builtInRecord(for: $0.model.name)?.capabilities.tools == true } ?? installedLocal.max { $0.total < $1.total }
 
         func nearPick(_ matchers: [String]) -> (id: String, name: String)? {
-            guard settings.securityProfile.allowsNear, nearMode.hasKey == true, nearMode.keyVerification != .rejected else { return nil }
+            guard !settings.offlineSessionEnforced, settings.securityProfile.allowsNear, nearMode.hasKey == true, nearMode.keyVerification != .rejected else { return nil }
             let catalog = nearMode.standardModels.isEmpty ? NearModel.defaultCatalog : nearMode.standardModels
             for q in matchers {
                 if let m = catalog.first(where: { !used.contains("near::\($0.id)") && ($0.id.lowercased().contains(q) || $0.name.lowercased().contains(q)) }) {
@@ -123,7 +123,7 @@ extension Chat {
             case .reasoning: ["glm", "gpt-oss-120b", "deepseek-r1", "opus", "thinking", "r1"]
             case .fast: ["haiku", "flash", "mini", "20b", "8b", "llama-3.3", "30b"]
             }
-            if settings.securityProfile.allowsTokenInference {
+            if !settings.offlineSessionEnforced && settings.securityProfile.allowsTokenInference {
                 if surplusMode.isReadyForSending, let m = surplusMode.offered.first(where: { m in !used.contains("token:surplus:\(m.id)") && preferredMatchers.contains { m.id.lowercased().contains($0) || m.name.lowercased().contains($0) } }) {
                     used.insert("token:surplus:\(m.id)")
                     return ChatSuggestion(preset: preset, title: preset.title, modelDisplayName: m.name, providerDisplayName: "Surplus", badge: "Order-book", targetMode: .token, payProvider: .surplus, modelID: m.id, localDownloadName: nil, ready: true, fallbackSummary: d.summary)
@@ -138,7 +138,7 @@ extension Chat {
                 used.insert("near::\(np.id)")
                 return ChatSuggestion(preset: preset, title: preset.title, modelDisplayName: np.name, providerDisplayName: "NEAR AI", badge: "TEE", targetMode: .near, payProvider: nil, modelID: np.id, localDownloadName: nil, ready: true, fallbackSummary: d.summary)
             }
-            if settings.securityProfile.allowsTokenInference {
+            if !settings.offlineSessionEnforced && settings.securityProfile.allowsTokenInference {
                 for p in PayProvider.allCases where p.isCompat && compatIsReady(p) {
                     let list = compatModels[p] ?? []
                     let picked = list.first(where: { m in !used.contains("token:\(p.rawValue):\(m.id)") && preferredMatchers.contains { m.id.lowercased().contains($0) || m.name.lowercased().contains($0) } })
@@ -202,7 +202,7 @@ extension Chat {
     func selectPayProvider(_ provider: PayProvider) {
         let changed = settings.payProvider != provider
         if changed { settings.payProvider = provider; pendingProviderSwitch = nil }
-        guard settings.securityProfile.allowsTokenInference else { return }
+        guard !settings.offlineSessionEnforced, settings.securityProfile.allowsTokenInference else { return }
         if provider.isCompat {
             Task { await loadCompatModels(for: provider) }
             return

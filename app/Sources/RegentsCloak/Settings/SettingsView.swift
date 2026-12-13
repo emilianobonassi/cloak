@@ -208,7 +208,7 @@ struct SettingsView: View {
     }
 
     private var engineStatusSubtitle: String {
-        if settings.securityProfile == .localOnly { return "Local only" }
+        if settings.effectiveSecurityProfile == .localOnly { return settings.offlineSessionEnforced ? "Offline session" : "Local only" }
         if supervisor.phase == .running { return settings.doorPaused ? "Tor On · Apps paused" : "Running · Tor On" }
         if supervisor.phase.state == .preparing { return "Starting Tor…" }
         return door.state == .open ? (settings.doorPaused ? "Apps paused" : "Running · :\(door.port)") : "Ready"
@@ -325,12 +325,12 @@ struct CloudAndCreditsView: View {
     let wallet: Wallet; let veniceMode: VeniceMode; let surplusMode: SurplusMode; let arcMode: ArcMode
     let payer: Payer; let near: NearMode; let supervisor: Supervisor; let download: ModelDownload
     let showFunds, showGeneral, showStatus: () -> Void
-    private var allowedTabs: [SettingsView.CloudProviderTab] { SettingsView.CloudProviderTab.allCases.filter { $0.isAllowed(in: settings.securityProfile) } }
+    private var allowedTabs: [SettingsView.CloudProviderTab] { SettingsView.CloudProviderTab.allCases.filter { $0.isAllowed(in: settings.effectiveSecurityProfile) } }
     private var activeTab: SettingsView.CloudProviderTab { allowedTabs.contains(selection.cloudProvider) ? selection.cloudProvider : (allowedTabs.first ?? .zkapi) }
 
     var body: some View {
-        if !settings.securityProfile.allowsAnyCloud {
-            VStack(spacing: 0) { NetworkTrafficTopStrip(title: "Cloud AI"); PrivateCloudDisabledPane(profile: settings.securityProfile, showGeneral: showGeneral).settingsPaneStyle() }
+        if !settings.effectiveSecurityProfile.allowsAnyCloud {
+            VStack(spacing: 0) { NetworkTrafficTopStrip(title: "Cloud AI"); PrivateCloudDisabledPane(profile: settings.effectiveSecurityProfile, offlineSession: settings.offlineSessionEnforced, showGeneral: showGeneral).settingsPaneStyle() }
         } else {
             VStack(spacing: 0) {
                 CloudProviderTopBar(allowedTabs: allowedTabs, selection: Binding(get: { activeTab }, set: { selection.cloudProvider = $0 }))

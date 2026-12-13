@@ -70,8 +70,8 @@ struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
 
     func refresh(settings: AppSettings = .standard, supervisor: Supervisor = Launch.supervisor) async {
         guard !isScanning else { return }; isScanning = true; defer { isScanning = false }
-        let torSocket = supervisor.torSocket, profileRaw = settings.securityProfile.rawValue, dataDir = Launch.layout.support.path
-        let canQueryOverTor = settings.securityProfile != .localOnly && settings.tokenTor && supervisor.phase == .running && torSocket != nil
+        let torSocket = supervisor.torSocket, profile = settings.effectiveSecurityProfile, profileRaw = profile.rawValue, dataDir = Launch.layout.support.path
+        let canQueryOverTor = profile != .localOnly && settings.tokenTor && supervisor.phase == .running && torSocket != nil
         let candidates = await Self.discoverLocalSources(priority: .userInitiated)
         let prevByID = Dictionary(uniqueKeysWithValues: allSources.map { ($0.id, $0) })
         var results: [CloakFundedSourceWallet] = []
@@ -121,7 +121,7 @@ struct SendToPrivateWalletSheet: View {
     private var activeSource: CloakFundedSourceWallet? { selectableSources.first(where: { $0.id == selectedSourceID }) ?? selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first }
     private var needsGaslessFallback: Bool { rail == .privacyPoolsV2 && asset == "USDC" && activeSource != nil && activeSource?.kind != .darkbloom && activeSource?.hasBaseEthGas == false }
     private var willUseRelayPermit: Bool { rail == .railgun || (needsGaslessFallback && useGaslessEthPPv2) }
-    private var profileAllowed: Bool { settings.securityProfile != .localOnly }
+    private var profileAllowed: Bool { settings.effectiveSecurityProfile != .localOnly }
     private var torReady: Bool { settings.tokenTor && !shielded.allowDirectWithoutTor && supervisor.phase == .running && supervisor.torSocket != nil }
     private var privateDest: String? { if case .ready(let opened) = shielded.phase { return opened.publicAddress }; return nil }
     private var guardsReady: Bool { profileAllowed && torReady && settings.anonFundsTermsAccepted && privateDest != nil }
@@ -381,7 +381,7 @@ struct SendToPrivateWalletSheet: View {
         guard guardsReady, activeSource?.id == src.id, privateDest == dest, supervisor.torSocket == torSock, asset == selAsset, amountText == approvedAmount, willUseRelayPermit == useRelay else {
             errorMessage = "Transfer parameters or Tor posture changed during authentication. Review and retry."; return
         }
-        let dir = Launch.layout.support.path, profile = settings.securityProfile.rawValue
+        let dir = Launch.layout.support.path, profile = settings.effectiveSecurityProfile.rawValue
         let keyHex: String?; do { keyHex = try Self.loadSourceKeyHex(src.kind) } catch { errorMessage = "Could not read \(src.label) key from Keychain."; return }
         if !useRelay {
             guard let atomic = parseAtomic(amountText, decimals: selAsset == "ETH" ? 18 : 6) else { errorMessage = "Enter a valid positive \(selAsset) amount."; return }

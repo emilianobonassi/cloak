@@ -28,9 +28,9 @@ struct VWallet: View {
             }
         case .failed(let fault):
             Section { Failed(payer: payer, fault: fault) }
-            if let funding = payer.funding { AddressSection(payer: payer, funding: funding, securityProfile: settings.securityProfile, destination: $transferDestination, amount: $transferAmount) }
+            if let funding = payer.funding { AddressSection(payer: payer, funding: funding, securityProfile: settings.effectiveSecurityProfile, destination: $transferDestination, amount: $transferAmount) }
         default:
-            if let funding = payer.funding { AddressSection(payer: payer, funding: funding, securityProfile: settings.securityProfile, destination: $transferDestination, amount: $transferAmount) }
+            if let funding = payer.funding { AddressSection(payer: payer, funding: funding, securityProfile: settings.effectiveSecurityProfile, destination: $transferDestination, amount: $transferAmount) }
             DepositSection(payer: payer, settings: settings, depositText: $depositText)
             ModelSection(payer: payer, settings: settings)
         }

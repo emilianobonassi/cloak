@@ -70,7 +70,7 @@ struct Compose: View {
         .animation(reduceMotion ? nil : Motion.settle, value: chat.picks.details)
         .animation(reduceMotion ? nil : Motion.settle, value: agentToast)
         .onAppear { if chat.localSkillCatalog.isEmpty { chat.refreshLocalSkillCatalog() } }
-        .onDisappear { agentToastTask?.cancel(); chat.voice.stopAll() }
+        .onDisappear { agentToastTask?.cancel(); agentToast = nil; chat.voice.stopAll() }
     }
 
     @ViewBuilder
@@ -296,7 +296,7 @@ struct Compose: View {
         let suggestions: [SkillCatalogEntryDTO] = {
             guard let query else { return [] }
             return catalog
-                .filter { $0.userInvocable && (query.isEmpty || $0.name.contains(query) || $0.description.lowercased().contains(query)) }
+                .filter { $0.userInvocable && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.description.localizedCaseInsensitiveContains(query)) }
                 .prefix(6)
                 .map { $0 }
         }()

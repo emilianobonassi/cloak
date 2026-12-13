@@ -239,7 +239,7 @@ public final class Door {
     private enum Side { case mac, guest }
     private enum Routing { case preparing, dropped, sending, unread, answered }
     private enum Routed: Sendable { case answer(HTTPResponse), stopped(AgentRequest.ID, Failure), ready(Ready), sent(AgentRequest.ID, Result<HTTPResponse, Failure>), ended }
-    private struct ModelPricing: Sendable, Equatable { let protocolCapMicroUSD: UInt64?, inputPerMillionUSD, outputPerMillionUSD: Double? }
+    internal struct ModelPricing: Sendable, Equatable { let protocolCapMicroUSD: UInt64?, inputPerMillionUSD, outputPerMillionUSD: Double? }
     private struct SessionKey: Hashable, Sendable { let app: UUID; let session: String? }
     private struct Ready: Sendable {
         enum Way: Sendable {
@@ -832,7 +832,8 @@ public final class Door {
                let chk = try? CloakFFI.checkTaskMarginBudget(dataDir: tmDir, taskID: tid, estimatedMicroUSD: 1), !chk.allowed {
                 marginOk = false
             }
-            if let dec = try? CloakFFI.classifyEconomyRoute(requestJSON: reqJSON, securityProfile: profileStr, offlineEnforced: false, appLocalOnly: appLocalOnly, localAvailable: localOk, cloudAvailable: cloudOk, priorLocalFailures: retryCnt, taskMarginAllowsCloud: marginOk) {
+            let offlineEnforced = parts.remoteMCPPolicy().offlineEnforced
+            if let dec = try? CloakFFI.classifyEconomyRoute(requestJSON: reqJSON, securityProfile: profileStr, offlineEnforced: offlineEnforced, appLocalOnly: appLocalOnly, localAvailable: localOk, cloudAvailable: cloudOk, priorLocalFailures: retryCnt, taskMarginAllowsCloud: marginOk) {
                 economyDecisionHeader = dec.headerValue
                 economyReasonHeader = dec.reason
                 economyPreferLocal = dec.preferLocalFirst
@@ -847,9 +848,9 @@ public final class Door {
                 let kinds = findings.map(\.kind), summary = kinds.joined(separator: ", ")
                 func block() throws(Failure) -> Never { note(listed) { $0.blockedSecret = summary }; throw Failure(400, "secret_blocked", CloudRequestInspector.secretBlockedMessage(kinds: kinds)) }
                 let hasLocal: Bool, decision: TripwireDecision
-                if side == .mac, primaryRoute != .local, let hook = onSecretTripwire {
+                if side == .mac, effectivePrimary != .local, let hook = onSecretTripwire {
                     hasLocal = !((try? await parts.localModels()).flatMap { Self.orderedIDs($0) } ?? []).isEmpty
-                    decision = await hook(TripwirePrompt(appName: appRecord?.name ?? "Connected App", destination: primaryRoute.providerName, secretKinds: kinds, canRerouteLocal: hasLocal))
+                    decision = await hook(TripwirePrompt(appName: appRecord?.name ?? "Connected App", destination: effectivePrimary.providerName, secretKinds: kinds, canRerouteLocal: hasLocal))
                 } else { hasLocal = false; decision = .block }
                 switch decision {
                 case .block: try block()
@@ -1268,7 +1269,7 @@ public final class Door {
         guard tokens > 0, ratePerMillion.isFinite, ratePerMillion > 0 else { return 0 }
         let p = ceil(Double(tokens) * ratePerMillion); return (!p.isFinite || p >= Double(UInt64.max)) ? .max : UInt64(p)
     }
-    private nonisolated static func planSpendAndCapOutput(body: Data, pricing: ModelPricing?, fallbackMinMicroUSD: UInt64, policyEnabled: Bool, effectiveCapMicroUSD: UInt64) -> (body: Data, estimatedMaxMicroUSD: UInt64) {
+    internal nonisolated static func planSpendAndCapOutput(body: Data, pricing: ModelPricing?, fallbackMinMicroUSD: UInt64, policyEnabled: Bool, effectiveCapMicroUSD: UInt64) -> (body: Data, estimatedMaxMicroUSD: UInt64) {
         let inRate = pricing?.inputPerMillionUSD ?? fallbackInputPerMillionUSD, outRate = pricing?.outputPerMillionUSD ?? fallbackOutputPerMillionUSD
         let inCost = safeMicroUSD(tokens: max(1, (body.count + 2) / 3), ratePerMillion: inRate), protoCap = pricing?.protocolCapMicroUSD ?? 0
         guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
@@ -1286,9 +1287,9 @@ public final class Door {
                     return (cb, max(fallbackMinMicroUSD, protoCap, inCost.saturatingAdd(safeMicroUSD(tokens: capped, ratePerMillion: outRate))))
                 }
             }
-            return (body, max(fallbackMinMicroUSD, protoCap, inCost.saturatingAdd(UInt64(ceil(Double(minAllowedOutputTokens) * outRate))), effectiveCapMicroUSD.saturatingAdd(1)))
+            return (body, max(fallbackMinMicroUSD, protoCap, inCost.saturatingAdd(safeMicroUSD(tokens: minAllowedOutputTokens, ratePerMillion: outRate)), effectiveCapMicroUSD.saturatingAdd(1)))
         }
-        return (body, max(fallbackMinMicroUSD, protoCap, inCost.saturatingAdd(UInt64(ceil(Double(defaultUnboundedOutputTokens) * outRate)))))
+        return (body, max(fallbackMinMicroUSD, protoCap, inCost.saturatingAdd(safeMicroUSD(tokens: defaultUnboundedOutputTokens, ratePerMillion: outRate))))
     }
     private struct ParsedTokenUsage: Sendable {
         let prompt, completion, cached, cacheWrite, hitPct: Int?
@@ -1310,11 +1311,13 @@ public final class Door {
         }()
         return ParsedTokenUsage(prompt: prompt, completion: comp, cached: cached, cacheWrite: write, hitPct: hitPct, cachedIncluded: cachedIncluded)
     }
-    private nonisolated static func estimatedMicroUSDFromUsage(from completion: Data, pricing: ModelPricing?) -> UInt64? {
+    internal nonisolated static func estimatedMicroUSDFromUsage(from completion: Data, pricing: ModelPricing?) -> UInt64? {
         guard let u = (try? JSONSerialization.jsonObject(with: completion) as? [String: Any])?["usage"] as? [String: Any] else { return nil }
         let inp = (u["prompt_tokens"] as? Int) ?? (u["input_tokens"] as? Int) ?? 0, out = (u["completion_tokens"] as? Int) ?? (u["output_tokens"] as? Int) ?? 0
         guard inp > 0 || out > 0 else { return nil }
-        return max(1, UInt64(ceil((Double(inp) * (pricing?.inputPerMillionUSD ?? fallbackInputPerMillionUSD)) + (Double(out) * (pricing?.outputPerMillionUSD ?? fallbackOutputPerMillionUSD)))))
+        let inMicro = safeMicroUSD(tokens: inp, ratePerMillion: pricing?.inputPerMillionUSD ?? fallbackInputPerMillionUSD)
+        let outMicro = safeMicroUSD(tokens: out, ratePerMillion: pricing?.outputPerMillionUSD ?? fallbackOutputPerMillionUSD)
+        return max(1, inMicro.saturatingAdd(outMicro))
     }
     private nonisolated static func modelPricing(in list: Data, for modelID: String) -> ModelPricing? {
         guard let m = ((try? JSONSerialization.jsonObject(with: list) as? [String: Any])?["data"] as? [[String: Any]])?.first(where: { ($0["id"] as? String) == modelID }) else { return nil }

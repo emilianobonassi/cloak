@@ -83,7 +83,7 @@ struct OrbioPane: View {
                     HStack(alignment: .top, spacing: 8) {
                         Text("Public PKCE OAuth (`orbio_app_5lT7ZcfV-CrUUIpb8hw2-w`). No secret stored in app; refresh tokens stay in Cloak's sealed store.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
-                        Button("Connect Orbio…") { orbio.startOAuth() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(settings.securityProfile != .privateCloud)
+                        Button("Connect Orbio…") { orbio.startOAuth() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(settings.effectiveSecurityProfile != .privateCloud)
                     }
                 }
 

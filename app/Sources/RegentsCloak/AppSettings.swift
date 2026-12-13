@@ -156,8 +156,14 @@ final class AppSettings {
             NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil)
         }
     }
+    var effectiveSecurityProfile: SecurityProfile {
+        offlineSessionEnforced ? .localOnly : securityProfile
+    }
     nonisolated static func securityProfile(in defaults: UserDefaults) -> SecurityProfile {
         defaults.string(forKey: Key.securityProfile.rawValue).flatMap(SecurityProfile.init(rawValue:)) ?? (Places.isWalletPreview ? .localOnly : .privateCloud)
+    }
+    nonisolated static func effectiveSecurityProfile(in defaults: UserDefaults) -> SecurityProfile {
+        defaults.bool(forKey: Key.offlineSessionEnforced.rawValue) ? .localOnly : securityProfile(in: defaults)
     }
     var doorPaused: Bool { get { read(\.doorPaused, Self.doorPaused(in:)) } set { write(\.doorPaused, .doorPaused, newValue) } }
     nonisolated static func doorPaused(in defaults: UserDefaults) -> Bool { defaults.object(forKey: Key.doorPaused.rawValue) as? Bool ?? Places.isWalletPreview }
@@ -209,7 +215,7 @@ final class AppSettings {
         set { write(\.boundlessAttribution, .boundlessAttribution, securityProfile.allowsBoundlessAttribution ? newValue : false) }
     }
     nonisolated static func boundlessAttribution(in defaults: UserDefaults) -> Bool {
-        securityProfile(in: defaults).allowsBoundlessAttribution && defaults.bool(forKey: Key.boundlessAttribution.rawValue)
+        effectiveSecurityProfile(in: defaults).allowsBoundlessAttribution && defaults.bool(forKey: Key.boundlessAttribution.rawValue)
     }
     var nearShareTraces: Bool { get { bool(\.nearShareTraces, .nearShareTraces) } set { write(\.nearShareTraces, .nearShareTraces, newValue) } }
     var proofFreshness: ProofFreshness {
@@ -231,7 +237,7 @@ final class AppSettings {
     var deviceLabel: String { get { string(\.deviceLabel, .deviceLabel) } set { write(\.deviceLabel, .deviceLabel, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) } }
     var effectiveDeviceLabel: String { deviceLabel.isEmpty ? (Host.current().localizedName ?? "Cloak on Mac") : deviceLabel }
     var remoteControlEnabled: Bool { get { bool(\.remoteControlEnabled, .remoteControlEnabled, default: true) } set { write(\.remoteControlEnabled, .remoteControlEnabled, newValue) } }
-    var effectiveRemoteControlEnabled: Bool { securityProfile != .localOnly && !offlineSessionEnforced && remoteControlEnabled }
+    var effectiveRemoteControlEnabled: Bool { effectiveSecurityProfile.allowsCloudIntegrations && remoteControlEnabled }
     var appIconStyle: CloakAppIconStyle { get { raw(\.appIconStyle, .appIconStyle, default: .dynamic) } set { write(\.appIconStyle, .appIconStyle, newValue.rawValue); CloakAppIconRenderer.apply(style: newValue) } }
     var appIconVisibility: AppIconVisibility { get { raw(\.appIconVisibility, .appIconVisibility, default: .dockAndMenuBar) } set { write(\.appIconVisibility, .appIconVisibility, newValue.rawValue); AppWindow.applyPresentationPreferences(settings: self) } }
     var colorSchemePreference: ColorSchemePreference { get { raw(\.colorSchemePreference, .colorSchemePreference, default: .auto) } set { write(\.colorSchemePreference, .colorSchemePreference, newValue.rawValue); AppWindow.applyPresentationPreferences(settings: self) } }
@@ -290,7 +296,12 @@ final class AppSettings {
     }
     var offlineSessionEnforced: Bool {
         get { read(\.offlineSessionEnforced, Self.offlineSessionEnforced(in:)) }
-        set { write(\.offlineSessionEnforced, .offlineSessionEnforced, newValue); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil) }
+        set {
+            write(\.offlineSessionEnforced, .offlineSessionEnforced, newValue)
+            ShieldedWallet.ifInitialized?.securityProfileChanged()
+            ZcashWallet.ifInitialized?.securityProfileChanged()
+            NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil)
+        }
     }
     nonisolated static func offlineSessionEnforced(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: Key.offlineSessionEnforced.rawValue) }
     var lastChat: (id: UUID, at: Date)? {
@@ -599,7 +610,7 @@ final class AppSettings {
     var spendDailyLimitUSD: String { get { string(\.spendDailyLimitUSD, .spendDailyLimitUSD, default: "5.00") } set { write(\.spendDailyLimitUSD, .spendDailyLimitUSD, newValue) } }
     var spendMonthlyLimitUSD: String { get { string(\.spendMonthlyLimitUSD, .spendMonthlyLimitUSD, default: "50.00") } set { write(\.spendMonthlyLimitUSD, .spendMonthlyLimitUSD, newValue) } }
     var smartAutoFailover: Bool { get { read(\.smartAutoFailover, Self.smartAutoFailover(in:)) } set { write(\.smartAutoFailover, .smartAutoFailover, newValue) } }
-    nonisolated static func smartAutoFailover(in defaults: UserDefaults) -> Bool { securityProfile(in: defaults) == .privateCloud && !offlineSessionEnforced(in: defaults) && defaults.bool(forKey: Key.smartAutoFailover.rawValue) }
+    nonisolated static func smartAutoFailover(in defaults: UserDefaults) -> Bool { effectiveSecurityProfile(in: defaults) == .privateCloud && defaults.bool(forKey: Key.smartAutoFailover.rawValue) }
     var spendPerCallLimitUSD: String { get { string(\.spendPerCallLimitUSD, .spendPerCallLimitUSD, default: "0.50") } set { write(\.spendPerCallLimitUSD, .spendPerCallLimitUSD, newValue) } }
     var spendAllowedNetworks: Set<PaymentNetwork.ID> {
         get { read(\.spendAllowedNetworks, Self.spendAllowedNetworks(in:)) }
@@ -641,7 +652,7 @@ final class AppSettings {
             case .servingQuietEndHour: reset(key, \.servingQuietEndHour); case .servingInUseComputePercent: reset(key, \.servingInUseComputePercent); case .servingInUseMaxRAMGB: reset(key, \.servingInUseMaxRAMGB)
             case .servingIdleComputePercent: reset(key, \.servingIdleComputePercent); case .servingIdleMaxRAMGB: reset(key, \.servingIdleMaxRAMGB); case .servingIdleAfterMinutes: reset(key, \.servingIdleAfterMinutes)
             case .darkbloomLocalHandoff: reset(key, \.darkbloomLocalHandoff); case .activeProjectProfileID: reset(key, \.activeProjectProfileID); case .securityProfile: reset(key, \.securityProfile); ShieldedWallet.ifInitialized?.securityProfileChanged(); ZcashWallet.ifInitialized?.securityProfileChanged(); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
-            case .doorPaused: reset(key, \.doorPaused); case .notifyWhenReady: reset(key, \.notifyWhenReady); case .persistEncryptedKVCache: reset(key, \.persistEncryptedKVCache); case .yukonRunnerConfig: reset(key, \.yukonRunnerConfig); case .offlineSessionEnforced: reset(key, \.offlineSessionEnforced)
+            case .doorPaused: reset(key, \.doorPaused); case .notifyWhenReady: reset(key, \.notifyWhenReady); case .persistEncryptedKVCache: reset(key, \.persistEncryptedKVCache); case .yukonRunnerConfig: reset(key, \.yukonRunnerConfig); case .offlineSessionEnforced: reset(key, \.offlineSessionEnforced); ShieldedWallet.ifInitialized?.securityProfileChanged(); ZcashWallet.ifInitialized?.securityProfileChanged(); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
             case .updateChannel: reset(key, \.updateChannel); case .deviceLabel: reset(key, \.deviceLabel); case .remoteControlEnabled: reset(key, \.remoteControlEnabled)
             case .appIconStyle: reset(key, \.appIconStyle); CloakAppIconRenderer.apply(style: .dynamic)
             case .appIconVisibility: reset(key, \.appIconVisibility); case .colorSchemePreference: reset(key, \.colorSchemePreference); AppWindow.applyPresentationPreferences(settings: self)

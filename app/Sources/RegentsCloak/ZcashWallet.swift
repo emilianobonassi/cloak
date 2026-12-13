@@ -47,7 +47,7 @@ final class ZcashWallet {
     }
     #endif
     private init() { refreshLocalPresence() }
-    var securityProfile: SecurityProfile { AppSettings.standard.securityProfile }
+    var securityProfile: SecurityProfile { AppSettings.standard.effectiveSecurityProfile }
     var isTorLocked: Bool { securityProfile == .anonCloud }
     var allowDirectWithoutTor: Bool {
         get { access(keyPath: \.allowDirectWithoutTor); return UserDefaults.standard.bool(forKey: Self.directOptInKey) }

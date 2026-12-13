@@ -44,9 +44,9 @@ public struct OfflineDataset: Identifiable, Equatable, Sendable {
     }
 
     public static func formatBytes(_ bytes: Int64) -> String {
-        let f = ByteCountFormatter(); f.countStyle = .file; f.isAdaptive = true
-        f.allowedUnits = bytes < 1_000_000 ? [.useKB] : (bytes < 1_000_000_000 ? [.useMB] : [.useGB])
-        return f.string(fromByteCount: max(bytes, 0))
+        let clamped = max(bytes, 0)
+        let units: ByteCountFormatStyle.Units = clamped < 1_000_000 ? [.kb] : (clamped < 1_000_000_000 ? [.mb] : [.gb])
+        return clamped.formatted(.byteCount(style: .file, allowedUnits: units))
     }
 
     private struct RawDataset: Decodable {

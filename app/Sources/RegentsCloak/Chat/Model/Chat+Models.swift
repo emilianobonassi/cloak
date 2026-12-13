@@ -216,7 +216,7 @@ extension Chat {
     }
 
     func loadCompatModels(for provider: PayProvider, force: Bool = false) async {
-        guard provider.isCompat, settings.securityProfile.allowsTokenInference else { return }
+        guard provider.isCompat, settings.effectiveSecurityProfile.allowsTokenInference else { return }
         if !force, let cached = compatModels[provider], !cached.isEmpty { return }
         guard !compatLoading.contains(provider) else { return }
         compatLoading.insert(provider); compatErrors[provider] = nil

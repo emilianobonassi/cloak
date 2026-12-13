@@ -240,7 +240,9 @@ public final class Supervisor {
     ) async throws(AnswerStop) -> LocalAnswer {
         guard let request = LocalLlama.request(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON) else { throw .tooLong }
         _ = await settled(); guard !Task.isCancelled else { throw .stopped }
-        let (relay, ending): (Relay, Ending?) = (phase == .running && model.name == manifest.model && lora == nil) ? (stack.relay!, nil) : openLocal(model, lora: lora)
+        let (relay, ending): (Relay, Ending?) = (phase == .running && model.name == manifest.model && lora == nil)
+            ? stack.relay.map { ($0, nil) } ?? openLocal(model, lora: lora)
+            : openLocal(model, lora: lora)
         let started = ContinuousClock.now
         let forward: (@Sendable (Data) -> Void)? = onPartial.map { h in
             { @Sendable (chunk: Data) in
@@ -404,7 +406,34 @@ public final class Supervisor {
     private func prepare() async {
         startStep = .checking; endLocal(.interrupted); await localEnding?.value
         do {
-            try await runtimePacks.ensureInstalled(.linuxVM); try Task.checkCancellation()
+            var bootstrappedTor: Tor?
+            let needsTorFirstLinuxVM = !allowDirectCloud()
+                && manifest.pack(.linuxVM) != nil
+                && !(await runtimePacks.isVerifiedOnDisk(.linuxVM))
+            try Task.checkCancellation()
+            if needsTorFirstLinuxVM {
+                // Slim release in Anon only: verify bundled Tor/libevent pins and bootstrap Tor first,
+                // then download the linux_vm pack explicitly over Tor's Unix SOCKS5 socket so startup
+                // never deadlocks on `supervisor.torSocket` (which is nil while `phase != .running`).
+                let preFindings = await Checks.run(manifest, layout, hardware: hardware, for: .torBootstrap)
+                for case (_, let failure?) in preFindings { throw failure }
+                try Task.checkCancellation()
+
+                startStep = .tor
+                let startedTor: Tor
+                do { startedTor = try await Tor.start(executable: layout.url(.tor, in: manifest), data: layout.torData) }
+                catch { throw Failure(.torUnavailable, "cannot start tor: \(error)") }
+                stack.tor = startedTor; commands.append(startedTor.command); watch("tor", as: .torStopped) { await startedTor.exited() }
+                guard startedTor.bootstrapped else { throw Failure(.torUnavailable, "tor did not bootstrap within 90 seconds of its start, or exited first") }
+                bootstrappedTor = startedTor
+                try Task.checkCancellation()
+
+                startStep = .checking
+                try await runtimePacks.ensureInstalled(.linuxVM, transport: .torUnixSocket(path: startedTor.socket))
+                try Task.checkCancellation()
+            } else {
+                try await runtimePacks.ensureInstalled(.linuxVM); try Task.checkCancellation()
+            }
             let findings = await Checks.run(manifest, layout, hardware: hardware, for: .torStartup)
             for case (_, let failure?) in findings { throw failure }
             let verified = Set(findings.map(\.0.name))
@@ -414,13 +443,17 @@ public final class Supervisor {
             try await Self.placePins([(.worker, layout.worker, 0o755)], missingMessage: "worker: not pinned in manifest", manifest: manifest, layout: layout)
             try Task.checkCancellation()
 
-            startStep = .tor
             let tor: Tor
-            do { tor = try await Tor.start(executable: layout.url(.tor, in: manifest), data: layout.torData) }
-            catch { throw Failure(.torUnavailable, "cannot start tor: \(error)") }
-            stack.tor = tor; commands.append(tor.command); watch("tor", as: .torStopped) { await tor.exited() }
-            guard tor.bootstrapped else { throw Failure(.torUnavailable, "tor did not bootstrap within 90 seconds of its start, or exited first") }
-            try Task.checkCancellation()
+            if let existingTor = bootstrappedTor {
+                tor = existingTor
+            } else {
+                startStep = .tor
+                do { tor = try await Tor.start(executable: layout.url(.tor, in: manifest), data: layout.torData) }
+                catch { throw Failure(.torUnavailable, "cannot start tor: \(error)") }
+                stack.tor = tor; commands.append(tor.command); watch("tor", as: .torStopped) { await tor.exited() }
+                guard tor.bootstrapped else { throw Failure(.torUnavailable, "tor did not bootstrap within 90 seconds of its start, or exited first") }
+                try Task.checkCancellation()
+            }
 
             startStep = .rewriter
             let start: @Sendable () async throws -> WorkerChannel = { [executable = layout.worker, args = ["--name", manifest.model, "--dir", layout.model(manifest.rewordingModel).path]] in
@@ -456,7 +489,9 @@ public final class Supervisor {
                 fail(Failure(.guestFailed, "the guest ended (\(end.map { "\($0)" } ?? "its console closed"))"))
             })
             send(.prepared)
-        } catch let failure as Failure { fail(failure) } catch { startStep = nil }
+        } catch let failure as Failure { fail(failure) }
+        catch is CancellationError { startStep = nil }
+        catch { fail(Failure(.guestFailed, "cannot start Cloak: \(error)")) }
     }
 
     @concurrent private static func placePins(_ items: [(Manifest.Part, URL, Int)], missingMessage: String, manifest: Manifest, layout: Layout) async throws(Failure) {
@@ -470,7 +505,7 @@ public final class Supervisor {
         let folder = target.deletingLastPathComponent(), partial = folder.appending(path: ".\(UUID().uuidString).partial")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data(contentsOf: bundled).write(to: partial, options: .withoutOverwriting)
+            try FileManager.default.copyItem(at: bundled, to: partial)
             try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: partial.path)
             guard rename(partial.path, target.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         } catch {

@@ -13,7 +13,7 @@ enum UnifiedBalanceBuilder {
         let keyAccount = veniceMode.keyAccount
         let arcTotal = arcMode.status.map { $0.erc20Units.units &+ ($0.gatewayArcUnits?.units ?? 0) &+ ($0.gatewayBaseUnits?.units ?? 0) &+ ($0.gatewayEthUnits?.units ?? 0) } ?? 0
         return UnifiedBalanceSummary(inputs: .init(
-            profile: settings.securityProfile,
+            profile: settings.effectiveSecurityProfile,
             boundlessDepositMicroUSD: boundlessDeposit,
             boundlessWalletMicroUSD: wallet.look?.balance.units ?? 0,
             boundlessReadFailed: wallet.look == nil && wallet.readStop != nil,

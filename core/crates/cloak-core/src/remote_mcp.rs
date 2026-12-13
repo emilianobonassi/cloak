@@ -77,7 +77,7 @@ fn save_remote_mcp_leases(data_dir: &Path, leases: &[StoredRemoteMcpLease]) -> R
 }
 fn remote_mcp_profile_block_reason(profile: SecurityProfile, offline_enforced: bool) -> Option<String> {
     if offline_enforced { return Some("Offline Session is active — Remote Desktop MCP Bridge is disabled.".into()); }
-    if profile == SecurityProfile::LocalOnly { return Some("Local-only Mode blocks Remote Desktop MCP leases. Switch Security Profile to Private Cloud or Anon Cloud to bridge a remote or cloud agent.".into()); }
+    if profile != SecurityProfile::PrivateCloud { return Some("Remote Desktop MCP leases require All modes (PrivateCloud). Switch Security Profile out of Local only or Anon only to bridge a remote or cloud agent.".into()); }
     None
 }
 fn summarize_lease(l: &StoredRemoteMcpLease, now: DateTime<Utc>) -> RemoteMcpLeaseSummary {
@@ -211,12 +211,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap(); let d = tmp.path();
         let opts = RemoteMcpLeaseOptions { label: "Cloud Codex VPS".into(), allow_taskmarket_propose: true, ..Default::default() };
         assert!(create_remote_mcp_lease(d, 8742, &opts, SecurityProfile::LocalOnly, false).is_err());
+        assert!(create_remote_mcp_lease(d, 8742, &opts, SecurityProfile::AnonCloud, false).is_err());
         assert!(create_remote_mcp_lease(d, 8742, &opts, SecurityProfile::PrivateCloud, true).is_err());
         let created = create_remote_mcp_lease(d, 8742, &opts, SecurityProfile::PrivateCloud, false).unwrap();
         assert!(created.one_time_token.starts_with(REMOTE_MCP_TOKEN_PREFIX) && created.remote_mcp_json_snippet.contains(&created.one_time_token));
         for req_t in ["cloak_tm_list_tasks", "cloak_tm_draft_task_request", "cloak_tm_stage_and_check", "cloak_tm_inspect_submission", "cloak_tm_propose_action"] {
             assert!(created.lease.allowed_tools.iter().any(|t| t == req_t), "missing {req_t}");
         }
+        assert!(validate_remote_mcp_token(d, &created.one_time_token, SecurityProfile::AnonCloud, false).is_none());
         let valid = validate_remote_mcp_token(d, &created.one_time_token, SecurityProfile::PrivateCloud, false).unwrap();
         assert_eq!(valid.label, "Cloud Codex VPS"); assert!(!is_remote_mcp_safe_tool("cloak_models_matrix"));
         let scout = create_remote_mcp_lease(d, 8742, &RemoteMcpLeaseOptions { label: "Scout".into(), allow_context_read: false, allow_taskmarket_read: true, ..Default::default() }, SecurityProfile::PrivateCloud, false).unwrap();

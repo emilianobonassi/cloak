@@ -169,7 +169,9 @@ public enum ConversationExportImporter {
     }
 
     static func isSafeZipEntryPath(_ path: String) -> Bool {
-        guard !path.isEmpty, !path.hasPrefix("/"), !path.hasPrefix("\\"), !path.contains("\0"), !path.contains("\\") else { return false }
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.hasPrefix("\\"), !path.hasPrefix("-"),
+              !path.contains("\0"), !path.contains("\\"),
+              !path.contains(where: { $0 == "*" || $0 == "?" || $0 == "[" || $0 == "]" }) else { return false }
         let parts = path.split(separator: "/"); return !parts.contains("..") && !parts.contains(".")
     }
 

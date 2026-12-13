@@ -490,7 +490,7 @@ struct LlamaPane: View {
     }
 
     private func vmlxRuntimeBanner(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState, hasModel: Bool) -> some View {
-        let offline = settings.securityProfile == .localOnly || settings.offlineSessionEnforced
+        let offline = settings.effectiveSecurityProfile == .localOnly
         let sizeText = CloakByteFormat.string(pack.archiveSize)
         let isStale: Bool = if case .stalePin = state { true } else { false }
         return Section {

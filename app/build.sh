@@ -108,7 +108,7 @@ lockf /tmp/cloak-build.lock nice -n 10 ./scripts/build_cloak_ffi.sh release
 (cd core && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-share-worker)
 # Unquoted: two words or none.
 # shellcheck disable=SC2086
-lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_FFI_PROFILE=release swift build --package-path app -c release -j 2 $darkbloom $wallet_flags
+lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_FFI_PROFILE=release swift build --package-path app -c release -j 2 -Xlinker -dead_strip $darkbloom $wallet_flags
 bin=$(CLOAK_FFI_PROFILE=release swift build --package-path app -c release --show-bin-path)
 
 if [ -n "$dev" ]; then
@@ -128,23 +128,26 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/PlugIns" "$app/Contents/Resources/guest" \
 	"$app/Contents/Resources/tor" "$app/Contents/Resources/near" "$app/Contents/Resources/sender" "$app/Contents/Resources/worker"
 cp "$bin/RegentsCloak" "$bin/cloak" "$app/Contents/MacOS/"
+strip -x "$app/Contents/MacOS/RegentsCloak" "$app/Contents/MacOS/cloak"
 mkdir -p "$app/Contents/Helpers"
 install -m 0755 wallet/target/release/cloak-wallet "$app/Contents/Helpers/"
 cp wallet/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/Shielded-Wallet-Notices.txt"
 sign "$app/Contents/Helpers/cloak-wallet"
 install -m 0755 core/target/release/cloak-share-worker "$app/Contents/Helpers/"
+strip -x "$app/Contents/Helpers/cloak-share-worker"
 sign "$app/Contents/Helpers/cloak-share-worker"
 if [ -n "$dev" ]; then
 	mkdir -p "$app/Contents/Resources/Nanocode-Licenses"
 	install -m 0755 wallet/target/release/cloak-wallet-testchain "$app/Contents/Helpers/"
 	sign "$app/Contents/Helpers/cloak-wallet-testchain"
 	cp "$bin/cloak-workspace-agent" "$app/Contents/Helpers/"
+	strip -x "$app/Contents/Helpers/cloak-workspace-agent"
 	ditto "$bin/Nanocode_Nanocode.bundle" "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
 	sign "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
 	cp app/.build/checkouts/nanocode-swift/LICENSE-APACHE app/.build/checkouts/nanocode-swift/LICENSE-MIT "$app/Contents/Resources/Nanocode-Licenses/"
 	sign "$app/Contents/Helpers/cloak-workspace-agent"
 fi
-(cd handoff && CGO_ENABLED=0 go build -trimpath -o "../$app/Contents/MacOS/cloak-handoff" .)
+(cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../$app/Contents/MacOS/cloak-handoff" .)
 sign "$app/Contents/MacOS/cloak-handoff"
 ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 # SwiftPM's run path is the binary's own folder; the framework is in Frameworks.
@@ -230,6 +233,7 @@ if [ -z "$dev" ] && [ -f "$bin/CloakWidgets" ]; then
 	appex="$app/Contents/PlugIns/CloakWidgets.appex"
 	mkdir -p "$appex/Contents/MacOS"
 	cp "$bin/CloakWidgets" "$appex/Contents/MacOS/CloakWidgets"
+	strip -x "$appex/Contents/MacOS/CloakWidgets"
 	sed -e "s/RELEASE/$release/" -e "s/BUILD/$version/" app/CloakWidgets.Info.plist > "$appex/Contents/Info.plist"
 fi
 

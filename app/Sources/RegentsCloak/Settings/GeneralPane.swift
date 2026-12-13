@@ -15,11 +15,11 @@ struct GeneralPane: View {
     }
 
     var body: some View {
-        let profile = settings.securityProfile, firewall = settings.firewallLevel
+        let profile = settings.securityProfile, effectiveProfile = settings.effectiveSecurityProfile, firewall = settings.firewallLevel
         let customNotes = firewall == .custom ? FirewallLevel.customHighlights(from: settings.firewallSnapshot) : []
         Form {
-            UpdatesSection(updates: updates, profile: settings.securityProfile)
-            runtimePackUpdatesSection(profile: profile)
+            UpdatesSection(updates: updates, profile: effectiveProfile)
+            runtimePackUpdatesSection(profile: effectiveProfile)
             Section("Connections") {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Connections", selection: $settings.securityProfile) { ForEach(SecurityProfile.allCases) { Text($0.title).tag($0) } }
@@ -33,7 +33,7 @@ struct GeneralPane: View {
 
             Section {
                 LabeledContent("Tor") {
-                    if !profile.allowsAnyCloud { StatusPill("Off", .off) } else {
+                    if !effectiveProfile.allowsAnyCloud { StatusPill("Off", .off) } else {
                         HStack(spacing: 10) {
                             StatusPill(supervisor.phase == .paused ? "Stopped" : supervisor.phase.title, Self.phaseTone(supervisor.status.state))
                             switch supervisor.phase {
@@ -45,7 +45,7 @@ struct GeneralPane: View {
                     }
                 }
                 if supervisor.phase.state == .preparing { StartupProgressView(supervisor: supervisor).padding(.vertical, 2) }
-                if profile.allowsAnyCloud, let reason = supervisor.status.reason {
+                if effectiveProfile.allowsAnyCloud, let reason = supervisor.status.reason {
                     let fix = Fix(for: reason, download: download)
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) { Text(reason.title(with: fix)); Text(reason.remedy(with: fix)).foregroundStyle(.secondary) }.accessibilityElement(children: .combine)
@@ -60,7 +60,7 @@ struct GeneralPane: View {
                         }
                     }
                 }
-            } footer: { Text(profile.allowsAnyCloud ? "Tor and the local rewriter start automatically when you send a Tor chat." : "Turn on Anon only or All modes above to use Tor.") }
+            } footer: { Text(effectiveProfile.allowsAnyCloud ? "Tor and the local rewriter start automatically when you send a Tor chat." : "Turn on Anon only or All modes above to use Tor.") }
 
             Section("Firewall") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -82,12 +82,12 @@ struct GeneralPane: View {
 
             Section("Client Info") {
                 LabeledContent("Label") { TextField("Device label", text: $settings.deviceLabel, prompt: Text(Host.current().localizedName ?? "Cloak on Mac")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 260) }
-                Row("Remote Control", note: settings.securityProfile == .localOnly ? "Always disabled under Local only." : "Allow paired Companion phones and external links to run actions in Cloak.") {
-                    Switch("Remote Control", isOn: $settings.remoteControlEnabled).disabled(settings.securityProfile == .localOnly)
+                Row("Remote Control", note: effectiveProfile.allowsCloudIntegrations ? "Allow paired Companion phones and external links to run actions in Cloak." : "Always disabled under \(effectiveProfile.title) (requires All modes).") {
+                    Switch("Remote Control", isOn: $settings.remoteControlEnabled).disabled(!effectiveProfile.allowsCloudIntegrations)
                 }
             }
             AppIconSection(settings: settings)
-            RegentsAccountSection(profile: profile)
+            RegentsAccountSection(profile: effectiveProfile)
             walletBackupHealthSection
             Section("Launch & History") {
                 Row("Launch at login", note: "Opens Cloak ready in the menu bar — local models load on demand, and Tor starts only when you pick a Tor route.") {

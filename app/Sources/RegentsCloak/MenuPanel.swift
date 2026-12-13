@@ -215,7 +215,7 @@ struct MenuPanelView: View {
             if let transfer = indicator.modelTransfer {
                 ModelTransferRow(transfer: transfer) { dismiss(); indicator.showDownloads() }.padding(.horizontal, 8)
             }
-            if download.state != .installed && (download.isUnderWay || settings.securityProfile.allowsAnyCloud) {
+            if download.state != .installed && (download.isUnderWay || settings.effectiveSecurityProfile.allowsAnyCloud) {
                 MenuActionRow(title: download.isUnderWay ? "Downloading \(download.model.label)…" : "Download \(download.model.label)", subtitle: "Prompt rewriter for Tor · \(DownloadSection.text(download.total))", symbol: "arrow.down.circle.fill", symbolTint: .accentColor) { dismiss(); actions.showDetails() }.accessibilityHint("Opens download details in Status")
             }
             HStack(spacing: 6) {
@@ -227,7 +227,7 @@ struct MenuPanelView: View {
             }
             primaryActionsSection
             if supervisor.loadingLocalModel == nil, let loaded = supervisor.loadedLocalModel { Divider().opacity(0.45); localMemoryRow(loaded: loaded) }
-            if settings.securityProfile.allowsAnyCloud && state.isVisible { TimelineView(.everyMinute) { _ in if let glance = actions.cloudCreditGlance() { Divider().opacity(0.45); cloudCreditGlanceRow(glance) } } }
+            if state.isVisible && settings.effectiveSecurityProfile.allowsAnyCloud { TimelineView(.everyMinute) { _ in if let glance = actions.cloudCreditGlance() { Divider().opacity(0.45); cloudCreditGlanceRow(glance) } } }
             if let spendLine = connectedAppsSpendLine { Text(spendLine).font(.caption.monospacedDigit()).foregroundStyle(.secondary).padding(.horizontal, 8) }
             #if DARKBLOOM
             if indicator.isDarkbloomServing { Divider().opacity(0.45); MenuActionRow(title: "Darkbloom Earn", symbol: "bolt.fill", symbolTint: .green, pill: ("Earning", .ready)) { dismiss(); actions.showDarkbloom() } }
@@ -267,12 +267,13 @@ struct MenuPanelView: View {
     }
 
     private var torQuickToggleButton: some View {
-        let allowed = settings.securityProfile.allowsAnyCloud, phase = supervisor.phase
+        let offline = settings.offlineSessionEnforced
+        let allowed = settings.effectiveSecurityProfile.allowsAnyCloud, phase = supervisor.phase
         let isOn = phase == .running, isBusy = phase.state == .preparing || phase.state == .stopping
         let blocked: Bool = { if case .needsAttention(let r) = phase { return Fix.startStops(for: r, download: download) }; return false }()
         let disabled = !allowed || phase.state == .stopping || blocked
         let purple = Color(red: 0.62, green: 0.36, blue: 0.88)
-        let tip = !allowed ? "Tor is disabled in Local only mode." : (isOn ? "Tor running — click to stop Tor." : (phase.state == .preparing ? "Starting Tor — click to cancel." : "Start Tor."))
+        let tip = offline ? "Tor is paused while Offline Session is enabled." : (!allowed ? "Tor is disabled in Local only mode." : (isOn ? "Tor running — click to stop Tor." : (phase.state == .preparing ? "Starting Tor — click to cancel." : "Start Tor.")))
         return Button {
             if isOn || phase.state == .preparing { supervisor.send(.pause) } else { supervisor.send(.start) }
         } label: {
@@ -346,14 +347,14 @@ struct MenuPanelView: View {
             MenuActionRow(title: "Open Chat", symbol: "bubble.left") { dismiss(); actions.showChat() }
             MenuActionRow(title: "Local", symbol: "laptopcomputer") { dismiss(); actions.showLocalWorkspace() }
             MenuActionRow(title: "Work", symbol: "briefcase") { dismiss(); actions.showLocalWork() }
-            MenuActionRow(title: "Cloud", symbol: "cloud", trailingText: settings.securityProfile.allowsAnyCloud ? actions.fundsBadge() : nil, trailingTint: .green) { dismiss(); actions.showFunds() }
+            MenuActionRow(title: "Cloud", symbol: "cloud", trailingText: settings.effectiveSecurityProfile.allowsAnyCloud ? actions.fundsBadge() : nil, trailingTint: .green) { dismiss(); actions.showFunds() }
             if ShieldedWalletView.isAvailable { MenuActionRow(title: "Private Funds Wallet", symbol: "lock.shield") { dismiss(); actions.showShieldedWallet() } }
             MenuActionRow(title: "External Apps", symbol: "cable.connector", pill: settings.doorPaused ? ("Paused", .attention) : (liveGrants > 0 ? ("\(liveGrants) \(liveGrants == 1 ? "grant" : "grants")", .ready) : nil)) { dismiss(); actions.showConnectedApps() }
         }
     }
 
     private var utilityFooterSection: some View {
-        let availableUpdate = settings.securityProfile == .privateCloud ? updateAvailability.availableVersion : nil
+        let availableUpdate = settings.effectiveSecurityProfile == .privateCloud ? updateAvailability.availableVersion : nil
         return VStack(spacing: 2) {
             MenuActionRow(title: availableUpdate.map { "Update Available \($0.hasPrefix("v") ? $0 : "v\($0)")" } ?? "Check for Updates…", symbol: "arrow.down.circle", symbolTint: availableUpdate != nil ? .blue : .secondary, dotColor: availableUpdate != nil ? .blue : nil) { dismiss(); actions.checkForUpdates() }
             MenuActionRow(title: "Settings…", symbol: "gearshape", trailingText: "⌘,", trailingTint: .secondary) { dismiss(); actions.showSettings() }
@@ -430,7 +431,7 @@ struct MenuPanelView: View {
                     }
                 }.padding(.horizontal, 6)
                 if state.choosingCloudFor == app.id && cloud.needsProvider {
-                    ForEach(DoorPayment.allCases.filter { $0.macRoute.isCloud && $0.isAllowed(in: settings.securityProfile) }) { provider in
+                    ForEach(DoorPayment.allCases.filter { $0.macRoute.isCloud && $0.isAllowed(in: settings.effectiveSecurityProfile) }) { provider in
                         Button(provider.title) { saveCloudChoice(for: app) { $0.route = provider.macRoute; $0.localOnly = false }; state.choosingCloudFor = nil }.buttonStyle(.borderless).padding(.leading, 10)
                     }
                 }

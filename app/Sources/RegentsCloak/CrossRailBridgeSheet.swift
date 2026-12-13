@@ -60,17 +60,17 @@ struct CrossRailBridgeSheet: View {
         return origin.exceedsOriginBalance(amountText, availableMicros: micros, availableWei: payer.funding?.ethBalance)
     }
     private var canQuote: Bool {
-        settings.securityProfile == .privateCloud && settings.walletTermsAccepted && journalCorruption == nil && !needsTorRunning && !zkAPIClearnetBlocked
+        settings.effectiveSecurityProfile == .privateCloud && settings.walletTermsAccepted && journalCorruption == nil && !needsTorRunning && !zkAPIClearnetBlocked
             && origin != destination && originAddress != nil && ArcClient.isValidEVMAddress(effectiveRecipient)
             && origin.isValidAmount(amountText) && !amountExceedsOriginBalance && !quoting && !executing
     }
 
     var body: some View {
         ActionSheetChrome(title: "Bridge", subtitle: "Move funds between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and Anon Inference ETH.", symbol: "arrow.left.arrow.right.circle.fill", width: 620, height: 640, onDismissRequest: onClose) {
-            if settings.securityProfile != .privateCloud {
+            if settings.effectiveSecurityProfile != .privateCloud {
                 Form {
                     Section {
-                        Label(CrossRailBridgePolicy.Violation.profileDisabled(settings.securityProfile).message, systemImage: settings.securityProfile.symbol)
+                        Label(CrossRailBridgePolicy.Violation.profileDisabled(settings.effectiveSecurityProfile).message, systemImage: settings.effectiveSecurityProfile.symbol)
                             .fixedSize(horizontal: false, vertical: true).foregroundStyle(.orange)
                     }
                 }
@@ -328,7 +328,7 @@ struct CrossRailBridgeSheet: View {
             do throws(RemoteStop) {
                 let quote = try await CrossRailBridgeClient.quote(from: params.origin, to: params.destination, user: userAddr, recipient: params.recipient, amountAtomic: atomic, exchange: ex)
                 guard !Task.isCancelled else { return }
-                switch CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.securityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
+                switch CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.effectiveSecurityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
                 case .success:
                     if quoteState.acceptQuote(quote, id: quoteID, params: params) {
                         let baseExp = Int64(Date().timeIntervalSince1970) + Int64(CrossRailQuoteState.maxQuoteAgeSeconds)
@@ -359,7 +359,7 @@ struct CrossRailBridgeSheet: View {
         if (settings.tokenTor || needsZkTor) && supervisor.phase != .running {
             quoteState = .idle; errorMessage = "Start Cloak (Tor) before submitting this bridge."; return
         }
-        if case .failure(let v) = CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.securityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
+        if case .failure(let v) = CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.effectiveSecurityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
             quoteState = .idle; errorMessage = v.message; return
         }
         do {

@@ -82,19 +82,19 @@ struct WalletsPane: View {
     var body: some View {
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         Group {
-            if !settings.securityProfile.allowsAnyCloud || settings.offlineSessionEnforced {
+            if !settings.effectiveSecurityProfile.allowsAnyCloud {
                 LocalOnlyDisabledPane(
                     title: "Wallets",
                     message: settings.offlineSessionEnforced
                         ? "Strict Offline Session is active — wallets and cloud keys are paused until you end the offline session."
                         : "\(settings.securityProfile.title) turns off wallets and cloud keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) to use them.",
-                    profile: settings.offlineSessionEnforced ? .localOnly : settings.securityProfile, showGeneral: showGeneral, arrivalTarget: .cloudAndFundsOverview)
+                    profile: settings.effectiveSecurityProfile, showGeneral: showGeneral, arrivalTarget: .cloudAndFundsOverview)
             } else {
                 let termsAccepted = settings.walletTermsAccepted || previewBypassTerms || breakUIBypassTerms
                 let unified = breakUIUnified ?? UnifiedBalanceBuilder.snapshot(settings: settings, wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode, payer: payer, nearMode: nearMode)
                 let activeFilter = previewSelectedTypes ?? selectedTypes
                 let taxonomy = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running)
-                let allowedProviders = SettingsView.CloudProviderTab.allProviders.filter { $0.isAllowed(in: settings.securityProfile) }
+                let allowedProviders = SettingsView.CloudProviderTab.allProviders.filter { $0.isAllowed(in: settings.effectiveSecurityProfile) }
                 let visibleProviders = activeFilter.isEmpty ? allowedProviders : allowedProviders.filter { taxonomy.matches(provider: $0, selected: activeFilter) }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -110,14 +110,14 @@ struct WalletsPane: View {
                         }
                         if let breakVenice = breakUIVeniceMode {
                             VeniceAccountCreditSection(venice: breakVenice, running: tokenReady, compact: true, onManage: { openCloudProvider(.venice) }, embeddedInForm: false)
-                        } else if settings.securityProfile.allowsTokenInference && settings.venicePays == .key && veniceMode.hasKey == true {
+                        } else if settings.effectiveSecurityProfile.allowsTokenInference && settings.venicePays == .key && veniceMode.hasKey == true {
                             VeniceAccountCreditSection(venice: veniceMode, running: tokenReady, compact: true, onManage: { openCloudProvider(.venice) }, embeddedInForm: false)
                         }
                         if !running { StartRow(supervisor: supervisor, download: download, showDetails: showStatus).cloudOverviewSurface() }
                         providersGallerySection(allowed: allowedProviders, visible: visibleProviders, activeFilter: activeFilter, taxonomy: taxonomy, torRunning: running)
-                        if settings.securityProfile == .privateCloud { secretsBrokerCard }
+                        if settings.effectiveSecurityProfile == .privateCloud { secretsBrokerCard }
                         if termsAccepted { inspectBridgeAndBackupCard }
-                        if settings.securityProfile == .anonCloud {
+                        if settings.effectiveSecurityProfile == .anonCloud {
                             HStack(spacing: 8) {
                                 Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
                                 Text("Other cloud providers are hidden under \(SecurityProfile.anonCloud.title).").font(.caption).foregroundStyle(.secondary)
@@ -141,17 +141,17 @@ struct WalletsPane: View {
             }
         }
         .onChange(of: settings.walletTermsAccepted) { _, accepted in if accepted, case .terms = activeSheet { activeSheet = nil } }
-        .task(id: "\(settings.walletTermsAccepted)-\(settings.securityProfile.rawValue)-\(settings.offlineSessionEnforced)-\(running)-\(tokenReady)") { await refreshOnActive(running: running, tokenReady: tokenReady) }
+        .task(id: "\(settings.walletTermsAccepted)-\(settings.effectiveSecurityProfile.rawValue)-\(running)-\(tokenReady)") { await refreshOnActive(running: running, tokenReady: tokenReady) }
         .onReturn { Task { await refreshOnActive(running: running, tokenReady: tokenReady) } }
     }
 
     private func refreshOnActive(running: Bool, tokenReady: Bool) async {
-        guard settings.securityProfile.allowsAnyCloud && !settings.offlineSessionEnforced else { return }
+        guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         await refreshCompatKeys()
         AppDelegate.current?.madeOrbioMode?.refreshStatus()
         AppDelegate.current?.madeOpenGradientMode?.refreshStatus()
         guard settings.walletTermsAccepted else { return }
-        if settings.securityProfile.allowsTokenInference { await wallet.ensureLoaded() }
+        if settings.effectiveSecurityProfile.allowsTokenInference { await wallet.ensureLoaded() }
         if running || tokenReady { await refreshAll() }
     }
 
@@ -351,15 +351,16 @@ struct WalletsPane: View {
     }
 
     private func refreshAll() async {
-        guard settings.securityProfile.allowsAnyCloud, !settings.offlineSessionEnforced, settings.walletTermsAccepted, !refreshingAll else { return }
+        let profile = settings.effectiveSecurityProfile
+        guard profile.allowsAnyCloud, settings.walletTermsAccepted, !refreshingAll else { return }
         refreshingAll = true; defer { refreshingAll = false }
-        if supervisor.phase == .running && settings.securityProfile.allowsZkAPI { payer.follow() }
-        if settings.securityProfile.allowsTokenInference, !settings.tokenTor || supervisor.phase == .running {
+        if supervisor.phase == .running && profile.allowsZkAPI { payer.follow() }
+        if profile.allowsTokenInference, !settings.tokenTor || supervisor.phase == .running {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await veniceMode.refresh() }; group.addTask { await surplusMode.refresh() }; group.addTask { await wallet.refresh() }
-                if settings.securityProfile == .privateCloud { group.addTask { await arcMode.refresh() } }
+                if profile == .privateCloud { group.addTask { await arcMode.refresh() } }
             }
-        } else if settings.securityProfile == .privateCloud { await arcMode.refresh() }
+        } else if profile == .privateCloud { await arcMode.refresh() }
         lastRefreshedAt = .now; await refreshCompatKeys()
     }
 }

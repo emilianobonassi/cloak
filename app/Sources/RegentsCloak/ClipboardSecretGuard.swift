@@ -40,22 +40,28 @@ final class ClipboardSecretGuard {
     }
 
     private let state = State()
-    private let panel = FloatingGlassHUDPanel(width: 356, height: 112)
-    private let hosting: NSHostingController<ClipboardGuardToastView>
+    private var panel: FloatingGlassHUDPanel?
+    private var hosting: NSHostingController<ClipboardGuardToastView>?
     private var pollTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var flaggedChangeCount = 0
     private var isEnabled = false
 
-    private init() {
-        hosting = NSHostingController(rootView: ClipboardGuardToastView(state: state, scrub: {}, clear: {}, dismiss: {}))
-        hosting.rootView = ClipboardGuardToastView(
+    private init() {}
+
+    private func ensureToastPanel() -> (FloatingGlassHUDPanel, NSHostingController<ClipboardGuardToastView>) {
+        if let panel, let hosting { return (panel, hosting) }
+        let panel = FloatingGlassHUDPanel(width: 356, height: 112)
+        let hosting = NSHostingController(rootView: ClipboardGuardToastView(
             state: state,
             scrub: { [weak self] in self?.scrubClipboard() },
             clear: { [weak self] in self?.clearClipboard() },
-            dismiss: { [weak self] in self?.hideToast() })
+            dismiss: { [weak self] in self?.hideToast() }))
         panel.installGlassContent(hosting, cornerRadius: 14)
+        self.panel = panel
+        self.hosting = hosting
+        return (panel, hosting)
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -66,7 +72,7 @@ final class ClipboardSecretGuard {
         lastChangeCount = NSPasteboard.general.changeCount
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(1200))
+                try? await Task.sleep(for: .milliseconds(1200), tolerance: .milliseconds(250))
                 guard let self, self.isEnabled, !Task.isCancelled else { return }
                 self.checkPasteboardIfChanged()
             }
@@ -113,6 +119,7 @@ final class ClipboardSecretGuard {
         dismissTask?.cancel()
         state.detectedKinds = kinds
         state.isShowing = true
+        let (panel, hosting) = ensureToastPanel()
         panel.presentTopRight(hosting: hosting, width: 356, minHeight: 96, maxHeight: 200, fitHeight: 220, fadeIn: 0.14)
         dismissTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(6))
@@ -124,7 +131,7 @@ final class ClipboardSecretGuard {
     private func hideToast() {
         dismissTask?.cancel(); dismissTask = nil
         state.isShowing = false
-        panel.fadeOutIfVisible { [weak self] in self?.state.isShowing != true }
+        panel?.fadeOutIfVisible { [weak self] in self?.state.isShowing != true }
     }
 }
 

@@ -47,7 +47,7 @@ enum CardOnRamp {
     private static var coinbaseAppID: String? { (Bundle.main.infoDictionary?["CloakCoinbaseOnRampAppID"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
 
     static func checkoutURL(for target: Target, amountUSD: Int, preferredMethod: PaymentMethod = .stripeLink) async throws(Failure) -> URL {
-        let profile = AppSettings.securityProfile(in: .standard)
+        let profile = AppSettings.effectiveSecurityProfile(in: .standard)
         guard profile == .privateCloud else { throw .unavailable("Card checkout is disabled in \(profile.title) mode because it connects directly to an external KYC provider.") }
         guard ArcClient.isValidEVMAddress(target.address) else { throw .unavailable("Invalid wallet address for card checkout.") }
         guard (5...500).contains(amountUSD) else { throw .invalidAmount }

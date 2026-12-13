@@ -13,10 +13,10 @@ extension AppDelegate {
     }
 
     private func readyQuickBarCloudProvider() -> String? {
-        let settings = AppSettings.standard
-        guard settings.securityProfile.allowsAnyCloud else { return nil }
-        let nearReady = settings.securityProfile.allowsNear && nearMode.sendBlock == nil
-        let tokenBase = settings.securityProfile.allowsTokenInference && (!settings.tokenTor || supervisor.phase == .running)
+        let settings = AppSettings.standard, profile = settings.effectiveSecurityProfile
+        guard profile.allowsAnyCloud else { return nil }
+        let nearReady = profile.allowsNear && nearMode.sendBlock == nil
+        let tokenBase = profile.allowsTokenInference && (!settings.tokenTor || supervisor.phase == .running)
         let veniceReady = tokenBase && (madeChat?.veniceMode).map {
             settings.venicePays == .key ? $0.isKeyRouteAvailable() : $0.presence.address != nil
         } == true
@@ -41,7 +41,7 @@ extension AppDelegate {
                 let appleFMReady = AppSettings.standard.localUseAppleFoundationModels && AppleFoundationEngine.currentStatus().isAvailable
                 let hasLocal = appleFMReady || chatDownloads.contains { $0.state == .installed } || AppSettings.externalLocalSelection(in: .standard) != nil
                 let recTitle = self.recommendedChatDownload.map { LocalModelCatalog.builtInRecord(for: $0.model.name)?.name ?? $0.model.name } ?? "Inkling 2 Mini"
-                if AppSettings.standard.securityProfile.allowsNear && self.nearMode.hasKey == nil {
+                if AppSettings.standard.effectiveSecurityProfile.allowsNear && self.nearMode.hasKey == nil {
                     Task { try? await self.nearMode.find() }
                 }
                 let pinnedSet = Set(AppSettings.standard.pinnedLocalModels)
@@ -81,9 +81,10 @@ extension AppDelegate {
                     return QuickBarAnswer(text: answer.text, route: .local, providerLabel: nil, scrubbedSecretCount: 0)
 
                 case .privateCloud:
-                    let settings = AppSettings.standard
-                    guard settings.securityProfile.allowsAnyCloud, let provider = self.readyQuickBarCloudProvider() else {
-                        throw LocalServerDiscovery.DiscoveryError.unreachable("Private Cloud is unavailable with the '\(settings.securityProfile.title)' security profile.")
+                    let settings = AppSettings.standard, profile = settings.effectiveSecurityProfile
+                    guard profile.allowsAnyCloud, let provider = self.readyQuickBarCloudProvider() else {
+                        let reason = settings.offlineSessionEnforced ? "Offline Session" : "'\(profile.title)' security profile"
+                        throw LocalServerDiscovery.DiscoveryError.unreachable("Private Cloud is unavailable with \(reason).")
                     }
                     let privacyPolicy = AppSettings.doorPrivacyPolicy(in: .standard)
                     let initialData = try JSONSerialization.data(withJSONObject: ["messages": [["role": "user", "content": text]], "stream": false], options: [.withoutEscapingSlashes])

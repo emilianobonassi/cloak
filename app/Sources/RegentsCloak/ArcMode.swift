@@ -58,7 +58,7 @@ final class ArcMode: EVMWalletMode {
         Task { await findWallet() }
     }
 
-    var isAllowedByProfile: Bool { settings.securityProfile == .privateCloud }
+    var isAllowedByProfile: Bool { settings.effectiveSecurityProfile == .privateCloud }
     var transportReady: Bool { !settings.tokenTor || supervisor.phase == .running }
     var canUseNetwork: Bool { isAllowedByProfile && settings.walletTermsAccepted && transportReady }
     var working: Bool { reading || activeAction != nil || presence == .creating }

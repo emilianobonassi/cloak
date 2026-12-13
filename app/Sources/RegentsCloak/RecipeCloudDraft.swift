@@ -41,7 +41,7 @@ private final class RecipeSendLifetime: Sendable {
 
 extension Chat {
     var recipeCloudPolicy: RecipeCloudPolicy {
-        RecipeCloudPolicy(profile: settings.securityProfile, project: settings.activeProjectProfile,
+        RecipeCloudPolicy(profile: settings.effectiveSecurityProfile, project: settings.activeProjectProfile,
                           folders: settings.localContextOptions.approvedFolders, selectedMode: selected.map(kind(of:)) ?? kind, model: settings.nearModel,
                           route: nearMode.route, proofAge: settings.proofFreshness,
                           requireSignature: settings.nearRequireSignature, shield: settings.doorPrivacyPolicy,
@@ -49,8 +49,8 @@ extension Chat {
     }
 
     var recipeCloudRefusal: String? {
-        guard settings.securityProfile.allowsNear else {
-            return "Recipe drafting uses NEAR. Your \(settings.securityProfile.title) profile blocks that route."
+        guard settings.effectiveSecurityProfile.allowsNear else {
+            return "Recipe drafting uses NEAR. Your \(settings.effectiveSecurityProfile.title) profile blocks that route."
         }
         let projectRoute = settings.activeProjectProfile?.route
         if projectRoute == nil || projectRoute == .keepCurrent {

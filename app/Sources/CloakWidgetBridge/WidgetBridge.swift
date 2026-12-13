@@ -70,8 +70,16 @@ public enum WidgetBridge {
         defaults.data(forKey: snapshotKey).flatMap { try? JSONDecoder().decode(WidgetSnapshot.self, from: $0) } ?? WidgetSnapshot()
     }
 
+    private static let isDevBuild: Bool = {
+        let id = Bundle.main.bundleIdentifier
+        return id == "sh.regents.cloak.dev"
+            || id?.hasPrefix("sh.regents.cloak.dev.") == true
+            || ProcessInfo.processInfo.environment["CLOAK_DEV"] == "1"
+            || Bundle.main.bundleURL.lastPathComponent.hasPrefix("Cloak Dev")
+    }()
+
     public static func writeSnapshot(_ snapshot: WidgetSnapshot) {
-        guard !Places.isDev, let data = try? JSONEncoder().encode(snapshot) else { return }
+        guard !isDevBuild, let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: snapshotKey)
     }
 
@@ -102,7 +110,7 @@ public enum WidgetBridge {
         }
     }
 
-    public static var urlScheme: String { Places.isDev ? "cloak-dev" : "cloak" }
+    public static var urlScheme: String { isDevBuild ? "cloak-dev" : "cloak" }
     public static func ensureURLToken() { _ = urlToken() }
     private static func urlToken() -> String {
         if let s = defaults.string(forKey: urlTokenKey), s.count >= 32 { return s }

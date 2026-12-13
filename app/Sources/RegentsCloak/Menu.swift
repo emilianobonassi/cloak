@@ -42,7 +42,7 @@ struct PinnedAppCloud {
     @MainActor
     init(app: AgentApp, door: Door, settings: AppSettings) {
         let primary = app.policy.route ?? settings.doorPayment.macRoute, route = door.configuredCloudRoute(for: app)
-        let paused = settings.doorPaused || app.policy.isPaused, allowed = settings.securityProfile.allowsAnyCloud
+        let paused = settings.doorPaused || app.policy.isPaused, allowed = settings.effectiveSecurityProfile.allowsAnyCloud
         canSwitch = !paused && allowed && route != nil; enabled = canSwitch && !app.policy.localOnly; needsProvider = !paused && allowed && route == nil
         if paused { (detail, tone) = ("Paused", .attention) }
         else if !allowed { (detail, tone) = ("Cloud off", .off) }
@@ -102,7 +102,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         Task {
             for await watched in Observations({
                 Watched(phase: supervisor.phase, startStep: supervisor.startStep, resting: supervisor.resting, download: download.state,
-                        nearTor: settings.nearTor, securityProfile: settings.securityProfile, doorPaused: settings.doorPaused, doorState: door.state,
+                        nearTor: settings.nearTor, securityProfile: settings.effectiveSecurityProfile, doorPaused: settings.doorPaused, doorState: door.state,
                         availableVersion: updateAvailability.availableVersion, unread: indicator.hasUnreadAnswer, darkbloomServing: indicator.isDarkbloomServing,
                         transfer: indicator.modelTransfer?.title, loading: supervisor.loadingLocalModel, loaded: supervisor.loadedLocalModel)
             }) {
@@ -113,17 +113,25 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
+                let allowServing = self.settings.effectiveSecurityProfile.allowsNetworkServing
+                var sleepDuration: Duration = .seconds(8)
+                var sleepTolerance: Duration = .seconds(2)
                 if let dm = AppDelegate.current?.madeDarkbloomMode {
-                    let serving = dm.state == .serving
+                    let serving = allowServing && dm.state == .serving
                     if self.indicator.isDarkbloomServing != serving { self.indicator.isDarkbloomServing = serving }
-                    try? await Task.sleep(for: .seconds(8))
                 } else {
-                    let serving = self.settings.securityProfile.allowsNetworkServing ? await Self.probeDarkbloomServing() : false
-                    if AppDelegate.current?.madeDarkbloomMode == nil, self.indicator.isDarkbloomServing != serving {
-                        self.indicator.isDarkbloomServing = serving
+                    let serving = allowServing ? await Self.probeDarkbloomServing() : false
+                    guard AppDelegate.current?.madeDarkbloomMode == nil else {
+                        try? await Task.sleep(for: .seconds(8), tolerance: .seconds(2))
+                        continue
                     }
-                    try? await Task.sleep(for: .seconds(self.settings.securityProfile.allowsNetworkServing ? 30 : 60))
+                    if self.indicator.isDarkbloomServing != serving { self.indicator.isDarkbloomServing = serving }
+                    if !serving {
+                        sleepDuration = allowServing ? .seconds(30) : .seconds(60)
+                        sleepTolerance = .seconds(5)
+                    }
                 }
+                try? await Task.sleep(for: sleepDuration, tolerance: sleepTolerance)
             }
         }
         #endif
@@ -154,7 +162,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             let cloud = PinnedAppCloud(app: app, door: door, settings: settings)
             if cloud.needsProvider {
                 let sub = NSMenuItem(title: "\(app.name) · Choose provider…", action: nil, keyEquivalent: ""), providers = NSMenu()
-                for provider in DoorPayment.allCases where provider.macRoute.isCloud && provider.isAllowed(in: settings.securityProfile) {
+                for provider in DoorPayment.allCases where provider.macRoute.isCloud && provider.isAllowed(in: settings.effectiveSecurityProfile) {
                     providers.addItem(Action(provider.title, symbol: "cloud") { [weak self] in self?.saveCloudChoice(for: app) { $0.route = provider.macRoute; $0.localOnly = false } })
                 }
                 sub.submenu = providers; menu.addItem(sub)
@@ -210,7 +218,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         #if DARKBLOOM
         if indicator.isDarkbloomServing { menu.addItem(Action("Darkbloom Earn…", symbol: "server.rack", run: actions.showDarkbloom)) }
         #endif
-        if settings.securityProfile.allowsAnyCloud {
+        if settings.effectiveSecurityProfile.allowsAnyCloud {
             menu.addItem(.separator())
             switch phase {
             case .preparing, .running: menu.addItem(Action("Stop Tor", symbol: "stop.circle") { [supervisor] in supervisor.send(.pause) })
@@ -222,7 +230,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
-        let availableUpdate = settings.securityProfile == .privateCloud ? updateAvailability.availableVersion : nil
+        let availableUpdate = settings.effectiveSecurityProfile == .privateCloud ? updateAvailability.availableVersion : nil
         menu.addItem(Action(availableUpdate.map { "Update Available \($0.hasPrefix("v") ? $0 : "v\($0)")" } ?? "Check for Updates…", symbol: "arrow.down.circle", run: actions.checkForUpdates))
         menu.addItem(Action("Settings…", symbol: "gearshape", key: ",", run: actions.showSettings))
         menu.addItem(Action("Quit Cloak", symbol: "power", key: "q") { NSApp.terminate(nil) })
@@ -368,9 +376,11 @@ enum MenuBarIcon {
                 NSBezierPath(ovalIn: badge.insetBy(dx: unread ? -1.8 : -1.0, dy: unread ? -1.8 : -1.0)).fill(); context.compositingOperation = .sourceOver
                 if darkbloomServing { Self.drawBloom(in: badge, frame: frame, color: foreground) } else {
                     if glyph.knockedOut { foreground.setFill(); NSBezierPath(ovalIn: badge).fill() }
-                    let base = NSImage(systemSymbolName: glyph.name, accessibilityDescription: nil)!.withSymbolConfiguration(.init(pointSize: glyph.size, weight: .heavy))!
-                    let symbol = (!glyph.knockedOut && unread) ? (base.withSymbolConfiguration(.init(hierarchicalColor: foreground)) ?? base) : base, s = symbol.size
-                    symbol.draw(in: NSRect(x: (badge.midX - s.width / 2).rounded(), y: (badge.midY - s.height / 2).rounded(), width: s.width, height: s.height), from: .zero, operation: glyph.knockedOut ? .destinationOut : .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                    if let raw = NSImage(systemSymbolName: glyph.name, accessibilityDescription: nil) {
+                        let base = raw.withSymbolConfiguration(.init(pointSize: glyph.size, weight: .heavy)) ?? raw
+                        let symbol = (!glyph.knockedOut && unread) ? (base.withSymbolConfiguration(.init(hierarchicalColor: foreground)) ?? base) : base, s = symbol.size
+                        symbol.draw(in: NSRect(x: (badge.midX - s.width / 2).rounded(), y: (badge.midY - s.height / 2).rounded(), width: s.width, height: s.height), from: .zero, operation: glyph.knockedOut ? .destinationOut : .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                    }
                 }
                 if unread { NSColor.systemBlue.setStroke(); let ring = NSBezierPath(ovalIn: badge.insetBy(dx: -0.75, dy: -0.75)); ring.lineWidth = 1.6; ring.stroke() }
                 return true

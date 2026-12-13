@@ -49,6 +49,7 @@ public final class NetworkTrafficMonitor {
         public let processes: [ProcessSample]; public let externalSockets: [ExternalSocket]
         public let watcherActive: Bool; public let backend: String
         public let provisioningActive, offlineSessionEnforced: Bool
+        public func hasSameContent(as other: Snapshot) -> Bool { semanticallyEquals(other) }
         public static let idle = Snapshot(
             timestamp: .distantPast, uploadBps: 0, downloadBps: 0, torUploadBps: 0, torDownloadBps: 0, directUploadBps: 0, directDownloadBps: 0,
             totalUploadBytes: 0, totalDownloadBytes: 0, torTotalUploadBytes: 0, torTotalDownloadBytes: 0, directTotalUploadBytes: 0, directTotalDownloadBytes: 0,
@@ -93,6 +94,7 @@ public final class NetworkTrafficMonitor {
     @ObservationIgnored private var visibilityProvider: (@MainActor () -> Bool)?
     @ObservationIgnored private var nstatWatcher: InProcessNStatWatcher?
     @ObservationIgnored private var pollTick: Int = 0
+    @ObservationIgnored private var quietStreak: Int = 0
     @ObservationIgnored private var cachedVMPIDs: Set<pid_t> = []
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var prevTotals: [pid_t: (inB: UInt64, outB: UInt64)] = [:]
@@ -123,7 +125,8 @@ public final class NetworkTrafficMonitor {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 let uiVisible = self?.visibilityProvider?() ?? true
-                try? await Task.sleep(for: .seconds(uiVisible ? 1 : 5))
+                let interval: Duration = !uiVisible ? .seconds(5) : ((self?.quietStreak ?? 0) >= 3 ? .seconds(2) : .seconds(1))
+                try? await Task.sleep(for: interval, tolerance: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.running else { break }
                 await self.sampleOnce()
             }
@@ -251,6 +254,8 @@ public final class NetworkTrafficMonitor {
             watcherActive: true, backend: backendLabel,
             provisioningActive: effProvisioning, offlineSessionEnforced: policy.offlineSessionEnforced
         )
+        let isQuiet = txStep == 0 && rxStep == 0 && sockets.isEmpty && !verdict.isAnomaly && txHistory.allSatisfy { $0 == 0 } && rxHistory.allSatisfy { $0 == 0 }
+        quietStreak = isQuiet ? min(quietStreak + 1, 10) : 0
         if !snapshot.semanticallyEquals(nextSnapshot) {
             snapshot = nextSnapshot
         }

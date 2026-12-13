@@ -33,9 +33,12 @@ extension AppDelegate {
         }
         AppWindow.applyPresentationPreferences(settings: .standard)
         let chatFolder = Launch.layout.conversations
-        if FileManager.default.fileExists(atPath: chatFolder.appending(path: "phone-handoff.sealed").path) {
+        if AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations,
+           FileManager.default.fileExists(atPath: chatFolder.appending(path: "phone-handoff.sealed").path) {
             Task {
+                guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { return }
                 if let key = try? await Keychain.find() {
+                    guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { return }
                     conversations.phone.configure(folder: chatFolder, key: key, settings: .standard)
                     conversations.phone.attachCompanion(chat: conversations)
                 }
@@ -86,8 +89,24 @@ extension AppDelegate {
         }
         Notifier.shared.start()
         noticeFinishedDownloads()
-        supervisor.allowStart = { AppSettings.standard.securityProfile.allowsAnyCloud && !AppSettings.standard.offlineSessionEnforced }
-        supervisor.allowDirectCloud = { AppSettings.standard.securityProfile == .privateCloud && !AppSettings.standard.offlineSessionEnforced }
+        supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }
+        supervisor.allowDirectCloud = { AppSettings.standard.effectiveSecurityProfile == .privateCloud }
+        supervisor.runtimePacks.fundsTransportProvider = { id in
+            switch id {
+            case .zcash: try await ZcashWallet.shared.runtimePackTransport()
+            case .privacyPoolsV2: try await ShieldedWallet.shared.runtimePackTransport()
+            default: .offline
+            }
+        }
+        supervisor.runtimePacks.transportProvider = { [weak supervisor] _ in
+            switch AppSettings.standard.effectiveSecurityProfile {
+            case .localOnly: return .offline
+            case .anonCloud:
+                if let sock = supervisor?.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+                return .torRequiredUnavailable("Anon only (Tor only) blocks direct downloads. Start Tor first to download runtime packs over Tor.")
+            case .privateCloud: return .direct
+            }
+        }
         supervisor.persistEncryptedKVCache = { AppSettings.standard.persistEncryptedKVCache }
         supervisor.door = { [door] socket in door.accept(guest: socket) }
         Task { [door] in await door.refreshSpendSnapshot() }
@@ -108,7 +127,7 @@ extension AppDelegate {
             var torPIDs: Set<pid_t> = []
             if let p = sup.torPID { torPIDs.insert(p) }
             if let p = wallet?.torPID { torPIDs.insert(p) }
-            let cloudTorStarting: Bool = if case .preparing = sup.phase { sup.startStep == .tor } else { false }
+            let cloudTorStarting: Bool = if case .preparing = sup.phase { sup.startStep == .tor || sup.torPID != nil } else { false }
             let modelDownloading = (self?.downloads.contains(where: \.isUnderWay) ?? false)
                 || (self?.adapterDownloads.values.contains(where: \.isUnderWay) ?? false)
                 || !(OfflineDataManager.ifInitialized?.activeDownloads.isEmpty ?? true)
@@ -152,7 +171,7 @@ extension AppDelegate {
         if !UserDefaults.standard.bool(forKey: Self.welcomed) {
             UserDefaults.standard.set(true, forKey: Self.welcomed)
             AppSettings.standard.releaseNotesSeen = ReleaseNotes.current?.version
-            if !conversations.recommendedLocalDownload.fits { conversations.kind = .near }
+            if !conversations.recommendedLocalDownload.fits, AppSettings.standard.effectiveSecurityProfile.allowsNear { conversations.kind = .near }
             conversations.showingTour = true
             showChat()
         } else if AppSettings.standard.depositExpires != nil {
@@ -161,10 +180,10 @@ extension AppDelegate {
     }
 
     private func makeCloudCreditGlance() -> CloudCreditGlance? {
-        let settings = AppSettings.standard
-        guard settings.securityProfile.allowsAnyCloud, let chat = madeChat else { return nil }
+        let settings = AppSettings.standard, profile = settings.effectiveSecurityProfile
+        guard profile.allowsAnyCloud, let chat = madeChat else { return nil }
         let now = Date.now
-        if settings.securityProfile.allowsZkAPI, let band = chat.payer.band(at: now) {
+        if profile.allowsZkAPI, let band = chat.payer.band(at: now) {
             switch band {
             case .due:
                 return CloudCreditGlance(title: "Anon Inference deposit expired", detail: "Withdraw ETH now in Funds",
@@ -176,7 +195,7 @@ extension AppDelegate {
             case .far: break
             }
         }
-        if settings.securityProfile.allowsTokenInference, settings.venicePays == .key, chat.veniceMode.hasKey == true {
+        if profile.allowsTokenInference, settings.venicePays == .key, chat.veniceMode.hasKey == true {
             switch chat.veniceMode.accountReadiness(at: now) {
             case .expired:
                 return CloudCreditGlance(title: "Venice API key expired", detail: "Replace key in Funds → Venice",
@@ -254,44 +273,50 @@ extension AppDelegate {
         #endif
         NSApp.servicesProvider = servicesProvider
         Task { [unowned self, supervisor] in
-            var wasLocalOnly = false
-            for await (rawProfile, offline) in Observations({ (AppSettings.standard.securityProfile, AppSettings.standard.offlineSessionEnforced) }) {
-                let profile: SecurityProfile = offline ? .localOnly : rawProfile
-                if !profile.allowsAnyCloud,
+            var wasNetworkBlocked = false
+            for await (profile, offline) in Observations({ (AppSettings.standard.securityProfile, AppSettings.standard.offlineSessionEnforced) }) {
+                let effective: SecurityProfile = offline ? .localOnly : profile
+                if !effective.allowsAnyCloud,
                    supervisor.phase == .running || supervisor.phase.state == .preparing || supervisor.phase == .stopping(.restart) {
                     _ = supervisor.send(.pause)
                 }
-                if profile == .localOnly { supervisor.shredEncryptedKVCache(force: true) }
-                if !profile.allowsTokenInference {
+                if effective == .localOnly { supervisor.shredEncryptedKVCache(force: true) }
+                if !effective.allowsTokenInference {
                     self.madeChat?.veniceMode.clearSensitiveState()
                     self.madeChat?.surplusMode.clearSensitiveState()
                     self.madeChat?.wallet.clearSensitiveState()
                     self.madeChat?.phalaMode.clearSensitiveState()
                 }
-                if !profile.allowsNear { self.madeChat?.nearMode.clearSensitiveState(); self.near.stop() }
-                if profile != .privateCloud {
+                if !effective.allowsNear { self.madeChat?.nearMode.clearSensitiveState(); self.near.stop() }
+                if effective != .privateCloud {
                     supervisor.stopDirectSender()
+                    supervisor.runtimePacks.cancelAll()
+                    OfflineDataManager.ifInitialized?.cancelAll()
                     self.madeChat?.arcMode.clearSensitiveState()
                 } else if AppSettings.standard.walletTermsAccepted {
                     Task { await self.madeChat?.arcMode.refresh() }
                 }
-                if !profile.allowsCloudIntegrations {
+                if !effective.allowsCloudIntegrations {
                     SecretsBrokerService.ifInitialized?.stopTunnel()
                 }
-                if let antseed = self.madeAntseedMode { Task { await antseed.enforce(allowsCloud: profile.allowsCloudIntegrations, allowsServing: profile.allowsNetworkServing) } }
+                if let antseed = self.madeAntseedMode { Task { await antseed.enforce(allowsCloud: effective.allowsCloudIntegrations, allowsServing: effective.allowsNetworkServing) } }
                 #if DARKBLOOM
-                self.madeDarkbloomMode?.enforceSecurityProfile(allowsNetworkServing: profile.allowsNetworkServing)
+                self.madeDarkbloomMode?.enforceSecurityProfile(allowsNetworkServing: effective.allowsNetworkServing)
                 #endif
-                if profile == .localOnly { wasLocalOnly = true; self.madeChat?.phone.stop() } else {
+                if !effective.allowsCloudIntegrations { wasNetworkBlocked = true; self.madeChat?.phone.stop() } else {
                     self.madeChat?.phone.syncBonjour(settings: .standard)
                     let chatFolder = Launch.layout.conversations
-                    if wasLocalOnly {
-                        wasLocalOnly = false
+                    if wasNetworkBlocked {
+                        wasNetworkBlocked = false
                         if FileManager.default.fileExists(atPath: chatFolder.appending(path: "phone-handoff.sealed").path) {
                             Task { [weak self] in
-                                guard let self else { return }
+                                guard let self, AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { return }
                                 if let phone = self.madeChat?.phone { await phone.refresh() }
-                                else if let key = try? await Keychain.find() { self.conversations.phone.configure(folder: chatFolder, key: key, settings: .standard); self.conversations.phone.attachCompanion(chat: self.conversations) }
+                                else if let key = try? await Keychain.find() {
+                                    guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { return }
+                                    self.conversations.phone.configure(folder: chatFolder, key: key, settings: .standard)
+                                    self.conversations.phone.attachCompanion(chat: self.conversations)
+                                }
                             }
                         }
                     }
@@ -364,6 +389,8 @@ extension AppDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Launch.networkMonitor.stop()
+        supervisor.runtimePacks.cancelAll()
+        OfflineDataManager.ifInitialized?.cancelAll()
         ShieldedWallet.ifInitialized?.stopForQuit()
         ZcashWallet.ifInitialized?.stopForQuit()
         madeChat?.keepDraft()

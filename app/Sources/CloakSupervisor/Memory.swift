@@ -25,7 +25,7 @@ public struct Memory: Sendable, Equatable {
 
     static func read(guest: Bool) -> Memory {
         let app = getpid()
-        var parts = [part("app", app)!]
+        var parts = [part("app", app) ?? Part(name: "app", footprint: nil)]
         if let started = list({ proc_listchildpids(app, $0, $1) }) { parts += started.compactMap { part(name(of: $0), $0) } }
         else { parts.append(Part(name: "processes it started", footprint: nil)) }
         let machines = virtualMachines(for: app)?.compactMap { part("virtual machine", $0) }

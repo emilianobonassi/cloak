@@ -68,7 +68,7 @@ final class VeniceMode: EVMWalletMode {
 
     private func setUncertainTopUp(_ value: VeniceTopUpGuard?) { uncertainTopUp = value; settings.veniceUncertainTopUp = value }
 
-    var running: Bool { settings.securityProfile.allowsTokenInference && (settings.venicePays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
+    var running: Bool { settings.effectiveSecurityProfile.allowsTokenInference && (settings.venicePays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
     var working: Int { reading + (adding ? 1 : 0) + (presence == .creating ? 1 : 0) }
 
     func accountReadiness(at now: Date = .now) -> AccountReadiness {
@@ -223,7 +223,7 @@ final class VeniceMode: EVMWalletMode {
     func refreshOnChainHoldings(address: String) async {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { holdingsGeneration &+= 1; onChainHoldings = nil; holdingsError = nil; checkingHoldings = false; return }
-        guard settings.securityProfile.allowsTokenInference else { holdingsError = "Cloud wallet reads are disabled in the '\(settings.securityProfile.title)' security profile."; return }
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { holdingsError = "Cloud wallet reads are disabled in the '\(settings.effectiveSecurityProfile.title)' security profile."; return }
         guard settings.walletTermsAccepted else { holdingsError = "Accept Wallet Terms & Privacy before reading on-chain balances."; return }
         holdingsGeneration &+= 1; let gen = holdingsGeneration; checkingHoldings = true; holdingsError = nil
         defer { if holdingsGeneration == gen { checkingHoldings = false } }

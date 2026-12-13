@@ -86,7 +86,7 @@ public enum DiagnosticReport {
 
         var lines: [String] = [
             "=== Regents Cloak Diagnostic Report ===",
-            "Generated: \(ISO8601DateFormatter().string(from: .now))",
+            "Generated: \(Date.now.formatted(.iso8601))",
             "Telemetry: none (local user-initiated export)",
             "", "[System & App]",
             "Release: \(release) (\(build))",
@@ -110,7 +110,7 @@ public enum DiagnosticReport {
             lines += [
                 "File: \(redact(crash.filename))",
                 "Process: \(redact(crash.processName))",
-                "Date: \(ISO8601DateFormatter().string(from: crash.date))",
+                "Date: \(crash.date.formatted(.iso8601))",
                 crash.summary,
             ]
         } else {

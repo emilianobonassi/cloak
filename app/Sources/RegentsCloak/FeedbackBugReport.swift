@@ -400,7 +400,7 @@ struct FeedbackBugReportSheet: View {
         let req = FeedbackSubmissionRequest(kind: kind, message: feedbackText, appVersion: Self.release, activeView: (title?.isEmpty == false) ? title : "Regents Cloak", attachments: payloads)
         let submittedIDs = attachments.map(\.id)
         do {
-            let receipt = try await FeedbackSubmitter.submit(req, securityProfile: AppSettings.standard.securityProfile)
+            let receipt = try await FeedbackSubmitter.submit(req, securityProfile: AppSettings.standard.effectiveSecurityProfile)
             if shot != nil { screenshotSentReceipt = receipt } else { sentReceipt = receipt }
             if feedbackText != req.message || attachments.map(\.id) != submittedIDs {
                 statusMessage = "Sent the earlier draft. Your edits are still here."

@@ -1,6 +1,7 @@
 import AppKit
 import CloakChat
 import CloakControl
+import CloakSupervisor
 import Darwin
 import Foundation
 
@@ -261,11 +262,21 @@ final class ShieldedWallet {
         reopen()
     }
 
-    var securityProfile: SecurityProfile { AppSettings.standard.securityProfile }
+    var securityProfile: SecurityProfile { AppSettings.standard.effectiveSecurityProfile }
     var transportDecision: ShieldedWalletTransportDecision { ShieldedWalletTransportPolicy.decide(profile: securityProfile, allowDirectWithoutTor: allowDirectWithoutTor) }
     var online: Bool { transportDecision != .offline }
     var isTorLocked: Bool { securityProfile == .anonCloud }
     var torPID: pid_t? { torLauncher.pid }
+    func runtimePackTransport() async throws -> PackDownloadTransport {
+        switch transportDecision {
+        case .offline: return .offline
+        case .directClearnetOptIn: return .direct
+        case .torRequired:
+            if let sock = Launch.supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+            guard showing else { return .torRequiredUnavailable("Privacy Pools v2 runtime pack requires Tor. Open Private Funds or start Tor first.") }
+            return .torUnixSocket(path: try await ensureTor().socketPath)
+        }
+    }
     var isTransportOffline: Bool { !online || (transportDecision == .torRequired && torPosture != .connected) }
     var phase2TransportPosture: ShieldedTransportPosture {
         switch transportDecision {

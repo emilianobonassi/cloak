@@ -77,11 +77,20 @@ public final class Guest: NSObject {
 
     @concurrent
     private static func writeBootFiles(base: URL, entries: [BootFiles.Entry], to bootDirectory: URL) async throws {
-        let initrd = BootFiles.initrd(base: try Data(contentsOf: base), entries: entries)
-        try FileManager.default.createDirectory(at: bootDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        guard FileManager.default.createFile(atPath: bootDirectory.appending(path: "initrd").path, contents: initrd, attributes: [.posixPermissions: 0o600]) else {
-            throw GuestError(description: "cannot write the boot files")
+        let resolvedBase = base.resolvingSymlinksInPath()
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolvedBase.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular else {
+            throw GuestError(description: "base initrd is not a regular file")
         }
+        try FileManager.default.createDirectory(at: bootDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let target = bootDirectory.appending(path: "initrd")
+        // APFS copyItem uses zero-copy clonefile, avoiding a ~270–570 MiB RAM spike from reading the base initrd into heap memory.
+        try FileManager.default.copyItem(at: resolvedBase, to: target)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        let handle = try FileHandle(forWritingTo: target)
+        defer { try? handle.close() }
+        let baseLength = Int(try handle.seekToEnd())
+        try handle.write(contentsOf: BootFiles.trailer(baseLength: baseLength, entries: entries))
     }
 
     public func start(ended: @escaping (End) -> Void) async throws {
@@ -89,7 +98,9 @@ public final class Guest: NSObject {
         let machine = VZVirtualMachine(configuration: configuration)
         machine.delegate = self; self.machine = machine; self.ended = ended
         try await machine.start()
-        let sock = machine.socketDevices[0] as! VZVirtioSocketDevice
+        guard let sock = machine.socketDevices.first as? VZVirtioSocketDevice else {
+            throw GuestError(description: "the guest has no vsock device")
+        }
         sock.setSocketListener(listener, forPort: Relay.port)
         sock.setSocketListener(listener, forPort: TorRelay.port)
         if relays?.door != nil { sock.setSocketListener(listener, forPort: Self.doorPort) }
@@ -132,11 +143,17 @@ extension Guest: @preconcurrency VZVirtualMachineDelegate {
 
 extension Guest: @preconcurrency VZVirtioSocketListenerDelegate {
     public func listener(_ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection, from socketDevice: VZVirtioSocketDevice) -> Bool {
-        let (rewrite, tor, door) = relays!
+        guard let (rewrite, tor, door) = relays else { connection.close(); return false }
         let fd = dup(connection.fileDescriptor), port = connection.destinationPort
         connection.close()
         guard fd >= 0 else { return false }
-        switch port { case TorRelay.port: tor.accept(fd); case Self.doorPort: door!(fd); default: rewrite.accept(fd) }
+        switch port {
+        case TorRelay.port: tor.accept(fd)
+        case Self.doorPort:
+            guard let door else { close(fd); return false }
+            door(fd)
+        default: rewrite.accept(fd)
+        }
         return true
     }
 }

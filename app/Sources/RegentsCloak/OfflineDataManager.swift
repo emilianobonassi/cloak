@@ -109,13 +109,10 @@ final class OfflineDataManager {
 
     func download(_ dataset: OfflineDataset, upTo level: Int) {
         guard tasks[dataset.id] == nil else { return }
-        let profile = AppSettings.securityProfile(in: defaults)
-        if AppSettings.offlineSessionEnforced(in: defaults) {
-            errors[dataset.id] = "Offline data downloads use direct HTTPS and are paused during Strict Offline Session."
-            return
-        }
+        let profile = AppSettings.effectiveSecurityProfile(in: defaults)
         guard profile == .privateCloud else {
-            errors[dataset.id] = "Offline data downloads use direct HTTPS and are paused under \(profile.title). Switch Connections to All modes to download."
+            let blockedBy = defaults.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue) ? "Offline Session" : profile.title
+            errors[dataset.id] = "Offline data downloads use direct HTTPS and are paused under \(blockedBy). Switch Connections to All modes to download."
             return
         }
         let targetLevel = min(max(level, dataset.minLevel), dataset.maxLevel)
@@ -173,6 +170,10 @@ final class OfflineDataManager {
         tasks[id]?.cancel(); tasks[id] = nil; activeDownloads[id] = nil; refreshFromDisk()
     }
 
+    func cancelAll() {
+        for id in Array(tasks.keys) { cancel(id) }
+    }
+
     func remove(_ dataset: OfflineDataset) {
         let id = dataset.id
         let previous = tasks[id]
@@ -215,7 +216,8 @@ final class OfflineDataManager {
             let proc = Process(); proc.executableURL = URL(filePath: "/usr/bin/tar"); proc.arguments = arguments
             let pipe = Pipe()
             proc.standardInput = FileHandle.nullDevice
-            if captureStderr { proc.standardError = pipe } else { proc.standardOutput = pipe }
+            if captureStderr { proc.standardOutput = FileHandle.nullDevice; proc.standardError = pipe }
+            else { proc.standardOutput = pipe; proc.standardError = FileHandle.nullDevice }
             guard tracker.set(proc) else { throw CancellationError() }
             defer { _ = tracker.set(nil) }
             try proc.run()
@@ -292,8 +294,8 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        if task.originalRequest?.url?.scheme?.lowercased() == "https", request.url?.scheme?.lowercased() != "https" {
-            let err = NSError(domain: "sh.regents.cloak.offline", code: -2, userInfo: [NSLocalizedDescriptionKey: "Blocked an insecure HTTP redirect during download."])
+        guard request.url?.scheme?.lowercased() == "https" else {
+            let err = NSError(domain: "sh.regents.cloak.offline", code: -1022, userInfo: [NSLocalizedDescriptionKey: "Refused an insecure non-HTTPS redirect while downloading \(destination.lastPathComponent)."])
             lock.withLock { failed = true; writeError = err }; completionHandler(nil); finish(.failure(err)); return
         }
         completionHandler(request)

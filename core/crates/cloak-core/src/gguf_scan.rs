@@ -230,7 +230,7 @@ fn scale_spike(raw: &[Vec<u8>], background: Vec<f64>) -> CheckResult {
 
 /// Max over median of a Q6_K row's super-block scales `d` (the last two bytes of each 210-byte block).
 fn spike_ratio(raw: &[u8]) -> f64 {
-    let d: Vec<f64> = raw.chunks_exact(210).map(|b| f64::from(f16(&b[208..]).abs())).collect();
+    let d: Vec<f64> = raw.as_chunks::<210>().0.iter().map(|b| f64::from(f16(&b[208..]).abs())).collect();
     d.iter().copied().fold(0.0, f64::max) / median(d)
 }
 

@@ -37,7 +37,7 @@ final class Wallet: EVMWalletMode {
     }
 
     var canConnect: Bool {
-        settings.securityProfile.allowsTokenInference && settings.walletTermsAccepted && (!settings.tokenTor || supervisor.phase == .running)
+        settings.effectiveSecurityProfile.allowsTokenInference && settings.walletTermsAccepted && (!settings.tokenTor || supervisor.phase == .running)
     }
 
     func clearSensitiveState() {

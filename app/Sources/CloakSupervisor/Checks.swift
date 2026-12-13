@@ -21,11 +21,22 @@ enum Checks {
 
     static let graphicsSpare: UInt64 = 1 << 30
     static let keptForMacOS: UInt64 = 4 << 30
-    enum Purpose { case torStartup, doctor }
+    enum Purpose { case torBootstrap, torStartup, doctor }
 
     static func run(_ manifest: Manifest, _ layout: Layout, hardware: Hardware, for purpose: Purpose) async -> [(Finding, Failure?)] {
         let model = manifest.rewordingModel
         var results = [manifest.answerCheck(model, hardware: hardware)]
+        if purpose == .torBootstrap {
+            for part in [Manifest.Part.tor, .libevent] {
+                if let pin = manifest.pin(for: part) {
+                    results.append(await pinCheck(pin, at: layout.url(pin)))
+                } else if part == .tor {
+                    results.append((Finding(name: part.rawValue, passed: false, detail: "tor is not pinned in manifest"), Failure(.partMissing, "tor: not pinned in manifest")))
+                }
+            }
+            results.append(modelCheck(model, in: layout.model(model)))
+            return results
+        }
         for pin in manifest.pins {
             if let pack = manifest.pack(for: pin.part), !layout.isBundled(pin) {
                 if purpose == .torStartup && pack.id != .linuxVM { continue }

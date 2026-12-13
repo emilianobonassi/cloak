@@ -35,7 +35,7 @@ final class PhoneHandoff {
     var state = State(); var invitation: URL?; var qrImage: NSImage?; var detectedLANOrigin: String?; var bonjourActive = false; var problem: String?; var working = false
 
     static func collections(_ settings: AppSettings) -> [PhoneScreenshotFolder] {
-        let scope = (settings.activeProjectProfileID?.uuidString ?? "global") + "/" + settings.securityProfile.rawValue
+        let scope = (settings.activeProjectProfileID?.uuidString ?? "global") + "/" + settings.effectiveSecurityProfile.rawValue
         return settings.localContextOptions.approvedFolders.compactMap { PhoneScreenshotFolder(path: $0, scope: scope) }
     }
 
@@ -49,12 +49,12 @@ final class PhoneHandoff {
         host = created; wireCompanionCallbacks()
         let validTS = UserDefaults.standard.string(forKey: "phoneHandoffTailscaleOrigin").flatMap { CloakPairingPayload.isValidTailscaleOrigin($0) ? $0 : nil }
         syncBonjour(settings: settings, fingerprint: fp, tailscaleOrigin: validTS)
-        if FileManager.default.fileExists(atPath: storage.path) { Task { await refresh() } }
+        if settings.effectiveSecurityProfile.allowsCloudIntegrations, FileManager.default.fileExists(atPath: storage.path) { Task { await refresh() } }
     }
 
     func syncBonjour(settings: AppSettings = .standard, fingerprint: String? = nil, tailscaleOrigin: String? = nil) {
         let fp = fingerprint ?? companionFingerprint
-        guard settings.securityProfile != .localOnly, let fp else { bonjour.stop(); bonjourActive = false; return }
+        guard settings.effectiveSecurityProfile.allowsCloudIntegrations, let fp else { bonjour.stop(); bonjourActive = false; return }
         let validTS = (tailscaleOrigin ?? UserDefaults.standard.string(forKey: "phoneHandoffTailscaleOrigin")).flatMap { CloakPairingPayload.isValidTailscaleOrigin($0) ? $0 : nil }
         if !bonjour.isAdvertising { bonjour.start(serviceName: settings.effectiveDeviceLabel, port: CloakBonjourConstants.defaultPort, fingerprint: fp, tailscaleOrigin: validTS) }
         bonjourActive = bonjour.isAdvertising
@@ -131,10 +131,17 @@ final class PhoneHandoff {
         return try? JSONSerialization.data(withJSONObject: ["models": items], options: [.withoutEscapingSlashes])
     }
 
+    private static let companionBlockedMessage = "Companion sync requires All modes in Settings → General (blocked in Local only, Anon only, and Offline Session)."
     private func requireHost() throws -> PhoneScreenshotHost { guard let host else { throw Failure("Open saved chats first.") }; return host }
-    func share(_ folder: PhoneScreenshotFolder, with pair: String, enabled: Bool) async throws { try await requireHost().share(folder: folder.id, with: pair, enabled: enabled); await refresh() }
+    func share(_ folder: PhoneScreenshotFolder, with pair: String, enabled: Bool) async throws {
+        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
+        try await requireHost().share(folder: folder.id, with: pair, enabled: enabled); await refresh()
+    }
 
     func refresh() async {
+        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else {
+            stop(); state = State(); invitation = nil; qrImage = nil; problem = nil; return
+        }
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
         detectedLANOrigin = CloakCompanionNetworkDetector.lanOrigin(); syncBonjour()
         do {
@@ -152,16 +159,26 @@ final class PhoneHandoff {
         detectedLANOrigin = CloakCompanionNetworkDetector.lanOrigin()
         guard detectedLANOrigin != nil || validTS != nil else { throw Failure("Connect to Wi-Fi or enter your Mac’s HTTPS Tailscale address.") }
         let serviceName = bonjour.publishedServiceName ?? AppSettings.standard.effectiveDeviceLabel
-        if AppSettings.standard.securityProfile != .localOnly, let fp = companionFingerprint { bonjour.updateTailscaleOrigin(validTS, deviceName: serviceName, fingerprint: fp) }
+        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure("Companion pairing requires All modes in Settings → General (blocked in Local only, Anon only, and Offline Session).") }
+        if AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations, let fp = companionFingerprint { bonjour.updateTailscaleOrigin(validTS, deviceName: serviceName, fingerprint: fp) }
         let issued = try JSONDecoder().decode(Invitation.self, from: try await requireHost().command(Command("invite", server: validTS, lan: detectedLANOrigin, bonjour: serviceName, fingerprint: companionFingerprint)))
         invitation = issued.url; qrImage = NSImage(data: issued.qrPNG)
     }
 
-    func cancelRemoteApproval(id: UUID) async throws { try await requireHost().cancelApproval(id: id); await refresh() }
+    func cancelRemoteApproval(id: UUID) async throws {
+        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
+        try await requireHost().cancelApproval(id: id); await refresh()
+    }
     func stageGuardianVault(encryptedVaultData: Data, walletAddresses: [WalletRecoveryVault.WalletKind: String]) async throws {
+        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
         try await requireHost().stageGuardianBundle(try CloakGuardianBuilder.build(fromEncryptedVaultData: encryptedVaultData, walletAddresses: walletAddresses, deviceName: AppSettings.standard.effectiveDeviceLabel)); await refresh()
     }
-    func perform(_ request: Command) async throws { _ = try await requireHost().command(request); if request.command == "revoke" { invitation = nil }; await refresh() }
+    func perform(_ request: Command) async throws {
+        if request.command != "revoke", !AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations {
+            throw Failure(Self.companionBlockedMessage)
+        }
+        _ = try await requireHost().command(request); if request.command == "revoke" { invitation = nil }; await refresh()
+    }
 
     private func walletStatus(presence: WalletPresence, total: UInt64) -> CloakCompanionWalletsSummary.WalletStatus {
         switch presence { case .held: total < 1_000_000 ? .low : .ready; case .absent: .notCreated; case .creating, .looking: .checking; case .unreadable: .error }
@@ -169,7 +186,7 @@ final class PhoneHandoff {
 
     func buildLocalWalletsSummary() -> CloakCompanionWalletsSummary? {
         guard let chat = attachedChat else { return nil }
-        let settings = chat.settings, profile = settings.securityProfile, cloud = profile == .privateCloud
+        let settings = chat.settings, profile = settings.effectiveSecurityProfile, cloud = profile == .privateCloud
         let iso = Date.now.ISO8601Format()
         let unified = UnifiedBalanceBuilder.snapshot(settings: settings, wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode, payer: chat.payer, nearMode: chat.nearMode)
 
@@ -219,22 +236,22 @@ final class PhoneHandoff {
             case .loading, .connecting, .looking: ("starting", "Starting Darkbloom runtime", true)
             case .downloading: ("starting", "Downloading Darkbloom model", false)
             case .stopping: ("stopping", "Draining active requests", false)
-            case .stopped: (dm.pausedByQoS ? "paused_qos" : "stopped", dm.pausedByQoS ? "Paused by battery, thermal, or Quiet Hours QoS" : "Ready to serve when idle", settings.securityProfile.allowsNetworkServing)
+            case .stopped: (dm.pausedByQoS ? "paused_qos" : "stopped", dm.pausedByQoS ? "Paused by battery, thermal, or Quiet Hours QoS" : "Ready to serve when idle", settings.effectiveSecurityProfile.allowsNetworkServing)
             case .notSetUp, .noModel, .needsUpdate, .notConnected: ("not_set_up", "Finish Darkbloom setup in Cloak Desktop", false)
             case .unsupported: ("unavailable", "Requires macOS 27+ Apple silicon", false)
-            case .failed(let f): ("error", CloakCompanionRedactor.containsForbiddenLeak(f.words) ? "Darkbloom needs attention" : f.words, settings.securityProfile.allowsNetworkServing)
+            case .failed(let f): ("error", CloakCompanionRedactor.containsForbiddenLeak(f.words) ? "Darkbloom needs attention" : f.words, settings.effectiveSecurityProfile.allowsNetworkServing)
             }
             let earnedMicro = dm.snapshot?.activity?.earningsMicroUsd
             providers.append(CloakEarnProviderStatus(id: "darkbloom", name: "Darkbloom", status: wire, canControl: canToggle, activeModel: dm.recommended?.displayName, pausedByQoS: dm.pausedByQoS, requestsServed: dm.snapshot?.liveMetrics?.resolvedRequests ?? 0, earnedMicroUSD: earnedMicro, formattedEarnedUSD: earnedMicro.map(UnifiedBalanceSummary.formatUSD), settlement: "0% Regents cut · EigenLayer", detail: detail))
         } else {
             let fits = Darkbloom.systemFits
-            providers.append(CloakEarnProviderStatus(id: "darkbloom", name: "Darkbloom", status: fits ? "stopped" : "unavailable", canControl: fits && settings.securityProfile.allowsNetworkServing, settlement: "0% Regents cut · EigenLayer", detail: fits ? (settings.securityProfile.allowsNetworkServing ? "Ready to serve when idle" : "Switch to All modes to serve") : "Requires macOS 27+ Apple silicon"))
+            providers.append(CloakEarnProviderStatus(id: "darkbloom", name: "Darkbloom", status: fits ? "stopped" : "unavailable", canControl: fits && settings.effectiveSecurityProfile.allowsNetworkServing, settlement: "0% Regents cut · EigenLayer", detail: fits ? (settings.effectiveSecurityProfile.allowsNetworkServing ? "Ready to serve when idle" : "Switch to All modes to serve") : "Requires macOS 27+ Apple silicon"))
         }
         #else
         providers.append(CloakEarnProviderStatus(id: "darkbloom", name: "Darkbloom", status: "unavailable", canControl: false, settlement: "0% Regents cut · EigenLayer", detail: "Darkbloom module not included in this build"))
         #endif
         providers.append(CloakEarnProviderStatus(id: "antseed", name: "Antseed", status: "coming_soon", canControl: false, settlement: "P2P USDC on Base", detail: "Run it from Work in Cloak on your Mac"))
-        return CloakCompanionControlStatus(version: 1, platform: .macos, deviceName: settings.effectiveDeviceLabel, securityProfile: settings.securityProfile, appsPaused: settings.doorPaused, connectedAppCount: AppDelegate.current?.door.apps.count ?? 0, earn: CloakEarnStatus(providers: providers), taskmarket: buildTaskmarketCompanionStatus(), updatedAt: Date.now.ISO8601Format())
+        return CloakCompanionControlStatus(version: 1, platform: .macos, deviceName: settings.effectiveDeviceLabel, securityProfile: settings.effectiveSecurityProfile, appsPaused: settings.doorPaused, connectedAppCount: AppDelegate.current?.door.apps.count ?? 0, earn: CloakEarnStatus(providers: providers), taskmarket: buildTaskmarketCompanionStatus(), updatedAt: Date.now.ISO8601Format())
     }
 
     private var activeCompanionModelLabel: String? {
@@ -252,18 +269,18 @@ final class PhoneHandoff {
     private struct TMCompanionOutcome: Decodable { let statusCode: Int; let error, message: String?; let taskmarket: CloakTaskmarketStatus?; let enqueueApproval: CloakRemoteApprovalCreateInput?; let cancelApprovalId: String? }
     private func buildTaskmarketCompanionStatus() -> CloakTaskmarketStatus? {
         struct P: Encodable { let dataDir, securityProfile: String; let torSocksUnixPath, activeModel: String?; let pausedByQos: Bool }
-        return try? CloakFFI.invoke("taskmarket.companion_status", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.securityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, activeModel: activeCompanionModelLabel, pausedByQos: darkbloomPausedByQoS))
+        return try? CloakFFI.invoke("taskmarket.companion_status", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, activeModel: activeCompanionModelLabel, pausedByQos: darkbloomPausedByQoS))
     }
     private func handleControlTaskmarket(_ request: CloakControlTaskmarketRequest) -> Result<CloakCompanionControlStatus, CloakControlRejection> {
         guard AppSettings.standard.effectiveRemoteControlEnabled else { return .failure(.init(code: 403, error: "remote_control_disabled", message: "Remote Control is disabled in Cloak Settings → General.")) }
         struct P: Encodable { let dataDir, securityProfile: String; let torSocksUnixPath, action, activeModel: String?; let autoAccept: Bool?; let pausedByQos: Bool }
-        guard let out: TMCompanionOutcome = try? CloakFFI.invoke("taskmarket.companion_control", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.securityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, action: request.action, activeModel: activeCompanionModelLabel, autoAccept: request.autoAccept, pausedByQos: darkbloomPausedByQoS)) else { return .failure(.init(code: 500, error: "taskmarket_error", message: "Could not update Taskmarket state.")) }
+        guard let out: TMCompanionOutcome = try? CloakFFI.invoke("taskmarket.companion_control", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, action: request.action, activeModel: activeCompanionModelLabel, autoAccept: request.autoAccept, pausedByQos: darkbloomPausedByQoS)) else { return .failure(.init(code: 500, error: "taskmarket_error", message: "Could not update Taskmarket state.")) }
         return out.statusCode == 200 ? .success(buildControlStatus()) : .failure(.init(code: out.statusCode, error: out.error ?? "taskmarket_error", message: out.message ?? "Taskmarket control rejected."))
     }
     private func handleControlTaskmarketTaskAction(_ request: CloakControlTaskmarketTaskActionRequest) async -> Result<CloakCompanionControlStatus, CloakControlRejection> {
         guard AppSettings.standard.effectiveRemoteControlEnabled else { return .failure(.init(code: 403, error: "remote_control_disabled", message: "Remote Control is disabled in Cloak Settings → General.")) }
         struct P: Encodable { let dataDir, securityProfile, taskId, action: String; let torSocksUnixPath, activeModel: String?; let pausedByQos: Bool }
-        guard let out: TMCompanionOutcome = try? CloakFFI.invoke("taskmarket.companion_task_action", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.securityProfile.rawValue, taskId: request.taskId, action: request.action, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, activeModel: activeCompanionModelLabel, pausedByQos: darkbloomPausedByQoS)) else { return .failure(.init(code: 500, error: "taskmarket_error", message: "Could not process Taskmarket task action.")) }
+        guard let out: TMCompanionOutcome = try? CloakFFI.invoke("taskmarket.companion_task_action", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, taskId: request.taskId, action: request.action, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, activeModel: activeCompanionModelLabel, pausedByQos: darkbloomPausedByQoS)) else { return .failure(.init(code: 500, error: "taskmarket_error", message: "Could not process Taskmarket task action.")) }
         guard out.statusCode == 200 else { return .failure(.init(code: out.statusCode, error: out.error ?? "taskmarket_error", message: out.message ?? "Taskmarket action rejected.")) }
         if let draft = out.enqueueApproval { _ = try? await host?.createApproval(draft) }
         if let cancelRaw = out.cancelApprovalId, let cid = UUID(uuidString: cancelRaw) { try? await host?.cancelApproval(id: cid) }
@@ -317,7 +334,7 @@ final class PhoneHandoff {
         guard AppSettings.standard.effectiveRemoteControlEnabled else { return .failure(.init(code: 403, error: "remote_control_disabled", message: "Remote Control is disabled in Cloak Settings → General.")) }
         if request.provider == "taskmarket" { return handleControlTaskmarket(.init(action: request.action, autoAccept: nil)) }
         guard request.provider == "darkbloom" else { return .failure(.init(code: 501, error: "provider_not_enabled", message: "Antseed runs from Work in Cloak on your Mac. Phone control is not available yet.")) }
-        if request.action == "start", !AppSettings.standard.securityProfile.allowsNetworkServing || AppSettings.standard.offlineSessionEnforced {
+        if request.action == "start", !AppSettings.standard.effectiveSecurityProfile.allowsNetworkServing {
             return .failure(.init(code: 403, error: "security_profile_blocked", message: AppSettings.standard.offlineSessionEnforced ? "Turn off Offline Session in Cloak Desktop before starting idle compute earning." : "Switch Cloak Desktop to All modes before starting idle compute earning."))
         }
         #if DARKBLOOM

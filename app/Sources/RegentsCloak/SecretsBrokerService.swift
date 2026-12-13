@@ -302,18 +302,34 @@ final class SecretsBrokerService {
                 let id = "\(Int(Date().timeIntervalSince1970))-\(ProcessInfo.processInfo.processIdentifier)", qRdir = Self.shellQuote(rdir)
                 let remoteCmd = "cd -- \(qRdir) && ln -sfn 'secrets-\(id).sock' secrets.sock && ln -sfn 'agent-\(id).sock' ssh-agent.sock && find . -maxdepth 1 -type s ! -name '*-\(id).sock' -delete && { exec sleep infinity 2>/dev/null || while :; do sleep 3600; done; }"
                 let args = Self.sshSafeOpts + ["-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-R", "\(rdir)/secrets-\(id).sock:\(secretsSock)", "-R", "\(rdir)/agent-\(id).sock:\(agentSock)", host, remoteCmd]
-                let startTime = Date(), proc = Process(), errPipe = Pipe()
-                proc.executableURL = URL(filePath: "/usr/bin/ssh"); proc.arguments = args; proc.environment = Self.tunnelEnv(upstreamAgentPath: upstreamAgent); proc.standardOutput = FileHandle.nullDevice; proc.standardError = errPipe
+                let startTime = Date(), proc = Process(), errPipe = Pipe(), errTail = BoundedStderrBuffer()
+                proc.executableURL = URL(filePath: "/usr/bin/ssh"); proc.arguments = args; proc.environment = Self.tunnelEnv(upstreamAgentPath: upstreamAgent)
+                proc.standardInput = FileHandle.nullDevice; proc.standardOutput = FileHandle.nullDevice; proc.standardError = errPipe
                 do {
                     try proc.run(); self.tunnelProcess = proc; self.tunnelState = .running(host: host, id: id)
-                    let exitCode: Int32 = await Task.detached(priority: .utility) { proc.waitUntilExit(); return proc.terminationStatus }.value
+                    let readHandle = errPipe.fileHandleForReading
+                    let exitCode: Int32 = await Task.detached(priority: .utility) {
+                        let drainGroup = DispatchGroup()
+                        drainGroup.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            while let chunk = try? readHandle.read(upToCount: 4_096), !chunk.isEmpty {
+                                errTail.append(chunk)
+                            }
+                            drainGroup.leave()
+                        }
+                        proc.waitUntilExit()
+                        _ = drainGroup.wait(timeout: .now() + .seconds(2))
+                        try? readHandle.close()
+                        return proc.terminationStatus
+                    }.value
                     if Task.isCancelled || self.tunnelProcess !== proc { break }
                     self.tunnelProcess = nil
                     backoff = Date().timeIntervalSince(startTime) > 120 ? 5 : min(backoff * 2, 300)
-                    let errStr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let errStr = errTail.string().trimmingCharacters(in: .whitespacesAndNewlines)
                     self.tunnelState = .retrying(host: host, detail: "\(errStr.split(separator: "\n").last.map(String.init) ?? "exit \(exitCode)") · retry in \(backoff)s")
                     try? await Task.sleep(for: .seconds(backoff))
                 } catch {
+                    try? errPipe.fileHandleForReading.close()
                     guard !Task.isCancelled else { break }
                     self.tunnelProcess = nil; self.tunnelState = .error("Failed to launch ssh: \(error.localizedDescription)"); break
                 }
@@ -347,14 +363,38 @@ final class SecretsBrokerService {
     private nonisolated static func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
     private nonisolated static func runCommand(_ path: String, args: [String], env: [String: String]?) -> (code: Int32, stdout: String, stderr: String) {
         let p = Process(); p.executableURL = URL(filePath: path); p.arguments = args; if let env { p.environment = env }
-        let out = Pipe(), err = Pipe(); p.standardOutput = out; p.standardError = err
+        let out = Pipe(), err = Pipe(); p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = err
         do { try p.run() } catch { return (-1, "", error.localizedDescription) }
-        let od = out.fileHandleForReading.readDataToEndOfFile(), ed = err.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: od, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), String(decoding: ed, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        let group = DispatchGroup(), errBox = BoundedStderrBuffer()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            while let chunk = try? err.fileHandleForReading.read(upToCount: 4_096), !chunk.isEmpty {
+                errBox.append(chunk)
+            }
+            group.leave()
+        }
+        let od = out.fileHandleForReading.readDataToEndOfFile()
+        group.wait(); p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: od, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), errBox.string().trimmingCharacters(in: .whitespacesAndNewlines))
     }
     private static func writeExecutable(_ content: String, to url: URL) throws { try Data(content.utf8).write(to: url, options: .atomic); _ = chmod(url.path, 0o755) }
 
     // MARK: - Single-Source Client Scripts (loaded from `cloak-core` via FFI)
 
     nonisolated static var agentInstructionsSnippet: String { (try? SecretsBroker.clientScripts())?.agentInstructions ?? "" }
+}
+
+private final class BoundedStderrBuffer: @unchecked Sendable {
+    private let lock = NSLock(), maxBytes = 16_384
+    private var data = Data()
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        data.append(chunk)
+        if data.count > maxBytes { data.removeFirst(data.count - maxBytes) }
+    }
+    func string() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
+    }
 }

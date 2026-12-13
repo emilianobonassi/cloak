@@ -22,7 +22,7 @@ extension AppDelegate {
         // Always republish the true state even when a command is refused (e.g. `.localOnly` or
         // Supervisor rejecting `.start`), so optimistic widget states like "Starting…" never stick.
         defer { publishWidgetSnapshot() }
-        let profile = AppSettings.standard.securityProfile
+        let profile = AppSettings.standard.effectiveSecurityProfile
         switch command {
         case .start: guard profile.allowsAnyCloud else { return }; _ = supervisor.send(.start)
         case .pause: _ = supervisor.send(.pause)

@@ -119,13 +119,15 @@ public final class MCPFirewallEngine: Sendable {
     }
 
     private func inspect(op: String, line: Data, direction: String) -> MCPFirewallDecision {
-        let fallbackAudit = MCPAuditEntry(
-            timestamp: ISO8601DateFormatter().string(from: .now), serverName: serverName, direction: direction,
-            method: "unknown", toolName: nil, verdict: "blocked_invalid", secretKinds: [],
-            redactionCount: 0, payloadSHA256Prefix: "", durationMicros: 0
-        )
+        func makeFallbackAudit() -> MCPAuditEntry {
+            MCPAuditEntry(
+                timestamp: Date.now.formatted(.iso8601), serverName: serverName, direction: direction,
+                method: "unknown", toolName: nil, verdict: "blocked_invalid", secretKinds: [],
+                redactionCount: 0, payloadSHA256Prefix: "", durationMicros: 0
+            )
+        }
         guard let wire: WireDecision = try? handle.call(op, params: LineReq(lineBase64: line.base64EncodedString())) else {
-            return .drop(audit: fallbackAudit)
+            return .drop(audit: makeFallbackAudit())
         }
         switch wire.kind {
         case "forward":
@@ -133,9 +135,9 @@ public final class MCPFirewallEngine: Sendable {
             return .forward(payload, audit: wire.audit)
         case "blockWithResponse":
             let resp = wire.responseBase64.flatMap { Data(base64Encoded: $0) } ?? Data()
-            return .blockWithResponse(resp, audit: wire.audit ?? fallbackAudit)
+            return .blockWithResponse(resp, audit: wire.audit ?? makeFallbackAudit())
         default:
-            return .drop(audit: wire.audit ?? fallbackAudit)
+            return .drop(audit: wire.audit ?? makeFallbackAudit())
         }
     }
 
@@ -176,6 +178,7 @@ public final class MCPAuditLogger: Sendable {
                 var written = 0
                 while written < raw.count {
                     let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n < 0, errno == EINTR { continue }
                     if n <= 0 { break }
                     written += n
                 }

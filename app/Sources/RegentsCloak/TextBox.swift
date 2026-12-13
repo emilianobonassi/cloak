@@ -124,7 +124,10 @@ private struct EditableTextBox: NSViewRepresentable {
             coordinator.lastFocusTrigger = focusTrigger
             if autofocus, context.environment.isEnabled {
                 DispatchQueue.main.async {
-                    if textView.window?.isKeyWindow == true, textView.window?.firstResponder !== textView { textView.window?.makeFirstResponder(textView) }
+                    guard let window = textView.window, window.isKeyWindow, window.firstResponder !== textView else { return }
+                    // Preserve keyboard arrow navigation when the user is browsing a sidebar List / outline.
+                    if window.firstResponder is NSTableView { return }
+                    window.makeFirstResponder(textView)
                 }
             }
         }

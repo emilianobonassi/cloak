@@ -22,7 +22,7 @@ struct SecretsBrokerPane: View {
     @FocusState private var hostLabelFocused: Bool
 
     private var remoteAllowed: Bool {
-        settings.securityProfile.allowsCloudIntegrations && !settings.offlineSessionEnforced
+        settings.effectiveSecurityProfile.allowsCloudIntegrations
     }
 
     private var remoteBlockedReason: String {

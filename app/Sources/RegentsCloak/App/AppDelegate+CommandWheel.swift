@@ -24,7 +24,7 @@ extension AppDelegate {
             ).menuBadge
         }
         return CommandWheelSnapshot.build(
-            profile: settings.securityProfile, localReady: localReady,
+            profile: settings.effectiveSecurityProfile, localReady: localReady,
             connectedAppsCount: door.apps.count, appsPaused: settings.doorPaused, balanceSummary: badge
         )
     }
@@ -39,14 +39,17 @@ extension AppDelegate {
             ArrivalCueStore.shared.pulse(.localChatComposer)
             openNewChat(mode: .llama)
         case .newCloudChat:
-            guard settings.securityProfile.allowsAnyCloud else {
-                CommandActionHUD.shared.show(symbol: "lock.laptopcomputer", tint: .orange, title: "Cloud Chat Off in Local Only", detail: "Switch Connections to Anon only or All modes below.")
+            let profile = settings.effectiveSecurityProfile
+            guard profile.allowsAnyCloud else {
+                let title = settings.offlineSessionEnforced ? "Cloud Chat Off in Offline Session" : "Cloud Chat Off in Local Only"
+                let detail = settings.offlineSessionEnforced ? "Turn off Offline Session to use cloud providers." : "Switch Connections to Anon only or All modes below."
+                CommandActionHUD.shared.show(symbol: "lock.laptopcomputer", tint: .orange, title: title, detail: detail)
                 ArrivalCueStore.shared.pulse(.settingsConnections)
                 showSettings(on: .general)
                 return
             }
             ArrivalCueStore.shared.pulse(.cloudChatComposer)
-            openNewChat(mode: settings.securityProfile == .anonCloud ? .v : .near)
+            openNewChat(mode: profile == .anonCloud ? .v : .near)
         case .voiceNote:
             ArrivalCueStore.shared.pulse(.voiceNoteRecord)
             showVoiceNotes()

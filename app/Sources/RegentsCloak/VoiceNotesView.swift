@@ -10,6 +10,7 @@ struct VoiceNotesView: View {
     let supervisor: Supervisor; let downloads: [ModelDownload]
     let openInChat: (String) -> Void; let openModels: () -> Void
 
+    @Environment(\.cloakPaneActive) private var isPaneActive
     @State private var voice = LocalVoice(); @State private var notes: [VoiceNote] = []
     @State private var searchQuery = ""; @State private var liveTranscript = ""
     @State private var recordingStartedAt: Date?; @State private var isImportingAudio = false
@@ -41,6 +42,9 @@ struct VoiceNotesView: View {
         }
         .onAppear { notes = VoiceNotesStore.shared.loadAll() }
         .onDisappear { if voice.isListening { stopAndSaveRecording() } }
+        .onChange(of: isPaneActive) { _, active in
+            if !active && voice.isListening { stopAndSaveRecording() }
+        }
         .sheet(item: $transcriptSource) { VoiceTranscriptView(source: $0) }
         .confirmationDialog("Delete “\(deletingNote?.title ?? "voice note")”?", isPresented: Binding(get: { deletingNote != nil }, set: { if !$0 { deletingNote = nil } }), presenting: deletingNote) { note in
             Button("Delete Permanently", role: .destructive) { deleteNote(note.id) }

@@ -65,7 +65,7 @@ final class SurplusMode: EVMWalletMode {
     }
 
     private func setUncertainPayment(_ value: SurplusPaymentGuard?) { uncertainPayment = value; settings.surplusUncertainPayment = value }
-    var running: Bool { settings.securityProfile.allowsTokenInference && (settings.surplusPays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
+    var running: Bool { settings.effectiveSecurityProfile.allowsTokenInference && (settings.surplusPays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
     var isBaseNetworkBlocked: Bool { let p = AppSettings.spendPolicy(in: .standard); return p.enabled && !p.allowedNetworks.contains(.base) }
     private static let baseBlockedMessage = "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."
     var working: Int { reading + (probing ? 1 : 0) + (approvingPermit2 ? 1 : 0) + (presence == .creating ? 1 : 0) }
@@ -118,7 +118,7 @@ final class SurplusMode: EVMWalletMode {
     }
 
     var isReadyForSending: Bool {
-        guard settings.securityProfile.allowsTokenInference else { return false }
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { return false }
         switch settings.surplusPays {
         case .key: return hasKey == true && (keyAccount?.canSpend ?? true)
         case .wallet: return !isBaseNetworkBlocked && presence.address != nil && (funds?.units ?? 0) > 0 && !paymentUncertain
@@ -126,7 +126,7 @@ final class SurplusMode: EVMWalletMode {
     }
 
     func sendBlock(for conversation: Conversation) -> String? {
-        guard settings.securityProfile.allowsTokenInference else { return settings.securityProfile.refusalMessage(for: "Surplus") }
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { return settings.effectiveSecurityProfile.refusalMessage(for: "Surplus") }
         let cfg = conversation.surplus ?? newChat
         if cfg.requireZDR, let c = providerCatalog, !c.zdrRoutingAvailable { return "Surplus Zero Data Retention is currently unavailable upstream (Cloak refuses to downgrade)." }
         if cfg.privacyLevel != .default, let c = providerCatalog, !c.minPrivacyAvailable { return "Surplus privacy level enforcement is currently unavailable upstream (Cloak refuses to downgrade)." }
@@ -275,7 +275,7 @@ final class SurplusMode: EVMWalletMode {
     }
 
     func send(_ turn: UUID, in conversation: Conversation, chat config: SurplusChat, identity: String, onPartial: @escaping @MainActor (String) -> Void = { _ in }) async throws(SurplusStop) -> SurplusAnswer {
-        guard settings.securityProfile.allowsTokenInference else { throw SurplusStop(.failed, sent: false, settings.securityProfile.refusalMessage(for: "Surplus")) }
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { throw SurplusStop(.failed, sent: false, settings.effectiveSecurityProfile.refusalMessage(for: "Surplus")) }
         let (auth, locked, allowance, resolvedAddress) = try await acquirePaymentAuth(pays: config.pays, missingWalletDetail: "Surplus Base USDC wallet not created")
         defer { if locked { walletSendInFlight = false } }
         presses += 1; let press = presses; stops[turn] = nil; partial[turn] = Partial(press: press, text: "")
@@ -331,7 +331,7 @@ final class SurplusMode: EVMWalletMode {
     }
 
     func completeForDoor(body: Data, identity: String) async throws(SurplusStop) -> Data {
-        guard settings.securityProfile.allowsTokenInference else { throw SurplusStop(.failed, sent: false, settings.securityProfile.refusalMessage(for: "Surplus")) }
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { throw SurplusStop(.failed, sent: false, settings.effectiveSecurityProfile.refusalMessage(for: "Surplus")) }
         let pays = settings.surplusPays
         let (auth, locked, allowance, resolvedAddress) = try await acquirePaymentAuth(pays: pays, resolveFromKeychain: true, missingWalletDetail: "Create and fund your Surplus Base USDC wallet in Settings → Cloud → Surplus first.")
         defer { if locked { walletSendInFlight = false } }

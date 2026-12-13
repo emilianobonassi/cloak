@@ -87,6 +87,7 @@ public final class RuntimePackManager {
     public let manifest: Manifest; public let layout: Layout
     public private(set) var states: [Manifest.RuntimePackID: PackState] = [:]
     @ObservationIgnored public var fundsTransportProvider: (@MainActor @Sendable (Manifest.RuntimePackID) async throws -> PackDownloadTransport)?
+    @ObservationIgnored public var transportProvider: (@MainActor @Sendable (Manifest.RuntimePackID) async throws -> PackDownloadTransport)?
     @ObservationIgnored private var inflight: [Manifest.RuntimePackID: (task: Task<Void, any Error>, prior: PackState)] = [:]
     @ObservationIgnored private var versions: [Manifest.RuntimePackID: UUID] = [:]
     @ObservationIgnored private let session: URLSession; @ObservationIgnored private let injectedSession: Bool
@@ -154,6 +155,11 @@ public final class RuntimePackManager {
     public func startDownload(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil) {
         if let pack = manifest.pack(id), !state(for: id).isReady, !state(for: id).isBusy { _ = launchInstallTask(pack, explicitTransport: transport) }
     }
+    public func isVerifiedOnDisk(_ id: Manifest.RuntimePackID) async -> Bool {
+        let pins = pinsForPack(id)
+        guard !pins.isEmpty else { return false }
+        return await Self.allPinsVerified(pins, layout: layout)
+    }
     public func ensureInstalled(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil) async throws(Failure) {
         let pins = pinsForPack(id), version = versions[id]
         let verified = !pins.isEmpty && states[id]?.isBusy != true ? await Self.allPinsVerified(pins, layout: layout) : false
@@ -174,6 +180,9 @@ public final class RuntimePackManager {
             active.task.cancel()
             states[id] = active.prior
         }
+    }
+    public func cancelAll() {
+        for id in Array(inflight.keys) { cancel(id) }
     }
     public func remove(_ id: Manifest.RuntimePackID) {
         cancel(id)
@@ -227,7 +236,8 @@ public final class RuntimePackManager {
                 let resolvedTransport: PackDownloadTransport?
                 if let explicitTransport { resolvedTransport = explicitTransport }
                 else if id.isFundsPack, let provider = self.fundsTransportProvider { resolvedTransport = try await provider(id) }
-                else if id == .zcash, !self.injectedSession { throw Failure(.partMissing, "Zcash runtime pack requires an active funds transport policy (Tor or explicit Direct opt-in); refusing clearnet download.") }
+                else if id.isFundsPack, !self.injectedSession { throw Failure(.partMissing, "\(id.rawValue) runtime pack requires an active funds transport policy (Tor or explicit Direct opt-in); refusing clearnet download.") }
+                else if let provider = self.transportProvider { resolvedTransport = try await provider(id) }
                 else { resolvedTransport = nil }
                 let dlSession: URLSession; let cleanup: @Sendable () -> Void
                 if let resolvedTransport { let built = try await Self.makeSessionAsync(for: resolvedTransport, protocolClasses: self.injectedSession ? self.session.configuration.protocolClasses : nil); dlSession = built.session; cleanup = built.cleanup } else { dlSession = self.session; cleanup = {} }
@@ -264,20 +274,150 @@ public final class RuntimePackManager {
     @concurrent private static func allPinsVerified(_ pins: [Manifest.Pin], layout: Layout) async -> Bool {
         for pin in pins { guard (try? await Checks.sha256(layout.url(pin))) == pin.sha256 else { return false } }; return true
     }
+    /// Streams runtime pack chunks directly to disk and SHA-256 without per-byte async overhead,
+    /// enforcing an exact `archiveSize` ceiling and refusing HTTPS→HTTP downgrade redirects.
+    private final class ArchiveStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private struct State {
+            var handle: FileHandle?
+            var hasher = SHA256()
+            var written: Int64 = 0
+            var lastReported: Int64 = 0
+            var continuation: CheckedContinuation<Void, any Error>?
+        }
+        private let pack: Manifest.RuntimePack
+        private let partURL: URL
+        private let initialExistingSize: Int64
+        private let onProgress: @Sendable (Int64, Int64) -> Void
+        private let state: OSAllocatedUnfairLock<State>
+        private var total: Int64 { Int64(pack.archiveSize) }
+
+        init(pack: Manifest.RuntimePack, partURL: URL, existingSize: Int64, onProgress: @escaping @Sendable (Int64, Int64) -> Void, continuation: CheckedContinuation<Void, any Error>) {
+            self.pack = pack; self.partURL = partURL; self.initialExistingSize = existingSize; self.onProgress = onProgress
+            self.state = OSAllocatedUnfairLock(initialState: State(continuation: continuation))
+        }
+
+        func finish(_ result: Result<Void, any Error>, deletePartial: Bool = false) {
+            let cont: CheckedContinuation<Void, any Error>? = state.withLock { s in
+                if let h = s.handle {
+                    if case .success = result { try? h.synchronize() }
+                    try? h.close()
+                    s.handle = nil
+                }
+                let c = s.continuation; s.continuation = nil; return c
+            }
+            if deletePartial { try? FileManager.default.removeItem(at: partURL) }
+            cont?.resume(with: result)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            if pack.archiveURL.scheme?.lowercased() == "https", request.url?.scheme?.lowercased() != "https" {
+                finish(.failure(Failure(.partMissing, "\(pack.id.rawValue): refused insecure HTTP redirect.")))
+                task.cancel(); completionHandler(nil); return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            var existingSize = initialExistingSize
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 200 {
+                    try? FileManager.default.removeItem(at: partURL); existingSize = 0
+                } else if http.statusCode != 206 {
+                    finish(.failure(Failure(.partMissing, "\(pack.id.rawValue): download server returned HTTP \(http.statusCode)")))
+                    completionHandler(.cancel); return
+                }
+            }
+            if response.expectedContentLength > 0, existingSize > total || response.expectedContentLength > total - existingSize {
+                let expected = existingSize <= total && response.expectedContentLength <= Int64.max - existingSize
+                    ? "\(existingSize + response.expectedContentLength)"
+                    : "overflow"
+                finish(.failure(Failure(.partChanged, "\(pack.id.rawValue): archive exceeds pinned size (\(expected) > \(total) bytes)")), deletePartial: true)
+                completionHandler(.cancel); return
+            }
+            do {
+                var hasher = SHA256()
+                if existingSize > 0 {
+                    let rh = try FileHandle(forReadingFrom: partURL); defer { try? rh.close() }
+                    while let chunk = try rh.read(upToCount: 4 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+                } else {
+                    FileManager.default.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                }
+                let wh = try FileHandle(forWritingTo: partURL); try wh.seekToEnd()
+                let initialHasher = hasher, initialSize = existingSize
+                let active = state.withLock { s -> Bool in
+                    guard s.continuation != nil else { try? wh.close(); return false }
+                    s.handle = wh; s.hasher = initialHasher; s.written = initialSize; s.lastReported = initialSize
+                    return true
+                }
+                if active { onProgress(initialSize, total); completionHandler(.allow) } else { completionHandler(.cancel) }
+            } catch {
+                finish(.failure(error)); completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !data.isEmpty else { return }
+            enum Step { case ok(Int64?), overflow(Int64), failed(any Error), inactive }
+            let step: Step = state.withLock { s in
+                guard s.continuation != nil, let wh = s.handle else { return .inactive }
+                let incoming = Int64(data.count)
+                if s.written > total || incoming > total - s.written {
+                    return .overflow(s.written.addingReportingOverflow(incoming).partialValue)
+                }
+                let nextWritten = s.written + incoming
+                do {
+                    s.hasher.update(data: data)
+                    try wh.write(contentsOf: data)
+                    s.written = nextWritten
+                    if nextWritten - s.lastReported >= 512 * 1024 || nextWritten == total {
+                        s.lastReported = nextWritten; return .ok(nextWritten)
+                    }
+                    return .ok(nil)
+                } catch { return .failed(error) }
+            }
+            switch step {
+            case .ok(let report): if let report { onProgress(report, total) }
+            case .overflow(let got):
+                dataTask.cancel()
+                finish(.failure(Failure(.partChanged, "\(pack.id.rawValue): archive exceeds pinned size (\(got) > \(total) bytes)")), deletePartial: true)
+            case .failed(let err):
+                dataTask.cancel(); finish(.failure(err))
+            case .inactive: break
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            if let error {
+                let mapped: any Error = (error as? URLError)?.code == .cancelled ? CancellationError() : error
+                finish(.failure(mapped)); return
+            }
+            let summary: (written: Int64, digest: String)? = state.withLock { s in
+                guard s.continuation != nil else { return nil }
+                if let h = s.handle { try? h.synchronize(); try? h.close(); s.handle = nil }
+                return (s.written, s.hasher.finalize().cloakHexString)
+            }
+            guard let summary else { return }
+            onProgress(summary.written, total)
+            guard summary.written == total, summary.digest == pack.archiveSHA256 else {
+                finish(.failure(Failure(.partChanged, "\(pack.id.rawValue): archive verification failed (expected \(pack.archiveSize) bytes / \(pack.archiveSHA256.prefix(12)), got \(summary.written) bytes / \(summary.digest.prefix(12)))")), deletePartial: true)
+                return
+            }
+            finish(.success(()))
+        }
+    }
+
     @concurrent private static func downloadAndVerifyArchive(pack: Manifest.RuntimePack, partURL: URL, session: URLSession, onProgress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
         let fm = FileManager.default, total = Int64(pack.archiveSize); try fm.createDirectory(at: partURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var existingSize = ((try? fm.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber)?.int64Value) ?? 0
         if existingSize > total { try? fm.removeItem(at: partURL); existingSize = 0 }
         if existingSize == total && existingSize > 0 { if (try? await Checks.sha256(partURL)) == pack.archiveSHA256 { onProgress(existingSize, total); return }; try? fm.removeItem(at: partURL); existingSize = 0 }
         var req = URLRequest(url: pack.archiveURL); if existingSize > 0 { req.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range") }
-        let delegate = ArchiveStreamDelegate(pack: pack, partURL: partURL, existingSize: existingSize, total: total, requireHTTPS: pack.archiveURL.scheme?.lowercased() == "https", onProgress: onProgress)
-        let streamSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
-        defer { streamSession.finishTasksAndInvalidate() }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
-                delegate.start(continuation: cont, task: streamSession.dataTask(with: req))
-            }
-        } onCancel: { delegate.cancel() }
+        let startSize = existingSize
+        try await session.cloakRunDataTask(
+            for: req,
+            makeDelegate: { ArchiveStreamDelegate(pack: pack, partURL: partURL, existingSize: startSize, onProgress: onProgress, continuation: $0) },
+            onCancelled: { $0.finish(.failure(CancellationError())) }
+        )
     }
     @concurrent private static func extract(pack: Manifest.RuntimePack, pins: [Manifest.Pin], archiveURL: URL, staging: URL) async throws -> Int64 {
         let fm = FileManager.default
@@ -322,68 +462,5 @@ public final class RuntimePackManager {
         let outData = out.fileHandleForReading.readDataToEndOfFile(); group.wait(); p.waitUntilExit(); let errData = errBox.withLock { $0 }
         guard p.terminationStatus == 0 else { throw Failure(.partChanged, "tar exited \(p.terminationStatus): \(String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))") }
         return String(decoding: outData, as: UTF8.self)
-    }
-}
-private final class ArchiveStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let pack: Manifest.RuntimePack, partURL: URL, existingSize: Int64, total: Int64, requireHTTPS: Bool, onProgress: @Sendable (Int64, Int64) -> Void
-    private let lock = NSLock()
-    private var cont: CheckedContinuation<Void, any Error>?, task: URLSessionDataTask?, handle: FileHandle?
-    private var hasher = SHA256(), written: Int64 = 0, lastReported: Int64 = 0, cancelled = false, streamError: (any Error)?
-    init(pack: Manifest.RuntimePack, partURL: URL, existingSize: Int64, total: Int64, requireHTTPS: Bool, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
-        self.pack = pack; self.partURL = partURL; self.existingSize = existingSize; self.total = total; self.requireHTTPS = requireHTTPS; self.onProgress = onProgress
-    }
-    func start(continuation: CheckedContinuation<Void, any Error>, task: URLSessionDataTask) {
-        if lock.withLock({ self.task = task; if cancelled { return true }; cont = continuation; return false }) { task.cancel(); continuation.resume(throwing: CancellationError()) } else { task.resume() }
-    }
-    func cancel() { let t = lock.withLock { () -> URLSessionDataTask? in cancelled = true; try? handle?.close(); handle = nil; return task }; t?.cancel(); finish(.failure(CancellationError())) }
-    private func finish(_ r: Result<Void, any Error>) { lock.withLock { () -> CheckedContinuation<Void, any Error>? in try? handle?.close(); handle = nil; defer { cont = nil }; return cont }?.resume(with: r) }
-    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest req: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard !requireHTTPS || req.url?.scheme?.lowercased() == "https" else {
-            let err = Failure(.partMissing, "\(pack.id.rawValue): refused insecure HTTP redirect.")
-            lock.withLock { streamError = err }; completionHandler(nil); finish(.failure(err)); return
-        }
-        completionHandler(req)
-    }
-    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let fm = FileManager.default; var resumeSize = existingSize
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode == 200 { try? fm.removeItem(at: partURL); resumeSize = 0 }
-            else if http.statusCode != 206 { let err = Failure(.partMissing, "\(pack.id.rawValue): download server returned HTTP \(http.statusCode)"); lock.withLock { streamError = err }; completionHandler(.cancel); finish(.failure(err)); return }
-        }
-        do {
-            var h = SHA256()
-            if resumeSize > 0 { let rh = try FileHandle(forReadingFrom: partURL); defer { try? rh.close() }; while let c = try rh.read(upToCount: 4 << 20), !c.isEmpty { h.update(data: c) } }
-            else { fm.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
-            let wh = try FileHandle(forWritingTo: partURL); try wh.seekToEnd()
-            if lock.withLock({ if cancelled { try? wh.close(); return true }; handle = wh; hasher = h; written = resumeSize; lastReported = resumeSize; return false }) { completionHandler(.cancel); return }
-            onProgress(resumeSize, total); completionHandler(.allow)
-        } catch { lock.withLock { streamError = error }; completionHandler(.cancel); finish(.failure(error)) }
-    }
-    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let step: (Int64?, (any Error)?, URLSessionDataTask?) = lock.withLock {
-            guard !cancelled, streamError == nil, let wh = handle else { return (nil, nil, nil) }
-            do {
-                hasher.update(data: data); try wh.write(contentsOf: data); written += Int64(data.count)
-                if written - lastReported >= 512 * 1024 || written == total { lastReported = written; return (written, nil, nil) }
-                return (nil, nil, nil)
-            } catch { streamError = error; return (nil, error, task) }
-        }
-        if let err = step.1 { finish(.failure(err)); step.2?.cancel(); return }; if let n = step.0 { onProgress(n, total) }
-    }
-    func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        if let err = lock.withLock({ streamError }) { finish(.failure(err)); return }
-        if let error { finish(.failure((error as NSError).code == NSURLErrorCancelled ? CancellationError() : error)); return }
-        do {
-            let (n, digest): (Int64, String) = try lock.withLock {
-                if let wh = handle { try wh.synchronize(); try wh.close(); handle = nil }
-                return (written, hasher.finalize().map { String(format: "%02x", $0) }.joined())
-            }
-            onProgress(n, total)
-            guard n == total, digest == pack.archiveSHA256 else {
-                try? FileManager.default.removeItem(at: partURL)
-                finish(.failure(Failure(.partChanged, "\(pack.id.rawValue): archive verification failed (expected \(pack.archiveSize) bytes / \(pack.archiveSHA256.prefix(12)), got \(n) bytes / \(digest.prefix(12)))"))); return
-            }
-            finish(.success(()))
-        } catch { finish(.failure(error)) }
     }
 }

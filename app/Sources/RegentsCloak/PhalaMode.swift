@@ -37,11 +37,11 @@ final class PhalaMode: NearKeyedMode {
     var uncensoredModels: [PhalaModel] { models.filter(\.isUncensored) }
 
     /// Follows the shared "Tor for cloud providers" choice; nil while Tor is meant but not running.
-    var route: NearRoute? { resolveRoute(allowed: settings.securityProfile.allowsTokenInference, useTor: settings.tokenTor) }
+    var route: NearRoute? { resolveRoute(allowed: settings.effectiveSecurityProfile.allowsTokenInference, useTor: settings.tokenTor) }
 
     var sendBlock: String? {
         if settings.offlineSessionEnforced { return "Phala is disabled while Offline Session is enabled." }
-        if !settings.securityProfile.allowsTokenInference { return settings.securityProfile.refusalMessage(for: "Phala") }
+        if !settings.effectiveSecurityProfile.allowsTokenInference { return settings.effectiveSecurityProfile.refusalMessage(for: "Phala") }
         if hasKey == nil { return "Checking Phala key…" }
         return hasKey == false ? "Add your Phala key to send." : nil
     }
@@ -100,7 +100,7 @@ final class PhalaMode: NearKeyedMode {
         guard !settings.offlineSessionEnforced else {
             throw NearStop(kind: .request, sent: false, text: "Phala is disabled while Offline Session is enabled.")
         }
-        guard settings.securityProfile.allowsTokenInference else { throw NearStop(kind: .request, sent: false, text: settings.securityProfile.refusalMessage(for: "Phala")) }
+        guard settings.effectiveSecurityProfile.allowsTokenInference else { throw NearStop(kind: .request, sent: false, text: settings.effectiveSecurityProfile.refusalMessage(for: "Phala")) }
         let gen = checkGeneration
         do throws(NearStop) {
             let answer = try await near.phalaAsk(route: route, proofAge: settings.proofFreshness, key: { try ProviderKeychain.phala.key() }, body: body)

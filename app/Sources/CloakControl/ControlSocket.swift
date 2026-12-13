@@ -179,24 +179,45 @@ public final class ControlServer: Sendable {
 }
 
 public enum ControlClient {
+    static let responseLimit = 16 << 20
+    static let ioTimeout = timeval(tv_sec: 60, tv_usec: 0)
+    static let longOperationTimeout = timeval(tv_sec: 240, tv_usec: 0)
+
+    static func receiveTimeout(for command: Command) -> timeval {
+        switch command {
+        case .start, .resume, .verify: longOperationTimeout
+        case .status, .pause, .stop, .doctor: ioTimeout
+        }
+    }
+
     public static func send(_ request: Request) throws(ControlError) -> Response {
         let conn = socket(AF_UNIX, SOCK_STREAM, 0)
         guard conn >= 0 else { throw .system("socket") }
         defer { close(conn) }
-        var one: Int32 = 1
+        var one: Int32 = 1, sendTimeout = ioTimeout, recvTimeout = receiveTimeout(for: request.command)
         setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
         guard withAddress(Places.socket.path, { connect(conn, $0, $1) }) == 0 else {
             if errno == ENOENT || errno == ECONNREFUSED { throw .notRunning }
             throw .system("cannot reach \(Places.socket.path)")
         }
         var line = (try? ControlCoding.encoder().encode(request)) ?? Data()
         line.append(0x0a)
-        guard writeAll(conn, line) else { throw .refused }
+        guard writeAll(conn, line) else {
+            if errno == EAGAIN || errno == EWOULDBLOCK { throw .failed("timed out waiting for Cloak") }
+            throw .refused
+        }
         var data = Data(), buffer = [UInt8](repeating: 0, count: 1 << 16)
         while true {
             let n = read(conn, &buffer, buffer.count)
-            if n < 0, errno == EINTR { continue }
-            guard n > 0 else { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { throw .failed("timed out waiting for Cloak") }
+                throw .system("read")
+            }
+            if n == 0 { break }
+            guard data.count + n <= responseLimit else { throw .failed("control response exceeded 16 MiB limit") }
             data.append(contentsOf: buffer[..<n])
         }
         guard !data.isEmpty else { throw .refused }

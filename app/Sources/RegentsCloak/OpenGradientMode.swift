@@ -45,7 +45,7 @@ final class OpenGradientMode: EVMWalletMode {
 
     var isPrivateConfigured: Bool { status?.authKind == "developerApiKey" || status?.authKind == "chatSession" }
     private var dataDirPath: String { Launch.layout.support.path }
-    private func profileRaw() -> String { AppSettings.standard.securityProfile.rawValue }
+    private func profileRaw() -> String { AppSettings.standard.effectiveSecurityProfile.rawValue }
     private func torProxyURL() -> String? { Launch.supervisor.torProxyURL(enabled: AppSettings.standard.tokenTor) }
 
     func willProvisionWallet() { errorMessage = nil }
@@ -98,7 +98,7 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     func openBrowserCliAuth() {
-        guard AppSettings.standard.securityProfile == .privateCloud else { errorMessage = AppSettings.standard.securityProfile.refusalMessage(for: "OpenGradient"); return }
+        guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { errorMessage = AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient"); return }
         errorMessage = nil; cliAuthPollTask?.cancel()
         struct Req: Encodable, Sendable { let dataDir, profile: String; let callbackPort: UInt16 }
         struct Res: Decodable, Sendable { let authUrl: String; let callbackPort: UInt16 }
@@ -163,7 +163,7 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     private func preflightPaidBase(termsMsg: String, guardMsg: String) -> SpendPolicy? {
-        guard AppSettings.standard.securityProfile == .privateCloud else { errorMessage = AppSettings.standard.securityProfile.refusalMessage(for: "OpenGradient"); return nil }
+        guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { errorMessage = AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient"); return nil }
         guard AppSettings.standard.walletTermsAccepted else { errorMessage = termsMsg; return nil }
         guard status?.paymentUncertainPending != true else { errorMessage = guardMsg; return nil }
         let policy = AppSettings.spendPolicy(in: .standard)
@@ -241,7 +241,7 @@ final class OpenGradientMode: EVMWalletMode {
             guard let pol = preflightPaidBase(termsMsg: "Accept Beta Wallet Terms before spending Base $OPG via x402.", guardMsg: "Clear the pending Base $OPG payment guard after checking your balance before sending another paid turn.") else { return }
             spendPolicy = pol
         } else {
-            guard AppSettings.standard.securityProfile == .privateCloud else { errorMessage = AppSettings.standard.securityProfile.refusalMessage(for: "OpenGradient"); return }
+            guard AppSettings.standard.effectiveSecurityProfile == .privateCloud else { errorMessage = AppSettings.standard.effectiveSecurityProfile.refusalMessage(for: "OpenGradient"); return }
             spendPolicy = AppSettings.spendPolicy(in: .standard)
         }
         let dir = dataDirPath, prof = profileRaw(), tor = torProxyURL(), viaTor = AppSettings.standard.tokenTor, addr = walletAddress, settlement = status?.settlementMode ?? "private"

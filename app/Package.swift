@@ -33,7 +33,8 @@ let package = Package(
                 .linkedFramework("SystemConfiguration"),
                 .linkedLibrary("iconv"),
             ]),
-        .target(name: "CloakControl", dependencies: ["CloakFFI"]),
+        .target(name: "CloakWidgetBridge"),
+        .target(name: "CloakControl", dependencies: ["CloakFFI", "CloakWidgetBridge"]),
         .target(
             name: "CloakSupervisor",
             dependencies: ["CloakFFI", "CloakControl", .product(name: "CloakHost", package: "host")]),
@@ -58,7 +59,7 @@ let package = Package(
             ]),
         .executableTarget(
             name: "CloakWidgets",
-            dependencies: ["CloakControl"]),
+            dependencies: ["CloakWidgetBridge"]),
         .executableTarget(
             name: "cloak",
             dependencies: [
@@ -70,7 +71,7 @@ let package = Package(
         .testTarget(
             name: "CloakTests",
             dependencies: [
-                "CloakFFI", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor", "CloakSupervisor",
+                "CloakFFI", "CloakWidgetBridge", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor", "CloakSupervisor",
                 .product(name: "CloakHost", package: "host"),
                 .product(name: "NewmeanPII", package: "pii"),
             ],

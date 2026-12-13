@@ -274,9 +274,9 @@ struct TaskmarketTourSheet: View {
     private var networkStep: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Network & Activation").font(.headline)
-            if store.settings.securityProfile != .privateCloud {
+            if store.settings.effectiveSecurityProfile != .privateCloud {
                 HStack(alignment: .top, spacing: 10) {
-                    Label("Taskmarket requires All modes in Settings → General (currently \(store.settings.securityProfile.title)).", systemImage: "exclamationmark.triangle.fill")
+                    Label("Taskmarket requires All modes in Settings → General (currently \(store.settings.effectiveSecurityProfile.title)).", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()

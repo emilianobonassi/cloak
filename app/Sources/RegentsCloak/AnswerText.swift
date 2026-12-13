@@ -155,7 +155,7 @@ struct FloatingCopyPill: View {
             resetTask = Task { try? await Task.sleep(for: .milliseconds(1500)); guard !Task.isCancelled else { return }; copied = false }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.caption2.weight(.semibold)).foregroundStyle(copied ? .green : .secondary).contentTransition(.symbolEffect(.replace))
+                Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.caption2.weight(.semibold)).foregroundStyle(copied ? .green : .secondary).contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 if copied { Text("Copied").font(.caption2.weight(.medium)).foregroundStyle(.green) }
             }.padding(.horizontal, 7).padding(.vertical, 4).background(.regularMaterial, in: Capsule()).overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)).contentShape(.capsule)
         }.buttonStyle(.plain).padding(6).opacity(hovering || copied ? 1 : idleOpacity).animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering).animation(reduceMotion ? nil : .snappy(duration: 0.18), value: copied).tip(copied ? copiedTip : label).accessibilityLabel(label).onDisappear { resetTask?.cancel() }
@@ -176,10 +176,12 @@ private struct CodeBlock: View {
 private struct TableBlock: View {
     let header: [AttributedString]; let rows: [[AttributedString]]
     var body: some View {
-        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-            GridRow { ForEach(header.indices, id: \.self) { cell(header[$0]).fontWeight(.semibold) } }
-            ForEach(rows.indices, id: \.self) { row in Divider(); GridRow { ForEach(rows[row].indices, id: \.self) { cell(rows[row][$0]) } } }
-        }.overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator)).accessibilityElement(children: .contain).accessibilityLabel("Table")
+        ScrollView(.horizontal) {
+            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow { ForEach(header.indices, id: \.self) { cell(header[$0]).fontWeight(.semibold) } }
+                ForEach(rows.indices, id: \.self) { row in Divider(); GridRow { ForEach(rows[row].indices, id: \.self) { cell(rows[row][$0]) } } }
+            }
+        }.scrollBounceBehavior(.basedOnSize, axes: .horizontal).overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator)).accessibilityElement(children: .contain).accessibilityLabel("Table")
     }
     private func cell(_ text: AttributedString) -> some View { Text(text).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 10).padding(.vertical, 6) }
 }

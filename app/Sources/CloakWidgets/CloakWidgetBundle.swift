@@ -1,6 +1,6 @@
 import AppKit
 import AppIntents
-import CloakControl
+import CloakWidgetBridge
 import SwiftUI
 import WidgetKit
 

@@ -15,13 +15,22 @@ enum BootFiles {
     /// The base root followed by the entries. The kernel skips zero bytes
     /// between archives, so the base is padded to the next 4-byte boundary.
     static func initrd(base: Data, entries: [Entry]) -> Data {
-        var out = base
-        out.append(Data(count: (4 - out.count % 4) % 4))
+        base + trailer(baseLength: base.count, entries: entries)
+    }
+
+    /// Only the alignment padding and CPIO trailer entries to append after `base`
+    /// of byte length `baseLength` (avoids loading the ~134–285 MiB base initrd into RAM).
+    static func trailer(baseLength: Int, entries: [Entry]) -> Data {
+        let initialPad = (4 - baseLength % 4) % 4
+        var body = Data()
         for (index, entry) in entries.enumerated() {
-            append(&out, name: entry.path, inode: UInt32(index + 1), mode: 0o100000 | entry.mode,
+            append(&body, name: entry.path, inode: UInt32(index + 1), mode: 0o100000 | entry.mode,
                    uid: entry.uid, gid: entry.gid, data: entry.data)
         }
-        append(&out, name: "TRAILER!!!", inode: 0, mode: 0, uid: 0, gid: 0, data: Data())
+        append(&body, name: "TRAILER!!!", inode: 0, mode: 0, uid: 0, gid: 0, data: Data())
+        guard initialPad > 0 else { return body }
+        var out = Data(count: initialPad)
+        out.append(body)
         return out
     }
 

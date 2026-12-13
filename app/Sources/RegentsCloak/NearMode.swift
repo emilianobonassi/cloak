@@ -116,7 +116,7 @@ final class NearMode: NearKeyedMode {
     var proof: NearProof? { proofsByModel[selectedModelID] }
     func proof(for modelID: String) -> NearProof? { proofsByModel[modelID] }
 
-    var route: NearRoute? { resolveRoute(allowed: settings.securityProfile.allowsNear, useTor: settings.nearTor) }
+    var route: NearRoute? { resolveRoute(allowed: settings.effectiveSecurityProfile.allowsNear, useTor: settings.nearTor) }
 
     func clearSensitiveState() { checkGeneration += 1; checks = 0; proofsByModel = [:]; checkStop = nil; checking = nil; keyVerification = .unchecked; cryptoSessions = []; modelsError = nil; hasLoadedLiveModels = false; models = NearModel.defaultCatalog }
     func noteKeyVerified() { if hasKey == true { keyVerification = .verified } }
@@ -139,7 +139,7 @@ final class NearMode: NearKeyedMode {
 
     var sendBlock: String? {
         if settings.offlineSessionEnforced { return "NEAR AI is disabled while Offline Session is enabled." }
-        if !settings.securityProfile.allowsNear { return settings.securityProfile.refusalMessage(for: "NEAR AI") }
+        if !settings.effectiveSecurityProfile.allowsNear { return settings.effectiveSecurityProfile.refusalMessage(for: "NEAR AI") }
         if hasKey == nil { return "Checking NEAR key…" }
         if hasKey == false { return "Add your NEAR key to send." }
         if keyVerification == .rejected { return "NEAR rejected your API key. Update it in Settings." }
@@ -168,7 +168,7 @@ final class NearMode: NearKeyedMode {
         guard !settings.offlineSessionEnforced else {
             throw NearStop(kind: .request, sent: false, text: "NEAR AI is disabled while Offline Session is enabled.")
         }
-        guard settings.securityProfile.allowsNear else { throw NearStop(kind: .request, sent: false, text: settings.securityProfile.refusalMessage(for: "NEAR AI")) }
+        guard settings.effectiveSecurityProfile.allowsNear else { throw NearStop(kind: .request, sent: false, text: settings.effectiveSecurityProfile.refusalMessage(for: "NEAR AI")) }
         let target = model ?? conversation.nearModel ?? selectedModelID, gen = checkGeneration
         do throws(NearStop) {
             let answer = try await near.ask(model: target, route: route, proofAge: settings.proofFreshness, key: { try NearKeychain.key() }, turn: turn, in: conversation, requireSignature: settings.nearRequireSignature)

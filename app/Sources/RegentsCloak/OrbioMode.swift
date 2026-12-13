@@ -70,7 +70,7 @@ final class OrbioMode {
     var isRevoked: Bool { status?.connection.state == "revoked" }
     var redirectURI: String { Bundle.main.bundleIdentifier?.lowercased().contains(".dev") == true ? "cloak-dev://oauth/orbio/callback" : "cloak://oauth/orbio/callback" }
     private var dataDirPath: String { Launch.layout.support.path }
-    private func profileRaw() -> String { AppSettings.standard.securityProfile.rawValue }
+    private func profileRaw() -> String { AppSettings.standard.effectiveSecurityProfile.rawValue }
     private func wantsTor() -> Bool { AppSettings.standard.orbioTor }
     private func torProxyURL() -> String? { Launch.supervisor.torProxyURL(enabled: AppSettings.standard.orbioTor) }
 

@@ -30,22 +30,22 @@ struct PrivateCloudPane: View {
     @State private var routingWarning: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var allowedProviders: [SettingsView.CloudProviderTab] { SettingsView.CloudProviderTab.allCases.filter { $0.isAllowed(in: settings.securityProfile) } }
+    private var allowedProviders: [SettingsView.CloudProviderTab] { SettingsView.CloudProviderTab.allCases.filter { $0.isAllowed(in: settings.effectiveSecurityProfile) } }
     private var activeProvider: SettingsView.CloudProviderTab { allowedProviders.contains(selectedProvider) ? selectedProvider : (allowedProviders.first ?? .zkapi) }
 
     var body: some View {
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running, traces = nearMode.traces
         Group {
-            if !settings.securityProfile.allowsAnyCloud || settings.offlineSessionEnforced {
+            if !settings.effectiveSecurityProfile.allowsAnyCloud {
                 PrivateCloudDisabledPane(profile: settings.securityProfile, offlineSession: settings.offlineSessionEnforced, showGeneral: showGeneral)
             } else {
                 ScrollViewReader { proxy in
                     Form {
-                        if settings.securityProfile == .anonCloud {
+                        if settings.effectiveSecurityProfile == .anonCloud {
                             Section {
                                 HStack(spacing: 8) {
                                     Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
-                                    Text("Only Anon Inference and Wallets are on under \(settings.securityProfile.title).").font(.caption).foregroundStyle(.secondary)
+                                    Text("Only Anon Inference and Wallets are on under \(settings.effectiveSecurityProfile.title).").font(.caption).foregroundStyle(.secondary)
                                     Spacer(); Button("Change…", action: showGeneral).controlSize(.small)
                                 }
                             }
@@ -94,7 +94,7 @@ struct PrivateCloudPane: View {
             showProviderAdvanced = false
             syncRoutingDrafts()
         }
-        .onChange(of: settings.securityProfile) { _, _ in if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
+        .onChange(of: settings.effectiveSecurityProfile) { _, _ in if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
         .task(id: "\(activeProvider.rawValue)-\(settings.walletTermsAccepted)-\(settings.offlineSessionEnforced)-\(running)-\(tokenReady)") { refreshActiveProvider() }
         .alert("Remove \(traces.exportedCount) exported \(traces.exportedCount == 1 ? "trace" : "traces")", isPresented: $confirmingDisableTraces) {
             Button("Remove Traces", role: .destructive) { traces.setEnabled(false, deleteFiles: true) }; Button("Cancel", role: .cancel) {}
@@ -232,7 +232,7 @@ struct PrivateCloudPane: View {
     }
 
     private func refreshActiveProvider() {
-        guard settings.securityProfile.allowsAnyCloud && !settings.offlineSessionEnforced else { return }
+        guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
         case .wallets, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes: break
@@ -280,7 +280,7 @@ struct PrivateCloudPane: View {
         }
         Section { PrivacyFactMatrixView(providerID: providerID, context: ctx) }
         Section {
-            CloudAPIKeyRow(ops: .forCompat(id: providerID, keychain: keychain, route: route, label: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference && !settings.offlineSessionEnforced, torBlocked: providerID == "prime_inference" && settings.primeTor && !running, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled))
+            CloudAPIKeyRow(ops: .forCompat(id: providerID, keychain: keychain, route: route, label: activeProvider.title, allowNetwork: settings.effectiveSecurityProfile.allowsTokenInference, torBlocked: providerID == "prime_inference" && settings.primeTor && !running, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled))
         } footer: { Text(providerID == "chutes" && settings.chutesE2EEEnabled ? "Attested ML-KEM-768 E2EE is required — chat sends fail closed with HTTP 501 until E2EE session negotiation is wired." : note) }
         compatRoutingSection(providerID: providerID)
     }

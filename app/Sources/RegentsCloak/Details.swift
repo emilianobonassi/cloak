@@ -8,6 +8,7 @@ import SwiftUI
 struct DetailsView: View {
     let supervisor: Supervisor; let download: ModelDownload; let near: NearMode
     let door: Door; let payer: Payer; let settings: AppSettings; var isVisible: Bool = true; let showTour: () -> Void
+    @Environment(\.cloakPaneActive) private var isPaneActive
     @State private var memory: Memory?
     @State private var verification: ReleaseVerification?
     @State private var recentCrash: DiagnosticReport.CrashInfo?
@@ -70,19 +71,19 @@ struct DetailsView: View {
             verification = await ReleaseVerification.inspectCurrentBundle()
             recentCrash = await Task.detached(priority: .utility) { DiagnosticReport.latestCrash() }.value
         }
-        .task(id: isVisible) {
-            guard isVisible else { return }
+        .task(id: isVisible && isPaneActive) {
+            guard isVisible && isPaneActive else { return }
             repeat {
                 let sample = await supervisor.readMemory()
                 guard !Task.isCancelled else { break }
                 memory = sample
-            } while (try? await Task.sleep(for: .seconds(3))) != nil
+            } while (try? await Task.sleep(for: .seconds(3), tolerance: .milliseconds(500))) != nil
         }
     }
 
     private var runtimePacksSection: some View {
         let stalePacks = supervisor.manifest.runtimePacks.filter { if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }; return false }
-        let offline = AppSettings.standard.securityProfile == .localOnly
+        let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
         return Section {
             if stalePacks.count > 1 {
                 let totalBytes = stalePacks.reduce(Int64(0)) { $0 + Int64($1.archiveSize) }
@@ -131,12 +132,12 @@ struct DetailsView: View {
                 .disabled(vmRunning)
                 .tip(vmRunning ? "Stop Cloak before removing the Linux sandbox runtime." : "Remove downloaded runtime pack from disk.")
         case .stalePin:
-            let offline = AppSettings.standard.securityProfile == .localOnly
+            let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
             Button("Update \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }
                 .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
                 .tip(offline ? "Switch Connections out of Local only to update runtime packs." : "Download verified update from GitHub.")
         case .notInstalled, .failed:
-            let offline = AppSettings.standard.securityProfile == .localOnly
+            let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
             Button("\(state == .notInstalled ? "Download" : "Retry") \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline)
                 .tip(offline ? "Switch Connections out of Local only to download runtime packs." : "Download verified runtime pack from GitHub.")
         case .downloading, .extracting:

@@ -212,9 +212,7 @@ private struct RegentsAccountLinkSheet: View {
                     guard canConnectOnline else { pending = nil; errorText = settings.offlineSessionEnforced ? "Paused while Offline Session is on." : "Paused under \(liveProfile.title)."; return }
                     remainingSeconds = Int(max(0, started.expiresAtUnix - Int64(Date().timeIntervalSince1970)))
                     do {
-                        switch try await client.pollDeviceLink(profile: liveProfile, pending: started, currentProfile: {
-                            UserDefaults.standard.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue) ? .localOnly : AppSettings.securityProfile(in: .standard)
-                        }) {
+                        switch try await client.pollDeviceLink(profile: liveProfile, pending: started, currentProfile: { AppSettings.effectiveSecurityProfile(in: .standard) }) {
                         case .pending: statusText = "Waiting for approval on Regents iOS or browser…"; continue
                         case .approved:
                             guard canConnectOnline else { pending = nil; return }

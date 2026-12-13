@@ -24,7 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.policyProvider = { (AppSettings.standard.securityProfile.rawValue, AppSettings.standard.offlineSessionEnforced) }
         if model.engine == .vmlx {
             item.onTransferStarted = {
-                if AppSettings.standard.securityProfile != .localOnly { Launch.supervisor.runtimePacks.startDownload(.vmlx) }
+                let effective = AppSettings.standard.effectiveSecurityProfile
+                if effective == .privateCloud || (effective == .anonCloud && Launch.supervisor.torSocket != nil) {
+                    Launch.supervisor.runtimePacks.startDownload(.vmlx)
+                }
             }
         }
         return item
@@ -157,8 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mode = AntseedMode(parts: .live(
             searchDirectories: LocalToolDetector.defaultSearchDirectories(),
             authorize: { reason in do { try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true); return true } catch { return false } },
-            allowsCloud: { !AppSettings.standard.offlineSessionEnforced && AppSettings.standard.securityProfile.allowsCloudIntegrations },
-            allowsServing: { !AppSettings.standard.offlineSessionEnforced && AppSettings.standard.securityProfile.allowsNetworkServing },
+            allowsCloud: { AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations },
+            allowsServing: { AppSettings.standard.effectiveSecurityProfile.allowsNetworkServing },
             requireTor: { AppSettings.standard.tokenTor },
             torSocket: { Launch.supervisor.torSocket },
             localModels: {
@@ -189,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return manifest.cloakMemory + (chosen?.memory ?? 0)
             },
             fetchPricing: {
-                guard await MainActor.run(body: { AppSettings.standard.securityProfile.allowsNetworkServing }) else { return nil }
+                guard await MainActor.run(body: { AppSettings.standard.effectiveSecurityProfile.allowsNetworkServing }) else { return nil }
                 return await Darkbloom.fetchPricing()
             },
             openURL: { NSWorkspace.shared.open($0) },
@@ -534,7 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard AppSettings.smartAutoFailover(in: .standard), primary.isCloud, !primary.requiresStrictPrivacyBoundary,
                           !(primary == .chutes && UserDefaults.standard.bool(forKey: AppSettings.Key.chutesE2EEEnabled.rawValue)) else { return [] }
                     let preset = UserDefaults.standard.string(forKey: AppSettings.Key.smartPrivatePreset.rawValue).flatMap { SmartPrivatePreset(rawValue: $0) } ?? .coding
-                    let plan = SmartPrivateRouter.plan(preset: preset, availability: .init(nearReady: true, veniceReady: true, surplusReady: true, boundlessReady: true, zkapiReady: true), profile: AppSettings.securityProfile(in: .standard), health: SmartRouterHealthTracker.shared.snapshot())
+                    let plan = SmartPrivateRouter.plan(preset: preset, availability: .init(nearReady: true, veniceReady: true, surplusReady: true, boundlessReady: true, zkapiReady: true), profile: AppSettings.effectiveSecurityProfile(in: .standard), health: SmartRouterHealthTracker.shared.snapshot())
                     return plan.orderedRails.compactMap { rail -> Door.MacRoute? in
                         let mapped: Door.MacRoute = switch rail { case .near: .near; case .venice: .venice; case .surplus: .surplus; case .boundless: .tempo; case .zkapi: .zkapi }
                         return mapped == primary ? nil : mapped
@@ -558,7 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         memoryEnabled: memoryOn, memory: memoryOn ? LocalMemoryStore().load(syncHermes: AppSettings.localSyncHermesMemory(in: d)) : .init(),
                         scopedProject: scoped, ragIndex: .shared,
                         taskmarketDataDir: tmDataDir,
-                        taskmarketSecurityProfile: AppSettings.securityProfile(in: d).rawValue,
+                        taskmarketSecurityProfile: AppSettings.effectiveSecurityProfile(in: d).rawValue,
                         offlineSessionEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue),
                         taskmarketTorSocketProvider: { [weak self] in self?.supervisor.torSocket },
                         onTaskmarketProposal: { [weak self] op in
@@ -777,6 +780,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .chutes: ("chutes", .chutes); default: nil
         }
         guard let spec else { throw LocalServerDiscovery.DiscoveryError.unreachable("Unsupported compat route \(route.rawValue)") }
+        let effectiveProfile = await MainActor.run { AppSettings.standard.effectiveSecurityProfile }
+        guard effectiveProfile.allowsTokenInference else {
+            throw CloakDoor.Failure(403, "profile_blocked", effectiveProfile.refusalMessage(for: route.providerName))
+        }
         struct CompatCfg: Sendable {
             let primeTeamId: String?; let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled: Bool
             let openrouterAllowedHosts, engyAllowedRegions: [String]; let torSocket: String?

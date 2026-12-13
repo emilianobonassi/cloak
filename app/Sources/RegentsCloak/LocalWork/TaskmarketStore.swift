@@ -112,7 +112,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if BreakUIStore.shared.isActive { return }
         #endif
-        let dir = dataDir, profile = settings.securityProfile.rawValue, port = UInt16(torPortText.trimmingCharacters(in: .whitespaces)), torUnix = supervisor.torSocket
+        let dir = dataDir, profile = settings.effectiveSecurityProfile.rawValue, port = UInt16(torPortText.trimmingCharacters(in: .whitespaces)), torUnix = supervisor.torSocket
         await runFFI(background: background) { struct P: Encodable { let dataDir, securityProfile: String; let torSocksPort: UInt16?; let torSocksUnixPath: String? }; return try CloakFFI.invoke("taskmarket.update_config", params: P(dataDir: dir, securityProfile: profile, torSocksPort: port, torSocksUnixPath: torUnix)) as TMSnapshot } onSuccess: { s in
             applySnapshot(s); await discoverExistingCloakBaseWallets(); await refreshMcpHarnesses()
             if s.networkGate.allowed {
