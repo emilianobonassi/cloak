@@ -145,6 +145,10 @@ public enum SparklePQVerifier {
     }
 
     public static func defaultFetch(_ url: URL) async throws -> Data {
+        try await defaultFetch(url, maxBytes: maxSidecarBytes)
+    }
+
+    public static func defaultFetch(_ url: URL, maxBytes: Int) async throws -> Data {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false
         cfg.timeoutIntervalForRequest = 15; cfg.timeoutIntervalForResource = 20
@@ -154,7 +158,7 @@ public enum SparklePQVerifier {
         guard let http = resp as? HTTPURLResponse else { throw VerificationError.httpFailure(url.lastPathComponent, 0) }
         if (300...399).contains(http.statusCode) { throw VerificationError.disallowedRedirect(http.value(forHTTPHeaderField: "Location") ?? "unknown") }
         guard http.statusCode == 200 else { throw VerificationError.httpFailure(url.lastPathComponent, http.statusCode) }
-        guard data.count <= maxSidecarBytes else { throw VerificationError.sidecarTooLarge(url.lastPathComponent, data.count) }
+        guard data.count <= maxBytes else { throw VerificationError.sidecarTooLarge(url.lastPathComponent, data.count) }
         return data
     }
 

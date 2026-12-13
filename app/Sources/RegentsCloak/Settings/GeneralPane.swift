@@ -330,6 +330,7 @@ private struct UpdatesSection: View {
 
     var body: some View {
         let disabledReason = updates.updatesAvailabilityReason, avail = updates.availability
+        let channel = AppSettings.standard.updateChannel
         Section {
             TimelineView(.periodic(from: .now, by: 15)) { ctx in
                 HStack(spacing: 12) {
@@ -339,7 +340,21 @@ private struct UpdatesSection: View {
                     }.accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(statusTitle(avail.status)).font(.callout.weight(.semibold))
-                        Text(statusSubtitle(avail.status, lastCheckedAt: avail.lastCheckedAt, now: ctx.date)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(SparkleAppcast.versionSummaryLine(
+                            installed: updates.currentVersion,
+                            isBetaChannel: channel == .beta,
+                            latestStable: avail.latestStableVersion,
+                            isCheckingStable: avail.isCheckingStableVersion,
+                            stableCheckFailed: avail.stableCheckFailed
+                        ))
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        if let subtitle = statusSubtitle(avail.status, lastCheckedAt: avail.lastCheckedAt, now: ctx.date) {
+                            Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     Spacer(minLength: 8)
                     switch avail.status {
@@ -383,9 +398,10 @@ private struct UpdatesSection: View {
                 })).disabled(disabledReason != nil).tip(disabledReason ?? "Automatically check for signed Cloak updates.")
             }
         }
+        .onAppear { updates.refreshLatestStableIfNeeded() }
         .onChange(of: profile) { _, _ in checks = updates.checksAutomatically }
         .onChange(of: AppSettings.standard.offlineSessionEnforced) { _, _ in checks = updates.checksAutomatically }
-        .onReturn { checks = updates.checksAutomatically }
+        .onReturn { checks = updates.checksAutomatically; updates.refreshLatestStableIfNeeded() }
     }
 
     @ViewBuilder private func statusBadge(_ status: UpdateAvailability.Status) -> some View {
@@ -403,19 +419,19 @@ private struct UpdatesSection: View {
         case .switching: "Switching to \(AppSettings.standard.updateChannel.title)…"
         case .checking: "Checking for updates…"; case .upToDate: "Cloak is up to date"; case .available(let v, _): "Cloak \(v) is available"
         case .paused(let p): "Updates paused under \(p)"; case .devBuild: "Updates disabled in Cloak Dev"
-        case .error: "Update check failed"; case .idle: "Cloak \(updates.currentVersion)"
+        case .error: "Update check failed"; case .idle: "Cloak Updates"
         }
     }
-    private func statusSubtitle(_ status: UpdateAvailability.Status, lastCheckedAt: Date?, now: Date) -> String {
+    private func statusSubtitle(_ status: UpdateAvailability.Status, lastCheckedAt: Date?, now: Date) -> String? {
         switch status {
         case .switching: return "Waiting for the previous update to finish before checking again."
-        case .checking: return "Cloak \(updates.currentVersion)"
-        case .available(_, let channel): return "Installed: Cloak \(updates.currentVersion) · \(channel.title) updates"
+        case .checking: return nil
+        case .available(_, let channel): return "\(channel.title) update ready"
         case .paused(let p): return p == "Offline session" ? "End Strict Offline Session to check over HTTPS." : "Switch Connections to All modes to check over HTTPS."
-        case .devBuild: return "Cloak \(updates.currentVersion) · Release Cloak.app updates independently."
+        case .devBuild: return "Release Cloak.app updates independently."
         case .error(let msg): return msg
         case .upToDate, .idle:
-            guard let lastCheckedAt else { return "Cloak \(updates.currentVersion)" }
+            guard let lastCheckedAt else { return nil }
             let elapsed = max(0, Int(now.timeIntervalSince(lastCheckedAt)))
             if elapsed < 10 { return "Last checked now" }
             if elapsed < 60 { return "Last checked \(elapsed) seconds ago" }

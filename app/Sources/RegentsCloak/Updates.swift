@@ -19,6 +19,9 @@ final class UpdateAvailability {
     var availableVersion: String?
     var status: Status = .idle
     var lastCheckedAt: Date?
+    var latestStableVersion: String?
+    var isCheckingStableVersion = false
+    var stableCheckFailed = false
 }
 
 /// Sparkle updates: clearnet-only maintenance traffic, EdDSA + optional ML-DSA-65,
@@ -35,6 +38,7 @@ final class Updates: NSObject {
     private let updatesEnabled = !Places.isDev && Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
     private static let savedAutoCheckKey = "cloak.updates.userChecksAutomatically"
     private static let lastCheckedAtKey = "cloak.updates.lastCheckedAt"
+    private static let latestStableVersionKey = "cloak.updates.latestStableVersion"
     private static let silentCheckInterval: TimeInterval = 1_800
     private var updaterStarted = false
     private var channel = AppSettings.standard.updateChannel
@@ -42,6 +46,9 @@ final class Updates: NSObject {
     private var interactiveInstall = false
     private var lastSilentCheck: Date?
     private var deferredCheckTask: Task<Void, Never>?
+    private var stableFeedTask: Task<Void, Never>?
+    private var stableFetchToken = UUID()
+    private var lastStableFetch: Date?
     private var profileObserver: NSObjectProtocol?
 
     private nonisolated static func pinnedPQPublicKey() -> String? {
@@ -64,6 +71,7 @@ final class Updates: NSObject {
     override init() {
         super.init()
         availability.lastCheckedAt = UserDefaults.standard.object(forKey: Self.lastCheckedAtKey) as? Date
+        availability.latestStableVersion = UserDefaults.standard.string(forKey: Self.latestStableVersionKey)
         guard updatesEnabled else { availability.status = .devBuild; return }
         updater.userAgentString = "curl/8.7.1"
         applySecurityProfile()
@@ -84,9 +92,61 @@ final class Updates: NSObject {
         UserDefaults.standard.set(now, forKey: Self.lastCheckedAtKey)
     }
 
+    private func recordLatestStable(_ version: String) {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        availability.latestStableVersion = trimmed
+        availability.stableCheckFailed = false
+        UserDefaults.standard.set(trimmed, forKey: Self.latestStableVersionKey)
+    }
+
+    private func cancelStableFetch() {
+        stableFetchToken = UUID()
+        stableFeedTask?.cancel()
+        stableFeedTask = nil
+        availability.isCheckingStableVersion = false
+    }
+
+    func refreshLatestStableIfNeeded(force: Bool = false) {
+        guard channel == .beta, updatesEnabled, profileAllowsClearnetUpdates else {
+            cancelStableFetch()
+            return
+        }
+        guard force || checksAutomatically else { return }
+        guard let rawURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
+              let feedURL = URL(string: rawURL)
+        else { return }
+        if !force, availability.latestStableVersion != nil,
+           let last = lastStableFetch, Date().timeIntervalSince(last) < Self.silentCheckInterval { return }
+        guard stableFeedTask == nil else { return }
+        stableFetchToken = UUID()
+        let token = stableFetchToken
+        availability.isCheckingStableVersion = true
+        availability.stableCheckFailed = false
+        lastStableFetch = Date()
+        stableFeedTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.stableFetchToken == token {
+                    self.availability.isCheckingStableVersion = false
+                    self.stableFeedTask = nil
+                }
+            }
+            do {
+                let stable = try await SparkleAppcast.fetchLatestStableVersion(from: feedURL)
+                guard let self, self.stableFetchToken == token, !Task.isCancelled, self.profileAllowsClearnetUpdates else { return }
+                if let stable { self.recordLatestStable(stable.displayString) }
+                else { self.availability.stableCheckFailed = true }
+            } catch {
+                guard let self, self.stableFetchToken == token, !Task.isCancelled else { return }
+                self.availability.stableCheckFailed = true
+                self.logger.debug("stable feed check failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
     private func applySecurityProfile() {
         deferredCheckTask?.cancel(); deferredCheckTask = nil
-        guard updatesEnabled else { availability.availableVersion = nil; availability.status = .devBuild; return }
+        guard updatesEnabled else { cancelStableFetch(); availability.availableVersion = nil; availability.status = .devBuild; return }
         if profileAllowsClearnetUpdates {
             if case .paused = availability.status { availability.status = .idle }
             if UserDefaults.standard.object(forKey: Self.savedAutoCheckKey) != nil {
@@ -101,6 +161,7 @@ final class Updates: NSObject {
                 }
             }
         } else {
+            cancelStableFetch(); lastStableFetch = nil
             let title = pausedPolicyTitle
             availability.availableVersion = nil; availability.status = .paused(title); lastSilentCheck = nil
             interactiveInstall = false
@@ -131,6 +192,12 @@ final class Updates: NSObject {
         UserDefaults.standard.removeObject(forKey: "SUSkippedVersion")
         lastSilentCheck = nil
         pendingChannelCheck = nil
+        if selection == .beta {
+            lastStableFetch = nil
+            if checkNow || checksAutomatically { refreshLatestStableIfNeeded(force: checkNow) }
+        } else {
+            cancelStableFetch()
+        }
         if updaterStarted && updater.sessionInProgress {
             // Scheduling and permission prompts also occupy Sparkle without finishing an update check.
             if profileAllowsClearnetUpdates && checkNow { availability.status = .switching }
@@ -172,6 +239,7 @@ final class Updates: NSObject {
             return
         }
         guard force || checksAutomatically else { return }
+        refreshLatestStableIfNeeded(force: force)
         if !force, let last = lastSilentCheck, Date().timeIntervalSince(last) < Self.silentCheckInterval { return }
         startUpdaterIfNeeded()
         guard updaterStarted else { availability.status = .error("Update engine could not start."); return }
@@ -240,6 +308,7 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
         }
         recordCheckedNow()
         let version = "\(item.displayVersionString) (\(item.versionString))"
+        if channel == .stable { recordLatestStable(version) }
         availability.availableVersion = version
         availability.status = .available(version, channel)
     }
@@ -274,6 +343,9 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
             recordCheckedNow()
             availability.availableVersion = nil
             let reason = (nsError.userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber)?.intValue
+            if channel == .stable && reason == Int(SPUNoUpdateFoundReason.onLatestVersion.rawValue) {
+                recordLatestStable(currentVersion)
+            }
             let current = reason == Int(SPUNoUpdateFoundReason.onLatestVersion.rawValue)
                 || reason == Int(SPUNoUpdateFoundReason.onNewerThanLatestVersion.rawValue) || reason == nil
             availability.status = current ? .upToDate : .error(nsError.localizedDescription)
