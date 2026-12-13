@@ -341,13 +341,18 @@ extension AppDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self, supervisor] _ in
             MainActor.assumeIsolated {
-                self?.madeChat?.voice.stopAll(); _ = supervisor.send(.sleep)
-                PrivateFundsLifecycle.shared.deactivateAll(reason: .systemSleep) { self?.mainSelection.privateRail = .defaultRail }
+                self?.madeChat?.voice.stopAll()
+                _ = supervisor.send(.sleep)
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .systemSleep) {
+                    self?.mainSelection.privateRail = .defaultRail
+                }
             }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                PrivateFundsLifecycle.shared.deactivateAll(reason: .screenSleep) { self?.mainSelection.privateRail = .defaultRail }
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .screenSleep) {
+                    self?.mainSelection.privateRail = .defaultRail
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: NSWindow.willMiniaturizeNotification, object: nil, queue: .main) { notification in

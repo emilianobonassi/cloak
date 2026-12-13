@@ -514,56 +514,159 @@ final class BreakUIStore {
     #if CLOAK_DEV_PRIVATE_FUNDS
     var tacitFixture: TacitBreakUIFixture? {
         switch mode {
-        case .off: return nil
+        case .off:
+            return nil
         case .empty:
             return TacitBreakUIFixture(
-                archiveState: .verified(StarfishArchiveReportDTO(example: true, chainId: 31337, blockCount: 0, moves: [])),
+                archiveState: .verified(
+                    StarfishArchiveReportDTO(example: true, chainId: 31337, blockCount: 0, moves: [])
+                ),
                 proverState: .unchecked,
-                preFlight: TacitCeremonyPreFlight(freeBytes: 0, cpuCores: 1, qosPauseReason: "Paused on battery. Plug in to keep earning.", transportOptIn: false),
-                registry: nil, payDraft: nil, payError: nil
+                preFlight: TacitCeremonyPreFlight(
+                    freeBytes: 0,
+                    cpuCores: 1,
+                    qosPauseReason: "Paused on battery. Plug in to keep earning.",
+                    transportOptIn: false
+                ),
+                registry: nil,
+                payDraft: nil,
+                payError: nil
             )
         case .one:
-            let move = StarfishMoveDTO(block: 1, position: 0, bookmark: "STARFISH V2 | 1 | 1 | 0 | 0x22..22 | 0xaa | 0xbb", destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83", item: "0x" + String(repeating: "bb", count: 32), totals: ["ETH": "1000000000"])
-            let reg = TacitRegistrySnapshotDTO(quantumStatusNotice: TacitPreviewSession.fallbackQuantumNotice, ceremonyTransportDisclosure: "Streams ~20 GB over raw HTTP 136.36.139.116:18518.", contracts: [TacitContractEntryDTO(label: "TacitBlocksV2", address: "0x0000000000000c9e1d42cbd694a1dd3715e22d83", category: "STARFISH V2", note: "Single pool contract.")])
+            let move = StarfishMoveDTO(
+                block: 1,
+                position: 0,
+                bookmark: "STARFISH V2 | 1 | 1 | 0 | 0x22..22 | 0xaa | 0xbb",
+                destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+                item: "0x" + String(repeating: "bb", count: 32),
+                totals: ["ETH": "1000000000"]
+            )
+            let reg = TacitRegistrySnapshotDTO(
+                quantumStatusNotice: TacitPreviewSession.fallbackQuantumNotice,
+                ceremonyTransportDisclosure: "Streams ~20 GB over raw HTTP 136.36.139.116:18518.",
+                contracts: [
+                    TacitContractEntryDTO(
+                        label: "TacitBlocksV2",
+                        address: "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+                        category: "STARFISH V2",
+                        note: "Single pool contract."
+                    )
+                ]
+            )
             return TacitBreakUIFixture(
-                archiveState: .verified(StarfishArchiveReportDTO(example: false, chainId: 1, blockCount: 1, moves: [move])),
+                archiveState: .verified(
+                    StarfishArchiveReportDTO(example: false, chainId: 1, blockCount: 1, moves: [move])
+                ),
                 proverState: .healthy("Running on 127.0.0.1:47815 (ok)"),
-                preFlight: TacitCeremonyPreFlight(freeBytes: 25_000_000_000, cpuCores: 1, qosPauseReason: nil, transportOptIn: true),
-                registry: reg, payDraft: try? TacitPayDraft.build(asset: .eth, amountText: "1", memo: "J"), payError: nil
+                preFlight: TacitCeremonyPreFlight(
+                    freeBytes: 25_000_000_000,
+                    cpuCores: 1,
+                    qosPauseReason: nil,
+                    transportOptIn: true
+                ),
+                registry: reg,
+                payDraft: try? TacitPayDraft.build(asset: .eth, amountText: "1", memo: "J"),
+                payError: nil
             )
         case .demo:
-            let moves = [StarfishMoveDTO(block: 96, position: 0, bookmark: "STARFISH V2 | 1 | 96 | 0 | 0x22..22 | 0xaa | 0xbb", destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83", item: "0x" + String(repeating: "ab", count: 32), totals: ["ETH": "500000000", "TAC": "2500000000"])]
+            let moves = [
+                StarfishMoveDTO(
+                    block: 96,
+                    position: 0,
+                    bookmark: "STARFISH V2 | 1 | 96 | 0 | 0x22..22 | 0xaa | 0xbb",
+                    destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+                    item: "0x" + String(repeating: "ab", count: 32),
+                    totals: ["ETH": "500000000", "TAC": "2500000000"]
+                )
+            ]
             return TacitBreakUIFixture(
-                archiveState: .verified(StarfishArchiveReportDTO(example: false, chainId: 1, blockCount: 96, moves: moves)),
+                archiveState: .verified(
+                    StarfishArchiveReportDTO(example: false, chainId: 1, blockCount: 96, moves: moves)
+                ),
                 proverState: .healthy("Running on 127.0.0.1:47815 (tacit-prover v0.7.1)"),
-                preFlight: TacitCeremonyPreFlight(freeBytes: 128_000_000_000, cpuCores: 14, qosPauseReason: nil, transportOptIn: false),
-                registry: TacitPreviewSession.shared.registry, payDraft: try? TacitPayDraft.build(asset: .eth, amountText: "0.25", memo: "Coffee check"), payError: nil
+                preFlight: TacitCeremonyPreFlight(
+                    freeBytes: 128_000_000_000,
+                    cpuCores: 14,
+                    qosPauseReason: nil,
+                    transportOptIn: false
+                ),
+                registry: TacitPreviewSession.shared.registry,
+                payDraft: try? TacitPayDraft.build(
+                    asset: .eth,
+                    amountText: "0.25",
+                    memo: "Coffee check"
+                ),
+                payError: nil
             )
         case .worst, .huge:
             let count = mode == .huge ? 1000 : 25
             let moves = (0..<count).map { i in
                 StarfishMoveDTO(
-                    block: 1284 + i, position: i,
-                    bookmark: "STARFISH V2 | 1 | \(1284 + i) | \(i) | 0x" + String(repeating: "cd", count: 32),
+                    block: 1284 + i,
+                    position: i,
+                    bookmark: "STARFISH V2 | 1 | \(1284 + i) | \(i) | 0x"
+                        + String(repeating: "cd", count: 32),
                     destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
                     item: "0x" + String(format: "%064x", i + 1),
-                    totals: ["ETH": "123456789012345678901234567", "TAC": "999999999999999999999999999", "DAI": "25000000000000000000000", "wstETH": "10000000000000000000"]
+                    totals: [
+                        "ETH": "123456789012345678901234567",
+                        "TAC": "999999999999999999999999999",
+                        "DAI": "25000000000000000000000",
+                        "wstETH": "10000000000000000000",
+                    ]
                 )
             }
             let reg = TacitRegistrySnapshotDTO(
                 quantumStatusNotice: TacitPreviewSession.fallbackQuantumNotice,
-                ceremonyTransportDisclosure: "Benachrichtigungseinstellungen · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · <script>alert(1)</script>",
+                ceremonyTransportDisclosure:
+                    "Benachrichtigungseinstellungen · "
+                    + "bartholomew.fitzgerald@northwind-industries-holdings.example.com · "
+                    + "نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · <script>alert(1)</script>",
                 contracts: [
-                    TacitContractEntryDTO(label: "Aleksandra Wiśniewska-Kowalczyk — Senior Product Design Engineer, Platform Infrastructure (Benachrichtigungseinstellungen)", address: "0x0000000000000c9e1d42cbd694a1dd3715e22d83", category: "Invitation expired 12 days ago", note: "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved"),
-                    TacitContractEntryDTO(label: "J", address: "0x0000000000002128fD14004c9f5EA831e93f2022", category: "PQ", note: "<script>alert(1)</script> &amp; **bold**"),
+                    TacitContractEntryDTO(
+                        label:
+                            "Aleksandra Wiśniewska-Kowalczyk — Senior Product Design Engineer, "
+                            + "Platform Infrastructure (Benachrichtigungseinstellungen)",
+                        address: "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+                        category: "Invitation expired 12 days ago",
+                        note:
+                            "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya · "
+                            + "https://example.com/workspaces/acme/projects/q3-launch/docs/"
+                            + "9f8e7d6c5b4a?tab=comments&filter=unresolved"
+                    ),
+                    TacitContractEntryDTO(
+                        label: "J",
+                        address: "0x0000000000002128fD14004c9f5EA831e93f2022",
+                        category: "PQ",
+                        note: "<script>alert(1)</script> &amp; **bold**"
+                    ),
                 ]
             )
             return TacitBreakUIFixture(
-                archiveState: .verified(StarfishArchiveReportDTO(example: false, chainId: 1, blockCount: 1284, moves: moves)),
-                proverState: .unavailable("HTTP 503 from https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments · bartholomew.fitzgerald@northwind-industries-holdings.example.com"),
-                preFlight: TacitCeremonyPreFlight(freeBytes: 8_000_000_000, cpuCores: 192, qosPauseReason: "Paused while this Mac is hot (Benachrichtigungseinstellungen). Resumes when it cools.", transportOptIn: true),
+                archiveState: .verified(
+                    StarfishArchiveReportDTO(example: false, chainId: 1, blockCount: 1284, moves: moves)
+                ),
+                proverState: .unavailable(
+                    "HTTP 503 from https://example.com/workspaces/acme/projects/q3-launch/"
+                        + "docs/9f8e7d6c5b4a?tab=comments · "
+                        + "bartholomew.fitzgerald@northwind-industries-holdings.example.com"
+                ),
+                preFlight: TacitCeremonyPreFlight(
+                    freeBytes: 8_000_000_000,
+                    cpuCores: 192,
+                    qosPauseReason:
+                        "Paused while this Mac is hot (Benachrichtigungseinstellungen). "
+                        + "Resumes when it cools.",
+                    transportOptIn: true
+                ),
                 registry: reg,
-                payDraft: try? TacitPayDraft.build(asset: .tac, amountText: "12345678.9", memo: "bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya"),
+                payDraft: try? TacitPayDraft.build(
+                    asset: .tac,
+                    amountText: "12345678.9",
+                    memo:
+                        "bartholomew.fitzgerald@northwind-industries-holdings.example.com · "
+                        + "نور الهدى عبد الرحمن · 👩🏽‍💻 Priya"
+                ),
                 payError: nil
             )
         }

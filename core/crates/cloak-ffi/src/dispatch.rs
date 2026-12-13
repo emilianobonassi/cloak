@@ -1866,13 +1866,18 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
         "starfish.registry" => val(starfish::registry_snapshot()),
         "starfish.verify_archive" => {
             let p = ffi_params!(params; raw_json: String);
-            val(starfish::verify_archive(&p.raw_json).map_err(FfiError::invalid)?)
+            let report = starfish::verify_archive(&p.raw_json).map_err(FfiError::invalid)?;
+            val(report)
         }
         "starfish.review_checklist" => {
             let p = ffi_params!(params; path: String);
-            let (title, content) = starfish::review_checklist(&p.path).map_err(FfiError::invalid)?;
+            let (title, content) =
+                starfish::review_checklist(&p.path).map_err(FfiError::invalid)?;
             Ok(json!({ "title": title, "content": content }))
         }
-        _ => Err(FfiError::new("unknown_op", format!("unsupported starfish op: {op}"))),
+        _ => Err(FfiError::new(
+            "unknown_op",
+            format!("unsupported starfish op: {op}"),
+        )),
     }
 }

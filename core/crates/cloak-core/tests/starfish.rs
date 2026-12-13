@@ -1,7 +1,7 @@
 #![cfg(feature = "dev-private-funds")]
 
 use cloak_core::starfish::{
-    STARFISH_EXAMPLE_LANDER, registry_snapshot, review_checklist, verify_archive,
+    registry_snapshot, review_checklist, verify_archive, STARFISH_EXAMPLE_LANDER,
 };
 use sha2::{Digest, Sha256};
 
@@ -53,7 +53,10 @@ fn verify_archive_accepts_consistent_example_and_rejects_duplicates_and_bidi() {
     let report = verify_archive(&format!("  {}\n", make_json(&migrations))).expect("valid archive");
     assert!(report.example);
     assert_eq!(report.moves.len(), 1);
-    assert_eq!(report.moves[0].totals.get("ETH").map(String::as_str), Some("500"));
+    assert_eq!(
+        report.moves[0].totals.get("ETH").map(String::as_str),
+        Some("500")
+    );
 
     let dup_migrations = format!("0x{dest}{item}{dest}{item}");
     assert!(verify_archive(&make_json(&dup_migrations)).is_err());

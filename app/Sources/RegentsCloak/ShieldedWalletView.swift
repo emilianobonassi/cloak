@@ -14,24 +14,36 @@ struct ShieldedWalletView: View {
                     ShieldedAnonFundsTermsGateView(embeddedInForm: embeddedInSettings, onAccept: {
                         anonFundsTermsAccepted.wrappedValue = true
                         onAcceptAnonFundsTerms?()
-                        PrivateFundsLifecycle.shared.handleSphereChange(sphere: .privateFunds, activeRail: rail, termsAccepted: true)
+                        PrivateFundsLifecycle.shared.handleSphereChange(
+                            sphere: .privateFunds,
+                            activeRail: rail,
+                            termsAccepted: true
+                        )
                     })
                 }
             } else {
                 VStack(spacing: 0) {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
-                            Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }
-                                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 420).layoutPriority(1)
+                            railPicker
+                                .frame(maxWidth: 420)
+                                .layoutPriority(1)
                             Spacer()
-                            RegentsAgentsButton(); NetworkTrafficSigil()
+                            RegentsAgentsButton()
+                            NetworkTrafficSigil()
                         }
                         VStack(alignment: .leading, spacing: 8) {
-                            Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }
-                                .pickerStyle(.segmented).labelsHidden()
-                            HStack { RegentsAgentsButton(); Spacer(); NetworkTrafficSigil() }
+                            railPicker
+                            HStack {
+                                RegentsAgentsButton()
+                                Spacer()
+                                NetworkTrafficSigil()
+                            }
                         }
-                    }.padding(.horizontal, 16).padding(.vertical, 8).background(.bar)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.bar)
                     Divider()
                     switch rail {
                     case .zcash:
@@ -47,10 +59,23 @@ struct ShieldedWalletView: View {
                     }
                 }
                 .onChange(of: rail) { _, next in
-                    PrivateFundsLifecycle.shared.handleRailPickerChange(to: next, termsAccepted: anonFundsTermsAccepted.wrappedValue)
+                    PrivateFundsLifecycle.shared.handleRailPickerChange(
+                        to: next,
+                        termsAccepted: anonFundsTermsAccepted.wrappedValue
+                    )
                 }
             }
         }
+    }
+
+    private var railPicker: some View {
+        Picker("Private Funds Wallet Rail", selection: $rail) {
+            ForEach(PrivateFundsRail.allCases) { item in
+                Text(item.rawValue).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 }
 
@@ -58,27 +83,60 @@ struct ShieldedWalletView: View {
 private struct PrivateFundsOverviewView: View {
     let onSelect: (PrivateFundsRail) -> Void
     private static let rails: [(PrivateFundsRail, String, String)] = [
-        (.evm, "lock.shield.fill", "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon)"),
-        (.zcash, "shield.lefthalf.filled", "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault"),
-        (.tacit, "sparkles.rectangle.stack", "Dev Preview · Tacit V2 STARFISH, Swarm Prover, Ceremony & ERC-8810 PQ"),
+        (
+            .evm,
+            "lock.shield.fill",
+            "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon)"
+        ),
+        (
+            .zcash,
+            "shield.lefthalf.filled",
+            "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault"
+        ),
+        (
+            .tacit,
+            "sparkles.rectangle.stack",
+            "Dev Preview · Tacit V2 STARFISH, Swarm Prover, Ceremony & ERC-8810 PQ"
+        ),
     ]
+
     var body: some View {
         Form {
             Section("Private Funds Rails") {
                 ForEach(Self.rails, id: \.0) { target, symbol, subtitle in
-                    Button { onSelect(target) } label: {
+                    Button {
+                        onSelect(target)
+                    } label: {
                         HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: symbol).font(.title3).foregroundStyle(.tint).frame(width: 24)
+                            Image(systemName: symbol)
+                                .font(.title3)
+                                .foregroundStyle(.tint)
+                                .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(target.rawValue).font(.headline).fixedSize(horizontal: false, vertical: true)
-                                Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).flipsForRightToLeftLayoutDirection(true).padding(.top, 3)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                                Text(target.rawValue)
+                                    .font(.headline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .flipsForRightToLeftLayoutDirection(true)
+                                .padding(.top, 3)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-        }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.top, 8, for: .scrollContent)
     }
 }
 #endif

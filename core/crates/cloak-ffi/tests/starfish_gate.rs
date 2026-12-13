@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn invoke(op: &str, params: Value) -> Value {
     let req = CString::new(json!({ "op": op, "params": params }).to_string()).unwrap();
@@ -16,7 +16,10 @@ fn starfish_dispatch_matches_dev_private_funds_feature() {
     let reg = invoke("starfish.registry", json!({}));
     if cfg!(feature = "dev-private-funds") {
         assert_eq!(reg["ok"], true, "{reg}");
-        assert!(reg["result"]["quantumStatusNotice"].as_str().unwrap().contains("ML-KEM-768"));
+        assert!(reg["result"]["quantumStatusNotice"]
+            .as_str()
+            .unwrap()
+            .contains("ML-KEM-768"));
         let chk = invoke("starfish.review_checklist", json!({ "path": "STARFISH" }));
         assert_eq!(chk["ok"], true, "{chk}");
     } else {

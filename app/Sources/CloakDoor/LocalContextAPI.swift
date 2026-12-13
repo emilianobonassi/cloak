@@ -198,7 +198,13 @@ enum LocalContextAPI {
         case .allowed(let grant):
             let targetFolderPath: String?
             if let gf = grant.allowedOutputFolder {
-                if privateInboxOnly { return .failure(APIError(status: 403, code: "folder_not_approved", message: "This tool may only write drafts to Private Inbox, not folder-scoped grants.")) }
+                if privateInboxOnly {
+                    return .failure(APIError(
+                        status: 403,
+                        code: "folder_not_approved",
+                        message: "This tool may only write drafts to Private Inbox, not folder-scoped grants."
+                    ))
+                }
                 if let resolved, resolved != gf { return .failure(APIError(status: 403, code: "folder_not_approved", message: "This grant only allows writing drafts to \(URL(filePath: gf).lastPathComponent).")) }
                 guard snapshot.approvedFolders.contains(gf) else { return .failure(APIError(status: 403, code: "folder_not_approved", message: "Granted output folder is no longer approved in Cloak.")) }
                 targetFolderPath = gf
@@ -300,13 +306,35 @@ enum LocalContextAPI {
                 outcome = await writeDraftData(title: (args["title"] as? String) ?? "", content: (args["content"] as? String) ?? "", folderName: args["folder_name"] as? String, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             #if CLOAK_DEV_PRIVATE_FUNDS
             case "cloak_tacit_review" where remoteLease == nil && allowedTools == nil:
-                struct Req: Encodable { let path: String }
-                struct Res: Decodable { let title, content: String }
+                struct Req: Encodable {
+                    let path: String
+                }
+                struct Res: Decodable {
+                    let title: String
+                    let content: String
+                }
                 let path = (args["path"] as? String) ?? ""
-                if let pair: Res = try? CloakFFI.invoke("starfish.review_checklist", params: Req(path: path)) {
-                    outcome = await writeDraftData(title: pair.title, content: pair.content, folderName: nil, privateInboxOnly: true, purpose: purpose ?? "Tacit review checklist", endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+                if let pair: Res = try? CloakFFI.invoke(
+                    "starfish.review_checklist",
+                    params: Req(path: path)
+                ) {
+                    outcome = await writeDraftData(
+                        title: pair.title,
+                        content: pair.content,
+                        folderName: nil,
+                        privateInboxOnly: true,
+                        purpose: purpose ?? "Tacit review checklist",
+                        endpoint: endpoint,
+                        app: app,
+                        pc: pc,
+                        snapshot: snapshot
+                    )
                 } else {
-                    outcome = .failure(APIError(status: 400, code: "invalid_path", message: "Choose Pay, STARFISH, Prove, or PQ."))
+                    outcome = .failure(APIError(
+                        status: 400,
+                        code: "invalid_path",
+                        message: "Choose Pay, STARFISH, Prove, or PQ."
+                    ))
                 }
             #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
@@ -526,7 +554,12 @@ enum LocalContextAPI {
         var list = mcpToolDefinitions
         #if CLOAK_DEV_PRIVATE_FUNDS
         if includeLocalOnly {
-            list.append(mcpTool("cloak_tacit_review", "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.", required: ["path"], props: ["path": ["type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]]]))
+            list.append(mcpTool(
+                "cloak_tacit_review",
+                "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
+                required: ["path"],
+                props: ["path": ["type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]]]
+            ))
         }
         #endif
         if let localAI = (try? CloakFFI.localAIMcpToolDefsJSON()).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) {

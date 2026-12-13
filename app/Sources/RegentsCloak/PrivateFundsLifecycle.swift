@@ -5,13 +5,19 @@ import Foundation
 
 enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     #if CLOAK_DEV_PRIVATE_FUNDS
-    case overview = "Overview", evm = "EVM Shielded", zcash = "Zcash (ZEC)", tacit = "Tacit & STARFISH"
+    case overview = "Overview"
+    case evm = "EVM Shielded"
+    case zcash = "Zcash (ZEC)"
+    case tacit = "Tacit & STARFISH"
     static let defaultRail: Self = .overview
     #else
-    case evm = "EVM Shielded", zcash = "Zcash (ZEC)"
+    case evm = "EVM Shielded"
+    case zcash = "Zcash (ZEC)"
     static let defaultRail: Self = .evm
     #endif
+
     var id: Self { self }
+
     var adapterID: String? {
         switch self {
         case .evm: "evm"
@@ -32,24 +38,37 @@ enum PrivateFundsLifecycle {
             id: "evm",
             deactivate: { reason in
                 ShieldedWallet.shared.setPaneVisible(false)
-                if reason.locksWalletsHard || AppSettings.standard.securityProfile == .localOnly || AppSettings.standard.offlineSessionEnforced {
+                let locked = reason.locksWalletsHard
+                    || AppSettings.standard.securityProfile == .localOnly
+                    || AppSettings.standard.offlineSessionEnforced
+                if locked {
                     ShieldedWallet.shared.forceTeardown(reason: reason.lockMessage)
                 }
             },
             profileChanged: { reason in
-                if AppSettings.standard.securityProfile == .localOnly || AppSettings.standard.offlineSessionEnforced {
+                let locked = AppSettings.standard.securityProfile == .localOnly
+                    || AppSettings.standard.offlineSessionEnforced
+                if locked {
                     ShieldedWallet.shared.forceTeardown(reason: reason.lockMessage)
                 } else {
                     ShieldedWallet.shared.securityProfileChanged()
                 }
             },
-            stopForQuit: { ShieldedWallet.shared.stopForQuit() }
+            stopForQuit: {
+                ShieldedWallet.shared.stopForQuit()
+            }
         ))
         coordinator.registerAdapter(.init(
             id: "zcash",
-            deactivate: { _ in ZcashWallet.shared.lock() },
-            profileChanged: { _ in ZcashWallet.shared.securityProfileChanged() },
-            stopForQuit: { ZcashWallet.shared.stopForQuit() }
+            deactivate: { _ in
+                ZcashWallet.shared.lock()
+            },
+            profileChanged: { _ in
+                ZcashWallet.shared.securityProfileChanged()
+            },
+            stopForQuit: {
+                ZcashWallet.shared.stopForQuit()
+            }
         ))
         return coordinator
     }()
@@ -57,38 +76,67 @@ enum PrivateFundsLifecycle {
 
 extension PrivateFundsTeardownCoordinator {
     private var currentBlockedReason: PrivateFundsTeardownReason? {
-        if AppSettings.standard.offlineSessionEnforced { return .offlineEnforced }
-        if AppSettings.standard.securityProfile == .localOnly { return .localOnlyProfile }
+        if AppSettings.standard.offlineSessionEnforced {
+            return .offlineEnforced
+        }
+        if AppSettings.standard.securityProfile == .localOnly {
+            return .localOnlyProfile
+        }
         return nil
     }
 
-    func handleSphereChange(sphere: CloakSphere, activeRail: PrivateFundsRail, termsAccepted: Bool) {
+    func handleSphereChange(
+        sphere: CloakSphere,
+        activeRail: PrivateFundsRail,
+        termsAccepted: Bool
+    ) {
         guard sphere == .privateFunds else {
-            if surfaceState != .inactive { deactivateAll(reason: .sphereChanged) }
+            if surfaceState != .inactive {
+                deactivateAll(reason: .sphereChanged)
+            }
             return
         }
-        if enterSurface(railID: activeRail.adapterID, termsAccepted: termsAccepted, blockedReason: currentBlockedReason),
-           activeRail == .evm {
+        let entered = enterSurface(
+            railID: activeRail.adapterID,
+            termsAccepted: termsAccepted,
+            blockedReason: currentBlockedReason
+        )
+        if entered, activeRail == .evm {
             ShieldedWallet.shared.setPaneVisible(true)
         }
     }
 
     func handleRailPickerChange(to rail: PrivateFundsRail, termsAccepted: Bool) {
-        if selectRail(rail.adapterID, termsAccepted: termsAccepted, blockedReason: currentBlockedReason),
-           rail == .evm {
+        let selected = selectRail(
+            rail.adapterID,
+            termsAccepted: termsAccepted,
+            blockedReason: currentBlockedReason
+        )
+        if selected, rail == .evm {
             ShieldedWallet.shared.setPaneVisible(true)
         }
     }
 
-    func handleSecurityOrProfileChange(reason: PrivateFundsTeardownReason, resetSelection: (() -> Void)? = nil) {
+    func handleSecurityOrProfileChange(
+        reason: PrivateFundsTeardownReason,
+        resetSelection: (() -> Void)? = nil
+    ) {
         let blocked = currentBlockedReason
-        handleSecurityOrProfileChange(reason: blocked ?? reason, lockedOut: blocked != nil, resetSelection: resetSelection)
+        handleSecurityOrProfileChange(
+            reason: blocked ?? reason,
+            lockedOut: blocked != nil,
+            resetSelection: resetSelection
+        )
         if blocked == nil,
            !NSApp.isHidden,
            let app = AppDelegate.current,
            app.mainSelection.sphere == .privateFunds,
            app.mainWindow.isVisible {
-            handleSphereChange(sphere: .privateFunds, activeRail: app.mainSelection.privateRail, termsAccepted: AppSettings.standard.anonFundsTermsAccepted)
+            handleSphereChange(
+                sphere: .privateFunds,
+                activeRail: app.mainSelection.privateRail,
+                termsAccepted: AppSettings.standard.anonFundsTermsAccepted
+            )
         }
     }
 }

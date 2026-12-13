@@ -82,7 +82,8 @@ struct TacitAndLifecycleTests {
         #expect(tacitDeactivations.last == .offlineEnforced)
 
         // Entering surface and idempotent re-entry (e.g. onBecomeKey) MUST NOT bump sessionGeneration or clear clipboard
-        evmDeactivations.removeAll(); tacitDeactivations.removeAll()
+        evmDeactivations.removeAll()
+        tacitDeactivations.removeAll()
         #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
         let genActive = coordinator.sessionGeneration
         let clearsActive = clipboardClears
@@ -100,10 +101,25 @@ struct TacitAndLifecycleTests {
         #expect(quitCount == 2)
         #expect(coordinator.surfaceState == .inactive)
 
-        for hard in [PrivateFundsTeardownReason.systemSleep, .screenSleep, .emergencyLockdown, .offlineEnforced, .localOnlyProfile, .projectProfileSwitched] {
+        let hardReasons: [PrivateFundsTeardownReason] = [
+            .systemSleep,
+            .screenSleep,
+            .emergencyLockdown,
+            .offlineEnforced,
+            .localOnlyProfile,
+            .projectProfileSwitched,
+        ]
+        for hard in hardReasons {
             #expect(hard.locksWalletsHard)
         }
-        for soft in [PrivateFundsTeardownReason.windowClosed, .windowHidden, .windowMiniaturized, .sphereChanged, .railSwitched] {
+        let softReasons: [PrivateFundsTeardownReason] = [
+            .windowClosed,
+            .windowHidden,
+            .windowMiniaturized,
+            .sphereChanged,
+            .railSwitched,
+        ]
+        for soft in softReasons {
             #expect(!soft.locksWalletsHard)
         }
     }
@@ -129,14 +145,35 @@ struct TacitAndLifecycleTests {
 
     @Test("TacitCeremonyPreFlight enforces disk, CPU, QoS, transport opt-in, and SHA-256 pin")
     func ceremonyPreFlightChecks() {
-        let blocked = TacitCeremonyPreFlight(freeBytes: 10_000_000_000, cpuCores: 8, qosPauseReason: nil, transportOptIn: true)
+        let blocked = TacitCeremonyPreFlight(
+            freeBytes: 10_000_000_000,
+            cpuCores: 8,
+            qosPauseReason: nil,
+            transportOptIn: true
+        )
         #expect(!blocked.diskReady && !blocked.readyToRun)
-        let batteryPaused = TacitCeremonyPreFlight(freeBytes: 30_000_000_000, cpuCores: 8, qosPauseReason: "Paused on battery", transportOptIn: true)
+        let batteryPaused = TacitCeremonyPreFlight(
+            freeBytes: 30_000_000_000,
+            cpuCores: 8,
+            qosPauseReason: "Paused on battery",
+            transportOptIn: true
+        )
         #expect(!batteryPaused.qosReady && !batteryPaused.readyToRun)
-        let ok = TacitCeremonyPreFlight(freeBytes: 30_000_000_000, cpuCores: 8, qosPauseReason: nil, transportOptIn: true)
+        let ok = TacitCeremonyPreFlight(
+            freeBytes: 30_000_000_000,
+            cpuCores: 8,
+            qosPauseReason: nil,
+            transportOptIn: true
+        )
         #expect(ok.readyToRun)
-        #expect(TacitCeremonyPreFlight.verifySHA256(data: Data("abc".utf8), expectedHex: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
-        #expect(!TacitCeremonyPreFlight.verifySHA256(data: Data("abc".utf8), expectedHex: TacitCeremonyPreFlight.pinnedDarwinArm64Sha256))
+        let abcSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        #expect(TacitCeremonyPreFlight.verifySHA256(data: Data("abc".utf8), expectedHex: abcSha256))
+        #expect(
+            !TacitCeremonyPreFlight.verifySHA256(
+                data: Data("abc".utf8),
+                expectedHex: TacitCeremonyPreFlight.pinnedDarwinArm64Sha256
+            )
+        )
     }
 
     @Test("CloakFFI starfish.* ops are available in dev-private-funds builds")

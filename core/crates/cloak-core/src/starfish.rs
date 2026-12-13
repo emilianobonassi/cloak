@@ -81,7 +81,8 @@ pub fn has_forbidden_control_or_bidi(text: &str) -> bool {
 }
 
 fn is_lower_hex(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn digest_v2_list(hex_str: &str, tag: u8, item_size: usize) -> Option<String> {
@@ -107,7 +108,9 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
     }
     let trimmed = raw_json.trim();
     if trimmed.is_empty() || has_forbidden_control_or_bidi(trimmed) {
-        return Err("Archive input is empty or contains disallowed control/bidi characters.".into());
+        return Err(
+            "Archive input is empty or contains disallowed control/bidi characters.".into(),
+        );
     }
     let archive: RawArchive = serde_json::from_str(trimmed)
         .map_err(|_| "Archive JSON is malformed or missing required fields.".to_string())?;
@@ -131,7 +134,9 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
 
     for (idx, block) in archive.blocks.iter().enumerate() {
         let pv = block.public_values.trim();
-        let pv_hex = pv.strip_prefix("0x").ok_or("Inconsistent block publicValues.")?;
+        let pv_hex = pv
+            .strip_prefix("0x")
+            .ok_or("Inconsistent block publicValues.")?;
         if pv_hex.len() != 1152 || !is_lower_hex(pv_hex) {
             return Err("Inconsistent block publicValues.".into());
         }
@@ -153,7 +158,11 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
 
         let mut totals: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut last_key = "";
-        let rows = block.migration_totals.trim().strip_prefix("0x").unwrap_or("");
+        let rows = block
+            .migration_totals
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or("");
         for chunk in rows.as_bytes().chunks_exact(192) {
             let row = std::str::from_utf8(chunk).map_err(|_| "Inconsistent totals row.")?;
             let key = &row[..128];
@@ -172,7 +181,10 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
                 return Err("Unsupported asset ID or zero migration total.".into());
             }
             last_key = key;
-            totals.entry(to).or_default().insert(ASSETS[(asset_id - 1) as usize].into(), units.to_string());
+            totals
+                .entry(to)
+                .or_default()
+                .insert(ASSETS[(asset_id - 1) as usize].into(), units.to_string());
         }
 
         let mut remaining_dests: HashSet<String> = totals.keys().cloned().collect();
@@ -192,7 +204,15 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
             moves.push(StarfishMove {
                 block: idx + 1,
                 position: pos,
-                bookmark: format!("STARFISH V2 | {} | {} | {} | {} | 0x{} | 0x{}", archive.chain_id, idx + 1, pos, state, word(15), word(16)),
+                bookmark: format!(
+                    "STARFISH V2 | {} | {} | {} | {} | 0x{} | 0x{}",
+                    archive.chain_id,
+                    idx + 1,
+                    pos,
+                    state,
+                    word(15),
+                    word(16)
+                ),
                 destination: dest,
                 totals: amounts.clone(),
                 item: format!("0x{}", &rec[40..104]),
@@ -204,7 +224,12 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
         previous = state.to_string();
     }
 
-    Ok(StarfishArchiveReport { example, chain_id: archive.chain_id, block_count: archive.blocks.len(), moves })
+    Ok(StarfishArchiveReport {
+        example,
+        chain_id: archive.chain_id,
+        block_count: archive.blocks.len(),
+        moves,
+    })
 }
 
 pub fn review_checklist(path: &str) -> Result<(&'static str, &'static str), String> {
@@ -218,20 +243,90 @@ pub fn review_checklist(path: &str) -> Result<(&'static str, &'static str), Stri
 }
 
 const REGISTRY_ROWS: &[(&str, &str, &str, &str)] = &[
-    ("TacitBlocksV2 (STARFISH Chain)", STARFISH_MAINNET_LANDER, "STARFISH V2", "ETH/TAC/DAI/wstETH pools; 10 bps exit fee; 7d reclaim; 1h force; 30d exodus"),
-    ("TacitSeatsV2", "0x000000000001d9435df37952cec1fa0745303698", "STARFISH V2", "1,000 TAC/seat staking; 10-min exclusive leader window"),
-    ("TacitV2Boxes", "0x000000000000405778dce503380cfc52cd3b4116", "STARFISH V2", "Fresh single-use CREATE2 EIP-712 deposit boxes (never reuse)"),
-    ("TacitV2Zap", "0x0000000000002b78a4b9cdfc4578cd47576b6d16", "STARFISH V2", "Permit2 + 1-tx ETH→wstETH double-yield shield"),
-    ("ZirenBlockVerifier (Leg 0 Entry)", "0x000000000001a487b4bf52ac31f5f678f6375644", "STARFISH V2", "Hash-based WHIR over KoalaBear + 30-round Poseidon2"),
-    ("Ziren Verifier", "0x00000000000142412d89f92d9bb215f96cf8741d", "STARFISH V2", "3-tx settlement (~20M gas total)"),
-    ("SP1BlockVerifier (Leg 1 Entry)", "0x0000000000014948b52365a4bf3456aa6cd4a5a1", "STARFISH V2", "Groth16 BN254 leg; 7-day one-way drop timelock"),
-    ("SP1 Verifier (Praxis 283)", "0x0000000000018f42cc24fb231a34e79ab7a88ff4", "STARFISH V2", "Keyed by 283-contribution Praxis ceremony"),
-    ("TacitV2Hasher", "0x000000000001ff6d6228b14c7120565e801fbc0e", "STARFISH V2", "On-chain Poseidon2 for trustless 30-day exodus"),
-    ("PQRecoveryRegistry (ERC-8810)", "0x0000000000002128fD14004c9f5EA831e93f2022", "ERC-8810 PQ", "ML-DSA-44 backup registry on Ethereum, Base, Arbitrum & OP"),
-    ("Tacit V1 DeFi Pool", "0x000000000Ed1eabD231Be41d93b719056F7febFC", "Tacit V1", "Confidential V1 pool"),
-    ("Tacit V1 Pay Pool", "0x000000c2A20657CE25f2Ba99737933D031AFBEE9", "Tacit V1", "Device-proved ETH/token pay pool"),
-    ("TAC Token", "0xA1313eb9f3A445606D9583bcAc3ebeB56a858279", "Protocol", "Half-price V2 tips, seat staking & governance"),
-    ("Pay Relay Registry", "0x00000000000299F48Fb844626ab96c6A20059a01", "Swarm", "1,000 TAC staked Pay Relays (7-day unbonding)"),
+    (
+        "TacitBlocksV2 (STARFISH Chain)",
+        STARFISH_MAINNET_LANDER,
+        "STARFISH V2",
+        "ETH/TAC/DAI/wstETH pools; 10 bps exit fee; 7d reclaim; 1h force; 30d exodus",
+    ),
+    (
+        "TacitSeatsV2",
+        "0x000000000001d9435df37952cec1fa0745303698",
+        "STARFISH V2",
+        "1,000 TAC/seat staking; 10-min exclusive leader window",
+    ),
+    (
+        "TacitV2Boxes",
+        "0x000000000000405778dce503380cfc52cd3b4116",
+        "STARFISH V2",
+        "Fresh single-use CREATE2 EIP-712 deposit boxes (never reuse)",
+    ),
+    (
+        "TacitV2Zap",
+        "0x0000000000002b78a4b9cdfc4578cd47576b6d16",
+        "STARFISH V2",
+        "Permit2 + 1-tx ETH→wstETH double-yield shield",
+    ),
+    (
+        "ZirenBlockVerifier (Leg 0 Entry)",
+        "0x000000000001a487b4bf52ac31f5f678f6375644",
+        "STARFISH V2",
+        "Hash-based WHIR over KoalaBear + 30-round Poseidon2",
+    ),
+    (
+        "Ziren Verifier",
+        "0x00000000000142412d89f92d9bb215f96cf8741d",
+        "STARFISH V2",
+        "3-tx settlement (~20M gas total)",
+    ),
+    (
+        "SP1BlockVerifier (Leg 1 Entry)",
+        "0x0000000000014948b52365a4bf3456aa6cd4a5a1",
+        "STARFISH V2",
+        "Groth16 BN254 leg; 7-day one-way drop timelock",
+    ),
+    (
+        "SP1 Verifier (Praxis 283)",
+        "0x0000000000018f42cc24fb231a34e79ab7a88ff4",
+        "STARFISH V2",
+        "Keyed by 283-contribution Praxis ceremony",
+    ),
+    (
+        "TacitV2Hasher",
+        "0x000000000001ff6d6228b14c7120565e801fbc0e",
+        "STARFISH V2",
+        "On-chain Poseidon2 for trustless 30-day exodus",
+    ),
+    (
+        "PQRecoveryRegistry (ERC-8810)",
+        "0x0000000000002128fD14004c9f5EA831e93f2022",
+        "ERC-8810 PQ",
+        "ML-DSA-44 backup registry on Ethereum, Base, Arbitrum & OP",
+    ),
+    (
+        "Tacit V1 DeFi Pool",
+        "0x000000000Ed1eabD231Be41d93b719056F7febFC",
+        "Tacit V1",
+        "Confidential V1 pool",
+    ),
+    (
+        "Tacit V1 Pay Pool",
+        "0x000000c2A20657CE25f2Ba99737933D031AFBEE9",
+        "Tacit V1",
+        "Device-proved ETH/token pay pool",
+    ),
+    (
+        "TAC Token",
+        "0xA1313eb9f3A445606D9583bcAc3ebeB56a858279",
+        "Protocol",
+        "Half-price V2 tips, seat staking & governance",
+    ),
+    (
+        "Pay Relay Registry",
+        "0x00000000000299F48Fb844626ab96c6A20059a01",
+        "Swarm",
+        "1,000 TAC staked Pay Relays (7-day unbonding)",
+    ),
 ];
 
 pub fn registry_snapshot() -> TacitRegistrySnapshot {

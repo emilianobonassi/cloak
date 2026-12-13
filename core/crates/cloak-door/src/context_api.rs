@@ -246,7 +246,16 @@ pub async fn handle_mcp_jsonrpc_scoped(
         all_tools.push(json!({
             "name": "cloak_tacit_review",
             "description": "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
-            "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]}}, "required": ["path"]}
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "enum": ["Pay", "STARFISH", "Prove", "PQ"]
+                    }
+                },
+                "required": ["path"]
+            }
         }));
     }
     all_tools.extend(taskmarket_mcp_tool_definitions());
@@ -308,13 +317,38 @@ pub async fn handle_mcp_jsonrpc_scoped(
                 }
                 #[cfg(feature = "dev-private-funds")]
                 "cloak_tacit_review" if allowed_tools.is_none() => {
-                    match cloak_core::starfish::review_checklist(args.get("path").and_then(Value::as_str).unwrap_or("")) {
-                        Err(msg) => Err(DoorFailure::new(StatusCode::BAD_REQUEST, "invalid_path", msg)),
+                    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                    match cloak_core::starfish::review_checklist(path) {
+                        Err(msg) => Err(DoorFailure::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_path",
+                            msg,
+                        )),
                         Ok((title, content)) => {
-                            let req = ContextDraftRequest { title: title.into(), content: content.into(), destination: Some("inbox".into()), folder_path: None };
-                            match authorize_scope_grant(backend, app_id, app_name, ContextPermissionScope::WriteDrafts, "MCP tool cloak_tacit_review").await {
-                                Ok(g) if g.allowed_output_folder.is_some() => Err(DoorFailure::new(StatusCode::FORBIDDEN, "folder_not_approved", "cloak_tacit_review may only write drafts to Private Inbox.")),
-                                Ok(_) => validate_and_write_draft(backend, app_id, app_name, &req, None).map(|r| serde_json::to_value(r).unwrap_or(json!({}))),
+                            let req = ContextDraftRequest {
+                                title: title.into(),
+                                content: content.into(),
+                                destination: Some("inbox".into()),
+                                folder_path: None,
+                            };
+                            let grant = authorize_scope_grant(
+                                backend,
+                                app_id,
+                                app_name,
+                                ContextPermissionScope::WriteDrafts,
+                                "MCP tool cloak_tacit_review",
+                            )
+                            .await;
+                            match grant {
+                                Ok(g) if g.allowed_output_folder.is_some() => Err(DoorFailure::new(
+                                    StatusCode::FORBIDDEN,
+                                    "folder_not_approved",
+                                    "cloak_tacit_review may only write drafts to Private Inbox.",
+                                )),
+                                Ok(_) => validate_and_write_draft(
+                                    backend, app_id, app_name, &req, None,
+                                )
+                                .map(|r| serde_json::to_value(r).unwrap_or(json!({}))),
                                 Err(e) => Err(e),
                             }
                         }
