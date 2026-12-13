@@ -362,8 +362,10 @@ impl ProviderRegistry {
         }
 
         items.push(entry("privacy_pools_v2", IntegrationSphere::Private, "Shielded Pools", "Privacy Pools v2", "Association-set zero-knowledge ETH and ERC-20 shielding over Tor.", Some("https://privacypools.com"), true, true, ALL_PLATFORMS, &["ppv2", "0xbow", "eth", "asp", "shield"]));
-        items.push(entry("railgun", IntegrationSphere::Private, "Shielded Pools", "RAILGUN", "Private ERC-20 and ETH balances with local ZK proof generation.", Some("https://railgun.org"), true, true, ALL_PLATFORMS, &["railgun", "0zk", "erc20", "zk"]));
+        items.push(entry("railgun", IntegrationSphere::Private, "Shielded Pools", "RAILGUN (Kohaku)", "Private ERC-20 and ETH balances with local Kohaku ZK proof generation.", Some("https://railgun.org"), true, true, ALL_PLATFORMS, &["railgun", "kohaku", "0zk", "erc20", "zk"]));
         items.push(entry("zcash_orchard", IntegrationSphere::Private, "Shielded Chains", "Zcash Shielded", "Orchard shielded ZEC wallet with lightwalletd sync over Tor.", Some("https://z.cash"), true, true, MACOS_ONLY, &["zcash", "zec", "orchard", "shielded"]));
+        items.push(entry("hardware_custody", IntegrationSphere::Private, "Hardware Custody", "Ledger & Trezor (USB)", "USB-only hardware-derived shielded wallet custody with firmware gates.", None, false, false, ALL_PLATFORMS, &["ledger", "trezor", "hardware", "usb", "hid", "custody"]));
+        items.push(entry("chainlink_oracles", IntegrationSphere::Private, "Oracle Verification", "Chainlink Price Feeds", "On-chain quorum ETH/USD and USDC/USD oracle checks for swap & fee safety.", Some("https://chain.link"), true, true, ALL_PLATFORMS, &["chainlink", "oracle", "price", "feed", "quorum"]));
         items.push(entry("stealth_erc5564", IntegrationSphere::Private, "Stealth Transfers", "ERC-5564 Stealth", "One-time stealth addresses for unlinkable EVM payouts.", None, true, true, ALL_PLATFORMS, &["stealth", "erc5564", "fluidkey", "receive"]));
 
         items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.dev"), true, true, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));

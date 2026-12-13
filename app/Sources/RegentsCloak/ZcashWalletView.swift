@@ -61,18 +61,34 @@ private struct ZcashRuntimePackInstallView: View {
 
 struct ZcashWalletView: View {
     private enum ActiveSheet: Identifiable {
-        case create, restore, send, endpoints, recovery, guide, revealedSeed(ZcashSeedRecord)
-        var id: String { switch self { case .create: "create"; case .restore: "restore"; case .send: "send"; case .endpoints: "endpoints"; case .recovery: "recovery"; case .guide: "guide"; case .revealedSeed: "revealedSeed" } }
+        case create, restore, send, endpoints, recovery, guide, revealedSeed(ZcashSeedRecord), externalFaucet(URL)
+        var id: String {
+            switch self {
+            case .create: "create"
+            case .restore: "restore"
+            case .send: "send"
+            case .endpoints: "endpoints"
+            case .recovery: "recovery"
+            case .guide: "guide"
+            case .revealedSeed: "revealedSeed"
+            case .externalFaucet(let url): "externalFaucet-\(url.absoluteString)"
+            }
+        }
     }
     @Bindable var wallet: ZcashWallet = .shared
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     var previewWallet: ZcashWallet? = nil
-    private var activeWallet: ZcashWallet { previewWallet ?? (wallet === ZcashWallet.shared ? (BreakUIStore.shared.zcashWallet ?? wallet) : wallet) }
+    private var activeWallet: ZcashWallet { previewWallet ?? (wallet === ZcashWallet.ifInitialized ? (BreakUIStore.shared.zcashWallet ?? wallet) : wallet) }
     #else
     private var activeWallet: ZcashWallet { wallet }
     #endif
-    @State private var activeSheet: ActiveSheet?; @State private var expandedMemos: Set<String> = []; @State private var historyLimit = 50
-    @State private var showAllPendingTxids = false; @State private var confirmForget = false; @State private var confirmDisableTor = false; @State private var confirmTestnetFaucet = false; @State private var showPackInstalledBanner = false
+    @State private var activeSheet: ActiveSheet?
+    @State private var expandedMemos: Set<String> = []
+    @State private var historyLimit = 50
+    @State private var showAllPendingTxids = false
+    @State private var confirmForget = false
+    @State private var confirmDisableTor = false
+    @State private var showPackInstalledBanner = false
 
     var body: some View {
         let wallet = activeWallet, pack = Launch.supervisor.manifest.pack(.zcash), packState = Launch.supervisor.runtimePacks.state(for: .zcash), helperMissing = !wallet.hasLocalHelperBinary, packUnavailable = helperMissing && pack == nil
@@ -111,7 +127,19 @@ struct ZcashWalletView: View {
             switch sheet {
             case .create: ZcashCreateSheet(wallet: wallet); case .restore: ZcashRestoreSheet(wallet: wallet); case .send: ZcashSendSheet(wallet: wallet)
             case .endpoints: ZcashEndpointSheet(wallet: wallet); case .recovery: ZcashRecoveryExportSheet(wallet: wallet); case .guide: ZcashGuideSheet()
-            case .revealedSeed(let record): ZcashRevealedSeedSheet(record: record) { activeSheet = nil }
+            case .revealedSeed(let record):
+                ZcashRevealedSeedSheet(record: record) { activeSheet = nil }
+            case .externalFaucet(let url):
+                ExternalBrowserConfirmSheet(
+                    url: url,
+                    onConfirm: {
+                        if let ua = activeWallet.receiveAddress?.unifiedAddress ?? activeWallet.opened?.unifiedAddress {
+                            ShieldedWalletClipboard.shared.copy(ua, sensitive: false)
+                        }
+                        NSWorkspace.shared.open(url)
+                    },
+                    onClose: { activeSheet = nil }
+                )
             }
         }
     }
@@ -187,18 +215,13 @@ struct ZcashWalletView: View {
                 if case .synchronizing = wallet.state { HStack(spacing: 6) { ProgressView().controlSize(.small); Button("Pause Sync") { Task { await wallet.pauseSync() } } } }
                 else { Button { Task { await wallet.startSync() } } label: { Label("Sync", systemImage: "arrow.clockwise") }.disabled(!wallet.online) }
                 if wallet.network == .testnet && total == 0 && pend == 0 && (wallet.receiveAddress?.unifiedAddress ?? wallet.opened?.unifiedAddress) != nil {
-                    Button { confirmTestnetFaucet = true } label: { Label("Get Testnet ZEC", systemImage: "drop.fill") }.controlSize(.small)
+                    Button {
+                        if let url = URL(string: "https://faucet.testnet.z.cash") {
+                            activeSheet = .externalFaucet(url)
+                        }
+                    } label: { Label("Get Testnet ZEC", systemImage: "drop.fill") }.controlSize(.small)
                         .tip("Copies your shielded Unified Address and opens the public Zcash Testnet faucet in your browser.")
                 }
-            }
-            .alert("Open Zcash Testnet Faucet?", isPresented: $confirmTestnetFaucet) {
-                Button("Copy Address & Open Faucet") {
-                    if let ua = wallet.receiveAddress?.unifiedAddress ?? wallet.opened?.unifiedAddress { ShieldedWalletClipboard.shared.copy(ua, sensitive: false) }
-                    if let url = URL(string: "https://faucet.testnet.z.cash") { NSWorkspace.shared.open(url) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Cloak will copy your shielded Testnet Unified Address and open https://faucet.testnet.z.cash in your browser. External faucets can observe your IP unless opened over Tor Browser.")
             }
         }
     }

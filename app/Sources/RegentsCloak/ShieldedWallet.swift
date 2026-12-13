@@ -709,7 +709,7 @@ final class ShieldedWallet {
             p.executableURL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloak-wallet-testchain")
             p.arguments = ["--file", try preparedFolder().appending(path: "test-chain.json").path]
             p.standardInput = input.fileHandleForReading; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            p.terminationHandler = { ended in let id = ended.processIdentifier; Task { @MainActor in ShieldedWallet.shared.testChainStopped(id) } }
+            p.terminationHandler = { ended in let id = ended.processIdentifier; Task { @MainActor in ShieldedWallet.ifInitialized?.testChainStopped(id) } }
             try p.run(); try input.fileHandleForReading.close()
             testChain = p; testChainInput = input.fileHandleForWriting; startingTestChain = true
         } catch { show(ShieldedWalletProblem.testChainStart, at: .testChain) }
@@ -836,7 +836,7 @@ final class ShieldedWallet {
         guard watcher == nil else { return }
         let fd = Darwin.open(try preparedFolder().path, O_EVTONLY); guard fd >= 0 else { throw .folder }
         let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
-        src.setEventHandler { MainActor.assumeIsolated { ShieldedWallet.shared.folderChanged() } }
+        src.setEventHandler { MainActor.assumeIsolated { ShieldedWallet.ifInitialized?.folderChanged() } }
         src.setCancelHandler { _ = Darwin.close(fd) }; src.resume()
         watcher = src; testChainBytes = try? Data(contentsOf: testChainFile)
     }

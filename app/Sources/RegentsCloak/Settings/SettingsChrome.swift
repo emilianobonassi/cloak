@@ -252,8 +252,10 @@ enum SettingsSearchIndex {
         ]
         let privateFunds: [SettingsSearchEntry] = [
             .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
-            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet", subtitle: "Private ERC-20 and ETH balances with local ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "0zk", "erc20", "private", "shield"]),
+            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
             .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds, keywords: ["zcash", "zec", "orchard", "shielded"]),
+            .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds, keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
+            .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds, keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
         ]
         return cloud + cloudExtras + work + privateFunds
