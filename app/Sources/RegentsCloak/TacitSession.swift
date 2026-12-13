@@ -44,7 +44,14 @@ struct TacitRegistrySnapshotDTO: Decodable, Equatable, Sendable {
 /// Explicit FSMs prevent stale async results, clear races, and post-teardown leaks.
 @MainActor @Observable
 final class TacitPreviewSession {
-    static let shared = TacitPreviewSession()
+    private static var _shared: TacitPreviewSession?
+    static var ifInitialized: TacitPreviewSession? { _shared }
+    static var shared: TacitPreviewSession {
+        if let existing = _shared { return existing }
+        let created = TacitPreviewSession()
+        _shared = created
+        return created
+    }
     static let fallbackQuantumNotice =
         "V2 block proofs on the Ziren leg are hash-based, with no known quantum attack. "
         + "Their parameters are chosen for a stated target under named assumptions, and a "
@@ -107,7 +114,7 @@ final class TacitPreviewSession {
     }
 
     var selectedTab: Tab = .starfish
-    let registry: TacitRegistrySnapshotDTO? = try? CloakFFI.invoke("starfish.registry")
+    private(set) var registry: TacitRegistrySnapshotDTO?
 
     var archiveInput = ""
     var archiveFilter = ""
@@ -123,6 +130,7 @@ final class TacitPreviewSession {
 
     @ObservationIgnored private var proverTask: Task<Void, Never>?
     @ObservationIgnored private var archiveTask: Task<Void, Never>?
+    @ObservationIgnored private var registryTask: Task<Void, Never>?
     @ObservationIgnored private var proverRunID: UInt64 = 0
     @ObservationIgnored private var archiveRunID: UInt64 = 0
 
@@ -149,6 +157,20 @@ final class TacitPreviewSession {
                 self?.teardownVolatileState()
             }
         ))
+    }
+
+    func ensureRegistryLoaded() {
+        guard registry == nil, registryTask == nil else { return }
+        registryTask = Task { [weak self] in
+            let loaded: TacitRegistrySnapshotDTO? = try? await CloakFFI.invokeDetached(
+                "starfish.registry"
+            )
+            guard let self else { return }
+            self.registryTask = nil
+            if let loaded {
+                self.registry = loaded
+            }
+        }
     }
 
     func teardownVolatileState() {

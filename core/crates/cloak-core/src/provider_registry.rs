@@ -369,6 +369,19 @@ impl ProviderRegistry {
         items.push(entry("chainlink_oracles", IntegrationSphere::Private, "Oracle Verification", "Chainlink Price Feeds", "On-chain quorum ETH/USD and USDC/USD oracle checks for swap & fee safety.", Some("https://chain.link"), false, true, ALL_PLATFORMS, &["chainlink", "oracle", "price", "feed", "quorum"]));
         items.push(entry("stealth_erc5564", IntegrationSphere::Private, "Stealth Transfers", "ERC-5564 Stealth", "One-time stealth addresses for unlinkable EVM payouts.", None, false, true, ALL_PLATFORMS, &["stealth", "erc5564", "fluidkey", "receive"]));
         items.push(entry("ens_tor", IntegrationSphere::Private, "Private Naming", "ENS (.eth over Tor)", "Mainnet ENS and ERC-3668 CCIP-Read lookup routed strictly over isolated Tor.", Some("https://ens.domains"), false, true, ALL_PLATFORMS, &["ens", "eth", "ccip", "naming", "tor"]));
+        #[cfg(feature = "dev-private-funds")]
+        items.push(entry(
+            "tacit",
+            IntegrationSphere::Private,
+            "Post-Quantum Privacy Pools",
+            "Tacit & STARFISH V2",
+            "Dev Preview: Dual-leg Ziren + SP1 yield privacy pool, Swarm prover, and ERC-8810 PQ recovery.",
+            Some("https://tacit.finance/starfish/"),
+            false,
+            true,
+            MACOS_ONLY,
+            &["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm"],
+        ));
 
         items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.dev"), true, false, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
         items.push(entry("antseed", IntegrationSphere::Work, "Earn & Compute", "Antseed", "Peer-to-peer Colony inference marketplace for buying and selling compute.", Some("https://antseed.ai"), true, false, ALL_PLATFORMS, &["colony", "p2p", "seller", "compute"]));

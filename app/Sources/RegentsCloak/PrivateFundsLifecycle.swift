@@ -37,37 +37,39 @@ enum PrivateFundsLifecycle {
         coordinator.registerAdapter(.init(
             id: "evm",
             deactivate: { reason in
-                ShieldedWallet.shared.setPaneVisible(false)
+                guard let wallet = ShieldedWallet.ifInitialized else { return }
+                wallet.setPaneVisible(false)
                 let locked = reason.locksWalletsHard
                     || AppSettings.standard.securityProfile == .localOnly
                     || AppSettings.standard.offlineSessionEnforced
                 if locked {
-                    ShieldedWallet.shared.forceTeardown(reason: reason.lockMessage)
+                    wallet.forceTeardown(reason: reason.lockMessage)
                 }
             },
             profileChanged: { reason in
+                guard let wallet = ShieldedWallet.ifInitialized else { return }
                 let locked = AppSettings.standard.securityProfile == .localOnly
                     || AppSettings.standard.offlineSessionEnforced
                 if locked {
-                    ShieldedWallet.shared.forceTeardown(reason: reason.lockMessage)
+                    wallet.forceTeardown(reason: reason.lockMessage)
                 } else {
-                    ShieldedWallet.shared.securityProfileChanged()
+                    wallet.securityProfileChanged()
                 }
             },
             stopForQuit: {
-                ShieldedWallet.shared.stopForQuit()
+                ShieldedWallet.ifInitialized?.stopForQuit()
             }
         ))
         coordinator.registerAdapter(.init(
             id: "zcash",
             deactivate: { _ in
-                ZcashWallet.shared.lock()
+                ZcashWallet.ifInitialized?.lock()
             },
             profileChanged: { _ in
-                ZcashWallet.shared.securityProfileChanged()
+                ZcashWallet.ifInitialized?.securityProfileChanged()
             },
             stopForQuit: {
-                ZcashWallet.shared.stopForQuit()
+                ZcashWallet.ifInitialized?.stopForQuit()
             }
         ))
         return coordinator

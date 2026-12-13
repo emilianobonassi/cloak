@@ -106,6 +106,9 @@ struct TacitWorkspaceView: View {
                 payAndPQView
             }
         }
+        .task {
+            session.ensureRegistryLoaded()
+        }
         .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
             showContracts = false
             visibleMoveLimit = 20

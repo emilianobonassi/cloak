@@ -1,5 +1,6 @@
 #![cfg(feature = "dev-private-funds")]
 
+use cloak_core::provider_registry::{IntegrationSphere, ProviderRegistry};
 use cloak_core::starfish::{
     registry_snapshot, review_checklist, verify_archive, STARFISH_EXAMPLE_LANDER,
 };
@@ -69,4 +70,8 @@ fn registry_and_review_checklist_invariants() {
     assert!(snap.quantum_status_notice.contains("ML-KEM-768"));
     assert!(review_checklist("STARFISH").is_ok());
     assert!(review_checklist("Invalid").is_err());
+
+    let private_catalog =
+        ProviderRegistry::bundled().integration_catalog(Some(IntegrationSphere::Private));
+    assert!(private_catalog.iter().any(|item| item.id == "tacit"));
 }

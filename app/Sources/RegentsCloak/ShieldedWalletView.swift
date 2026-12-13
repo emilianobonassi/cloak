@@ -1,3 +1,6 @@
+#if CLOAK_DEV_PRIVATE_FUNDS
+import AppKit
+#endif
 import CloakChat
 import CloakControl
 import SwiftUI
@@ -5,6 +8,11 @@ struct ShieldedWalletView: View {
     static var isAvailable: Bool { true }
     var embeddedInSettings = true; var anonFundsTermsAccepted: Binding<Bool> = .constant(true); var anonFundsTermsAcceptedAt: Date? = nil; var onAcceptAnonFundsTerms: (() -> Void)? = nil
     @Binding var rail: PrivateFundsRail
+    #if CLOAK_DEV_PRIVATE_FUNDS
+    @State private var sidebarOpen = true
+    @State private var confirmExternalURL: URL?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #endif
 
     var body: some View {
         Group {
@@ -22,6 +30,44 @@ struct ShieldedWalletView: View {
                     })
                 }
             } else {
+                #if CLOAK_DEV_PRIVATE_FUNDS
+                GeometryReader { geo in
+                    let showSidebar = sidebarOpen && geo.size.width >= 900
+                    HStack(spacing: 0) {
+                        if showSidebar {
+                            PrivateFundsSidebar(selection: $rail)
+                                .frame(width: 196)
+                                .background(.bar)
+                            Divider()
+                        }
+                        VStack(spacing: 0) {
+                            privateFundsDevHeader(showCompactPicker: !showSidebar)
+                            Divider()
+                            privateRailContent
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                }
+                .onChange(of: rail) { _, next in
+                    PrivateFundsLifecycle.shared.handleRailPickerChange(
+                        to: next,
+                        termsAccepted: anonFundsTermsAccepted.wrappedValue
+                    )
+                }
+                .sheet(item: Binding<PrivateExternalURL?>(
+                    get: { confirmExternalURL.map(PrivateExternalURL.init) },
+                    set: { confirmExternalURL = $0?.url }
+                )) { item in
+                    ExternalBrowserConfirmSheet(
+                        url: item.url,
+                        onConfirm: { NSWorkspace.shared.open(item.url) },
+                        onClose: { confirmExternalURL = nil }
+                    )
+                }
+                .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
+                    confirmExternalURL = nil
+                }
+                #else
                 VStack(spacing: 0) {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
@@ -45,18 +91,7 @@ struct ShieldedWalletView: View {
                     .padding(.vertical, 8)
                     .background(.bar)
                     Divider()
-                    switch rail {
-                    case .zcash:
-                        ZcashWalletView()
-                    case .evm:
-                        WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt).id(ShieldedWallet.shared.visit)
-                    #if CLOAK_DEV_PRIVATE_FUNDS
-                    case .overview:
-                        PrivateFundsOverviewView(onSelect: { rail = $0 })
-                    case .tacit:
-                        TacitWorkspaceView()
-                    #endif
-                    }
+                    privateRailContent
                 }
                 .onChange(of: rail) { _, next in
                     PrivateFundsLifecycle.shared.handleRailPickerChange(
@@ -64,10 +99,82 @@ struct ShieldedWalletView: View {
                         termsAccepted: anonFundsTermsAccepted.wrappedValue
                     )
                 }
+                #endif
             }
         }
     }
 
+    @ViewBuilder
+    private var privateRailContent: some View {
+        switch rail {
+        case .zcash:
+            ZcashWalletView()
+        case .evm:
+            WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt)
+                .id(ShieldedWallet.shared.visit)
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        case .overview:
+            PrivateFundsOverviewView(
+                onSelect: { rail = $0 },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
+        case .tacit:
+            TacitWorkspaceView()
+        #endif
+        }
+    }
+
+    #if CLOAK_DEV_PRIVATE_FUNDS
+    private func privateFundsDevHeader(showCompactPicker: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                withAnimation(reduceMotion ? nil : Motion.quick) {
+                    sidebarOpen.toggle()
+                }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.callout)
+                    .padding(5)
+            }
+            .buttonStyle(.tactile(cornerRadius: 6))
+            .help(sidebarOpen ? "Hide Private Funds sidebar" : "Show Private Funds sidebar")
+            .accessibilityLabel(sidebarOpen ? "Hide Private Funds sidebar" : "Show Private Funds sidebar")
+
+            if showCompactPicker {
+                Picker("Private Funds Wallet Rail", selection: $rail) {
+                    ForEach(PrivateFundsRail.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+            } else if rail != .overview {
+                Button {
+                    withAnimation(reduceMotion ? nil : Motion.quick) {
+                        rail = .overview
+                    }
+                } label: {
+                    Label("Overview", systemImage: "chevron.left")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.tactile(cornerRadius: 6))
+                .help("Return to Private Funds Overview (⌘[)")
+            } else {
+                Text("Private Funds Overview")
+                    .font(.callout.weight(.medium))
+            }
+            Spacer(minLength: 8)
+            RegentsAgentsButton()
+            NetworkTrafficSigil()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+    #else
     private var railPicker: some View {
         Picker("Private Funds Wallet Rail", selection: $rail) {
             ForEach(PrivateFundsRail.allCases) { item in
@@ -77,66 +184,213 @@ struct ShieldedWalletView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
     }
+    #endif
 }
 
 #if CLOAK_DEV_PRIVATE_FUNDS
+private struct PrivateExternalURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+private struct PrivateFundsSidebar: View {
+    @Binding var selection: PrivateFundsRail
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 3) {
+                sidebarButton(.overview, symbol: "square.grid.2x2")
+                Text("Private Rails")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 10)
+                    .padding(.top, 12)
+                sidebarButton(.evm, symbol: "lock.shield.fill")
+                sidebarButton(.zcash, symbol: "shield.lefthalf.filled")
+                sidebarButton(.tacit, symbol: "sparkles.rectangle.stack")
+            }
+            .padding(10)
+        }
+    }
+
+    private func sidebarButton(_ item: PrivateFundsRail, symbol: String) -> some View {
+        let active = selection == item
+        return Button {
+            selection = item
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .frame(width: 16)
+                Text(item.rawValue)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .font(.callout.weight(active ? .semibold : .regular))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .foregroundStyle(active ? Color.accentColor : .primary)
+            .background(
+                active ? Color.accentColor.opacity(0.13) : .clear,
+                in: RoundedRectangle(cornerRadius: 7)
+            )
+        }
+        .buttonStyle(.tactile(cornerRadius: 7))
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct PrivateRailCatalogItem: Identifiable {
+    let rail: PrivateFundsRail
+    let symbol: String
+    let badge: String
+    let badgeColor: Color
+    let subtitle: String
+    let websiteURL: URL?
+
+    var id: PrivateFundsRail { rail }
+}
+
 private struct PrivateFundsOverviewView: View {
     let onSelect: (PrivateFundsRail) -> Void
-    private static let rails: [(PrivateFundsRail, String, String)] = [
-        (
-            .evm,
-            "lock.shield.fill",
-            "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon)"
+    let onExternalURL: (URL) -> Void
+    @State private var searchQuery = ""
+
+    private static let cards: [PrivateRailCatalogItem] = [
+        PrivateRailCatalogItem(
+            rail: .evm,
+            symbol: "lock.shield.fill",
+            badge: "Over Tor",
+            badgeColor: .green,
+            subtitle: "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon).",
+            websiteURL: URL(string: "https://privacypools.com")
         ),
-        (
-            .zcash,
-            "shield.lefthalf.filled",
-            "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault"
+        PrivateRailCatalogItem(
+            rail: .zcash,
+            symbol: "shield.lefthalf.filled",
+            badge: "Isolated Vault",
+            badgeColor: .blue,
+            subtitle: "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault over Tor.",
+            websiteURL: URL(string: "https://z.cash")
         ),
-        (
-            .tacit,
-            "sparkles.rectangle.stack",
-            "Dev Preview · Tacit V2 STARFISH, Swarm Prover, Ceremony & ERC-8810 PQ"
+        PrivateRailCatalogItem(
+            rail: .tacit,
+            symbol: "sparkles.rectangle.stack",
+            badge: "Dev Preview · Offline",
+            badgeColor: .orange,
+            subtitle: "Tacit V2 STARFISH dual-leg archive verifier, Swarm prover, and ERC-8810 PQ.",
+            websiteURL: URL(string: "https://tacit.finance/starfish/")
         ),
     ]
 
+    private static let grid = [
+        GridItem(.adaptive(minimum: 250), spacing: 12, alignment: .top)
+    ]
+
+    private var filteredCards: [PrivateRailCatalogItem] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return Self.cards }
+        return Self.cards.filter { card in
+            card.rail.rawValue.lowercased().contains(query)
+                || card.subtitle.lowercased().contains(query)
+                || card.badge.lowercased().contains(query)
+        }
+    }
+
     var body: some View {
-        Form {
-            Section("Private Funds Rails") {
-                ForEach(Self.rails, id: \.0) { target, symbol, subtitle in
-                    Button {
-                        onSelect(target)
-                    } label: {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: symbol)
-                                .font(.title3)
-                                .foregroundStyle(.tint)
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(target.rawValue)
-                                    .font(.headline)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Text(subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .flipsForRightToLeftLayoutDirection(true)
-                                .padding(.top, 3)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                TextField("Filter private rails…", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 320)
+
+                if filteredCards.isEmpty {
+                    Text(verbatim: "No private rails match “\(searchQuery)”.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LazyVGrid(columns: Self.grid, alignment: .leading, spacing: 12) {
+                        ForEach(filteredCards) { item in
+                            PrivateRailCatalogCard(
+                                item: item,
+                                onOpen: { onSelect(item.rail) },
+                                onExternalURL: onExternalURL
+                            )
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                 }
             }
+            .padding(16)
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .contentMargins(.top, 8, for: .scrollContent)
+        .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
+            searchQuery = ""
+        }
+    }
+}
+
+private struct PrivateRailCatalogCard: View {
+    let item: PrivateRailCatalogItem
+    let onOpen: () -> Void
+    let onExternalURL: (URL) -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: item.symbol)
+                    .font(.title3)
+                    .foregroundStyle(.tint)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.rail.rawValue)
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ShieldedWalletPill(
+                        words: item.badge,
+                        color: item.badgeColor,
+                        flexible: true
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+            Text(item.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                Button("Open") {
+                    onOpen()
+                }
+                .buttonStyle(.cloakProminent)
+                .controlSize(.small)
+                if let url = item.websiteURL {
+                    Button("Website") {
+                        onExternalURL(url)
+                    }
+                    .buttonStyle(.cloakPush)
+                    .controlSize(.small)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(isHovered ? Color.primary.opacity(0.06) : Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    isHovered ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
+                    lineWidth: 1
+                )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
     }
 }
 #endif

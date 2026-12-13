@@ -181,6 +181,12 @@ struct MainWorkspaceView: View {
                 if selection.followReturnLink() != nil { return true }
                 if selection.sphere == .cloudAndCredits, AppDelegate.current?.settingsSelection.cloudProvider != .wallets { AppDelegate.current?.settingsSelection.cloudProvider = .wallets; return true }
                 if selection.sphere == .localWork, selection.localWorkTab != .overview { selection.localWorkTab = .overview; return true }
+                #if CLOAK_DEV_PRIVATE_FUNDS
+                if selection.sphere == .privateFunds, selection.privateRail != .overview {
+                    selection.privateRail = .overview
+                    return true
+                }
+                #endif
             }
             if flags == [.command, .shift], key == "p", selection.sphere == .chat, let id = chat.selection {
                 if selection.poppedOutConversationID == id { AppDelegate.current?.dockPoppedOutConversation() } else { AppDelegate.current?.popOutConversation(id) }; return true

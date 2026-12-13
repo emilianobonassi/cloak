@@ -254,7 +254,7 @@ enum SettingsSearchIndex {
             .init(id: "cloud.dstack", title: "Dstack Hardware Enclaves", subtitle: "Verify NEAR AI and Phala Intel TDX gateway attestation and signed receipts", destination: .cloud(.phala), keywords: ["dstack", "tdx", "tee", "enclave", "attestation", "phala", "near", "hardware"]),
             .init(id: "cloud.trace_commons", title: "Trace Commons (Local Export)", subtitle: "Opt-in local Letta Trajectory v1 JSON export for NEAR AI Gateway", destination: .cloud(.near), keywords: ["trace", "commons", "letta", "trajectory", "export", "near", "gateway"]),
         ]
-        let privateFunds: [SettingsSearchEntry] = [
+        let privateFundsBase: [SettingsSearchEntry] = [
             .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
             .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
             .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds, keywords: ["zcash", "zec", "orchard", "shielded"]),
@@ -263,6 +263,19 @@ enum SettingsSearchIndex {
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
             .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
         ]
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        let privateFunds = privateFundsBase + [
+            .init(
+                id: "priv.tacit",
+                title: "Tacit & STARFISH V2",
+                subtitle: "Dev Preview: Dual-leg Ziren + SP1 archive verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
+                destination: .privateFunds,
+                keywords: ["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm", "prove"]
+            ),
+        ]
+        #else
+        let privateFunds = privateFundsBase
+        #endif
         let local: [SettingsSearchEntry] = [
             .init(
                 id: "local.swarm",

@@ -14,6 +14,13 @@ fn invoke(op: &str, params: Value) -> Value {
 #[test]
 fn starfish_dispatch_matches_dev_private_funds_feature() {
     let reg = invoke("starfish.registry", json!({}));
+    let catalog = invoke("providers.integration_catalog", json!({}));
+    assert_eq!(catalog["ok"], true, "{catalog}");
+    let has_tacit = catalog["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == "tacit");
     if cfg!(feature = "dev-private-funds") {
         assert_eq!(reg["ok"], true, "{reg}");
         assert!(reg["result"]["quantumStatusNotice"]
@@ -22,8 +29,10 @@ fn starfish_dispatch_matches_dev_private_funds_feature() {
             .contains("ML-KEM-768"));
         let chk = invoke("starfish.review_checklist", json!({ "path": "STARFISH" }));
         assert_eq!(chk["ok"], true, "{chk}");
+        assert!(has_tacit, "dev-private-funds catalog must expose tacit");
     } else {
         assert_eq!(reg["ok"], false, "{reg}");
         assert_eq!(reg["error"]["code"], "unknown_op");
+        assert!(!has_tacit, "release catalog must never expose tacit");
     }
 }
