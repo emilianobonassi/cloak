@@ -82,14 +82,15 @@ struct WalletsPane: View {
     var body: some View {
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         Group {
-            if !settings.securityProfile.allowsAnyCloud {
+            if !settings.securityProfile.allowsAnyCloud || settings.offlineSessionEnforced {
                 LocalOnlyDisabledPane(
                     title: "Wallets",
-                    message: "\(settings.securityProfile.title) turns off wallets and cloud keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) to use them.",
-                    profile: settings.securityProfile, showGeneral: showGeneral, arrivalTarget: .cloudAndFundsOverview)
-            } else if !settings.walletTermsAccepted && !previewBypassTerms && !breakUIBypassTerms {
-                WalletTermsGateView(settings: settings, embeddedInForm: true)
+                    message: settings.offlineSessionEnforced
+                        ? "Strict Offline Session is active — wallets and cloud keys are paused until you end the offline session."
+                        : "\(settings.securityProfile.title) turns off wallets and cloud keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) to use them.",
+                    profile: settings.offlineSessionEnforced ? .localOnly : settings.securityProfile, showGeneral: showGeneral, arrivalTarget: .cloudAndFundsOverview)
             } else {
+                let termsAccepted = settings.walletTermsAccepted || previewBypassTerms || breakUIBypassTerms
                 let unified = breakUIUnified ?? UnifiedBalanceBuilder.snapshot(settings: settings, wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode, payer: payer, nearMode: nearMode)
                 let activeFilter = previewSelectedTypes ?? selectedTypes
                 let taxonomy = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running)
@@ -97,7 +98,16 @@ struct WalletsPane: View {
                 let visibleProviders = activeFilter.isEmpty ? allowedProviders : allowedProviders.filter { taxonomy.matches(provider: $0, selected: activeFilter) }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        UnifiedBalanceCard(summary: unified, primaryActionTitle: (running || tokenReady) ? "Refresh All" : nil, primaryActionBusy: refreshingAll, lastRefreshedAt: lastRefreshedAt, arrivalTarget: .cloudAndFundsOverview, primaryAction: (running || tokenReady) ? { Task { await refreshAll() } } : nil, embeddedInForm: false)
+                        if termsAccepted {
+                            UnifiedBalanceCard(summary: unified, primaryActionTitle: (running || tokenReady) ? "Refresh All" : nil, primaryActionBusy: refreshingAll, lastRefreshedAt: lastRefreshedAt, arrivalTarget: .cloudAndFundsOverview, primaryAction: (running || tokenReady) ? { Task { await refreshAll() } } : nil, embeddedInForm: false)
+                        } else {
+                            HStack(spacing: 10) {
+                                Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
+                                Text("API-key and OAuth providers work right away. Accept Beta Wallet Terms to create or spend from self-custodial wallets.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                Button("Review Terms…") { activeSheet = .terms }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                            }.cloudOverviewSurface()
+                        }
                         if let breakVenice = breakUIVeniceMode {
                             VeniceAccountCreditSection(venice: breakVenice, running: tokenReady, compact: true, onManage: { openCloudProvider(.venice) }, embeddedInForm: false)
                         } else if settings.securityProfile.allowsTokenInference && settings.venicePays == .key && veniceMode.hasKey == true {
@@ -105,8 +115,8 @@ struct WalletsPane: View {
                         }
                         if !running { StartRow(supervisor: supervisor, download: download, showDetails: showStatus).cloudOverviewSurface() }
                         providersGallerySection(allowed: allowedProviders, visible: visibleProviders, activeFilter: activeFilter, taxonomy: taxonomy, torRunning: running)
-                        secretsBrokerCard
-                        inspectBridgeAndBackupCard
+                        if settings.securityProfile == .privateCloud { secretsBrokerCard }
+                        if termsAccepted { inspectBridgeAndBackupCard }
                         if settings.securityProfile == .anonCloud {
                             HStack(spacing: 8) {
                                 Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -116,23 +126,31 @@ struct WalletsPane: View {
                         }
                     }.frame(maxWidth: 960).padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity)
                 }
+                .onChange(of: selectedTypes) { _, next in
+                    let n = next.isEmpty ? allowedProviders.count : allowedProviders.filter { taxonomy.matches(provider: $0, selected: next) }.count
+                    AccessibilityNotification.Announcement("\(n) of \(allowedProviders.count) cloud providers shown").post()
+                }
             }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .terms: WalletTermsGateView(settings: settings, readOnly: true) { activeSheet = nil }.frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
+            case .terms: WalletTermsGateView(settings: settings, readOnly: settings.walletTermsAccepted) { activeSheet = nil }.frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
             case .recovery: WalletRecoverySheet(wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode)
             case .crossRailBridge: CrossRailBridgeSheet(supervisor: supervisor, settings: settings, wallet: wallet, veniceMode: veniceMode, arcMode: arcMode, payer: payer, openZkAPITab: { activeSheet = nil; openCloudProvider(.zkapi) }, onClose: { activeSheet = nil })
             case .externalURL(let url): ExternalBrowserConfirmSheet(url: url, onConfirm: { NSWorkspace.shared.open(url) }, onClose: { activeSheet = nil })
             }
         }
-        .task(id: "\(settings.walletTermsAccepted)-\(settings.securityProfile.rawValue)-\(running)-\(tokenReady)") { await refreshOnActive(running: running, tokenReady: tokenReady) }
+        .onChange(of: settings.walletTermsAccepted) { _, accepted in if accepted, case .terms = activeSheet { activeSheet = nil } }
+        .task(id: "\(settings.walletTermsAccepted)-\(settings.securityProfile.rawValue)-\(settings.offlineSessionEnforced)-\(running)-\(tokenReady)") { await refreshOnActive(running: running, tokenReady: tokenReady) }
         .onReturn { Task { await refreshOnActive(running: running, tokenReady: tokenReady) } }
     }
 
     private func refreshOnActive(running: Bool, tokenReady: Bool) async {
-        guard settings.securityProfile.allowsAnyCloud, settings.walletTermsAccepted else { return }
-        await refreshCompatKeys(); AppDelegate.current?.orbioMode.refreshStatus()
+        guard settings.securityProfile.allowsAnyCloud && !settings.offlineSessionEnforced else { return }
+        await refreshCompatKeys()
+        AppDelegate.current?.madeOrbioMode?.refreshStatus()
+        AppDelegate.current?.madeOpenGradientMode?.refreshStatus()
+        guard settings.walletTermsAccepted else { return }
         if settings.securityProfile.allowsTokenInference { await wallet.ensureLoaded() }
         if running || tokenReady { await refreshAll() }
     }
@@ -277,7 +295,7 @@ struct WalletsPane: View {
         case .boundless: "Pay per message · Tempo USDC.e"
         case .venice: settings.venicePays == .key ? "DIEM / credits · Private ZDR" : "Base USDC · Private ZDR"
         case .surplus: settings.surplusPays == .key ? "500+ models · Surplus API key" : "500+ models · Base USDC x402"
-        case .chutes: "Standard HTTPS · API key"; case .orbio: "Attested Incognito & Gateway"
+        case .chutes: settings.chutesE2EEEnabled ? "Attested E2EE required (501)" : "Standard HTTPS · API key"; case .orbio: "Attested Incognito & Gateway"
         case .openGradient: "OHTTP Relay & Base $OPG x402"; case .primeInference: "Prime Hosted & Gateway · API key"
         case .openRouter: settings.openrouterRequireZDR ? "ZDR pinned · API key" : "Multi-host router · API key"
         case .engy: settings.engyRequireZDR ? "Certified ZDR · API key" : "Worker pool · API key"
@@ -296,8 +314,14 @@ struct WalletsPane: View {
         case .orbio: return orbioStatus
         case .openGradient:
             let og = AppDelegate.current?.madeOpenGradientMode
+            if og?.status?.paymentUncertainPending == true { return .state("Payment pending", .attention) }
             return (og?.isPrivateConfigured == true || og?.walletAddress != nil) ? .state("Configured", .ready) : .state("Not set up", .off)
-        case .chutes, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .phala: return compatStatus(provider)
+        case .chutes: return settings.chutesE2EEEnabled ? .state("E2EE blocked (501)", .attention) : compatStatus(.chutes)
+        case .phala:
+            if AppDelegate.current?.phalaMode.proof != nil { return .state("Verified", .ready) }
+            if AppDelegate.current?.phalaMode.checkStop != nil { return .state("Check failed", .attention) }
+            return compatStatus(.phala)
+        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl: return compatStatus(provider)
         }
     }
 
@@ -327,7 +351,7 @@ struct WalletsPane: View {
     }
 
     private func refreshAll() async {
-        guard settings.securityProfile.allowsAnyCloud, settings.walletTermsAccepted, !refreshingAll else { return }
+        guard settings.securityProfile.allowsAnyCloud, !settings.offlineSessionEnforced, settings.walletTermsAccepted, !refreshingAll else { return }
         refreshingAll = true; defer { refreshingAll = false }
         if supervisor.phase == .running && settings.securityProfile.allowsZkAPI { payer.follow() }
         if settings.securityProfile.allowsTokenInference, !settings.tokenTor || supervisor.phase == .running {
@@ -363,16 +387,16 @@ private struct CloudProviderGalleryCard: View {
                 }.padding(.top, 3)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(provider.title).font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
+                Text(verbatim: provider.title).font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
                 ZStack(alignment: .topLeading) {
-                    Text(showModeLabel && displayMode != nil ? "Via \(displayMode!.label)" : rail).font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).opacity(active ? 0 : 1)
+                    Text(verbatim: showModeLabel && displayMode != nil ? "Via \(displayMode!.label)" : rail).font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).opacity(active ? 0 : 1)
                     if active { Button("Configure…", action: onConfigure).buttonStyle(.cloakProminent).controlSize(.small).transition(.opacity).accessibilityIdentifier("cloak.cloud.configure.\(provider.rawValue)") }
                 }.frame(minHeight: 30, alignment: .topLeading)
             }
             Spacer(minLength: 2)
             HStack(alignment: .bottom, spacing: 5) {
                 Spacer(minLength: 0)
-                if let statusAmount { Text(statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
+                if let statusAmount { Text(verbatim: statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
                 else if let statusPill { StatusPill(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false) }
                 if provider.websiteURL != nil {
                     Button(action: onOpenWebsite) {
@@ -386,7 +410,7 @@ private struct CloudProviderGalleryCard: View {
         .background(Color.primary.opacity(active ? 0.075 : 0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(active ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.085), lineWidth: active ? 1 : 0.75))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .focusable().focused($isFocused).onKeyPress(.return) { onConfigure(); return .handled }.onTapGesture { onConfigure() }.onHover { isHovered = $0 }.onDisappear { isHovered = false }
+        .focusable().focused($isFocused).onKeyPress(.return) { onConfigure(); return .handled }.onKeyPress(.space) { onConfigure(); return .handled }.onTapGesture { onConfigure() }.onHover { isHovered = $0 }.onDisappear { isHovered = false }
         .accessibilityElement(children: .contain).accessibilityAction(named: "Configure") { onConfigure() }.animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
     }
 }

@@ -130,7 +130,7 @@ public final class Door {
         public var title: String { switch self {
         case .local: "Local · Free"; case .near: "NEAR AI"; case .venice: "Venice · DIEM / Credits or Base USDC"
         case .surplus: "Surplus · Base USDC x402 / Key"; case .tempo: "Boundless · Tempo USDC.e"; case .zkapi: "Anon Inference · Unlinkable ETH"
-        case .primeInference: "Prime Inference · API Key"; case .openRouter: "OpenRouter · API Key / PKCE"
+        case .primeInference: "Prime Inference · API Key"; case .openRouter: "OpenRouter · API Key"
         case .engy: "Engy (SN53) · API Key"; case .deepInfra: "DeepInfra · Direct API Key"
         case .akashMl: "AkashML · Direct API Key"; case .chutes: "Chutes (SN64) · API Key"
         case .orbioIncognito: "Orbio Incognito · Attested Private Text"; case .orbioGateway: "Orbio Gateway · Standard Cloud"
@@ -138,6 +138,10 @@ public final class Door {
         case .phala: "Phala · Hardware TEE"
         } }
         public var usesSpendLedger: Bool { self != .local && self != .near }
+        /// Hardware-attested / encrypted enclave routes that must fail closed and never silently downgrade.
+        public var requiresStrictPrivacyBoundary: Bool {
+            switch self { case .near, .phala, .orbioIncognito, .openGradientPrivate, .openGradientVerified: true; default: false }
+        }
     }
 
     public struct Parts: Sendable {
@@ -145,7 +149,8 @@ public final class Door {
         let wallet: @Sendable () async throws -> String?, key: Remote.Key, sealing: @Sendable () async throws -> SymmetricKey?
         let macRoute: @Sendable () -> MacRoute, routeAllowed: @Sendable (MacRoute) -> String?
         let localModels, nearModels, veniceModels, surplusModels, phalaModels: @Sendable () async throws -> Data
-        let localComplete, localEmbeddings, nearComplete, phalaComplete: @Sendable (Data) async throws -> Data
+        let localComplete, localEmbeddings, nearComplete: @Sendable (Data) async throws -> Data
+        let phalaComplete: @Sendable (Data) async throws -> (reply: Data, evidence: PhalaEvidence?)
         let veniceComplete, surplusComplete: @Sendable (Data, String) async throws -> Data
         let compatModels: @Sendable (MacRoute) async throws -> Data
         let compatComplete: @Sendable (MacRoute, Data, String) async throws -> Data
@@ -174,7 +179,7 @@ public final class Door {
             surplusComplete: (@Sendable (Data, String) async throws -> Data)? = nil, preferredSurplusModel: @escaping @Sendable () -> String? = { nil },
             compatModels: (@Sendable (MacRoute) async throws -> Data)? = nil,
             compatComplete: (@Sendable (MacRoute, Data, String) async throws -> Data)? = nil,
-            phalaModels: (@Sendable () async throws -> Data)? = nil, phalaComplete: (@Sendable (Data) async throws -> Data)? = nil,
+            phalaModels: (@Sendable () async throws -> Data)? = nil, phalaComplete: (@Sendable (Data) async throws -> (reply: Data, evidence: PhalaEvidence?))? = nil,
             preferredModel: @escaping @Sendable (Payment) -> String? = { _ in nil }, forcedModel: @escaping @Sendable () -> String? = { nil },
             spendLedger: SpendLedger = SpendLedger(), spendPolicy: @escaping @Sendable () -> SpendPolicy = { .disabled },
             requestMaxMicroUSD: @escaping @Sendable (Payment) -> UInt64 = { _ in 50_000 },
@@ -667,8 +672,8 @@ public final class Door {
         return rec.policy.localOnly ? [.local] : configuredRoutes(primary: primary, policy: rec.policy)
     }
     private func configuredRoutes(primary: MacRoute, policy: AgentAppPolicy) -> [MacRoute] {
-        // Orbio Incognito must fail closed and never silently downgrade to non-attested routes.
-        if primary == .orbioIncognito { return [.orbioIncognito] }
+        // Strict hardware-attested/encrypted routes must fail closed and never silently downgrade.
+        if primary.requiresStrictPrivacyBoundary { return [primary] }
         var seen: Set<MacRoute> = [primary], list = [primary]
         for alt in policy.allowedAlternatives where seen.insert(alt).inserted { list.append(alt) }
         if primary.isCloud { for a in parts.autoFailoverRoutes(primary) where a.isCloud && seen.insert(a).inserted { list.append(a) } }
@@ -1060,7 +1065,11 @@ public final class Door {
                 catch { logger.error("door NEAR completion failed: \(String(describing: error), privacy: .private)"); throw Failure(502, "near_failed", error.localizedDescription) }
             case .phala:
                 dispatchedPaid = true
-                do { completion = try await parts.phalaComplete(ready.body) }
+                do {
+                    let ans = try await parts.phalaComplete(ready.body)
+                    completion = ans.reply
+                    if let ev = ans.evidence { note(ready.listed) { $0.sentReceipt?.phala = ev } }
+                }
                 catch let s as NearStop {
                     if !s.sent { definitePreCharge = true }; logger.error("door Phala stopped: \(s.kind.rawValue, privacy: .public) \(s.text, privacy: .private)")
                     throw switch s.kind {
@@ -1240,9 +1249,12 @@ public final class Door {
         }
     }
 
-    internal nonisolated static func isDefinitePreChargeFailure(_ error: Failure) -> Bool {
-        [400, 401, 402, 403, 404, 422, 429].contains(error.status) || [
+    public nonisolated static func isDefinitePreChargeFailure(_ error: Failure) -> Bool {
+        [400, 401, 402, 403, 404, 422, 429, 501].contains(error.status) || [
             "no_funds", "no_wallet", "model_not_found", "model_unavailable", "capability_unsupported",
+            "offline_session", "offline_session_enforced", "security_profile_blocked", "wallet_terms_required",
+            "network_not_allowed", "invalid_request", "disallowed_url", "budget_limit_exceeded",
+            "venice_topup_pending", "chutes_e2ee_not_configured", "tor_required",
             "orbio_tor_not_qualified", "orbio_worker_unavailable", "orbio_trust_policy_outdated",
             "orbio_broker_blocked", "orbio_not_connected", "orbio_scope_required", "orbio_profile_blocked",
             "orbio_incognito_unavailable", "orbio_gateway_unavailable",

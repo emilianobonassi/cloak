@@ -115,42 +115,41 @@ struct SettingsView: View {
     enum CloudProviderTab: String, CaseIterable, Identifiable {
         case wallets, near, phala, boundless, venice, surplus, primeInference, openRouter, engy, deepInfra, akashMl, chutes, orbio, openGradient, zkapi
         var id: Self { self }
-        var title: String {
+        private typealias Meta = (title: String, symbol: String, url: String?, tax: String)
+        private var meta: Meta {
             switch self {
-            case .wallets: "Overview"; case .boundless: "Boundless"; case .near: "NEAR AI"; case .phala: "Phala"; case .surplus: "Surplus"; case .venice: "Venice"; case .zkapi: "Anon Inference"
-            case .primeInference: "Prime"; case .openRouter: "OpenRouter"; case .engy: "Engy"; case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"; case .chutes: "Chutes"; case .orbio: "Orbio"; case .openGradient: "OpenGradient"
+            case .wallets: ("Overview", "creditcard", nil, "")
+            case .boundless: ("Boundless", "arrow.triangle.branch", "https://boundless.network", "boundless")
+            case .near: ("NEAR AI", "cpu", "https://cloud.near.ai", "near")
+            case .phala: ("Phala", "memorychip", "https://phala.com", "phala")
+            case .surplus: ("Surplus", "chart.line.downtrend.xyaxis", "https://surplusintelligence.ai", "surplus")
+            case .venice: ("Venice", "bolt.shield", "https://venice.ai", "venice")
+            case .zkapi: ("Anon Inference", "theatermasks", "https://zkapi.openanonymity.ai", "zkapi")
+            case .primeInference: ("Prime", "sparkles", "https://www.primeintellect.ai", "prime_inference")
+            case .openRouter: ("OpenRouter", "point.3.connected.trianglepath.dotted", "https://openrouter.ai", "openrouter")
+            case .engy: ("Engy", "bolt.horizontal.circle", "https://engy.ai", "engy")
+            case .deepInfra: ("DeepInfra", "server.rack", "https://deepinfra.com", "deepinfra")
+            case .akashMl: ("AkashML", "cloud", "https://akashml.com", "akashml")
+            case .chutes: ("Chutes", "lock.shield", "https://chutes.ai", "chutes")
+            case .orbio: ("Orbio", "circle.dashed.inset.filled", "https://www.orbio.so", "orbio")
+            case .openGradient: ("OpenGradient", "checkmark.shield", "https://opengradient.ai", "opengradient")
             }
         }
-        var symbol: String {
-            switch self {
-            case .wallets: "creditcard"; case .boundless: "arrow.triangle.branch"; case .near: "cpu"; case .phala: "memorychip"; case .surplus: "chart.line.downtrend.xyaxis"; case .venice: "bolt.shield"; case .zkapi: "theatermasks"
-            case .primeInference: "sparkles"; case .openRouter: "point.3.connected.trianglepath.dotted"; case .engy: "bolt.horizontal.circle"; case .deepInfra: "server.rack"; case .akashMl: "cloud"; case .chutes: "lock.shield"; case .orbio: "circle.dashed.inset.filled"; case .openGradient: "checkmark.shield"
-            }
-        }
-        var websiteURL: URL? {
-            switch self {
-            case .wallets: nil; case .zkapi: URL(string: "https://zkapi.openanonymity.ai"); case .near: URL(string: "https://cloud.near.ai"); case .phala: URL(string: "https://phala.com"); case .boundless: URL(string: "https://boundless.network")
-            case .venice: URL(string: "https://venice.ai"); case .surplus: URL(string: "https://surplusintelligence.ai"); case .chutes: URL(string: "https://chutes.ai"); case .orbio: URL(string: "https://www.orbio.so")
-            case .openGradient: URL(string: "https://opengradient.ai"); case .primeInference: URL(string: "https://www.primeintellect.ai"); case .openRouter: URL(string: "https://openrouter.ai")
-            case .engy: URL(string: "https://engy.ai"); case .deepInfra: URL(string: "https://deepinfra.com"); case .akashMl: URL(string: "https://akashml.com")
-            }
-        }
+        var title: String { meta.title }
+        var symbol: String { meta.symbol }
+        var websiteURL: URL? { meta.url.flatMap(URL.init(string:)) }
+        var taxonomyID: String { meta.tax }
         static let allProviders: [CloudProviderTab] = [
             .zkapi, .near, .venice, .orbio, .phala, .openGradient, .surplus,
             .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl,
         ]
-        var taxonomyID: String {
-            switch self {
-            case .wallets: ""; case .zkapi: "zkapi"; case .near: "near"; case .phala: "phala"; case .orbio: "orbio"; case .openGradient: "opengradient"
-            case .venice: "venice"; case .surplus: "surplus"; case .boundless: "boundless"; case .chutes: "chutes"
-            case .engy: "engy"; case .openRouter: "openrouter"; case .primeInference: "prime_inference"; case .deepInfra: "deepinfra"; case .akashMl: "akashml"
-            }
-        }
         func isAllowed(in profile: SecurityProfile) -> Bool {
             switch self {
             case .wallets: profile.allowsAnyCloud
-            case .boundless, .surplus, .venice, .phala, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbio, .openGradient: profile.allowsTokenInference
-            case .near: profile.allowsNear; case .zkapi: profile.allowsZkAPI
+            case .boundless, .surplus, .venice, .phala, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbio, .openGradient:
+                profile.allowsTokenInference
+            case .near: profile.allowsNear
+            case .zkapi: profile.allowsZkAPI
             }
         }
     }

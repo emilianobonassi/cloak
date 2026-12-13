@@ -192,6 +192,7 @@ extension Chat {
         let p = activePayProvider(for: conversation)
         if p == .primeInference { return settings.primeTor }
         if p.usesOrbioTor { return settings.orbioTor }
+        if p == .primeInference { return settings.primeTor }
         return p.usesTokenTor ? settings.tokenTor : false
     }
 
@@ -210,7 +211,8 @@ extension Chat {
             Task { await phalaMode.refreshModels() }
             return
         }
-        guard changed, settings.walletTermsAccepted, supervisor.phase == .running || !settings.tokenTor else { return }
+        let keyMode = (provider == .venice && settings.venicePays == .key) || (provider == .surplus && settings.surplusPays == .key)
+        guard changed, keyMode || settings.walletTermsAccepted, supervisor.phase == .running || !settings.tokenTor else { return }
         Task {
             switch provider {
             case .boundless: await wallet.refresh()

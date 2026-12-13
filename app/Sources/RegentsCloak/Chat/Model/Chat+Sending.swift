@@ -164,13 +164,17 @@ extension Chat {
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 runSendTask(turn) {
                     do {
+                        if let blk = self.phalaMode.sendBlock { throw NearStop(kind: .request, sent: false, text: blk) }
                         let body = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: nil)
                         guard let route else { throw NearStop(kind: .connect, sent: false, text: "Tor is not running") }
                         let answer = try await self.phalaMode.send(body, route: route)
                         let (rawText, tokens) = Self.parseCompatCompletion(answer.reply)
                         guard !rawText.isEmpty else { throw NearStop(kind: .reply, sent: true, text: "Phala's reply carried no text") }
+                        let usage = CloudUsageReceipt.forProviderCompletion(
+                            rail: "Phala account (API key)", promptTokens: tokens?.input, answerTokens: tokens?.output,
+                            inputPerMillionUSD: self.phalaMode.selectedModel.inputPerMillion, outputPerMillionUSD: self.phalaMode.selectedModel.outputPerMillion)
                         self.sentCloudReceipts[turn]?.phala = answer.evidence
-                        self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens)
+                        self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens, usage: usage)
                     } catch {
                         let stop = error as? NearStop ?? NearStop(kind: .request, sent: false, text: error.localizedDescription)
                         if stop.sent { self.applyUsageReceipt(.unresolvedProvider(rail: "Phala account (API key)", reason: stop.kind.rawValue), for: turn) }
@@ -181,6 +185,7 @@ extension Chat {
 
             default:
                 let provider = settings.payProvider, modelID = settings.compatModel(for: provider)
+                let fk: SpendFundingKind = provider == .openGradientVerified ? .walletPayment : .accountCredit
                 stampTokenProvider(provider, on: &conversation)
                 guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 runSendTask(turn) {
@@ -189,15 +194,22 @@ extension Chat {
                         let resData = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
                         let (rawText, tokens) = Self.parseCompatCompletion(resData)
                         guard !rawText.isEmpty else {
+                            self.applyUsageReceipt(.unresolvedProvider(rail: provider.macRoute.title, fundingKind: fk, reason: "empty_response"), for: turn)
                             self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: "\(provider.shortTitle) returned an empty response.", sent: true)))
                             return
                         }
-                        self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens)
+                        let usage = CloudUsageReceipt.forProviderCompletion(
+                            rail: provider.macRoute.title,
+                            fundingKind: fk,
+                            promptTokens: tokens?.input,
+                            answerTokens: tokens?.output
+                        )
+                        self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens, usage: usage)
                     } catch {
                         let doorErr = error as? CloakDoor.Failure
+                        let sent = doorErr.map { !Door.isDefinitePreChargeFailure($0) } ?? false
+                        if sent { self.applyUsageReceipt(.unresolvedProvider(rail: provider.macRoute.title, fundingKind: fk, reason: doorErr?.code), for: turn) }
                         let msg = doorErr?.message ?? error.localizedDescription
-                        let localPreSendCodes: Set<String> = ["security_profile_blocked", "offline_session_enforced", "chutes_e2ee_not_configured", "tor_required", "invalid_request", "disallowed_url", "opengradient_wallet_missing", "wallet_terms_required", "budget_limit_exceeded"]
-                        let sent = doorErr.map { !(localPreSendCodes.contains($0.code) || $0.status == 400 || $0.status == 403 || $0.status == 501) } ?? false
                         self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: msg, sent: sent)))
                     }
                 }

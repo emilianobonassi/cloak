@@ -404,7 +404,7 @@ final class AppSettings {
     var surplusModel: SurplusChoice? { get { codable(\.surplusModel, key: Key.surplusModel.rawValue) } set { writeCodable(\.surplusModel, key: Key.surplusModel.rawValue, newValue) } }
     var surplusPays: SurplusChat.Pays { get { raw(\.surplusPays, .surplusPays, default: .wallet) } set { write(\.surplusPays, .surplusPays, newValue.rawValue) } }
     var surplusPrivacyLevel: SurplusPrivacyLevel { get { raw(\.surplusPrivacyLevel, .surplusPrivacyLevel, default: .default) } set { write(\.surplusPrivacyLevel, .surplusPrivacyLevel, newValue.rawValue) } }
-    var surplusRequireZDR: Bool { get { bool(\.surplusRequireZDR, .surplusRequireZDR) } set { write(\.surplusRequireZDR, .surplusRequireZDR, newValue) } }
+    var surplusRequireZDR: Bool { get { bool(\.surplusRequireZDR, .surplusRequireZDR, default: true) } set { write(\.surplusRequireZDR, .surplusRequireZDR, newValue) } }
     var surplusTrustedOnly: Bool { get { bool(\.surplusTrustedOnly, .surplusTrustedOnly, default: true) } set { write(\.surplusTrustedOnly, .surplusTrustedOnly, newValue) } }
     var surplusRouteObjective: SurplusRouteObjective { get { raw(\.surplusRouteObjective, .surplusRouteObjective, default: .price) } set { write(\.surplusRouteObjective, .surplusRouteObjective, newValue.rawValue) } }
     var surplusMaxTurnMicroUSD: UInt64 {
@@ -682,74 +682,32 @@ enum PayProvider: String, CaseIterable, Identifiable, Sendable {
     var isCompat: Bool { ![.venice, .surplus, .boundless, .phala].contains(self) }
     var usesOrbioTor: Bool { self == .orbioIncognito || self == .orbioGateway }
     var usesTokenTor: Bool { !isCompat || self == .openGradientPrivate || self == .openGradientVerified }
-    var macRoute: Door.MacRoute {
+    private typealias Meta = (route: Door.MacRoute, tab: SettingsView.CloudProviderTab, kc: ProviderKeychain?, model: String, title: String, short: String, sub: String)
+    private var meta: Meta {
         switch self {
-        case .venice: .venice; case .surplus: .surplus; case .boundless: .tempo; case .phala: .phala
-        case .orbioIncognito: .orbioIncognito; case .orbioGateway: .orbioGateway
-        case .openGradientPrivate: .openGradientPrivate; case .openGradientVerified: .openGradientVerified
-        case .primeInference: .primeInference; case .openRouter: .openRouter; case .engy: .engy
-        case .deepInfra: .deepInfra; case .akashMl: .akashMl; case .chutes: .chutes
+        case .venice: (.venice, .venice, nil, "", "Venice (Base USDC)", "Venice", "Zero-retention")
+        case .surplus: (.surplus, .surplus, nil, "", "Surplus (Base USDC / Key)", "Surplus", "Order-book")
+        case .boundless: (.tempo, .boundless, nil, "", "Boundless (Tempo USDC.e)", "Boundless", "Tempo USDC.e")
+        case .phala: (.phala, .phala, .phala, PhalaModel.defaultID, "Phala", "Phala", "Verified TEE · API key")
+        case .orbioIncognito: (.orbioIncognito, .orbio, nil, "phala/deepseek/deepseek-v3.2", "Orbio Incognito (TEE)", "Orbio Incognito", "Attested TEE · Orbio OAuth")
+        case .orbioGateway: (.orbioGateway, .orbio, nil, "anthropic/claude-sonnet-4-5", "Orbio Gateway", "Orbio Gateway", "Model gateway · Orbio OAuth")
+        case .openGradientPrivate: (.openGradientPrivate, .openGradient, nil, "anthropic/claude-haiku-4-5", "OpenGradient Private (OHTTP)", "OpenGradient Private", "Confidential OHTTP · Nitro TEE")
+        case .openGradientVerified: (.openGradientVerified, .openGradient, nil, "anthropic/claude-haiku-4-5", "OpenGradient Verified ($OPG)", "OpenGradient Verified", "Pinned TLS · Base $OPG x402")
+        case .primeInference: (.primeInference, .primeInference, .prime, "qwen/qwen3-235b-a22b-instruct-2507", "Prime Intellect", "Prime", "Prime Hosted & Gateway · API key")
+        case .openRouter: (.openRouter, .openRouter, .openrouter, "anthropic/claude-sonnet-4", "OpenRouter", "OpenRouter", "Allowlisted routing · API key")
+        case .engy: (.engy, .engy, .engy, "meta-llama/Llama-3.3-70B-Instruct", "Engy", "Engy", "ZDR & TOPLOC toggles · API key")
+        case .deepInfra: (.deepInfra, .deepInfra, .deepinfra, "deepseek-ai/DeepSeek-V3", "DeepInfra", "DeepInfra", "Direct OpenAI host · API key")
+        case .akashMl: (.akashMl, .akashMl, .akashml, "Meta-Llama-3-3-70B-Instruct", "AkashML", "AkashML", "Direct AkashML host · API key")
+        case .chutes: (.chutes, .chutes, .chutes, "deepseek-ai/DeepSeek-V3-0324", "Chutes", "Chutes", "HTTPS serving · API key")
         }
     }
-    var cloudTab: SettingsView.CloudProviderTab {
-        switch self {
-        case .venice: .venice; case .surplus: .surplus; case .boundless: .boundless; case .phala: .phala
-        case .orbioIncognito, .orbioGateway: .orbio
-        case .openGradientPrivate, .openGradientVerified: .openGradient
-        case .primeInference: .primeInference; case .openRouter: .openRouter; case .engy: .engy
-        case .deepInfra: .deepInfra; case .akashMl: .akashMl; case .chutes: .chutes
-        }
-    }
-    var providerKeychain: ProviderKeychain? {
-        switch self {
-        case .primeInference: .prime; case .openRouter: .openrouter; case .engy: .engy
-        case .deepInfra: .deepinfra; case .akashMl: .akashml; case .chutes: .chutes; case .phala: .phala
-        default: nil
-        }
-    }
-    var defaultModelID: String {
-        switch self {
-        case .phala: PhalaModel.defaultID
-        case .orbioIncognito: "phala/deepseek/deepseek-v3.2"
-        case .orbioGateway: "anthropic/claude-sonnet-4-5"
-        case .openGradientPrivate, .openGradientVerified: "anthropic/claude-haiku-4-5"
-        case .primeInference: "qwen/qwen3-235b-a22b-instruct-2507"
-        case .openRouter: "anthropic/claude-sonnet-4"
-        case .engy: "meta-llama/Llama-3.3-70B-Instruct"
-        case .deepInfra: "deepseek-ai/DeepSeek-V3"
-        case .akashMl: "Meta-Llama-3-3-70B-Instruct"
-        case .chutes: "deepseek-ai/DeepSeek-V3-0324"
-        case .venice, .surplus, .boundless: ""
-        }
-    }
-    var title: String {
-        switch self {
-        case .venice: "Venice (Base USDC)"; case .surplus: "Surplus (Base USDC / Key)"; case .boundless: "Boundless (Tempo USDC.e)"; case .phala: "Phala"
-        case .orbioIncognito: "Orbio Incognito (TEE)"; case .orbioGateway: "Orbio Gateway"
-        case .openGradientPrivate: "OpenGradient Private (OHTTP)"; case .openGradientVerified: "OpenGradient Verified ($OPG)"
-        case .primeInference: "Prime Intellect"; case .openRouter: "OpenRouter"; case .engy: "Engy"
-        case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"; case .chutes: "Chutes"
-        }
-    }
-    var shortTitle: String {
-        switch self {
-        case .venice: "Venice"; case .surplus: "Surplus"; case .boundless: "Boundless"; case .phala: "Phala"
-        case .orbioIncognito: "Orbio Incognito"; case .orbioGateway: "Orbio Gateway"
-        case .openGradientPrivate: "OpenGradient Private"; case .openGradientVerified: "OpenGradient Verified"
-        case .primeInference: "Prime"; case .openRouter: "OpenRouter"; case .engy: "Engy"
-        case .deepInfra: "DeepInfra"; case .akashMl: "AkashML"; case .chutes: "Chutes"
-        }
-    }
-    var pickerSubtitle: String {
-        switch self {
-        case .orbioIncognito: "Attested TEE · Orbio OAuth"; case .orbioGateway: "Model gateway · Orbio OAuth"
-        case .openGradientPrivate: "Confidential OHTTP · Nitro TEE"; case .openGradientVerified: "Pinned TLS · Base $OPG x402"
-        case .primeInference: "Prime Hosted & Gateway · API key"; case .openRouter: "Allowlisted routing · API key"
-        case .engy: "ZDR & TOPLOC toggles · API key"; case .deepInfra: "Direct OpenAI host · API key"
-        case .akashMl: "Direct AkashML host · API key"; case .chutes: "HTTPS serving · API key"
-        case .venice: "Zero-retention"; case .surplus: "Order-book"; case .boundless: "Tempo USDC.e"; case .phala: "Verified TEE · API key"
-        }
-    }
+    var macRoute: Door.MacRoute { meta.route }
+    var cloudTab: SettingsView.CloudProviderTab { meta.tab }
+    var providerKeychain: ProviderKeychain? { meta.kc }
+    var defaultModelID: String { meta.model }
+    var title: String { meta.title }
+    var shortTitle: String { meta.short }
+    var pickerSubtitle: String { meta.sub }
 }
 struct SurplusChoice: Codable, Equatable, Sendable { let id: String; let name: String }
 struct VeniceChoice: Codable, Equatable, Sendable { let id: String; let name: String; let tier: VeniceTier }

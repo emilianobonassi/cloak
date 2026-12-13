@@ -68,7 +68,7 @@ final class VeniceMode: EVMWalletMode {
 
     private func setUncertainTopUp(_ value: VeniceTopUpGuard?) { uncertainTopUp = value; settings.veniceUncertainTopUp = value }
 
-    var running: Bool { settings.securityProfile.allowsTokenInference && settings.walletTermsAccepted && (!settings.tokenTor || supervisor.phase == .running) }
+    var running: Bool { settings.securityProfile.allowsTokenInference && (settings.venicePays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
     var working: Int { reading + (adding ? 1 : 0) + (presence == .creating ? 1 : 0) }
 
     func accountReadiness(at now: Date = .now) -> AccountReadiness {
@@ -126,6 +126,7 @@ final class VeniceMode: EVMWalletMode {
         if !running && !canAutoStart { return "Start Tor to send." }
         switch conversation?.venice?.pays ?? settings.venicePays {
         case .wallet:
+            guard settings.walletTermsAccepted else { return "Accept Beta Wallet Terms in Settings → Cloud to use Venice Base USDC." }
             switch presence {
             case .held: break
             case .looking: return "Reading Venice wallet…"
@@ -238,7 +239,7 @@ final class VeniceMode: EVMWalletMode {
         guard running else { return }
         balancesGeneration &+= 1; let gen = balancesGeneration
         if hasKey == true { await refreshKeyAccount() }
-        guard balancesGeneration == gen, !Task.isCancelled, running, let address = presence.address else { return }
+        guard balancesGeneration == gen, !Task.isCancelled, running, settings.walletTermsAccepted, let address = presence.address else { return }
         let venice = Venice(auth: .wallet(signer(address)), transport: transport(walletIdentity))
         do throws(RemoteStop) {
             reading += 1; defer { reading -= 1 }

@@ -105,7 +105,7 @@ public enum CloudSpendAnalytics {
     ) -> Summary {
         let cutoff = timeframe.cutoff(relativeTo: now, calendar: calendar); var collected: [Event] = []
         for conv in conversations where !conv.isLlama {
-            let inferred = conv.isNear ? "near" : ((conv.isSurplus || conv.tokenProvider == "surplus") ? "surplus" : ((conv.isVenice || conv.tokenProvider == "venice") ? "venice" : (conv.tokenProvider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap({ $0.isEmpty ? nil : $0 }) ?? (conv.isToken ? "boundless" : "zkapi")))
+            let inferred = conv.isNear ? "near" : (conv.isSurplus ? "surplus" : (conv.isVenice ? "venice" : (conv.isToken ? matchProvider(conv.tokenProvider, fallback: "boundless", matchAnon: false) : "zkapi")))
             for turn in conv.turns {
                 guard let u = turn.cloudUsage else { continue }
                 let pid = matchProvider(u.railLabel, fallback: inferred, matchAnon: false), ts = turn.answeredAt ?? conv.created
@@ -212,28 +212,34 @@ public enum CloudSpendAnalytics {
     public static func saveCSVOwnerOnly(summary: Summary, to url: URL) throws { try Places.writeOwnerOnlyAtomically(Data(exportCSV(summary: summary).utf8), to: url) }
     public static func saveJSONOwnerOnly(summary: Summary, to url: URL) throws { try Places.writeOwnerOnlyAtomically(try exportJSON(summary: summary), to: url) }
 
-    package static func matchProvider(_ raw: String?, fallback: String, matchAnon: Bool) -> String {
+    private static let providerMeta: [(id: String, name: String, keys: [String])] = [
+        ("surplus", "Surplus", ["surplus"]),
+        ("venice", "Venice", ["venice"]),
+        ("boundless", "Boundless", ["boundless", "tempo"]),
+        ("orbio_gateway", "Orbio Gateway", ["orbio_gateway", "orbiogateway", "orbio gateway"]),
+        ("orbio_incognito", "Orbio Incognito", ["orbio_incognito", "orbioincognito", "orbio incognito", "orbio"]),
+        ("opengradient_verified", "OpenGradient Verified", ["opengradient_verified", "opengradientverified", "opengradient verified", "opg"]),
+        ("opengradient_private", "OpenGradient Private", ["opengradient_private", "opengradientprivate", "opengradient private", "opengradient"]),
+        ("phala", "Phala", ["phala"]),
+        ("near", "NEAR AI", ["near"]),
+        ("prime_inference", "Prime", ["prime_inference", "primeinference", "prime inference", "prime"]),
+        ("openrouter", "OpenRouter", ["openrouter"]),
+        ("engy", "Engy", ["engy"]),
+        ("deepinfra", "DeepInfra", ["deepinfra"]),
+        ("akashml", "AkashML", ["akashml"]),
+        ("chutes", "Chutes", ["chutes"]),
+    ]
+
+    public static func matchProvider(_ raw: String?, fallback: String, matchAnon: Bool = false) -> String {
         guard let l = raw?.lowercased() else { return fallback }
-        if l.contains("surplus") { return "surplus" }
-        if l.contains("venice") { return "venice" }
-        if l.contains("boundless") || l.contains("tempo") { return "boundless" }
-        if l.contains("near") { return "near" }
-        if l.contains("orbio") { return l.contains("gateway") ? "orbio_gateway" : "orbio_incognito" }
-        if l.contains("opengradient") { return l.contains("verified") || l.contains("opg") ? "opengradient_verified" : "opengradient_private" }
-        for (needle, id) in [("phala", "phala"), ("openrouter", "openrouter"), ("prime", "prime_inference"), ("engy", "engy"), ("deepinfra", "deepinfra"), ("akashml", "akashml"), ("chutes", "chutes")] where l.contains(needle) { return id }
+        if let hit = providerMeta.first(where: { $0.keys.contains(where: l.contains) }) { return hit.id }
         if l.contains("zkapi") || (matchAnon ? l.contains("anon") : l.contains("eth deposit")) { return "zkapi" }
         return fallback
     }
 
     public static func displayName(for providerID: String) -> String {
-        switch providerID {
-        case "surplus": "Surplus"; case "venice": "Venice"; case "boundless": "Boundless"; case "near": "NEAR AI"; case "zkapi": "Anon Inference"
-        case "phala": "Phala"; case "orbio_incognito", "orbioincognito": "Orbio Incognito"; case "orbio_gateway", "orbiogateway": "Orbio Gateway"
-        case "opengradient_private", "opengradientprivate": "OpenGradient Private"; case "opengradient_verified", "opengradientverified": "OpenGradient Verified"
-        case "prime_inference", "primeinference": "Prime"; case "openrouter": "OpenRouter"; case "engy": "Engy"
-        case "deepinfra": "DeepInfra"; case "akashml": "AkashML"; case "chutes": "Chutes"
-        default: providerID.capitalized
-        }
+        providerMeta.first { $0.id == providerID || $0.keys.contains(providerID) }?.name
+            ?? (providerID == "zkapi" ? "Anon Inference" : providerID.capitalized)
     }
     private static func decimalString(_ microUnits: UInt64) -> String { String(format: "%llu.%06llu", microUnits / 1_000_000, microUnits % 1_000_000) }
     private static func escapeCSVField(_ raw: String) -> String {

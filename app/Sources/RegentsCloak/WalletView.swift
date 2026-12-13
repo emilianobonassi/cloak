@@ -643,7 +643,11 @@ struct VeniceFundsSections: View {
         } footer: {
             Text(settings.venicePays == .key ? "Uses daily DIEM credits or account credits on your Venice Inference API key. No Base USDC wallet needed." : "Separate wallet-funded x402 prepaid credit from Base USDC on this Mac (does not use Venice account DIEM credits).").foregroundStyle(.secondary)
         }
-        if settings.venicePays == .wallet { walletSections } else { keySection }
+        if settings.venicePays == .wallet {
+            if settings.walletTermsAccepted { walletSections } else {
+                Section { Text("Accept Beta Wallet Terms in Cloud AI → Overview to create or spend from a Base USDC wallet.").font(.callout).foregroundStyle(.secondary) }
+            }
+        } else { keySection }
         modelsSection
             .onChange(of: settings.venicePays) { _, next in
                 if next == .key, running, venice.hasKey == true, venice.keyAccount == nil { Task { await venice.refreshKeyAccount() } }
@@ -672,7 +676,7 @@ struct VeniceFundsSections: View {
                     if let funds = venice.funds { Text("\(funds.dollars.formatted(.currency(code: "USD"))) USDC").monospacedDigit() }
                     else if venice.fundsFailed {
                         HStack(spacing: 6) {
-                            Text("Couldn't read over Tor").foregroundStyle(.secondary)
+                            Text(settings.tokenTor ? "Couldn't read over Tor" : "Couldn't read balance").foregroundStyle(.secondary)
                             if running { Button(venice.working > 0 ? "Checking…" : "Try Again") { Task { await venice.refreshBalances() } }.controlSize(.small).disabled(venice.working > 0) }
                         }
                     } else { Unread(running: running, what: "Base USDC balance") }

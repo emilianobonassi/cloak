@@ -69,7 +69,7 @@ final class SurplusMode: EVMWalletMode {
     }
 
     private func setUncertainPayment(_ value: SurplusPaymentGuard?) { uncertainPayment = value; settings.surplusUncertainPayment = value }
-    var running: Bool { settings.securityProfile.allowsTokenInference && settings.walletTermsAccepted && (!settings.tokenTor || supervisor.phase == .running) }
+    var running: Bool { settings.securityProfile.allowsTokenInference && (settings.surplusPays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
     var isBaseNetworkBlocked: Bool { let p = AppSettings.spendPolicy(in: .standard); return p.enabled && !p.allowedNetworks.contains(.base) }
     private static let baseBlockedMessage = "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."
     var working: Int { reading + (probing ? 1 : 0) + (approvingPermit2 ? 1 : 0) + (presence == .creating ? 1 : 0) }
@@ -131,7 +131,6 @@ final class SurplusMode: EVMWalletMode {
 
     func sendBlock(for conversation: Conversation) -> String? {
         guard settings.securityProfile.allowsTokenInference else { return settings.securityProfile.refusalMessage(for: "Surplus") }
-        guard settings.walletTermsAccepted else { return "Accept wallet terms in Settings → Cloud to use Surplus." }
         let cfg = conversation.surplus ?? newChat
         if cfg.requireZDR, let c = providerCatalog, !c.zdrRoutingAvailable { return "Surplus Zero Data Retention is currently unavailable upstream (Cloak refuses to downgrade)." }
         if cfg.privacyLevel != .default, let c = providerCatalog, !c.minPrivacyAvailable { return "Surplus privacy level enforcement is currently unavailable upstream (Cloak refuses to downgrade)." }
@@ -140,6 +139,7 @@ final class SurplusMode: EVMWalletMode {
             if hasKey != true { return "Add your Surplus buyer API key (inf_…) in Settings → Cloud → Surplus." }
             return keyAccount?.canSpend == false ? "Your Surplus account balance is empty." : nil
         case .wallet:
+            guard settings.walletTermsAccepted else { return "Accept wallet terms in Settings → Cloud to use Surplus." }
             if isBaseNetworkBlocked { return Self.baseBlockedMessage }
             if paymentUncertain { return "Waiting for an earlier signed Base USDC payment to clear before signing another." }
             switch presence {
@@ -198,7 +198,7 @@ final class SurplusMode: EVMWalletMode {
     func refreshBalances() async {
         guard running else { return }
         balancesGeneration &+= 1; let gen = balancesGeneration; reading += 1; defer { reading = max(0, reading - 1) }
-        if let address = presence.address {
+        if settings.walletTermsAccepted, let address = presence.address {
             do throws(RemoteStop) {
                 let s = try await Remote.surplusPermit2Status(address: address, exchange: exchange); guard gen == balancesGeneration else { return }
                 funds = s.usdcBalance; permit2Allowance = s.permit2Allowance; baseEthBalanceWei = s.ethBalanceWei; hasPermit2Gas = s.hasMinimumGas; fundsFailed = false

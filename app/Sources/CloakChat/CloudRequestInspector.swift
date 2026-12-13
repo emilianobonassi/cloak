@@ -137,7 +137,52 @@ public struct CloudUsageReceipt: Codable, Sendable, Equatable {
     }
 
     public static func unresolvedZkAPI(reason: String? = nil) -> CloudUsageReceipt { unresolved(fundingKind: .walletPayment, rail: "Ethereum ETH deposit (zkAPI)", subject: "zkAPI ETH charge", reason: reason) }
-    public static func unresolvedProvider(rail: String, reason: String? = nil) -> CloudUsageReceipt { unresolved(fundingKind: .accountCredit, rail: rail, subject: "provider charge", reason: reason) }
+    public static func forProviderCompletion(
+        rail: String,
+        fundingKind: SpendFundingKind = .accountCredit,
+        promptTokens: Int?,
+        answerTokens: Int?,
+        inputPerMillionUSD: Decimal? = nil,
+        outputPerMillionUSD: Decimal? = nil
+    ) -> CloudUsageReceipt {
+        if let est = estimatedMicroUSD(
+            promptTokens: promptTokens,
+            answerTokens: answerTokens,
+            inputPerMillionUSD: inputPerMillionUSD,
+            outputPerMillionUSD: outputPerMillionUSD
+        ) {
+            return CloudUsageReceipt(
+                fundingKind: fundingKind,
+                costSource: .estimated,
+                status: .estimated,
+                computeValueMicroUSD: est,
+                railLabel: rail,
+                note: "Estimated \(ArcUSDC(microUnits: est).formattedUSD) compute value from token counts (\(rail)).",
+                promptTokens: promptTokens,
+                completionTokens: answerTokens
+            )
+        }
+        let tokNote = (promptTokens != nil || answerTokens != nil)
+            ? " (\(promptTokens ?? 0) in / \(answerTokens ?? 0) out tokens)"
+            : ""
+        return CloudUsageReceipt(
+            fundingKind: fundingKind,
+            costSource: .unknown,
+            status: .unresolved,
+            computeValueMicroUSD: nil,
+            railLabel: rail,
+            note: "\(rail) did not report request cost\(tokNote).",
+            promptTokens: promptTokens,
+            completionTokens: answerTokens
+        )
+    }
+    public static func unresolvedProvider(
+        rail: String,
+        fundingKind: SpendFundingKind = .accountCredit,
+        reason: String? = nil
+    ) -> CloudUsageReceipt {
+        unresolved(fundingKind: fundingKind, rail: rail, subject: "provider charge", reason: reason)
+    }
 
     public var spendingSummaryMethod: String { railLabel.flatMap { $0.isEmpty ? nil : $0 } ?? (fundingKind == .accountCredit ? "Venice account — DIEM / credits" : "Base USDC wallet (Venice x402)") }
     public var fundingLabel: String {
@@ -244,14 +289,14 @@ public struct SentCloudReceipt: Codable, Identifiable, Sendable, Equatable {
     public var spending: CloudSpendingSummary
     public let rewrittenLocally: Bool, degradedNotice: String?, sentAt: Date
     public var restoredPlaceholderCount: Int, nearSignature: NearResponseSignature?, usage: CloudUsageReceipt?, surplusReceipt: SurplusTurnReceipt?
-    public var phala: PhalaEvidence?
+    public var phala: PhalaEvidence?, providerEvidenceNote: String?
 
-    public init(from prepared: PreparedCloudRequest, sentAt: Date = .now, restoredPlaceholderCount: Int = 0, nearSignature: NearResponseSignature? = nil, usage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil) {
+    public init(from prepared: PreparedCloudRequest, sentAt: Date = .now, restoredPlaceholderCount: Int = 0, nearSignature: NearResponseSignature? = nil, usage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil, providerEvidenceNote: String? = nil) {
         conversationID = prepared.conversationID; turnID = prepared.turnID; providerName = prepared.providerName; modelName = prepared.modelName
         destination = prepared.destination; transport = prepared.transport; outgoingText = prepared.outgoingText; wireMessages = prepared.wireMessages
         replacements = prepared.replacements; replacementCount = prepared.replacementCount; includedContext = prepared.includedContext; spending = prepared.spending
         rewrittenLocally = prepared.rewrittenLocally; degradedNotice = prepared.degradedNotice; self.sentAt = sentAt
-        self.restoredPlaceholderCount = restoredPlaceholderCount; self.nearSignature = nearSignature; self.usage = usage; self.surplusReceipt = surplusReceipt
+        self.restoredPlaceholderCount = restoredPlaceholderCount; self.nearSignature = nearSignature; self.usage = usage; self.surplusReceipt = surplusReceipt; self.providerEvidenceNote = providerEvidenceNote
     }
 }
 

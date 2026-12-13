@@ -117,8 +117,8 @@ struct OrbioPane: View {
                 if (settings.orbioTor || (orbio.errorMessage?.localizedCaseInsensitiveContains("tor") == true)) && supervisor.torSocket == nil {
                     InlineStartTorBanner(message: "Tor proxy is not running yet. Start Tor or switch to Direct HTTPS above.", supervisor: supervisor, settings: settings)
                 }
-                if let busy = orbio.busyMessage { HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
-                if let err = orbio.errorMessage { Text(err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                if let busy = orbio.busyMessage { HStack(spacing: 8) { ProgressView().controlSize(.small); Text(verbatim: busy).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
+                if let err = orbio.errorMessage { Text(verbatim: err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             }
 
             Section {
@@ -135,9 +135,9 @@ struct OrbioPane: View {
                         ForEach(receipts.prefix(receiptsShown)) { r in
                             HStack(alignment: .center, spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(r.servingProvider) · \(r.model)").font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help("\(r.servingProvider) · \(r.model)")
+                                    Text(verbatim: "\(r.servingProvider) · \(r.model)").font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help("\(r.servingProvider) · \(r.model)")
                                     let n = r.attestationChecks.count
-                                    Text(r.outcome == "evidenceVerified" ? "Evidence verified · \(n.formatted()) \(n == 1 ? "check" : "checks")" : (r.chargeNotice ?? "Unverified / Charge status pending")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    Text(verbatim: r.outcome == "evidenceVerified" ? "Evidence verified · \(n.formatted()) \(n == 1 ? "check" : "checks")" : (r.chargeNotice ?? "Unverified / Charge status pending")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                 }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                                 Button("Inspect…") { inspectingReceipt = r }.controlSize(.small).fixedSize()
                             }
@@ -183,7 +183,7 @@ struct OrbioPane: View {
                 if filteredPrivate.isEmpty { Text("No live models returned for \(selectedProvider). Enter a model ID above or switch providers.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 else { cappedPicker("Live models", items: filteredPrivate, limit: 100, selection: $selectedModel, tag: \.id) }
             }
-            if let doc = orbio.doctorSummary { Text(doc).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
+            if let doc = orbio.doctorSummary { Text(verbatim: doc).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
             TextEditor(text: $promptText).font(.body).frame(minHeight: 84, maxHeight: 180).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             let sendControls = HStack(spacing: 6) {
                 TextField("Max tokens", text: $maxTokensText, prompt: Text("Max tokens")).labelsHidden().frame(width: 76).textFieldStyle(.roundedBorder).monospacedDigit()
@@ -210,7 +210,7 @@ struct OrbioPane: View {
                         Text("Evidence verified for this response · Serving provider: \(res.provider)").font(.caption.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8); Button("View verification details") { inspectingReceipt = res.receipt }.controlSize(.mini)
                     }
-                    ScrollView { Text(res.text).textSelection(.enabled).font(.callout).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 220)
+                    ScrollView { Text(verbatim: res.text).textSelection(.enabled).font(.callout).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 220)
                 }.padding(8).background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
         }
@@ -232,7 +232,7 @@ struct OrbioPane: View {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(filtered.prefix(gatewayShown)) { m in
                         HStack(spacing: 8) {
-                            Text(m.id).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(m.id); Spacer(minLength: 8)
+                            Text(verbatim: m.id).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(m.id); Spacer(minLength: 8)
                             if m.supportsTools { Text("tools").font(.caption2).foregroundStyle(.secondary) }
                             if m.supportsVision { Text("vision").font(.caption2).foregroundStyle(.secondary) }
                         }
@@ -250,14 +250,14 @@ struct OrbioPane: View {
             HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small).disabled(isBusy || torBlocked) }
             if !orbio.tools.isEmpty {
                 cappedPicker("Available tools", items: orbio.tools, limit: 200, selection: $selectedToolName, tag: \.name, overflowNoun: "tools")
-                if let desc = selectedTool?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let desc = selectedTool?.description, !desc.isEmpty { Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             TextEditor(text: $toolArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             HStack {
                 Toggle("Confirm public publish (required for social.*)", isOn: $toolPublishConfirmed).font(.caption); Spacer()
                 Button("Run Tool") { orbio.invokeTool(name: selectedToolName, argsJSON: toolArgsJSON, publishConfirmed: toolPublishConfirmed) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked)
             }
-            if let out = orbio.lastToolOutput { ScrollView { Text(out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
+            if let out = orbio.lastToolOutput { ScrollView { Text(verbatim: out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
     }
 
@@ -268,14 +268,14 @@ struct OrbioPane: View {
             HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked) }
             if !orbio.infraTools.isEmpty {
                 cappedPicker("Infra operations", items: orbio.infraTools, limit: 200, selection: $selectedInfraName, tag: \.name, label: { "\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")" }, overflowNoun: "operations")
-                if let desc = selectedInfra?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let desc = selectedInfra?.description, !desc.isEmpty { Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             let needsInfraAcks = selectedInfra?.mutatesRemoteState != false
             TextEditor(text: $infraArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             Toggle("I acknowledge funded workspaces may be deleted upon expiry.", isOn: $infraExpiryAccepted).font(.caption)
             Toggle("I acknowledge local cancel does not stop remote resources.", isOn: $infraNonAbortableAccepted).font(.caption)
             HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(torBlocked ? "Start Tor or disable Orbio Tor routing first." : (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.")) }
-            if let out = orbio.lastInfraOutput { ScrollView { Text(out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
+            if let out = orbio.lastInfraOutput { ScrollView { Text(verbatim: out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
     }
 
@@ -304,7 +304,7 @@ struct OrbioReceiptSheet: View {
 
     private func detailRow(_ title: String, value: String, monospaced: Bool = false, lineLimit: Int = 2, selectable: Bool = false) -> some View {
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines), shown = clean.isEmpty ? "—" : clean
-        let valueText = Text(shown).font(monospaced ? .callout.monospaced() : .callout).lineLimit(lineLimit).truncationMode(.middle).help(shown)
+        let valueText = Text(verbatim: shown).font(monospaced ? .callout.monospaced() : .callout).lineLimit(lineLimit).truncationMode(.middle).help(shown)
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(title).font(.callout).foregroundStyle(.secondary).fixedSize(); Spacer(minLength: 8)
@@ -340,11 +340,11 @@ struct OrbioReceiptSheet: View {
                     detailRow("Key custody appraised", value: receipt.scope.keyCustodyAppraised ? "Yes" : "No (honest scope)")
                     detailRow("Cost status", value: receipt.costStatus)
                     if let notice = receipt.chargeNotice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
-                        Text(notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        Text(verbatim: notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
                     let honesty = receipt.scope.honestyNote.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !honesty.isEmpty {
-                        Text(honesty).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        Text(verbatim: honesty).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
                     Text(allChecks.isEmpty ? "Attestation & receipt checks" : "Attestation & receipt checks (\(allChecks.count.formatted()))")
                         .font(.subheadline.weight(.semibold)).monospacedDigit()
@@ -353,7 +353,7 @@ struct OrbioReceiptSheet: View {
                     } else {
                         LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(Array(allChecks.prefix(checksLimit).enumerated()), id: \.offset) { _, check in
-                                Text("• \(check)").font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                Text(verbatim: "• \(check)").font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         if allChecks.count > checksLimit {
