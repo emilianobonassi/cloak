@@ -98,7 +98,10 @@ final class MainWindowSelection {
     }
     var privateRail: PrivateFundsRail = .defaultRail {
         didSet {
-            if privateRail != oldValue { Speed.untilDrawn("private rail \(privateRail.rawValue)") }
+            if privateRail != oldValue {
+                let name = privateRail.rawValue
+                Speed.untilDrawn("private rail \(name)")
+            }
         }
     }
     enum ActiveSheet: Hashable, Identifiable { case credits, trustProofs, agents(String?); var id: Self { self } }
