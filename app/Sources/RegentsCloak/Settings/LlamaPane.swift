@@ -1062,12 +1062,13 @@ struct ModelSharingSection: View {
 
     private var p2pModeAllowed: Bool { settings.securityProfile == .privateCloud && !settings.offlineSessionEnforced }
     private var httpsModeAllowed: Bool { !settings.offlineSessionEnforced && settings.securityProfile != .anonCloud }
+    private var torControlPlaneAllowed: Bool { !settings.offlineSessionEnforced && settings.securityProfile != .localOnly }
     private var torSocketAvailable: Bool { Launch.supervisor.torSocket != nil }
     private var mirrorIsOnion: Bool { mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains(".onion") }
     private var effectiveControlPlaneTor: Bool { useTorControlPlane || mirrorIsOnion || settings.securityProfile == .anonCloud }
     private var effectiveTorProxy: String? { effectiveControlPlaneTor ? Launch.supervisor.torSocket : nil }
     private var canQueryControlPlane: Bool {
-        !settings.offlineSessionEnforced && (effectiveControlPlaneTor ? torSocketAvailable : httpsModeAllowed)
+        !settings.offlineSessionEnforced && (effectiveControlPlaneTor ? (torControlPlaneAllowed && torSocketAvailable) : httpsModeAllowed)
     }
     private var canBrowseCatalog: Bool { offlineSnapshotOnly || canQueryControlPlane }
     private var activeStatus: ModelShareStatusDTO? {
@@ -1445,11 +1446,18 @@ struct ModelSharingSection: View {
                 .fixedSize()
                 .disabled(browsing || !canBrowseCatalog)
             }
-            if effectiveControlPlaneTor && !torSocketAvailable && !settings.offlineSessionEnforced {
-                InlineStartTorBanner(
-                    message: "Start Tor to load live Spotlight campaigns or .onion catalog mirrors over Tor.",
-                    settings: settings
-                )
+            if effectiveControlPlaneTor && !settings.offlineSessionEnforced {
+                if !torControlPlaneAllowed {
+                    Text("Tor catalog routing is disabled in Local-only mode. Switch to Anon Net or All modes for Tor, or switch to openface.co / Local Snapshot.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !torSocketAvailable {
+                    InlineStartTorBanner(
+                        message: "Start Tor to load live Spotlight campaigns or .onion catalog mirrors over Tor.",
+                        settings: settings
+                    )
+                }
             }
             if let pfErr = pirateFaceError {
                 Text(verbatim: pfErr)
@@ -1748,6 +1756,9 @@ struct ModelSharingSection: View {
             if !canBrowseCatalog {
                 if settings.offlineSessionEnforced {
                     Text("Strict Offline Session is active. Click Local Snapshot above to search your cached Ed25519-verified catalog with zero network egress.")
+                        .font(.caption).fixedSize(horizontal: false, vertical: true)
+                } else if effectiveControlPlaneTor && !torControlPlaneAllowed {
+                    Text("Tor catalog routing is disabled in Local-only mode. Switch to Anon Net or All modes for Tor, or switch to openface.co / Local Snapshot.")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
                 } else if effectiveControlPlaneTor && !torSocketAvailable {
                     InlineStartTorBanner(

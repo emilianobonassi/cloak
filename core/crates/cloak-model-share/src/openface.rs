@@ -360,32 +360,159 @@ pub fn mirror_url_is_tor_onion(raw: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-/// Validates an OpenFace mirror URL. Clearnet calls permit `https://` and loopback `http://`;
-/// `http://<56-char-v3>.onion` is permitted ONLY when `tor_routed == true` (fail-closed otherwise).
-pub fn validate_openface_mirror_url_with_tor(raw: Option<&str>, tor_routed: bool) -> Result<String, OpenFaceError> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_OPENFACE_MIRROR);
-    let parsed = Url::parse(trimmed).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
-    let host = parsed.host_str().ok_or_else(|| OpenFaceError::InvalidMirror("missing host".into()))?;
-    let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
-    let is_v3_onion = is_valid_tor_v3_onion_host(host);
-    match parsed.scheme() {
-        "https" if !is_v3_onion => {}
-        "http" if is_loopback => {}
-        "http" if is_v3_onion && tor_routed => {}
-        "http" if is_v3_onion => {
-            return Err(OpenFaceError::InvalidMirror(
-                "Tor .onion mirrors require Cloak Tor routing (socks5h://) with zero clearnet fallback.".into(),
-            ));
-        }
-        other => return Err(OpenFaceError::InvalidMirror(format!("mirror must use https:// (got '{other}://')"))),
+/// Returns true when an IPv4 address is non-public (loopback, RFC1918 private, link-local,
+/// CGNAT `100.64.0.0/10`, unspecified, multicast, broadcast, documentation, or reserved).
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
+}
+
+/// Returns true when an IPv6 address is non-public (loopback, unspecified, multicast, ULA `fc00::/7`,
+/// link-local `fe80::/10`, site-local `fec0::/10`, documentation `2001:db8::/32`, IPv4-mapped/compatible,
+/// or NAT64 well-known prefix).
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
     }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    // Reject deprecated IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, discard `100::/64`,
+    // ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, and docs `2001:db8::/32`.
+    segs[0..6] == [0; 6]
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+}
+
+/// Shared SSRF-hardened validator for control-plane mirror / API base URLs.
+/// - Permits public `https://` hosts (rejecting private/loopback/link-local/CGNAT/ULA/IPv4-mapped IPs
+///   and `.local`/`.internal`/`localhost.` domains).
+/// - Permits clearnet loopback `http://127.0.0.1` / `http://[::1]` / `http://localhost` ONLY when
+///   `tor_routed == false` (local dev/tests).
+/// - Permits `http://<56-char-v3>.onion` ONLY when `allow_onion && tor_routed`.
+pub(crate) fn validate_control_plane_base_url(
+    raw: Option<&str>,
+    default_url: &str,
+    tor_routed: bool,
+    allow_onion: bool,
+    label: &str,
+) -> Result<String, OpenFaceError> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_url);
+    let parsed = Url::parse(trimmed).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
     if parsed.username() != "" || parsed.password().is_some() {
-        return Err(OpenFaceError::InvalidMirror("credentials in mirror URL are forbidden".into()));
+        return Err(OpenFaceError::InvalidMirror(format!("credentials in {label} URL are forbidden")));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(OpenFaceError::InvalidMirror("Use the mirror base URL without a query or fragment.".into()));
+        return Err(OpenFaceError::InvalidMirror(format!(
+            "Use the {label} base URL without a query or fragment."
+        )));
+    }
+    let scheme = parsed.scheme();
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if v4.is_loopback() {
+                if scheme == "http" && !tor_routed {
+                    // Permitted only for clearnet local loopback dev/tests.
+                } else {
+                    return Err(OpenFaceError::InvalidMirror(format!(
+                        "{label} loopback URLs are forbidden over https:// or Tor"
+                    )));
+                }
+            } else if is_non_public_ipv4(v4) {
+                return Err(OpenFaceError::InvalidMirror(format!(
+                    "{label} URL must not target a private, link-local, CGNAT, or reserved IP ({v4})"
+                )));
+            } else if scheme != "https" {
+                return Err(OpenFaceError::InvalidMirror(format!(
+                    "{label} must use https:// (got '{scheme}://')"
+                )));
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if v6.is_loopback() {
+                if scheme == "http" && !tor_routed {
+                    // Permitted only for clearnet local loopback dev/tests.
+                } else {
+                    return Err(OpenFaceError::InvalidMirror(format!(
+                        "{label} loopback URLs are forbidden over https:// or Tor"
+                    )));
+                }
+            } else if is_non_public_ipv6(v6) {
+                return Err(OpenFaceError::InvalidMirror(format!(
+                    "{label} URL must not target a private, link-local, ULA, or IPv4-mapped non-public IPv6 address"
+                )));
+            } else if scheme != "https" {
+                return Err(OpenFaceError::InvalidMirror(format!(
+                    "{label} must use https:// (got '{scheme}://')"
+                )));
+            }
+        }
+        Some(url::Host::Domain(dom)) => {
+            let bare = dom.trim_end_matches('.').to_ascii_lowercase();
+            if bare == "localhost" || bare.ends_with(".localhost") {
+                if scheme == "http" && !tor_routed && dom.eq_ignore_ascii_case("localhost") {
+                    // Permitted only for clearnet local loopback dev/tests.
+                } else {
+                    return Err(OpenFaceError::InvalidMirror(format!(
+                        "{label} localhost URLs are forbidden over https://, trailing-dot hosts, or Tor"
+                    )));
+                }
+            } else if bare.ends_with(".local")
+                || bare.ends_with(".internal")
+                || bare.ends_with(".lan")
+                || bare.ends_with(".home.arpa")
+                || !bare.contains('.')
+            {
+                return Err(OpenFaceError::InvalidMirror(format!(
+                    "{label} URL must not target local or single-label host '{dom}'"
+                )));
+            } else if bare.ends_with(".onion") {
+                if !allow_onion {
+                    return Err(OpenFaceError::InvalidMirror(format!(
+                        "{label} does not support .onion base URLs"
+                    )));
+                }
+                if scheme != "http" || dom.ends_with('.') || !is_valid_tor_v3_onion_host(&bare) {
+                    return Err(OpenFaceError::InvalidMirror(
+                        "Invalid Tor v3 .onion mirror URL (expected http://<56-char-base32>.onion).".into(),
+                    ));
+                }
+                if !tor_routed {
+                    return Err(OpenFaceError::InvalidMirror(
+                        "Tor .onion mirrors require Cloak Tor routing (socks5h://) with zero clearnet fallback.".into(),
+                    ));
+                }
+            } else if scheme != "https" {
+                return Err(OpenFaceError::InvalidMirror(format!(
+                    "{label} must use https:// (got '{scheme}://')"
+                )));
+            }
+        }
+        None => return Err(OpenFaceError::InvalidMirror("missing host".into())),
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Validates an OpenFace mirror URL. Clearnet calls permit public `https://` and loopback `http://`;
+/// `http://<56-char-v3>.onion` is permitted ONLY when `tor_routed == true` (fail-closed otherwise).
+pub fn validate_openface_mirror_url_with_tor(raw: Option<&str>, tor_routed: bool) -> Result<String, OpenFaceError> {
+    validate_control_plane_base_url(raw, DEFAULT_OPENFACE_MIRROR, tor_routed, true, "OpenFace mirror")
 }
 
 /// Validates that an OpenFace mirror URL uses `https://` (or loopback `http://127.0.0.1` / `localhost` for local mirrors/tests).
@@ -844,12 +971,22 @@ pub(crate) fn read_listing_for_transport<'a>(
 pub(crate) const MAX_OPENFACE_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_OPENFACE_TORRENT_BYTES: usize = crate::bencode::MAX_METAINFO_BYTES;
 
+/// Shared policy and Tor transport context for catalog/snapshot/Spotlight control-plane calls.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlPlaneContext<'a> {
+    pub tor_socks_proxy: Option<&'a str>,
+    pub via_tor: bool,
+    pub profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+}
+
 /// Enforces Cloak's control-plane privacy split:
 /// - `OfflineSession` blocks all network requests (local snapshot search remains usable).
-/// - Tor-routed control-plane catalog/snapshot queries are allowed under `AnonCloud`, `LocalOnly`,
-///   and `PrivateCloud` (strictly via Cloak's `TorSocksResolver` `socks5h://`, zero clearnet fallback).
+/// - Tor-routed control-plane catalog/snapshot queries are allowed under `AnonCloud` and
+///   `PrivateCloud` (strictly via Cloak's `TorSocksResolver` `socks5h://`, zero clearnet fallback),
+///   and REJECTED under `LocalOnly` (where Tor is disabled and flagged as `.localOnlyLeak`).
 /// - Clearnet HTTPS catalog queries follow `ModelTransferSource::HttpsProvisioning` (blocked in `AnonCloud`).
-pub(crate) fn check_control_plane_policy(
+pub fn check_control_plane_policy(
     profile: SecurityProfile,
     offline_session_enforced: bool,
     via_tor: bool,
@@ -861,6 +998,11 @@ pub(crate) fn check_control_plane_policy(
         )));
     }
     if via_tor {
+        if matches!(profile, SecurityProfile::LocalOnly) {
+            return Err(OpenFaceError::PolicyDenied(format!(
+                "{label} over Tor is blocked in Local-Only mode. Switch to Anon Net or All Modes to use Tor."
+            )));
+        }
         return Ok(());
     }
     check_model_transfer_allowed(profile, offline_session_enforced, ModelTransferSource::HttpsProvisioning, label)

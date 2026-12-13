@@ -3125,15 +3125,18 @@ async fn sync_openface_snapshot(
 ) -> Result<Value, AppError> {
     let cfg = runtime.door_state.config();
     let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let ctx = cloak_model_share::openface::ControlPlaneContext {
+        tor_socks_proxy: tor_proxy.as_deref(),
+        via_tor: via_tor.unwrap_or(false),
+        profile: cfg.security_profile(),
+        offline_session_enforced: cfg.offline_session_enforced,
+    };
     let res = cloak_model_share::snapshot::sync_openface_snapshot(
         &runtime.data_dir,
         mirror_url.as_deref(),
-        tor_proxy.as_deref(),
-        via_tor.unwrap_or(false),
         force_refresh.unwrap_or(false),
         offline_only.unwrap_or(false),
-        cfg.security_profile(),
-        cfg.offline_session_enforced,
+        ctx,
     )
     .await
     .map_err(|e| AppError::Runtime(e.to_string()))?;
@@ -3148,13 +3151,16 @@ async fn get_pirateface_home(
 ) -> Result<Value, AppError> {
     let cfg = runtime.door_state.config();
     let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let ctx = cloak_model_share::openface::ControlPlaneContext {
+        tor_socks_proxy: tor_proxy.as_deref(),
+        via_tor: via_tor.unwrap_or(false),
+        profile: cfg.security_profile(),
+        offline_session_enforced: cfg.offline_session_enforced,
+    };
     let res = cloak_model_share::pirateface::fetch_pirateface_home(
         Some(&runtime.data_dir),
         api_base.as_deref(),
-        tor_proxy.as_deref(),
-        via_tor.unwrap_or(false),
-        cfg.security_profile(),
-        cfg.offline_session_enforced,
+        ctx,
     )
     .await
     .map_err(|e| AppError::Runtime(e.to_string()))?;
@@ -3171,15 +3177,18 @@ async fn lookup_pirateface_repo(
 ) -> Result<Value, AppError> {
     let cfg = runtime.door_state.config();
     let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
+    let ctx = cloak_model_share::openface::ControlPlaneContext {
+        tor_socks_proxy: tor_proxy.as_deref(),
+        via_tor: via_tor.unwrap_or(false),
+        profile: cfg.security_profile(),
+        offline_session_enforced: cfg.offline_session_enforced,
+    };
     let res = cloak_model_share::pirateface::lookup_pirateface_repo(
         Some(&runtime.data_dir),
         api_base.as_deref(),
         &repo_id,
         quant.as_deref(),
-        tor_proxy.as_deref(),
-        via_tor.unwrap_or(false),
-        cfg.security_profile(),
-        cfg.offline_session_enforced,
+        ctx,
     )
     .await
     .map_err(|e| AppError::Runtime(e.to_string()))?;
@@ -3203,28 +3212,27 @@ async fn start_pirateface_download(
     let cfg = runtime.door_state.config();
     let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
     let st = cloak_model_share::runtime::global_share_runtime()
-        .start_pirateface_download(
-            runtime.data_dir.clone(),
+        .start_pirateface_download(cloak_model_share::runtime::PirateFaceDownloadRequest {
+            data_dir: runtime.data_dir.clone(),
             api_base,
             repo_id,
             quant,
-            include_patterns.unwrap_or_default(),
+            include_patterns: include_patterns.unwrap_or_default(),
             license_hint,
             use_p2p,
-            allow_dht.unwrap_or(true),
-            tor_proxy,
-            via_tor.unwrap_or(false),
-            cfg.security_profile(),
-            cfg.offline_session_enforced,
+            allow_dht: allow_dht.unwrap_or(true),
+            tor_socks_proxy: tor_proxy,
+            via_tor: via_tor.unwrap_or(false),
+            profile: cfg.security_profile(),
+            offline_session_enforced: cfg.offline_session_enforced,
             explicit_p2p_consent,
-        )
+        })
         .await
         .map_err(|e| AppError::Runtime(e.to_string()))?;
     serde_json::to_value(st).map_err(|e| AppError::Runtime(e.to_string()))
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn start_openface_download(
     selection: cloak_model_share::openface::OpenFaceSelection,
     include_patterns: Option<Vec<String>>,
@@ -3237,18 +3245,18 @@ async fn start_openface_download(
     let cfg = runtime.door_state.config();
     let tor_proxy = runtime.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
     let st = cloak_model_share::runtime::global_share_runtime()
-        .start_openface_download_with_options(
-            runtime.data_dir.clone(),
+        .start_openface_download_with_options(cloak_model_share::runtime::OpenFaceDownloadRequest {
+            data_dir: runtime.data_dir.clone(),
             selection,
-            include_patterns.unwrap_or_default(),
+            include_patterns: include_patterns.unwrap_or_default(),
             use_p2p,
-            allow_dht.unwrap_or(true),
-            tor_proxy,
-            via_tor.unwrap_or(false),
-            cfg.security_profile(),
-            cfg.offline_session_enforced,
+            allow_dht: allow_dht.unwrap_or(true),
+            tor_socks_proxy: tor_proxy,
+            via_tor: via_tor.unwrap_or(false),
+            profile: cfg.security_profile(),
+            offline_session_enforced: cfg.offline_session_enforced,
             explicit_p2p_consent,
-        )
+        })
         .await
         .map_err(|e| AppError::Runtime(e.to_string()))?;
     serde_json::to_value(st).map_err(|e| AppError::Runtime(e.to_string()))

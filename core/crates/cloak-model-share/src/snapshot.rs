@@ -2,25 +2,25 @@
 //! strict 128 MiB streaming decompression guard, per-entry Ed25519 v2 witness verification,
 //! zero-query-leak local search, and reverse SHA-256 provenance lookup (`openface find`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use cloak_core::SecurityProfile;
 use cloak_core::storage::{make_owner_only_dir, write_owner_only_atomically};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::openface::{
-    DEFAULT_OPENFACE_MIRROR, OpenFaceBrowseQuery, OpenFaceBrowseResponse, OpenFaceBrowseRow,
-    OpenFaceDownloadFile, OpenFaceError, OpenFaceStats, approved_openface_witness_keys_for_transport,
-    audit_openface_entry_for_transport, build_control_plane_client, check_control_plane_policy,
-    count_openface_witnesses, get_with_mirror_failover, has_invalid_attestation,
-    is_valid_tor_v3_onion_host, mirror_candidates, read_bounded_bytes, read_listing_for_transport,
+    ControlPlaneContext, DEFAULT_OPENFACE_MIRROR, OpenFaceBrowseQuery, OpenFaceBrowseResponse,
+    OpenFaceBrowseRow, OpenFaceDownloadFile, OpenFaceError, OpenFaceStats,
+    approved_openface_witness_keys_for_transport, audit_openface_entry_for_transport,
+    build_control_plane_client, check_control_plane_policy, count_openface_witnesses,
+    get_with_mirror_failover, has_invalid_attestation, is_valid_tor_v3_onion_host,
+    mirror_candidates, read_bounded_bytes, read_listing_for_transport,
     validate_openface_mirror_url_with_tor,
 };
 
@@ -190,22 +190,18 @@ fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
 
 /// Fetches or revalidates OpenFace's gzipped NDJSON catalog snapshot with conditional ETag,
 /// strict 128 MiB decompression ceiling, and per-entry Ed25519 v2 witness verification.
-#[allow(clippy::too_many_arguments)]
 pub async fn sync_openface_snapshot(
     data_dir: &Path,
     mirror_url: Option<&str>,
-    tor_socks_proxy: Option<&str>,
-    via_tor: bool,
     force_refresh: bool,
     offline_only: bool,
-    profile: SecurityProfile,
-    offline_session_enforced: bool,
+    ctx: ControlPlaneContext<'_>,
 ) -> Result<SnapshotSyncResult, OpenFaceError> {
     let requested_onion = mirror_url
         .and_then(|raw| Url::parse(raw.trim()).ok())
         .and_then(|u| u.host_str().map(is_valid_tor_v3_onion_host))
         .unwrap_or(false);
-    let tor_routed = via_tor || requested_onion;
+    let tor_routed = ctx.via_tor || requested_onion;
     let mirror = validate_openface_mirror_url_with_tor(mirror_url, tor_routed)?;
     let (cache_dir, snap_path, meta_path) = cache_paths(data_dir);
     let existing_meta: Option<SnapshotMeta> = fs::read(&meta_path)
@@ -218,7 +214,7 @@ pub async fn sync_openface_snapshot(
         && meta.source_url.eq_ignore_ascii_case(&mirror)
     {
         let age_secs = Utc::now().signed_duration_since(meta.fetched_at).num_seconds();
-        if offline_only || offline_session_enforced || (!force_refresh && age_secs < SNAPSHOT_MAX_AGE_SECS) {
+        if offline_only || ctx.offline_session_enforced || (!force_refresh && age_secs < SNAPSHOT_MAX_AGE_SECS) {
             let raw = fs::read(&snap_path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
             let (_, total, verified, rejected) = parse_and_verify_snapshot(&raw, &meta.source_url, meta.via_tor)?;
             return Ok(SnapshotSyncResult {
@@ -236,13 +232,22 @@ pub async fn sync_openface_snapshot(
         }
     }
 
-    if offline_only || offline_session_enforced {
+    if offline_only || ctx.offline_session_enforced {
         return Err(OpenFaceError::PolicyDenied(
             "No cached OpenFace snapshot found on disk. Sync once online (or over Tor) for offline search.".into(),
         ));
     }
-    check_control_plane_policy(profile, offline_session_enforced, tor_routed, "OpenFace catalog snapshot sync")?;
-    let client = build_control_plane_client(tor_socks_proxy, tor_routed, Duration::from_secs(if tor_routed { 90 } else { 45 }))?;
+    check_control_plane_policy(
+        ctx.profile,
+        ctx.offline_session_enforced,
+        tor_routed,
+        "OpenFace catalog snapshot sync",
+    )?;
+    let client = build_control_plane_client(
+        ctx.tor_socks_proxy,
+        tor_routed,
+        Duration::from_secs(if tor_routed { 90 } else { 45 }),
+    )?;
     let candidates = mirror_candidates(&mirror, tor_routed);
     let mut headers: Vec<(&str, &str)> = vec![("Accept-Encoding", "gzip")];
     let etag_owned = existing_meta
@@ -491,12 +496,92 @@ pub fn find_in_local_snapshot_by_sha256(
     Ok(hits)
 }
 
-/// Returns the set of lowercased `repo_id`s that have >= 1 verified OpenFace Ed25519 witness
-/// in the local snapshot cache (used to cross-check Pirate Face Spotlight listings).
-pub fn verified_repos_in_local_snapshot(data_dir: &Path) -> BTreeSet<String> {
+/// Cryptographically verified OpenFace snapshot manifest entry (`locally_verified_witnesses > 0`)
+/// used to cross-check external community catalogs (such as Pirate Face) by exact revision,
+/// infohash, and per-file SHA-256 — never by `repo_id` string alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSnapshotManifest {
+    pub repo_id: String,
+    pub revision: String,
+    pub infohash_v1: String,
+    pub locally_verified_witnesses: usize,
+    pub verified_witness_labels: Vec<String>,
+    pub file_sha256s: BTreeMap<String, String>,
+}
+
+fn is_hex_of_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns true iff an Ed25519-verified local OpenFace manifest matches `(repo_id, infohash_v1)`.
+pub fn snapshot_matches_spotlight(
+    manifests: &[VerifiedSnapshotManifest],
+    repo_id: &str,
+    infohash_v1: &str,
+) -> bool {
+    if !is_hex_of_len(infohash_v1, 40) {
+        return false;
+    }
+    manifests.iter().any(|m| {
+        m.locally_verified_witnesses > 0
+            && m.repo_id.eq_ignore_ascii_case(repo_id)
+            && m.infohash_v1.eq_ignore_ascii_case(infohash_v1)
+    })
+}
+
+/// Returns true iff an Ed25519-verified local OpenFace manifest matches `(repo_id, 40-hex revision)`.
+pub fn snapshot_matches_maker(
+    manifests: &[VerifiedSnapshotManifest],
+    repo_id: &str,
+    revision: &str,
+) -> bool {
+    if !is_hex_of_len(revision, 40) {
+        return false;
+    }
+    manifests.iter().any(|m| {
+        m.locally_verified_witnesses > 0
+            && m.repo_id.eq_ignore_ascii_case(repo_id)
+            && m.revision.eq_ignore_ascii_case(revision)
+    })
+}
+
+/// Returns the matching Ed25519-verified local OpenFace manifest iff `repo_id`, 40-hex `revision`,
+/// optional full-torrent `infohash_v1`, and EVERY `(relative_path, sha256)` pair match identically.
+pub fn snapshot_match_for_files<'a>(
+    manifests: &'a [VerifiedSnapshotManifest],
+    repo_id: &str,
+    revision: &str,
+    expected_infohash_v1: Option<&str>,
+    files: &[(&str, &str)],
+) -> Option<&'a VerifiedSnapshotManifest> {
+    if !is_hex_of_len(revision, 40) || files.is_empty() {
+        return None;
+    }
+    if let Some(ih) = expected_infohash_v1
+        && !is_hex_of_len(ih, 40)
+    {
+        return None;
+    }
+    manifests.iter().find(|m| {
+        m.locally_verified_witnesses > 0
+            && m.repo_id.eq_ignore_ascii_case(repo_id)
+            && m.revision.eq_ignore_ascii_case(revision)
+            && expected_infohash_v1.is_none_or(|ih| m.infohash_v1.eq_ignore_ascii_case(ih))
+            && files.iter().all(|(path, sha)| {
+                is_hex_of_len(sha, 64)
+                    && m.file_sha256s
+                        .get(*path)
+                        .is_some_and(|verified_sha| verified_sha.eq_ignore_ascii_case(sha))
+            })
+    })
+}
+
+/// Loads all Ed25519-witness-verified OpenFace manifests (`locally_verified_witnesses > 0`) from
+/// the local snapshot cache, preserving exact revision, `infohash_v1`, and per-file SHA-256 maps.
+pub fn verified_manifests_in_local_snapshot(data_dir: &Path) -> Vec<VerifiedSnapshotManifest> {
     let (_, snap_path, meta_path) = cache_paths(data_dir);
     let Ok(raw) = fs::read(&snap_path) else {
-        return BTreeSet::new();
+        return Vec::new();
     };
     let meta: Option<SnapshotMeta> = fs::read(&meta_path)
         .ok()
@@ -507,10 +592,21 @@ pub fn verified_repos_in_local_snapshot(data_dir: &Path) -> BTreeSet<String> {
         .unwrap_or(DEFAULT_OPENFACE_MIRROR);
     let via_tor = meta.as_ref().is_some_and(|m| m.via_tor);
     let Ok((rows, _, _, _)) = parse_and_verify_snapshot(&raw, source_url, via_tor) else {
-        return BTreeSet::new();
+        return Vec::new();
     };
     rows.into_iter()
-        .filter(|r| r.item.locally_verified_witnesses > 0)
-        .map(|r| r.item.repo_id.to_ascii_lowercase())
+        .filter(|r| r.item.locally_verified_witnesses > 0 && !r.files.is_empty())
+        .map(|r| VerifiedSnapshotManifest {
+            repo_id: r.item.repo_id,
+            revision: r.item.revision,
+            infohash_v1: r.item.infohash_v1,
+            locally_verified_witnesses: r.item.locally_verified_witnesses,
+            verified_witness_labels: r.item.verified_witness_labels,
+            file_sha256s: r
+                .files
+                .into_iter()
+                .map(|f| (f.path, f.sha256.to_ascii_lowercase()))
+                .collect(),
+        })
         .collect()
 }
