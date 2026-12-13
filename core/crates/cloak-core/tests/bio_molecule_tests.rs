@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::fs;
 use std::sync::Arc;
 
@@ -11,10 +12,12 @@ use cloak_core::{
     ScienceOpPhase, ScienceOperation, ScienceOutcomeTrack, SciencePaymentBinding,
     SciencePrivacyProfile, SecurityProfile, UnverifiedProtocolEnvelope,
     build_research_disclosure_preview, create_remote_mcp_lease,
-    dispatch_science_mcp_tool_with_context, reject_any_symlink_in_path, science_eip55_checksum,
-    science_mcp_tool_definitions, stage_science_payload, validate_scientific_safety_request,
+    dispatch_science_mcp_tool_with_context, science_eip55_checksum,
+    science_mcp_tool_definitions, validate_scientific_safety_request,
     verify_manifest_contract,
 };
+#[cfg(unix)]
+use cloak_core::{reject_any_symlink_in_path, stage_science_payload};
 use serde_json::json;
 use tempfile::tempdir;
 use uuid::Uuid;

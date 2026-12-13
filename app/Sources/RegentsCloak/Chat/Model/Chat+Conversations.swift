@@ -119,13 +119,25 @@ extension Chat {
     }
 
     func hasUnsentDraft(_ conversation: Conversation) -> Bool {
-        suspendedDrafts[conversation.id] != nil || (conversation.id == selection && (!Self.isBlank(draft) || !localAttachments.isEmpty))
+        conversation.hasUnsentDraft(
+            selectedID: selection,
+            selectedDraft: draft,
+            selectedAttachmentCount: localAttachments.count,
+            hasSuspendedDraft: suspendedDrafts[conversation.id] != nil
+        )
     }
 
     func isReusable(_ conversation: Conversation) -> Bool {
-        conversation.turns.isEmpty && !conversation.isContextIsolated && !hasUnsentDraft(conversation) &&
-            conversation.id != rewording?.conversation && conversation.id != autoStarting?.conversation &&
-            conversation.id != waitingQuestion?.conversation
+        let hasActiveWork = conversation.id == rewording?.conversation
+            || conversation.id == autoStarting?.conversation
+            || conversation.id == waitingQuestion?.conversation
+        return conversation.isReusableAsBlankChat(
+            selectedID: selection,
+            selectedDraft: draft,
+            selectedAttachmentCount: localAttachments.count,
+            hasSuspendedDraft: suspendedDrafts[conversation.id] != nil,
+            hasActiveWork: hasActiveWork
+        )
     }
 
     func newConversation(choosingModel: Bool = false) {
@@ -366,6 +378,6 @@ extension Chat {
     }
 
     static func isBlank(_ text: String) -> Bool {
-        text.unicodeScalars.allSatisfy(\.properties.isWhitespace)
+        Conversation.isBlankText(text)
     }
 }

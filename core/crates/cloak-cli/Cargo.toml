@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Regents Cloak cross-platform CLI (status, serve, scrub, mcp-proxy, agents)"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "cloak"
 path = "src/main.rs"

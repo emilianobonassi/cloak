@@ -4,9 +4,15 @@ version = "0.11.0"
 description = "Regents Cloak for Windows — Private Local & Cloud AI Firewall"
 authors = ["Regents AI"]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace]
+
+# Raising MSRV from 1.85 -> 1.89 unlocks MSRV-gated stylistic clippy lints
+# across Windows/Linux-gated modules; keep them non-fatal under `-D warnings`.
+[lints.clippy]
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
 
 [lib]
 name = "regents_cloak_lib"

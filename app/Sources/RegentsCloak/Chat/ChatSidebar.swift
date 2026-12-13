@@ -98,9 +98,11 @@ struct Sidebar: View {
     }
 
     private static func holds(_ c: Conversation, _ words: String) -> Bool {
-        c.title.localizedStandardContains(words) || c.turns.contains {
-            $0.original.localizedStandardContains(words) || $0.reworded?.localizedStandardContains(words) == true || $0.answer?.localizedStandardContains(words) == true
-        }
+        c.title.localizedStandardContains(words)
+            || c.draft?.localizedStandardContains(words) == true
+            || c.turns.contains {
+                $0.original.localizedStandardContains(words) || $0.reworded?.localizedStandardContains(words) == true || $0.answer?.localizedStandardContains(words) == true
+            }
     }
 }
 

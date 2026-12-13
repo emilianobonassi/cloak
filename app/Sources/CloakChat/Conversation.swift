@@ -55,6 +55,9 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
         nearModel = try c.decodeIfPresent(String.self, forKey: .nearModel)
         continuedFromLocalID = try c.decodeIfPresent(UUID.self, forKey: .continuedFromLocalID)
         continuedFromTitle = try c.decodeIfPresent(String.self, forKey: .continuedFromTitle)
+        compactedSummary = try c.decodeIfPresent(String.self, forKey: .compactedSummary)
+        compactedThroughTurnID = try c.decodeIfPresent(UUID.self, forKey: .compactedThroughTurnID)
+        compactedTurnCount = try c.decodeIfPresent(Int.self, forKey: .compactedTurnCount)
         draft = try c.decodeIfPresent(String.self, forKey: .draft)
 
         let activeModeCount = [token == true, near == true, llama == true].count(where: { $0 })
@@ -99,6 +102,66 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
     public var isContextIsolated: Bool { taskmarketTitle != nil || omitLocalContext == true }
     public var isLocalTask: Bool { taskmarketTitle != nil && isLlama }
     public var isIsolatedLocal: Bool { isContextIsolated && isLlama }
+
+    /// Formatted checkpoint header prepended ahead of uncompacted turns when resuming a compacted thread.
+    public var compactedCheckpointHeader: String? {
+        guard let summary = compactedSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !summary.isEmpty else { return nil }
+        let count = max(0, compactedTurnCount ?? 0)
+        return "[Compacted checkpoint of \(count) earlier turns]\n\(summary)"
+    }
+
+    /// First turn index not yet subsumed by a saved compaction checkpoint.
+    public var activeTurnStartIndex: Int {
+        guard compactedCheckpointHeader != nil,
+              let throughID = compactedThroughTurnID,
+              let idx = turns.firstIndex(where: { $0.id == throughID }) else { return 0 }
+        return min(idx + 1, turns.count)
+    }
+
+    public static func isBlankText(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy(\.properties.isWhitespace)
+    }
+
+    /// True when the conversation carries a non-blank draft persisted on the conversation record.
+    public var hasPersistedDraft: Bool {
+        draft.map { !Self.isBlankText($0) } ?? false
+    }
+
+    /// Evaluates whether this conversation holds an unsent draft given live editor state.
+    /// For the currently selected conversation, the active composer is authoritative so clearing
+    /// the editor immediately makes the thread reusable; for non-selected conversations, both
+    /// in-memory suspended drafts and persisted non-blank drafts count.
+    public func hasUnsentDraft(
+        selectedID: UUID?,
+        selectedDraft: String,
+        selectedAttachmentCount: Int = 0,
+        hasSuspendedDraft: Bool = false
+    ) -> Bool {
+        if id == selectedID {
+            return !Self.isBlankText(selectedDraft) || selectedAttachmentCount > 0
+        }
+        return hasSuspendedDraft || hasPersistedDraft
+    }
+
+    /// True when this empty conversation can be hidden from the sidebar and reused as a blank "New Chat".
+    public func isReusableAsBlankChat(
+        selectedID: UUID?,
+        selectedDraft: String,
+        selectedAttachmentCount: Int = 0,
+        hasSuspendedDraft: Bool = false,
+        hasActiveWork: Bool = false
+    ) -> Bool {
+        turns.isEmpty
+            && !isContextIsolated
+            && !hasActiveWork
+            && !hasUnsentDraft(
+                selectedID: selectedID,
+                selectedDraft: selectedDraft,
+                selectedAttachmentCount: selectedAttachmentCount,
+                hasSuspendedDraft: hasSuspendedDraft
+            )
+    }
 
     public var lastTokenProvider: String? {
         guard isToken, !isAgent, turns.contains(where: { $0.answer != nil }) else { return nil }

@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Regents Cloak cross-platform security core: SecurityProfile, FirewallLevel, PrivacyShield, MCPPrivacyProxy, ScrubEngine, SpendGuard, .cloakvault, owner-only storage, and coding agent wirers"
 
+[lints]
+workspace = true
+
 [features]
 default = []
 linux-keyring = ["dep:oo7"]

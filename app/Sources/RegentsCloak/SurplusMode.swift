@@ -17,11 +17,7 @@ final class SurplusMode: EVMWalletMode {
     private(set) var hasKey: Bool?
     private(set) var models: [SurplusModel]? {
         didSet {
-            offered = (models ?? []).sorted { l, r in
-                let ld = l.bestDiscountPct ?? -1
-                let rd = r.bestDiscountPct ?? -1
-                return abs(ld - rd) > 0.5 ? ld > rd : l.name.localizedCaseInsensitiveCompare(r.name) == .orderedAscending
-            }
+            offered = SurplusModel.sortByBestDiscount(models ?? [])
         }
     }
     private(set) var offered: [SurplusModel] = []

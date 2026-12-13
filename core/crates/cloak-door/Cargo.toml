@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Regents Cloak localhost-only (127.0.0.1) dual-protocol OpenAI + Anthropic privacy gateway"
 
+[lints]
+workspace = true
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true

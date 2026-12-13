@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Regents Cloak ModelTorrent-compatible distribution contracts, TUF trust verifier, isolated transfer worker, and crash-safe coordinator"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 base64.workspace = true

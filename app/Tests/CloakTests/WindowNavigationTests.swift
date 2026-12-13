@@ -213,6 +213,98 @@ struct WindowNavigationTests {
         #expect(NetworkTrafficMonitor.evaluatePolicy(profileRaw: "privateCloud", torState: .off, torBps: 0, directBps: 512, externalSockets: [dirSock], offlineSessionEnforced: true, p2pSharingGrantActive: true).0 == .offlineSessionLeak)
     }
 
+    @Test("NetworkTrafficMonitor normalizes rates by actual elapsed interval while preserving raw byte totals")
+    @MainActor
+    func networkTelemetryNormalizesRatesAcrossPollIntervalsWhilePreservingByteTotals() {
+        let policy = NetworkTrafficMonitor.PolicyInput(
+            profileRaw: "privateCloud",
+            cloudTorRunning: true,
+            cloudTorStarting: false,
+            walletTorRunning: false,
+            walletTorStarting: false,
+            knownTorPIDs: [101]
+        )
+        let tree: [pid_t: String] = [101: "tor", 202: "RegentsCloak"]
+        let t0 = ContinuousClock.now
+        let baseline: [pid_t: NetworkTrafficMonitor.NettopRow] = [
+            101: .init(name: "tor", pid: 101, bytesIn: 1_000, bytesOut: 500),
+            202: .init(name: "RegentsCloak", pid: 202, bytesIn: 2_000, bytesOut: 1_000),
+        ]
+
+        // Equivalent steady throughput: tor = 2_000 B/s down / 1_000 B/s up, direct = 4_000 B/s down / 500 B/s up.
+        let fg1s = NetworkTrafficMonitor()
+        fg1s.recordSample(tree: tree, sockets: [], frame: baseline, nstatActive: true, policy: policy, sampledAt: t0)
+        fg1s.recordSample(
+            tree: tree,
+            sockets: [],
+            frame: [
+                101: .init(name: "tor", pid: 101, bytesIn: 3_000, bytesOut: 1_500),
+                202: .init(name: "RegentsCloak", pid: 202, bytesIn: 6_000, bytesOut: 1_500),
+            ],
+            nstatActive: true,
+            policy: policy,
+            sampledAt: t0.advanced(by: .seconds(1))
+        )
+
+        let bg5s = NetworkTrafficMonitor()
+        bg5s.recordSample(tree: tree, sockets: [], frame: baseline, nstatActive: true, policy: policy, sampledAt: t0)
+        bg5s.recordSample(
+            tree: tree,
+            sockets: [],
+            frame: [
+                101: .init(name: "tor", pid: 101, bytesIn: 11_000, bytesOut: 5_500),
+                202: .init(name: "RegentsCloak", pid: 202, bytesIn: 22_000, bytesOut: 3_500),
+            ],
+            nstatActive: true,
+            policy: policy,
+            sampledAt: t0.advanced(by: .seconds(5))
+        )
+
+        // Normalized per-second rates and sparkline history points must match identically across 1s and 5s intervals.
+        #expect(fg1s.snapshot.uploadBps == 1_500 && bg5s.snapshot.uploadBps == 1_500)
+        #expect(fg1s.snapshot.downloadBps == 6_000 && bg5s.snapshot.downloadBps == 6_000)
+        #expect(fg1s.snapshot.torUploadBps == 1_000 && bg5s.snapshot.torUploadBps == 1_000)
+        #expect(fg1s.snapshot.torDownloadBps == 2_000 && bg5s.snapshot.torDownloadBps == 2_000)
+        #expect(fg1s.snapshot.directUploadBps == 500 && bg5s.snapshot.directUploadBps == 500)
+        #expect(fg1s.snapshot.directDownloadBps == 4_000 && bg5s.snapshot.directDownloadBps == 4_000)
+        #expect(fg1s.snapshot.txHistory.last == 1_500 && bg5s.snapshot.txHistory.last == 1_500)
+        #expect(fg1s.snapshot.rxHistory.last == 6_000 && bg5s.snapshot.rxHistory.last == 6_000)
+
+        let fgTor = fg1s.snapshot.processes.first(where: { $0.pid == 101 })
+        let bgTor = bg5s.snapshot.processes.first(where: { $0.pid == 101 })
+        #expect(fgTor?.uploadBps == 1_000 && bgTor?.uploadBps == 1_000)
+        #expect(fgTor?.downloadBps == 2_000 && bgTor?.downloadBps == 2_000)
+
+        let fgDirect = fg1s.snapshot.processes.first(where: { $0.pid == 202 })
+        let bgDirect = bg5s.snapshot.processes.first(where: { $0.pid == 202 })
+        #expect(fgDirect?.uploadBps == 500 && bgDirect?.uploadBps == 500)
+        #expect(fgDirect?.downloadBps == 4_000 && bgDirect?.downloadBps == 4_000)
+
+        // Accumulated totals must preserve raw byte deltas (5x more bytes transferred over 5s).
+        #expect(fg1s.snapshot.totalUploadBytes == 1_500 && fg1s.snapshot.totalDownloadBytes == 6_000)
+        #expect(bg5s.snapshot.totalUploadBytes == 7_500 && bg5s.snapshot.totalDownloadBytes == 30_000)
+        #expect(bg5s.snapshot.torTotalUploadBytes == 5_000 && bg5s.snapshot.torTotalDownloadBytes == 10_000)
+        #expect(bg5s.snapshot.directTotalUploadBytes == 2_500 && bg5s.snapshot.directTotalDownloadBytes == 20_000)
+        #expect(bgTor?.totalUpload == 5_000 && bgTor?.totalDownload == 10_000)
+        #expect(bgDirect?.totalUpload == 2_500 && bgDirect?.totalDownload == 20_000)
+
+        // Tiny non-zero traffic over a 5s interval stays >= 1 B/s so Local Only leak detection never rounds to 0.
+        let leakMonitor = NetworkTrafficMonitor()
+        let localOnlyPolicy = NetworkTrafficMonitor.PolicyInput(
+            profileRaw: "localOnly",
+            cloudTorRunning: false,
+            cloudTorStarting: false,
+            walletTorRunning: false,
+            walletTorStarting: false,
+            knownTorPIDs: []
+        )
+        leakMonitor.recordSample(tree: [202: "RegentsCloak"], sockets: [], frame: [202: .init(name: "RegentsCloak", pid: 202, bytesIn: 0, bytesOut: 0)], nstatActive: true, policy: localOnlyPolicy, sampledAt: t0)
+        leakMonitor.recordSample(tree: [202: "RegentsCloak"], sockets: [], frame: [202: .init(name: "RegentsCloak", pid: 202, bytesIn: 0, bytesOut: 2)], nstatActive: true, policy: localOnlyPolicy, sampledAt: t0.advanced(by: .seconds(5)))
+        #expect(leakMonitor.snapshot.directUploadBps == 1)
+        #expect(leakMonitor.snapshot.totalUploadBytes == 2)
+        #expect(leakMonitor.snapshot.verdict == .localOnlyLeak)
+    }
+
     @Test("NetworkTrafficMonitor uses in-process NetworkStatistics without spawning nettop")
     @MainActor
     func networkTelemetryUsesInProcessNStatWithZeroNettopChildren() async throws {

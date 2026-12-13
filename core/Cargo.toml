@@ -11,8 +11,14 @@ members = [
 [workspace.package]
 version = "0.9.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
+
+# Raising MSRV from 1.85 -> 1.89 unlocks MSRV-gated stylistic clippy lints
+# across untouched/platform-gated modules; keep them non-fatal under `-D warnings`.
+[workspace.lints.clippy]
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
 
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

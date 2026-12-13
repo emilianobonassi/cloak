@@ -183,4 +183,50 @@ struct SurplusTests {
         #expect(blind.evaluate(usdc: Amount(units: 500_000), nonceSettled: nil, now: start.addingTimeInterval(9_999)) == .stillPending)
         #expect(blind.evaluate(usdc: Amount(units: 500_000), nonceSettled: false, now: start.addingTimeInterval(150)) == .expiredUnchanged)
     }
+
+    @Test("SurplusModel discount comparator is a strict weak ordering and transitive")
+    func surplusDiscountSortIsStrictWeakOrderingAndTransitive() {
+        func model(_ id: String, name: String, discount: Double?) -> SurplusModel {
+            SurplusModel(id: id, name: name, provider: "Test", context: 128_000, inputPerMillion: 1, outputPerMillion: 2, bestDiscountPct: discount)
+        }
+        let a = model("a", name: "Z", discount: 10.0)
+        let b = model("b", name: "M", discount: 9.6)
+        let c = model("c", name: "A", discount: 9.2)
+        let bLower = model("b-lower", name: "m", discount: 9.6)
+        let bAltID = model("a-id", name: "M", discount: 9.6)
+        let nilModel = model("nil-1", name: "Beta", discount: nil)
+        let nanModel = model("nan-1", name: "Alpha", discount: .nan)
+
+        let all = [a, b, c, bLower, bAltID, nilModel, nanModel]
+        for x in all {
+            #expect(!SurplusModel.isOrderedBefore(x, x))
+            for y in all {
+                let xy = SurplusModel.isOrderedBefore(x, y)
+                let yx = SurplusModel.isOrderedBefore(y, x)
+                #expect(!(xy && yx))
+                for z in all {
+                    let yz = SurplusModel.isOrderedBefore(y, z)
+                    let xz = SurplusModel.isOrderedBefore(x, z)
+                    if xy && yz { #expect(xz) }
+                    let eqXY = !xy && !yx
+                    let eqYZ = !yz && !SurplusModel.isOrderedBefore(z, y)
+                    if eqXY && eqYZ {
+                        #expect(!xz && !SurplusModel.isOrderedBefore(z, x))
+                    }
+                }
+            }
+        }
+
+        // Exact failure triple from Finding #15 must sort identically across all 6 permutations.
+        let permutations: [[SurplusModel]] = [
+            [a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a],
+        ]
+        for input in permutations {
+            #expect(SurplusModel.sortByBestDiscount(input).map(\.id) == ["a", "b", "c"])
+        }
+
+        // Finite discounts rank ahead of nil/NaN; equal discounts break ties by case-insensitive name, exact name, then id.
+        let sortedAll = SurplusModel.sortByBestDiscount([nanModel, nilModel, c, bLower, b, bAltID, a])
+        #expect(sortedAll.map(\.id) == ["a", "a-id", "b", "b-lower", "c", "nan-1", "nil-1"])
+    }
 }

@@ -73,7 +73,19 @@ public final class NetworkTrafficMonitor {
                 && provisioningActive == other.provisioningActive && offlineSessionEnforced == other.offlineSessionEnforced
         }
     }
-    public struct NettopRow: Sendable, Equatable { public let name: String; public let pid: pid_t; public let bytesIn, bytesOut: UInt64 }
+    public struct NettopRow: Sendable, Equatable {
+        public let name: String
+        public let pid: pid_t
+        public let bytesIn: UInt64
+        public let bytesOut: UInt64
+
+        public init(name: String, pid: pid_t, bytesIn: UInt64, bytesOut: UInt64) {
+            self.name = name
+            self.pid = pid
+            self.bytesIn = bytesIn
+            self.bytesOut = bytesOut
+        }
+    }
 
     public private(set) var snapshot: Snapshot = .idle
     @ObservationIgnored private var running = false
@@ -86,6 +98,7 @@ public final class NetworkTrafficMonitor {
     @ObservationIgnored private var prevTotals: [pid_t: (inB: UInt64, outB: UInt64)] = [:]
     @ObservationIgnored private var sessionTotals: [pid_t: (inB: UInt64, outB: UInt64)] = [:]
     @ObservationIgnored private var hasBaseline = false
+    @ObservationIgnored private var lastSampleInstant: ContinuousClock.Instant?
     @ObservationIgnored private var torTxTotal: UInt64 = 0; @ObservationIgnored private var torRxTotal: UInt64 = 0; @ObservationIgnored private var directTxTotal: UInt64 = 0; @ObservationIgnored private var directRxTotal: UInt64 = 0
     @ObservationIgnored private var txHistory = Array(repeating: UInt64(0), count: Snapshot.historyLength)
     @ObservationIgnored private var rxHistory = Array(repeating: UInt64(0), count: Snapshot.historyLength)
@@ -120,19 +133,54 @@ public final class NetworkTrafficMonitor {
     public func stop() {
         running = false; pollTask?.cancel(); pollTask = nil
         nstatWatcher?.stop(); nstatWatcher = nil
+        hasBaseline = false
+        prevTotals.removeAll()
+        lastSampleInstant = nil
+    }
+
+    /// Converts a raw byte delta observed over `elapsedSeconds` into bytes per second.
+    /// Non-zero deltas round to at least 1 B/s so low-volume policy-leak checks never miss traffic.
+    public nonisolated static func rateBytesPerSecond(_ deltaBytes: UInt64, elapsedSeconds: Double) -> UInt64 {
+        guard deltaBytes > 0 else { return 0 }
+        guard elapsedSeconds.isFinite, elapsedSeconds > 0 else { return deltaBytes }
+        let raw = Double(deltaBytes) / elapsedSeconds
+        guard raw.isFinite, raw < Double(UInt64.max) else { return UInt64.max }
+        return max(1, UInt64(raw.rounded()))
     }
 
     private func sampleOnce() async {
         let policy = policyProvider?() ?? PolicyInput(profileRaw: "privateCloud", cloudTorRunning: false, cloudTorStarting: false, walletTorRunning: false, walletTorStarting: false, knownTorPIDs: [])
         let rootPID = getpid(), watcher = nstatWatcher
         let scanVM = pollTick % 5 == 0; pollTick &+= 1; let prevVMs = cachedVMPIDs
-        let (tree, sockets, nextVMs, frame, nstatActive) = await Task.detached(priority: .utility) {
+        let (tree, sockets, nextVMs, frame, nstatActive, polledAt) = await Task.detached(priority: .utility) {
             let (pids, vms) = Self.collectProcessTree(root: rootPID, scanVM: scanVM, cachedVMs: prevVMs)
             let watchedSet = Set(pids.keys)
             let polled = watcher?.poll(watchedPIDs: watchedSet) ?? (rows: [:], active: false)
-            return (pids, Self.inspectExternalSockets(for: pids, knownTorPIDs: policy.knownTorPIDs), vms, polled.rows, polled.active)
+            let polledAt = ContinuousClock.now
+            return (pids, Self.inspectExternalSockets(for: pids, knownTorPIDs: policy.knownTorPIDs), vms, polled.rows, polled.active, polledAt)
         }.value
+        guard running else { return }
         cachedVMPIDs = nextVMs
+        recordSample(tree: tree, sockets: sockets, frame: frame, nstatActive: nstatActive, policy: policy, sampledAt: polledAt)
+    }
+
+    /// Processes one collected telemetry frame, normalizing rate fields by actual monotonic elapsed time
+    /// while preserving raw byte deltas in all accumulated session totals.
+    public func recordSample(
+        tree: [pid_t: String],
+        sockets: [ExternalSocket],
+        frame: [pid_t: NettopRow],
+        nstatActive: Bool,
+        policy: PolicyInput,
+        sampledAt: ContinuousClock.Instant = .now
+    ) {
+        let elapsedSeconds: Double
+        if hasBaseline, let prev = lastSampleInstant {
+            let duration = prev.duration(to: sampledAt)
+            elapsedSeconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        } else {
+            elapsedSeconds = 1.0
+        }
 
         var txStep: UInt64 = 0, rxStep: UInt64 = 0, torTxStep: UInt64 = 0, torRxStep: UInt64 = 0, dirTxStep: UInt64 = 0, dirRxStep: UInt64 = 0
         var procSamples: [ProcessSample] = []
@@ -156,18 +204,36 @@ public final class NetworkTrafficMonitor {
             if isTor { torTxStep &+= dOut; torRxStep &+= dIn } else { dirTxStep &+= dOut; dirRxStep &+= dIn }
             let sc = sockCounts[pid] ?? 0
             if dIn > 0 || dOut > 0 || sc > 0 || nextSess.inB > 0 || nextSess.outB > 0 || isTor {
-                procSamples.append(ProcessSample(pid: pid, name: name, isTor: isTor, uploadBps: dOut, downloadBps: dIn, totalUpload: nextSess.outB, totalDownload: nextSess.inB, externalSocketCount: sc))
+                let procUpBps = Self.rateBytesPerSecond(dOut, elapsedSeconds: elapsedSeconds)
+                let procDownBps = Self.rateBytesPerSecond(dIn, elapsedSeconds: elapsedSeconds)
+                procSamples.append(ProcessSample(
+                    pid: pid, name: name, isTor: isTor,
+                    uploadBps: procUpBps, downloadBps: procDownBps,
+                    totalUpload: nextSess.outB, totalDownload: nextSess.inB,
+                    externalSocketCount: sc
+                ))
             }
         }
-        if nstatActive && !hasBaseline { hasBaseline = true }
+        if nstatActive {
+            hasBaseline = true
+            lastSampleInstant = sampledAt
+        }
         let liveSet = Set(tree.keys); prevTotals = prevTotals.filter { liveSet.contains($0.key) }; sessionTotals = sessionTotals.filter { liveSet.contains($0.key) }
         torTxTotal &+= torTxStep; torRxTotal &+= torRxStep; directTxTotal &+= dirTxStep; directRxTotal &+= dirRxStep
-        txHistory.removeFirst(); txHistory.append(txStep); rxHistory.removeFirst(); rxHistory.append(rxStep)
+
+        let uploadBps = Self.rateBytesPerSecond(txStep, elapsedSeconds: elapsedSeconds)
+        let downloadBps = Self.rateBytesPerSecond(rxStep, elapsedSeconds: elapsedSeconds)
+        let torUploadBps = Self.rateBytesPerSecond(torTxStep, elapsedSeconds: elapsedSeconds)
+        let torDownloadBps = Self.rateBytesPerSecond(torRxStep, elapsedSeconds: elapsedSeconds)
+        let directUploadBps = Self.rateBytesPerSecond(dirTxStep, elapsedSeconds: elapsedSeconds)
+        let directDownloadBps = Self.rateBytesPerSecond(dirRxStep, elapsedSeconds: elapsedSeconds)
+
+        txHistory.removeFirst(); txHistory.append(uploadBps); rxHistory.removeFirst(); rxHistory.append(downloadBps)
 
         let torState: TorState = (policy.cloudTorRunning || policy.walletTorRunning) ? .on : ((policy.cloudTorStarting || policy.walletTorStarting) ? .starting : .off)
         let effProvisioning = policy.provisioningActive || customProvisioningCount > 0
         let (verdict, anomaly) = Self.evaluatePolicy(
-            profileRaw: policy.profileRaw, torState: torState, torBps: torTxStep &+ torRxStep, directBps: dirTxStep &+ dirRxStep,
+            profileRaw: policy.profileRaw, torState: torState, torBps: torUploadBps &+ torDownloadBps, directBps: directUploadBps &+ directDownloadBps,
             externalSockets: sockets, provisioningActive: effProvisioning, offlineSessionEnforced: policy.offlineSessionEnforced,
             p2pDownloadGrantActive: policy.p2pDownloadGrantActive, p2pSharingGrantActive: policy.p2pSharingGrantActive
         )
@@ -177,7 +243,7 @@ public final class NetworkTrafficMonitor {
         procSamples.sort { ($0.uploadBps + $0.downloadBps, $0.externalSocketCount, $0.totalUpload + $0.totalDownload) > ($1.uploadBps + $1.downloadBps, $1.externalSocketCount, $1.totalUpload + $1.totalDownload) }
         let backendLabel = nstatActive ? "NetworkStatistics (in-process) + Darwin proc_pidfdinfo" : "Darwin proc_pidfdinfo (sockets)"
         let nextSnapshot = Snapshot(
-            timestamp: .now, uploadBps: txStep, downloadBps: rxStep, torUploadBps: torTxStep, torDownloadBps: torRxStep, directUploadBps: dirTxStep, directDownloadBps: dirRxStep,
+            timestamp: .now, uploadBps: uploadBps, downloadBps: downloadBps, torUploadBps: torUploadBps, torDownloadBps: torDownloadBps, directUploadBps: directUploadBps, directDownloadBps: directDownloadBps,
             totalUploadBytes: torTxTotal &+ directTxTotal, totalDownloadBytes: torRxTotal &+ directRxTotal,
             torTotalUploadBytes: torTxTotal, torTotalDownloadBytes: torRxTotal, directTotalUploadBytes: directTxTotal, directTotalDownloadBytes: directRxTotal,
             txHistory: txHistory, rxHistory: rxHistory, torState: torState, cloudTorRunning: policy.cloudTorRunning, walletTorRunning: policy.walletTorRunning,

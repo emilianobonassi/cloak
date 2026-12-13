@@ -49,6 +49,34 @@ public struct SurplusModel: Sendable, Equatable, Identifiable {
         self.outputPerMillion = outputPerMillion; self.bestDiscountPct = bestDiscountPct
         self.supportsReasoning = supportsReasoning; self.supportsTools = supportsTools; self.supportsStreaming = supportsStreaming
     }
+
+    /// Strict weak ordering for Surplus catalog display: highest finite discount first,
+    /// then case-insensitive name, exact name, and `id` tie-break.
+    public static func isOrderedBefore(_ lhs: SurplusModel, _ rhs: SurplusModel) -> Bool {
+        let ld = lhs.bestDiscountPct.flatMap { $0.isFinite ? $0 : nil }
+        let rd = rhs.bestDiscountPct.flatMap { $0.isFinite ? $0 : nil }
+        switch (ld, rd) {
+        case let (.some(a), .some(b)) where a != b:
+            return a > b
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        default:
+            let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            if lhs.name != rhs.name {
+                return lhs.name < rhs.name
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    public static func sortByBestDiscount(_ models: [SurplusModel]) -> [SurplusModel] {
+        models.sorted(by: isOrderedBefore)
+    }
 }
 
 public struct SurplusUpstreamProvider: Sendable, Equatable, Identifiable {

@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Zero-new-dep C-ABI static library bridging Regents Cloak's shared Rust core/door engine to native macOS Swift"
 
+[lints]
+workspace = true
+
 [lib]
 crate-type = ["staticlib", "rlib"]
 

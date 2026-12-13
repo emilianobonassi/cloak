@@ -49,11 +49,7 @@ extension Chat {
         let supportsImages = localModelSupportsImages
         let startIdx = min(activeStartIndex(in: conversation), index)
         let priorSlice = conversation.turns[startIdx..<index]
-        let compactedHeader: [LocalMessage] = {
-            guard let summary = conversation.compactedSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty else { return [] }
-            let count = conversation.compactedTurnCount ?? 0
-            return [.assistant("[Compacted checkpoint of \(count) earlier turns]\n\(summary)")]
-        }()
+        let compactedHeader: [LocalMessage] = conversation.compactedCheckpointHeader.map { [.assistant($0)] } ?? []
         let priorMessages: [LocalMessage] = compactedHeader + priorSlice.flatMap { earlier -> [LocalMessage] in
             guard let answer = earlier.answer else { return earlier.handoffReviewedUser == true ? [.user(earlier.original)] : [] }
             if earlier.handoffAssistantOnly == true { return [.assistant(answer)] }
@@ -221,9 +217,7 @@ extension Chat {
     }
 
     private func activeStartIndex(in conversation: Conversation) -> Int {
-        guard let throughID = conversation.compactedThroughTurnID,
-              let idx = conversation.turns.firstIndex(where: { $0.id == throughID }) else { return 0 }
-        return min(idx + 1, conversation.turns.count)
+        conversation.activeTurnStartIndex
     }
 
     func answerRemotePhoneTurn(
