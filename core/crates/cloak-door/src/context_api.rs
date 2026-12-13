@@ -103,6 +103,7 @@ pub trait ContextBackend: Send + Sync {
     fn record_inference_spend(&self, _app_id: Uuid, _micro_usd: u64) {}
     fn taskmarket_data_dir(&self) -> PathBuf { storage::default_data_dir() }
     fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> { None }
+    fn offline_session_enforced(&self) -> bool { false }
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { None }
     fn on_taskmarket_proposal(&self, _operation: &Value) {}
 }
@@ -365,7 +366,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 caller_label: Some(app_name.to_string()),
                                 is_remote,
                                 security_profile: rt.as_ref().map(|(sp, _, _)| *sp),
-                                offline_session_enforced: None,
+                                offline_session_enforced: Some(backend.offline_session_enforced()),
                                 tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
                                 tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
                                 private_corpus,
@@ -390,7 +391,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 caller_label: Some(app_name.to_string()),
                                 is_remote,
                                 security_profile: rt.as_ref().map(|(sp, _, _)| *sp),
-                                offline_session_enforced: None,
+                                offline_session_enforced: Some(backend.offline_session_enforced()),
                             };
                             cloak_core::dispatch_notebook_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
                                 .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))

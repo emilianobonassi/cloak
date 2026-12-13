@@ -185,7 +185,17 @@ impl MarimoServerLaunchSpec {
         let mut raw = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut raw);
         let ephemeral_token = hex::encode(raw);
-        let bind_port = if port == 0 { 27180 } else { port };
+        let bind_port = if port == 0 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap_or(27180)
+        } else {
+            port
+        };
+        let tmp_dir = workspace_dir.join("tmp");
+        crate::storage::make_owner_only_dir(&tmp_dir)
+            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
         let args = [
             if app_mode_read_only { "run" } else { "edit" },
             &notebook_path.to_string_lossy(),
@@ -198,7 +208,8 @@ impl MarimoServerLaunchSpec {
         .collect();
         let mut env = BTreeMap::from([
             ("HOME".into(), workspace_dir.to_string_lossy().into_owned()),
-            ("TMPDIR".into(), workspace_dir.join("tmp").to_string_lossy().into_owned()),
+            ("TMPDIR".into(), tmp_dir.to_string_lossy().into_owned()),
+            ("PATH".into(), "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into()),
             ("CLOAK_NOTEBOOK_ID".into(), document_id.into()),
             ("CLOAK_NOTEBOOK_NETWORK".into(), network_policy.label()),
             ("CLOAK_WALLET_ACCESS".into(), "forbidden".into()),

@@ -583,6 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         scopedProject: scoped, ragIndex: .shared,
                         taskmarketDataDir: tmDataDir,
                         taskmarketSecurityProfile: AppSettings.securityProfile(in: d).rawValue,
+                        offlineSessionEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue),
                         taskmarketTorSocketProvider: { [weak self] in self?.supervisor.torSocket },
                         onTaskmarketProposal: { [weak self] op in
                             guard let opID = op["opId"] as? String else { return }

@@ -121,6 +121,7 @@ struct BioMoleculeAndNotebookFFITests {
         struct DirReq: Encodable { let dataDir: String }
         struct NBDoc: Decodable {
             let documentId: String
+            let sourcePath: String
             let trustState: String
             let dependencies: [String]
             let provenance: Prov
@@ -130,6 +131,38 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(nb.trustState == "sourceOnly")
         #expect(nb.provenance.origin == "bio")
         #expect(nb.dependencies.contains("mlx"))
+        let pySrc = try String(contentsOfFile: nb.sourcePath, encoding: .utf8)
+        #expect(!pySrc.contains("\\u{"))
+        #expect(pySrc.contains("µ") && pySrc.contains("·"))
+
+        // Strict offline session enforcement on science.mcp_call even under privateCloud.
+        struct OfflineBioReq: Encodable { let dataDir, name, securityProfile: String; let offlineSessionEnforced: Bool; let arguments: [String: String] }
+        do {
+            let _: [String: String] = try CloakFFI.invoke(
+                "science.mcp_call",
+                params: OfflineBioReq(
+                    dataDir: dir.path, name: "cloak_bio_research", securityProfile: "privateCloud",
+                    offlineSessionEnforced: true, arguments: ["question": "Summarize published aging papers", "queryKind": "papers"]
+                )
+            )
+            Issue.record("Expected offlineSessionEnforced to block cloak_bio_research")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "network_gate_blocked")
+        }
+
+        // Ephemeral port allocation + safe PATH + TMPDIR on notebooks.prepare_launch(port: 0).
+        struct TrustReq: Encodable { let dataDir, documentId, trustState, runtimeKind, securityProfile: String }
+        let _: NBDoc = try CloakFFI.invoke("notebooks.set_trust_and_runtime", params: TrustReq(
+            dataDir: dir.path, documentId: nb.documentId, trustState: "localTrusted", runtimeKind: "localPython", securityProfile: "localOnly"
+        ))
+        struct LaunchReq: Encodable { let dataDir, documentId, securityProfile: String; let port: Int }
+        struct LaunchOut: Decodable { let port: Int; let env: [String: String] }
+        let spec: LaunchOut = try CloakFFI.invoke("notebooks.prepare_launch", params: LaunchReq(
+            dataDir: dir.path, documentId: nb.documentId, securityProfile: "localOnly", port: 0
+        ))
+        #expect(spec.port > 0)
+        #expect(spec.env["PATH"]?.contains("/usr/bin:/bin") == true)
+        #expect(spec.env["TMPDIR"].map { FileManager.default.fileExists(atPath: $0) } == true)
 
         struct DocReq: Encodable { let dataDir, documentId: String }
         struct WasmRep: Decodable { let compatible: Bool; let incompatiblePackages: [String] }

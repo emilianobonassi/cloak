@@ -2,14 +2,38 @@ import AppKit
 import CloakChat
 import CloakControl
 import CloakFFI
+import Darwin
 import Foundation
 import Observation
 import UniformTypeIdentifiers
 
+private final class NotebookProcessGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var proc: Process?
+    private var observer: NSObjectProtocol?
+    init() {
+        observer = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.terminate() }
+    }
+    deinit {
+        if let obs = observer { NotificationCenter.default.removeObserver(obs) }
+        terminate()
+    }
+    func set(_ p: Process?) { lock.withLock { proc = p } }
+    func isSame(_ p: Process) -> Bool { lock.withLock { proc === p } }
+    func clearIfSame(_ p: Process) { lock.withLock { if proc === p { proc = nil } } }
+    func terminate() {
+        let p: Process? = lock.withLock { defer { proc = nil }; return proc }
+        if let p, p.isRunning { p.terminate() }
+    }
+}
+
 @MainActor @Observable
 final class NotebookStore {
     let settings: AppSettings
-    private var activeProcess: Process?
+    private let procGuard = NotebookProcessGuard()
+    private var launchGeneration: UInt64 = 0
     private var loadGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
@@ -37,6 +61,16 @@ final class NotebookStore {
     var noticeText: String?
 
     init(settings: AppSettings) { self.settings = settings }
+
+    func handlePolicyChange() {
+        guard let spec = activeLaunchSpec,
+              settings.offlineSessionEnforced || settings.securityProfile == .localOnly else { return }
+        let activeDoc = snapshot?.notebooks.first { $0.documentId == spec.documentId }
+        if let activeDoc, activeDoc.networkPolicy != .off {
+            stopActiveSession()
+            noticeText = "Stopped local marimo session because offline / Local Only policy was enabled."
+        }
+    }
     var dataDir: String { Launch.layout.support.path }
 
     private func call<R: Decodable & Sendable>(_ op: String, _ params: [String: Any]) async -> R? {
@@ -154,11 +188,14 @@ final class NotebookStore {
 
     func launchEmbeddedEditor(docID: String, readOnlyApp: Bool = false) async {
         stopActiveSession()
+        launchGeneration &+= 1
+        let myGen = launchGeneration
         let args: [String: Any] = [
             "documentId": docID, "securityProfile": settings.securityProfile.rawValue,
-            "offlineSessionEnforced": settings.offlineSessionEnforced, "readOnlyApp": readOnlyApp, "port": 27180,
+            "offlineSessionEnforced": settings.offlineSessionEnforced, "readOnlyApp": readOnlyApp, "port": 0,
         ]
-        guard let spec: MarimoLaunchSpecDTO = await call("notebooks.prepare_launch", args) else { return }
+        guard let spec: MarimoLaunchSpecDTO = await call("notebooks.prepare_launch", args),
+              myGen == launchGeneration else { return }
         activeLaunchSpec = spec
         guard let bin = locateMarimoBinary() else {
             noticeText = "Prepared authenticated loopback launch spec (127.0.0.1:\(spec.port)); install pinned Notebook Runtime Pack or `marimo` CLI to start live WKWebView."
@@ -168,21 +205,39 @@ final class NotebookStore {
         proc.executableURL = bin
         proc.arguments = spec.args
         proc.currentDirectoryURL = URL(fileURLWithPath: spec.workspaceDir)
-        proc.environment = spec.env
+        var env = spec.env
+        let binDir = bin.deletingLastPathComponent().path
+        let basePath = env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        if !basePath.split(separator: ":").contains(Substring(binDir)) { env["PATH"] = "\(binDir):\(basePath)" }
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        let guardRef = procGuard
         proc.terminationHandler = { [weak self] finished in
             let status = finished.terminationStatus
+            let wasActive = guardRef.isSame(finished)
+            guardRef.clearIfSame(finished)
+            guard wasActive else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.activeProcess === finished else { return }
-                self.activeProcess = nil
+                guard let self else { return }
                 self.activeEditorURL = nil
                 self.noticeText = "Local marimo process exited (status \(status)); durable .py source preserved."
             }
         }
         do {
             try proc.run()
-            activeProcess = proc
-            activeEditorURL = URL(string: spec.loopbackUrl)
-            noticeText = "Launched loopback marimo on 127.0.0.1:\(spec.port) with ephemeral auth token."
+            procGuard.set(proc)
+            noticeText = "Starting local marimo on 127.0.0.1:\(spec.port)…"
+            let ready = await Self.waitForLoopbackPort(UInt16(clamping: spec.port), process: proc)
+            guard myGen == launchGeneration, procGuard.isSame(proc) else { return }
+            if ready {
+                activeEditorURL = URL(string: spec.loopbackUrl)
+                noticeText = "Launched loopback marimo on 127.0.0.1:\(spec.port) with ephemeral auth token."
+            } else if proc.isRunning {
+                stopActiveSession()
+                errorText = "Local marimo did not accept loopback connections on 127.0.0.1:\(spec.port) within 4 seconds."
+            }
         } catch {
             errorText = error.localizedDescription
         }
@@ -197,10 +252,40 @@ final class NotebookStore {
     }
 
     func stopActiveSession() {
-        let proc = activeProcess
-        activeProcess = nil
+        launchGeneration &+= 1
         activeEditorURL = nil
-        if let proc, proc.isRunning { proc.terminate() }
+        procGuard.terminate()
+    }
+
+    private static func waitForLoopbackPort(_ port: UInt16, process: Process) async -> Bool {
+        guard port > 0 else { return false }
+        for _ in 0..<40 {
+            if Task.isCancelled || !process.isRunning { return false }
+            let open = await Task.detached(priority: .userInitiated) { isLoopbackPortOpen(port) }.value
+            if open { return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    private nonisolated static func isLoopbackPortOpen(_ port: UInt16) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var tv = timeval(tv_sec: 0, tv_usec: 150_000)
+        _ = withUnsafePointer(to: &tv) { ptr in
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        } == 0
     }
 
     func checkWasm(docID: String) async {

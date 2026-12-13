@@ -146,6 +146,25 @@ fn effective_regents_policy(profile: SecurityProfile, offline: bool) -> (Securit
     let eff_profile = if policy.synced && policy.security_profile != SecurityProfile::PrivateCloud { policy.security_profile } else { profile };
     (eff_profile, eff_offline)
 }
+fn effective_science_policy(profile: SecurityProfile, offline: bool) -> (SecurityProfile, bool) {
+    let policy = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !policy.synced { return (profile, offline); }
+    let eff_profile = match (policy.security_profile, profile) {
+        (SecurityProfile::LocalOnly, _) | (_, SecurityProfile::LocalOnly) => SecurityProfile::LocalOnly,
+        (SecurityProfile::AnonCloud, _) | (_, SecurityProfile::AnonCloud) => SecurityProfile::AnonCloud,
+        (SecurityProfile::PrivateCloud, SecurityProfile::PrivateCloud) => SecurityProfile::PrivateCloud,
+    };
+    (eff_profile, offline || policy.offline_session_enforced)
+}
+fn effective_science_policy_opt(profile: Option<SecurityProfile>, offline: bool) -> (Option<SecurityProfile>, bool) {
+    let policy = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !policy.synced { return (profile, offline); }
+    let eff_profile = match profile {
+        Some(p) => effective_science_policy(p, offline).0,
+        None => policy.security_profile,
+    };
+    (Some(eff_profile), offline || policy.offline_session_enforced)
+}
 fn default_host_ram_bytes(override_bytes: Option<u64>) -> u64 {
     override_bytes.unwrap_or_else(|| detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824))
 }
@@ -1338,6 +1357,9 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             cfg.security_profile = sp;
         }
         if let Some(off) = params.get("offlineSessionEnforced").and_then(Value::as_bool) { cfg.offline_session_enforced = off; }
+        let (eff_sp, eff_off) = effective_science_policy(cfg.security_profile, cfg.offline_session_enforced);
+        cfg.security_profile = eff_sp;
+        cfg.offline_session_enforced = eff_off;
         if let Some(pp) = params.get("privacyProfile").and_then(|v| serde_json::from_value::<cloak_core::SciencePrivacyProfile>(v.clone()).ok()) {
             cfg.privacy_profile = pp;
         }
@@ -1372,9 +1394,10 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
         "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
         "science.mcp_call" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, #[serde(default)] arguments: Value, caller_label: Option<String>, #[serde(default)] is_remote: bool, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: Option<bool>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, #[serde(default)] private_corpus: Vec<[String; 2]>);
+            let (eff_sp, eff_off) = effective_science_policy_opt(p.security_profile, p.offline_session_enforced.unwrap_or(false));
             let ctx = cloak_core::ScienceMcpContext {
-                caller_label: p.caller_label, is_remote: p.is_remote, security_profile: p.security_profile,
-                offline_session_enforced: p.offline_session_enforced, tor_socks_port: p.tor_socks_port,
+                caller_label: p.caller_label, is_remote: p.is_remote, security_profile: eff_sp,
+                offline_session_enforced: Some(eff_off), tor_socks_port: p.tor_socks_port,
                 tor_socks_unix_path: p.tor_socks_unix_path, private_corpus: p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect(),
             };
             cloak_core::dispatch_science_mcp_tool_with_context(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &ctx)
@@ -1399,8 +1422,9 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
     let opt = |k: &str| params.get(k).and_then(Value::as_str);
     let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| FfiError::invalid(format!("{k} is required")));
     let dir = opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
-    let profile: SecurityProfile = params.get("securityProfile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
-    let offline = params.get("offlineSessionEnforced").and_then(Value::as_bool).unwrap_or(false);
+    let req_profile: SecurityProfile = params.get("securityProfile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
+    let req_offline = params.get("offlineSessionEnforced").and_then(Value::as_bool).unwrap_or(false);
+    let (profile, offline) = effective_science_policy(req_profile, req_offline);
     let svc = || cloak_core::NotebookService::open(&dir).map_err(err);
     match op {
         "notebooks.snapshot" => val(svc()?.snapshot()),
@@ -1431,7 +1455,7 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             val(svc()?.prepare_launch_spec(req("documentId")?, profile, offline, port, ro).map_err(err)?)
         }
         "notebooks.add_dependency" => val(svc()?.add_dependency(req("documentId")?, req("packageSpec")?, false).map_err(err)?),
-        "notebooks.attach_file" => val(svc()?.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), params.get("readOnly").and_then(Value::as_bool).unwrap_or(true), false).map_err(err)?),
+        "notebooks.attach_file" => val(svc()?.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), params.get("readOnly").and_then(Value::as_bool).unwrap_or(true), false, false).map_err(err)?),
         "notebooks.interrupt" => val(svc()?.interrupt(req("documentId")?).map_err(err)?),
         "notebooks.export" => {
             let fmt = cloak_core::MarimoExportFormat::parse(req("format")?).map_err(err)?;
@@ -1445,9 +1469,10 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
         "notebooks.mcp_tools" => Ok(json!({"tools": cloak_core::notebook_mcp_tool_definitions()})),
         "notebooks.mcp_call" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, #[serde(default)] arguments: Value, caller_label: Option<String>, #[serde(default)] is_remote: bool, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: Option<bool>);
+            let (eff_sp, eff_off) = effective_science_policy(p.security_profile.unwrap_or(SecurityProfile::LocalOnly), p.offline_session_enforced.unwrap_or(false));
             let ctx = cloak_core::NotebookMcpContext {
                 caller_label: p.caller_label, is_remote: p.is_remote,
-                security_profile: p.security_profile, offline_session_enforced: p.offline_session_enforced,
+                security_profile: Some(eff_sp), offline_session_enforced: Some(eff_off),
             };
             cloak_core::dispatch_notebook_mcp_tool_with_context(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &ctx)
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))

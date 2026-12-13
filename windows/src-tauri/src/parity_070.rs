@@ -300,6 +300,7 @@ impl ContextBackend for TauriContextBackend {
         let (port, unix) = self.tor_manager.as_ref().map_or((None, None), |tm| (tm.socks_addr().map(|a| a.port()), tm.status().unix_socks_path));
         Some((profile, port, unix))
     }
+    fn offline_session_enforced(&self) -> bool { self.door_state.config().offline_session_enforced }
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { self.taskmarket_gate.clone() }
     fn on_taskmarket_proposal(&self, operation: &serde_json::Value) {
         if let Some(ref hook) = self.on_tm_proposal { hook(operation); }

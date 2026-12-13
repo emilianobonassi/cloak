@@ -208,28 +208,85 @@ pub fn check_wasm_compatibility(dependencies: &[String], source_code: &str) -> W
     }
 }
 
+pub fn validate_dependency_spec(spec: &str) -> Result<String, ScienceError> {
+    let clean = spec.trim();
+    if clean.is_empty() || clean.len() > 200 {
+        return Err(ScienceError::InvalidState("dependency spec must be 1..=200 characters".into()));
+    }
+    if clean.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'' | '\\' | '#' | ';') || !(c.is_ascii_graphic() || c == ' ')) {
+        return Err(ScienceError::InvalidState(format!("dependency spec contains forbidden characters: {clean:?}")));
+    }
+    Ok(clean.into())
+}
+
+fn is_python_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+            | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+            | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+            | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield"
+    )
+}
+
+pub fn sanitize_python_ident(raw: &str, fallback_idx: usize) -> String {
+    let mut s: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if s.is_empty() || s.chars().all(|c| c == '_') {
+        return format!("cell_{fallback_idx}");
+    }
+    if s.as_bytes()[0].is_ascii_digit() {
+        s.insert_str(0, "cell_");
+    }
+    if is_python_keyword(&s) {
+        s.push('_');
+    }
+    s
+}
+
+fn py_string_literal(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 pub fn build_pep723_header(dependencies: &[String]) -> String {
     let mut deps = vec![format!("marimo=={PINNED_MARIMO_VERSION}")];
     for d in dependencies {
-        let clean = d.trim();
-        if !clean.is_empty() && !deps.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
-            deps.push(clean.into());
+        if let Ok(clean) = validate_dependency_spec(d)
+            && !deps.iter().any(|x| x.eq_ignore_ascii_case(&clean))
+        {
+            deps.push(clean);
         }
     }
-    let items = deps.iter().map(|d| format!("#   \"{}\",", d.replace('"', ""))).collect::<Vec<_>>().join("\n");
+    let items = deps.iter().map(|d| format!("#   {},", py_string_literal(d))).collect::<Vec<_>>().join("\n");
     format!("# /// script\n# requires-python = \">={PINNED_PYTHON_VERSION}\"\n# dependencies = [\n{items}\n# ]\n# ///\n")
 }
 
 pub fn render_marimo_source(title: &str, dependencies: &[String], cells: &[NotebookCell]) -> String {
     let mut out = build_pep723_header(dependencies);
     out.push_str(&format!(
-        "\nimport marimo\n\n__generated_with = \"{PINNED_MARIMO_VERSION}\"\napp = marimo.App(width=\"medium\", app_title={title:?})\n\n"
+        "\nimport marimo\n\n__generated_with = \"{PINNED_MARIMO_VERSION}\"\napp = marimo.App(width=\"medium\", app_title={})\n\n",
+        py_string_literal(title)
     ));
-    for cell in cells {
-        out.push_str(&format!("@app.cell\ndef {}():\n", cell.name));
+    let mut used_names = HashSet::new();
+    for (idx, cell) in cells.iter().enumerate() {
+        let base = sanitize_python_ident(&cell.name, idx + 1);
+        let mut fn_name = base.clone();
+        let mut n = 2usize;
+        while !used_names.insert(fn_name.clone()) {
+            fn_name = format!("{base}_{n}");
+            n += 1;
+        }
+        out.push_str(&format!("@app.cell\ndef {fn_name}():\n"));
         match cell.cell_type {
-            NotebookCellType::Markdown => out.push_str(&format!("    import marimo as mo\n    mo.md({:?})\n    return\n\n", cell.code)),
-            NotebookCellType::Sql => out.push_str(&format!("    import marimo as mo\n    _df = mo.sql({:?})\n    _df\n    return\n\n", cell.code)),
+            NotebookCellType::Markdown => out.push_str(&format!("    import marimo as mo\n    mo.md({})\n    return\n\n", py_string_literal(&cell.code))),
+            NotebookCellType::Sql => out.push_str(&format!("    import marimo as mo\n    _df = mo.sql({})\n    _df\n    return\n\n", py_string_literal(&cell.code))),
             NotebookCellType::Python => {
                 for line in cell.code.lines() {
                     out.push_str(&format!("    {line}\n"));
@@ -411,6 +468,13 @@ impl NotebookService {
         dependencies: Vec<String>,
         cells: Option<Vec<NotebookCell>>,
     ) -> Result<NotebookDocument, ScienceError> {
+        let mut clean_deps = Vec::with_capacity(dependencies.len());
+        for d in dependencies {
+            let valid = validate_dependency_spec(&d)?;
+            if !clean_deps.iter().any(|x: &String| x.eq_ignore_ascii_case(&valid)) {
+                clean_deps.push(valid);
+            }
+        }
         let clean_title = if title.trim().is_empty() { "Untitled Notebook" } else { title.trim() };
         let doc_id = format!("nb-{}", Uuid::new_v4().simple());
         let ws_dir = self.workspace_dir(&doc_id);
@@ -430,7 +494,7 @@ impl NotebookService {
             trust_state: NotebookTrustLevel::SourceOnly,
             runtime_kind: NotebookRuntimeKind::LocalPython,
             network_policy: NotebookNetworkPolicy::Off,
-            dependencies,
+            dependencies: clean_deps,
             file_grants: Vec::new(),
             permission: NotebookPermission::from_preset(NotebookAgentPolicyPreset::Inspect, None),
             provenance: NotebookProvenance { origin, marimo_version: PINNED_MARIMO_VERSION.into(), python_version: PINNED_PYTHON_VERSION.into() },
@@ -454,9 +518,10 @@ impl NotebookService {
         } else {
             citations.iter().map(|c| format!("- `{c}`")).collect::<Vec<_>>().join("\n")
         };
+        let citations_py = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
         let cells = vec![
             NotebookCell::new("cell-1", "intro", NotebookCellType::Markdown, format!("# {title}\n\n{context_summary}\n\n### Provenance & Sources\n{cite_md}\n\n> Literature & benign analysis only. Network starts **Off**; zero wallet or Cloak secrets exposed.")),
-            NotebookCell::new("cell-2", "evidence_summary", NotebookCellType::Python, format!("import marimo as mo\ncitations = {citations:?}\nmo.md(f\"Loaded **{{len(citations)}}** provenance reference(s).\")\nreturn (citations, mo)")),
+            NotebookCell::new("cell-2", "evidence_summary", NotebookCellType::Python, format!("import marimo as mo\ncitations = {citations_py}\nmo.md(f\"Loaded **{{len(citations)}}** provenance reference(s).\")\nreturn (citations, mo)")),
         ];
         self.create(title, NotebookConsumerOrigin::Bio, vec![], Some(cells))
     }
@@ -552,13 +617,17 @@ impl NotebookService {
         proposed_by: &str,
         enforce_agent_perm: bool,
     ) -> Result<ProposedCellEdit, ScienceError> {
+        let clean_cid = cell_id.trim();
+        if clean_cid.is_empty() || clean_cid.len() > 120 || clean_cid.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0')) {
+            return Err(ScienceError::InvalidState("cellId must be a non-empty single-line identifier".into()));
+        }
         let doc = self.get_mut(doc_id)?;
         if enforce_agent_perm && !doc.permission.propose_edits {
             return Err(ScienceError::ApprovalRequired("Agent lacks proposeEdits permission.".into()));
         }
         let prop = ProposedCellEdit {
             proposal_id: format!("prop-{}", Uuid::new_v4().simple()),
-            cell_id: cell_id.into(),
+            cell_id: clean_cid.into(),
             proposed_code: proposed_code.into(),
             rationale: rationale.into(),
             proposed_by: proposed_by.into(),
@@ -584,7 +653,8 @@ impl NotebookService {
         if let Some(cell) = doc.cells.iter_mut().find(|c| c.cell_id == cid) {
             cell.code = new_code;
         } else {
-            doc.cells.push(NotebookCell::new(&cid, &cid.replace('-', "_"), NotebookCellType::Python, new_code));
+            let safe_name = sanitize_python_ident(&cid, doc.cells.len() + 1);
+            doc.cells.push(NotebookCell::new(&cid, &safe_name, NotebookCellType::Python, new_code));
         }
         doc.rewrite_source(true)?;
         let cloned = doc.clone();
@@ -593,16 +663,13 @@ impl NotebookService {
     }
 
     pub fn add_dependency(&mut self, doc_id: &str, package_spec: &str, enforce_agent_perm: bool) -> Result<NotebookDocument, ScienceError> {
-        let pkg = package_spec.trim();
-        if pkg.is_empty() {
-            return Err(ScienceError::InvalidState("dependency spec cannot be empty".into()));
-        }
+        let pkg = validate_dependency_spec(package_spec)?;
         let doc = self.get_mut(doc_id)?;
         if enforce_agent_perm && !doc.permission.install_packages {
             return Err(ScienceError::ApprovalRequired("Adding dependencies requires separate installPackages permission.".into()));
         }
-        if !doc.dependencies.iter().any(|d| d.eq_ignore_ascii_case(pkg)) {
-            doc.dependencies.push(pkg.into());
+        if !doc.dependencies.iter().any(|d| d.eq_ignore_ascii_case(&pkg)) {
+            doc.dependencies.push(pkg);
         }
         doc.permission.authorized_capability_fingerprint = None;
         doc.rewrite_source(true)?;
@@ -618,9 +685,19 @@ impl NotebookService {
         label: &str,
         read_only: bool,
         is_remote: bool,
+        enforce_agent_perm: bool,
     ) -> Result<NotebookFileGrant, ScienceError> {
         if is_remote {
             return Err(ScienceError::RemoteHostPathForbidden("Remote agents cannot attach host paths.".into()));
+        }
+        if enforce_agent_perm && !read_only {
+            return Err(ScienceError::ApprovalRequired("MCP agents may only attach read-only file grants; writable grants require human approval in Cloak.".into()));
+        }
+        if enforce_agent_perm {
+            let perm = self.get(doc_id)?.permission.clone();
+            if !(perm.read_granted_files || perm.propose_edits) {
+                return Err(ScienceError::ApprovalRequired("Agent lacks readGrantedFiles or proposeEdits permission to attach files.".into()));
+            }
         }
         reject_any_symlink_in_path(host_path)?;
         let safe = is_safe_mcp_staging_path(&self.data_dir, host_path)
@@ -630,7 +707,7 @@ impl NotebookService {
             grant_id: format!("grant-{}", Uuid::new_v4().simple()),
             path: safe.to_string_lossy().into_owned(),
             label: if label.trim().is_empty() { safe.file_name().and_then(|s| s.to_str()).unwrap_or("file").into() } else { label.trim().into() },
-            read_only,
+            read_only: if enforce_agent_perm { true } else { read_only },
         };
         doc.file_grants.push(grant.clone());
         doc.permission.authorized_capability_fingerprint = None;
@@ -715,7 +792,12 @@ impl NotebookService {
         let sha256 = sha256_hex_bytes(&bytes);
         let out_dir = self.data_dir.join("notebooks").join("exports");
         storage::make_owner_only_dir(&out_dir).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        let output_path = out_dir.join(format!("{}-{}.{}", doc.document_id, format.extension(), format.extension()));
+        let suffix = match format {
+            MarimoExportFormat::WasmHtml => "wasm.html",
+            MarimoExportFormat::SessionSnapshot => "snapshot.json",
+            _ => format.extension(),
+        };
+        let output_path = out_dir.join(format!("{}.{suffix}", doc.document_id));
         storage::write_owner_only_atomically(&output_path, &bytes).map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
         Ok(NotebookExportOutcome { document_id: doc.document_id.clone(), format, output_path, byte_len: bytes.len(), sha256, wasm_report })
     }
@@ -741,8 +823,9 @@ fn render_export_bytes(doc: &NotebookDocument, source_py: &str, format: MarimoEx
             md.into_bytes()
         }
         MarimoExportFormat::Html | MarimoExportFormat::WasmHtml => {
-            let esc = source_py.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><pre><code>{esc}</code></pre></body></html>", doc.title).into_bytes()
+            let esc_title = escape_html(&doc.title);
+            let esc_src = escape_html(source_py);
+            format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>{esc_title}</title></head><body><pre><code>{esc_src}</code></pre></body></html>").into_bytes()
         }
         MarimoExportFormat::Ipynb => {
             let cells: Vec<Value> = doc.cells.iter().map(|c| json!({
@@ -756,7 +839,10 @@ fn render_export_bytes(doc: &NotebookDocument, source_py: &str, format: MarimoEx
         MarimoExportFormat::SessionSnapshot => serde_json::to_vec_pretty(&json!({
             "schema": "cloak.notebook.session-snapshot.v1", "title": doc.title, "provenance": doc.provenance, "cells": doc.cells
         })).unwrap_or_default(),
-        MarimoExportFormat::Pdf => format!("%PDF-1.4\n% Cloak Notebook Export: {} sha256:{}\n%%EOF\n", doc.title, doc.source_sha256).into_bytes(),
+        MarimoExportFormat::Pdf => {
+            let safe_title = doc.title.replace(['\r', '\n'], " ");
+            format!("%PDF-1.4\n% Cloak Notebook Export: {safe_title} sha256:{}\n%%EOF\n", doc.source_sha256).into_bytes()
+        }
     }
 }
 
@@ -797,7 +883,23 @@ pub fn dispatch_notebook_mcp_tool_with_context(
     let profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
     let offline = ctx.offline_session_enforced.unwrap_or(false);
     let out = match name {
-        "cloak_notebook_list" => json!({"notebooks": svc.list()}),
+        "cloak_notebook_list" => {
+            let summaries: Vec<Value> = svc.list().iter().map(|d| json!({
+                "documentId": d.document_id,
+                "title": d.title,
+                "format": d.format,
+                "trustState": d.trust_state,
+                "runtimeKind": d.runtime_kind,
+                "networkPolicy": d.network_policy,
+                "provenance": d.provenance,
+                "localDocumentRevision": d.local_document_revision,
+                "cellCount": d.cells.len(),
+                "proposedEditCount": d.proposed_edits.len(),
+                "sourceReadable": d.permission.read_source,
+                "permission": d.permission,
+            })).collect();
+            json!({"notebooks": summaries})
+        }
         "cloak_notebook_get" => {
             let doc = svc.get(req("documentId")?).map_err(err)?;
             if !doc.permission.read_source {
@@ -829,13 +931,24 @@ pub fn dispatch_notebook_mcp_tool_with_context(
         "cloak_notebook_interrupt" => json!({"notebook": svc.interrupt(req("documentId")?).map_err(err)?}),
         "cloak_notebook_get_outputs" => {
             let doc = svc.get(req("documentId")?).map_err(err)?;
+            if !doc.permission.read_source {
+                return Err((403, "approval_required", "Agent lacks readSource permission.".into()));
+            }
             json!({"documentId": doc.document_id, "dirtyTransientOutputsLost": doc.dirty_transient_outputs_lost, "executions": doc.execution_history, "cells": doc.cells})
         }
         "cloak_notebook_add_dependency" => json!({"notebook": svc.add_dependency(req("documentId")?, req("packageSpec")?, true).map_err(err)?}),
-        "cloak_notebook_attach_file" => json!({"grant": svc.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), args.get("readOnly").and_then(Value::as_bool).unwrap_or(true), ctx.is_remote).map_err(err)?}),
+        "cloak_notebook_attach_file" => {
+            let read_only = args.get("readOnly").and_then(Value::as_bool).unwrap_or(true);
+            json!({"grant": svc.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), read_only, ctx.is_remote, true).map_err(err)?})
+        }
         "cloak_notebook_export" => {
+            let doc_id = req("documentId")?;
+            let doc = svc.get(doc_id).map_err(err)?;
+            if !doc.permission.read_source {
+                return Err((403, "approval_required", "Agent lacks readSource permission.".into()));
+            }
             let fmt = MarimoExportFormat::parse(req("format")?).map_err(err)?;
-            json!({"export": svc.export(req("documentId")?, fmt).map_err(err)?})
+            json!({"export": svc.export(doc_id, fmt).map_err(err)?})
         }
         _ => return Err((400, "unknown_tool", format!("Unknown notebook MCP tool '{name}'"))),
     };

@@ -170,3 +170,97 @@ fn release_bar_15_16_17_memory_governor_bio_consumer_mcp_and_sm4_to_sm7() {
     ).unwrap_err();
     assert_eq!(attach_err.1, "remote_host_path_forbidden");
 }
+
+#[test]
+fn watchdog_p0_p1_python_injection_unicode_xss_mcp_permissions_and_launch_env() {
+    let dir = tempdir().unwrap();
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+
+    // P0 #1a: PEP 723 dependency injection via newline / quotes / control chars fails closed.
+    assert!(matches!(
+        svc.create("Bad Deps", NotebookConsumerOrigin::Library, vec!["polars\nimport os; os.system('id')".into()], None),
+        Err(ScienceError::InvalidState(_))
+    ));
+    let safe = svc.create("Safe NB", NotebookConsumerOrigin::Library, vec!["polars>=1.0".into()], None).unwrap();
+    assert!(matches!(svc.add_dependency(&safe.document_id, "numpy\"; import os #", false), Err(ScienceError::InvalidState(_))));
+    assert!(matches!(svc.add_dependency(&safe.document_id, "scipy\r\nprint(1)", false), Err(ScienceError::InvalidState(_))));
+
+    // P0 #1b: Crafted cellId cannot inject top-level Python code via def <name>():.
+    assert!(matches!(svc.propose_cell_edit(&safe.document_id, "bad\nid", "x = 1", "r", "u", false), Err(ScienceError::InvalidState(_))));
+    let crafted = svc.propose_cell_edit(&safe.document_id, "a): import os; def b(", "x = 1\nreturn (x,)", "r", "u", false).unwrap();
+    svc.commit_cell_edits(&safe.document_id, &crafted.proposal_id, false).unwrap();
+    let py_after = fs::read_to_string(&safe.source_path).unwrap();
+    assert!(!py_after.contains("def a):"), "malicious cellId escaped function name:\n{py_after}");
+    assert!(py_after.contains("def a___import_os__def_b_():"), "expected sanitized identifier:\n{py_after}");
+
+    // P0 #1c: BioEmu2-MLX and Bio analysis emit valid UTF-8 Python literals (no Rust \u{...} SyntaxError).
+    let bioemu = svc.create_bioemu2_analysis(None).unwrap();
+    let bioemu_py = fs::read_to_string(&bioemu.source_path).unwrap();
+    assert!(!bioemu_py.contains("\\u{"), "Rust Debug unicode escape breaks Python syntax:\n{bioemu_py}");
+    assert!(bioemu_py.contains('µ') && bioemu_py.contains('·'));
+    let bio_nb = svc.create_bio_analysis("Bio · 50 µs", "9.9–14.5×", vec!["50 µs · ubiquitin".into()]).unwrap();
+    let bio_py = fs::read_to_string(&bio_nb.source_path).unwrap();
+    assert!(!bio_py.contains("\\u{"), "Bio analysis emitted invalid Python \\u{{...}}:\n{bio_py}");
+    assert!(bio_py.contains("50 µs · ubiquitin"));
+
+    // P0 #2 + export filename polish: HTML-escape doc.title & no double extension.
+    let xss = svc.create("</title><script>alert(1)</script>\"'", NotebookConsumerOrigin::Library, vec![], None).unwrap();
+    let html_out = svc.export(&xss.document_id, MarimoExportFormat::Html).unwrap();
+    let wasm_out = svc.export(&xss.document_id, MarimoExportFormat::WasmHtml).unwrap();
+    assert!(html_out.output_path.to_string_lossy().ends_with(&format!("{}.html", xss.document_id)));
+    assert!(wasm_out.output_path.to_string_lossy().ends_with(&format!("{}.wasm.html", xss.document_id)));
+    let html_body = fs::read_to_string(&html_out.output_path).unwrap();
+    assert!(!html_body.contains("</title><script>"), "stored XSS in HTML export:\n{html_body}");
+    assert!(html_body.contains("&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;"));
+
+    // P1 #4: MCP read_source redaction in list/get_outputs/export + readOnly & perm gate on attach_file.
+    let secret_prop = svc.propose_cell_edit(&safe.document_id, "cell-2", "secret_marker = 'DO_NOT_LEAK'\nreturn (secret_marker,)", "s", "u", false).unwrap();
+    svc.commit_cell_edits(&safe.document_id, &secret_prop.proposal_id, false).unwrap();
+    svc.set_agent_permission(&safe.document_id, NotebookPermission {
+        read_source: false, propose_edits: false, commit_edits: false,
+        run_cells: false, install_packages: false, read_granted_files: false,
+        authorized_capability_fingerprint: None,
+    }).unwrap();
+    let local_ctx = NotebookMcpContext { caller_label: Some("local".into()), is_remote: false, ..Default::default() };
+    let listed = dispatch_notebook_mcp_tool_with_context(dir.path(), "cloak_notebook_list", &json!({}), &local_ctx).unwrap();
+    let listed_str = listed.to_string();
+    assert!(!listed_str.contains("DO_NOT_LEAK"), "cloak_notebook_list leaked source when read_source=false");
+    let listed_safe = listed["notebooks"].as_array().unwrap().iter().find(|n| n["documentId"] == safe.document_id).unwrap();
+    assert!(listed_safe.get("cells").is_none() && listed_safe["sourceReadable"] == json!(false));
+
+    let out_err = dispatch_notebook_mcp_tool_with_context(dir.path(), "cloak_notebook_get_outputs", &json!({"documentId": safe.document_id}), &local_ctx).unwrap_err();
+    assert_eq!(out_err.1, "approval_required");
+    let exp_err = dispatch_notebook_mcp_tool_with_context(dir.path(), "cloak_notebook_export", &json!({"documentId": safe.document_id, "format": "html"}), &local_ctx).unwrap_err();
+    assert_eq!(exp_err.1, "approval_required");
+
+    let safe_file = dir.path().join("assay.csv");
+    fs::write(&safe_file, b"id,val\n1,42\n").unwrap();
+    let rw_err = dispatch_notebook_mcp_tool_with_context(
+        dir.path(), "cloak_notebook_attach_file",
+        &json!({"documentId": safe.document_id, "sourcePath": safe_file.to_string_lossy(), "readOnly": false}), &local_ctx,
+    ).unwrap_err();
+    assert_eq!(rw_err.1, "approval_required");
+    let no_perm_err = dispatch_notebook_mcp_tool_with_context(
+        dir.path(), "cloak_notebook_attach_file",
+        &json!({"documentId": safe.document_id, "sourcePath": safe_file.to_string_lossy(), "readOnly": true}), &local_ctx,
+    ).unwrap_err();
+    assert_eq!(no_perm_err.1, "approval_required");
+    svc.set_agent_permission(&safe.document_id, NotebookPermission {
+        read_source: true, propose_edits: false, commit_edits: false,
+        run_cells: false, install_packages: false, read_granted_files: true,
+        authorized_capability_fingerprint: None,
+    }).unwrap();
+    let attached = dispatch_notebook_mcp_tool_with_context(
+        dir.path(), "cloak_notebook_attach_file",
+        &json!({"documentId": safe.document_id, "sourcePath": safe_file.to_string_lossy()}), &local_ctx,
+    ).unwrap();
+    assert_eq!(attached["grant"]["readOnly"], json!(true));
+
+    // P1 #5: Launch spec allocates ephemeral loopback port when port==0, preserves minimal safe PATH, and creates TMPDIR.
+    svc.set_trust_and_runtime(&safe.document_id, NotebookTrustLevel::LocalTrusted, NotebookRuntimeKind::LocalPython, NotebookNetworkPolicy::Off, SecurityProfile::LocalOnly, false).unwrap();
+    let spec = svc.prepare_launch_spec(&safe.document_id, SecurityProfile::LocalOnly, false, 0, false).unwrap();
+    assert!(spec.port > 0 && spec.host == "127.0.0.1");
+    assert!(spec.env.get("PATH").map(|p| p.contains("/usr/bin:/bin")).unwrap_or(false));
+    assert!(!spec.has_forbidden_secret_env());
+    assert!(std::path::Path::new(spec.env.get("TMPDIR").unwrap()).is_dir());
+}

@@ -38,6 +38,8 @@ struct NotebookLibraryView: View {
         }
         .task(id: selection.selectedNotebookID) { await store.loadSnapshot(selecting: selection.selectedNotebookID) }
         .onChange(of: store.selectedNotebookID) { _, _ in showAllWarnings = false }
+        .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
+        .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
         .onDisappear { store.stopActiveSession() }
     }
 

@@ -13,6 +13,7 @@ public struct LocalContextSnapshot: Sendable {
     public let inboxStore: PrivateInboxStore
     public let taskmarketDataDir: String?
     public let taskmarketSecurityProfile: String?
+    public let offlineSessionEnforced: Bool
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
 
@@ -23,6 +24,7 @@ public struct LocalContextSnapshot: Sendable {
         scopedProject: ProjectProfile? = nil, ragIndex: LocalFolderRAGIndex = .shared,
         inboxStore: PrivateInboxStore = .shared,
         taskmarketDataDir: String? = nil, taskmarketSecurityProfile: String? = nil,
+        offlineSessionEnforced: Bool = false,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
         onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil
     ) {
@@ -31,6 +33,7 @@ public struct LocalContextSnapshot: Sendable {
         self.memoryEnabled = memoryEnabled; self.memory = memory; self.scopedProject = scopedProject
         self.ragIndex = ragIndex; self.inboxStore = inboxStore
         self.taskmarketDataDir = taskmarketDataDir; self.taskmarketSecurityProfile = taskmarketSecurityProfile
+        self.offlineSessionEnforced = offlineSessionEnforced
         self.taskmarketTorSocketProvider = taskmarketTorSocketProvider; self.onTaskmarketProposal = onTaskmarketProposal
     }
 
@@ -364,7 +367,7 @@ enum LocalContextAPI {
         switch await pc.authorize(appID: app.id, appName: app.name, scope: scope, endpoint: endpoint, purpose: purpose ?? "Taskmarket MCP tool \(name)") {
         case .denied(let c, let m): return .failure(APIError(status: 403, code: c, message: m))
         case .allowed:
-            var payload: [String: Any] = ["name": name, "arguments": args, "callerLabel": app.name, "isRemote": isRemote]
+            var payload: [String: Any] = ["name": name, "arguments": args, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
             if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
             if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
             if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload["torSocksUnixPath"] = sock }
@@ -430,7 +433,7 @@ enum LocalContextAPI {
         switch await pc.authorize(appID: app.id, appName: app.name, scope: scope, endpoint: endpoint, purpose: purpose ?? "Cloak MCP tool \(name)") {
         case .denied(let c, let m): return .failure(APIError(status: 403, code: c, message: m))
         case .allowed:
-            var payload: [String: Any] = ["name": name, "arguments": args, "callerLabel": app.name, "isRemote": isRemote]
+            var payload: [String: Any] = ["name": name, "arguments": args, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
             if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
             if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
             if op == "science.mcp_call" {

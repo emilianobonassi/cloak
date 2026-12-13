@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use axum::body::to_bytes;
 use cloak_core::{
-    AiProfileCategory, AiProfileEntry, ContextPermissionScope, PermissionCheckOutcome,
-    ProjectProfile, RemoteMcpLeaseOptions, SecurityProfile, create_remote_mcp_lease,
-    validate_remote_mcp_token,
+    AiProfileCategory, AiProfileEntry, ContextPermissionScope, NotebookAgentPolicyPreset,
+    NotebookConsumerOrigin, NotebookNetworkPolicy, NotebookPermission, NotebookRuntimeKind,
+    NotebookService, NotebookTrustLevel, PermissionCheckOutcome, ProjectProfile,
+    RemoteMcpLeaseOptions, SecurityProfile, create_remote_mcp_lease, validate_remote_mcp_token,
 };
 use cloak_door::context_api::{
     ContextBackend, ContextMemorySnapshot, ContextPermissionDecision, ContextSearchHit,
@@ -19,6 +20,8 @@ use uuid::Uuid;
 struct TestBackend {
     dir: PathBuf,
     allow: bool,
+    profile: SecurityProfile,
+    offline: bool,
 }
 
 impl ContextBackend for TestBackend {
@@ -38,6 +41,10 @@ impl ContextBackend for TestBackend {
     fn read_projects(&self) -> Vec<ProjectProfile> { vec![] }
     fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> { vec![] }
     fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
+    fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
+        Some((self.profile, None, None))
+    }
+    fn offline_session_enforced(&self) -> bool { self.offline }
 }
 
 async fn call_mcp(b: &Arc<dyn ContextBackend>, body: Value, allow: Option<&[String]>, redact: bool) -> Value {
@@ -52,8 +59,8 @@ async fn call_mcp(b: &Arc<dyn ContextBackend>, body: Value, allow: Option<&[Stri
 #[tokio::test]
 async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools() {
     let dir = tempdir().unwrap();
-    let allow_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: true });
-    let deny_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: false });
+    let allow_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: true, profile: SecurityProfile::LocalOnly, offline: false });
+    let deny_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: false, profile: SecurityProfile::LocalOnly, offline: false });
 
     // 1. tools/list exposes all 12 core science + 12 notebook tools.
     let list = call_mcp(&allow_b, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), None, false).await;
@@ -109,4 +116,33 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
         "params":{"name":"cloak_notebook_create","arguments":{"title":"Blocked"}}
     }), Some(&valid.allowed_tools), true).await;
     assert_eq!(remote_nb_forbidden["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+}
+
+#[tokio::test]
+async fn watchdog_p0_strict_offline_session_blocks_bio_research_and_networked_notebook_mcp() {
+    let dir = tempdir().unwrap();
+    // Create a LocalTrusted notebook with UserApproved network + Drive agent permission while online.
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+    let doc = svc.create("Networked NB", NotebookConsumerOrigin::Bio, vec![], None).unwrap();
+    svc.set_trust_and_runtime(
+        &doc.document_id, NotebookTrustLevel::LocalTrusted, NotebookRuntimeKind::LocalPython,
+        NotebookNetworkPolicy::UserApproved, SecurityProfile::PrivateCloud, false,
+    ).unwrap();
+    svc.set_agent_permission(&doc.document_id, NotebookPermission::from_preset(NotebookAgentPolicyPreset::Drive, None)).unwrap();
+
+    // Now enforce strict offline session even while profile is PrivateCloud.
+    let offline_b: Arc<dyn ContextBackend> = Arc::new(TestBackend {
+        dir: dir.path().to_path_buf(), allow: true, profile: SecurityProfile::PrivateCloud, offline: true,
+    });
+    let bio_res = call_mcp(&offline_b, json!({
+        "jsonrpc":"2.0","id":10,"method":"tools/call",
+        "params":{"name":"cloak_bio_research","arguments":{"question":"Summarize published aging papers","queryKind":"papers"}}
+    }), None, false).await;
+    assert_eq!(bio_res["error"]["data"]["code"], json!("network_gate_blocked"));
+
+    let nb_run = call_mcp(&offline_b, json!({
+        "jsonrpc":"2.0","id":11,"method":"tools/call",
+        "params":{"name":"cloak_notebook_run_cells","arguments":{"documentId":doc.document_id,"cellIds":["cell-2"]}}
+    }), None, false).await;
+    assert_eq!(nb_run["error"]["data"]["code"], json!("network_gate_blocked"));
 }

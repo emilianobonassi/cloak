@@ -1330,9 +1330,11 @@ pub fn dispatch_science_mcp_tool_with_context(
     let opt = |k: &str| args.get(k).and_then(Value::as_str);
     let req = |k: &str| mcp_req_str(args, k);
     let mut ctrl = ScienceController::open(data_dir).map_err(err)?;
-    if let Some(sp) = ctx.security_profile {
-        ctrl.sync_runtime_gate(sp, ctx.offline_session_enforced.unwrap_or(false), ctx.tor_socks_port, ctx.tor_socks_unix_path.clone());
-    }
+    let eff_sp = ctx.security_profile.unwrap_or(ctrl.config.security_profile);
+    let eff_off = ctx.offline_session_enforced.unwrap_or(false) || ctrl.config.offline_session_enforced;
+    let eff_port = ctx.tor_socks_port.or(ctrl.config.tor_socks_port);
+    let eff_unix = ctx.tor_socks_unix_path.clone().or_else(|| ctrl.config.tor_socks_unix_path.clone());
+    ctrl.sync_runtime_gate(eff_sp, eff_off, eff_port, eff_unix);
     let out = match name {
         "cloak_bio_search_research" => json!({"results": ctrl.search_research(req("query")?, args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize).map_err(err)?}),
         "cloak_bio_get_project" => json!({"project": ctrl.get_project(req("projectId")?).map_err(err)?}),

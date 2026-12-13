@@ -266,7 +266,7 @@ struct MainWorkspaceView: View {
             let openNotebookFromWork: @MainActor (String) -> Void = { notebookID in
                 localSelection.selectedNotebookID = notebookID
                 localSelection.page = .notebooks
-                selection.navigate(to: .local, returnTo: CloakReturnLink(sphere: .localWork, label: "Bio"))
+                selection.navigate(to: .local, returnTo: CloakReturnLink(sphere: .localWork, localWorkTabRaw: LocalWorkTab.bio.rawValue, label: "Bio"))
             }
             #if DARKBLOOM
             LocalWorkWorkspaceView(settings: settings, supervisor: supervisor, selection: selection, antseed: { AppDelegate.current.antseedMode }, darkbloom: darkbloom, openNotebook: openNotebookFromWork)
