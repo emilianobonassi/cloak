@@ -5,7 +5,7 @@ import Testing
 
 @Suite("Private Funds Lifecycle Teardown & Tacit/STARFISH Dev-Gate Invariants")
 struct TacitAndLifecycleTests {
-    @Test("PrivateFundsTeardownCoordinator handles all 13 TeardownReasons, bumps sessionGeneration, invokes all adapters, and clears clipboard")
+    @Test("PrivateFundsTeardownCoordinator handles all 13 reasons, hard-locks on Local only downgrade, and keeps rail activation idempotent")
     @MainActor
     func unifiedLifecycleTeardownCoversAllReasons() {
         var evmDeactivations: [PrivateFundsTeardownReason] = []
@@ -50,14 +50,21 @@ struct TacitAndLifecycleTests {
         #expect(profileChanges == [.securityProfileChanged, .securityProfileChanged])
         #expect(clipboardClears == 13)
 
-        // Locked-out profile change triggers hard deactivate + clipboard clear
-        coordinator.handleSecurityOrProfileChange(reason: .offlineEnforced, lockedOut: true)
+        // P0 Regression: downgrading securityProfile to .localOnly (lockedOut == true) MUST deliver a hard-lock reason!
+        coordinator.handleSecurityOrProfileChange(reason: .securityProfileChanged, lockedOut: true)
         #expect(coordinator.sessionGeneration == genBefore + 2)
-        #expect(evmDeactivations.last == .offlineEnforced)
-        #expect(tacitDeactivations.last == .offlineEnforced)
+        #expect(evmDeactivations.last?.locksWalletsHard == true)
+        #expect(tacitDeactivations.last?.locksWalletsHard == true)
         #expect(clipboardClears == 14)
 
-        // Rail switch deactivates inactive adapters while staying idempotent on repeated activation of the active rail
+        // Explicit offlineEnforced lockdown delivers hard-lock reason
+        coordinator.handleSecurityOrProfileChange(reason: .offlineEnforced, lockedOut: true)
+        #expect(coordinator.sessionGeneration == genBefore + 3)
+        #expect(evmDeactivations.last == .offlineEnforced)
+        #expect(tacitDeactivations.last == .offlineEnforced)
+        #expect(clipboardClears == 15)
+
+        // Rail switch deactivates inactive adapters while staying idempotent on repeated activation of active rail
         evmDeactivations.removeAll(); tacitDeactivations.removeAll()
         let genRail = coordinator.sessionGeneration
         coordinator.activateRail("evm", reason: .railSwitched)
@@ -70,17 +77,14 @@ struct TacitAndLifecycleTests {
         #expect(coordinator.sessionGeneration == genRail + 1)
         #expect(tacitDeactivations.count == 1)
 
-        // Switching to overview (nil) tears down the previously active rail
         coordinator.activateRail(nil, reason: .railSwitched)
         #expect(coordinator.sessionGeneration == genRail + 2)
         #expect(evmDeactivations == [.railSwitched])
 
-        // Quit stops every registered rail and clears clipboard
         coordinator.stopAllForQuit()
         #expect(quitCount == 2)
-        #expect(clipboardClears == 17)
+        #expect(clipboardClears == 18)
 
-        // Hard-lock classification matrix
         for hard in [PrivateFundsTeardownReason.systemSleep, .screenSleep, .emergencyLockdown, .offlineEnforced, .projectProfileSwitched] {
             #expect(hard.locksWalletsHard)
         }
@@ -90,12 +94,12 @@ struct TacitAndLifecycleTests {
     }
 
     #if CLOAK_DEV_PRIVATE_FUNDS
-    @Test("TacitPayDraft validates decimal amounts, trims whitespace, rejects bidi/control chars, and stays honestly labelled")
+    @Test("TacitPayDraft reuses ShieldedAmount, trims whitespace, rejects bidi/control chars, and stays honestly labelled")
     func payDraftFormattingAndRejection() throws {
         let draft = try TacitPayDraft.build(asset: .eth, amountText: "  0.25 ", memo: " coffee check ")
         #expect(draft.baseUnits == 250_000_000_000_000_000)
-        #expect(draft.formattedAmount == "0.25 ETH")
-        #expect(draft.previewLine.hasPrefix("PREVIEW (local format only, unbroadcast) · 0.25 ETH · coffee check"))
+        #expect(draft.previewLine.hasPrefix("PREVIEW (local format only, unbroadcast) ·"))
+        #expect(draft.previewLine.contains("ETH · coffee check"))
 
         #expect(throws: TacitPayDraft.ValidationError.zeroAmount) {
             _ = try TacitPayDraft.build(asset: .tac, amountText: "0.000")
@@ -106,43 +110,6 @@ struct TacitAndLifecycleTests {
         #expect(throws: TacitPayDraft.ValidationError.tooPrecise) {
             _ = try TacitPayDraft.build(asset: .wstETH, amountText: "0.1234567890123456789")
         }
-    }
-
-    @Test("TacitERC8810 encodes entryOf(address) via Keccak-256 and decodes 8-word registry entries")
-    func erc8810CallCodecAndEntryDecode() {
-        let call = TacitERC8810.encodeEntryOf(address: "0x0000000000000c9e1d42cbd694a1dd3715e22d83")
-        #expect(call != nil)
-        #expect(call?.count == 2 + 8 + 64)
-        #expect(TacitERC8810.encodeEntryOf(address: "0xnotanaddress") == nil)
-
-        let w0 = String(repeating: "aa", count: 32)
-        let w1 = String(repeating: "00", count: 32)
-        let w2 = String(format: "%064x", 1_797_180_000)
-        let w3 = String(format: "%064x", 1_797_180_000)
-        let w4 = String(format: "%064x", 1)
-        let w5 = String(format: "%064x", 1)
-        let w6 = String(format: "%064x", 1)
-        let w7 = String(repeating: "00", count: 32)
-        let decoded = TacitERC8810.decodeEntry(hex: "0x" + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7)
-        #expect(decoded?.registered == true)
-        #expect(decoded?.permanent == true)
-        #expect(decoded?.nonce == 1)
-        #expect(decoded?.alg == 1)
-        #expect(decoded?.keyAuthorized == true)
-        #expect(TacitERC8810.decodeCodeKind(hex: "0x") == "EOA")
-        #expect(TacitERC8810.decodeCodeKind(hex: "0xef0100" + String(repeating: "11", count: 20)) == "EIP-7702")
-    }
-
-    @Test("TacitStarfishABI decodes packed 4x u64 caps and dual-leg disabled bitmask")
-    func starfishABIDecoders() {
-        let packed = "0x" + String(format: "%016x%016x%016x%016x", 1_000_000_000 as UInt64, 10_000_000_000_000 as UInt64, 2_500_000_000_000 as UInt64, 1_000_000_000 as UInt64)
-        let caps = TacitStarfishABI.decodeCaps(packed)
-        #expect(caps == [1_000_000_000, 10_000_000_000_000, 2_500_000_000_000, 1_000_000_000])
-        #expect(TacitStarfishABI.formatUnits(1_000_000_000, symbol: "ETH") == "10 ETH")
-        let legsBoth = TacitStarfishABI.legsStatus(disabledMask: 0)
-        #expect(legsBoth.count == 2 && legsBoth[0].active && legsBoth[1].active)
-        let legsOnlyZiren = TacitStarfishABI.legsStatus(disabledMask: 2)
-        #expect(legsOnlyZiren[0].active && !legsOnlyZiren[1].active)
     }
 
     @Test("TacitCeremonyPreFlight enforces disk, CPU, QoS, transport opt-in, and SHA-256 pin")

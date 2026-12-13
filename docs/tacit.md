@@ -8,7 +8,7 @@ All Tacit, STARFISH V2, Swarm Node, and ERC-8810 preview surfaces are strictly c
 - **macOS Swift (`RegentsCloak`, `CloakChat`, `CloakDoor`):** `-Xswiftc -DCLOAK_DEV_PRIVATE_FUNDS`
 - **Build scripts:**
   - `./app/build.sh dev <Letter>` enables `-DCLOAK_DEV_PRIVATE_FUNDS` and calls `./scripts/build_cloak_ffi.sh release --dev-private-funds`.
-  - Release builds omit both flags, and `scripts/build_cloak_ffi.sh` + `scripts/verify_prod_exclusion.py` verify that zero `starfish`/`tacit`/`aztec`/`dev_private_funds` symbols or strings exist in release Mach-O binaries or static libraries.
+  - Release builds omit both flags, and `scripts/build_cloak_ffi.sh` (`FORBIDDEN_RE` including `erc8810|tacit|starfish|aztec|dev_private_funds`) + `scripts/verify_prod_exclusion.py` verify zero preview symbols or strings exist in release Mach-O binaries or static libraries.
 - **No runtime env-var unlock:** Release binaries have no environment variable or hidden toggle that reveals Tacit/STARFISH or Private Funds dev previews.
 
 ## Verified Mainnet Contracts (STARFISH V2 & ERC-8810)
@@ -31,15 +31,16 @@ All Tacit, STARFISH V2, Swarm Node, and ERC-8810 preview surfaces are strictly c
 1. **Quantum posture (`docs/QUANTUM-STATUS.md`):**
    > V2 block proofs on the Ziren leg are hash-based, with no known quantum attack. Their parameters are chosen for a stated target under named assumptions, and a complete quantum security proof does not exist yet. Note memos are hybrid ML-KEM-768 and secp256k1, so reading one takes breaking both.
    Cloak never claims "proven post-quantum", "NIST security category", or "128 quantum bits", and notes that ECDSA exit accounts and reused deposit boxes are outside PQ scope.
-2. **Offline Archive Verifier:** Checks canonical JSON shape, `SHA-256("tacit-v2-list" || tag || count_be64 || bytes)` commitments, state-chain continuity, and `u128` migration totals completely offline. It explicitly does **not** verify SP1 or Ziren ZK proofs.
-3. **Swarm Node (`tacit.finance/prove/`) & QoS Safety:**
-   - Local `tacit-prover` (`127.0.0.1:47815/health`) is probed strictly on demand (never polled at launch).
-   - Native `CREATE2` vanity salt mining runs off the main thread in bounded Rust batches (`<= 500,000` iterations) and enforces `ServingQoS` (auto-pauses on battery, Low Power Mode, high thermal state, quiet hours, or `Offline Session`).
-   - BLS12-381 Phase-1 ceremony requires `>= 22 GB` free disk, `>= 4` CPU cores, pinned `darwin-arm64` SHA-256 verification (`773f9513be4d195e31d1ff07ced00a7c4e83d3142c5240469be1f26f956dc626`), explicit opt-in acknowledging raw HTTP coordinator transport (`http://136.36.139.116:18518` authenticated by its pinned Ed25519 key), and releases its `IOPMAssertion` wake lock on any teardown.
+2. **Zero External Network in Phase 2A Preview:**
+   - The preview makes zero external HTTP/RPC requests (eliminating any clearnet IP or address-leak vector).
+   - The only network action is an explicit, user-clicked loopback health probe of `http://127.0.0.1:47815/health` (`bypassProxies: true`, `<= 1 MiB` response cap, immediate `invalidateAndCancel()` on cancel/teardown, disabled while `Offline Session` is enforced).
+3. **Offline Archive Verifier & Ceremony Pre-Flight:**
+   - Offline archive verification checks canonical JSON shape, `SHA-256("tacit-v2-list" || tag || count_be64 || bytes)` commitments, state-chain continuity, strictly unique ordered moves (`rec <= last_move` rejected), and `u128` migration totals. It explicitly does **not** verify SP1 or Ziren ZK proofs.
+   - BLS12-381 Phase-1 ceremony pre-flight checks `>= 22 GB` free disk, `>= 4` CPU cores, `ServingQoS` (battery/Low Power Mode/thermals/quiet hours), pinned `darwin-arm64` SHA-256 (`773f9513be4d195e31d1ff07ced00a7c4e83d3142c5240469be1f26f956dc626`), and explicit opt-in acknowledging raw HTTP transport (`http://136.36.139.116:18518`).
+   - Live CreateX `CREATE3` salt mining and ceremony execution bind cleanly in Workstream A once payout wallet + Tor submission lands.
 4. **Unified Lifecycle Teardown (`PrivateFundsLifecycle`):**
-   - All Private Funds rails (EVM RAILGUN + Privacy Pools v2, Zcash Orchard, dev-gated Tacit/STARFISH, and future Multi-Chain / Aztec adapters) register with `PrivateFundsLifecycle`.
-   - Window close/hide/miniaturize, Mac sleep, display sleep, sphere/rail change, security profile change, project profile switch, offline enforcement, emergency lockdown, and app quit all increment `sessionGeneration`, wipe volatile Tacit state, stop mining/polling, release wake locks, and clear Cloak-owned clipboard secrets.
+   - Window close/hide/miniaturize, Mac sleep, display sleep, sphere/rail change, security profile change (hard-locking EVM on downgrade to `.localOnly`), project profile switch, offline enforcement, emergency lockdown, and app quit all increment `sessionGeneration`, wipe volatile Tacit state, stop mining/probing, release wake locks, and clear Cloak-owned clipboard secrets.
 5. **Cloak Door MCP (`cloak_tacit_review`):**
    - Compiled only under `dev-private-funds` / `CLOAK_DEV_PRIVATE_FUNDS`, local-only (blocked on Remote MCP Bridge leases), requires `write_drafts` permission, and strictly refuses folder-scoped grants (Private Inbox only). Zero wallet or key access.
 6. **Multi-Chain Wallet Handoff (Workstream A):**
-   - Live signing, shielded STARFISH deposits/sends/exits (`tacit-wallet-v2`), 1-click Keychain ML-DSA-44 registration, and `127.0.0.1:8742/v1/wallet/*` agent execution bind cleanly once the dedicated multi-chain wallet (`EVM + Bitcoin + Solana + Zcash`) registers its adapter with `PrivateFundsLifecycle`.
+   - Live Tor-routed Ethereum/Base/Arbitrum/OP RPC queries, shielded STARFISH deposits/sends/exits (`tacit-wallet-v2`), 1-click Keychain ML-DSA-44 ERC-8810 registration, and `127.0.0.1:8742/v1/wallet/*` agent execution bind cleanly once the dedicated multi-chain wallet (`EVM + Bitcoin + Solana + Zcash`) registers its adapter with `PrivateFundsLifecycle`.

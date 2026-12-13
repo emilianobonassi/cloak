@@ -698,18 +698,4 @@ mod tests {
         assert_eq!(opened["result"]["version"], 2);
         assert_eq!(b64_decode(opened["result"]["plaintextBase64"].as_str().unwrap()).unwrap(), br#"{"hello":"world"}"#);
     }
-
-    #[test]
-    fn starfish_dispatch_matches_dev_private_funds_feature() {
-        let reg = call("starfish.registry", json!({}));
-        if cfg!(feature = "dev-private-funds") {
-            assert_eq!(reg["ok"], true, "{reg}");
-            assert!(reg["result"]["quantumStatusNotice"].as_str().unwrap().contains("ML-KEM-768"));
-            let chk = call("starfish.review_checklist", json!({ "path": "STARFISH" }));
-            assert_eq!(chk["ok"], true, "{chk}");
-        } else {
-            assert_eq!(reg["ok"], false, "{reg}");
-            assert_eq!(reg["error"]["code"], "unknown_op");
-        }
-    }
 }

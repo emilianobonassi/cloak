@@ -1868,10 +1868,6 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; raw_json: String);
             val(starfish::verify_archive(&p.raw_json).map_err(FfiError::invalid)?)
         }
-        "starfish.mine_create2_batch" => {
-            let p = ffi_params!(params; deployer_hex: String, init_code_hash_hex: String, salt_prefix24_hex: String, start_nonce: u64, iterations: u32, min_zero_bytes: u8);
-            val(starfish::mine_create2_batch(&p.deployer_hex, &p.init_code_hash_hex, &p.salt_prefix24_hex, p.start_nonce, p.iterations, p.min_zero_bytes).map_err(FfiError::invalid)?)
-        }
         "starfish.review_checklist" => {
             let p = ffi_params!(params; path: String);
             let (title, content) = starfish::review_checklist(&p.path).map_err(FfiError::invalid)?;

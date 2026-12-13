@@ -471,7 +471,6 @@ enum LocalContextAPI {
         }.value
     }
 
-<<<<<<< HEAD
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
         if isRemote && name == "cloak_pack_rehearse_handoff" {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))

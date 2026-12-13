@@ -2,9 +2,7 @@ import AppKit
 import CloakAntseed
 import CloakChat
 import CloakControl
-#if DARKBLOOM
 import CloakDarkbloom
-#endif
 import CloakDoor
 import CloakFFI
 import CloakSupervisor
@@ -214,7 +212,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return mode
     }
 
-    private nonisolated static func liveServingHostCondition() -> ServingHostCondition {
+    func showDarkbloom() {
+        mainSelection.localWorkTab = .darkbloom
+        showMain(sphere: .localWork)
+        darkbloomMode.open()
+        publishWidgetSnapshot()
+    }
+    #endif
+
+    nonisolated static func liveServingHostCondition() -> ServingHostCondition {
         var onBattery = false
         if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
            let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
@@ -228,14 +234,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             thermal: ServingHostCondition.ThermalLevel(ProcessInfo.processInfo.thermalState),
             hour: Calendar.current.component(.hour, from: .now), idleSeconds: idleSeconds)
     }
-
-    func showDarkbloom() {
-        mainSelection.localWorkTab = .darkbloom
-        showMain(sphere: .localWork)
-        darkbloomMode.open()
-        publishWidgetSnapshot()
-    }
-    #endif
 
     lazy var settings: AppWindow = {
         AppWindow { [unowned self, supervisor, prompt, door, updates, nearMode, download, settingsSelection] in

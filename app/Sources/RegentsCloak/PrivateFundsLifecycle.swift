@@ -1,7 +1,6 @@
 import CloakChat
 import CloakControl
 import Foundation
-import Observation
 
 enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     #if CLOAK_DEV_PRIVATE_FUNDS
@@ -14,31 +13,15 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
-/// App-level `@MainActor` lifecycle facade for all Private Funds rails, backed by `PrivateFundsTeardownCoordinator`.
-@MainActor @Observable
-final class PrivateFundsLifecycle {
-    static let shared = PrivateFundsLifecycle()
-
-    typealias TeardownReason = PrivateFundsTeardownReason
-    typealias RailAdapter = PrivateFundsTeardownCoordinator.RailAdapter
-
-    let coordinator = PrivateFundsTeardownCoordinator()
-    var sessionGeneration: UInt64 { coordinator.sessionGeneration }
-
-    private init() {
-        registerDefaultAdapters()
-    }
-
-    func registerAdapter(_ adapter: RailAdapter) {
-        coordinator.registerAdapter(adapter)
-    }
-
-    private func registerDefaultAdapters() {
-        registerAdapter(RailAdapter(
+/// App-level singleton for `PrivateFundsTeardownCoordinator` with EVM & Zcash default adapters.
+enum PrivateFundsLifecycle {
+    @MainActor static let shared: PrivateFundsTeardownCoordinator = {
+        let coordinator = PrivateFundsTeardownCoordinator()
+        coordinator.registerAdapter(.init(
             id: "evm",
             deactivate: { reason in
                 ShieldedWallet.shared.setPaneVisible(false)
-                if reason.locksWalletsHard {
+                if reason.locksWalletsHard || AppSettings.standard.securityProfile == .localOnly || AppSettings.standard.offlineSessionEnforced {
                     ShieldedWallet.shared.forceTeardown(reason: reason.lockMessage)
                 }
             },
@@ -51,14 +34,17 @@ final class PrivateFundsLifecycle {
             },
             stopForQuit: { ShieldedWallet.shared.stopForQuit() }
         ))
-        registerAdapter(RailAdapter(
+        coordinator.registerAdapter(.init(
             id: "zcash",
             deactivate: { _ in ZcashWallet.shared.lock() },
             profileChanged: { _ in ZcashWallet.shared.securityProfileChanged() },
             stopForQuit: { ZcashWallet.shared.stopForQuit() }
         ))
-    }
+        return coordinator
+    }()
+}
 
+extension PrivateFundsTeardownCoordinator {
     func handleSphereChange(sphere: CloakSphere, activeRail: PrivateFundsRail, termsAccepted: Bool) {
         let blocked = AppSettings.standard.offlineSessionEnforced || AppSettings.standard.securityProfile == .localOnly
         guard sphere == .privateFunds, termsAccepted, !blocked else {
@@ -67,29 +53,19 @@ final class PrivateFundsLifecycle {
         }
         switch activeRail {
         case .evm:
-            coordinator.activateRail("evm", reason: .railSwitched)
+            activateRail("evm", reason: .railSwitched)
             ShieldedWallet.shared.setPaneVisible(true)
         case .zcash:
-            coordinator.activateRail("zcash", reason: .railSwitched)
+            activateRail("zcash", reason: .railSwitched)
         #if CLOAK_DEV_PRIVATE_FUNDS
-        case .overview:
-            coordinator.activateRail(nil, reason: .railSwitched)
-        case .tacit:
-            coordinator.activateRail("tacit", reason: .railSwitched)
+        case .overview: activateRail(nil, reason: .railSwitched)
+        case .tacit: activateRail("tacit", reason: .railSwitched)
         #endif
         }
     }
 
-    func deactivateAll(reason: TeardownReason, resetSelection: (() -> Void)? = nil) {
-        coordinator.deactivateAll(reason: reason, resetSelection: resetSelection)
-    }
-
-    func handleSecurityOrProfileChange(reason: TeardownReason, resetSelection: (() -> Void)? = nil) {
+    func handleSecurityOrProfileChange(reason: PrivateFundsTeardownReason, resetSelection: (() -> Void)? = nil) {
         let lockedOut = AppSettings.standard.securityProfile == .localOnly || AppSettings.standard.offlineSessionEnforced
-        coordinator.handleSecurityOrProfileChange(reason: reason, lockedOut: lockedOut, resetSelection: resetSelection)
-    }
-
-    func stopAllForQuit() {
-        coordinator.stopAllForQuit()
+        handleSecurityOrProfileChange(reason: reason, lockedOut: lockedOut, resetSelection: resetSelection)
     }
 }
