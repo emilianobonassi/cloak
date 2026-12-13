@@ -145,23 +145,29 @@ struct AntseedUseSection: View {
         }
         Section("Withdraw") {
             let valid = AntseedAction.amount(amount, decimals: 6)
+            let avail = mode.balance?.depositsAvailable.flatMap(Double.init) ?? 0
+            let req = valid.flatMap(Double.init) ?? 0
+            let exceeds = valid != nil && (avail <= 0 || req > avail)
+            let knownNoGas = (mode.ants?.wallet?.eth.flatMap(Double.init)).map { $0 <= 0 } ?? false
             TextField("USDC amount", text: $amount, prompt: Text("10.00")).textFieldStyle(.roundedBorder)
             HStack(spacing: 8) {
-                if valid == nil { Text("Enter a positive amount with up to six decimal places.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if avail <= 0 { Text("No credits available to withdraw.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                else if valid == nil { Text("Enter a positive amount with up to six decimal places.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                else if exceeds { Text("Amount exceeds available credits (\(usdc(mode.balance?.depositsAvailable))).").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 Spacer()
                 AntseedPressPill(mode: mode) { if case .buyerWithdraw = $0 { true } else { false } }
                 Button("Withdraw") {
                     guard let valid else { return }
                     confirm(AntseedConfirm(title: "Withdraw \(valid) USDC?", message: "\(valid) USDC moves from your Antseed credits back to your wallet.", button: "Withdraw", action: .buyerWithdraw(usdc: valid), reason: "Authenticate to withdraw \(valid) USDC from Antseed."))
-                }.controlSize(.small).disabled(valid == nil)
+                }.controlSize(.small).disabled(valid == nil || exceeds)
             }
             HStack(spacing: 8) {
-                Text("One time, before your first withdrawal. Needs a little ETH on Base.").font(.caption).foregroundStyle(.secondary)
+                Text(knownNoGas ? "Needs a little ETH on Base for gas before authorizing withdrawals." : "One time, before your first withdrawal. Needs a little ETH on Base.").font(.caption).foregroundStyle(knownNoGas ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 AntseedPressPill(mode: mode) { $0 == .authorizeSelf }
                 Button("Allow Withdrawals") {
                     confirm(AntseedConfirm(title: "Allow withdrawals?", message: "A one-time step before your first withdrawal. It is a transaction on Base, paid with a little ETH.", button: "Allow Withdrawals", action: .authorizeSelf, reason: "Authenticate to allow withdrawals from Antseed."))
-                }.controlSize(.small)
+                }.controlSize(.small).disabled(knownNoGas)
             }
         }.onChange(of: mode.wallet) { amount = "" }
     }

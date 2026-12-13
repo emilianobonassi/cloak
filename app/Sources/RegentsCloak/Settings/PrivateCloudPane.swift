@@ -195,7 +195,13 @@ struct PrivateCloudPane: View {
                         .buttonStyle(.borderless).controlSize(.small).accessibilityLabel("Refresh Phala models").disabled(phala.route == nil)
                 }
             }
-            if let err = phala.modelsError { Text(err).font(.caption).foregroundStyle(.secondary) }
+            if let err = phala.modelsError {
+                HStack(spacing: 8) {
+                    Text(err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
+                    Button(phala.loadingModels ? "Retrying…" : "Try Again") { Task { await phala.refreshModels(force: true) } }
+                        .controlSize(.small).fixedSize().disabled(phala.loadingModels || phala.route == nil)
+                }
+            }
             Row("Check", note: phala.proof.map { "Code \($0.commit)" } ?? "Checks Phala's gateway hardware and public code now.") {
                 HStack(spacing: 6) {
                     if phala.checking { ProgressView().controlSize(.small).accessibilityLabel("Checking") }
@@ -204,7 +210,13 @@ struct PrivateCloudPane: View {
                     Button("Check") { Task { await phala.check() } }.controlSize(.small).fixedSize().disabled(phala.checking || phala.route == nil)
                 }
             }
-            LabeledContent("Connection") { Text(settings.tokenTor ? "Tor" : "Direct").foregroundStyle(.secondary) }
+            if let proof = phala.proof {
+                Text("dstack KMS verified · compose \(proof.composeSha256.prefix(12))… · keyset \(proof.keysetDigest.prefix(12))…")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if let stop = phala.checkStop {
+                Text(PhalaMode.words(for: stop, viaTor: settings.tokenTor)).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            tokenTorToggle
         } footer: { Text("Phala's hardware check proves the gateway and its public code, not the model.") }
     }
 
@@ -254,8 +266,11 @@ struct PrivateCloudPane: View {
                 }
             }
         }
+        if providerID == "prime_inference" && settings.primeTor && !running {
+            Section { InlineStartTorBanner(message: "Prime Inference is set to route through Tor, and Tor isn't running.", supervisor: supervisor, settings: settings) }
+        }
         Section { PrivacyFactMatrixView(providerID: providerID, context: ctx) }
-        Section { CompatKeyRow(providerID: providerID, keychain: keychain, providerLabel: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled) } footer: { Text(note) }
+        Section { CompatKeyRow(providerID: providerID, keychain: keychain, providerLabel: activeProvider.title, allowNetwork: settings.securityProfile.allowsTokenInference, torBlocked: providerID == "prime_inference" && settings.primeTor && !running, chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled) } footer: { Text(note) }
         compatRoutingSection(providerID: providerID)
     }
 
@@ -265,18 +280,30 @@ struct PrivateCloudPane: View {
         }
         switch providerID {
         case "prime_inference":
-            Section("Routing") { Toggle("Show Prime Gateway models", isOn: $settings.primeShowGatewayModels); LabeledContent("Team ID") { TextField("", text: $settings.primeTeamID, prompt: Text("Optional X-Prime-Team-ID")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220) } }
+            let teamInvalid = settings.primeTeamID.trimmingCharacters(in: .whitespacesAndNewlines).contains(where: \.isWhitespace)
+            Section("Routing") {
+                Toggle("Route Prime through Tor (experimental)", isOn: $settings.primeTor)
+                Toggle("Show Prime Gateway models", isOn: $settings.primeShowGatewayModels)
+                LabeledContent("Team ID") { TextField("", text: Binding(get: { settings.primeTeamID }, set: { settings.primeTeamID = $0.trimmingCharacters(in: .whitespacesAndNewlines) }), prompt: Text("Optional X-Prime-Team-ID")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220) }
+                if teamInvalid { Text("Team ID cannot contain spaces.").font(.caption).foregroundStyle(.orange) }
+            }
         case "openrouter":
             Section {
                 Toggle("Request ZDR endpoints (allow_fallbacks: false)", isOn: $settings.openrouterRequireZDR)
                 LabeledContent("Allowed hosts") { TextField("", text: csv({ settings.openrouterAllowedHosts }, { settings.openrouterAllowedHosts = $0 }), prompt: Text("e.g. DeepInfra, Together")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 240) }
                 Toggle("Send Cloak attribution headers", isOn: $settings.openrouterAttribution)
-            } header: { Text("Routing & ZDR") } footer: { Text("Always disables plugins by default. Verify Safety Retention is off in your OpenRouter account for strict ZDR.") }
+            } header: { Text("Routing & ZDR") } footer: { Text("Always disables plugins by default. Verify Safety Retention is off at [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy) for strict ZDR.") }
         case "engy":
+            let badRegions = settings.engyAllowedRegions.filter { $0.wholeMatch(of: /^[A-Za-z]{2}(-[A-Za-z0-9]+)*$/) == nil }
             Section {
                 Toggle("Require Certified ZDR (fail-closed 503)", isOn: $settings.engyRequireZDR); Toggle("Request TOPLOC proof (unverified)", isOn: $settings.engyRequestTOPLOC)
                 LabeledContent("Allowed regions") { TextField("", text: csv({ settings.engyAllowedRegions }, { settings.engyAllowedRegions = $0 }), prompt: Text("e.g. eu, us")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220) }
+                if !badRegions.isEmpty { Text("Unrecognized region code(s): \(badRegions.joined(separator: ", ")). Use codes like eu, us, or eu-west.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             } header: { Text("Routing & ZDR") } footer: { Text("Sends provider.{zdr, regions, require_proof} and fails closed on HTTP 503 if no eligible worker exists.") }
+        case "akashml":
+            Section("Default Model") {
+                LabeledContent("Chat model") { Text(settings.compatModel(for: .akashMl)).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+            }
         case "chutes":
             Section { Toggle("Require Attested ML-KEM-768 E2EE (fail-closed)", isOn: $settings.chutesE2EEEnabled) }
                 header: { Text("Transport") } footer: { Text("Live E2EE session negotiation is not yet wired; turning this on blocks Standard HTTPS fallback with HTTP 501.") }
@@ -288,7 +315,7 @@ struct PrivateCloudPane: View {
 private struct CompatExternalURL: Identifiable { let url: URL; var id: String { url.absoluteString } }
 
 private struct CompatKeyRow: View {
-    let providerID: String; let keychain: ProviderKeychain; let providerLabel: String; let allowNetwork: Bool; var chutesE2EE: Bool = false
+    let providerID: String; let keychain: ProviderKeychain; let providerLabel: String; let allowNetwork: Bool; var torBlocked: Bool = false; var chutesE2EE: Bool = false
     @State private var hasKey = false; @State private var draft = ""; @State private var busy = false; @State private var testing = false
     @State private var errorMessage: String?; @State private var testStatus: (ok: Bool, text: String)?
     @FocusState private var keyFocused: Bool
@@ -341,8 +368,8 @@ private struct CompatKeyRow: View {
                     StatusPill("Saved", .ready).fixedSize()
                     if doorRoute != nil {
                         Button(testing ? "Testing…" : "Test", action: testConnection)
-                            .controlSize(.small).fixedSize().disabled(busy || testing || !allowNetwork)
-                            .tip(allowNetwork ? "Check live API key, transport policy, and model catalog." : "Switch Connections to All modes to test this provider.")
+                            .controlSize(.small).fixedSize().disabled(busy || testing || !allowNetwork || torBlocked)
+                            .tip(!allowNetwork ? "Switch Connections to All modes to test this provider." : (torBlocked ? "Start Tor to test while Tor routing is enabled." : "Check live API key, transport policy, and model catalog."))
                     }
                     Button("Remove", role: .destructive) {
                         busy = true; errorMessage = nil; testStatus = nil

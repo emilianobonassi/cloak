@@ -112,7 +112,10 @@ final class OrbioMode {
             do {
                 let _: OrbioConnectionStatusDTO = try await Task.detached { try CloakFFI.invoke("orbio.complete_oauth", params: Req(dataDir: dataDir, profile: profile, state: state, code: code, iss: iss, viaTor: viaTor, torSocksProxy: tor)) }.value
                 self.refreshStatus()
-            } catch { self.errorMessage = error.localizedDescription }
+            } catch {
+                self.handledOAuthStates.remove(state)
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 

@@ -74,6 +74,10 @@ struct SecretsBrokerPane: View {
                 prereqPill("Local CLI", ok: service.localCLIInstalled, note: "~/.local/bin/op-remote & git-ssh-sign")
             }
 
+            if service.opCLIPath == nil && !service.onePasswordAgentAvailable {
+                Label("Neither 1Password CLI (`op`) nor the 1Password SSH Agent was detected. Install 1Password CLI or enable the SSH Agent in 1Password Desktop before starting the broker.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if let err = service.policy.error {
                 Label("Failing closed (0 vaults / 0 keys): \(err)", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -127,6 +131,9 @@ struct SecretsBrokerPane: View {
                     StatusPill(service.tunnelState.badgeTitle, service.tunnelState.badgeTone)
                     Spacer()
                 }
+                let trimmedHost = service.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hostInvalid = !trimmedHost.isEmpty && (trimmedHost.hasPrefix("-") || trimmedHost.contains(where: \.isWhitespace))
+                let noPrereq = service.opCLIPath == nil && !service.onePasswordAgentAvailable
                 HStack(spacing: 8) {
                     TextField("SSH host alias", text: $service.remoteHost, prompt: Text("SSH host alias (e.g. devbox)"))
                         .labelsHidden().textFieldStyle(.roundedBorder)
@@ -136,13 +143,16 @@ struct SecretsBrokerPane: View {
                     } else {
                         Button("Start Tunnel") { service.startTunnel() }
                             .buttonStyle(.cloakProminent).controlSize(.small)
-                            .disabled(!remoteAllowed || service.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            .tip(remoteAllowed ? "Opens a hardened reverse SSH tunnel forwarding only secrets.sock and agent.sock." : "Disabled in Local-only mode.")
+                            .disabled(!remoteAllowed || trimmedHost.isEmpty || hostInvalid || noPrereq)
+                            .tip(!remoteAllowed ? "Disabled in Local-only mode." : (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : (noPrereq ? "Install 1Password CLI or enable the 1Password SSH Agent first." : "Opens a hardened reverse SSH tunnel forwarding only secrets.sock and agent.sock.")))
                     }
                     Button("Install Remote CLI…") { service.installOnRemoteHost(service.remoteHost) }
                         .controlSize(.small)
-                        .disabled(!remoteAllowed || service.busyMessage != nil || service.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .tip("Installs op-remote, op symlink, and git-ssh-sign into ~/.local/bin on the remote host.")
+                        .disabled(!remoteAllowed || service.busyMessage != nil || trimmedHost.isEmpty || hostInvalid)
+                        .tip(hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : "Installs op-remote, op symlink, and git-ssh-sign into ~/.local/bin on the remote host.")
+                }
+                if hostInvalid {
+                    Text("SSH host alias cannot start with '-' or contain spaces.").font(.caption).foregroundStyle(.orange)
                 }
                 switch service.tunnelState {
                 case .running(let host, _):

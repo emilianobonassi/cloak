@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use alloy::transports::http::reqwest::{Client, NoProxy, Proxy, Url, redirect};
+use alloy::transports::http::reqwest::{Client, NoProxy, Proxy, RequestBuilder, Response, Url, redirect};
 use rand::RngExt;
 use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use serde::{Serialize, de::DeserializeOwned};
@@ -86,73 +86,39 @@ pub fn build_client(scope: &str, timeout: Duration) -> Result<Client, Failure> {
     builder.build().map_err(|_| Failure::internal("http client"))
 }
 
+async fn send_checked(
+    req: RequestBuilder, net_msg: Option<&str>, net_place: &'static str, rej_msg: &str, rej_place: &'static str,
+) -> Result<Response, Failure> {
+    let resp = req.send().await.map_err(|_| match net_msg {
+        Some(msg) => Failure::new(Code::Network, msg, net_place),
+        None => Failure::network(net_place),
+    })?;
+    if !resp.status().is_success() { return Err(Failure::rejected(rej_msg, rej_place)); }
+    Ok(resp)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_json<Req: Serialize + ?Sized, Res: DeserializeOwned>(
-    scope: &str,
-    timeout: Duration,
-    url: &str,
-    body: &Req,
-    net_msg: Option<&str>,
-    net_place: &'static str,
-    rej_msg: &str,
-    rej_place: &'static str,
-    dec_place: &'static str,
+    scope: &str, timeout: Duration, url: &str, body: &Req,
+    net_msg: Option<&str>, net_place: &'static str, rej_msg: &str, rej_place: &'static str, dec_place: &'static str,
 ) -> Result<Res, Failure> {
-    let resp = build_client(scope, timeout)?
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| match net_msg {
-            Some(msg) => Failure::new(Code::Network, msg, net_place),
-            None => Failure::network(net_place),
-        })?;
-    if !resp.status().is_success() {
-        return Err(Failure::rejected(rej_msg, rej_place));
-    }
+    let resp = send_checked(build_client(scope, timeout)?.post(url).json(body), net_msg, net_place, rej_msg, rej_place).await?;
     resp.json::<Res>().await.map_err(|_| Failure::network(dec_place))
 }
 
 pub(crate) async fn post_json_ok<Req: Serialize + ?Sized>(
-    scope: &str,
-    timeout: Duration,
-    url: &str,
-    body: &Req,
-    net_place: &'static str,
-    rej_msg: &str,
-    rej_place: &'static str,
+    scope: &str, timeout: Duration, url: &str, body: &Req, net_place: &'static str, rej_msg: &str, rej_place: &'static str,
 ) -> Result<(), Failure> {
-    let resp = build_client(scope, timeout)?
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| Failure::network(net_place))?;
-    if !resp.status().is_success() {
-        return Err(Failure::rejected(rej_msg, rej_place));
-    }
+    send_checked(build_client(scope, timeout)?.post(url).json(body), None, net_place, rej_msg, rej_place).await?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn get_json<Res: DeserializeOwned>(
-    scope: &str,
-    timeout: Duration,
-    url: &str,
-    net_msg: &str,
-    net_place: &'static str,
-    rej_msg: &str,
-    rej_place: &'static str,
-    dec_place: &'static str,
+    scope: &str, timeout: Duration, url: &str,
+    net_msg: &str, net_place: &'static str, rej_msg: &str, rej_place: &'static str, dec_place: &'static str,
 ) -> Result<Res, Failure> {
-    let resp = build_client(scope, timeout)?
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| Failure::new(Code::Network, net_msg, net_place))?;
-    if !resp.status().is_success() {
-        return Err(Failure::rejected(rej_msg, rej_place));
-    }
+    let resp = send_checked(build_client(scope, timeout)?.get(url), Some(net_msg), net_place, rej_msg, rej_place).await?;
     resp.json::<Res>().await.map_err(|_| Failure::network(dec_place))
 }
 

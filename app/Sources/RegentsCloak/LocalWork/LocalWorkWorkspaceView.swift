@@ -46,10 +46,10 @@ struct LocalWorkWorkspaceView: View {
                         allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
                     PoidhWorkspaceView(connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
                         let label = "POIDH \(id.label)"
-                        if brief == nil {
-                            selection.openChat(returnTo: .init(sphere: .localWork, label: label))
-                        } else if let brief, chatAvailable, selection.sphere == .localWork {
+                        if let brief, selection.sphere == .localWork {
                             openDraft(brief, from: label)
+                        } else {
+                            selection.openChat(returnTo: .init(sphere: .localWork, label: label))
                         }
                     }
                 case .imd:
@@ -336,8 +336,12 @@ struct TaskmarketView: View {
                                         StatusPill("Cloud \(TaskmarketHelpers.formatMicro(b.spentCloudMicroUsd)) / \(b.maxCloudSpendMicroUsd > 0 ? TaskmarketHelpers.formatMicro(b.maxCloudSpendMicroUsd) : "uncapped")", hot ? .attention : .ready)
                                     }
                                     if let art = latestArt {
-                                        let okN = art.checkReport.results.filter { $0.status == "passed" }.count
-                                        StatusPill("Checks \(okN)/\(art.checkReport.results.count)", art.checkReport.passed ? .ready : .blocked)
+                                        if art.checkReport.results.isEmpty {
+                                            StatusPill("No public checks", .off)
+                                        } else {
+                                            let okN = art.checkReport.results.filter { $0.status == "passed" }.count
+                                            StatusPill("Checks \(okN)/\(art.checkReport.results.count)", art.checkReport.passed ? .ready : .blocked)
+                                        }
                                         if art.metadataScrubbed?.scrubbed == true { StatusPill("Metadata Scrubbed", .ready) }
                                     }
                                 }
@@ -397,7 +401,7 @@ struct TaskmarketView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         TMFlowLayout(spacing: 6) {
                             Text(art.fileName).font(.callout.weight(.medium)); StatusPill(art.role, .off)
-                            StatusPill(art.checkReport.passed ? "Checks Passed" : (art.checkReport.hasUnsupported ? "Unsupported" : "Checks Failed"), art.checkReport.passed ? .ready : .blocked)
+                            StatusPill(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : (art.checkReport.hasUnsupported ? "Unsupported" : "Checks Failed")), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
                             leakBadge(art.leakScan)
                             if let ms = art.metadataScrubbed, ms.scrubbed { StatusPill("Metadata Scrubbed (\(ms.removedFields.count))", .ready) }
                             else if let w = art.metadataScrubbed?.warning, !w.isEmpty { StatusPill("Metadata Warning", .attention) }
@@ -1206,7 +1210,8 @@ struct TaskmarketView: View {
                                             if let q = store.quarantinedReport, q.submissionId == sid {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     TMFlowLayout(spacing: 6) {
-                                                        StatusPill(q.allChecksPassed ? "Public Checks Passed" : "Public Checks Failed", q.allChecksPassed ? .ready : .blocked)
+                                                        let pubChecks = q.files.reduce(0) { $0 + $1.checkReport.results.count }
+                                                        StatusPill(pubChecks == 0 ? "No public checks" : (q.allChecksPassed ? "Public Checks Passed" : "Public Checks Failed"), pubChecks == 0 ? .off : (q.allChecksPassed ? .ready : .blocked))
                                                         if let hr = q.holdoutReport {
                                                             StatusPill("Private Holdout: \(TaskmarketHelpers.formatCount(hr.passedCount))/\(TaskmarketHelpers.formatCount(hr.totalCount)) (\(hr.scorePct)%)", hr.passed ? .ready : .blocked, symbol: "lock.shield")
                                                         } else {
@@ -1444,7 +1449,7 @@ struct TaskmarketView: View {
                     if let art = linkedArt {
                         CopyableAddressRow("Frozen SHA-256", value: art.frozenSha256, wrap: true)
                         TMFlowLayout(spacing: 6) {
-                            StatusPill(art.checkReport.passed ? "Checks Passed" : "Checks Failed", art.checkReport.passed ? .ready : .blocked)
+                            StatusPill(art.checkReport.results.isEmpty ? "No public checks" : (art.checkReport.passed ? "Checks Passed" : "Checks Failed"), art.checkReport.results.isEmpty ? .off : (art.checkReport.passed ? .ready : .blocked))
                             leakBadge(art.leakScan)
                             if let ms = art.metadataScrubbed, ms.scrubbed {
                                 let fields = ms.removedFields.joined(separator: ", ")

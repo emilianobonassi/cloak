@@ -40,26 +40,28 @@ struct PoidhBrowser: View {
 
     var body: some View {
         let review = store.review
-        GeometryReader { area in
-            let compact = area.size.width < 700
-            VStack(spacing: 0) {
-                header(review.count, compact: compact)
-                Divider()
-                if review.isEmpty {
-                    discovery(compact: compact)
-                } else if compact && review.count == 2 {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 0) {
-                            ForEach(review) { bounty in
-                                inspector(bounty).containerRelativeFrame(.horizontal)
+        TimelineView(.periodic(from: .now, by: 60)) { tick in
+            GeometryReader { area in
+                let compact = area.size.width < 700
+                VStack(spacing: 0) {
+                    header(review.count, compact: compact, now: tick.date)
+                    Divider()
+                    if review.isEmpty {
+                        discovery(compact: compact)
+                    } else if compact && review.count == 2 {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 0) {
+                                ForEach(review) { bounty in
+                                    inspector(bounty).containerRelativeFrame(.horizontal)
+                                }
                             }
-                        }
-                    }.scrollTargetBehavior(.paging)
-                } else {
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(review) { bounty in
-                            if bounty.id != review.first?.id { Divider() }
-                            inspector(bounty)
+                        }.scrollTargetBehavior(.paging)
+                    } else {
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(review) { bounty in
+                                if bounty.id != review.first?.id { Divider() }
+                                inspector(bounty)
+                            }
                         }
                     }
                 }
@@ -68,7 +70,7 @@ struct PoidhBrowser: View {
         .buttonStyle(.cloakPush)
     }
 
-    private func header(_ count: Int, compact: Bool) -> some View {
+    private func header(_ count: Int, compact: Bool, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 if count > 0 {
@@ -77,7 +79,7 @@ struct PoidhBrowser: View {
                 }
                 Text(count == 2 ? "Compare requirements" : count == 0 ? "Proof bounties" : "Proof requirements")
                     .font(.headline).accessibilityAddTraits(.isHeader)
-                if !compact { provenance }
+                if !compact { provenance(now: now) }
                 Spacer()
                 if busy {
                     ProgressView().controlSize(.small)
@@ -87,11 +89,15 @@ struct PoidhBrowser: View {
                         .accessibilityIdentifier("cloak.poidh.load")
                 }
             }
-            if compact { provenance }
+            if compact { provenance(now: now) }
             if connection == .needsTor {
                 InlineStartTorBanner(message: "Start Tor to read public POIDH data.")
             } else if let networkNotice {
-                Label(networkNotice, systemImage: "network.slash").foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Label(networkNotice, systemImage: "network.slash").foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("Open Settings…") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small)
+                }
             } else if let read = store.request {
                 Text("Reading \(read.url.absoluteString)…").textSelection(.enabled)
             } else if let failure = store.failure {
@@ -107,7 +113,7 @@ struct PoidhBrowser: View {
             } else {
                 Text(count == 0
                      ? "Load up to 100 listings from poidh.xyz. Search and comparison stay on this Mac."
-                     : "Loading details shares the ID with poidh.xyz. Briefs go into your local Chat draft. Nothing is sent to an agent.")
+                     : "Loading details shares the ID with poidh.xyz. Briefs open in a fresh isolated local Chat draft. Nothing is sent automatically.")
                     .foregroundStyle(.secondary)
             }
             if compact && count == 2 { Text("Scroll sideways to compare.").font(.caption) }
@@ -116,13 +122,16 @@ struct PoidhBrowser: View {
         .frame(maxWidth: .infinity, alignment: .leading).background(.bar)
     }
 
-    private var provenance: some View {
+    private func provenance(now: Date) -> some View {
         HStack {
             StatusPill("Indexed", .working, symbol: "list.bullet")
             switch connection {
             case .tor: StatusPill("Tor", .working)
             case .direct: StatusPill("Direct HTTPS", .working)
             default: StatusPill("Reads paused", .attention)
+            }
+            if let page = store.page, networkNotice != nil || store.failure != nil || now.timeIntervalSince(page.received) >= 600 {
+                StatusPill("Last known · \(page.received.formatted(date: .omitted, time: .shortened))", .attention)
             }
             Text("No chain confirmation").font(.caption).foregroundStyle(.secondary)
         }
@@ -311,15 +320,15 @@ struct PoidhBrowser: View {
                 Text("Details unavailable. Refresh details before drafting.").foregroundStyle(.secondary)
             } else if let brief = bounty.brief {
                 Button("Open unsent brief in Chat") { openChat(bounty.id, brief) }
-                    .help("Add these requirements to the local Chat draft. Review the draft before sending.")
-                    .buttonStyle(.cloakProminent).disabled(busy || !chatAvailable)
+                    .help("Opens these requirements in a fresh isolated local Chat draft. Review before sending.")
+                    .buttonStyle(.cloakProminent).disabled(busy)
                     .accessibilityIdentifier("cloak.poidh.brief.\(bounty.id.network.slug).\(bounty.id.number)")
                     .accessibilityLabel("Open unsent \(bounty.id.label) proof brief in local Chat")
                 if !chatAvailable {
                     HStack {
                         Button("Open Chat") { openChat(bounty.id, nil) }.buttonStyle(.link).disabled(busy)
                             .accessibilityLabel("Open Chat without drafting for \(bounty.id.label)")
-                        Text("Then return here to draft.").foregroundStyle(.secondary)
+                        Text("Chat will open automatically when drafting.").foregroundStyle(.secondary)
                     }.font(.callout)
                 }
             } else {

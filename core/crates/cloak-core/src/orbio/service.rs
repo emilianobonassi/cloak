@@ -844,27 +844,23 @@ pub fn parse_incognito_models(body: &[u8]) -> Result<Vec<OrbioPrivateModel>, Orb
             .and_then(Value::as_str)
             .and_then(OrbioServingProvider::parse)
             .unwrap_or(OrbioServingProvider::Phala);
-        let pricing = item.get("pricing").and_then(Value::as_object);
+        let (input_usd_per_mtok, output_usd_per_mtok) = parse_mtok_pricing(&item);
         out.push(OrbioPrivateModel {
             provider,
             id: id.to_string(),
             name: item.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
-            context_length: item
-                .get("context")
-                .or_else(|| item.get("context_length"))
-                .or_else(|| item.get("contextWindow"))
-                .and_then(Value::as_u64),
-            max_output_tokens: item
-                .get("maxOutput")
-                .or_else(|| item.get("max_output_tokens"))
-                .and_then(Value::as_u64),
-            input_usd_per_mtok: parse_per_token_to_mtok(pricing, "prompt")
-                .or_else(|| parse_per_token_to_mtok(pricing, "input")),
-            output_usd_per_mtok: parse_per_token_to_mtok(pricing, "completion")
-                .or_else(|| parse_per_token_to_mtok(pricing, "output")),
+            context_length: item.get("context").or_else(|| item.get("context_length")).or_else(|| item.get("contextWindow")).and_then(Value::as_u64),
+            max_output_tokens: item.get("maxOutput").or_else(|| item.get("max_output_tokens")).and_then(Value::as_u64),
+            input_usd_per_mtok, output_usd_per_mtok,
         });
     }
     Ok(out)
+}
+
+fn parse_mtok_pricing(item: &Value) -> (Option<f64>, Option<f64>) {
+    let p = item.get("pricing").and_then(Value::as_object);
+    (parse_per_token_to_mtok(p, "prompt").or_else(|| parse_per_token_to_mtok(p, "input")),
+     parse_per_token_to_mtok(p, "completion").or_else(|| parse_per_token_to_mtok(p, "output")))
 }
 
 pub fn parse_gateway_models(body: &[u8]) -> Result<Vec<OrbioGatewayModel>, OrbioError> {
@@ -872,29 +868,16 @@ pub fn parse_gateway_models(body: &[u8]) -> Result<Vec<OrbioGatewayModel>, Orbio
     let mut out = Vec::new();
     for item in items {
         let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
-        let pricing = item.get("pricing").and_then(Value::as_object);
-        let modalities: Vec<String> = item
-            .get("architecture")
-            .and_then(|a| a.get("input_modalities"))
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
+        let (input_usd_per_mtok, output_usd_per_mtok) = parse_mtok_pricing(&item);
+        let modalities: Vec<String> = item.get("architecture").and_then(|a| a.get("input_modalities")).and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         out.push(OrbioGatewayModel {
             id: id.to_string(),
             name: item.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
-            context_length: item
-                .get("context_length")
-                .or_else(|| item.get("context"))
-                .and_then(Value::as_u64),
-            supports_tools: item
-                .get("supported_parameters")
-                .and_then(Value::as_array)
-                .is_none_or(|p| p.iter().any(|v| v.as_str() == Some("tools"))),
+            context_length: item.get("context_length").or_else(|| item.get("context")).and_then(Value::as_u64),
+            supports_tools: item.get("supported_parameters").and_then(Value::as_array).is_none_or(|p| p.iter().any(|v| v.as_str() == Some("tools"))),
             supports_vision: modalities.iter().any(|m| m.eq_ignore_ascii_case("image")),
-            input_usd_per_mtok: parse_per_token_to_mtok(pricing, "prompt")
-                .or_else(|| parse_per_token_to_mtok(pricing, "input")),
-            output_usd_per_mtok: parse_per_token_to_mtok(pricing, "completion")
-                .or_else(|| parse_per_token_to_mtok(pricing, "output")),
+            input_usd_per_mtok, output_usd_per_mtok,
         });
     }
     Ok(out)

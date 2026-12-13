@@ -148,7 +148,11 @@ pub(crate) async fn confirm_owner_for(_app: &AppHandle, prompt: &str) -> Result<
     let stderr = String::from_utf8_lossy(&out.stderr);
     if action_id == "sh.regents.cloak.secrets-broker" && is_unregistered_polkit_action(&stderr) {
         let fb = run_pk("sh.regents.cloak.authorize-tx").output().await.map_err(map_spawn)?;
-        return classify_pkcheck_result(fb.status.code(), &String::from_utf8_lossy(&fb.stderr), "sh.regents.cloak.authorize-tx", consequence);
+        let fb_err = String::from_utf8_lossy(&fb.stderr);
+        if is_unregistered_polkit_action(&fb_err) {
+            return classify_pkcheck_result(fb.status.code(), &fb_err, action_id, consequence);
+        }
+        return classify_pkcheck_result(fb.status.code(), &fb_err, "sh.regents.cloak.authorize-tx", consequence);
     }
     classify_pkcheck_result(out.status.code(), &stderr, action_id, consequence)
 }

@@ -478,6 +478,8 @@ private struct PrivacyPoolsOperationSheet: View {
     @State private var amountText = ""
     @State private var recipient = ""
     @State private var resolvedEnsNote: String?
+    @State private var resolvedEnsPreview: (name: String, address: String)?
+    @State private var resolvingEns = false
     @State private var ephemeralRecipientAddress: String?
     @State private var ragequitAck = false
     @State private var privacyRiskAck = false
@@ -623,8 +625,24 @@ private struct PrivacyPoolsOperationSheet: View {
                         if hasOperationalTarget, kind == .relayedWithdraw || kind == .privateTransfer {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Destination address").font(.caption).foregroundStyle(.secondary)
+                                let trimmedRcpt = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
                                 HStack(spacing: 8) {
-                                    TextField("", text: $recipient, prompt: Text("0x… or name.eth")).labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder).disabled(preparing || allocatingFresh)
+                                    TextField("", text: $recipient, prompt: Text("0x… or name.eth")).labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder).disabled(preparing || allocatingFresh || resolvingEns)
+                                    if trimmedRcpt.lowercased().hasSuffix(".eth") {
+                                        Button(resolvingEns ? "Resolving…" : "Resolve .eth") {
+                                            resolvingEns = true; errorMessage = nil
+                                            Task {
+                                                defer { resolvingEns = false }
+                                                do {
+                                                    let rec = try await wallet.resolveEnsOverTor(name: trimmedRcpt)
+                                                    guard let addr = rec.address, case .valid(let cc) = ShieldedEIP55.validate(addr) else {
+                                                        errorMessage = "ENS name \(trimmedRcpt) did not resolve to a valid Ethereum address."; return
+                                                    }
+                                                    resolvedEnsPreview = (trimmedRcpt, cc); resolvedEnsNote = trimmedRcpt
+                                                } catch { errorMessage = ShieldedWallet.message(for: error) ?? "Could not resolve ENS name over Tor." }
+                                            }
+                                        }.controlSize(.small).fixedSize().disabled(resolvingEns || preparing || !wallet.online).tip("Resolve this .eth name over Tor and verify the checksummed 0x address before quoting.")
+                                    }
                                     if kind == .relayedWithdraw {
                                         Button(allocatingFresh ? "Deriving…" : "Fresh address") {
                                             allocatingFresh = true
@@ -634,10 +652,17 @@ private struct PrivacyPoolsOperationSheet: View {
                                                     let eph = try await wallet.allocateEphemeralRecipient(purpose: "ppv2_withdraw")
                                                     ephemeralRecipientAddress = eph.address
                                                     recipient = eph.address
+                                                    resolvedEnsPreview = nil
                                                     resolvedEnsNote = "One-time ephemeral #\(eph.addressIndex.formatted())"
                                                 } catch { errorMessage = ShieldedWallet.message(for: error) }
                                             }
-                                        }.controlSize(.small).fixedSize().disabled(allocatingFresh || preparing).tip("Derive a never-reused one-time ephemeral address disjoint from your deposit EOA.")
+                                        }.controlSize(.small).fixedSize().disabled(allocatingFresh || preparing || resolvingEns).tip("Derive a never-reused one-time ephemeral address disjoint from your deposit EOA.")
+                                    }
+                                }
+                                if let ens = resolvedEnsPreview, ens.name.caseInsensitiveCompare(trimmedRcpt) == .orderedSame {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(.green)
+                                        Text("\(ens.name) → \(ens.address)").font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                             }
@@ -704,6 +729,7 @@ private struct PrivacyPoolsOperationSheet: View {
         .onChange(of: recipient) {
             privacyRiskAck = false
             if recipient != ephemeralRecipientAddress { resolvedEnsNote = nil; ephemeralRecipientAddress = nil }
+            if let ens = resolvedEnsPreview, ens.name.caseInsensitiveCompare(recipient.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame { resolvedEnsPreview = nil }
         }
         .task { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded() }
         .task(id: plan?.opId) {

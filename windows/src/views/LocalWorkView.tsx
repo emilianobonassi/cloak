@@ -60,6 +60,9 @@ const PB_GRID: readonly LabeledFieldSpec[] = [
 const PB_ROW: readonly LabeledFieldSpec[] = [["pbRating", "Rating (0-100)", "90", undefined, "w-24"], ["pbSecs", "Compute (s)", "300", undefined, "w-24"], ["pbNotes", "Winning / post-mortem notes", "Auto-scrubbed of secrets", undefined, "min-w-[180px] flex-1"]];
 
 const isTempoChain = (chainId: number | undefined) => chainId === 4217 || chainId === 42431;
+const toolChoiceKey = (d: DetectedCodingTool) => `${d.id}::${d.wsl ? "wsl" : "host"}`;
+const findToolByChoice = (tools: DetectedCodingTool[], raw?: string | null) =>
+  raw ? (tools.find((d) => toolChoiceKey(d) === raw) ?? tools.find((d) => d.id === raw)) : undefined;
 const safeHttpsUrl = (raw: string | null | undefined): string | null => {
   if (!raw) return null;
   try { const u = new URL(raw.trim()); return u.protocol === "https:" && u.hostname ? u.toString() : null; } catch { return null; }
@@ -157,6 +160,22 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [postMode, setPostMode] = useState<"claim" | "bounty">("claim"), [postTermsPreset, setPostTermsPreset] = useState<(typeof TERMS_PRESETS)[number]>("standard");
   const [grantPreset, setGrantPreset] = useState<GrantExpiryPreset>("24h"), [maxCommitDraft, setMaxCommitDraft] = useState(1);
   const [artRole, setArtRole] = useState<(typeof ARTIFACT_ROLES)[number]>("final");
+  const [antscan, setAntscan] = useState<{ fetchedAt: number; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings: Array<{ id: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> } | null>(null);
+  const [antscanBusy, setAntscanBusy] = useState(false), [antscanErr, setAntscanErr] = useState<string | null>(null);
+  const [antscanQuery, setAntscanQuery] = useState(""), [antscanFreeOnly, setAntscanFreeOnly] = useState(false), [antscanTick, setAntscanTick] = useState(() => Date.now());
+  const loadAntscan = useCallback(async () => {
+    setAntscanBusy(true); setAntscanErr(null);
+    try {
+      const r = await cloakIpc.fetchAntscanMarketplace();
+      setAntscan({ fetchedAt: Date.now(), updatedAt: r.updatedAt, totals: r.totals, offerings: Array.isArray(r.offerings) ? r.offerings : [] });
+    } catch (e) { setAntscanErr(errText(e)); } finally { setAntscanBusy(false); }
+  }, []);
+  useEffect(() => {
+    if (tab !== "antseed") return;
+    if (!antscan && !antscanBusy && state.securityProfile === "privateCloud") void loadAntscan();
+    const id = window.setInterval(() => setAntscanTick(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, [tab, antscan, antscanBusy, state.securityProfile, loadAntscan]);
   const [showImport, setShowImport] = useState(false), [pinStatus, setPinStatus] = useState<string | null>(null), [pbAccepted, setPbAccepted] = useState(true);
   const [artChecks, setArtChecks] = useState<Record<string, boolean>>({ nonEmptyText: true, csvNormalized: true, jsonValid: false, fileSizeBounds: true });
   const [scrubMetadata, setScrubMetadata] = useState(true);
@@ -485,9 +504,15 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     }
   };
   const handleAddHoldout = () => {
-    if (!holdoutExpected.trim() && !(holdoutKind === "jsonNumericRange" && holdoutMax.trim())) return setError("Enter an expected value or range bound for the private holdout check.");
-    const idx = holdoutItems.length + 1;
-    setHoldoutItems((p) => [...p, { id: `h${idx}`, label: holdoutLabel.trim() || `Private holdout #${idx} (${holdoutKind})`, kind: holdoutKind, target: holdoutTarget.trim(), expected: holdoutExpected.trim(), maxVal: holdoutMax.trim(), fileGlob: holdoutGlob.trim() }]);
+    const exp = holdoutExpected.trim(), maxV = holdoutMax.trim();
+    if (!exp && !(holdoutKind === "jsonNumericRange" && maxV)) return setError("Enter an expected value or range bound for the private holdout check.");
+    if (holdoutKind === "jsonNumericRange") {
+      const lo = exp ? Number(exp) : null, hi = maxV ? Number(maxV) : null;
+      if ((lo !== null && !Number.isFinite(lo)) || (hi !== null && !Number.isFinite(hi))) return setError("Numeric range bounds must be valid finite numbers (e.g. 0.5 and 100).");
+      if (lo !== null && hi !== null && lo > hi) return setError("Numeric range minimum cannot exceed maximum.");
+    }
+    const uid = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID().slice(0, 8) : `${Date.now().toString(36)}-${holdoutItems.length + 1}`;
+    setHoldoutItems((p) => [...p, { id: `h-${uid}`, label: holdoutLabel.trim() || `Private holdout (${holdoutKind})`, kind: holdoutKind, target: holdoutTarget.trim(), expected: exp, maxVal: maxV, fileGlob: holdoutGlob.trim() }]);
     setHoldoutLabel(""); setHoldoutExpected(""); setHoldoutMax(""); setError(null);
   };
   const toWireHoldout = (item: { id: string; label: string; kind: string; target: string; expected: string; maxVal: string; fileGlob: string }) => {
@@ -560,11 +585,15 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   };
   const handlePromoteAdapter = async () => {
     if (!proCat.trim() || !proBase.trim() || !proAdp.trim()) return setError("Category, base model ID, and LoRA adapter ID are required.");
+    const parseMetric = (raw: string) => { const t = raw.trim(); return t === "" ? Number.NaN : Number(t); };
+    const bp = parseMetric(proBasePass), ap = parseMetric(proAdpPass), bt = parseMetric(proBaseTps), at = parseMetric(proAdpTps);
+    if (!Number.isFinite(bp) || bp < 0 || bp > 100 || !Number.isFinite(ap) || ap < 0 || ap > 100 || !Number.isFinite(bt) || bt <= 0 || !Number.isFinite(at) || at <= 0) {
+      return setError("Enter valid finite metrics: pass rates between 0 and 100%, and throughput > 0 tok/s.");
+    }
     const res = await act<{ decision: { promoteRecommended: boolean; qualityDeltaPct: number; summary: string } }>("promote_specialist_adapter", {
       category: proCat.trim(), baseModelId: proBase.trim(), adapterId: proAdp.trim(),
       datasetSha256: loraPrep?.category === proCat.trim() ? loraPrep.dataset.datasetSha256 : null,
-      basePassPct: Number(proBasePass) || 70, adapterPassPct: Number(proAdpPass) || 85,
-      baseTps: Number(proBaseTps) || 25, adapterTps: Number(proAdpTps) || 24,
+      basePassPct: bp, adapterPassPct: ap, baseTps: bt, adapterTps: at,
     });
     if (res) {
       setProNote(res.decision.summary);
@@ -588,12 +617,19 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
 
   const interruptedOps = (snap?.operations ?? []).filter((o) => RECOVERABLE_PHASES.has(o.phase)), visibleInterrupted = showAllInterrupted ? interruptedOps : interruptedOps.slice(0, 3);
   const pendingApprovals = (snap?.operations ?? []).filter((o) => o.phase === "prepared");
-  const activeCommitments = Array.from(new Map((snap?.operations ?? []).filter((o) => o.taskId && (o.kind === "claimTask" || o.kind === "submitWork") && o.phase !== "cancelled" && o.phase !== "failed").map((o) => [o.taskId!, o])).values());
+  const closedCommitKeys = new Set((snap?.operations ?? []).filter((o) => o.taskId && o.phase === "completed" && (o.kind === "submitWork" || o.kind === "cancelTask" || o.kind === "settleTask")).map((o) => `${o.chainId}:${o.taskId}`));
+  const activeCommitments = Array.from(new Map((snap?.operations ?? []).filter((o) => {
+    if (!o.taskId || o.chainId !== chainId || o.phase === "prepared" || o.phase === "cancelled" || o.phase === "failed") return false;
+    const key = `${o.chainId}:${o.taskId}`;
+    if (closedCommitKeys.has(key)) return false;
+    return o.kind === "claimTask" || (o.kind === "submitWork" && o.phase !== "completed");
+  }).map((o) => [`${o.chainId}:${o.taskId}`, o])).values());
+  const legalAccepted = legalStatus ? legalStatus.accepted : Boolean(snap?.hasLegalReceipt);
   const legalUpdateNotice = (legalStatus?.enforcementActivated || legalDoc?.enforcementActivatedSinceCache) ? `Taskmarket activated legal signing for ${legalStatus?.currentBundleVersion ?? legalDoc?.bundleVersion ?? "latest"}.` : (legalStatus?.versionChanged || legalDoc?.versionChangedSinceCache) ? `Taskmarket updated its legal terms to ${legalStatus?.currentBundleVersion ?? legalDoc?.bundleVersion ?? "a new version"}.` : null;
   const activePin = cfg ? cfg.withdrawalPins[String(cfg.chainId)] : undefined, torRunning = phase3Status?.torState === "running" || Boolean(gate?.torSocksPort || gate?.torSocksUnixPath);
   const liveReviewOp = reviewOp ? (snap?.operations.find((o) => o.opId === reviewOp.opId) ?? reviewOp) : null, balErr = Boolean(balance?.rpcError);
   const netProfitMicroUsd = (snap?.modelLeaderboard ?? []).reduce((sum, r) => sum + r.totalNetProfitMicroUsd, 0);
-  const preferredHarness = detectedTools.find((d) => d.id === cfg?.defaultAgentHarness);
+  const preferredHarness = findToolByChoice(detectedTools, cfg?.defaultAgentHarness);
   const reviewArt = liveReviewOp?.artifactId ? (snap?.artifacts.find((a) => a.artifactId === liveReviewOp.artifactId) ?? null) : null;
   const reviewHasOverlap = Boolean(reviewArt?.leakScan?.corpusOverlapHits && reviewArt.leakScan.corpusOverlapHits.length > 0);
   const reviewNeedsOverlapAck = reviewHasOverlap && !overlapAck;
@@ -635,7 +671,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
           <Btn id={id("switch")} sm primary disabled={busy} onClick={() => void act("update_config", { chainId: t.chainId }, `Switched to ${network}`)}>Switch to {network}</Btn>
         ) : <span className="text-warn">This network is unavailable.</span>)}
         {workTask && <Btn id={id("work-chat")} primary sm cls="inline-flex max-w-full items-center gap-1" disabled={busy} onClick={() => void startWork(workTask, preferredHarness)}><MessageSquare className="h-3 w-3 shrink-0" />Work in {preferredHarness?.name ?? "Isolated Chat"}</Btn>}
-        {workTask && detectedTools.length > 0 && <select aria-label="Work in local agent harness" defaultValue="" disabled={busy} className="cloak-input min-w-0 max-w-full py-1 text-[11.5px]" onChange={(e) => { const found = detectedTools.find((d) => d.id === e.target.value); e.currentTarget.value = ""; if (found) void startWork(workTask, found); }}><option value="" disabled>Work in Agent…</option>{detectedTools.map((d) => <option key={`${d.id}-${d.wsl ? "wsl" : "host"}`} value={d.id}>{d.name}{d.wsl ? " (WSL)" : ""}</option>)}</select>}
+        {workTask && detectedTools.length > 0 && <select aria-label="Work in local agent harness" defaultValue="" disabled={busy} className="cloak-input min-w-0 max-w-full py-1 text-[11.5px]" onChange={(e) => { const found = findToolByChoice(detectedTools, e.target.value); e.currentTarget.value = ""; if (found) void startWork(workTask, found); }}><option value="" disabled>Work in Agent…</option>{detectedTools.map((d) => <option key={toolChoiceKey(d)} value={toolChoiceKey(d)}>{d.name}{d.wsl ? " (WSL)" : ""}</option>)}</select>}
         {!drawer && <Btn id={id("inspect")} sm primary={sameNetwork} disabled={busy} onClick={() => setInspection({ taskId: t.id, chainId: t.chainId, link: sameNetwork ? undefined : t.settlement.webUrl })}>Inspect Brief</Btn>}
         {sameNetwork && claimable && (cfg?.paused || cfg?.workerPaused ? (
           <span className="text-[12px] text-warn">Resume {cfg.paused ? "earning" : "worker earning"} in Wallet &amp; Settings to prepare a claim.</span>
@@ -687,10 +723,49 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       <Row cls="gap-3">
         <div className="min-w-0"><h1 className="flex items-center gap-2 text-[19px] font-semibold tracking-tight"><Briefcase aria-hidden="true" className="h-5 w-5 shrink-0" />Local Work</h1><p dir="auto" className="text-[12.5px] text-sec">Unified local earning, supervised tasks, and local agent harness workflows.</p></div>
         <div role="tablist" aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
-          {tabBtn("darkbloom", "Darkbloom")}<button type="button" disabled aria-disabled="true" className="inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium text-sec opacity-45 cursor-not-allowed select-none">Antseed <span className="rounded bg-hover px-1.5 py-0.5 text-[10px] font-semibold uppercase">Mac only</span></button>{tabBtn("taskmarket", "Taskmarket")}
+          {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
           {tabBtn("arkhai", "Arkhai SCM")}
         </div>
       </Row>
+
+      {tab === "antseed" && (() => {
+        const q = antscanQuery.trim().toLowerCase();
+        const filtered = (antscan?.offerings ?? []).filter((o) => {
+          const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
+          if (antscanFreeOnly && !isFree) return false;
+          if (!q) return true;
+          return [o.service, o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? ""].some((s) => s.toLowerCase().includes(q));
+        }).slice(0, 60);
+        const ageMins = antscan ? Math.max(0, Math.floor((antscanTick - antscan.fetchedAt) / 60_000)) : 0;
+        const stale = Boolean(antscan && (antscanErr || ageMins >= 10));
+        return (
+          <div className="space-y-4">
+            <SectionCard title="Antscan Network (Read-Only)" subtitle="Live Antseed provider & model offer index. Use, Serve, and Colony worker runs remain macOS-only."
+              badge={<div className="flex flex-wrap items-center gap-1.5"><StatusPill tone="blue">Read-only on {platformLabel(state.platform)}</StatusPill>{stale && <StatusPill tone="amber">Last known · {ageMins}m old</StatusPill>}</div>}
+              actions={<Btn sm disabled={antscanBusy || state.securityProfile !== "privateCloud"} onClick={() => void loadAntscan()}><RefreshCw aria-hidden="true" className={`mr-1 inline h-3.5 w-3.5 ${antscanBusy ? "animate-spin" : ""}`} />Refresh</Btn>}>
+              {state.securityProfile !== "privateCloud" && <AlertBanner tone="warn" title="Cloud connections disabled" actions={<Btn primary sm onClick={onOpenGeneral}>Open Settings…</Btn>}><p>Switch Allowed connections to <strong>Cloud allowed</strong> to browse live Antscan offers.</p></AlertBanner>}
+              {antscanErr && <AlertBanner tone="err" title="Couldn't refresh Antscan" actions={<Btn sm onClick={() => void loadAntscan()}>Retry</Btn>}><p>{antscanErr}</p></AlertBanner>}
+              <div className="flex flex-wrap items-center gap-2">
+                <input type="search" value={antscanQuery} onChange={(e) => setAntscanQuery(e.target.value)} placeholder="Filter by model, provider, or seller…" aria-label="Filter Antscan offers" className="cloak-input min-w-[180px] flex-1" />
+                <label className="inline-flex items-center gap-1.5 text-[12px] cursor-pointer"><input type="checkbox" checked={antscanFreeOnly} onChange={(e) => setAntscanFreeOnly(e.target.checked)} />Free offers only</label>
+                <a href="https://antscan.co/api/marketplace?limit=5000" target="_blank" rel="noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11.5px]">antscan.co <ExternalLink aria-hidden="true" className="h-3 w-3" /></a>
+              </div>
+              {antscan?.totals && <p className="text-[11.5px] text-sec tabular-nums">{formatCount(antscan.totals.activeOfferings ?? filtered.length)} offerings · {formatCount(antscan.totals.uniqueServices ?? 0)} models · {formatCount(antscan.totals.sellerCount ?? 0)} sellers{antscan ? ` · ${stale ? "Last known" : "Updated"} ${ageMins === 0 ? "just now" : `${ageMins}m ago`}` : ""}</p>}
+              {antscanBusy && !antscan ? <p role="status" className="text-[12px] text-sec">Loading Antscan offers…</p>
+                : filtered.length === 0 ? <p className="text-[12px] text-sec">{antscan ? "No offers match your filter." : "Click Refresh to fetch live Antscan offers."}</p>
+                : <div className="divide-y divide-hairline max-h-[26rem] overflow-y-auto pr-1">{filtered.map((o) => {
+                    const isFree = (o.inputUsdPerMillion ?? 0) === 0 && (o.outputUsdPerMillion ?? 0) === 0 && !o.hasPricedUnits;
+                    return (
+                      <div key={o.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px]">
+                        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-semibold">{o.serviceDisplayName || o.service}</p><p className="text-[11px] text-sec">{o.sellerName || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{o.maxConcurrency ? ` · Load ${o.currentLoad ?? 0}/${o.maxConcurrency}` : ""}</p></div>
+                        <StatusPill tone={isFree ? "green" : "neutral"}>{isFree ? "Free" : `$${(o.inputUsdPerMillion ?? 0).toFixed(2)} / $${(o.outputUsdPerMillion ?? 0).toFixed(2)} per 1M`}</StatusPill>
+                      </div>
+                    );
+                  })}</div>}
+            </SectionCard>
+          </div>
+        );
+      })()}
 
       {tab === "arkhai" && (
         <ArkhaiView state={state} chatAvailable={chatAvailable} openChat={onOpenInChat} onAnnounce={onAnnounce} />
@@ -711,7 +786,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <StatusPill tone={gate?.allowed ? "green" : "amber"}>{gate?.allowed ? (cfg?.paused ? "Paused" : cfg?.enabled ? "Ready" : "Disabled") : "Gate closed"}</StatusPill>
                 <StatusPill tone={(cfg?.chainId ?? 8453) === 84532 || cfg?.chainId === 42431 ? "amber" : "blue"}>{CHAIN_NAME[cfg?.chainId ?? 8453] ?? `Chain ${cfg?.chainId}`}</StatusPill>
-                {snap?.hasLegalReceipt ? <StatusPill tone="green">Legal OK</StatusPill> : legalStatus?.acceptanceAvailable === false && legalStatus?.enforcementEnabled === false ? <StatusPill tone="neutral">Legal: Draft</StatusPill> : <StatusPill tone="amber">Legal needed</StatusPill>}
+                {legalAccepted ? <StatusPill tone="green">Legal OK</StatusPill> : legalStatus?.acceptanceAvailable === false && legalStatus?.enforcementEnabled === false ? <StatusPill tone="neutral">Legal: Draft</StatusPill> : <StatusPill tone="amber">Legal needed</StatusPill>}
                 {hasVaultKey && <StatusPill tone={osManagedVault ? "green" : "amber"} title={ws?.secretBacking}>{osManagedVault ? ws?.secretBacking : "Local key file (0600)"}</StatusPill>}
                 {hasVaultKey && <span data-testid="cloak-tm-balance-strip" className={`inline-flex items-center gap-1.5 rounded-[6px] bg-subtle px-2 py-0.5 text-[11.5px] font-mono-cloak font-semibold tabular-nums ${balErr ? "text-warn" : ""}`}><Wallet aria-hidden="true" className="h-3.5 w-3.5 text-sec" /><bdi dir="ltr">{!balance ? (isTempoChain(cfg?.chainId) ? "— OUSD" : "— USDC") : balErr ? `Unknown ${balance.stableSymbol}` : `${formatMicroUsd(balance.stableMicroUsd)} ${balance.stableSymbol}`}</bdi></span>}
                 {(snap?.playbookCount ?? 0) > 0 && <StatusPill tone={netProfitMicroUsd >= 0 ? "green" : "amber"}><bdi dir="ltr">Net {netProfitMicroUsd >= 0 ? "+" : "−"}{formatMicroUsd(Math.abs(netProfitMicroUsd))}</bdi></StatusPill>}
@@ -721,7 +796,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 {!hasVaultKey ? <Btn id="cloak-tm-create-wallet" primary sm disabled={busy} onClick={() => { setTourStep(0); setTourOpen(true); }}>Set Up Wallet…</Btn>
                   : state.securityProfile !== "privateCloud" ? <Btn id="cloak-tm-switch-cloud" primary sm onClick={onOpenGeneral}>Switch to Cloud allowed</Btn>
                   : !cfg?.enabled ? <Btn primary sm disabled={busy} onClick={() => void act("update_config", { enabled: true }, "Taskmarket enabled")}>Enable Taskmarket</Btn>
-                  : !snap?.hasLegalReceipt && !(legalStatus?.acceptanceAvailable === false && legalStatus?.enforcementEnabled === false) ? <Btn id="cloak-tm-legal-btn" primary sm disabled={busy || !gate?.allowed} onClick={() => void openLegalReview()}><Scale className="mr-1 inline h-3 w-3" /><span dir="auto">Read Legal ToS…</span></Btn>
+                  : !legalAccepted && !(legalStatus?.acceptanceAvailable === false && legalStatus?.enforcementEnabled === false) ? <Btn id="cloak-tm-legal-btn" primary sm disabled={busy || !gate?.allowed} onClick={() => void openLegalReview()}><Scale className="mr-1 inline h-3 w-3" /><span dir="auto">Read Legal ToS…</span></Btn>
                   : <Btn sm disabled={busy} onClick={() => void act("update_config", { paused: !cfg.paused }, cfg.paused ? "Earning resumed" : "Earning paused")}>{cfg.paused ? "Resume Earning" : "Pause Earning"}</Btn>}
                 {!torRunning && cfg?.requireTor && <Btn id="cloak-tm-start-tor" sm onClick={onStartTor}>Start Tor</Btn>}
                 <Btn id="cloak-tm-refresh" ariaLabel="Refresh Taskmarket" sm disabled={busy} onClick={() => void run(() => refresh(true))}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} /></Btn>
@@ -820,7 +895,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                         <div className="flex flex-wrap gap-1">
                           {harness && <StatusPill tone="blue" icon={<Cpu className="h-3 w-3" />}>{harness}</StatusPill>}
                           {b && (b.maxCloudSpendMicroUsd > 0 || b.spentCloudMicroUsd > 0) && <StatusPill tone={hot ? "amber" : "green"}><bdi dir="ltr">Cloud {formatMicroUsd(b.spentCloudMicroUsd)} / {b.maxCloudSpendMicroUsd > 0 ? formatMicroUsd(b.maxCloudSpendMicroUsd) : "uncapped"}</bdi></StatusPill>}
-                          {art && <StatusPill tone={art.checkReport.passed ? "green" : "red"}>Checks {okN}/{art.checkReport.results.length}</StatusPill>}
+                          {art && (art.checkReport.results.length === 0 ? <StatusPill tone="neutral">No public checks</StatusPill> : <StatusPill tone={art.checkReport.passed ? "green" : "red"}>Checks {okN}/{art.checkReport.results.length}</StatusPill>)}
                           {art?.metadataScrubbed?.scrubbed && <StatusPill tone="green">Metadata scrubbed</StatusPill>}
                         </div>
                       </div>
@@ -883,7 +958,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                       <div key={a.artifactId} data-testid={`cloak-tm-artifact-${a.artifactId}`} className="space-y-1.5 rounded border border-hairline bg-card px-2.5 py-2 text-[12px]">
                         <Row>
                           <div className="min-w-[min(100%,170px)] max-w-full flex-1 [overflow-wrap:anywhere]"><span dir="auto" className="font-medium break-all">{a.fileName}</span> <span className="text-[11px] text-sec break-all">(<bdi dir="ltr">{a.taskId}</bdi> · {a.role})</span> <bdi dir="ltr" className="font-mono-cloak text-[11px] text-sec">sha256:{a.frozenSha256.slice(0, 12)}…</bdi>
-                            <div className="mt-0.5 flex flex-wrap gap-1"><StatusPill tone={a.checkReport.passed ? "green" : a.checkReport.hasUnsupported ? "amber" : "red"}>{a.checkReport.passed ? "Checks passed" : a.checkReport.hasUnsupported ? "Unsupported check" : "Checks failed"}</StatusPill><StatusPill tone={blocked ? "red" : binUnscanned || (leak && !leak.passed) ? "amber" : "green"}>{blocked ? `Leak blocked (${plural(leak!.secretCount, "secret", "secrets")})` : binUnscanned ? "Binary (Unscanned)" : leak && !leak.passed ? `PII warning (${formatCount(leak.piiCount)})` : "Leak scan clean"}</StatusPill>{a.metadataScrubbed?.scrubbed && <StatusPill tone="green">Metadata scrubbed ({a.metadataScrubbed.removedFields.length})</StatusPill>}{a.metadataScrubbed?.warning && <StatusPill tone="amber" title={a.metadataScrubbed.warning}>Metadata warning</StatusPill>}<StatusPill tone="blue">{a.verificationLevel}</StatusPill></div>
+                            <div className="mt-0.5 flex flex-wrap gap-1"><StatusPill tone={a.checkReport.results.length === 0 ? "neutral" : a.checkReport.passed ? "green" : a.checkReport.hasUnsupported ? "amber" : "red"}>{a.checkReport.results.length === 0 ? "No public checks" : a.checkReport.passed ? "Checks passed" : a.checkReport.hasUnsupported ? "Unsupported check" : "Checks failed"}</StatusPill><StatusPill tone={blocked ? "red" : binUnscanned || (leak && !leak.passed) ? "amber" : "green"}>{blocked ? `Leak blocked (${plural(leak!.secretCount, "secret", "secrets")})` : binUnscanned ? "Binary (Unscanned)" : leak && !leak.passed ? `PII warning (${formatCount(leak.piiCount)})` : "Leak scan clean"}</StatusPill>{a.metadataScrubbed?.scrubbed && <StatusPill tone="green">Metadata scrubbed ({a.metadataScrubbed.removedFields.length})</StatusPill>}{a.metadataScrubbed?.warning && <StatusPill tone="amber" title={a.metadataScrubbed.warning}>Metadata warning</StatusPill>}<StatusPill tone="blue">{a.verificationLevel}</StatusPill></div>
                           </div>
                           <Btn id={`cloak-tm-submit-${a.artifactId}`} sm disabled={busy || !a.checkReport.passed || blocked} onClick={() => void prepareAndReview({ kind: "submitWork", taskId: a.taskId, workerAddress: walletAddr, artifactId: a.artifactId, body: {}, feeCeilingMicroUsd: parseUsdToMicro(form.feeCeilUsd) ?? 1000 })}>Prepare Submit</Btn>
                         </Row>
@@ -1181,9 +1256,9 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 <ToggleRow bordered testId="cloak-tm-toggle-agent-requester" title="Allow Agent Task Requests (MCP)" description="Lets connected local or cloud agents draft and propose public Taskmarket tasks up to your approval gate." checked={cfg.agentRequesterEnabled !== false} disabled={busy} onChange={(v) => void act("update_config", { agentRequesterEnabled: v }, v ? "Agent task requests enabled" : "Agent task requests paused")} />
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3 text-[12px]">
                   <span className="font-medium">Default agent harness</span>
-                  <select className="cloak-input text-[12px]" value={cfg.defaultAgentHarness ?? ""} disabled={busy} onChange={(e) => void act("update_config", { defaultAgentHarness: e.target.value || null }, "Default Taskmarket harness updated")}>
+                  <select className="cloak-input text-[12px]" value={preferredHarness ? toolChoiceKey(preferredHarness) : (cfg.defaultAgentHarness ?? "")} disabled={busy} onChange={(e) => void act("update_config", { defaultAgentHarness: e.target.value || null }, "Default Taskmarket harness updated")}>
                     <option value="">Cloak Isolated Chat (Built-in)</option>
-                    {detectedTools.map((d) => <option key={`${d.id}-${d.wsl ? "wsl" : "host"}`} value={d.id}>{d.name}{d.wsl ? " (WSL)" : ""}</option>)}
+                    {detectedTools.map((d) => <option key={toolChoiceKey(d)} value={toolChoiceKey(d)}>{d.name}{d.wsl ? " (WSL)" : ""}</option>)}
                   </select>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3 text-[12px]">
@@ -1307,7 +1382,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
               <SubtlePanel className="space-y-2 min-w-0">
                 <p className="font-semibold [overflow-wrap:anywhere]">Quarantined inspection (<bdi dir="ltr">{subs.quarantined.submissionId}</bdi>)</p>
                 <div className="flex flex-wrap gap-1.5">
-                  <StatusPill tone={subs.quarantined.allChecksPassed ? "green" : "red"}>{subs.quarantined.allChecksPassed ? "Public Checks Passed" : "Public Checks Failed"}</StatusPill>
+                  {(() => { const nChecks = subs.quarantined.files.reduce((s, f) => s + (f.checkReport?.results.length ?? 0), 0); return <StatusPill tone={nChecks === 0 ? "neutral" : subs.quarantined.allChecksPassed ? "green" : "red"}>{nChecks === 0 ? "No public checks" : subs.quarantined.allChecksPassed ? "Public Checks Passed" : "Public Checks Failed"}</StatusPill>; })()}
                   {subs.quarantined.holdoutReport ? (
                     <StatusPill tone={subs.quarantined.holdoutReport.passed ? "green" : "red"}>Private Holdout: {subs.quarantined.holdoutReport.passedCount}/{subs.quarantined.holdoutReport.totalCount} ({subs.quarantined.holdoutReport.scorePct}%)</StatusPill>
                   ) : <StatusPill tone="neutral">No Private Holdout Bound</StatusPill>}

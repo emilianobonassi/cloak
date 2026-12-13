@@ -1033,16 +1033,7 @@ impl PrivacyPoolsLiveSession {
                     None,
                     Some(owner_checksum.clone()),
                 )?;
-                let hash = self.broadcast_raw_tx(&exec_op_id, &signed.raw_tx_hex).await?;
-                if hash != signed.tx_hash {
-                    if let Some(r) = self.state.recovery_rows.get_mut(&row_key) {
-                        r.tx_hash = Some(hash.clone());
-                    }
-                    self.vault_store.save(&self.state)?;
-                }
-                report(Progress::Step { step: Step::Confirming });
-                self.reconcile_after_broadcast(&exec_op_id, &row_key).await;
-                self.vault_store.save(&self.state)?;
+                let hash = self.broadcast_and_reconcile_signed(&exec_op_id, &row_key, &signed.tx_hash, &signed.raw_tx_hex, report).await?;
                 let out_status = match self.state.recovery_rows.get(&row_key).map(|r| r.status.as_str()) {
                     Some("deposit_asp_screening_pending") => "asp_screening_pending",
                     Some("confirmed_on_chain") => "confirmed_on_chain",
@@ -1104,16 +1095,7 @@ impl PrivacyPoolsLiveSession {
                     None,
                     Some(owner_checksum.clone()),
                 )?;
-                let hash = self.broadcast_raw_tx(&exec_op_id, &signed.raw_tx_hex).await?;
-                if hash != signed.tx_hash {
-                    if let Some(r) = self.state.recovery_rows.get_mut(&row_key) {
-                        r.tx_hash = Some(hash.clone());
-                    }
-                    self.vault_store.save(&self.state)?;
-                }
-                report(Progress::Step { step: Step::Confirming });
-                self.reconcile_after_broadcast(&exec_op_id, &row_key).await;
-                self.vault_store.save(&self.state)?;
+                let hash = self.broadcast_and_reconcile_signed(&exec_op_id, &row_key, &signed.tx_hash, &signed.raw_tx_hex, report).await?;
                 let out_status = match self.state.recovery_rows.get(&row_key).map(|r| r.status.as_str()) {
                     Some("confirmed_on_chain") => "ragequit_confirmed",
                     Some("reverted_on_chain") => "ragequit_reverted",
@@ -1492,13 +1474,7 @@ impl PrivacyPoolsLiveSession {
                     Some(_) => Some("reverted_on_chain"),
                     None => {
                         if is_rq {
-                            let nonce_consumed = if let (Some(tx_nonce), Some(signer_str)) = (row.tx_nonce, row.signer_address.as_deref())
-                                && let Ok(addr) = signer_str.parse::<Address>()
-                            {
-                                self.broker_confirmed_nonce(&rec_op, addr).await.ok().is_some_and(|n| n > tx_nonce)
-                            } else {
-                                false
-                            };
+                            let nonce_consumed = self.is_row_nonce_consumed(&rec_op, &row).await;
                             let vanished_after_grace = unix_now().saturating_sub(row.created_at_unix) >= DROPPED_TX_GRACE_SECS
                                 && self.broker_tx_by_hash(&rec_op, txh).await.ok().flatten().is_none();
                             if nonce_consumed || vanished_after_grace {
@@ -1622,6 +1598,26 @@ impl PrivacyPoolsLiveSession {
         Ok(())
     }
 
+    async fn broadcast_and_reconcile_signed(&mut self, exec_op_id: &str, row_key: &str, expected_hash: &str, raw_tx_hex: &str, report: &Report) -> Result<String, Failure> {
+        let hash = self.broadcast_raw_tx(exec_op_id, raw_tx_hex).await?;
+        if hash != expected_hash {
+            if let Some(r) = self.state.recovery_rows.get_mut(row_key) { r.tx_hash = Some(hash.clone()); }
+            self.vault_store.save(&self.state)?;
+        }
+        report(Progress::Step { step: Step::Confirming });
+        self.reconcile_after_broadcast(exec_op_id, row_key).await;
+        self.vault_store.save(&self.state)?;
+        Ok(hash)
+    }
+
+    async fn is_row_nonce_consumed(&mut self, rec_op: &str, row: &PrivacyPoolsRecoveryRow) -> bool {
+        if let (Some(tx_nonce), Some(signer_str)) = (row.tx_nonce, row.signer_address.as_deref())
+            && let Ok(addr) = signer_str.parse::<Address>()
+        {
+            self.broker_confirmed_nonce(rec_op, addr).await.ok().is_some_and(|n| n > tx_nonce)
+        } else { false }
+    }
+
     fn cleanup_reverted_in_flight_outputs(&mut self, output_commitments: &[String]) {
         self.state.notes.retain(|n| !(output_commitments.contains(&n.commitment) && n.status == PrivacyPoolsNoteStatus::InFlight));
         for c in output_commitments {
@@ -1714,13 +1710,7 @@ impl PrivacyPoolsLiveSession {
             // Deposit not yet on-chain: only declare dropped if confirmed nonce proves this exact signed tx
             // can NEVER mine, OR tx vanished from mempool after DROPPED_TX_GRACE_SECS.
             // NEVER destroy note_secrets on an ambiguous timeout without proof of non-inclusion!
-            let nonce_consumed = if let (Some(tx_nonce), Some(signer_str)) = (row.tx_nonce, row.signer_address.as_deref())
-                && let Ok(addr) = signer_str.parse::<Address>()
-            {
-                self.broker_confirmed_nonce(&rec_op, addr).await.ok().is_some_and(|n| n > tx_nonce)
-            } else {
-                false
-            };
+            let nonce_consumed = self.is_row_nonce_consumed(&rec_op, row).await;
             let vanished_after_grace = row.tx_hash.as_deref().is_some_and(|_| unix_now().saturating_sub(row.created_at_unix) >= DROPPED_TX_GRACE_SECS)
                 && match row.tx_hash.as_deref() {
                     Some(txh) => self.broker_tx_by_hash(&rec_op, txh).await.ok().flatten().is_none(),

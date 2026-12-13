@@ -75,7 +75,7 @@ struct SettingsView: View {
         struct Context: Encodable {
             let torRunning, tokenTor, nearTor, orbioTor, primeTor, surplusRequireZdr, veniceAllTiers, openrouterRequireZdr, engyRequireZdr, primeShowGateway, chutesE2eeEnabled: Bool
             @MainActor init(settings: AppSettings, torRunning: Bool) {
-                self.torRunning = torRunning; self.tokenTor = settings.tokenTor; self.nearTor = settings.nearTor; self.orbioTor = settings.orbioTor; self.primeTor = false
+                self.torRunning = torRunning; self.tokenTor = settings.tokenTor; self.nearTor = settings.nearTor; self.orbioTor = settings.orbioTor; self.primeTor = settings.primeTor
                 self.surplusRequireZdr = settings.surplusRequireZDR; self.veniceAllTiers = settings.veniceAllTiers; self.openrouterRequireZdr = settings.openrouterRequireZDR
                 self.engyRequireZdr = settings.engyRequireZDR; self.primeShowGateway = settings.primeShowGatewayModels; self.chutesE2eeEnabled = settings.chutesE2EEEnabled
             }

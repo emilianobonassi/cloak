@@ -10,6 +10,7 @@ import CloakFFI
 import CloakSupervisor
 import CoreGraphics
 import IOKit.ps
+import Network
 import os
 import SwiftUI
 
@@ -631,13 +632,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    nonisolated private static func ffiTorContext(useOrbioTor: Bool) async -> (dataDir: String, profile: String, viaTor: Bool, torProxy: String?) {
+        await MainActor.run {
+            let wantTor = useOrbioTor ? AppSettings.standard.orbioTor : AppSettings.standard.tokenTor
+            let proxy = wantTor ? Launch.supervisor.torSocket.map { ($0.hasPrefix("/") || $0.hasPrefix("socks") || $0.hasPrefix("unix://")) ? $0 : "socks5h://\($0)" } : nil
+            return (Launch.layout.support.path, AppSettings.standard.securityProfile.rawValue, wantTor, proxy)
+        }
+    }
+
     nonisolated static func compatDoorHTTP(route: Door.MacRoute, suffix: String, method: String, body: Data?) async throws -> Data {
         if route == .orbioIncognito {
-            let (dataDir, profile, viaTor, torProxy): (String, String, Bool, String?) = await MainActor.run {
-                let wantTor = AppSettings.standard.orbioTor
-                let proxy = wantTor ? Launch.supervisor.torSocket.map { ($0.hasPrefix("/") || $0.hasPrefix("socks") || $0.hasPrefix("unix://")) ? $0 : "socks5h://\($0)" } : nil
-                return (Launch.layout.support.path, AppSettings.standard.securityProfile.rawValue, wantTor, proxy)
-            }
+            let (dataDir, profile, viaTor, torProxy) = await ffiTorContext(useOrbioTor: true)
             do {
                 if method == "GET" && suffix == "/models" {
                     struct Req: Encodable { let dataDir, profile: String; let viaTor: Bool; let torSocksProxy: String? }
@@ -683,11 +688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if route == .orbioGateway {
-            let (dataDir, profile, viaTor, torProxy): (String, String, Bool, String?) = await MainActor.run {
-                let wantTor = AppSettings.standard.orbioTor
-                let proxy = wantTor ? Launch.supervisor.torSocket.map { ($0.hasPrefix("/") || $0.hasPrefix("socks") || $0.hasPrefix("unix://")) ? $0 : "socks5h://\($0)" } : nil
-                return (Launch.layout.support.path, AppSettings.standard.securityProfile.rawValue, wantTor, proxy)
-            }
+            let (dataDir, profile, viaTor, torProxy) = await ffiTorContext(useOrbioTor: true)
             do {
                 struct Req: Encodable { let dataDir, profile, method, suffix: String; let bodyBase64: String?; let viaTor: Bool; let torSocksProxy: String? }
                 struct Res: Decodable { let bodyBase64: String }
@@ -704,11 +705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if route == .openGradientPrivate || route == .openGradientVerified {
-            let (dataDir, profile, viaTor, torProxy): (String, String, Bool, String?) = await MainActor.run {
-                let wantTor = AppSettings.standard.tokenTor
-                let proxy = wantTor ? Launch.supervisor.torSocket.map { ($0.hasPrefix("/") || $0.hasPrefix("socks") || $0.hasPrefix("unix://")) ? $0 : "socks5h://\($0)" } : nil
-                return (Launch.layout.support.path, AppSettings.standard.securityProfile.rawValue, wantTor, proxy)
-            }
+            let (dataDir, profile, viaTor, torProxy) = await ffiTorContext(useOrbioTor: false)
             do {
                 if suffix == "/models" {
                     struct Req: Encodable { let dataDir: String }
@@ -757,11 +754,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard let spec else { throw LocalServerDiscovery.DiscoveryError.unreachable("Unsupported compat route \(route.rawValue)") }
         struct CompatCfg: Sendable {
-            let primeTeamId: String?; let primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled: Bool
-            let openrouterAllowedHosts, engyAllowedRegions: [String]
+            let primeTeamId: String?; let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled: Bool
+            let openrouterAllowedHosts, engyAllowedRegions: [String]; let torSocket: String?
             var dict: [String: Any] { ["primeTeamId": primeTeamId ?? NSNull(), "primeShowGatewayModels": primeShowGatewayModels, "openrouterRequireZdr": openrouterRequireZdr, "openrouterAllowedHosts": openrouterAllowedHosts, "openrouterAttribution": openrouterAttribution, "engyRequireZdr": engyRequireZdr, "engyAllowedRegions": engyAllowedRegions, "engyRequestToploc": engyRequestToploc, "chutesE2eeEnabled": chutesE2eeEnabled] }
         }
-        let cfg = await MainActor.run { let s = AppSettings.standard; return CompatCfg(primeTeamId: s.primeTeamID.isEmpty ? nil : s.primeTeamID, primeShowGatewayModels: s.primeShowGatewayModels, openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution, engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC, chutesE2eeEnabled: s.chutesE2EEEnabled, openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions) }.dict
+        let compatState = await MainActor.run {
+            let s = AppSettings.standard
+            let team = s.primeTeamID.trimmingCharacters(in: .whitespacesAndNewlines)
+            return CompatCfg(primeTeamId: team.isEmpty ? nil : team, primeTor: s.primeTor, primeShowGatewayModels: s.primeShowGatewayModels, openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution, engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC, chutesE2eeEnabled: s.chutesE2EEEnabled, openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions, torSocket: Launch.supervisor.torSocket)
+        }
+        let cfg = compatState.dict
+        let config = URLSessionConfiguration.ephemeral
+        if route == .primeInference && compatState.primeTor {
+            guard let sock = compatState.torSocket, !sock.isEmpty else {
+                throw CloakDoor.Failure(503, "tor_required", "Prime Tor routing is enabled, but Tor is not running. Start Tor or disable Prime Tor routing.")
+            }
+            var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: sock))
+            proxy.allowFailover = false
+            proxy.applyCredential(username: UUID().uuidString, password: "cloak")
+            config.proxyConfigurations = [proxy]
+        }
         var prepParams = cfg; prepParams["route"] = spec.doorRoute; prepParams["suffix"] = suffix; prepParams["method"] = method
         if let body, let parsed = try? JSONSerialization.jsonObject(with: body) { prepParams["body"] = parsed }
         let prepRes: [String: Any]
@@ -777,7 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
         if let key = try? spec.kc.key(), !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         else if method == "POST" { throw LocalServerDiscovery.DiscoveryError.unreachable("Save a \(route.providerName) API key in Settings → Cloud first.") }
-        let session = URLSession(configuration: .ephemeral, delegate: NoRedirectDelegate(), delegateQueue: nil); defer { session.finishTasksAndInvalidate() }
+        let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil); defer { session.finishTasksAndInvalidate() }
         let (data, resp) = try await session.data(for: req); let code = (resp as? HTTPURLResponse)?.statusCode ?? 502
         var postParams = cfg; postParams["route"] = spec.doorRoute; postParams["status"] = code; postParams["isModels"] = (suffix == "/models"); postParams["bodyBase64"] = data.base64EncodedString()
         do {

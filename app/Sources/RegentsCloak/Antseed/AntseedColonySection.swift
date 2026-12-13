@@ -5,7 +5,8 @@ import SwiftUI
 struct AntseedColonySection: View {
     let mode: AntseedMode
     let chatModelID: String?
-    let openModels, openChat: () -> Void
+    let openModels: () -> Void
+    let openChat: (String?) -> Void
 
     @State private var refreshing = false
     @State private var probe: Task<Void, Never>?
@@ -61,9 +62,10 @@ struct AntseedColonySection: View {
             } else {
                 if worker.phase == .sharing, let chat, worker.session?.model == chat {
                     Button("Stop and Chat") {
+                        let activeModelID = worker.session?.model.id
                         chatHandoff = Task {
                             await worker.stop()
-                            if !Task.isCancelled, worker.phase == .stopped { openChat() }
+                            if !Task.isCancelled, worker.phase == .stopped { openChat(activeModelID) }
                         }
                     }.help("Stop Colony and return to this model in Cloak Chat.")
                 }
@@ -168,6 +170,7 @@ struct AntseedColonySection: View {
         return Section("Pool") {
             TextField("Address", text: $worker.plan.pool, prompt: Text("wss://pool.example.org"), axis: .vertical)
                 .autocorrectionDisabled().accessibilityIdentifier("colony.pool")
+            if !worker.plan.pool.isEmpty, let prob = worker.plan.poolProblem { note(prob, warning: true) }
             TextField("Service", text: $worker.plan.service, prompt: Text("Name from pool operator"), axis: .vertical)
                 .autocorrectionDisabled().accessibilityIdentifier("colony.service")
             Picker("Network", selection: $worker.plan.chain) {
@@ -177,7 +180,7 @@ struct AntseedColonySection: View {
             Stepper(value: $worker.plan.freePerHour, in: 0...Int.max) {
                 LabeledContent("Free requests", value: worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour) per hour")
             }.accessibilityIdentifier("colony.free")
-            note("The worker takes one request at a time. Free pools need a limit above zero. It resets on restart. Checks can still run.")
+            note(worker.plan.freePerHour == 0 ? "Free requests are off — free pools need a limit > 0 to accept work. The worker takes one request at a time and resets on restart." : "The worker takes one request at a time. Limit resets on restart. Checks can still run.", warning: worker.plan.freePerHour == 0)
             DisclosureGroup("Model revision") {
                 TextField("Pin", text: $worker.plan.pin, prompt: Text("owner/model@commit"), axis: .vertical).autocorrectionDisabled()
                 note("Only declare a revision you verified locally. Cloak cannot attest the model or device.")

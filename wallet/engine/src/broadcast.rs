@@ -410,9 +410,11 @@ pub fn build_signed_eip7702_tx(
         authorization_list: vec![signed_auth],
         input: Bytes::from(wrapped_input),
     };
-    let tx_sig = ephemeral
-        .sign_hash_sync(&tx.signature_hash())
-        .map_err(|_| Failure::internal("eip7702 tx sign"))?;
+    sign_and_encode_eip7702(tx, ephemeral, "eip7702 tx sign")
+}
+
+fn sign_and_encode_eip7702(tx: TxEip7702, signer: &PrivateKeySigner, err_place: &'static str) -> Result<(B256, Bytes), Failure> {
+    let tx_sig = signer.sign_hash_sync(&tx.signature_hash()).map_err(|_| Failure::internal(err_place))?;
     let signed = tx.into_signed(tx_sig);
     let tx_hash = *signed.hash();
     let mut raw = Vec::new();
@@ -519,14 +521,7 @@ pub fn build_signed_eip7702_revocation_tx(
         authorization_list: vec![signed_auth],
         input: Bytes::new(),
     };
-    let tx_sig = signer
-        .sign_hash_sync(&tx.signature_hash())
-        .map_err(|_| Failure::internal("eip7702 revoke tx sign"))?;
-    let signed = tx.into_signed(tx_sig);
-    let tx_hash = *signed.hash();
-    let mut raw = Vec::new();
-    signed.encode_2718(&mut raw);
-    Ok((tx_hash, Bytes::from(raw)))
+    sign_and_encode_eip7702(tx, signer, "eip7702 revoke tx sign")
 }
 
 /// Submits a signed EIP-7702 Type-4 sponsored transaction to the configured block-builder
@@ -578,28 +573,26 @@ pub async fn submit_eip7702_to_builder(
 /// Waits for a gasless transaction hash to be mined on `QuorumRpc` (enforcing multi-RPC
 /// quorum receipt agreement when >= 2 endpoints exist) and cross-verifies against an
 /// optional secondary RPC endpoint so a compromised builder/RPC cannot spoof receipts.
+async fn poll_tx_receipt<F, Fut>(mut fetch: F) -> Result<Option<B256>, Failure>
+where F: FnMut() -> Fut, Fut: std::future::Future<Output = Option<(bool, Option<B256>)>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let (status_ok, block_hash) = loop {
+        if let Some(found) = fetch().await { break found; }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Failure::new(Code::Network, "The transaction was sent, but its confirmation could not be read. Sync to see the result.", "gasless receipt timeout"));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    if !status_ok { return Err(Failure::new(Code::Reverted, "The transaction failed on the network.", "gasless receipt")); }
+    Ok(block_hash)
+}
+
 pub async fn confirm_dual_receipt(
     rpc: &QuorumRpc,
     secondary_rpc_url: Option<&str>,
     tx_hash: B256,
 ) -> Result<B256, Failure> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-    let (status_ok, primary_block_hash) = loop {
-        if let Ok(Some(receipt)) = rpc.transaction_receipt(tx_hash).await {
-            break (receipt.status(), receipt.block_hash);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Failure::new(
-                Code::Network,
-                "The transaction was sent, but its confirmation could not be read. Sync to see the result.",
-                "gasless receipt timeout",
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
-    if !status_ok {
-        return Err(Failure::new(Code::Reverted, "The transaction failed on the network.", "gasless receipt"));
-    }
+    let primary_block_hash = poll_tx_receipt(|| async { rpc.transaction_receipt(tx_hash).await.ok().flatten().map(|r| (r.status(), r.block_hash)) }).await?;
     if let Some(sec_url) = secondary_rpc_url.map(str::trim).filter(|s| !s.is_empty()) {
         verify_secondary_receipt(sec_url, tx_hash, primary_block_hash).await?;
     }
@@ -611,84 +604,20 @@ async fn verify_secondary_receipt(
     tx_hash: B256,
     expected_block_hash: Option<B256>,
 ) -> Result<(), Failure> {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_getTransactionReceipt",
-        "params": [format!("{tx_hash:#x}")],
-    });
+    let net_err = |msg: &str, place: &'static str| Failure::new(Code::Network, msg, place);
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionReceipt", "params": [format!("{tx_hash:#x}")] });
     let client = http::build_client("receipt-verify", Duration::from_secs(20))?;
-    let resp = client.post(secondary_rpc_url).json(&body).send().await.map_err(|_| {
-        Failure::new(
-            Code::Network,
-            "Secondary RPC could not be reached to cross-verify the transaction receipt.",
-            "dual_receipt unreachable",
-        )
-    })?;
-    if !resp.status().is_success() {
-        return Err(Failure::new(
-            Code::Network,
-            "Secondary RPC returned an HTTP error during receipt cross-verification.",
-            "dual_receipt http_status",
-        ));
-    }
-    let val = resp.json::<serde_json::Value>().await.map_err(|_| {
-        Failure::new(
-            Code::Network,
-            "Secondary RPC returned an unreadable receipt response.",
-            "dual_receipt decode",
-        )
-    })?;
-    if val.get("error").is_some_and(|e| !e.is_null()) {
-        return Err(Failure::new(
-            Code::Network,
-            "Secondary RPC returned an RPC error during receipt cross-verification.",
-            "dual_receipt rpc_error",
-        ));
-    }
-    let result = val.get("result").filter(|v| !v.is_null()).ok_or_else(|| {
-        Failure::new(
-            Code::Network,
-            "Secondary RPC did not return a receipt for the transaction.",
-            "dual_receipt missing_receipt",
-        )
-    })?;
-    let status_hex = result.get("status").and_then(|v| v.as_str()).ok_or_else(|| {
-        Failure::new(
-            Code::Network,
-            "Secondary RPC receipt is missing execution status.",
-            "dual_receipt missing_status",
-        )
-    })?;
-    if !status_hex.eq_ignore_ascii_case("0x1") {
-        return Err(Failure::new(
-            Code::Reverted,
-            "Secondary RPC reported that the transaction reverted.",
-            "dual_receipt status_mismatch",
-        ));
-    }
+    let resp = client.post(secondary_rpc_url).json(&body).send().await.map_err(|_| net_err("Secondary RPC could not be reached to cross-verify the transaction receipt.", "dual_receipt unreachable"))?;
+    if !resp.status().is_success() { return Err(net_err("Secondary RPC returned an HTTP error during receipt cross-verification.", "dual_receipt http_status")); }
+    let val = resp.json::<serde_json::Value>().await.map_err(|_| net_err("Secondary RPC returned an unreadable receipt response.", "dual_receipt decode"))?;
+    if val.get("error").is_some_and(|e| !e.is_null()) { return Err(net_err("Secondary RPC returned an RPC error during receipt cross-verification.", "dual_receipt rpc_error")); }
+    let result = val.get("result").filter(|v| !v.is_null()).ok_or_else(|| net_err("Secondary RPC did not return a receipt for the transaction.", "dual_receipt missing_receipt"))?;
+    let status_hex = result.get("status").and_then(|v| v.as_str()).ok_or_else(|| net_err("Secondary RPC receipt is missing execution status.", "dual_receipt missing_status"))?;
+    if !status_hex.eq_ignore_ascii_case("0x1") { return Err(Failure::new(Code::Reverted, "Secondary RPC reported that the transaction reverted.", "dual_receipt status_mismatch")); }
     if let Some(expected_bh) = expected_block_hash {
-        let sec_bh_str = result.get("blockHash").and_then(|v| v.as_str()).ok_or_else(|| {
-            Failure::new(
-                Code::Network,
-                "Secondary RPC receipt is missing blockHash.",
-                "dual_receipt missing_block_hash",
-            )
-        })?;
-        let sec_bh = sec_bh_str.parse::<B256>().map_err(|_| {
-            Failure::new(
-                Code::Network,
-                "Secondary RPC returned an invalid receipt block hash.",
-                "dual_receipt block_hash_parse",
-            )
-        })?;
-        if sec_bh != expected_bh {
-            return Err(Failure::new(
-                Code::Network,
-                "Primary and secondary RPC endpoints disagreed on the transaction receipt block hash.",
-                "dual_receipt block_hash_mismatch",
-            ));
-        }
+        let sec_bh_str = result.get("blockHash").and_then(|v| v.as_str()).ok_or_else(|| net_err("Secondary RPC receipt is missing blockHash.", "dual_receipt missing_block_hash"))?;
+        let sec_bh = sec_bh_str.parse::<B256>().map_err(|_| net_err("Secondary RPC returned an invalid receipt block hash.", "dual_receipt block_hash_parse"))?;
+        if sec_bh != expected_bh { return Err(net_err("Primary and secondary RPC endpoints disagreed on the transaction receipt block hash.", "dual_receipt block_hash_mismatch")); }
     }
     Ok(())
 }
@@ -696,24 +625,8 @@ async fn verify_secondary_receipt(
 /// Waits for a gasless transaction hash (submitted by a broadcaster or block builder)
 /// to be mined and asserts `receipt.status() == true`.
 pub async fn confirm_by_hash(provider: &DynProvider, tx_hash: B256) -> Result<B256, Failure> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-    loop {
-        if let Ok(Some(receipt)) = provider.get_transaction_receipt(tx_hash).await {
-            return if receipt.status() {
-                Ok(tx_hash)
-            } else {
-                Err(Failure::new(Code::Reverted, "The transaction failed on the network.", "gasless receipt"))
-            };
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Failure::new(
-                Code::Network,
-                "The transaction was sent, but its confirmation could not be read. Sync to see the result.",
-                "gasless receipt timeout",
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    poll_tx_receipt(|| async { provider.get_transaction_receipt(tx_hash).await.ok().flatten().map(|r| (r.status(), r.block_hash)) }).await?;
+    Ok(tx_hash)
 }
 
 #[cfg(test)]

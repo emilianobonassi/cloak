@@ -234,14 +234,14 @@ private struct ArkhaiPlanner: View {
             }
             if let brief = value.brief(rows) {
                 Text(verbatim: brief).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                note("Only matching terms enter the brief. Seller references stay here. Local Chat may append to an unsent draft. Nothing is sent or authorized.")
+                note("Only matching terms enter the brief. Seller references stay here. Opens a fresh isolated Local Chat draft without altering existing drafts. Nothing is sent or authorized.")
                 TMFlowLayout(spacing: 8) {
                     Button("Draft in Local Chat") {
                         if let current = checkedBrief(brief) { openChat(current) }
-                    }.buttonStyle(.cloakProminent).disabled(!chatAvailable)
+                    }.buttonStyle(.cloakProminent)
                     CopyButton("Copy brief") { checkedBrief(brief) }
+                    if !chatAvailable { Button("Open Chat") { AppDelegate.current?.showChat() }.controlSize(.small) }
                 }
-                if !chatAvailable { note("Local Chat is unavailable. Copy the brief to share it manually.") }
                 note("Paste any public quote lines back into Market for comparison.")
             } else {
                 note("Complete the request in Market before preparing a brief.")

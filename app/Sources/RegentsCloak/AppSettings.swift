@@ -50,7 +50,7 @@ final class AppSettings {
         case paneDensity, sidebarBehavior, hiddenSpheres
         case notifySecurityAlerts, notifyModelDownloads, notifyChatReplies, notifyWorkUpdates, notifySound
         case remoteHosts, remoteSSHAgent
-        case primeTeamID, primeShowGatewayModels, openrouterRequireZDR, openrouterAllowedHosts, openrouterAttribution
+        case primeTor, primeTeamID, primeShowGatewayModels, openrouterRequireZDR, openrouterAllowedHosts, openrouterAttribution
         case engyRequireZDR, engyAllowedRegions, engyRequestTOPLOC, chutesE2EEEnabled
     }
     nonisolated static let currentWalletTermsVersion = 1
@@ -167,6 +167,7 @@ final class AppSettings {
     nonisolated static func nearRequireSignature(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: Key.nearRequireSignature.rawValue) }
     var tokenTor: Bool { get { bool(\.tokenTor, .tokenTor, default: Self.defaultTokenTor) } set { write(\.tokenTor, .tokenTor, newValue) } }
     var orbioTor: Bool { get { bool(\.orbioTor, .orbioTor) } set { write(\.orbioTor, .orbioTor, newValue) } }
+    var primeTor: Bool { get { bool(\.primeTor, .primeTor) } set { write(\.primeTor, .primeTor, newValue) } }
     var primeTeamID: String { get { string(\.primeTeamID, .primeTeamID) } set { write(\.primeTeamID, .primeTeamID, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) } }
     var primeShowGatewayModels: Bool { get { bool(\.primeShowGatewayModels, .primeShowGatewayModels, default: true) } set { write(\.primeShowGatewayModels, .primeShowGatewayModels, newValue) } }
     var openrouterRequireZDR: Bool { get { bool(\.openrouterRequireZDR, .openrouterRequireZDR) } set { write(\.openrouterRequireZDR, .openrouterRequireZDR, newValue) } }
@@ -610,7 +611,7 @@ final class AppSettings {
             case .paneDensity: reset(key, \.paneDensity); case .sidebarBehavior: reset(key, \.sidebarBehavior); case .hiddenSpheres: reset(key, \.hiddenSpheres)
             case .notifySecurityAlerts: reset(key, \.notifySecurityAlerts); case .notifyModelDownloads: reset(key, \.notifyModelDownloads); case .notifyChatReplies: reset(key, \.notifyChatReplies); case .notifyWorkUpdates: reset(key, \.notifyWorkUpdates); case .notifySound: reset(key, \.notifySound)
             case .remoteHosts: reset(key, \.remoteHosts); case .remoteSSHAgent: reset(key, \.remoteSSHAgent)
-            case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)
+            case .primeTor: reset(key, \.primeTor); case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)
             case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution)
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
             case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break

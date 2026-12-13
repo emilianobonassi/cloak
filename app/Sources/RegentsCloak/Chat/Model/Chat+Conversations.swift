@@ -133,6 +133,20 @@ extension Chat {
         draft = Self.isBlank(draft) ? text : draft + "\n\n" + text
     }
 
+    /// Opens a fresh isolated Local Chat conversation prefilled with an editable unsent draft,
+    /// preserving any existing unsent draft without appending or overwriting it.
+    func composeIsolated(_ text: String) {
+        guard !Self.isBlank(text) else { return }
+        agentOn = false
+        if selection == nil && (!Self.isBlank(draft) || !localAttachments.isEmpty) { newConversation() }
+        let conv = Conversation()
+        conversations.insert(conv, at: 0)
+        selection = conv.id
+        kind = .llama
+        draft = text
+        localAttachments = []
+    }
+
     func requestDeleteSelected(conversationID: UUID? = nil, inPopout: Bool = false) {
         guard let id = conversationID ?? selection else { return }
         if unreadable.contains(id) { pendingDelete = PendingDelete(id: id, unreadable: true, inPopout: inPopout); return }

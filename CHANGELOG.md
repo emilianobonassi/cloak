@@ -16,6 +16,7 @@ This is a release candidate. The current [Mac download](https://github.com/regen
 - **Taskmarket.** Before creating a workspace, Cloak checks that the brief matches the task and active network and includes instructions. If the check fails, refresh the list or try the full link again.
 - **Taskmarket tools.** Copy Task JSON reports whether the clipboard changed. If the launch command was copied, run it in your chosen tool. A request to open an app does not confirm that work started.
 - **Taskmarket recovery.** Rollbacks and dismissed alerts keep their own result if refreshing the task list fails.
+- **40-integration hardening.** Cloud provider taxonomy gates now honor Chutes E2EE and required Tor status, OpenAI-compatible connection tests report live catalog counts, Work→Chat handoffs (POIDH, IMD, Arkhai, Taskmarket) use isolated drafts with inline Settings/Chat recovery, Private Funds fixes settlement/sweep/rounding/quote-expiry bugs across Privacy Pools v2, RAILGUN, Kohaku, Zcash, Chainlink, Ledger, Trezor, Circle Arc, Relay, CoW, and Across, and download/setup cards show full clickable source URLs and stay visible through completion.
 
 ## v0.11.0-beta.1 (Windows and Linux, pending publication) — 2026-12-12
 
@@ -54,11 +55,11 @@ This candidate is under review. The [Windows and Linux downloads](README.md#wind
 - **Connected Apps (Windows and Linux).** Windows separates WSL2 tools and explains manual setup. The filter resets when the last WSL2 entry disappears. Connection checks clear when Cloak Incognito stops or pauses. The remote bridge explains why it needs at least one capability.
 - **Secrets & SSH Broker (Windows and Linux).** An old tunnel can no longer overwrite the next attempt’s status. Cloak distinguishes SSH startup from a verified connection. Windows and Linux save edits in order, preserve entries on failed host scans and confirm copying only after the clipboard accepts the prompt.
 - **Cloak Incognito (Windows and Linux).** The app, command help, status output and connected-app errors use the gateway’s new name. The Hermes provider accepts `cloak`, `regents-cloak` and `cloak-incognito`.
+- **40-integration hardening (Windows and Linux).** Adds read-only Antscan Network offer browsing under Local Work, exposes Tor ENS `.eth` recipient resolution in Privacy Pools v2, separates Windows vs WSL tool launches in Taskmarket, routes Zcash backup links directly to the Zcash rail, fixes Private Funds settlement/sweep/rounding/mainnet-preview/quote-expiry guards, and adds NEAR/Phala/Orbio/OpenRouter/Chutes/Trace Commons/Secrets Broker preflight and recovery improvements.
 
 ### Known issues in this candidate
 
 - **Local Chat.** Cloak can misidentify photo support from the model name. Confirm support in the server before attaching photos. Start a new chat to leave earlier text and photos behind.
-- **Windows tools.** If the same tool is installed in Windows and WSL, Taskmarket can select the wrong installation. Check the path in the copied command before running it.
 - **Offline translation.** A long translation can end early without a warning. Check the ending and translate shorter passages if needed.
 
 ## v0.10.10 (Mac Stable and Beta) — 2026-12-12

@@ -168,13 +168,17 @@ struct AntseedMarketSection: View {
     }
 
     private func freshness(_ date: Date) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: "clock")
-            if date.timeIntervalSince1970 > 0 {
-                Text(mode.marketFailure == nil ? "Snapshot" : "Last available")
-                Text(date, format: .dateTime.month().day().hour().minute())
-            } else { Text("Time unknown") }
-        }.fixedSize()
+        TimelineView(.periodic(from: .now, by: 60)) { tick in
+            let stale = mode.marketFailure != nil || (date.timeIntervalSince1970 > 0 && tick.date.timeIntervalSince(date) >= 600)
+            HStack(spacing: 4) {
+                Image(systemName: "clock")
+                if date.timeIntervalSince1970 > 0 {
+                    Text(stale ? "Last known" : "Snapshot")
+                    Text(date, format: .dateTime.month().day().hour().minute())
+                    if stale { StatusPill("Stale", .attention) }
+                } else { Text("Time unknown") }
+            }.fixedSize()
+        }
     }
 
     private func metric(_ label: String, _ value: Int, _ icon: String, _ tint: Color) -> some View {

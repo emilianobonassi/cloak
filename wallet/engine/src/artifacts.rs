@@ -500,6 +500,14 @@ fn classify_poi_scope(body: &[u8]) -> &'static str {
     "poi-sync"
 }
 
+async fn append_chunked_bytes(stream: &mut TcpStream, raw: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<bool> {
+    let mut chunk = [0u8; 4096];
+    let n = read_with_timeout(stream, &mut chunk).await?;
+    if n == 0 { return Ok(false); }
+    raw.extend_from_slice(&chunk[..n]);
+    Ok(raw.len() <= max_bytes.saturating_add(64 * 1024))
+}
+
 async fn read_chunked_body(
     stream: &mut TcpStream,
     initial: &[u8],
@@ -510,39 +518,17 @@ async fn read_chunked_body(
     let mut cursor = 0usize;
     loop {
         while find_subslice_crlf(&raw[cursor..]).is_none() {
-            let mut chunk = [0u8; 4096];
-            let n = read_with_timeout(stream, &mut chunk).await?;
-            if n == 0 {
-                return Ok(None);
-            }
-            raw.extend_from_slice(&chunk[..n]);
-            if raw.len() > max_bytes.saturating_add(64 * 1024) {
-                return Ok(None);
-            }
+            if !append_chunked_bytes(stream, &mut raw, max_bytes).await? { return Ok(None); }
         }
         let rel_crlf = find_subslice_crlf(&raw[cursor..]).expect("crlf checked");
         let size_line = String::from_utf8_lossy(&raw[cursor..cursor + rel_crlf]);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            return Ok(None);
-        };
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else { return Ok(None); };
         cursor += rel_crlf + 2;
-        if chunk_len == 0 {
-            return Ok(Some(decoded));
-        }
-        if decoded.len().saturating_add(chunk_len) > max_bytes {
-            return Ok(None);
-        }
+        if chunk_len == 0 { return Ok(Some(decoded)); }
+        if decoded.len().saturating_add(chunk_len) > max_bytes { return Ok(None); }
         while raw.len() < cursor + chunk_len + 2 {
-            let mut chunk = [0u8; 4096];
-            let n = read_with_timeout(stream, &mut chunk).await?;
-            if n == 0 {
-                return Ok(None);
-            }
-            raw.extend_from_slice(&chunk[..n]);
-            if raw.len() > max_bytes.saturating_add(64 * 1024) {
-                return Ok(None);
-            }
+            if !append_chunked_bytes(stream, &mut raw, max_bytes).await? { return Ok(None); }
         }
         decoded.extend_from_slice(&raw[cursor..cursor + chunk_len]);
         cursor += chunk_len + 2;

@@ -374,39 +374,41 @@ private final class QuickBarState {
 }
 
 @MainActor
-private final class HotKey {
-    private static let hotKeySignature = OSType(0x434C_4B51)
-    private static let hotKeyID: UInt32 = 1
-    var pressed: () -> Void = {}; private var registered: EventHotKeyRef?
-    init() {
-        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+final class CarbonHotKey {
+    let signature: OSType; let keyID: UInt32
+    var pressed: () -> Void = {}; var released: () -> Void = {}
+    private var registered: EventHotKeyRef?
+    init(signature: OSType, keyID: UInt32, trackRelease: Bool = false, requireInstall: Bool = false) {
+        self.signature = signature; self.keyID = keyID
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))]
+        if trackRelease { specs.append(EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))) }
         let installed = InstallEventHandler(GetApplicationEventTarget(), { _, event, ctx in
             guard let event, let ctx else { return OSStatus(eventNotHandledErr) }
             var hk = EventHotKeyID()
-            let status = GetEventParameter(
-                event,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hk
-            )
-            guard status == noErr, hk.signature == HotKey.hotKeySignature, hk.id == HotKey.hotKeyID else {
-                return OSStatus(eventNotHandledErr)
+            let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
+            guard status == noErr else { return OSStatus(eventNotHandledErr) }
+            let kind = GetEventKind(event)
+            return MainActor.assumeIsolated {
+                let owner = Unmanaged<CarbonHotKey>.fromOpaque(ctx).takeUnretainedValue()
+                guard hk.signature == owner.signature, hk.id == owner.keyID else { return OSStatus(eventNotHandledErr) }
+                if kind == UInt32(kEventHotKeyPressed) { owner.pressed() } else if kind == UInt32(kEventHotKeyReleased) { owner.released() }
+                return noErr
             }
-            MainActor.assumeIsolated { Unmanaged<HotKey>.fromOpaque(ctx).takeUnretainedValue().pressed() }; return noErr
-        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), nil)
-        precondition(installed == noErr, "the quick prompt's key handler was not installed")
+        }, specs.count, &specs, Unmanaged.passUnretained(self).toOpaque(), nil)
+        if requireInstall { precondition(installed == noErr, "the quick prompt's key handler was not installed") }
     }
     var holds: Bool { registered != nil }
-    func register(_ shortcut: Shortcut) -> Bool {
+    func register(keyCode: UInt32, modifiers: UInt32) -> Bool {
         var made: EventHotKeyRef?
-        guard RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, EventHotKeyID(signature: Self.hotKeySignature, id: Self.hotKeyID), GetApplicationEventTarget(), 0, &made) == noErr else { return false }
+        guard RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: signature, id: keyID), GetApplicationEventTarget(), 0, &made) == noErr else { return false }
         clear(); registered = made; return true
     }
+    func register(_ shortcut: Shortcut) -> Bool { register(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) }
     func clear() { if let registered { UnregisterEventHotKey(registered) }; registered = nil }
 }
+
+private typealias HotKey = CarbonHotKey
+private extension CarbonHotKey { convenience init() { self.init(signature: OSType(0x434C_4B51), keyID: 1, requireInstall: true) } }
 
 private struct QuickBarView: View {
     @Bindable var state: QuickBarState; let voice: LocalVoice

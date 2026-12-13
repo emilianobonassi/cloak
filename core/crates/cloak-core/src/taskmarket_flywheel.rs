@@ -115,7 +115,7 @@ pub fn detect_lora_flywheel_candidates(
 ) -> Vec<LoraFlywheelCandidate> {
     let threshold = min_accepted.max(1);
     #[derive(Default)]
-    struct CatAgg { count: usize, rating_sum: u64, profit_sum: i64, models: BTreeMap<String, usize> }
+    struct CatAgg { count: usize, noted_count: usize, rating_sum: u64, profit_sum: i64, models: BTreeMap<String, usize> }
     let mut by_cat: BTreeMap<String, CatAgg> = BTreeMap::new();
     for entry in playbook {
         if !entry.accepted { continue; }
@@ -123,6 +123,7 @@ pub fn detect_lora_flywheel_candidates(
         if cat.is_empty() { continue; }
         let a = by_cat.entry(cat).or_default();
         a.count += 1;
+        if !entry.winning_notes.trim().is_empty() { a.noted_count += 1; }
         a.rating_sum += u64::from(entry.rating);
         a.profit_sum = a.profit_sum.saturating_add(entry.true_net_profit_micro_usd);
         *a.models.entry(entry.model_id.clone()).or_insert(0) += 1;
@@ -131,12 +132,14 @@ pub fn detect_lora_flywheel_candidates(
         let top_base_model = a.models.into_iter().max_by_key(|(_, n)| *n).map(|(m, _)| m).unwrap_or_else(|| "inkling-mini-ora-2.6bpw".into());
         let avg_rating = a.rating_sum as f64 / a.count.max(1) as f64;
         let avg_net_profit_micro_usd = a.profit_sum / a.count.max(1) as i64;
-        let ready_to_train = a.count >= threshold;
+        let ready_to_train = a.count >= threshold && a.noted_count > 0;
         let promoted_adapter = promoted.get(&category).cloned();
         let headline = if let Some(ref pa) = promoted_adapter {
             format!("Specialist LoRA `{}` active on `{}` ({:+.1}% holdout, {} accepted wins)", pa.adapter_id, pa.base_model_id, pa.quality_delta_pct, a.count)
         } else if ready_to_train {
-            format!("{} accepted `{}` wins — ready to build a $0 local specialist LoRA!", a.count, category)
+            format!("{} accepted `{}` wins ({} with notes) — ready to build a $0 local specialist LoRA!", a.count, category, a.noted_count)
+        } else if a.count >= threshold {
+            format!("{} accepted `{}` wins, but 0 have winning notes — add winning notes to build a LoRA dataset.", a.count, category)
         } else {
             format!("{}/{} accepted `{}` wins toward specialist LoRA threshold.", a.count, threshold, category)
         };

@@ -36,46 +36,28 @@ public struct EVMWalletKeychain: Sendable {
     }
 }
 
-public enum WalletKeychain {
-    static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.wallet", label: "Regents Cloak wallet")
+public enum OfflineWalletProvision: Sendable { case create, importHex(String), importData(Data) }
+public protocol EVMWalletKeychainNamespace { static var storage: EVMWalletKeychain { get } }
+public extension EVMWalletKeychainNamespace {
     static var service: String { storage.service }
-    @concurrent public static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
-    public static func key() throws(Keychain.Failure) -> Data { try storage.key() }
-    @concurrent public static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
+    @concurrent static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
+    static func key() throws(Keychain.Failure) -> Data { try storage.key() }
+    @concurrent static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
+    static func provision(_ kind: OfflineWalletProvision) async throws(RemoteStop) -> String {
+        let store = Self.storage
+        return switch kind {
+        case .create: try await Remote.createOffline { k, a in try await store.store(key: k, address: a) }
+        case .importHex(let h): try await Remote.importOffline(privateKeyHex: h) { k, a in try await store.store(key: k, address: a) }
+        case .importData(let d): try await Remote.importOffline(keyData: d) { k, a in try await store.store(key: k, address: a) }
+        }
+    }
 }
-public enum VeniceWalletKeychain {
-    static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.venice-wallet", label: "Regents Cloak Venice wallet")
-    static var service: String { storage.service }
-    @concurrent public static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
-    public static func key() throws(Keychain.Failure) -> Data { try storage.key() }
-    @concurrent public static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
-}
-public enum SurplusWalletKeychain {
-    static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.surplus-wallet", label: "Regents Cloak Surplus wallet")
-    static var service: String { storage.service }
-    @concurrent public static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
-    public static func key() throws(Keychain.Failure) -> Data { try storage.key() }
-    @concurrent public static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
-}
-public enum ArcWalletKeychain {
-    static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.arc-wallet", label: "Regents Cloak Arc wallet")
-    static var service: String { storage.service }
-    @concurrent public static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
-    public static func key() throws(Keychain.Failure) -> Data { try storage.key() }
-    @concurrent public static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
-}
-public enum TaskmarketWalletKeychain {
-    static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.taskmarket-wallet", label: "Regents Cloak Taskmarket wallet")
-    @concurrent public static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
-    public static func key() throws(Keychain.Failure) -> Data { try storage.key() }
-    @concurrent public static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
-}
-public enum OpenGradientWalletKeychain {
-    static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.opengradient-wallet", label: "Regents Cloak OpenGradient Base wallet")
-    @concurrent public static func address() async throws(Keychain.Failure) -> String? { try await storage.address() }
-    public static func key() throws(Keychain.Failure) -> Data { try storage.key() }
-    @concurrent public static func store(key: Data, address: String) async throws(Keychain.Failure) { try await storage.store(key: key, address: address) }
-}
+public enum WalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.wallet", label: "Regents Cloak wallet") }
+public enum VeniceWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.venice-wallet", label: "Regents Cloak Venice wallet") }
+public enum SurplusWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.surplus-wallet", label: "Regents Cloak Surplus wallet") }
+public enum ArcWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.arc-wallet", label: "Regents Cloak Arc wallet") }
+public enum TaskmarketWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.taskmarket-wallet", label: "Regents Cloak Taskmarket wallet") }
+public enum OpenGradientWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.opengradient-wallet", label: "Regents Cloak OpenGradient Base wallet") }
 
 public enum WalletPresence: Sendable, Equatable {
     case looking, unreadable, absent, creating, held(address: String)

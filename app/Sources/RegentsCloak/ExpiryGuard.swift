@@ -66,6 +66,10 @@ private enum ExpiryReminders {
         guard !reminders.isEmpty else { return }
         await askForDeposit()
         guard !Task.isCancelled else { return }
+        await deliverAll(reminders)
+    }
+
+    static func deliverAll(_ reminders: [ExpiryReminder]) async {
         for item in reminders {
             guard !Task.isCancelled else { return }
             await Notifier.shared.deliver(id: item.id, title: item.title, body: item.body, at: item.fireAt, category: .security)
@@ -141,10 +145,7 @@ enum VeniceKeyExpiryReminders {
             guard !reminders.isEmpty else { return }
             await Notifier.shared.refresh()
             guard !Task.isCancelled, Notifier.shared.permission == .allowed else { return }
-            for item in reminders {
-                guard !Task.isCancelled else { return }
-                await Notifier.shared.deliver(id: item.id, title: item.title, body: item.body, at: item.fireAt, category: .security)
-            }
+            await ExpiryReminders.deliverAll(reminders)
         }
     }
 }

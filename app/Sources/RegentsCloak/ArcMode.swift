@@ -152,42 +152,21 @@ final class ArcMode {
     }
 
     func findWallet() async {
-        guard presence != .creating else { return }
-        if case .held = presence { return }
+        guard presence != .creating, presence.address == nil else { return }
         presence = .looking
         do throws(Keychain.Failure) {
             let addr = try await ArcWalletKeychain.address(); guard presence == .looking else { return }
             presence = WalletPresence(.success(addr)); if canUseNetwork, presence.address != nil { await refresh() }
-        } catch {
-            logger.error("cannot read Arc wallet from keychain: \(error.description, privacy: .public)")
-            if presence == .looking { presence = .unreadable }
-        }
+        } catch { logger.error("cannot read Arc wallet from keychain: \(error.description, privacy: .public)"); if presence == .looking { presence = .unreadable } }
     }
-
-    func createWallet() async {
+    private func provisionWallet(_ kind: OfflineWalletProvision) async throws(RemoteStop) {
         guard presence.create() else { return }; stop = nil; lastNotice = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.createOffline { k, a in try await ArcWalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); if canUseNetwork { await refresh() }
-        } catch {
-            presence = .absent; stop = error
-            logger.error("Arc wallet create stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)")
-        }
+        do throws(RemoteStop) { presence = .held(address: try await ArcWalletKeychain.provision(kind)); if canUseNetwork { await refresh() } }
+        catch { presence = .absent; stop = error; logger.error("Arc wallet provision stopped: \(error.code.rawValue, privacy: .public) \(error.detail, privacy: .public)"); throw error }
     }
-    func importWallet(privateKeyHex: String) async throws(RemoteStop) {
-        guard presence.create() else { return }; stop = nil; lastNotice = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.importOffline(privateKeyHex: privateKeyHex) { k, a in try await ArcWalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); if canUseNetwork { await refresh() }
-        } catch { presence = .absent; stop = error; throw error }
-    }
-    func importWallet(keyData: Data) async throws(RemoteStop) {
-        guard presence.create() else { return }; stop = nil; lastNotice = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.importOffline(keyData: keyData) { k, a in try await ArcWalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); if canUseNetwork { await refresh() }
-        } catch { presence = .absent; stop = error; throw error }
-    }
+    func createWallet() async { try? await provisionWallet(.create) }
+    func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
+    func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
 
     func refresh() async {
         guard canUseNetwork, let address = presence.address else { return }

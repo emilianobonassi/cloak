@@ -59,67 +59,26 @@ pub struct PrivacyRailDescriptor {
     pub honest_scope_note: &'static str,
 }
 
+#[allow(clippy::too_many_arguments)]
+const fn rail_desc(
+    kind: PrivacyRailKind, display_name: &'static str, layer_scope: &'static str, proof_system: &'static str,
+    is_zero_knowledge: bool, post_quantum_account_auth: bool, post_quantum_proof: bool, railoxide_vector_parity: bool, honest_scope_note: &'static str,
+) -> PrivacyRailDescriptor {
+    PrivacyRailDescriptor {
+        kind, display_name, layer_scope, proof_system, is_zero_knowledge, post_quantum_account_auth, post_quantum_proof, railoxide_vector_parity,
+        requires_pinned_artifact_hashes: true, fail_closed_on_incomplete_recovery: true, production_hardened_eligible: false, honest_scope_note,
+    }
+}
+
 pub fn registered_privacy_rails() -> Vec<PrivacyRailDescriptor> {
     #[allow(unused_mut)]
     let mut rails = vec![
-        PrivacyRailDescriptor {
-            kind: PrivacyRailKind::RailgunKohakuV2,
-            display_name: "RAILGUN v2 (Kohaku Rust Engine)",
-            layer_scope: "layer2_asset_privacy",
-            proof_system: "groth16-bn254",
-            is_zero_knowledge: true,
-            post_quantum_account_auth: false,
-            post_quantum_proof: false,
-            railoxide_vector_parity: true,
-            requires_pinned_artifact_hashes: true,
-            fail_closed_on_incomplete_recovery: true,
-            production_hardened_eligible: false,
-            honest_scope_note: "Classical Groth16 BN254 ZK pool + local Merkle POI over Tor (subject to Dec 2026 EF BN254 advisory; beta-only, recovery always available).",
-        },
-        PrivacyRailDescriptor {
-            kind: PrivacyRailKind::PrivacyPoolsV2Sdk,
-            display_name: "Privacy Pools v2 (@0xbow/privacy-pools-v2-sdk@1.1.0)",
-            layer_scope: "layer2_asset_privacy",
-            proof_system: "groth16-bn254",
-            is_zero_knowledge: true,
-            post_quantum_account_auth: false,
-            post_quantum_proof: false,
-            railoxide_vector_parity: false,
-            requires_pinned_artifact_hashes: true,
-            fail_closed_on_incomplete_recovery: true,
-            production_hardened_eligible: false,
-            honest_scope_note: "Classical Groth16 BN254 ZK pool + bulk ASP screening + Seatbelt worker + 0o400 verified cache (subject to Dec 2026 EF BN254 advisory; beta-only, recovery always available).",
-        },
-        PrivacyRailDescriptor {
-            kind: PrivacyRailKind::LeanSphincsFramesAccount,
-            display_name: "Experimental LeanSPHINCS + EIP-8141/8250 Frames (Daisugi Devnet)",
-            layer_scope: "layer1_account_auth",
-            proof_system: "lean-sphincs-keccak256-v5",
-            is_zero_knowledge: false,
-            post_quantum_account_auth: true,
-            post_quantum_proof: false,
-            railoxide_vector_parity: false,
-            requires_pinned_artifact_hashes: true,
-            fail_closed_on_incomplete_recovery: true,
-            production_hardened_eligible: false,
-            honest_scope_note: "Experimental post-quantum account signing (disposable software-held devnet keys; no hardware PQ or PQ pool privacy claim).",
-        },
+        rail_desc(PrivacyRailKind::RailgunKohakuV2, "RAILGUN v2 (Kohaku Rust Engine)", "layer2_asset_privacy", "groth16-bn254", true, false, false, true, "Classical Groth16 BN254 ZK pool + local Merkle POI over Tor (subject to Dec 2026 EF BN254 advisory; beta-only, recovery always available)."),
+        rail_desc(PrivacyRailKind::PrivacyPoolsV2Sdk, "Privacy Pools v2 (@0xbow/privacy-pools-v2-sdk@1.1.0)", "layer2_asset_privacy", "groth16-bn254", true, false, false, false, "Classical Groth16 BN254 ZK pool + bulk ASP screening + Seatbelt worker + 0o400 verified cache (subject to Dec 2026 EF BN254 advisory; beta-only, recovery always available)."),
+        rail_desc(PrivacyRailKind::LeanSphincsFramesAccount, "Experimental LeanSPHINCS + EIP-8141/8250 Frames (Daisugi Devnet)", "layer1_account_auth", "lean-sphincs-keccak256-v5", false, true, false, false, "Experimental post-quantum account signing (disposable software-held devnet keys; no hardware PQ or PQ pool privacy claim)."),
     ];
     #[cfg(feature = "lean-pcs-experimental")]
-    rails.push(PrivacyRailDescriptor {
-        kind: PrivacyRailKind::LeanPcsPrototypeSynthetic,
-        display_name: "leanPCS PR #15 WHIR Prototype (Synthetic Non-ZK Only)",
-        layer_scope: "experimental_pcs_prototype",
-        proof_system: "leanpcs-gf192-nonzk-prototype",
-        is_zero_knowledge: false,
-        post_quantum_account_auth: false,
-        post_quantum_proof: true,
-        railoxide_vector_parity: false,
-        requires_pinned_artifact_hashes: true,
-        fail_closed_on_incomplete_recovery: true,
-        production_hardened_eligible: false,
-        honest_scope_note: "Non-ZK GF(2^192) prototype; real wallet notes are hard-blocked until ZK-WHIR v1.",
-    });
+    rails.push(rail_desc(PrivacyRailKind::LeanPcsPrototypeSynthetic, "leanPCS PR #15 WHIR Prototype (Synthetic Non-ZK Only)", "experimental_pcs_prototype", "leanpcs-gf192-nonzk-prototype", false, false, true, false, "Non-ZK GF(2^192) prototype; real wallet notes are hard-blocked until ZK-WHIR v1."));
     rails
 }
 

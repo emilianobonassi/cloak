@@ -19,6 +19,13 @@ enum KnowledgeSnapshotCoordinator {
         return saved
     }
 
+    private static func finishRestore(_ restored: LocalKnowledgeSnapshot, into settings: AppSettings) -> LocalKnowledgeSnapshot {
+        settings.projectProfiles = restored.projects
+        settings.activateProjectProfile(restored.activeProjectID.flatMap { id in restored.projects.contains { $0.id == id } ? id : nil })
+        NotificationCenter.default.post(name: notification, object: nil)
+        return restored
+    }
+
     @discardableResult
     static func restore(
         snapshotID: UUID, settings: AppSettings,
@@ -29,10 +36,7 @@ enum KnowledgeSnapshotCoordinator {
             id: snapshotID, currentProfile: profileStore.load(), currentMemory: memoryStore.load(syncHermes: false),
             currentProjects: settings.projectProfiles, currentActiveProjectID: settings.activeProjectProfileID,
             profileStore: profileStore, memoryStore: memoryStore, syncHermes: settings.localSyncHermesMemory)
-        settings.projectProfiles = restored.projects
-        settings.activateProjectProfile(restored.activeProjectID.flatMap { id in restored.projects.contains { $0.id == id } ? id : nil })
-        NotificationCenter.default.post(name: notification, object: nil)
-        return restored
+        return finishRestore(restored, into: settings)
     }
 
     @discardableResult
@@ -41,19 +45,14 @@ enum KnowledgeSnapshotCoordinator {
         profileStore: PortableAIProfileStore = .shared, memoryStore: LocalMemoryStore = LocalMemoryStore(),
         historyStore: LocalKnowledgeHistoryStore = .shared
     ) async throws -> LocalKnowledgeSnapshot {
-        let projects = settings.projectProfiles
-        let activeID = settings.activeProjectProfileID
-        let syncHermes = settings.localSyncHermesMemory
+        let projects = settings.projectProfiles, activeID = settings.activeProjectProfileID, syncHermes = settings.localSyncHermesMemory
         let restored = try await Task.detached(priority: .userInitiated) {
             try historyStore.restore(
                 id: snapshotID, currentProfile: profileStore.load(), currentMemory: memoryStore.load(syncHermes: false),
                 currentProjects: projects, currentActiveProjectID: activeID,
                 profileStore: profileStore, memoryStore: memoryStore, syncHermes: syncHermes)
         }.value
-        settings.projectProfiles = restored.projects
-        settings.activateProjectProfile(restored.activeProjectID.flatMap { id in restored.projects.contains { $0.id == id } ? id : nil })
-        NotificationCenter.default.post(name: notification, object: nil)
-        return restored
+        return finishRestore(restored, into: settings)
     }
 }
 

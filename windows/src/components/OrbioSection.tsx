@@ -66,6 +66,7 @@ export function OrbioSection({
   const [infraExpiryAccepted, setInfraExpiryAccepted] = useState(false);
   const [infraNonAbortableAccepted, setInfraNonAbortableAccepted] = useState(false);
   const [infraOutput, setInfraOutput] = useState<string | null>(null);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -170,7 +171,7 @@ export function OrbioSection({
                   <RefreshCw className={`h-3 w-3 shrink-0 ${busy ? "animate-spin" : ""}`} />Refresh
                 </button>
                 <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Disconnecting locally…", "disconnect_local").then(() => onAnnounce("Orbio disconnected on this device"))}>Disconnect Locally</button>
-                <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0 text-err" onClick={() => void runAction("Revoking upstream…", "revoke_upstream").then(() => onAnnounce("Orbio OAuth access revoked upstream"))}>Revoke Upstream</button>
+                <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0 text-err" onClick={() => setConfirmRevoke(true)}>Revoke Upstream…</button>
               </>
             ) : (
               <button type="button" disabled={Boolean(busy) || profile !== "privateCloud"} className="cloak-btn-primary shrink-0" onClick={() => void runAction("Opening Orbio sign-in…", "start_oauth")}>
@@ -197,6 +198,15 @@ export function OrbioSection({
         )}
         {onToggleOrbioTor && (
           <ToggleRow bordered title="Route Orbio through Tor" description="Off by default (Direct HTTPS). Turn on to route Orbio OAuth, Private Text, Gateway, and tools over Tor." disabled={profile !== "privateCloud"} checked={orbioTor} onChange={onToggleOrbioTor} />
+        )}
+        {confirmRevoke && (
+          <AlertBanner tone="warn" title="Revoke Orbio access upstream?">
+            <p className="text-[12px] text-sec">This calls Orbio&apos;s OAuth revocation endpoint (<code className="font-mono-cloak">POST /api/oauth/revoke</code>) and wipes local sealed tokens on this device.</p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button type="button" disabled={Boolean(busy)} className="cloak-btn-danger" onClick={() => { setConfirmRevoke(false); void runAction("Revoking upstream…", "revoke_upstream").then(() => onAnnounce("Orbio OAuth access revoked upstream")); }}>Revoke &amp; Disconnect</button>
+              <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary" onClick={() => setConfirmRevoke(false)}>Cancel</button>
+            </div>
+          </AlertBanner>
         )}
       </SubtlePanel>
 
@@ -233,7 +243,7 @@ export function OrbioSection({
             <div className="flex flex-wrap gap-1.5 min-w-0">
               <input value={model} onChange={(e) => setModel(e.target.value)} className="cloak-input min-w-0 flex-1 font-mono-cloak text-[12px]" placeholder="Model ID" />
               <button type="button" disabled={Boolean(busy)} className="cloak-btn-secondary shrink-0" onClick={() => void runAction<OrbioPrivateModelDto[]>("Fetching private models…", "list_private_models").then((m) => { if (m) setPrivateModels(m); })}>Models</button>
-              <button type="button" disabled={Boolean(busy) || !connected} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Verifying attestation…", "doctor", { provider, model }).then((r) => { if (r) onAnnounce(`Orbio doctor verified ${provider}`); })}>Doctor</button>
+              <button type="button" disabled={Boolean(busy) || !connected || !suite?.incognitoWorkerReady} title={!suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-secondary shrink-0" onClick={() => void runAction("Verifying attestation…", "doctor", { provider, model }).then((r) => { if (r) onAnnounce(`Orbio doctor verified ${provider}`); })}>Doctor</button>
             </div>
           </div>
           <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{providerMeta.note}</p>
@@ -242,6 +252,7 @@ export function OrbioSection({
               <p className="text-[11.5px] text-muted">No live private models returned for {provider}. Enter a model ID above or switch providers.</p>
             ) : (
               <select value={model} onChange={(e) => setModel(e.target.value)} className="cloak-input min-w-0 w-full text-[12px]">
+                {!providerPrivateModels.slice(0, 100).some((m) => m.id === model) && model && <option value={model}>{model} (custom)</option>}
                 {providerPrivateModels.slice(0, 100).map((m) => <option key={m.id} value={m.id}>{m.id}</option>)}
               </select>
             )
@@ -254,7 +265,7 @@ export function OrbioSection({
             <span className="text-[11px] text-muted">Single text prompt · no streaming · no tools · zero silent fallback</span>
             <div className="flex flex-wrap items-center gap-2">
               <input value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} className="cloak-input min-w-[5.5rem] w-24 text-[12px] tabular-nums" aria-label="Max tokens" placeholder="1024" />
-              <button type="button" disabled={!connected || !prompt.trim() || maxTokensInvalid || Boolean(busy)} className="cloak-btn-primary shrink-0" onClick={() => void runAction<OrbioPrivateTextResultDto>("Checking evidence → Encrypting → Enclave → Verifying…", "run_private_text", { provider, model, prompt, maxTokens: parsedMaxTokens }).then((r) => { if (r) setLastResult(r); })}>
+              <button type="button" disabled={!connected || !suite?.incognitoWorkerReady || !prompt.trim() || maxTokensInvalid || Boolean(busy)} title={!suite?.incognitoWorkerReady ? "Orbio zero-network runtime is missing." : undefined} className="cloak-btn-primary shrink-0" onClick={() => void runAction<OrbioPrivateTextResultDto>("Checking evidence → Encrypting → Enclave → Verifying…", "run_private_text", { provider, model, prompt, maxTokens: parsedMaxTokens }).then((r) => { if (r) setLastResult(r); })}>
                 Send Private Text
               </button>
             </div>
@@ -365,7 +376,7 @@ export function OrbioSection({
             <label className="flex items-start gap-1.5"><input type="checkbox" className="mt-0.5 shrink-0" checked={infraNonAbortableAccepted} onChange={(e) => setInfraNonAbortableAccepted(e.target.checked)} /><span>I accept local cancel does not stop remote resources.</span></label>
           </div>
           <div className="flex justify-end">
-            <button type="button" disabled={!connected || Boolean(busy)} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Execute Infra</button>
+            <button type="button" disabled={!connected || Boolean(busy) || ((selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted))} title={(selectedInfraMeta?.mutatesRemoteState ?? true) && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : undefined} className="cloak-btn-primary shrink-0" onClick={() => { try { const parsed = JSON.parse(infraArgs); void runAction<{ result: unknown; chargeNotice?: string | null }>(`Running ${infraName}…`, "call_infra", { toolName: infraName, arguments: parsed, expiryDeletionAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted }).then((r) => { if (r) setInfraOutput(JSON.stringify(r.result, null, 2) + (r.chargeNotice ? `\n\n[${r.chargeNotice}]` : "")); }); } catch { setError("Infra arguments must be valid JSON."); } }}>Execute Infra</button>
           </div>
           {infraOutput && <pre className="max-h-40 overflow-auto rounded border border-hairline bg-card p-2.5 text-[11px] font-mono-cloak whitespace-pre-wrap [overflow-wrap:anywhere]">{infraOutput}</pre>}
         </div>

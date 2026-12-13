@@ -164,15 +164,17 @@ struct OrbioPane: View {
 
     @ViewBuilder private var incognitoSections: some View {
         let filteredPrivate = orbio.privateModels.filter { $0.provider == selectedProvider }
+        let workerReady = orbio.status?.incognitoWorkerReady == true
         Section("Verified Private Text (Attested E2EE)") {
-            HStack { Text("Zero-network worker").font(.callout); Spacer(); StatusPill(orbio.status?.incognitoWorkerReady == true ? "Ready (sandbox-exec)" : "Runtime missing", orbio.status?.incognitoWorkerReady == true ? .ready : .attention) }
+            HStack { Text("Zero-network worker").font(.callout); Spacer(); StatusPill(workerReady ? "Ready (sandbox-exec)" : "Runtime missing", workerReady ? .ready : .attention) }
             Picker("Serving provider", selection: $selectedProvider) { ForEach(servingProviders, id: \.id) { Text($0.title).tag($0.id) } }
                 .onChange(of: selectedProvider) { _, next in if let match = servingProviders.first(where: { $0.id == next }) { selectedModel = match.defaultModel } }
             if let prov = servingProviders.first(where: { $0.id == selectedProvider }) { Text(prov.note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             let modelField = TextField("Model ID", text: $selectedModel, prompt: Text("Model ID")).labelsHidden().textFieldStyle(.roundedBorder)
             let modelActions = HStack(spacing: 6) {
                 Button("Fetch Models") { orbio.refreshPrivateModels() }.controlSize(.small).fixedSize()
-                Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(!orbio.isConnected)
+                Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady)
+                    .tip(workerReady ? "Verify remote enclave attestation via zero-network worker." : "Orbio zero-network runtime is missing.")
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { Text("Model ID").fixedSize(); modelField.frame(minWidth: 140); modelActions }
@@ -181,9 +183,16 @@ struct OrbioPane: View {
             if !orbio.privateModels.isEmpty {
                 if filteredPrivate.isEmpty { Text("No live models returned for \(selectedProvider). Enter a model ID above or switch providers.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 else {
-                    let capped = Array(filteredPrivate.prefix(100))
-                    let pickBinding = Binding(get: { capped.contains(where: { $0.id == selectedModel }) ? selectedModel : capped[0].id }, set: { selectedModel = $0 })
-                    Picker("Live models (\(filteredPrivate.count.formatted()))", selection: pickBinding) { ForEach(capped) { Text($0.id).tag($0.id) } }
+                    let capped: [OrbioPrivateModelDTO] = {
+                        var list = Array(filteredPrivate.prefix(100))
+                        if !list.contains(where: { $0.id == selectedModel }), let cur = filteredPrivate.first(where: { $0.id == selectedModel }) { list.insert(cur, at: 0) }
+                        return list
+                    }()
+                    let pickBinding = Binding(get: { capped.contains(where: { $0.id == selectedModel }) ? selectedModel : selectedModel }, set: { selectedModel = $0 })
+                    Picker("Live models (\(filteredPrivate.count.formatted()))", selection: pickBinding) {
+                        if !capped.contains(where: { $0.id == selectedModel }), !selectedModel.isEmpty { Text("\(selectedModel) (custom)").tag(selectedModel) }
+                        ForEach(capped) { Text($0.id).tag($0.id) }
+                    }
                 }
             }
             if let doc = orbio.doctorSummary { Text(doc).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
@@ -192,7 +201,8 @@ struct OrbioPane: View {
                 TextField("Max tokens", text: $maxTokensText, prompt: Text("Max tokens")).labelsHidden().frame(width: 76).textFieldStyle(.roundedBorder).monospacedDigit()
                 if orbio.activeOperationId != nil { Button("Cancel") { orbio.cancelActiveOperation() }.controlSize(.small).fixedSize() }
                 Button("Send Private Text") { orbio.runPrivateText(provider: selectedProvider, model: selectedModel, prompt: promptText, maxTokens: parsedMaxTokens) }
-                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || orbio.busyMessage != nil)
+                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || orbio.busyMessage != nil)
+                    .tip(workerReady ? "Send attested E2EE private text." : "Orbio zero-network runtime is missing.")
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
@@ -254,9 +264,15 @@ struct OrbioPane: View {
             Text("External tools receive plaintext inputs outside the confidential enclave. Publishing tools (`social.post`, `social.post.delete`) require the `social` scope plus explicit confirmation.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small) }
             if !orbio.tools.isEmpty {
-                let capped = Array(orbio.tools.prefix(200))
-                let toolBinding = Binding(get: { capped.contains(where: { $0.name == selectedToolName }) ? selectedToolName : capped[0].name }, set: { selectedToolName = $0 })
-                Picker("Available tools (\(orbio.tools.count.formatted()))", selection: toolBinding) { ForEach(capped) { Text($0.name).tag($0.name) } }
+                let capped: [OrbioToolSpecDTO] = {
+                    var list = Array(orbio.tools.prefix(200))
+                    if !list.contains(where: { $0.name == selectedToolName }), let cur = selectedTool { list.insert(cur, at: 0) }
+                    return list
+                }()
+                Picker("Available tools (\(orbio.tools.count.formatted()))", selection: $selectedToolName) {
+                    if !capped.contains(where: { $0.name == selectedToolName }), !selectedToolName.isEmpty { Text("\(selectedToolName) (custom)").tag(selectedToolName) }
+                    ForEach(capped) { Text($0.name).tag($0.name) }
+                }
                 if orbio.tools.count > 200 { Text("Showing first 200 of \(orbio.tools.count.formatted()) tools — enter exact name above.").font(.caption2).foregroundStyle(.secondary) }
                 if let desc = selectedTool?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
@@ -275,16 +291,23 @@ struct OrbioPane: View {
             Text("Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key in Cloak's operation journal before dispatch and are never auto-replayed on lost responses.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected) }
             if !orbio.infraTools.isEmpty {
-                let capped = Array(orbio.infraTools.prefix(200))
-                let infraBinding = Binding(get: { capped.contains(where: { $0.name == selectedInfraName }) ? selectedInfraName : capped[0].name }, set: { selectedInfraName = $0 })
-                Picker("Infra operations (\(orbio.infraTools.count.formatted()))", selection: infraBinding) { ForEach(capped) { Text("\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")").tag($0.name) } }
+                let capped: [OrbioInfraToolSpecDTO] = {
+                    var list = Array(orbio.infraTools.prefix(200))
+                    if !list.contains(where: { $0.name == selectedInfraName }), let cur = selectedInfra { list.insert(cur, at: 0) }
+                    return list
+                }()
+                Picker("Infra operations (\(orbio.infraTools.count.formatted()))", selection: $selectedInfraName) {
+                    if !capped.contains(where: { $0.name == selectedInfraName }), !selectedInfraName.isEmpty { Text("\(selectedInfraName) (custom)").tag(selectedInfraName) }
+                    ForEach(capped) { Text("\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")").tag($0.name) }
+                }
                 if orbio.infraTools.count > 200 { Text("Showing first 200 of \(orbio.infraTools.count.formatted()) operations — enter exact name above.").font(.caption2).foregroundStyle(.secondary) }
                 if let desc = selectedInfra?.description, !desc.isEmpty { Text(desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
+            let needsInfraAcks = selectedInfra?.mutatesRemoteState != false
             TextEditor(text: $infraArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             Toggle("I acknowledge funded workspaces may be deleted upon expiry.", isOn: $infraExpiryAccepted).font(.caption)
             Toggle("I acknowledge local cancel does not stop remote resources.", isOn: $infraNonAbortableAccepted).font(.caption)
-            HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || orbio.busyMessage != nil) }
+            HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || orbio.busyMessage != nil || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.") }
             if let out = orbio.lastInfraOutput { ScrollView { Text(out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
     }

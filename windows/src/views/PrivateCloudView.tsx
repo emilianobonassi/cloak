@@ -34,7 +34,7 @@ const COMPAT_SUMMARIES: Record<CompatTab, string> = {
   prime_inference: "Prime Hosted vs Prime Gateway models are kept strictly separate. Local spend caps are enforced on-device.",
   openrouter: "Hard provider allowlist (allow_fallbacks: false), plugins disabled by default, zero attribution headers by default, honest ZDR/Safety Retention disclosure.",
   engy: "Independent ZDR, region, and TOPLOC proof toggles. Fails closed on 503; TOPLOC proofs are tagged unverified.",
-  deepinfra: "Direct OpenAI-compatible serving host with no gateway intermediary.",
+  deepinfra: "Direct OpenAI-compatible serving host with no gateway intermediary. Direct-host ZDR excludes third-party models.",
   akashml: "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none.",
   chutes: "Standard HTTPS is strictly separated from Attested ML-KEM-768 E2EE (zero silent fallback to HTTPS).",
 };
@@ -139,7 +139,8 @@ export function PrivateCloudView({
   const [createSeed, setCreateSeed] = useState<{ kind: VaultWalletKind; label: string }>({ kind: "venice", label: "" }), [veniceTopUpSeen, setVeniceTopUpSeen] = useState(false);
   const [qrTarget, setQrTarget] = useState<{ title: string; address: string; assetHint: string } | null>(null), [revealKeyWallet, setRevealKeyWallet] = useState<VaultWalletDto | null>(null);
   const [boundlessNote, setBoundlessNote] = useState<{ text: string; error: boolean } | null>(null), [phase3Error, setPhase3Error] = useState<string | null>(null), [memory, setMemory] = useState<MemoryDto | null>(null);
-  const [nearModel, setNearModel] = useState(NEAR_DEFAULT_MODEL), [nearProof, setNearProof] = useState<NearAttestationResultDto | null>(null), [veniceCheck, setVeniceCheck] = useState<VeniceConnectionCheckDto | null>(null);
+  const [nearModel, setNearModel] = useState(NEAR_DEFAULT_MODEL), [nearModels, setNearModels] = useState<{ ids: string[]; loading: boolean; error: string | null }>({ ids: [], loading: false, error: null }), [nearProof, setNearProof] = useState<NearAttestationResultDto | null>(null), [veniceCheck, setVeniceCheck] = useState<VeniceConnectionCheckDto | null>(null);
+  const [orPkceUrl, setOrPkceUrl] = useState<string | null>(null);
   const [brokerSnap, setBrokerSnap] = useState<SecretsBrokerSnapshotDto | null>(null);
   const brokerSeq = useRef(0);
   const brokerAct = useAsyncAction(async (action: "status" | "start_tunnel" | "stop_tunnel") => {
@@ -149,7 +150,7 @@ export function PrivateCloudView({
   });
   const tunnel = brokerSnap?.tunnelState;
   const tunnelActive = tunnel?.state === "running" || tunnel?.state === "connecting" || tunnel?.state === "retrying";
-  const [phalaModels, setPhalaModels] = useState<{ ids: string[]; error: string | null }>({ ids: [], error: null }), [phalaCheck, setPhalaCheck] = useState<PhalaCheckResultDto | null>(null);
+  const [phalaModels, setPhalaModels] = useState<{ ids: string[]; loading: boolean; error: string | null }>({ ids: [], loading: false, error: null }), [phalaCheck, setPhalaCheck] = useState<PhalaCheckResultDto | null>(null);
   const [compatTest, setCompatTest] = useState<{ ok: boolean; text: string } | null>(null), [compatSaving, setCompatSaving] = useState(false), compatTestSeqRef = useRef(0);
   const fw = state.firewallSnapshot, profile = state.securityProfile, termsAccepted = state.walletTermsAccepted;
   const allowedTabs = allowedCloudTabsForProfile(profile), activeTab = resolveCloudTab(selectedTab, profile), daemonAct = useKeyedAsync();
@@ -180,16 +181,22 @@ export function PrivateCloudView({
   useEffect(() => { void cloakIpc.getProviderPrivacyTaxonomy().then((t) => { if (t?.providers) setTaxonomy(t); }).catch(() => {}); }, [phase3Status?.torState, fw.tokenTor, fw.nearTor, state.orbioTor, state.primeTor, state.surplusRequireZdr, state.veniceAllTiers, state.openrouterRequireZdr, state.engyRequireZdr, state.primeShowGatewayModels, state.chutesE2eeEnabled]);
   useEffect(() => { if (activeTab === "wallets") void brokerAct.run("status"); }, [activeTab, profile, brokerAct.run]);
   usePolling(activeTab === "wallets" && tunnelActive && !brokerAct.busy && !brokerAct.error, 10_000, () => brokerAct.run("status"));
-  useEffect(() => { setCompatNote(null); compatTestSeqRef.current += 1; setCompatTest(null); }, [activeTab]);
+  useEffect(() => { setCompatNote(null); setOrPkceUrl(null); compatTestSeqRef.current += 1; setCompatTest(null); }, [activeTab]);
 
   const readMem = useCallback(() => { void cloakIpc.readMemory().then(setMemory, (e) => setPhase3Error(String(e))); }, []);
   useEffect(() => { if (activeTab === "zkapi") readMem(); }, [activeTab, readMem]);
   usePolling(activeTab === "zkapi", 3000, readMem);
 
-  useEffect(() => {
-    if (activeTab !== "phala" || profile !== "privateCloud") return;
-    void cloakIpc.listProviderModels("phala").then((raw) => { const d = (raw as { data?: unknown } | null)?.data; setPhalaModels({ ids: Array.isArray(d) ? (d as Array<{ id?: unknown } | null>).flatMap((m) => typeof m?.id === "string" ? [m.id] : []) : [], error: null }); }, (err) => setPhalaModels({ ids: [], error: errText(err) }));
-  }, [activeTab, profile, fw.tokenTor, phase3Status?.torState]);
+  const loadRouteModels = useCallback((route: "phala" | "near") => {
+    const set = route === "phala" ? setPhalaModels : setNearModels;
+    set((p) => ({ ...p, loading: true, error: null }));
+    void cloakIpc.listProviderModels(route).then((raw) => {
+      const d = (raw as { data?: unknown } | null)?.data;
+      set({ ids: Array.isArray(d) ? (d as Array<{ id?: unknown } | null>).flatMap((m) => typeof m?.id === "string" ? [m.id] : []) : [], loading: false, error: null });
+    }, (err) => set((p) => ({ ...p, loading: false, error: errText(err) })));
+  }, []);
+  useEffect(() => { if (activeTab === "phala" && profile === "privateCloud" && !(fw.tokenTor && phase3Status?.torState !== "running")) loadRouteModels("phala"); }, [activeTab, profile, fw.tokenTor, phase3Status?.torState, loadRouteModels]);
+  useEffect(() => { if (activeTab === "near" && profile === "privateCloud" && !(fw.nearTor && phase3Status?.torState !== "running")) loadRouteModels("near"); }, [activeTab, profile, fw.nearTor, phase3Status?.torState, loadRouteModels]);
   const phalaCheckAct = useAsyncAction(async () => { const r = await cloakIpc.verifyPhala(); setPhalaCheck(r); onAnnounce(r.summary); });
   const savePhalaKey = async (val: string | null) => { const next = await cloakIpc.setProviderApiKey("phala", val); setCreds(next); onCredentialsUpdated(next); onAnnounce(val ? "Phala key saved" : "Phala key cleared"); };
   const nearVerifyAct = useAsyncAction(async () => { const p = await cloakIpc.verifyNearTee(nearModel); setNearProof(p); onAnnounce(p.summary); });
@@ -409,9 +416,17 @@ export function PrivateCloudView({
               <ProviderApiKeyForm id="near-api-key-input" label="NEAR AI API key" hasKey={Boolean(creds?.hasNearKey)} onSave={(k) => saveKey("near", k)} onClear={() => saveKey("near", null)} />
               {profile === "privateCloud" && fw.nearTor && <InlineTorBanner message="Tor for NEAR AI is enabled, but Tor is currently stopped." running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2">
-                <div className="flex flex-wrap items-center gap-2"><label htmlFor="near-attest-model" className="text-[12px] text-sec">Model</label><select id="near-attest-model" value={nearModel} onChange={(e) => setNearModel(e.target.value)} className="cloak-input py-1 text-[12px]">{NEAR_CATALOG.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
-                <div className="flex items-center gap-2"><button type="button" onClick={() => setModal("traces")} className="cloak-btn-secondary">Traces &amp; Usage…</button><button type="button" disabled={nearVerifyAct.busy || profile !== "privateCloud"} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void nearVerifyAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${nearVerifyAct.busy ? "animate-spin" : ""}`} />{nearVerifyAct.busy ? "Verifying…" : "Verify Now"}</button></div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="near-attest-model" className="text-[12px] text-sec">Model</label>
+                  <select id="near-attest-model" value={nearModel} onChange={(e) => setNearModel(e.target.value)} className="cloak-input py-1 text-[12px] max-w-[260px]">
+                    {[...new Set([nearModel, ...nearModels.ids, ...NEAR_CATALOG.map((m) => m.id)])].map((id) => <option key={id} value={id}>{NEAR_CATALOG.find((m) => m.id === id)?.name ?? id}</option>)}
+                  </select>
+                  <button type="button" disabled={nearModels.loading || profile !== "privateCloud" || (fw.nearTor && !torRunning)} onClick={() => loadRouteModels("near")} className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11.5px]"><RefreshCw aria-hidden="true" className={`h-3 w-3 ${nearModels.loading ? "animate-spin" : ""}`} />Refresh Models</button>
+                </div>
+                <div className="flex items-center gap-2"><button type="button" onClick={() => setModal("traces")} className="cloak-btn-secondary">Traces &amp; Usage…</button><button type="button" disabled={nearVerifyAct.busy || profile !== "privateCloud" || (fw.nearTor && !torRunning)} title={fw.nearTor && !torRunning ? "Start Tor or disable NEAR Tor routing first." : undefined} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void nearVerifyAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${nearVerifyAct.busy ? "animate-spin" : ""}`} />{nearVerifyAct.busy ? "Verifying…" : "Verify Now"}</button></div>
               </div>
+              <p className="text-[11.5px] text-muted">Confidential enclaves run on open-source <button type="button" onClick={() => setPendingExternalUrl("https://github.com/Dstack-TEE/dstack")} className="text-info hover:underline cursor-pointer">Dstack TEE</button> (Intel TDX + NVIDIA H100/H200 confidential compute).</p>
+              {nearModels.error && <p role="alert" className="text-[12px] text-warn [overflow-wrap:anywhere]">Couldn&apos;t refresh live NEAR models: {nearModels.error}</p>}
               {nearVerifyAct.error && <p role="alert" className="text-[12px] text-err">{nearVerifyAct.error}</p>}
               {nearProof && <div className={`rounded-[8px] p-3.5 space-y-2.5 text-[12px] ${nearProof.ok ? "cloak-tone-ok" : "cloak-tone-warn"}`}><div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold">{nearProof.summary}</span>{nearProof.hybridPqc && <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>{nearProof.tlsKeyExchange ?? "X25519MLKEM768"} · Quantum-resistant</StatusPill>}</div><MetricStrip cols="grid-cols-2 sm:grid-cols-4" items={[{ label: "Verified servers", value: formatInt(nearProof.modelServers) }, { label: "Verified GPUs", value: formatInt(nearProof.gpus) }, { label: "Model key", value: nearProof.modelKeyFingerprint ?? "Unavailable", mono: true }, { label: "Connection", value: [nearProof.tlsProtocol, nearProof.tlsKeyExchange].filter(Boolean).join(" · ") || "Verified", mono: true }]} /></div>}
             </ProviderCard>
@@ -429,11 +444,12 @@ export function PrivateCloudView({
                 <ProviderApiKeyForm id="phala-api-key-input" label="Phala API key" hasKey={hasKey} onSave={(k) => savePhalaKey(k)} onClear={() => savePhalaKey(null)} />
                 <p className="text-[12px] text-sec">Get a key at <button type="button" onClick={() => setPendingExternalUrl("https://cloud.phala.com")} className="text-info hover:underline cursor-pointer">cloud.phala.com</button>.</p>
                 {profile === "privateCloud" && fw.tokenTor && <InlineTorBanner message="Tor routing is enabled for Phala, but Tor is currently stopped." running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2 text-[12px]"><span className="text-sec">Tor</span><StatusPill tone={fw.tokenTor ? "green" : "neutral"}>{fw.tokenTor ? "On" : "Off"}</StatusPill></div>
+                <div className="border-t border-hairline pt-2">{tokenTorToggle}</div>
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2">
-                  <div className="flex flex-wrap items-center gap-2"><label htmlFor="phala-model" className="text-[12px] text-sec">Model</label><select id="phala-model" value={model} disabled={profile !== "privateCloud"} onChange={(e) => void cloakIpc.setChatModel("phala", e.target.value).then(onStateUpdated, (err) => onAnnounce(errText(err)))} className="cloak-input py-1 text-[12px] max-w-[260px]">{[...new Set([model, ...phalaModels.ids])].map((id) => <option key={id} value={id}>{id}</option>)}</select></div>
-                  <div className="flex flex-wrap items-center gap-2">{phalaCheck ? (phalaCheck.ok ? <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>Verified</StatusPill> : <StatusPill tone="red">Failed</StatusPill>) : <StatusPill tone="neutral">Not checked</StatusPill>}{proof && <span className="font-mono-cloak text-[11.5px] text-sec" title={proof.repoCommit}>{proof.repoCommit.slice(0, 7)}</span>}<button type="button" disabled={phalaCheckAct.busy || profile !== "privateCloud"} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void phalaCheckAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${phalaCheckAct.busy ? "animate-spin" : ""}`} />{phalaCheckAct.busy ? "Checking…" : "Check"}</button></div>
+                  <div className="flex flex-wrap items-center gap-2"><label htmlFor="phala-model" className="text-[12px] text-sec">Model</label><select id="phala-model" value={model} disabled={profile !== "privateCloud"} onChange={(e) => void cloakIpc.setChatModel("phala", e.target.value).then(onStateUpdated, (err) => onAnnounce(errText(err)))} className="cloak-input py-1 text-[12px] max-w-[260px]">{[...new Set([model, ...phalaModels.ids])].map((id) => <option key={id} value={id}>{id}</option>)}</select><button type="button" disabled={phalaModels.loading || profile !== "privateCloud" || (fw.tokenTor && !torRunning)} onClick={() => loadRouteModels("phala")} className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11.5px]"><RefreshCw aria-hidden="true" className={`h-3 w-3 ${phalaModels.loading ? "animate-spin" : ""}`} />Refresh Models</button></div>
+                  <div className="flex flex-wrap items-center gap-2">{phalaCheck ? (phalaCheck.ok ? <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>Verified</StatusPill> : <StatusPill tone="red">Failed</StatusPill>) : <StatusPill tone="neutral">Not checked</StatusPill>}{proof && <span className="font-mono-cloak text-[11.5px] text-sec" title={proof.repoCommit}>{proof.repoCommit.slice(0, 7)}</span>}<button type="button" disabled={phalaCheckAct.busy || profile !== "privateCloud" || (fw.tokenTor && !torRunning)} title={fw.tokenTor && !torRunning ? "Start Tor or disable Tor routing first." : undefined} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void phalaCheckAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${phalaCheckAct.busy ? "animate-spin" : ""}`} />{phalaCheckAct.busy ? "Checking…" : "Check"}</button></div>
                 </div>
+                {proof && <p className="font-mono-cloak text-[11px] text-sec [overflow-wrap:anywhere]">dstack KMS verified · compose {shortMiddle(proof.composeSha256, 10, 6)} · keyset {shortMiddle(proof.keysetDigest, 10, 6)}</p>}
                 {(phalaCheckAct.error || (phalaCheck && !phalaCheck.ok) || phalaModels.error) && <p role="alert" className="text-[12px] text-warn [overflow-wrap:anywhere]">{phalaCheckAct.error ?? (phalaCheck && !phalaCheck.ok ? phalaCheck.summary : phalaModels.error)}</p>}
                 <p className="text-[11.5px] text-muted">Phala's hardware check proves the gateway and its public code, not the model.</p>
               </ProviderCard>
@@ -521,20 +537,30 @@ export function PrivateCloudView({
                     {activeTab === "prime_inference" && <>
                       <ToggleRow title="Show Prime Gateway models" description="Shows third-party gateway models alongside Prime Hosted models (labeled separately)." checked={state.primeShowGatewayModels ?? true} onChange={(v) => void cloakIpc.updateSettings({ primeShowGatewayModels: v }).then(onStateUpdated)} />
                       <ToggleRow bordered title="Route Prime through Tor (experimental)" description="Off by default. Hides your IP via Sealed VM Tor." disabled={profile !== "privateCloud"} checked={state.primeTor ?? false} onChange={(v) => void cloakIpc.updateSettings({ primeTor: v }).then(onStateUpdated)} />
-                      <InlineSaveRow value={primeTeamDraft} onChange={setPrimeTeamDraft} placeholder="Optional X-Prime-Team-ID" btn="Save Team ID" onSave={() => void cloakIpc.updateSettings({ primeTeamId: primeTeamDraft.trim() || null }).then(onStateUpdated)} />
+                      <InlineSaveRow value={primeTeamDraft} onChange={setPrimeTeamDraft} placeholder="Optional X-Prime-Team-ID" btn="Save Team ID" onSave={() => { const t = primeTeamDraft.trim(); if (/\s/.test(t)) return setCompatNote("X-Prime-Team-ID cannot contain spaces."); setPrimeTeamDraft(t); void cloakIpc.updateSettings({ primeTeamId: t || null }).then((next) => { onStateUpdated(next); setCompatNote(t ? "Saved X-Prime-Team-ID." : "Cleared X-Prime-Team-ID."); }); }} />
                     </>}
                     {activeTab === "openrouter" && <>
-                      <ToggleRow title="Request ZDR endpoints" description="Sets provider.zdr = true. Verify Safety Retention is disabled in your OpenRouter account for strict ZDR." checked={state.openrouterRequireZdr ?? false} onChange={(v) => void cloakIpc.updateSettings({ openrouterRequireZdr: v }).then(onStateUpdated)} />
+                      <ToggleRow title="Request ZDR endpoints" description={<>Sets <code className="font-mono-cloak">provider.zdr = true</code>. Verify Safety Retention is disabled at <button type="button" onClick={() => setPendingExternalUrl("https://openrouter.ai/settings/privacy")} className="text-info hover:underline cursor-pointer">openrouter.ai/settings/privacy</button>.</>} checked={state.openrouterRequireZdr ?? false} onChange={(v) => void cloakIpc.updateSettings({ openrouterRequireZdr: v }).then(onStateUpdated)} />
+                      <ToggleRow bordered title="Send Cloak attribution headers" description="Off by default. Sends HTTP-Referer and X-Title identifying Cloak." checked={state.openrouterAttribution ?? false} onChange={(v) => void cloakIpc.updateSettings({ openrouterAttribution: v }).then(onStateUpdated)} />
                       <InlineSaveRow value={orHostsDraft} onChange={setOrHostsDraft} placeholder="Hard host allowlist (comma-separated, allow_fallbacks: false)" btn="Save Allowlist" onSave={() => void cloakIpc.updateSettings({ openrouterAllowedHosts: orHostsDraft.split(",").map((s) => s.trim()).filter(Boolean) }).then(onStateUpdated)} />
-                      <button type="button" className="cloak-btn-secondary" onClick={() => void cloakIpc.startOpenRouterPkce(45123).then((p) => setCompatNote(`OpenRouter PKCE ready: ${p.authUrl}`)).catch((e) => setCompatNote(errText(e)))}>Connect via OpenRouter PKCE…</button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button type="button" className="cloak-btn-secondary" onClick={() => void cloakIpc.startOpenRouterPkce(45123).then((p) => { setOrPkceUrl(p.authUrl); setCompatNote(null); }).catch((e) => setCompatNote(errText(e)))}>Connect via OpenRouter PKCE…</button>
+                        {orPkceUrl && <><button type="button" className="cloak-btn-primary" onClick={() => setPendingExternalUrl(orPkceUrl)}>Open OpenRouter Login…</button><CopyButton value={orPkceUrl} label="Copy URL" ariaLabel="Copy OpenRouter PKCE URL" onAnnounce={onAnnounce} /></>}
+                      </div>
                     </>}
-                    {activeTab === "engy" && <>
-                      <ToggleRow title="Require Certified ZDR (fail-closed 503)" description="Sends provider.zdr = true and refuses to relax constraints if no eligible ZDR worker is available." checked={state.engyRequireZdr ?? true} onChange={(v) => void cloakIpc.updateSettings({ engyRequireZdr: v }).then(onStateUpdated)} />
-                      <ToggleRow bordered title="Request TOPLOC proof (unverified)" description="Requests TOPLOC receipt metadata; verifying TOPLOC requires rerunning the model on suitable hardware." checked={state.engyRequestToploc ?? false} onChange={(v) => void cloakIpc.updateSettings({ engyRequestToploc: v }).then(onStateUpdated)} />
-                      <InlineSaveRow value={engyRegionsDraft} onChange={setEngyRegionsDraft} placeholder="Allowed regions (comma-separated, e.g. eu-west, us-east)" btn="Save Regions" onSave={() => void cloakIpc.updateSettings({ engyAllowedRegions: engyRegionsDraft.split(",").map((s) => s.trim()).filter(Boolean) }).then(onStateUpdated)} />
-                    </>}
+                    {activeTab === "engy" && (() => {
+                      const rawRegions = engyRegionsDraft.split(",").map((s) => s.trim()).filter(Boolean);
+                      const badRegions = rawRegions.filter((r) => !/^[a-z]{2}(-[a-z0-9]+)*$/i.test(r));
+                      return <>
+                        <ToggleRow title="Require Certified ZDR (fail-closed 503)" description="Sends provider.zdr = true and refuses to relax constraints if no eligible ZDR worker is available." checked={state.engyRequireZdr ?? true} onChange={(v) => void cloakIpc.updateSettings({ engyRequireZdr: v }).then(onStateUpdated)} />
+                        <ToggleRow bordered title="Request TOPLOC proof (unverified)" description="Requests TOPLOC receipt metadata; verifying TOPLOC requires rerunning the model on suitable hardware." checked={state.engyRequestToploc ?? false} onChange={(v) => void cloakIpc.updateSettings({ engyRequestToploc: v }).then(onStateUpdated)} />
+                        <InlineSaveRow value={engyRegionsDraft} onChange={setEngyRegionsDraft} placeholder="Allowed regions (comma-separated, e.g. eu-west, us-east)" btn="Save Regions" onSave={() => { if (badRegions.length) return setCompatNote(`Invalid region code(s): ${badRegions.join(", ")}. Use comma-separated codes like eu-west, us-east.`); setCompatNote(null); void cloakIpc.updateSettings({ engyAllowedRegions: rawRegions }).then(onStateUpdated); }} />
+                        {badRegions.length > 0 && <p role="alert" className="text-[11px] text-warn">Invalid region code(s): {badRegions.join(", ")}. Use comma-separated region codes like eu-west, us-east.</p>}
+                      </>;
+                    })()}
                     {activeTab === "chutes" && <ToggleRow title="Require Attested ML-KEM-768 E2EE (fail-closed)" description={state.platform === "windows" ? "Chutes Attested E2EE is unavailable on Windows. Standard HTTPS only." : "Live E2EE session negotiation is not yet wired; turning this on blocks Standard HTTPS fallback with HTTP 501."} disabled={state.platform === "windows"} checked={Boolean(state.chutesE2eeEnabled)} onChange={(chutesE2eeEnabled) => void cloakIpc.updateSettings({ chutesE2eeEnabled }).then(onStateUpdated)} />}
-                    {activeTab !== "prime_inference" && activeTab !== "openrouter" && activeTab !== "engy" && activeTab !== "chutes" && <p className="text-[12px] text-sec">Origin-pinned direct HTTPS transport (`redirect::Policy::none()`). Interrupted streams mark usage CostPending/unresolved.</p>}
+                    {activeTab === "akashml" && <p className="text-[12px] text-sec">Default chat model: <code className="font-mono-cloak">{state.chatModels.akashml ?? "Configured after catalog check"}</code>. Origin-pinned direct HTTPS (<code className="font-mono-cloak">redirect::Policy::none()</code>).</p>}
+                    {activeTab === "deepinfra" && <p className="text-[12px] text-sec">Direct-host ZDR excludes third-party models. Origin-pinned direct HTTPS (<code className="font-mono-cloak">redirect::Policy::none()</code>).</p>}
                   </div>
                 }>
                 {def && <PrivacyFactMatrix def={def} disclaimer={disclaimer} modes={modesFor(activeTab)} />}

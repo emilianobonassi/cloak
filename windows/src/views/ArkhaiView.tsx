@@ -212,7 +212,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
             : "Row " + selected.id + " under review · No agreement or payment"}</p>}
           {text ? <>
             <SubtlePanel className="select-text whitespace-pre-wrap"><p dir="ltr">{text}</p></SubtlePanel>
-            <p dir="auto" className="text-sec">Only matching terms enter the brief. Seller references stay here. Nothing is sent and no access is granted. Leaving Chat discards unsent edits. Copy them first.</p>
+            <p dir="auto" className="text-sec">Only matching terms enter the brief. Seller references stay here. Nothing is sent and no access is granted. Unsent drafts persist per conversation in Chat.</p>
             <div className="flex flex-wrap gap-2">
               <button className="cloak-btn-primary" disabled={!chatAvailable} onClick={() => handoff(true)}>Draft in Local Chat</button>
               <button className="cloak-btn-secondary" onClick={() => handoff(false)}>Copy brief</button>

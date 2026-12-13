@@ -499,50 +499,18 @@ impl FramesAccountAdapter {
             )
         })?;
 
-        let receipt = self
-            .rpc_call_value(&format!("{op_id}_rcpt"), "eth_getTransactionReceipt", json!([tx_hash]))
-            .await?;
-        if receipt.is_null() {
-            return Ok(ReconciledFramesReceipt {
-                op_id: op_id.to_owned(),
-                tx_hash,
-                journal_status: entry.status,
-                outcome: None,
-                frame_statuses: Vec::new(),
-            });
-        }
+        let pending_receipt = |tx_hash: String| ReconciledFramesReceipt { op_id: op_id.to_owned(), tx_hash, journal_status: entry.status, outcome: None, frame_statuses: Vec::new() };
+        let receipt = self.rpc_call_value(&format!("{op_id}_rcpt"), "eth_getTransactionReceipt", json!([tx_hash])).await?;
+        if receipt.is_null() { return Ok(pending_receipt(tx_hash)); }
         let frame_statuses = parse_frame_receipt_statuses(&receipt)?;
         if let Some(sec_url) = secondary_rpc_url.map(str::trim).filter(|s| !s.is_empty()) {
-            let sec_receipt = self
-                .rpc_call_value_at(
-                    sec_url,
-                    &format!("{op_id}_rcpt2"),
-                    "eth_getTransactionReceipt",
-                    json!([tx_hash]),
-                )
-                .await?;
-            if sec_receipt.is_null() {
-                // Strict 2-of-2 dual-RPC quorum: do NOT collapse to 1-of-1 when secondary
-                // has not indexed the receipt yet; return pending/inconclusive.
-                return Ok(ReconciledFramesReceipt {
-                    op_id: op_id.to_owned(),
-                    tx_hash,
-                    journal_status: entry.status,
-                    outcome: None,
-                    frame_statuses: Vec::new(),
-                });
-            }
+            let sec_receipt = self.rpc_call_value_at(sec_url, &format!("{op_id}_rcpt2"), "eth_getTransactionReceipt", json!([tx_hash])).await?;
+            if sec_receipt.is_null() { return Ok(pending_receipt(tx_hash)); }
             let sec_statuses = parse_frame_receipt_statuses(&sec_receipt)?;
             let primary_bh = receipt.get("blockHash").and_then(Value::as_str);
             let sec_bh = sec_receipt.get("blockHash").and_then(Value::as_str);
-            if sec_statuses != frame_statuses
-                || (primary_bh.is_some() || sec_bh.is_some()) && primary_bh != sec_bh
-            {
-                return Err(Failure::new(
-                    Code::Network,
-                    "Primary and secondary RPC endpoints disagreed on the EIP-8141 frame receipt.",
-                    "frames dual_receipt_mismatch",
-                ));
+            if sec_statuses != frame_statuses || (primary_bh.is_some() || sec_bh.is_some()) && primary_bh != sec_bh {
+                return Err(Failure::new(Code::Network, "Primary and secondary RPC endpoints disagreed on the EIP-8141 frame receipt.", "frames dual_receipt_mismatch"));
             }
         }
         let outcome = interpret_frame_receipts(&frame_statuses)?;
@@ -556,158 +524,77 @@ impl FramesAccountAdapter {
         })
     }
 
+    fn prepare_daisugi_fee_and_reserve(
+        &mut self, plan: &PreparedFramesPlan, auth: &OwnerFramesAuthorization, nonce_keys: &[[u8; 32]],
+        computed_total_fee: u128, check_est_ceiling: bool, label: &str,
+    ) -> Result<(String, u128), Failure> {
+        let recomputed_intent = self.validate_authorized_plan(plan, auth, true)?;
+        verify_plan_nonce_keys(plan, nonce_keys)?;
+        let approved_ceiling = if plan.max_fee_ceiling_wei > 0 { plan.max_fee_ceiling_wei } else { plan.estimated_fee_ceiling_wei };
+        if computed_total_fee > approved_ceiling || (check_est_ceiling && plan.estimated_fee_ceiling_wei > approved_ceiling) {
+            return Err(Failure::rejected(format!("Computed {label} total fee exceeds owner-approved maximum fee ceiling."), "frames fee_exceeds_ceiling"));
+        }
+        self.reserve_plan_nonce(plan, auth)?;
+        Ok((recomputed_intent, approved_ceiling))
+    }
+
     /// Live-verified Daisugi `devnet-0` (`Nethermind af50ed19`) native EVM-verified
     /// EIP-8141/8250 Type `0x06` `LeanSPHINCS` (`7,740`-byte Keccak-256) submitter.
     pub async fn submit_daisugi_native_frame_tx(
-        &mut self,
-        plan: &PreparedFramesPlan,
-        auth: &OwnerFramesAuthorization,
-        nonce_keys: Vec<[u8; 32]>,
+        &mut self, plan: &PreparedFramesPlan, auth: &OwnerFramesAuthorization, nonce_keys: Vec<[u8; 32]>,
     ) -> Result<SubmittedFramesTx, Failure> {
-        let recomputed_intent = self.validate_authorized_plan(plan, auth, true)?;
-        verify_plan_nonce_keys(plan, &nonce_keys)?;
         let sender_arr: [u8; 20] = *self.signer.routing_address().as_ref();
-        let (daisugi_frames, total_exec_gas) =
-            map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, true);
-
-        let approved_ceiling = if plan.max_fee_ceiling_wei > 0 {
-            plan.max_fee_ceiling_wei
-        } else {
-            plan.estimated_fee_ceiling_wei
-        };
+        let (daisugi_frames, total_exec_gas) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, true);
         let prio_fee = plan.max_priority_fee_per_gas_wei.max(1_000_000_000);
         let effective_per_gas = plan.max_fee_per_gas_wei.max(prio_fee.saturating_mul(2));
-        let computed_total_fee =
-            u128::from(total_exec_gas.saturating_add(100_000)).saturating_mul(effective_per_gas);
-        if computed_total_fee > approved_ceiling {
-            return Err(Failure::rejected(
-                "Computed Daisugi native frame total fee exceeds owner-approved maximum fee ceiling.",
-                "frames fee_exceeds_ceiling",
-            ));
-        }
-        let total_max_fee_wei = computed_total_fee
-            .max(50_000_000_000_000_000u128.min(approved_ceiling))
-            .min(approved_ceiling);
-
-        self.reserve_plan_nonce(plan, auth)?;
-
+        let computed_total_fee = u128::from(total_exec_gas.saturating_add(100_000)).saturating_mul(effective_per_gas);
+        let (recomputed_intent, approved_ceiling) = self.prepare_daisugi_fee_and_reserve(plan, auth, &nonce_keys, computed_total_fee, false, "Daisugi native frame")?;
+        let total_max_fee_wei = computed_total_fee.max(50_000_000_000_000_000u128.min(approved_ceiling)).min(approved_ceiling);
         let mut daisugi_tx = DaisugiFrameTx {
-            chain_id: plan.chain_id,
-            nonce_keys: Some(nonce_keys),
-            nonce: plan.nonce,
-            sender: sender_arr,
-            frames: daisugi_frames,
-            signatures: vec![DaisugiFrameSignature {
-                scheme: 0,
-                signer: None,
-                msg: Vec::new(),
-                signature: vec![0u8; LEAN_SPHINCS_SIGNATURE_LEN],
-            }],
-            max_fee_per_gas: total_max_fee_wei,
-            max_priority_fee_per_gas: prio_fee,
-            blob_versioned_hashes: Vec::new(),
+            chain_id: plan.chain_id, nonce_keys: Some(nonce_keys), nonce: plan.nonce, sender: sender_arr, frames: daisugi_frames,
+            signatures: vec![DaisugiFrameSignature { scheme: 0, signer: None, msg: Vec::new(), signature: vec![0u8; LEAN_SPHINCS_SIGNATURE_LEN] }],
+            max_fee_per_gas: total_max_fee_wei, max_priority_fee_per_gas: prio_fee, blob_versioned_hashes: Vec::new(),
         };
         let sig_hash = daisugi_tx.compute_sig_hash();
         let tagged = self.sign_and_verify_or_abort(&plan.op_id, &sig_hash)?;
         daisugi_tx.signatures[0].signature = tagged.signature_bytes.clone();
-        if daisugi_tx.compute_sig_hash() != sig_hash {
-            let _ = self.journal.abort_rejected(&plan.op_id);
-            return Err(Failure::internal("frames sig_hash_invariant"));
-        }
-
+        if daisugi_tx.compute_sig_hash() != sig_hash { let _ = self.journal.abort_rejected(&plan.op_id); return Err(Failure::internal("frames sig_hash_invariant")); }
         let raw_bytes = daisugi_tx.encode_eip2718(false);
         let raw_envelope_hash = format!("{:#x}", keccak256(&raw_bytes));
-        self.broadcast_and_record(
-            plan,
-            &recomputed_intent,
-            "submit",
-            "eth_sendRawTransaction",
-            format!("0x{}", hex::encode(&raw_bytes)),
-            format!("0x{}", hex::encode(daisugi_tx.tx_hash())),
-            Some(&raw_envelope_hash),
-            format!("0x{}", hex::encode(sig_hash)),
-            tagged.signature_bytes.len(),
-        )
-        .await
+        self.broadcast_and_record(plan, &recomputed_intent, "submit", "eth_sendRawTransaction", format!("0x{}", hex::encode(&raw_bytes)), format!("0x{}", hex::encode(daisugi_tx.tx_hash())), Some(&raw_envelope_hash), format!("0x{}", hex::encode(sig_hash)), tagged.signature_bytes.len()).await
     }
 
     /// Unified Daisugi `devnet-0` (`Nethermind af50ed19`) EIP-8141 + EIP-8250 `nonce_keys` +
     /// EIP-8288 `MempoolWrapper` builder & brokered submitter (`eth_sendProofWrapper`).
     pub async fn submit_daisugi_proof_wrapper(
-        &mut self,
-        plan: &PreparedFramesPlan,
-        auth: &OwnerFramesAuthorization,
-        nonce_keys: Vec<[u8; 32]>,
+        &mut self, plan: &PreparedFramesPlan, auth: &OwnerFramesAuthorization, nonce_keys: Vec<[u8; 32]>,
     ) -> Result<SubmittedFramesTx, Failure> {
-        let recomputed_intent = self.validate_authorized_plan(plan, auth, true)?;
-        verify_plan_nonce_keys(plan, &nonce_keys)?;
-        let approved_ceiling = if plan.max_fee_ceiling_wei > 0 {
-            plan.max_fee_ceiling_wei
-        } else {
-            plan.estimated_fee_ceiling_wei
-        };
-        let total_gas: u128 = plan
-            .unsigned_tx
-            .frames
-            .iter()
-            .map(|f| u128::from(f.limits.execution).saturating_add(u128::from(f.limits.state)))
-            .sum();
+        let total_gas: u128 = plan.unsigned_tx.frames.iter().map(|f| u128::from(f.limits.execution).saturating_add(u128::from(f.limits.state))).sum();
         let computed_total_fee = total_gas.saturating_mul(plan.max_fee_per_gas_wei);
-        if computed_total_fee > approved_ceiling || plan.estimated_fee_ceiling_wei > approved_ceiling {
-            return Err(Failure::rejected(
-                "Computed Daisugi proof wrapper total fee exceeds owner-approved maximum fee ceiling.",
-                "frames fee_exceeds_ceiling",
-            ));
-        }
-        self.reserve_plan_nonce(plan, auth)?;
-
+        let (recomputed_intent, _) = self.prepare_daisugi_fee_and_reserve(plan, auth, &nonce_keys, computed_total_fee, true, "Daisugi proof wrapper")?;
         let sender_arr: [u8; 20] = *self.signer.routing_address().as_ref();
         let pk_bytes = self.signer.public_key().0;
-        let (exec_frames, _) =
-            map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, false);
-
-        let frame_dep_triple = DependencyTriple {
-            scheme: 0x10,
-            data_hash: [0u8; 32],
-            verification_key_hash: pk_bytes,
-        };
+        let (exec_frames, _) = map_plan_frames_to_daisugi(&plan.unsigned_tx.frames, sender_arr, false);
+        let frame_dep_triple = DependencyTriple { scheme: 0x10, data_hash: [0u8; 32], verification_key_hash: pk_bytes };
         let mut all_frames = Vec::with_capacity(exec_frames.len() + 1);
         all_frames.push(DaisugiFrame::dep_verify(std::slice::from_ref(&frame_dep_triple)));
         all_frames.extend(exec_frames);
-
         let daisugi_tx = DaisugiFrameTx {
-            chain_id: plan.chain_id,
-            nonce_keys: Some(nonce_keys),
-            nonce: plan.nonce,
-            sender: sender_arr,
-            frames: all_frames,
-            signatures: Vec::new(),
-            max_fee_per_gas: plan.max_fee_per_gas_wei,
-            max_priority_fee_per_gas: plan.max_priority_fee_per_gas_wei,
-            blob_versioned_hashes: Vec::new(),
+            chain_id: plan.chain_id, nonce_keys: Some(nonce_keys), nonce: plan.nonce, sender: sender_arr, frames: all_frames,
+            signatures: Vec::new(), max_fee_per_gas: plan.max_fee_per_gas_wei, max_priority_fee_per_gas: plan.max_priority_fee_per_gas_wei, blob_versioned_hashes: Vec::new(),
         };
         let daisugi_sig_hash = daisugi_tx.compute_sig_hash();
         let tagged = self.sign_and_verify_or_abort(&plan.op_id, &daisugi_sig_hash)?;
-
         let mut direct_witness = Vec::with_capacity(32 + tagged.signature_bytes.len());
         direct_witness.extend_from_slice(&pk_bytes);
         direct_witness.extend_from_slice(&tagged.signature_bytes);
         let inner_tx_hash = format!("0x{}", hex::encode(daisugi_tx.tx_hash()));
         let wrapper = DaisugiMempoolWrapper {
             transactions: vec![daisugi_tx],
-            deps: vec![DependencyTriple {
-                scheme: 0x10,
-                data_hash: daisugi_sig_hash,
-                verification_key_hash: pk_bytes,
-            }],
+            deps: vec![DependencyTriple { scheme: 0x10, data_hash: daisugi_sig_hash, verification_key_hash: pk_bytes }],
             content: DaisugiWrapperContent::DirectWitnesses(vec![direct_witness]),
         };
-        let wrapper_rlp = self.abort_on_err(
-            &plan.op_id,
-            wrapper
-                .encode_rlp()
-                .map_err(|_| Failure::internal("daisugi mempool wrapper encode")),
-        )?;
+        let wrapper_rlp = self.abort_on_err(&plan.op_id, wrapper.encode_rlp().map_err(|_| Failure::internal("daisugi mempool wrapper encode")))?;
 
         self.broadcast_and_record(
             plan,

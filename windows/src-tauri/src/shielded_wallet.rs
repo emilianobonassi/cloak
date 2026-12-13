@@ -107,16 +107,8 @@ pub fn resolve_zcash_network_policy(profile: CoreSecurityProfile, zcash_allow_di
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSidecar { pub path: PathBuf, pub sha256_hex: String }
 
-pub fn locate_wallet_sidecar() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("CLOAK_WALLET_BIN") { let p = PathBuf::from(custom.trim()); if p.is_file() { return Some(p); } }
-    let triple = if cfg!(all(target_os = "windows", target_arch = "x86_64")) { "x86_64-pc-windows-msvc" }
-        else if cfg!(all(target_os = "windows", target_arch = "aarch64")) { "aarch64-pc-windows-msvc" }
-        else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "aarch64-apple-darwin" }
-        else if cfg!(all(target_os = "macos", target_arch = "x86_64")) { "x86_64-apple-darwin" }
-        else if cfg!(all(target_os = "linux", target_arch = "aarch64")) { "aarch64-unknown-linux-gnu" }
-        else { "x86_64-unknown-linux-gnu" };
-    let bin = if cfg!(windows) { "cloak-wallet.exe" } else { "cloak-wallet" };
-    let names = [if cfg!(windows) { format!("cloak-wallet-{triple}.exe") } else { format!("cloak-wallet-{triple}") }, bin.into()];
+pub(crate) fn locate_bundled_sidecar(env_var: &str, names: &[String], dev_bin: &str) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var(env_var) { let p = PathBuf::from(custom.trim()); if p.is_file() { return Some(p); } }
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() && let Some(d) = exe.parent() {
         dirs.extend([d.to_path_buf(), d.join("binaries"), d.join("..").join("Resources").join("binaries")]);
@@ -128,12 +120,23 @@ pub fn locate_wallet_sidecar() -> Option<PathBuf> {
     if let Some(found) = dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file()) { return Some(found); }
     for mut dir in [std::env::current_dir().ok(), std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))].into_iter().flatten() {
         for _ in 0..6 {
-            let s = dir.join("windows/src-tauri/target/cloud-binaries").join(bin);
+            let s = dir.join("windows/src-tauri/target/cloud-binaries").join(dev_bin);
             if s.is_file() { return Some(s); }
             if !dir.pop() { break; }
         }
     }
     None
+}
+pub fn locate_wallet_sidecar() -> Option<PathBuf> {
+    let triple = if cfg!(all(target_os = "windows", target_arch = "x86_64")) { "x86_64-pc-windows-msvc" }
+        else if cfg!(all(target_os = "windows", target_arch = "aarch64")) { "aarch64-pc-windows-msvc" }
+        else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "aarch64-apple-darwin" }
+        else if cfg!(all(target_os = "macos", target_arch = "x86_64")) { "x86_64-apple-darwin" }
+        else if cfg!(all(target_os = "linux", target_arch = "aarch64")) { "aarch64-unknown-linux-gnu" }
+        else { "x86_64-unknown-linux-gnu" };
+    let bin = if cfg!(windows) { "cloak-wallet.exe" } else { "cloak-wallet" };
+    let names = [if cfg!(windows) { format!("cloak-wallet-{triple}.exe") } else { format!("cloak-wallet-{triple}") }, bin.into()];
+    locate_bundled_sidecar("CLOAK_WALLET_BIN", &names, bin)
 }
 
 fn valid_sha256(raw: &str) -> Option<String> { let s = raw.trim(); (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase()) }
@@ -453,6 +456,37 @@ fn build_sidecar_proxy_env(tunnel_port: Option<u16>, test_chain_port: Option<u16
     env
 }
 
+pub(crate) fn spawn_managed_sidecar(#[allow(unused_mut)] mut cmd: Command, label: &str) -> Result<(Child, ChildStdin, BufReader<ChildStdout>, ProcessJobObject), AppError> {
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); if let Ok(s) = std::env::var("SYSTEMROOT") { cmd.env("SYSTEMROOT", s); } }
+    let mut child = cloak_core::spawn_managed_child(cmd).map_err(|_| AppError::Runtime(format!("{label} couldn’t start.")))?;
+    let job = ProcessJobObject::attach_pid(child.id()).map_err(|_| { let _ = child.kill(); let _ = child.wait(); AppError::Runtime(format!("Could not isolate {label} process.")) })?;
+    let stdin = child.stdin.take().ok_or_else(|| { let _ = child.kill(); AppError::Runtime(format!("{label} couldn’t open stdin.")) })?;
+    let stdout = child.stdout.take().ok_or_else(|| { let _ = child.kill(); AppError::Runtime(format!("{label} couldn’t open stdout.")) })?;
+    Ok((child, stdin, BufReader::new(stdout), job))
+}
+pub(crate) fn stop_managed_sidecar(child: &mut Child, stdin: &mut Option<ChildStdin>, job: &mut ProcessJobObject, tunnel: &mut Option<ShieldedWalletTunnel>) {
+    stdin.take();
+    if let Some(t) = tunnel.take() { t.stop(); }
+    if matches!(child.try_wait(), Ok(None)) { job.terminate_all(); let _ = child.kill(); let _ = child.wait(); }
+    job.disarm();
+}
+pub(crate) fn spawn_sleep_idle_loop<F, Fut>(mut on_tick: F)
+where F: FnMut(i64, bool) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static {
+    tauri::async_runtime::spawn(async move {
+        let period = Duration::from_secs(30);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_wall = chrono::Utc::now().timestamp();
+        loop {
+            tick.tick().await;
+            let now = chrono::Utc::now().timestamp();
+            let jumped = now.saturating_sub(last_wall) >= 120;
+            last_wall = now;
+            on_tick(now, jumped).await;
+        }
+    });
+}
+
 pub struct ChildWalletTransport { child: Child, stdin: Option<ChildStdin>, stdout: BufReader<ChildStdout>, _job: ProcessJobObject, tunnel: Option<ShieldedWalletTunnel> }
 impl ChildWalletTransport {
     pub fn spawn(verified: &VerifiedSidecar, tunnel: Option<ShieldedWalletTunnel>, test_chain_port: Option<u16>, data_dir: &Path) -> Result<Self, AppError> {
@@ -460,17 +494,9 @@ impl ChildWalletTransport {
         let mut cmd = Command::new(&verified.path);
         cmd.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("CLOAK_APP_SUPPORT_DIR", data_dir);
         #[cfg(unix)] if let Ok(path) = std::env::var("PATH") { cmd.env("PATH", path); }
-        #[cfg(windows)] {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-            if let Ok(sysroot) = std::env::var("SYSTEMROOT") { cmd.env("SYSTEMROOT", sysroot); }
-        }
         for (k, v) in build_sidecar_proxy_env(tunnel.as_ref().map(|t| t.port()), test_chain_port, artifact_port) { cmd.env(k, v); }
-        let mut child = cloak_core::spawn_managed_child(cmd).map_err(|_| AppError::Runtime("The wallet engine couldn’t start.".into()))?;
-        let job = ProcessJobObject::attach_pid(child.id()).map_err(|_| { let _ = child.kill(); let _ = child.wait(); AppError::Runtime("Cloak couldn’t isolate the wallet engine process.".into()) })?;
-        let stdin = child.stdin.take().ok_or_else(|| { let _ = child.kill(); AppError::Runtime("The wallet engine couldn’t open stdin.".into()) })?;
-        let stdout = child.stdout.take().ok_or_else(|| { let _ = child.kill(); AppError::Runtime("The wallet engine couldn’t open stdout.".into()) })?;
-        Ok(Self { child, stdin: Some(stdin), stdout: BufReader::new(stdout), _job: job, tunnel })
+        let (child, stdin, stdout, _job) = spawn_managed_sidecar(cmd, "The wallet engine")?;
+        Ok(Self { child, stdin: Some(stdin), stdout, _job, tunnel })
     }
 }
 impl WalletEngineTransport for ChildWalletTransport {
@@ -494,12 +520,7 @@ impl WalletEngineTransport for ChildWalletTransport {
         }
     }
     fn is_alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
-    fn stop(&mut self) {
-        self.stdin.take();
-        if let Some(t) = self.tunnel.take() { t.stop(); }
-        if matches!(self.child.try_wait(), Ok(None)) { self._job.terminate_all(); let _ = self.child.kill(); let _ = self.child.wait(); }
-        self._job.disarm();
-    }
+    fn stop(&mut self) { stop_managed_sidecar(&mut self.child, &mut self.stdin, &mut self._job, &mut self.tunnel); }
     fn child_pid(&self) -> Option<u32> { Some(self.child.id()) }
     fn tunnel_shutdown(&self) -> Option<watch::Sender<bool>> { self.tunnel.as_ref().map(|t| t.shutdown_handle()) }
 }
@@ -654,17 +675,10 @@ impl ShieldedWalletManager {
         if let Some(a) = app { let _ = a.emit(EVENT_SHIELDED_WALLET_PROGRESS, ShieldedProgressEventDto::Locked { reason }); }
     }
     pub fn spawn_idle_and_sleep_lock_watcher(app: AppHandle, wallet: Arc<Self>) {
-        tauri::async_runtime::spawn(async move {
-            let period = Duration::from_secs(30);
-            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_wall = chrono::Utc::now().timestamp();
-            loop {
-                tick.tick().await;
-                let now = chrono::Utc::now().timestamp();
-                let jumped = now.saturating_sub(last_wall) >= 120;
-                last_wall = now;
-                if wallet.active_child_pid.load(Ordering::Relaxed) == 0 { continue; }
+        spawn_sleep_idle_loop(move |now, jumped| {
+            let (app, wallet) = (app.clone(), Arc::clone(&wallet));
+            async move {
+                if wallet.active_child_pid.load(Ordering::Relaxed) == 0 { return; }
                 if jumped { wallet.lock_session(Some(&app), "Locked when this device went to sleep").await; }
                 else if now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600 { wallet.lock_session(Some(&app), "Locked after 60 minutes of inactivity").await; }
             }
@@ -1100,7 +1114,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             validate_sweep_destination_is_0zk(&v_str(&receipt, &["destinationPrivateAddress", "destination_private_address"]).unwrap_or_default(), &own_0zk).map_err(hw_err)?;
             Ok(receipt)
         }
-        "prewarmArtifacts" | "privacyPoolsPrewarm" | "privacyPoolsSync" | "privacyPoolsPrepare" | "privacyPoolsExecute" | "privacyPoolsReconcile" | "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan" => {
+        "prewarmArtifacts" | "privacyPoolsPrewarm" | "privacyPoolsSync" | "privacyPoolsPrepare" | "privacyPoolsExecute" | "privacyPoolsReconcile" | "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan" | "resolveEns" => {
             if op == "privacyPoolsExecute" {
                 let (pre_gen, pre_net) = (w.session_generation(), w.current_network());
                 require_owner(&app, "Confirm it's you to authorize this Privacy Pools v2 operation.", "Owner verification was canceled, so the Privacy Pools operation was not executed.").await?;
@@ -1116,6 +1130,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
                 "privacyPoolsExecute" => { let mut m = match p { Value::Object(m) => m, _ => serde_json::Map::new() }; m.insert("ownerAuthenticated".into(), Value::Bool(true)); ("privacyPoolsExecute", true, Value::Object(m)) }
                 "allocateEphemeralRecipient" => ("allocateEphemeralRecipient", false, p),
                 "privacyPoolsPhase2Plan" => ("privacyPoolsPhase2Plan", false, p),
+                "resolveEns" => ("resolveEns", false, json!({ "name": p.get("name").and_then(Value::as_str).unwrap_or_default() })),
                 _ => ("privacyPoolsReconcile", false, p.get("opId").and_then(Value::as_str).map_or_else(|| json!({}), |id| json!({ "opId": id }))),
             };
             let need_online = !matches!(op.as_str(), "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan");

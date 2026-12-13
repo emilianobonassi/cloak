@@ -147,13 +147,14 @@ struct AntseedServeSection: View {
             }
             LabeledContent("Registration") { flag(chain?.registryBound, yes: "Registered", no: "Not registered") }
             LabeledContent("Eligibility") { flag(chain?.eligible, yes: "Eligible", no: "Not eligible") }
+            let alreadyReg = chain?.registryBound == true, gasEmpty = health?.gas?.depleted == true
             HStack(spacing: 8) {
-                Text("Paid serving also needs staked ANTS. See ANTS.").font(.caption).foregroundStyle(.secondary)
+                Text(alreadyReg ? "This Mac is registered on Base." : (gasEmpty ? "Add a little ETH on Base for gas before registering." : "Paid serving also needs staked ANTS. See ANTS.")).font(.caption).foregroundStyle(gasEmpty ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 AntseedPressPill(mode: mode) { $0 == .sellerRegister }
                 Button("Register") {
                     confirm(AntseedConfirm(title: "Register as a seller?", message: "Antseed records this Mac as a seller on Base. The transaction needs a little ETH for gas.", button: "Register", action: .sellerRegister, reason: "Authenticate to register as an Antseed seller."))
-                }.controlSize(.small).disabled(!mode.canUseWallet)
+                }.controlSize(.small).disabled(!mode.canUseWallet || alreadyReg || gasEmpty)
             }
             if !mode.canUseWallet { Text("Registration requires an available Antseed wallet.").font(.caption) }
         }
@@ -187,8 +188,8 @@ struct AntseedServeSection: View {
                     }.controlSize(.small).disabled(!AntseedMode.validPublicAddress(publicAddress) || saving || check != nil)
                 }
             }
-            if !AntseedMode.validPublicAddress(publicAddress) {
-                Text("Enter a host and port from 1 to 65535.").font(.caption).foregroundStyle(.secondary)
+            if !publicAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !AntseedMode.validPublicAddress(publicAddress) {
+                Text("Enter a host and port from 1 to 65535.").font(.caption).foregroundStyle(.orange)
             }
         }
     }

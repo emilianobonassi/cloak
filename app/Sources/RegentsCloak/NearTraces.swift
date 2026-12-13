@@ -50,6 +50,8 @@ final class NearTraces {
     @ObservationIgnored private var estimateKeys: [UUID: EstimateKey] = [:]
     @ObservationIgnored private var estimateTask: Task<Void, Never>?
     @ObservationIgnored private var exportAllTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
+    @ObservationIgnored private var exportGeneration: UInt64 = 0
 
     init(folder: URL = Places.support.appending(path: "Traces"), settings: AppSettings = .standard) {
         self.folder = folder; self.settings = settings
@@ -57,13 +59,16 @@ final class NearTraces {
     }
 
     func refreshAsync() {
-        let folder = self.folder
+        refreshGeneration &+= 1
+        let gen = refreshGeneration, folder = self.folder
         Task { [weak self] in
-            self?.exported = await Task.detached(priority: .utility) { NearTraceExporter.scan(in: folder) }.value
+            let scanned = await Task.detached(priority: .utility) { NearTraceExporter.scan(in: folder) }.value
+            guard let self, self.refreshGeneration == gen else { return }
+            self.exported = scanned
         }
     }
 
-    func refresh() { exported = NearTraceExporter.scan(in: folder) }
+    func refresh() { refreshGeneration &+= 1; exported = NearTraceExporter.scan(in: folder) }
     var exportedCount: Int { exported.count }
     var exportedBytes: Int { exported.values.reduce(0) { $0 + $1.bytes } }
     func file(for conversationID: UUID) -> NearTraceExporter.ExportedFile? { exported[conversationID] }
@@ -119,12 +124,19 @@ final class NearTraces {
         }
     }
 
+    private func cancelExportAll() {
+        exportGeneration &+= 1
+        exportAllTask?.cancel(); exportAllTask = nil
+        isExportingAll = false; exportProgress = nil
+    }
+
     func setEnabled(_ enabled: Bool, deleteFiles: Bool = false) {
         errorMessage = nil
         if enabled {
             do { try NearTraceExporter.prepareFolder(folder); settings.nearShareTraces = true; refresh() }
             catch { errorMessage = "Couldn't create the Traces folder. Check free space and try again." }
         } else {
+            cancelExportAll()
             if deleteFiles {
                 do { try NearTraceExporter.removeAll(in: folder) }
                 catch { errorMessage = "Couldn't remove some exported traces."; refresh(); return }
@@ -156,13 +168,15 @@ final class NearTraces {
     func exportAll(_ conversations: [Conversation]) {
         guard !isExportingAll, !conversations.isEmpty else { return }
         errorMessage = nil
+        exportGeneration &+= 1
+        let gen = exportGeneration
         isExportingAll = true
         exportProgress = (0, conversations.count)
         let targetFolder = self.folder
         exportAllTask?.cancel()
         exportAllTask = Task { [weak self] in
             defer {
-                if let self {
+                if let self, self.exportGeneration == gen {
                     self.isExportingAll = false
                     self.exportProgress = nil
                 }
@@ -170,24 +184,27 @@ final class NearTraces {
             var failed = 0
             var exportedAny = false
             for (idx, conv) in conversations.enumerated() {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, let self, self.exportGeneration == gen else { return }
                 let result: Result<NearTraceExporter.ExportedFile, any Error> = await Task.detached(priority: .userInitiated) {
+                    if Task.isCancelled { return .failure(CancellationError()) }
                     do { return .success(try NearTraceExporter.export(conv, to: targetFolder)) }
                     catch { return .failure(error) }
                 }.value
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, self.exportGeneration == gen else { return }
                 switch result {
                 case .success(let file):
                     self.exported[conv.id] = file
                     self.estimateKeys[conv.id] = EstimateKey(conv)
                     self.estimates[conv.id] = Estimate(eligibleTurns: file.turnCount, bytes: file.bytes)
                     exportedAny = true
+                case .failure(let err) where err is CancellationError:
+                    return
                 case .failure:
                     failed += 1
                 }
                 self.exportProgress = (idx + 1, conversations.count)
             }
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.exportGeneration == gen else { return }
             if exportedAny && !self.settings.nearShareTraces { self.settings.nearShareTraces = true }
             if failed > 0 {
                 self.errorMessage = failed == 1
@@ -199,6 +216,7 @@ final class NearTraces {
 
     func remove(_ conversationID: UUID) {
         errorMessage = nil
+        cancelExportAll()
         do { try NearTraceExporter.remove(conversationID: conversationID, from: folder); exported.removeValue(forKey: conversationID) }
         catch { errorMessage = "Couldn't remove the exported trace." }
     }

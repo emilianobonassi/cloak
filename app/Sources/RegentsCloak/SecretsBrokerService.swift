@@ -194,7 +194,10 @@ final class SecretsBrokerService {
                     let errStr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                     self.tunnelState = .retrying(host: host, detail: "\(errStr.split(separator: "\n").last.map(String.init) ?? "exit \(exitCode)") · retry in \(backoff)s")
                     try? await Task.sleep(for: .seconds(backoff))
-                } catch { self.tunnelProcess = nil; self.tunnelState = .error("Failed to launch ssh: \(error.localizedDescription)"); break }
+                } catch {
+                    guard !Task.isCancelled else { break }
+                    self.tunnelProcess = nil; self.tunnelState = .error("Failed to launch ssh: \(error.localizedDescription)"); break
+                }
             }
         }
     }

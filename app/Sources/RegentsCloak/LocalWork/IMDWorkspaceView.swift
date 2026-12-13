@@ -24,7 +24,13 @@ struct IMDWorkspaceView: View {
             Divider()
             Form {
                 if case .blocked(let reason) = connection {
-                    Section { Label(reason, systemImage: "network.slash") }
+                    Section {
+                        HStack(spacing: 8) {
+                            Label(reason, systemImage: "network.slash")
+                            Spacer(minLength: 8)
+                            Button("Open Settings…") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small)
+                        }
+                    }
                 } else if connection == .needsTor {
                     Section { InlineStartTorBanner(message: "Start Tor to read public IMD data.") }
                 }
@@ -142,11 +148,16 @@ struct IMDWorkspaceView: View {
                 }
                 Spacer()
                 Button("Draft in Chat") { openDraft(snapshot.draft(stale: isStale(snapshot, at: .now))) }
-                    .buttonStyle(.cloakPush).fixedSize().disabled(!chatAvailable)
-                    .help("Prepare an unsent status review in local Chat without public text or identifiers.")
+                    .buttonStyle(.cloakPush).fixedSize()
+                    .help("Opens an isolated unsent status review in local Chat without public text or identifiers.")
                     .accessibilityIdentifier("cloak.imd.draft")
             }
-            if !chatAvailable { Text("Open Chat to unlock drafts.").font(.caption).foregroundStyle(.secondary) }
+            if !chatAvailable {
+                HStack(spacing: 6) {
+                    Text("Chat will open automatically when drafting.").font(.caption).foregroundStyle(.secondary)
+                    Button("Open Chat") { AppDelegate.current?.showChat() }.buttonStyle(.link).font(.caption)
+                }
+            }
         }
     }
 

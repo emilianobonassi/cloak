@@ -115,21 +115,17 @@ impl DaisugiFrame {
     }
 
     pub fn rlp_encode(&self) -> Vec<u8> {
-        let mut items = Vec::with_capacity(6);
-        items.push(rlp_u64(u64::from(self.mode)));
-        items.push(rlp_u64(u64::from(self.flags)));
-        match self.target {
-            Some(addr) => items.push(rlp_bytes(&addr)),
-            None => items.push(rlp_bytes(&[])),
-        }
-        items.push(rlp_list(&[
-            rlp_u64(self.execution_gas_limit),
-            rlp_u64(self.state_gas_limit),
-        ]));
-        items.push(rlp_u128(self.value_wei));
-        items.push(rlp_bytes(&self.data));
-        rlp_list(&items)
+        rlp_encode_frame_tuple(self.mode, self.flags, self.target, self.execution_gas_limit, self.state_gas_limit, self.value_wei, rlp_bytes(&self.data))
     }
+}
+
+pub(crate) fn rlp_encode_frame_tuple(mode: u8, flags: u8, target: Option<[u8; 20]>, exec_gas: u64, state_gas: u64, value_wei: u128, data_rlp: Vec<u8>) -> Vec<u8> {
+    rlp_list(&[
+        rlp_u64(u64::from(mode)), rlp_u64(u64::from(flags)),
+        target.map_or_else(|| rlp_bytes(&[]), |a| rlp_bytes(&a)),
+        rlp_list(&[rlp_u64(exec_gas), rlp_u64(state_gas)]),
+        rlp_u128(value_wei), data_rlp,
+    ])
 }
 
 impl DaisugiFrameSignature {

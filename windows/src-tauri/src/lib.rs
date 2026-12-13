@@ -2844,34 +2844,12 @@ rt_cmds! { async
         tokio::task::spawn_blocking(move || cloak_core::inspect_local_gguf_file(Path::new(&path), ram, free).map_err(|e| AppError::InvalidInput(e.to_string()))).await?
     };
     inspect_hf_gguf_repo(repo_ref: String, preferred_file: Option<String>, bearer_token: Option<String>) -> cloak_core::HfRepoInspection, |rt| {
-        let cfg = rt.door_state.config();
-        let models_dir = default_models_dir(&rt.data_dir);
-        let hcfg = cloak_core::HfInspectConfig {
-            security_profile: cfg.security_profile(),
-            offline_session_enforced: cfg.offline_session_enforced,
-            base_url: DEFAULT_HUGGINGFACE_BASE_URL.into(),
-            bearer_token,
-            host_ram_bytes: cloak_core::detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824),
-            host_free_disk_bytes: memory::available_disk_bytes(&models_dir),
-            is_apple_silicon: cloak_core::is_apple_silicon_host(),
-        };
-        cloak_core::inspect_hf_gguf_repo(&repo_ref, preferred_file.as_deref(), &hcfg).await.map_err(|e| match e {
-            cloak_core::StudioError::PolicyBlocked(m) => AppError::SecurityProfileBlocked(m),
-            other => AppError::Runtime(other.to_string()),
-        })
+        let hcfg = build_hf_inspect_config(rt, bearer_token, true);
+        cloak_core::inspect_hf_gguf_repo(&repo_ref, preferred_file.as_deref(), &hcfg).await.map_err(map_studio_err)
     };
     search_hf_gguf_repos(query: String, limit: Option<usize>) -> cloak_core::HfSearchResponse, |rt| {
-        let cfg = rt.door_state.config();
-        let hcfg = cloak_core::HfInspectConfig {
-            security_profile: cfg.security_profile(),
-            offline_session_enforced: cfg.offline_session_enforced,
-            base_url: DEFAULT_HUGGINGFACE_BASE_URL.into(),
-            ..Default::default()
-        };
-        cloak_core::search_hf_gguf_repos(&query, limit.unwrap_or(8), &hcfg).await.map_err(|e| match e {
-            cloak_core::StudioError::PolicyBlocked(m) => AppError::SecurityProfileBlocked(m),
-            other => AppError::Runtime(other.to_string()),
-        })
+        let hcfg = build_hf_inspect_config(rt, None, false);
+        cloak_core::search_hf_gguf_repos(&query, limit.unwrap_or(8), &hcfg).await.map_err(map_studio_err)
     };
     run_local_model_smoke_check(base_url: String, model_id: String, artifact_id: String, run_json_fixture: Option<bool>) -> cloak_core::EvaluationRun, |rt| {
         let mut store = cloak_core::PinnedArtifactStore::open(&rt.data_dir);
@@ -2893,6 +2871,33 @@ rt_cmds! { async
         store.record_evaluation(summary.run.clone()).map_err(|e| AppError::Storage(e.to_string()))?;
         Ok(summary)
     };
+}
+fn build_hf_inspect_config(rt: &CloakRuntime, bearer_token: Option<String>, with_host: bool) -> cloak_core::HfInspectConfig {
+    let cfg = rt.door_state.config();
+    let mut hcfg = cloak_core::HfInspectConfig {
+        security_profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced,
+        base_url: DEFAULT_HUGGINGFACE_BASE_URL.into(), bearer_token, ..Default::default()
+    };
+    if with_host {
+        let models_dir = default_models_dir(&rt.data_dir);
+        hcfg.host_ram_bytes = cloak_core::detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824);
+        hcfg.host_free_disk_bytes = memory::available_disk_bytes(&models_dir);
+        hcfg.is_apple_silicon = cloak_core::is_apple_silicon_host();
+    }
+    hcfg
+}
+fn map_studio_err(e: cloak_core::StudioError) -> AppError {
+    match e { cloak_core::StudioError::PolicyBlocked(m) => AppError::SecurityProfileBlocked(m), other => AppError::Runtime(other.to_string()) }
+}
+fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig) -> Vec<(String, String)> {
+    let mut corpus: Vec<(String, String)> = cfg.project_profiles.iter()
+        .filter_map(|p| { let b = p.local_notes.trim(); (!b.is_empty()).then(|| (format!("Project: {}", p.name), b.to_string())) }).collect();
+    if cfg.local_use_memory {
+        let (u, m) = local_memory::read_memory_pair(&rt.data_dir, cfg);
+        if !u.trim().is_empty() { corpus.push(("USER.md".into(), u)); }
+        if !m.trim().is_empty() { corpus.push(("MEMORY.md".into(), m)); }
+    }
+    corpus
 }
 #[tauri::command]
 async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
@@ -3058,6 +3063,25 @@ fn inspect_local_torrent(input: String) -> Result<Value, AppError> {
         let tor = cloak_model_share::inspect_local_torrent_bytes(&bytes, &[]).map_err(|e| AppError::InvalidInput(e.to_string()))?;
         Ok(json!({ "kind": "torrent", "torrent": tor }))
     }
+}
+
+#[tauri::command]
+async fn fetch_antscan_marketplace(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+    let cfg = runtime.door_state.config();
+    if cfg.offline_session_enforced || cfg.security_profile() != SecurityProfile::PrivateCloud {
+        return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed to browse Antscan offers.".into()));
+    }
+    let client = if cfg.firewall_snapshot.token_tor {
+        let addr = runtime.tor_manager.socks_addr().ok_or_else(|| AppError::Runtime("Start Tor to browse Antscan over Tor, or turn off Tor for cloud connections.".into()))?;
+        reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).map_err(|e| AppError::Runtime(e.to_string()))?).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?
+    } else {
+        platform_io::http_client().map_err(AppError::Runtime)?.clone()
+    };
+    let resp = client.get("https://antscan.co/api/marketplace?limit=5000").send().await.map_err(|e| AppError::Runtime(format!("Couldn't reach Antscan: {e}")))?;
+    if !resp.status().is_success() { return Err(AppError::Runtime(format!("Antscan returned HTTP {}.", resp.status().as_u16()))); }
+    let bytes = resp.bytes().await.map_err(|e| AppError::Runtime(format!("Couldn't read Antscan response: {e}")))?;
+    if bytes.len() > 8 * 1024 * 1024 { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| AppError::Runtime(format!("Antscan returned unreadable JSON: {e}")))
 }
 
 #[tauri::command]
@@ -3471,14 +3495,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         TaskmarketCmd::TermsBounds { chain_id } => Ok(c.build_adapter(0)?.terms_bounds(chain_id.or(Some(c.config.chain_id))).await?),
         TaskmarketCmd::ResetCorruptSpendLedger { carry_forward_spent_today_micro_usd } => { c.acknowledge_and_reset_corrupt_spend_ledger(carry_forward_spent_today_micro_usd)?; taskmarket_snapshot_json(&c) }
         TaskmarketCmd::StageAndCheckArtifact { task_id, source_path, file_name, mime_type, role, checks, scrub_metadata } => {
-            let mut corpus: Vec<(String, String)> = cfg.project_profiles.iter()
-                .filter_map(|p| { let b = p.local_notes.trim(); (!b.is_empty()).then(|| (format!("Project: {}", p.name), b.to_string())) })
-                .collect();
-            if cfg.local_use_memory {
-                let (u, m) = local_memory::read_memory_pair(&rt.data_dir, &cfg);
-                if !u.trim().is_empty() { corpus.push(("USER.md".into(), u)); }
-                if !m.trim().is_empty() { corpus.push(("MEMORY.md".into(), m)); }
-            }
+            let corpus = build_taskmarket_local_corpus(rt, &cfg);
             tm_val(c.stage_artifact_with_options(&task_id, &source_path, &file_name, &mime_type, role.as_deref().unwrap_or("final"), &checks, scrub_metadata.unwrap_or(true), &corpus)?)
         }
         TaskmarketCmd::RegisterMarginBudget { task_id, reward_micro_usd, margin_cap_bps, harness_id } => {
@@ -3492,14 +3509,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             tm_val(cloak_core::run_local_disclosure_review(&eff_url, &eff_model, &draft_text, &eff_rule).await?)
         }
         TaskmarketCmd::AbstractTask(input) => {
-            let mut corpus: Vec<(String, String)> = cfg.project_profiles.iter()
-                .filter_map(|p| { let b = p.local_notes.trim(); (!b.is_empty()).then(|| (format!("Project: {}", p.name), b.to_string())) })
-                .collect();
-            if cfg.local_use_memory {
-                let (u, m) = local_memory::read_memory_pair(&rt.data_dir, &cfg);
-                if !u.trim().is_empty() { corpus.push(("USER.md".into(), u)); }
-                if !m.trim().is_empty() { corpus.push(("MEMORY.md".into(), m)); }
-            }
+            let corpus = build_taskmarket_local_corpus(rt, &cfg);
             tm_val(c.compile_clean_room(input, &rt.data_dir, &corpus)?)
         }
         TaskmarketCmd::DeabstractSubmission(input) => tm_val(c.deabstract_submission(input, false)?),
@@ -3510,14 +3520,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             tm_val(c.register_holdout_suite(draft_id, task_id, pass_threshold_pct.unwrap_or(100), checks)?)
         }
         TaskmarketCmd::DraftTaskRequest(input) => {
-            let mut corpus: Vec<(String, String)> = cfg.project_profiles.iter()
-                .filter_map(|p| { let b = p.local_notes.trim(); (!b.is_empty()).then(|| (format!("Project: {}", p.name), b.to_string())) })
-                .collect();
-            if cfg.local_use_memory {
-                let (u, m) = local_memory::read_memory_pair(&rt.data_dir, &cfg);
-                if !u.trim().is_empty() { corpus.push(("USER.md".into(), u)); }
-                if !m.trim().is_empty() { corpus.push(("MEMORY.md".into(), m)); }
-            }
+            let corpus = build_taskmarket_local_corpus(rt, &cfg);
             tm_val(c.draft_task_request(input, None, false, &rt.data_dir, &corpus)?)
         }
         TaskmarketCmd::PrepareCreateTaskFromDraft { draft_id, fee_ceiling_micro_usd } => {
@@ -4411,7 +4414,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, taskmarket_action, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, taskmarket_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

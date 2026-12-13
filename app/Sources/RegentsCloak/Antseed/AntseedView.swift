@@ -82,8 +82,8 @@ struct AntseedView: View {
             if (allowed && tab == .colony) || (!allowed && mode.colony.active) {
                 AntseedColonySection(mode: mode, chatModelID: chatModelID, openModels: {
                     AppDelegate.current?.openLocalModels(returnTo: .init(sphere: .localWork, label: "Antseed"))
-                }, openChat: {
-                    if chatModelID == mode.colony.session?.model.id { AppDelegate.current?.openNewChat(mode: .llama) }
+                }, openChat: { stoppedModelID in
+                    if let stoppedModelID, chatModelID == stoppedModelID { AppDelegate.current?.openNewChat(mode: .llama) }
                 })
             } else if allowed && tab == .market {
                 AntseedMarketSection(mode: mode, choose: { offer in

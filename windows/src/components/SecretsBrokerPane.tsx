@@ -71,6 +71,9 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
   };
   const tm = TUNNEL_META[snap?.tunnelState.state ?? ""] ?? { label: "Stopped", tone: "neutral" as const, active: false };
   const authLabel = snap?.biometricsLabel ?? (state.platform === "windows" ? "Windows Hello" : "Linux Polkit");
+  const missing1Password = Boolean(snap && !snap.opCliPath && !snap.onePasswordAgentAvailable);
+  const trimmedHost = hostDraft.trim();
+  const hostInvalid = trimmedHost.length > 0 && (trimmedHost.startsWith("-") || /\s/.test(trimmedHost));
 
   return (
     <div className="space-y-4">
@@ -88,6 +91,7 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
           <Prereq label={authLabel} ok={authLabel !== "Unavailable"} note="Used for per-request owner approval." />
           <Prereq label="Local CLI" ok={Boolean(snap?.localCliInstalled)} note="~/.local/bin/op-remote & git-ssh-sign" />
         </div>
+        {missing1Password && <AlertBanner tone="warn" title="1Password CLI and SSH Agent not detected"><p className="text-sec">Install 1Password CLI (<code className="font-mono-cloak">op</code>) or enable the 1Password SSH Agent in 1Password Desktop before starting the broker or tunnel.</p></AlertBanner>}
         {policy?.error && <AlertBanner tone="warn" title={`Failing closed (0 vaults / 0 keys): ${policy.error}`} />}
         {busy && <p className="text-[12px] text-sec">{busy}</p>}{statusMsg && <p className="text-[12px] text-ok">{statusMsg}</p>}{errMsg && <p role="alert" className="text-[12px] text-err">{errMsg}</p>}
         {snap && <Disclosure title="Local Socket Paths & Directory" open={showSockets} onToggle={() => setShowSockets((v) => !v)}><div className="space-y-2"><CopySnippet label="Secrets socket" value={snap.secretsSocketPath} onCopied={onAnnounce} /><CopySnippet label="SSH agent socket" value={snap.agentSocketPath} onCopied={onAnnounce} /><CopySnippet label="Broker dir" value={snap.baseDir} onCopied={onAnnounce} /></div></Disclosure>}
@@ -111,11 +115,12 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
         <div className="space-y-2 border-t border-hairline pt-3">
           <div className="flex flex-wrap items-center gap-2"><p className="text-[13px] font-medium">Remote Linux / Cloud VM (Reverse SSH Tunnel)</p><StatusPill tone={tm.tone}>{tm.label}</StatusPill></div>
           <div className="flex flex-wrap items-center gap-2">
-            <input value={hostDraft} onChange={(e) => setHostDraft(e.target.value)} onBlur={() => void run("set_remote_host", { host: hostDraft })} placeholder="SSH host alias (e.g. devbox)" aria-label="Remote SSH host alias" className="cloak-input min-w-[180px] flex-1" />
+            <input value={hostDraft} onChange={(e) => setHostDraft(e.target.value)} onBlur={() => { if (!hostInvalid) void run("set_remote_host", { host: hostDraft }); }} placeholder="SSH host alias (e.g. devbox)" aria-label="Remote SSH host alias" className="cloak-input min-w-[180px] flex-1" />
             {tm.active ? <button type="button" onClick={() => void run("stop_tunnel")} className="cloak-btn-secondary">Stop Tunnel</button>
-              : <button type="button" disabled={!remoteAllowed || !hostDraft.trim()} onClick={() => void run("start_tunnel", { host: hostDraft })} className="cloak-btn-primary">Start Tunnel</button>}
-            <button type="button" disabled={!remoteAllowed || busy !== null || !hostDraft.trim()} onClick={() => void run("install_remote_cli", { host: hostDraft }, `Installing op-remote on ${hostDraft.trim()}…`)} className="cloak-btn-secondary">Install Remote CLI…</button>
+              : <button type="button" disabled={!remoteAllowed || !trimmedHost || hostInvalid || missing1Password} title={hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : missing1Password ? "Install 1Password CLI or enable 1Password SSH Agent first." : undefined} onClick={() => void run("start_tunnel", { host: trimmedHost })} className="cloak-btn-primary">Start Tunnel</button>}
+            <button type="button" disabled={!remoteAllowed || busy !== null || !trimmedHost || hostInvalid} title={hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : undefined} onClick={() => void run("install_remote_cli", { host: trimmedHost }, `Installing op-remote on ${trimmedHost}…`)} className="cloak-btn-secondary">Install Remote CLI…</button>
           </div>
+          {hostInvalid && <p role="alert" className="text-[11.5px] text-warn">SSH host alias cannot start with &quot;-&quot; or contain spaces.</p>}
           {snap?.tunnelState.state === "running" && <p className="text-[11.5px] text-sec">SSH started for {snap.tunnelState.host}. Cloak hasn’t verified the connection.</p>}
           {(snap?.tunnelState.state === "retrying" || snap?.tunnelState.state === "error") && <p className="text-[11.5px] text-warn">{snap.tunnelState.host ? `${snap.tunnelState.host}: ` : ""}{snap.tunnelState.detail}</p>}
           {!remoteAllowed && snap?.tunnelState.state === "stopped" && <p className="text-[11.5px] text-sec">Remote SSH tunnels pause in Local-only mode. Local agents on this {dev} remain available.</p>}

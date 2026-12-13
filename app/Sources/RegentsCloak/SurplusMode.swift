@@ -148,38 +148,19 @@ final class SurplusMode {
     }
 
     func findWallet() async {
-        guard presence != .creating else { return }
-        if case .held = presence { return }
+        guard presence != .creating, presence.address == nil else { return }
         presence = .looking
-        do throws(Keychain.Failure) {
-            let addr = try await SurplusWalletKeychain.address()
-            guard presence == .looking else { return }
-            presence = WalletPresence(.success(addr))
-        } catch {
-            if presence == .looking { presence = .unreadable }
-        }
+        do throws(Keychain.Failure) { let addr = try await SurplusWalletKeychain.address(); if presence == .looking { presence = WalletPresence(.success(addr)) } }
+        catch { if presence == .looking { presence = .unreadable } }
     }
-    func createWallet() async {
+    private func provisionWallet(_ kind: OfflineWalletProvision) async throws(RemoteStop) {
         guard presence.create() else { return }; walletStop = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.createOffline { k, a in try await SurplusWalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); if running { await refreshBalances() }
-        } catch { presence = .absent; walletStop = error }
+        do throws(RemoteStop) { presence = .held(address: try await SurplusWalletKeychain.provision(kind)); if running { await refreshBalances() } }
+        catch { presence = .absent; walletStop = error; throw error }
     }
-    func importWallet(privateKeyHex: String) async throws(RemoteStop) {
-        guard presence.create() else { return }; walletStop = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.importOffline(privateKeyHex: privateKeyHex) { k, a in try await SurplusWalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); if running { await refreshBalances() }
-        } catch { presence = .absent; walletStop = error; throw error }
-    }
-    func importWallet(keyData: Data) async throws(RemoteStop) {
-        guard presence.create() else { return }; walletStop = nil
-        do throws(RemoteStop) {
-            let addr = try await Remote.importOffline(keyData: keyData) { k, a in try await SurplusWalletKeychain.store(key: k, address: a) }
-            presence = .held(address: addr); if running { await refreshBalances() }
-        } catch { presence = .absent; walletStop = error; throw error }
-    }
+    func createWallet() async { try? await provisionWallet(.create) }
+    func importWallet(privateKeyHex: String) async throws(RemoteStop) { try await provisionWallet(.importHex(privateKeyHex)) }
+    func importWallet(keyData: Data) async throws(RemoteStop) { try await provisionWallet(.importData(keyData)) }
     func findKey() async {
         keyGeneration &+= 1; let gen = keyGeneration
         do { let ok = try await ProviderKeychain.surplus.has(); if gen == keyGeneration { hasKey = ok } }

@@ -73,7 +73,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     var dataDir: String { Launch.layout.support.path }; var hostRamGiB: UInt64 { max(1, UInt64(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))) }; var installedModelIDs: [String] { (AppDelegate.current?.downloads ?? []).filter { $0.state == .installed }.map(\.model.name) }; var interruptedOps: [TMOp] { (snap?.operations ?? []).filter { TaskmarketHelpers.isRecoverable($0.phase) } }; var pendingApprovals: [TMOp] { (snap?.operations ?? []).filter { $0.phase == "prepared" } }
     var vaultWalletSealed: Bool { snap?.walletStatus?.keyStoredInVault == true }; var walletAddr: String? { snap?.walletStatus?.walletAddress ?? snap?.config.wallet.walletAddress }; var activeChainID: UInt64 { snap?.config.chainId ?? TaskmarketNetwork.base.rawValue }; var activePin: TMPin? { snap?.config.withdrawalPins[String(activeChainID)] }
     var isBaseSepoliaTesting: Bool { activeChainID == TaskmarketNetwork.baseSepolia.rawValue || activeChainID == TaskmarketNetwork.tempoModerato.rawValue }
-    var legalAccepted: Bool { (legalStatus?.accepted == true) || (snap?.hasLegalReceipt == true) }
+    var legalAccepted: Bool { legalStatus != nil ? (legalStatus?.accepted == true) : (snap?.hasLegalReceipt == true) }
     var legalIsDraftNotRequired: Bool { legalStatus?.isDraftNotRequired == true }
     var legalNeedsAction: Bool { isLegalAcceptanceError || (legalStatus.map { !$0.accepted && $0.isEnforcementEnabled && $0.isAcceptanceAvailable } ?? false) }
     var isLegalAcceptanceError: Bool { (snap?.operations ?? []).first?.errorClass == "legalAcceptanceRequired" || (errorText?.localizedCaseInsensitiveContains("legal_acceptance_required") ?? false) }
@@ -83,10 +83,18 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         return nil
     }
     var activeCommitments: [TMOp] {
+        let ops = snap?.operations ?? []
+        let closed = Set(ops.compactMap { op -> String? in
+            guard let tid = op.taskId, !tid.isEmpty, op.phase == "completed", ["submitWork", "cancelTask", "settleTask"].contains(op.kind) else { return nil }
+            return "\(op.chainId):\(tid)"
+        })
         var seen = Set<String>()
-        return (snap?.operations ?? []).filter { op in
-            guard let tid = op.taskId, !tid.isEmpty, ["claimTask", "submitWork"].contains(op.kind), op.phase != "cancelled", op.phase != "failed" else { return false }
-            return seen.insert(tid).inserted
+        return ops.filter { op in
+            guard let tid = op.taskId, !tid.isEmpty, op.chainId == activeChainID, !["prepared", "cancelled", "failed"].contains(op.phase) else { return false }
+            let key = "\(op.chainId):\(tid)"
+            guard !closed.contains(key) else { return false }
+            guard op.kind == "claimTask" || (op.kind == "submitWork" && op.phase != "completed") else { return false }
+            return seen.insert(key).inserted
         }
     }
     var hasCorruptSpendLedger: Bool { snap?.lastSpendPersistenceError != nil || snap?.spendSnapshot?.corruption != nil }
@@ -149,6 +157,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     }
     func setBaseSepoliaTesting(_ enabled: Bool) async { await switchNetwork(to: enabled ? .baseSepolia : .base) }
     func switchNetwork(to network: TaskmarketNetwork) async {
+        walletBalance = nil
         invalidateEarnReads()
         guard await patchConfig(chainId: network.rawValue) else { return }
         postChain = network
@@ -557,10 +566,17 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let exp = newHoldoutExpected.trimmingCharacters(in: .whitespacesAndNewlines)
         let maxV = newHoldoutMax.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !exp.isEmpty || (newHoldoutKind == "jsonNumericRange" && !maxV.isEmpty) else { errorText = "Enter an expected value or range bound for the private holdout check."; return }
-        let idx = holdoutItems.count + 1
+        if newHoldoutKind == "jsonNumericRange" {
+            let lo = exp.isEmpty ? nil : Double(exp), hi = maxV.isEmpty ? nil : Double(maxV)
+            if (!exp.isEmpty && !(lo?.isFinite ?? false)) || (!maxV.isEmpty && !(hi?.isFinite ?? false)) {
+                errorText = "Numeric range bounds must be valid finite numbers (e.g. 0.5 and 100)."; return
+            }
+            if let lo, let hi, lo > hi { errorText = "Numeric range minimum cannot exceed maximum."; return }
+        }
+        let uid = String(UUID().uuidString.prefix(8)).lowercased()
         holdoutItems.append(TMHoldoutDraftItem(
-            id: "h\(idx)",
-            label: lbl.isEmpty ? "Private holdout #\(idx) (\(newHoldoutKind))" : lbl,
+            id: "h-\(uid)",
+            label: lbl.isEmpty ? "Private holdout (\(newHoldoutKind))" : lbl,
             kind: newHoldoutKind, target: newHoldoutTarget.trimmingCharacters(in: .whitespacesAndNewlines),
             expected: exp, maxVal: maxV, fileGlob: newHoldoutGlob.trimmingCharacters(in: .whitespacesAndNewlines), weight: 1
         ))
@@ -875,8 +891,12 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
     func promoteSpecialistAdapter() async {
         let dir = dataDir, cat = promoteCategory.trimmingCharacters(in: .whitespacesAndNewlines), base = promoteBaseModel.trimmingCharacters(in: .whitespacesAndNewlines), adp = promoteAdapterID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cat.isEmpty, !base.isEmpty, !adp.isEmpty else { errorText = "Category, base model ID, and LoRA adapter ID are required."; return }
-        let bp = Double(promoteBasePass.trimmingCharacters(in: .whitespaces)) ?? 70, ap = Double(promoteAdapterPass.trimmingCharacters(in: .whitespaces)) ?? 85
-        let bt = Double(promoteBaseTps.trimmingCharacters(in: .whitespaces)) ?? 25, at = Double(promoteAdapterTps.trimmingCharacters(in: .whitespaces)) ?? 24
+        guard let bp = Double(promoteBasePass.trimmingCharacters(in: .whitespaces)), bp.isFinite, (0...100).contains(bp),
+              let ap = Double(promoteAdapterPass.trimmingCharacters(in: .whitespaces)), ap.isFinite, (0...100).contains(ap),
+              let bt = Double(promoteBaseTps.trimmingCharacters(in: .whitespaces)), bt.isFinite, bt > 0,
+              let at = Double(promoteAdapterTps.trimmingCharacters(in: .whitespaces)), at.isFinite, at > 0 else {
+            errorText = "Enter valid finite metrics: pass rates between 0 and 100%, and throughput > 0 tok/s."; return
+        }
         let dsSha = loraPrepReport?.category == cat ? loraPrepReport?.dataset.datasetSha256 : nil
         await runFFI { () -> (TMPromoteAdapterRes, TMSnapshot) in
             struct P: Encodable { let dataDir, category, baseModelId, adapterId: String; let datasetSha256: String?; let basePassPct, adapterPassPct, baseTps, adapterTps: Double }

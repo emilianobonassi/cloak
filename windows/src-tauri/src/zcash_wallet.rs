@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, State};
 use zeroize::Zeroizing;
 use crate::clipboard_guard::{AutoClearClipboard, ClipboardGuardState, SystemClipboardBacking};
-use crate::shielded_wallet::{ShieldedWalletTunnel, TransportModeDto, TunnelEndpoint, TunnelUpstream, WalletNetworkPolicy, force_kill_pid, is_valid_domain_host, resolve_zcash_network_policy};
+use crate::shielded_wallet::{ShieldedWalletTunnel, TransportModeDto, TunnelEndpoint, TunnelUpstream, WalletNetworkPolicy, force_kill_pid, is_valid_domain_host, locate_bundled_sidecar, resolve_zcash_network_policy, spawn_managed_sidecar, spawn_sleep_idle_loop, stop_managed_sidecar};
 use crate::zcash_vault::{StrictSecretStoreProtector, ZcashNetwork, ZcashRecoveryMetadata, ZcashSecretBackingDto, ZcashSeedRecord, ZcashVaultError, ZcashWalletVault};
 use crate::{AppError, CloakRuntime};
 const ZCASH_SCHEMA_VERSION: u32 = 1;
@@ -37,22 +37,8 @@ pub fn parse_zcash_endpoint(raw: &str) -> Option<TunnelEndpoint> {
 }
 pub fn default_zcash_endpoint(network: ZcashNetwork) -> TunnelEndpoint { TunnelEndpoint::new(if network == ZcashNetwork::Testnet { "testnet.zec.rocks" } else { "zec.rocks" }, 443) }
 pub fn locate_zcash_sidecar() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("CLOAK_ZCASH_WALLET_BIN") { let p = PathBuf::from(custom.trim()); if p.is_file() { return Some(p); } }
     let bin = if cfg!(windows) { "cloak-zcash-wallet.exe" } else { "cloak-zcash-wallet" };
-    if let Ok(exe) = std::env::current_exe() && let Some(dir) = exe.parent() {
-        #[allow(unused_mut)] let mut dirs = vec![dir.to_path_buf(), dir.join("binaries"), dir.join("../Resources/binaries")];
-        #[cfg(target_os = "linux")] dirs.extend(["../lib/Regents Cloak/binaries", "../lib/regents-cloak/binaries"].into_iter().map(|r| dir.join(r)));
-        for d in dirs { let c = d.join(bin); if c.is_file() { return Some(c); } }
-    }
-    #[cfg(target_os = "linux")] for base in ["/usr/lib/Regents Cloak/binaries", "/usr/lib/regents-cloak/binaries"] { let c = Path::new(base).join(bin); if c.is_file() { return Some(c); } }
-    if let Ok(mut cwd) = std::env::current_dir() {
-        for _ in 0..6 {
-            let s = cwd.join("windows/src-tauri/target/cloud-binaries").join(bin);
-            if s.is_file() { return Some(s); }
-            if !cwd.pop() { break; }
-        }
-    }
-    None
+    locate_bundled_sidecar("CLOAK_ZCASH_WALLET_BIN", &[bin.into()], bin)
 }
 fn is_hex64(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
 pub fn verify_zcash_sidecar_pin(path: &Path, expected_hex: Option<&str>) -> Result<String, AppError> {
@@ -75,12 +61,8 @@ impl ChildZcashTransport {
         let mut cmd = Command::new(binary);
         cmd.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("CLOAK_ZCASH_DATA_DIR", data_dir);
         if let Some(t) = tunnel.as_ref() { cmd.env("HTTPS_PROXY", format!("http://127.0.0.1:{}", t.port())); } else { cmd.env("HTTPS_PROXY", "http://127.0.0.1:9").env("HTTP_PROXY", "http://127.0.0.1:9"); }
-        #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); if let Ok(s) = std::env::var("SYSTEMROOT") { cmd.env("SYSTEMROOT", s); } }
-        let mut child = cloak_core::spawn_managed_child(cmd).map_err(|_| AppError::Runtime("cloak-zcash-wallet worker couldn’t start.".into()))?;
-        let job = ProcessJobObject::attach_pid(child.id()).map_err(|_| { let _ = child.kill(); let _ = child.wait(); AppError::Runtime("Could not isolate cloak-zcash-wallet process.".into()) })?;
-        let stdin = child.stdin.take().ok_or_else(|| { let _ = child.kill(); AppError::Runtime("Missing worker stdin.".into()) })?;
-        let stdout = child.stdout.take().ok_or_else(|| { let _ = child.kill(); AppError::Runtime("Missing worker stdout.".into()) })?;
-        Ok(Self { child, stdin: Some(stdin), stdout: BufReader::new(stdout), _job: job, tunnel })
+        let (child, stdin, stdout, _job) = spawn_managed_sidecar(cmd, "cloak-zcash-wallet worker")?;
+        Ok(Self { child, stdin: Some(stdin), stdout, _job, tunnel })
     }
 }
 impl ZcashWorkerTransport for ChildZcashTransport {
@@ -94,12 +76,7 @@ impl ZcashWorkerTransport for ChildZcashTransport {
         }
     }
     fn is_alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
-    fn stop(&mut self) {
-        self.stdin.take();
-        if let Some(t) = self.tunnel.take() { t.stop(); }
-        if matches!(self.child.try_wait(), Ok(None)) { self._job.terminate_all(); let _ = self.child.kill(); let _ = self.child.wait(); }
-        self._job.disarm();
-    }
+    fn stop(&mut self) { stop_managed_sidecar(&mut self.child, &mut self.stdin, &mut self._job, &mut self.tunnel); }
     fn child_pid(&self) -> Option<u32> { Some(self.child.id()) }
 }
 impl Drop for ChildZcashTransport { fn drop(&mut self) { self.stop(); } }
@@ -142,19 +119,11 @@ impl ZcashWalletManager {
     pub fn touch_activity(&self) { self.last_activity_unix.store(chrono::Utc::now().timestamp(), Ordering::Relaxed); }
     fn terminate_active_child(&self) { let pid = self.active_child_pid.swap(0, Ordering::SeqCst); if pid != 0 { force_kill_pid(pid); } }
     pub fn spawn_idle_and_sleep_lock_watcher(wallet: Arc<Self>) {
-        tauri::async_runtime::spawn(async move {
-            let period = Duration::from_secs(30);
-            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_wall = chrono::Utc::now().timestamp();
-            loop {
-                tick.tick().await;
-                let now = chrono::Utc::now().timestamp();
-                let jumped = now.saturating_sub(last_wall) >= 120;
-                last_wall = now;
+        spawn_sleep_idle_loop(move |now, jumped| {
+            let wallet = Arc::clone(&wallet);
+            async move {
                 let active = wallet.active_child_pid.load(Ordering::Relaxed) != 0 || wallet.session.try_lock().map_or(true, |g| g.is_some());
-                if !active { continue; }
-                if jumped || now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600 { wallet.stop_session().await; }
+                if active && (jumped || now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600) { wallet.stop_session().await; }
             }
         });
     }

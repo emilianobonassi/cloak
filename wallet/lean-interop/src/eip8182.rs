@@ -204,36 +204,13 @@ impl Eip8250Frame {
     /// Encodes this frame to canonical RLP; when `elide_proof` is true and `mode == PROOF`,
     /// replaces `data = claim(64) || proof` with `RLP([claim(64), len(proof)])` per EIP-8141.
     pub fn rlp_encode(&self, elide_proof: bool) -> Result<Vec<u8>, InteropError> {
-        let mut items = Vec::with_capacity(6);
-        items.push(rlp_u64(u64::from(self.mode)));
-        items.push(rlp_u64(u64::from(self.flags)));
-        match self.target {
-            Some(addr) => items.push(rlp_bytes(&addr)),
-            None => items.push(rlp_bytes(&[])),
-        }
-        items.push(rlp_list(&[
-            rlp_u64(self.execution_gas_limit),
-            rlp_u64(self.state_gas_limit),
-        ]));
-        items.push(rlp_u128(self.value_wei));
-        if self.mode == FRAME_MODE_PROOF {
+        let data_rlp = if self.mode == FRAME_MODE_PROOF {
             if self.data.len() < 64 {
-                return Err(InteropError::InvalidEnvelope(format!(
-                    "EIP-8141 PROOF frame data length {} < 64-byte claim",
-                    self.data.len()
-                )));
+                return Err(InteropError::InvalidEnvelope(format!("EIP-8141 PROOF frame data length {} < 64-byte claim", self.data.len())));
             }
-            if elide_proof {
-                let claim = &self.data[..64];
-                let proof_len = (self.data.len() - 64) as u64;
-                items.push(rlp_list(&[rlp_bytes(claim), rlp_u64(proof_len)]));
-            } else {
-                items.push(rlp_bytes(&self.data));
-            }
-        } else {
-            items.push(rlp_bytes(&self.data));
-        }
-        Ok(rlp_list(&items))
+            if elide_proof { rlp_list(&[rlp_bytes(&self.data[..64]), rlp_u64((self.data.len() - 64) as u64)]) } else { rlp_bytes(&self.data) }
+        } else { rlp_bytes(&self.data) };
+        Ok(crate::daisugi_rlp::rlp_encode_frame_tuple(self.mode, self.flags, self.target, self.execution_gas_limit, self.state_gas_limit, self.value_wei, data_rlp))
     }
 
     /// Builds a `DEP_VERIFY_FRAME_MODE` (`mode = 4`) frame for EIP-8288 dependency triples.

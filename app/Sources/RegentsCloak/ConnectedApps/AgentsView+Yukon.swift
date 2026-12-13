@@ -24,6 +24,8 @@ extension AgentsView {
                 }
             }
 
+            let wiredKey = yukonWiredKey(cfg)
+            let canCopyCmd = decision == .allow && yukonTools.yukonPath != nil
             HStack(spacing: 8) {
                 Button(yukonInstallingSkill ? "Installing…" : (yukonSkillInstalled ? "Update regents-yukon Skill" : "Install regents-yukon Skill")) {
                     installYukonSkill()
@@ -31,10 +33,16 @@ extension AgentsView {
                     .tip(settings.securityProfile.allowsAnyCloud ? "Download and install the regents-yukon SKILL.md locally." : "Switch Connections off Local only to download regents-yukon.")
                 if yukonSkillInstalled { StatusPill("Skill installed", .ready) }
                 Spacer(minLength: 4)
-                CopyButton("Copy Guarded Command", side: 22, concealed: true, text: yukonCommandText(cfg)).disabled(decision != .allow)
+                CopyButton("Copy Guarded Command", side: 22, concealed: true, text: yukonCommandText(cfg)).disabled(!canCopyCmd)
+                    .tip(yukonTools.yukonPath == nil ? "Install the yukon CLI and click Refresh Tools before copying." : (decision != .allow ? "Guardrails must be clear to copy the launch command." : "Copy the guarded launch command to clipboard."))
                 Button("Personal Fleets") {
                     if let url = URL(string: "https://regents.sh/keyfleet/personal") { NSWorkspace.shared.open(url) }
                 }.controlSize(.small).buttonStyle(.borderless)
+            }
+            if yukonTools.yukonPath == nil {
+                Text("`yukon` CLI not found in PATH. Install it and click Refresh Tools below.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            } else if wiredKey == nil {
+                Text("\(cfg.agentCLI) is not wired to Cloak yet — copied command will contain `<cloak-app-key>` placeholder until you wire it above.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             DownloadSourceLink(url: YukonRunnerConfig.skillURL)
 
@@ -64,6 +72,7 @@ extension AgentsView {
                     HStack(spacing: 6) {
                         StatusPill(yukonTools.yukonPath != nil ? "yukon ready" : "yukon missing", yukonTools.yukonPath != nil ? .ready : .off)
                         StatusPill(yukonTools.regentsPath != nil ? "regents ready" : "regents missing", yukonTools.regentsPath != nil ? .ready : .off)
+                        Button("Refresh Tools") { Task { await refreshYukonState() } }.controlSize(.small)
                     }
                 }
             }
@@ -117,10 +126,13 @@ extension AgentsView {
         }
     }
 
-    private func yukonCommandText(_ cfg: YukonRunnerConfig) -> String {
+    private func yukonWiredKey(_ cfg: YukonRunnerConfig) -> String? {
         let toolID = cfg.agentCLI == "claude" ? "claude-code" : cfg.agentCLI
-        let key = AgentAutoWirer.wiredAPIKey(toolID: toolID).flatMap { k in door.apps.contains { $0.matches(apiKey: k) } ? k : nil } ?? "<cloak-app-key>"
-        return YukonRunner.launchCommand(config: cfg, doorPort: settings.doorPort, apiKey: key, bundleID: Bundle.main.bundleIdentifier ?? "sh.regents.cloak")
+        return AgentAutoWirer.wiredAPIKey(toolID: toolID).flatMap { k in door.apps.contains { $0.matches(apiKey: k) } ? k : nil }
+    }
+
+    private func yukonCommandText(_ cfg: YukonRunnerConfig) -> String {
+        YukonRunner.launchCommand(config: cfg, doorPort: settings.doorPort, apiKey: yukonWiredKey(cfg) ?? "<cloak-app-key>", bundleID: Bundle.main.bundleIdentifier ?? "sh.regents.cloak")
     }
 
     private func installYukonSkill() {

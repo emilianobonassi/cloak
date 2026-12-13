@@ -114,6 +114,7 @@ enum PoidhRead: Hashable, Sendable {
 
 struct PoidhPage: Decodable, Sendable {
     var rows: [PoidhBounty] = []
+    let received: Date
     private var historical = 0, unsupported = 0, invalid = 0
     var exclusions: String {
         [historical > 0 ? "\(historical) Degen or v2" : nil,
@@ -122,10 +123,11 @@ struct PoidhPage: Decodable, Sendable {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
-    init() {}
+    init(received: Date = .now) { self.received = received }
 
     private enum CodingKeys: CodingKey { case items, url }
     init(from decoder: Decoder) throws {
+        self.received = .now
         var items = try decoder.container(keyedBy: CodingKeys.self).nestedUnkeyedContainer(forKey: .items)
         var seen = Set<PoidhID>()
         // One bad record must not hide its neighbors. Discard both copies of a duplicate.
