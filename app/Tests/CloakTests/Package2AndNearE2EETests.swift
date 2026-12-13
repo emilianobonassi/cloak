@@ -108,7 +108,13 @@ struct Package2AndNearE2EETests {
         let (aCode, aBody) = try await sendChat(pass: passA, prompt: "hello"); #expect(aCode == 503); #expect(aBody.contains("app_paused"))
         let (bCode, bBody) = try await sendChat(pass: passB, prompt: "hello"); #expect(bCode == 200); #expect(bBody.contains("ok-local"))
 
+        // Strict hardware-attested routes (.near) must fail closed and never silently downgrade to .local.
         #expect(door.updateAppPolicy(appB.id) { $0.route = .near; $0.allowedAlternatives = [.local] })
+        let (strictCode, strictBody) = try await sendChat(pass: passB, prompt: "hello")
+        #expect(strictCode == 503); #expect(!strictBody.contains("ok-local"))
+
+        // Non-strict cloud routes (.venice) fail over to allowedAlternatives when unavailable.
+        #expect(door.updateAppPolicy(appB.id) { $0.route = .venice; $0.allowedAlternatives = [.local] })
         let (fallbackCode, fallbackBody) = try await sendChat(pass: passB, prompt: "hello")
         #expect(fallbackCode == 200); #expect(fallbackBody.contains("ok-local")); #expect(door.requests.first?.route == .local)
 
