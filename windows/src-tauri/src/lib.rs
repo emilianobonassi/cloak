@@ -3274,8 +3274,12 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
             .then(|| build_taskmarket_local_corpus(rt, &cfg))
             .unwrap_or_default();
         let ctx = cloak_core::taskmarket::TaskmarketDispatchCtx {
-            include_raw_in_highlighted: false, require_export_output_path: false,
-            default_spend_policy: Some(&cfg.spend_policy), default_caller_label: Some("desktop-owner"),
+            include_raw_in_highlighted: false,
+            require_export_output_path: false,
+            allow_param_spend_policy: false,
+            allow_param_private_corpus: false,
+            default_spend_policy: Some(&cfg.spend_policy),
+            default_caller_label: Some("desktop-owner"),
             fallback_private_corpus: &corpus,
         };
         if let Some(val) = cloak_core::taskmarket::dispatch_taskmarket_action(&mut c, &rt.data_dir, action, params, &ctx).await

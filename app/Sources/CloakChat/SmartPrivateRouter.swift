@@ -161,8 +161,24 @@ public enum SmartPrivateRouter {
             return res
         }
         let trimmed = errorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
         let detail = trimmed.isEmpty ? nil : String(trimmed.prefix(120))
-        return .init(kind: acceptedPaidWork ? .acceptedOutcomeUncertain : .unavailable, cooldownSecs: 0, modelScopedCooldown: false, allowsFallback: !acceptedPaidWork, penalizesProviderHealth: false, requiresReconciliation: acceptedPaidWork, vendorDetail: detail)
+        let uncertain = acceptedPaidWork || [
+            "accepted_outcome_uncertain",
+            "payment_outcome_uncertain",
+            "settlement_ambiguous",
+        ].contains(where: lower.contains)
+        // Fail closed when FFI classification is unavailable: never retry another paid rail on
+        // user cancellation, auth/profile refusal, client error, or ambiguous settlement.
+        return .init(
+            kind: uncertain ? .acceptedOutcomeUncertain : .unavailable,
+            cooldownSecs: 0,
+            modelScopedCooldown: false,
+            allowsFallback: false,
+            penalizesProviderHealth: false,
+            requiresReconciliation: uncertain,
+            vendorDetail: detail
+        )
     }
 
     public static func preferredOrder(for preset: SmartPrivatePreset) -> [PrivateCloudRail] {

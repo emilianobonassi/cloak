@@ -713,7 +713,7 @@ struct TaskmarketView: View {
                     }
                 }
             }
-            PagedListFooter(total: store.actionQueue.count, visible: $actionQueueLimit, style: .push).controlSize(.mini)
+            PagedListFooter(total: store.actionQueue.count, visible: $actionQueueLimit, style: .push, controlSize: .mini)
         }.padding(6).background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
     }
     @ViewBuilder private var highlightedSection: some View {

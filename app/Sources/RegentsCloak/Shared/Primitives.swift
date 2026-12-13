@@ -381,15 +381,22 @@ struct CopyableMonoRow: View {
 /// Reusable incremental pagination button ("Show N more (M remaining)").
 struct PagedListFooter: View {
     enum Style { case standard, push, pushFullWidth, link, borderless }
-    let total: Int; @Binding var visible: Int; var step = 50; var verb = "Show"; var noun: String? = nil; var suffix = "remaining"; var style: Style = .standard
+    let total: Int
+    @Binding var visible: Int
+    var step = 50
+    var verb = "Show"
+    var noun: String? = nil
+    var suffix = "remaining"
+    var style: Style = .standard
+    var controlSize: ControlSize = .small
     var body: some View {
         let rem = total - visible
         if rem > 0 {
             let label = "\(verb) \(min(step, rem).formatted()) more\(noun.map { " \($0)" } ?? "") (\(rem.formatted()) \(suffix))"
             switch style {
-            case .standard: Button(label) { visible += step }.controlSize(.small).monospacedDigit().fixedSize()
-            case .push: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(.small).monospacedDigit().fixedSize()
-            case .pushFullWidth: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(.small).monospacedDigit().frame(maxWidth: .infinity)
+            case .standard: Button(label) { visible += step }.controlSize(controlSize).monospacedDigit().fixedSize()
+            case .push: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(controlSize).monospacedDigit().fixedSize()
+            case .pushFullWidth: Button(label) { visible += step }.buttonStyle(.cloakPush).controlSize(controlSize).monospacedDigit().frame(maxWidth: .infinity)
             case .link: Button(label) { visible += step }.buttonStyle(.link).font(.caption).monospacedDigit()
             case .borderless: Button(label) { visible += step }.buttonStyle(.borderless).font(.caption2).monospacedDigit()
             }

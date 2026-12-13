@@ -5,7 +5,7 @@
 use std::fs;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -164,7 +164,7 @@ impl OrbioService {
         }
     }
 
-    fn spawn_incognito_worker(&self, node_bin: &PathBuf, worker_script: &PathBuf) -> Result<SandboxedOrbioWorker, OrbioError> {
+    fn spawn_incognito_worker(&self, node_bin: &Path, worker_script: &Path) -> Result<SandboxedOrbioWorker, OrbioError> {
         SandboxedOrbioWorker::spawn(node_bin, worker_script, self.data_dir.join("orbio-worker-stderr.log"))
     }
 

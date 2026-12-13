@@ -552,19 +552,28 @@ async fn search_hf_repos(query: &str, limit: usize, config: &HfInspectConfig, fi
     }).collect();
     Ok(HfSearchResponse { query: trimmed.to_string(), hits, privacy_notice: HF_PRIVACY_NOTICE.into() })
 }
+struct MlxHostCaps {
+    is_apple_silicon: bool,
+    host_ram_bytes: u64,
+    host_free_disk_bytes: Option<u64>,
+}
+
 fn finalize_mlx_inspection(
-    meta: &mut MlxSnapshotMetadata, present_names: &BTreeSet<String>, shard_count: u32,
-    index_bytes: Option<&[u8]>, files: &[ArtifactFileEntry], is_apple_silicon: bool,
-    host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,
+    meta: &mut MlxSnapshotMetadata,
+    present_names: &BTreeSet<String>,
+    shard_count: u32,
+    index_bytes: Option<&[u8]>,
+    files: &[ArtifactFileEntry],
+    host: MlxHostCaps,
 ) -> (Vec<String>, CompatibilityVerdict, EstimatedMemoryRange) {
     meta.shard_count = shard_count;
     meta.has_tokenizer = present_names.contains("tokenizer.json") || present_names.contains("tokenizer_config.json");
     meta.has_chat_template = present_names.contains("chat_template.jinja") || present_names.contains("chat_template.json") || present_names.contains("tokenizer_config.json");
     meta.has_vision_processor = present_names.contains("preprocessor_config.json") || present_names.contains("processor_config.json");
     let missing_shards: Vec<String> = index_bytes.map(|b| parse_safetensors_index_shards(b).into_iter().filter(|s| !present_names.contains(s)).collect()).unwrap_or_default();
-    let compatibility = classify_mlx_compatibility(meta, is_apple_silicon, &missing_shards);
+    let compatibility = classify_mlx_compatibility(meta, host.is_apple_silicon, &missing_shards);
     let ctx = meta.max_position_embeddings.unwrap_or(8_192).clamp(2_048, 32_768);
-    let resource_estimate = estimate_mlx_memory_range(files, Some(meta), ctx, 1, host_ram_bytes, host_free_disk_bytes);
+    let resource_estimate = estimate_mlx_memory_range(files, Some(meta), ctx, 1, host.host_ram_bytes, host.host_free_disk_bytes);
     (missing_shards, compatibility, resource_estimate)
 }
 pub async fn search_hf_gguf_repos(query: &str, limit: usize, config: &HfInspectConfig,) -> Result<HfSearchResponse, StudioError> {
@@ -686,7 +695,14 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
             let sha = if name == "config.json" { Some(cfg_sha.clone()) } else { None };
             files.push(ArtifactFileEntry { path: name, size_bytes: sz, sha256: sha, role: role.into() }); } } files.sort_by(|a, b| a.path.cmp(&b.path));
     let idx_bytes = dir.join("model.safetensors.index.json").is_file().then(|| fs::read(dir.join("model.safetensors.index.json")).ok()).flatten().filter(|b| b.len() <= MAX_MLX_INDEX_BYTES);
-    let (missing_shards, compatibility, resource_estimate) = finalize_mlx_inspection(&mut meta, &present_names, shard_count, idx_bytes.as_deref(), &files, is_apple_silicon, host_ram_bytes, host_free_disk_bytes);
+    let (missing_shards, compatibility, resource_estimate) = finalize_mlx_inspection(
+        &mut meta,
+        &present_names,
+        shard_count,
+        idx_bytes.as_deref(),
+        &files,
+        MlxHostCaps { is_apple_silicon, host_ram_bytes, host_free_disk_bytes },
+    );
     let folder_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("mlx-snapshot").to_string(); let mut id_h = Sha256::new();
     id_h.update(format!("{}|{}|{}", dir.display(), cfg_sha, shard_count).as_bytes()); let artifact_id = format!("local-mlx-{}", &hex::encode(id_h.finalize())[..16]);
     // Local MLX inspection hashes config.json only; do NOT claim files_verified until every shard is hashed.
@@ -735,7 +751,18 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
         let idx_url = format!("{base}/{repo_id}/resolve/{commit_sha}/model.safetensors.index.json");
         fetch_bounded_small_file(&client, &idx_url, config.bearer_token.as_deref(), MAX_MLX_INDEX_BYTES).await.ok()
     } else { None };
-    let (missing_indexed_shards, compatibility, resource_estimate) = finalize_mlx_inspection(&mut meta, &present_names, shard_count, idx_bytes.as_deref(), &files, config.is_apple_silicon, config.host_ram_bytes, config.host_free_disk_bytes);
+    let (missing_indexed_shards, compatibility, resource_estimate) = finalize_mlx_inspection(
+        &mut meta,
+        &present_names,
+        shard_count,
+        idx_bytes.as_deref(),
+        &files,
+        MlxHostCaps {
+            is_apple_silicon: config.is_apple_silicon,
+            host_ram_bytes: config.host_ram_bytes,
+            host_free_disk_bytes: config.host_free_disk_bytes,
+        },
+    );
     let artifact_id = make_hf_artifact_id("mlx", &repo_id, &format!("mlx:{repo_id}@{commit_sha}"));
     let quant_note = meta.quantization_bits.map(|b| format!(" ({b}-bit MLX)")).unwrap_or_else(|| " (MLX)".into());
     let display_name = format!("{}{}", repo_id.split('/').next_back().unwrap_or(&repo_id), quant_note); let artifact = ModelArtifact {

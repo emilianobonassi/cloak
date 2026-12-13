@@ -196,7 +196,9 @@ pub unsafe extern "C" fn cloak_ffi_handle_open(
 ) -> u64 {
     let write_err = |err: FfiError| {
         if !out_error_json.is_null() {
-            unsafe { *out_error_json = to_c_string(response_json(Err(err))); }
+            unsafe {
+                *out_error_json = to_c_string(response_json(Err(err)));
+            }
         }
     };
     let out = catch_unwind(AssertUnwindSafe(|| {
@@ -206,8 +208,14 @@ pub unsafe extern "C" fn cloak_ffi_handle_open(
     }));
     match out {
         Ok(Ok(id)) => id,
-        Ok(Err(err)) => { write_err(err); 0 }
-        Err(_) => { write_err(FfiError::new("panic", "internal FFI panic")); 0 }
+        Ok(Err(err)) => {
+            write_err(err);
+            0
+        }
+        Err(_) => {
+            write_err(FfiError::new("panic", "internal FFI panic"));
+            0
+        }
     }
 }
 

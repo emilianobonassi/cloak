@@ -1156,7 +1156,13 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
         let dir = params.get("dataDir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
         let lp = params.get("spendLedgerPath").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let mut c = open_tm_with_ledger(Some(dir.clone()), lp)?;
-        let ctx = TaskmarketDispatchCtx { include_raw_in_highlighted: true, require_export_output_path: true, ..Default::default() };
+        let ctx = TaskmarketDispatchCtx {
+            include_raw_in_highlighted: true,
+            require_export_output_path: true,
+            allow_param_spend_policy: true,
+            allow_param_private_corpus: true,
+            ..Default::default()
+        };
         return ffi_runtime()
             .block_on(dispatch_taskmarket_action(&mut c, &dir, action, params, &ctx))
             .map_err(|e| match e { TaskmarketDispatchError::InvalidParams(m) => FfiError::invalid(m), TaskmarketDispatchError::Core(e) => tm_err(e) })?
@@ -1374,7 +1380,8 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
     } else {
         cloak_door::providers::shared_opengradient_service_existing_tor(data_dir.clone())
     };
-    let og_chat_ctx = || -> FfiResult<(Value, SpendPolicy, Option<Arc<Mutex<cloak_core::SpendLedger>>>)> {
+    type OgChatCtx = (Value, SpendPolicy, Option<Arc<Mutex<cloak_core::SpendLedger>>>);
+    let og_chat_ctx = || -> FfiResult<OgChatCtx> {
         let body = params.get("body").cloned().ok_or_else(|| FfiError::invalid("body JSON is required"))?;
         let policy = params.get("spendPolicy").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let skip = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);

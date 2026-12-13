@@ -107,43 +107,96 @@ pub async fn orbio_action(
             json_val(pending)
         }
         "complete_oauth" => {
-            let (state, code, iss) = (p.get("state").and_then(Value::as_str).unwrap_or(""), p.get("code").and_then(Value::as_str).unwrap_or(""), p.get("iss").and_then(Value::as_str));
-            json_val(svc.complete_oauth(profile, state, code, iss, via_tor).await.map_err(map_err)?)
+            let state = p.get("state").and_then(Value::as_str).unwrap_or("");
+            let code = p.get("code").and_then(Value::as_str).unwrap_or("");
+            let iss = p.get("iss").and_then(Value::as_str);
+            json_val(
+                svc.complete_oauth(profile, state, code, iss, via_tor)
+                    .await
+                    .map_err(map_err)?,
+            )
         }
-        "refresh_key_info" => json_val(svc.refresh_key_info(profile, via_tor).await.map_err(map_err)?),
-        "disconnect_local" => { svc.disconnect_local().await.map_err(map_err)?; json_val(svc.suite_status(profile)) }
+        "refresh_key_info" => {
+            json_val(svc.refresh_key_info(profile, via_tor).await.map_err(map_err)?)
+        }
+        "disconnect_local" => {
+            svc.disconnect_local().await.map_err(map_err)?;
+            json_val(svc.suite_status(profile))
+        }
         "revoke_upstream" => {
             let revoked = svc.revoke_upstream(profile, via_tor).await.map_err(map_err)?;
             Ok(json!({ "revoked": revoked, "status": svc.suite_status(profile) }))
         }
-        "list_private_models" => json_val(svc.list_private_models(profile, via_tor).await.map_err(map_err)?),
-        "list_gateway_models" => json_val(svc.list_gateway_models(profile, via_tor).await.map_err(map_err)?),
+        "list_private_models" => {
+            json_val(svc.list_private_models(profile, via_tor).await.map_err(map_err)?)
+        }
+        "list_gateway_models" => {
+            json_val(svc.list_gateway_models(profile, via_tor).await.map_err(map_err)?)
+        }
         "doctor" => {
-            let provider = p.get("provider").and_then(Value::as_str).and_then(OrbioServingProvider::parse).unwrap_or(OrbioServingProvider::Phala);
-            let model = p.get("model").and_then(Value::as_str).unwrap_or(DEFAULT_ORBIO_PHALA_MODEL);
+            let provider = p
+                .get("provider")
+                .and_then(Value::as_str)
+                .and_then(OrbioServingProvider::parse)
+                .unwrap_or(OrbioServingProvider::Phala);
+            let model = p
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_ORBIO_PHALA_MODEL);
             svc.doctor(profile, provider, model, via_tor).await.map_err(map_err)
         }
         "run_private_text" => {
-            let mut req: OrbioPrivateTextRequest = serde_json::from_value(p.clone()).map_err(|e| AppError::InvalidInput(format!("invalid private text request: {e}")))?;
-            if p.get("viaTor").is_none() { req.via_tor = via_tor; }
-            json_val(svc.run_private_text_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state, |_| {}).await.map_err(map_err)?)
+            let mut req: OrbioPrivateTextRequest = serde_json::from_value(p.clone())
+                .map_err(|e| AppError::InvalidInput(format!("invalid private text request: {e}")))?;
+            if p.get("viaTor").is_none() {
+                req.via_tor = via_tor;
+            }
+            json_val(
+                svc.run_private_text_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state, |_| {})
+                    .await
+                    .map_err(map_err)?,
+            )
         }
         "cancel" => {
-            let op_id = p.get("operationId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
-            let cancelled = match op_id { Some(id) => svc.cancel_operation(id), None => svc.cancel_all_active() > 0 };
+            let op_id = p
+                .get("operationId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let cancelled = match op_id {
+                Some(id) => svc.cancel_operation(id),
+                None => svc.cancel_all_active() > 0,
+            };
             Ok(json!({ "cancelled": cancelled }))
         }
-        "list_tools" => json_val(svc.list_tools(profile, via_tor).await.map_err(map_err)?),
-        "call_tool" => {
-            let mut req: OrbioToolCallRequest = serde_json::from_value(p.clone()).map_err(|e| AppError::InvalidInput(format!("invalid tool request: {e}")))?;
-            if p.get("viaTor").is_none() { req.via_tor = via_tor; }
-            json_val(svc.call_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state).await.map_err(map_err)?)
+        "list_tools" => {
+            json_val(svc.list_tools(profile, via_tor).await.map_err(map_err)?)
         }
-        "list_infra_tools" => json_val(svc.list_infra_tools(profile, via_tor).await.map_err(map_err)?),
+        "call_tool" => {
+            let mut req: OrbioToolCallRequest = serde_json::from_value(p.clone())
+                .map_err(|e| AppError::InvalidInput(format!("invalid tool request: {e}")))?;
+            if p.get("viaTor").is_none() {
+                req.via_tor = via_tor;
+            }
+            json_val(
+                svc.call_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state)
+                    .await
+                    .map_err(map_err)?,
+            )
+        }
+        "list_infra_tools" => {
+            json_val(svc.list_infra_tools(profile, via_tor).await.map_err(map_err)?)
+        }
         "call_infra" => {
-            let mut req: OrbioInfraCallRequest = serde_json::from_value(p.clone()).map_err(|e| AppError::InvalidInput(format!("invalid infra request: {e}")))?;
-            if p.get("viaTor").is_none() { req.via_tor = via_tor; }
-            json_val(svc.call_infra_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state).await.map_err(map_err)?)
+            let mut req: OrbioInfraCallRequest = serde_json::from_value(p.clone())
+                .map_err(|e| AppError::InvalidInput(format!("invalid infra request: {e}")))?;
+            if p.get("viaTor").is_none() {
+                req.via_tor = via_tor;
+            }
+            json_val(
+                svc.call_infra_tool_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state)
+                    .await
+                    .map_err(map_err)?,
+            )
         }
         "recent_receipts" => json_val(svc.recent_receipts()),
         other => Err(AppError::InvalidInput(format!("Unknown orbio_action '{other}'"))),

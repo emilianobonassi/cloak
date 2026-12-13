@@ -99,7 +99,10 @@ impl Session {
         }
         let Header { op } = parse(line)?;
         macro_rules! parse_do {
-            ($req:ty, |$r:ident| $expr:expr) => {{ let $r: $req = parse(line)?; $expr }};
+            ($req:ty, |$r:ident| $expr:expr) => {{
+                let $r: $req = parse(line)?;
+                $expr
+            }};
         }
         match op {
             Op::Phrase => phrase(),
@@ -111,45 +114,187 @@ impl Session {
                 Ok(Reply::Opened(opened))
             }
             Op::Sync => self.wallet()?.sync(report).await.map(Reply::Snapshot),
-            Op::Prewarm => parse_do!(PrewarmRequest, |r| self.wallet()?.prewarm(r.circuits.as_deref(), report).await.map(Reply::Artifacts)),
-            Op::Quote => parse_do!(QuoteRequest, |r| self.wallet()?.quote(&r.action, &r.broadcast).await.map(|q| Reply::Quote(Box::new(q)))),
-            Op::Send => parse_do!(SendRequest, |r| self.wallet()?.send(&r.quote, report).await.map(Reply::Sent)),
+            Op::Prewarm => parse_do!(PrewarmRequest, |r| {
+                self.wallet()?
+                    .prewarm(r.circuits.as_deref(), report)
+                    .await
+                    .map(Reply::Artifacts)
+            }),
+            Op::Quote => parse_do!(QuoteRequest, |r| {
+                self.wallet()?
+                    .quote(&r.action, &r.broadcast)
+                    .await
+                    .map(|q| Reply::Quote(Box::new(q)))
+            }),
+            Op::Send => parse_do!(SendRequest, |r| {
+                self.wallet()?.send(&r.quote, report).await.map(Reply::Sent)
+            }),
             Op::Faucet => self.wallet()?.faucet().await.map(Reply::Snapshot),
             Op::PoolStats => {
                 let req: PoolStatsRequest = parse(line).unwrap_or_default();
-                self.wallet()?.pool_stats(req.protocol.as_deref()).await.map(Reply::PoolStats)
+                self.wallet()?
+                    .pool_stats(req.protocol.as_deref())
+                    .await
+                    .map(Reply::PoolStats)
             }
             Op::NotesAndUtxos => Ok(Reply::Notes(self.wallet()?.notes_and_utxos().await)),
             Op::ActivityHistory => Ok(Reply::Activity(self.wallet()?.activity_history())),
             Op::SupportedChains => Ok(Reply::SupportedChains(chains::supported_chains_response())),
-            Op::PrivateSwapQuote => parse_do!(PrivateSwapQuoteRequest, |r| self.wallet()?.private_swap_quote(&r).await.map(|q| Reply::PrivateSwapQuote(Box::new(q)))),
-            Op::PrivateSwapExecute => parse_do!(PrivateSwapExecuteRequest, |r| self.wallet()?.private_swap_execute(&r, report).await.map(Reply::PrivateSwapExecute)),
-            Op::PrivateAiFundQuote => parse_do!(PrivateAIFundingQuoteRequest, |r| self.wallet()?.private_ai_fund_quote(&r).await.map(|q| Reply::PrivateAIFundingQuote(Box::new(q)))),
-            Op::PrivateAiFundExecute => parse_do!(PrivateAIFundingExecuteRequest, |r| self.wallet()?.private_ai_fund_execute(&r, report).await.map(Reply::PrivateAIFundingExecute)),
-            Op::EphemeralVaults => self.wallet()?.ephemeral_vaults().await.map(Reply::EphemeralVaults),
-            Op::SweepEphemeral => parse_do!(SweepEphemeralRequest, |r| self.wallet()?.sweep_ephemeral(r.address_index, report).await.map(Reply::SweepEphemeral)),
-            Op::AllocateEphemeralRecipient => parse_do!(crate::protocol::AllocateEphemeralRecipientRequest, |r| self.wallet()?.allocate_ephemeral_recipient(&r).map(Reply::AllocatedEphemeral)),
-            Op::PrivacyAudit => self.wallet()?.privacy_audit().await.map(|r| Reply::PrivacyAudit(Box::new(r))),
-            Op::HardwareDevices => parse_do!(hardware::HardwareDevicesRequest, |r| Ok(Reply::HardwareDevices(hardware::hardware_devices(&r)))),
-            Op::HardwareDeriveWallet => parse_do!(hardware::HardwareDeriveWalletRequest, |r| hardware::hardware_derive_wallet(&r).map(Reply::HardwareDeriveWallet)),
-            Op::PrivacyPoolsManifests => Ok(Reply::PrivacyPoolsManifests(crate::privacy_pools_tx::manifests_reply())),
-            Op::PrivacyPoolsRoutes => parse_do!(crate::privacy_pools_tx::PrivacyPoolsRoutesRequest, |r| crate::privacy_pools_tx::routes_reply(r.chain_id).map(Reply::PrivacyPoolsRoutes)),
-            Op::PrivacyPoolsPhase2Plan => parse_do!(crate::privacy_pools_phase2::Phase2HandoffPlanRequest, |r| crate::privacy_pools_phase2::build_phase2_handoff_plan(&r).map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))),
-            Op::PrivacyPoolsState => Ok(Reply::PrivacyPoolsLiveState(Box::new(self.wallet()?.privacy_pools_state()))),
-            Op::PrivacyPoolsPrewarm => parse_do!(crate::privacy_pools_live::PrivacyPoolsPrewarmRequest, |r| self.wallet()?.privacy_pools_prewarm(r.circuits.as_deref(), report).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))),
-            Op::PrivacyPoolsSync => self.wallet()?.privacy_pools_sync().await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s))),
-            Op::PrivacyPoolsPrepare => parse_do!(crate::privacy_pools_live::PrivacyPoolsPrepareRequest, |r| self.wallet()?.privacy_pools_prepare(&r).await.map(|p| Reply::PrivacyPoolsPreparedPlan(Box::new(p)))),
-            Op::PrivacyPoolsExecute => parse_do!(crate::privacy_pools_live::PrivacyPoolsExecuteRequest, |r| self.wallet()?.privacy_pools_execute(&r, report).await.map(|r| Reply::PrivacyPoolsExecuted(Box::new(r)))),
-            Op::PrivacyPoolsReconcile => parse_do!(crate::privacy_pools_live::PrivacyPoolsReconcileRequest, |r| self.wallet()?.privacy_pools_reconcile(r.op_id.as_deref()).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))),
-            Op::PqFramesCapabilities => parse_do!(crate::frames_account::PqFramesCapabilitiesRequest, |r| Ok(Reply::PqFramesCapabilities(crate::frames_account::capabilities_reply(r.chain_id)))),
-            Op::PqFramesPlanPreview => parse_do!(crate::frames_account::PqFramesPlanPreviewRequest, |r| crate::frames_account::build_dev_plan_preview(&r).map(|p| Reply::PqFramesPlanPreview(Box::new(p)))),
-            Op::LeanPcsStatus => parse_do!(crate::lean_pcs::LeanPcsStatusRequest, |r| { let w = self.wallet()?; crate::lean_pcs::handle_status(&w.keys, w.network.chain_id(), &r).map(Reply::LeanPcsStatus) }),
-            Op::LeanPcsProvePrototypeMembership => parse_do!(crate::lean_pcs::LeanPcsProveRequest, |r| { let w = self.wallet()?; crate::lean_pcs::handle_prove_prototype(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProvePrototypeMembership) }),
-            Op::LeanPcsProveWhirClaim => parse_do!(crate::lean_pcs::LeanPcsWhirRequest, |r| { let w = self.wallet()?; crate::lean_pcs::handle_prove_whir(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProveWhirClaim) }),
+            Op::PrivateSwapQuote => parse_do!(PrivateSwapQuoteRequest, |r| {
+                self.wallet()?
+                    .private_swap_quote(&r)
+                    .await
+                    .map(|q| Reply::PrivateSwapQuote(Box::new(q)))
+            }),
+            Op::PrivateSwapExecute => parse_do!(PrivateSwapExecuteRequest, |r| {
+                self.wallet()?
+                    .private_swap_execute(&r, report)
+                    .await
+                    .map(Reply::PrivateSwapExecute)
+            }),
+            Op::PrivateAiFundQuote => parse_do!(PrivateAIFundingQuoteRequest, |r| {
+                self.wallet()?
+                    .private_ai_fund_quote(&r)
+                    .await
+                    .map(|q| Reply::PrivateAIFundingQuote(Box::new(q)))
+            }),
+            Op::PrivateAiFundExecute => parse_do!(PrivateAIFundingExecuteRequest, |r| {
+                self.wallet()?
+                    .private_ai_fund_execute(&r, report)
+                    .await
+                    .map(Reply::PrivateAIFundingExecute)
+            }),
+            Op::EphemeralVaults => self
+                .wallet()?
+                .ephemeral_vaults()
+                .await
+                .map(Reply::EphemeralVaults),
+            Op::SweepEphemeral => parse_do!(SweepEphemeralRequest, |r| {
+                self.wallet()?
+                    .sweep_ephemeral(r.address_index, report)
+                    .await
+                    .map(Reply::SweepEphemeral)
+            }),
+            Op::AllocateEphemeralRecipient => {
+                parse_do!(crate::protocol::AllocateEphemeralRecipientRequest, |r| {
+                    self.wallet()?
+                        .allocate_ephemeral_recipient(&r)
+                        .map(Reply::AllocatedEphemeral)
+                })
+            }
+            Op::PrivacyAudit => self
+                .wallet()?
+                .privacy_audit()
+                .await
+                .map(|r| Reply::PrivacyAudit(Box::new(r))),
+            Op::HardwareDevices => parse_do!(hardware::HardwareDevicesRequest, |r| {
+                Ok(Reply::HardwareDevices(hardware::hardware_devices(&r)))
+            }),
+            Op::HardwareDeriveWallet => parse_do!(hardware::HardwareDeriveWalletRequest, |r| {
+                hardware::hardware_derive_wallet(&r).map(Reply::HardwareDeriveWallet)
+            }),
+            Op::PrivacyPoolsManifests => {
+                Ok(Reply::PrivacyPoolsManifests(crate::privacy_pools_tx::manifests_reply()))
+            }
+            Op::PrivacyPoolsRoutes => {
+                parse_do!(crate::privacy_pools_tx::PrivacyPoolsRoutesRequest, |r| {
+                    crate::privacy_pools_tx::routes_reply(r.chain_id).map(Reply::PrivacyPoolsRoutes)
+                })
+            }
+            Op::PrivacyPoolsPhase2Plan => {
+                parse_do!(crate::privacy_pools_phase2::Phase2HandoffPlanRequest, |r| {
+                    crate::privacy_pools_phase2::build_phase2_handoff_plan(&r)
+                        .map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))
+                })
+            }
+            Op::PrivacyPoolsState => Ok(Reply::PrivacyPoolsLiveState(Box::new(
+                self.wallet()?.privacy_pools_state(),
+            ))),
+            Op::PrivacyPoolsPrewarm => {
+                parse_do!(crate::privacy_pools_live::PrivacyPoolsPrewarmRequest, |r| {
+                    self.wallet()?
+                        .privacy_pools_prewarm(r.circuits.as_deref(), report)
+                        .await
+                        .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
+                })
+            }
+            Op::PrivacyPoolsSync => self
+                .wallet()?
+                .privacy_pools_sync()
+                .await
+                .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s))),
+            Op::PrivacyPoolsPrepare => {
+                parse_do!(crate::privacy_pools_live::PrivacyPoolsPrepareRequest, |r| {
+                    self.wallet()?
+                        .privacy_pools_prepare(&r)
+                        .await
+                        .map(|p| Reply::PrivacyPoolsPreparedPlan(Box::new(p)))
+                })
+            }
+            Op::PrivacyPoolsExecute => {
+                parse_do!(crate::privacy_pools_live::PrivacyPoolsExecuteRequest, |r| {
+                    self.wallet()?
+                        .privacy_pools_execute(&r, report)
+                        .await
+                        .map(|res| Reply::PrivacyPoolsExecuted(Box::new(res)))
+                })
+            }
+            Op::PrivacyPoolsReconcile => {
+                parse_do!(crate::privacy_pools_live::PrivacyPoolsReconcileRequest, |r| {
+                    self.wallet()?
+                        .privacy_pools_reconcile(r.op_id.as_deref())
+                        .await
+                        .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
+                })
+            }
+            Op::PqFramesCapabilities => {
+                parse_do!(crate::frames_account::PqFramesCapabilitiesRequest, |r| {
+                    Ok(Reply::PqFramesCapabilities(
+                        crate::frames_account::capabilities_reply(r.chain_id),
+                    ))
+                })
+            }
+            Op::PqFramesPlanPreview => {
+                parse_do!(crate::frames_account::PqFramesPlanPreviewRequest, |r| {
+                    crate::frames_account::build_dev_plan_preview(&r)
+                        .map(|p| Reply::PqFramesPlanPreview(Box::new(p)))
+                })
+            }
+            Op::LeanPcsStatus => parse_do!(crate::lean_pcs::LeanPcsStatusRequest, |r| {
+                let w = self.wallet()?;
+                crate::lean_pcs::handle_status(&w.keys, w.network.chain_id(), &r)
+                    .map(Reply::LeanPcsStatus)
+            }),
+            Op::LeanPcsProvePrototypeMembership => {
+                parse_do!(crate::lean_pcs::LeanPcsProveRequest, |r| {
+                    let w = self.wallet()?;
+                    crate::lean_pcs::handle_prove_prototype(
+                        w.network.chain_id(),
+                        w.meta.recovery_complete,
+                        &r,
+                    )
+                    .map(Reply::LeanPcsProvePrototypeMembership)
+                })
+            }
+            Op::LeanPcsProveWhirClaim => parse_do!(crate::lean_pcs::LeanPcsWhirRequest, |r| {
+                let w = self.wallet()?;
+                crate::lean_pcs::handle_prove_whir(
+                    w.network.chain_id(),
+                    w.meta.recovery_complete,
+                    &r,
+                )
+                .map(Reply::LeanPcsProveWhirClaim)
+            }),
             Op::LeanPcsBuildEnvelope => {
                 let req: crate::lean_pcs::LeanPcsBuildEnvelopeRequest = parse(line)?;
                 let w = self.wallet()?;
-                let resp = crate::lean_pcs::handle_build_envelope(&w.keys, w.network.chain_id(), w.meta.recovery_complete, &req).await?;
+                let resp = crate::lean_pcs::handle_build_envelope(
+                    &w.keys,
+                    w.network.chain_id(),
+                    w.meta.recovery_complete,
+                    &req,
+                )
+                .await?;
                 w.meta.lean_pcs_submissions.push(LeanPcsSubmissionRecord {
                     profile_id: resp.profile_id.clone(),
                     spec_digest_hex: resp.spec_digest_hex.clone(),
@@ -162,13 +307,40 @@ impl Session {
                 let _ = w.persist_metadata_if_saved();
                 Ok(Reply::LeanPcsBuildEnvelope(resp))
             }
-            Op::LeanPcsBenchmark => { let w = self.wallet()?; crate::lean_pcs::handle_benchmark(&w.keys, w.network.chain_id()).map(Reply::LeanPcsBenchmark) }
-            Op::SyncCacheStatus => { let w = self.wallet()?; Ok(Reply::SyncCacheStatus(w.sync_cache.status(w.network.chain_id()))) }
-            Op::InstallSyncCache => parse_do!(crate::sync_cache::InstallSyncCacheRequest, |r| self.wallet()?.install_sync_cache(&r).await.map(Reply::SyncCacheStatus)),
+            Op::LeanPcsBenchmark => {
+                let w = self.wallet()?;
+                crate::lean_pcs::handle_benchmark(&w.keys, w.network.chain_id())
+                    .map(Reply::LeanPcsBenchmark)
+            }
+            Op::SyncCacheStatus => {
+                let w = self.wallet()?;
+                Ok(Reply::SyncCacheStatus(
+                    w.sync_cache.status(w.network.chain_id()),
+                ))
+            }
+            Op::InstallSyncCache => parse_do!(crate::sync_cache::InstallSyncCacheRequest, |r| {
+                self.wallet()?
+                    .install_sync_cache(&r)
+                    .await
+                    .map(Reply::SyncCacheStatus)
+            }),
             Op::StealthAddress => self.wallet()?.stealth_address().map(Reply::StealthAddress),
-            Op::ResolveEns => parse_do!(crate::stealth::ResolveEnsRequest, |r| self.wallet()?.resolve_ens(&r).await.map(Reply::ResolvedEns)),
-            Op::PrepareTypedIntent => parse_do!(crate::typed_intents::PrepareTypedIntentRequest, |r| self.wallet()?.prepare_typed_intent(&r).map(Reply::TypedIntentDryRun)),
-            Op::Bn254Advisory => Ok(Reply::Bn254Advisory(crate::typed_intents::bn254_advisory())),
+            Op::ResolveEns => parse_do!(crate::stealth::ResolveEnsRequest, |r| {
+                self.wallet()?
+                    .resolve_ens(&r)
+                    .await
+                    .map(Reply::ResolvedEns)
+            }),
+            Op::PrepareTypedIntent => {
+                parse_do!(crate::typed_intents::PrepareTypedIntentRequest, |r| {
+                    self.wallet()?
+                        .prepare_typed_intent(&r)
+                        .map(Reply::TypedIntentDryRun)
+                })
+            }
+            Op::Bn254Advisory => Ok(Reply::Bn254Advisory(
+                crate::typed_intents::bn254_advisory(),
+            )),
         }
     }
 

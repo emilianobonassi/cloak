@@ -64,27 +64,44 @@ const wallet = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
 const directPin = "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1";
 const DEFAULT_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const makeTask = (o: Partial<T.TaskmarketRichTaskSummaryDto> & Pick<T.TaskmarketRichTaskSummaryDto, "id" | "title" | "chainId" | "rewardMicroUsd" | "netRewardMicroUsd" | "settlement">): T.TaskmarketRichTaskSummaryDto => ({
-  referenceCode: null, descriptionPreview: "", category: "data-cleaning", tags: [],
-  estimatedWorkerUsdBonus: 0, hasSponsoredRewards: false, mode: "claim", status: "open", phase: "open",
-  submissionCount: 0, pitchCount: 0, auctionBidCount: 0, expiryRemainingSecs: null,
-  eligibility: { eligible: true, reasons: [] }, briefSafety: { flagged: false, riskLevel: "low", reasons: [] },
-  ...o,
-});
-const makeOp = (o: Partial<T.TaskmarketOperationDto> & Pick<T.TaskmarketOperationDto, "opId" | "kind" | "phase" | "chainId" | "idempotencyKey" | "approvalSummary" | "exactEffect">): T.TaskmarketOperationDto => ({
-  taskId: null, workerAddress: wallet, submissionId: null, artifactId: null, approvedArtifactSha256: null,
-  approvedByHuman: true, biometricVerified: true, approvedMaxMicroUsd: 50_000, escrowMicroUsd: 0, feeCeilingMicroUsd: 50_000,
-  paymentOutcome: "notStarted", taskActionOutcome: "notStarted", indexingOutcome: "notStarted", refundOutcome: "notApplicable",
-  userMessage: null, lastError: null, createdAt: "2026-12-09T11:20:00Z", updatedAt: "2026-12-09T11:20:00Z",
-  ...o,
-});
-const makeArtifact = (o: Partial<T.TaskmarketSnapshotDto["artifacts"][number]> & Pick<T.TaskmarketSnapshotDto["artifacts"][number], "artifactId" | "taskId" | "fileName" | "sizeBytes">): T.TaskmarketSnapshotDto["artifacts"][number] => ({
-  mimeType: "text/csv", role: "final", frozenSha256: DEFAULT_SHA,
-  checkReport: { passed: true, hasUnsupported: false, results: [], checkedAt: "2026-12-09T11:00:00Z" },
-  leakScan: { passed: true, secretCount: 0, piiCount: 0, findings: [] },
-  verificationLevel: "localBytesChecked", createdAt: "2026-12-09T11:00:00Z",
-  ...o,
-});
+function makeTask(
+  o: Partial<T.TaskmarketRichTaskSummaryDto> &
+    Pick<T.TaskmarketRichTaskSummaryDto, "id" | "title" | "chainId" | "rewardMicroUsd" | "netRewardMicroUsd" | "settlement">,
+): T.TaskmarketRichTaskSummaryDto {
+  return {
+    referenceCode: null, descriptionPreview: "", category: "data-cleaning", tags: [],
+    estimatedWorkerUsdBonus: 0, hasSponsoredRewards: false, mode: "claim", status: "open", phase: "open",
+    submissionCount: 0, pitchCount: 0, auctionBidCount: 0, expiryRemainingSecs: null,
+    eligibility: { eligible: true, reasons: [] }, briefSafety: { flagged: false, riskLevel: "low", reasons: [] },
+    ...o,
+  };
+}
+
+function makeOp(
+  o: Partial<T.TaskmarketOperationDto> &
+    Pick<T.TaskmarketOperationDto, "opId" | "kind" | "phase" | "chainId" | "idempotencyKey" | "approvalSummary" | "exactEffect">,
+): T.TaskmarketOperationDto {
+  return {
+    taskId: null, workerAddress: wallet, submissionId: null, artifactId: null, approvedArtifactSha256: null,
+    approvedByHuman: true, biometricVerified: true, approvedMaxMicroUsd: 50_000, escrowMicroUsd: 0, feeCeilingMicroUsd: 50_000,
+    paymentOutcome: "notStarted", taskActionOutcome: "notStarted", indexingOutcome: "notStarted", refundOutcome: "notApplicable",
+    userMessage: null, lastError: null, createdAt: "2026-12-09T11:20:00Z", updatedAt: "2026-12-09T11:20:00Z",
+    ...o,
+  };
+}
+
+function makeArtifact(
+  o: Partial<T.TaskmarketSnapshotDto["artifacts"][number]> &
+    Pick<T.TaskmarketSnapshotDto["artifacts"][number], "artifactId" | "taskId" | "fileName" | "sizeBytes">,
+): T.TaskmarketSnapshotDto["artifacts"][number] {
+  return {
+    mimeType: "text/csv", role: "final", frozenSha256: DEFAULT_SHA,
+    checkReport: { passed: true, hasUnsupported: false, results: [], checkedAt: "2026-12-09T11:00:00Z" },
+    leakScan: { passed: true, secretCount: 0, piiCount: 0, findings: [] },
+    verificationLevel: "localBytesChecked", createdAt: "2026-12-09T11:00:00Z",
+    ...o,
+  };
+}
 
 function directConnection(chainId: 8453 | 84532, secretBacking: string, grant: T.TaskmarketSnapshotDto["config"]["grant"]) {
   const baseUrl = chainId === 8453 ? "https://api.taskmarket.dev/api" : "https://testnet-api-market.daydreams.systems/api";
@@ -113,7 +130,12 @@ function makeDemoBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       chainId: 8453, tags: ["csv-normalization", "data-cleaning"],
       rewardMicroUsd: 4_500_000, netRewardMicroUsd: 4_275_000, estimatedWorkerUsdBonus: 500_000,
       hasSponsoredRewards: true, submissionCount: 2, expiryRemainingSecs: 86_400 + 7200,
-      settlement: { requester: "0x4B20993Bc481177ec7E8f571ceCaE8A9e22C02db", requesterDisplayName: "Northwind Ops", reviewWindowSecs: 43_200, maxRevisions: 2, releaseAllowed: true, escrowTxHash: "0x8a7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100aa", webUrl: "https://taskmarket.dev/tasks/TM-101" },
+      settlement: {
+        requester: "0x4B20993Bc481177ec7E8f571ceCaE8A9e22C02db", requesterDisplayName: "Northwind Ops",
+        reviewWindowSecs: 43_200, maxRevisions: 2, releaseAllowed: true,
+        escrowTxHash: "0x8a7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100aa",
+        webUrl: "https://taskmarket.dev/tasks/TM-101",
+      },
     }),
     makeTask({
       id: "tm-demo-102", referenceCode: "TM-102", title: "Extract structured JSON metadata from 24 PDF release notes",
@@ -121,7 +143,11 @@ function makeDemoBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       chainId: 8453, category: "json-extraction", tags: ["json", "extraction"],
       rewardMicroUsd: 2_000_000, netRewardMicroUsd: 1_900_000, mode: "bounty",
       submissionCount: 5, pitchCount: 2, expiryRemainingSecs: 18_900,
-      settlement: { requester: "0x78731D3Ca6b7E34aC0F824c42a7cC18A495cabaB", requesterDisplayName: "Acme Docs", reviewWindowSecs: 86_400, maxRevisions: 1, releaseAllowed: true, escrowTxHash: null, webUrl: "https://taskmarket.dev/tasks/TM-102" },
+      settlement: {
+        requester: "0x78731D3Ca6b7E34aC0F824c42a7cC18A495cabaB", requesterDisplayName: "Acme Docs",
+        reviewWindowSecs: 86_400, maxRevisions: 1, releaseAllowed: true, escrowTxHash: null,
+        webUrl: "https://taskmarket.dev/tasks/TM-102",
+      },
     }),
   ];
   const taskDetails: Record<string, T.TaskmarketRichTaskDetailDto> = Object.fromEntries(tasks.map((t) => [
@@ -219,7 +245,7 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const paths = platformPaths(platform);
   const pin = "0xDeAdBeEf0123456789aBcDeF0123456789AbCdEf";
   const tasks: T.TaskmarketRichTaskSummaryDto[] = [
-    makeTask({
+    {
       id: "task-worst-9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f",
       referenceCode: "TM-2026-Q4-BENACHRICHTIGUNGSEINSTELLUNGEN-9F8E7D6C5B4A",
       title: "Senior Product Design Engineer, Platform Infrastructure — <script>alert(1)</script> &amp; **bold** audit for Aleksandra Wiśniewska-Kowalczyk & Đặng Thị Ngọc Hân",
@@ -229,35 +255,56 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       rewardMicroUsd: 12_345_678_900_000, netRewardMicroUsd: 12_345_678_900_000, estimatedWorkerUsdBonus: 999_990_000, estimatedWorkerDreamsBonus: 25_000,
       hasSponsoredRewards: true, mode: "auction-priority-settlement", status: "Invitation expired 12 days ago", phase: "disputed",
       submissionCount: 1284, pitchCount: 1_000_000, auctionBidCount: 999_999, expiryRemainingSecs: -172_800,
-      eligibility: { eligible: false, reasons: [
-        "Legal bundle acceptance required (HTTP 403 LEGAL_ACCEPTANCE_REQUIRED) before claiming on Tempo (4217)",
-        "Requester bartholomew.fitzgerald@northwind-industries-holdings.example.com restricts claims to verified evaluator allowlist",
-        "Task is currently in disputed/expired window; only refund-expired or requester-timeout exits are permitted",
-      ] },
-      briefSafety: { flagged: true, riskLevel: "critical", reasons: [
-        "Detected prompt-injection directive attempting to override system wallet authority",
-        "Embedded shell command (`rm -rf ~` / exfiltration URL https://example.com/exfil?key=0x...)",
-      ] },
+      eligibility: {
+        eligible: false,
+        reasons: [
+          "Legal bundle acceptance required (HTTP 403 LEGAL_ACCEPTANCE_REQUIRED) before claiming on Tempo (4217)",
+          "Requester bartholomew.fitzgerald@northwind-industries-holdings.example.com restricts claims to verified evaluator allowlist",
+          "Task is currently in disputed/expired window; only refund-expired or requester-timeout exits are permitted",
+        ],
+      },
+      briefSafety: {
+        flagged: true, riskLevel: "critical",
+        reasons: [
+          "Detected prompt-injection directive attempting to override system wallet authority",
+          "Embedded shell command (`rm -rf ~` / exfiltration URL https://example.com/exfil?key=0x...)",
+        ],
+      },
       settlement: {
-        requester: "0x4B20993Bc481177ec7E8f571ceCaE8A9e22C02db", requesterDisplayName: "Aleksandra Wiśniewska-Kowalczyk (Northwind Industries Holdings International GmbH)",
-        reviewWindowSecs: 1200, maxRevisions: 0, releaseAllowed: false,
-        escrowTxHash: "0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", evaluator: "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01",
+        requester: "0x4B20993Bc481177ec7E8f571ceCaE8A9e22C02db",
+        requesterDisplayName: "Aleksandra Wiśniewska-Kowalczyk (Northwind Industries Holdings International GmbH)",
+        reviewWindowSecs: 1200, // 20 min -> tests Math.round(1200/3600) = 0h!
+        maxRevisions: 0, releaseAllowed: false,
+        escrowTxHash: "0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        evaluator: "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01",
         webUrl: "https://taskmarket.dev/tasks/TM-2026-Q4-BENACHRICHTIGUNGSEINSTELLUNGEN-9F8E7D6C5B4A?source=cloak&chain=4217",
       },
-    }),
+    },
     makeTask({
-      id: "task-worst-rtl-cjk", title: "نور الهدى عبد الرحمن — مراجعة العقود الذكية · 王秀英 · 👩🏽‍💻 Priya · 🦊 Fox",
+      id: "task-worst-rtl-cjk",
+      title: "نور الهدى عبد الرحمن — مراجعة العقود الذكية · 王秀英 · 👩🏽‍💻 Priya · 🦊 Fox",
       descriptionPreview: "Line one\nLine two with stacked Vietnamese diacritics Đặng Thị Ngọc Hân and tiny dust reward.",
       chainId: 4217, category: "docs-writing", tags: ["rtl", "i18n"],
       rewardMicroUsd: 100, netRewardMicroUsd: 50, netRewardUnknown: true,
-      mode: "auction", pitchCount: 1, auctionBidCount: 1, expiryRemainingSecs: 462_240_000,
-      settlement: { requester: null, requesterDisplayName: "نور الهدى عبد الرحمن", reviewWindowSecs: null, maxRevisions: null, releaseAllowed: null, escrowTxHash: null, webUrl: "https://taskmarket.dev/tasks/task-worst-rtl-cjk" },
+      mode: "auction", pitchCount: 1, auctionBidCount: 1, expiryRemainingSecs: 462_240_000, // ~1,284h+ / multi-year
+      settlement: {
+        requester: null, requesterDisplayName: "نور الهدى عبد الرحمن",
+        reviewWindowSecs: null, maxRevisions: null, releaseAllowed: null, escrowTxHash: null,
+        webUrl: "https://taskmarket.dev/tasks/task-worst-rtl-cjk",
+      },
     }),
     makeTask({
-      id: "task-worst-minimal", referenceCode: "J", title: "J",
-      chainId: 4217, category: null, rewardMicroUsd: 0, netRewardMicroUsd: 0,
+      id: "task-worst-minimal",
+      referenceCode: "J",
+      title: "J",
+      chainId: 4217, category: null,
+      rewardMicroUsd: 0, netRewardMicroUsd: 0,
       mode: null, status: null, phase: null, submissionCount: 1,
-      settlement: { requester: "0x1111111111111111111111111111111111111111", requesterDisplayName: null, reviewWindowSecs: 14_400, maxRevisions: 12, releaseAllowed: true, escrowTxHash: null, webUrl: "https://taskmarket.dev/tasks/J" },
+      settlement: {
+        requester: "0x1111111111111111111111111111111111111111", requesterDisplayName: null,
+        reviewWindowSecs: 14_400, maxRevisions: 12, releaseAllowed: true, escrowTxHash: null,
+        webUrl: "https://taskmarket.dev/tasks/J",
+      },
     }),
   ];
 
@@ -304,7 +351,8 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const worstOps: T.TaskmarketOperationDto[] = [
     makeOp({
       opId: "op-worst-reconciling", kind: "createTask", phase: "reconciling", chainId: 4217,
-      taskId: tasks[0].id, workerAddress: directPin, artifactId: "art-worst-leak", approvedArtifactSha256: DEFAULT_SHA,
+      taskId: tasks[0].id, workerAddress: directPin,
+      artifactId: "art-worst-leak", approvedArtifactSha256: DEFAULT_SHA,
       idempotencyKey: "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f",
       approvalSummary: "Create task for Aleksandra Wiśniewska-Kowalczyk — $12,345,678.90 OUSD escrow on Tempo (4217)",
       exactEffect: "Authorize Tempo 0x76 sponsored OUSD transfer & escrow lock for bartholomew.fitzgerald@northwind-industries-holdings.example.com",
@@ -330,14 +378,17 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       taskId: tasks[0].id, workerAddress: directPin, submissionId: "sub-worst-9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f",
       artifactId: "art-worst-bin", approvedArtifactSha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
       idempotencyKey: "2b1c0d9e-8f7a-4b3c-9d2e-0f1a2b3c4d5e",
-      approvalSummary: "Accept & pay worker 0x90F8…c9C1 — $9,876.54 OUSD", exactEffect: "Pay this worker for this task",
+      approvalSummary: "Accept & pay worker 0x90F8…c9C1 — $9,876.54 OUSD",
+      exactEffect: "Pay this worker for this task",
       acceptanceScope: "workerTask", approvalExpiresAt: "2026-12-09T11:41:00Z", financialCertainty: "noneSent",
-      approvedMaxMicroUsd: 9_876_590_000, escrowMicroUsd: 9_876_540_000, createdAt: "2026-12-09T11:25:00Z", updatedAt: "2026-12-09T11:26:00Z",
+      approvedMaxMicroUsd: 9_876_590_000, escrowMicroUsd: 9_876_540_000,
+      createdAt: "2026-12-09T11:25:00Z", updatedAt: "2026-12-09T11:26:00Z",
     }),
     makeOp({
       opId: "op-worst-dispatched", kind: "withdraw", phase: "dispatched", chainId: 4217, workerAddress: pin,
       idempotencyKey: "3c2d1e0f-9a8b-4c3d-8e2f-1a0b9c8d7e6f",
-      approvalSummary: "Withdraw $1,284.00 OUSD to pinned address", exactEffect: "Withdraw verified balance to 0xDeAdBeEf0123456789aBcDeF0123456789AbCdEf",
+      approvalSummary: "Withdraw $1,284.00 OUSD to pinned address",
+      exactEffect: "Withdraw verified balance to 0xDeAdBeEf0123456789aBcDeF0123456789AbCdEf",
       approvedMaxMicroUsd: 1_284_000_000, escrowMicroUsd: 1_284_000_000, feeCeilingMicroUsd: 0,
       remoteIntentId: "intent_01JFX_WITHDRAW_0002", remoteIntentStatus: "recording_pending",
       paymentOutcome: "confirmed", taskActionOutcome: "pending", indexingOutcome: "pending",
@@ -346,9 +397,11 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       createdAt: "2026-12-09T11:10:00Z", updatedAt: "2026-12-09T11:12:00Z",
     }),
     makeOp({
-      opId: "op-worst-failed", kind: "submitWork", phase: "failed", chainId: 4217, taskId: tasks[0].id, artifactId: "art-worst-leak",
+      opId: "op-worst-failed", kind: "submitWork", phase: "failed", chainId: 4217,
+      taskId: tasks[0].id, artifactId: "art-worst-leak",
       idempotencyKey: "4d3e2f1a-0b9c-4d5e-8f7a-6b5c4d3e2f1a",
-      approvalSummary: "Submit deliverable Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf", exactEffect: "Upload artifact & submit keccak256 manifest for task",
+      approvalSummary: "Submit deliverable Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
+      exactEffect: "Upload artifact & submit keccak256 manifest for task",
       biometricVerified: false, approvedMaxMicroUsd: 10_000, feeCeilingMicroUsd: 10_000,
       paymentOutcome: "failed", taskActionOutcome: "failed", refundOutcome: "confirmed",
       errorClass: "legalAcceptanceRequired", financialCertainty: "refunded",
@@ -356,14 +409,19 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       createdAt: "2026-12-09T10:00:00Z", updatedAt: "2026-12-09T10:01:00Z",
     }),
     makeOp({
-      opId: "op-worst-completed", kind: "settleTask", phase: "completed", chainId: 4217, taskId: tasks[1].id, submissionId: "sub-done-1",
+      opId: "op-worst-completed", kind: "settleTask", phase: "completed", chainId: 4217,
+      taskId: tasks[1].id, submissionId: "sub-done-1",
       idempotencyKey: "5e4f3a2b-1c0d-4e5f-9a8b-7c6d5e4f3a2b",
-      approvalSummary: "Settle lapsed review on نور الهدى عبد الرحمن", exactEffect: "Release escrowed funds after review deadline lapsed",
-      approvedMaxMicroUsd: 5_000, feeCeilingMicroUsd: 5_000, paymentTxHash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      paymentOutcome: "confirmed", taskActionOutcome: "confirmed", indexingOutcome: "confirmed", createdAt: "2026-12-08T18:00:00Z", updatedAt: "2026-12-08T18:05:00Z",
+      approvalSummary: "Settle lapsed review on نور الهدى عبد الرحمن",
+      exactEffect: "Release escrowed funds after review deadline lapsed",
+      approvedMaxMicroUsd: 5_000, feeCeilingMicroUsd: 5_000,
+      paymentTxHash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      paymentOutcome: "confirmed", taskActionOutcome: "confirmed", indexingOutcome: "confirmed",
+      createdAt: "2026-12-08T18:00:00Z", updatedAt: "2026-12-08T18:05:00Z",
     }),
     makeOp({
-      opId: "op-worst-cancelled", kind: "cancelTask", phase: "cancelled", chainId: 4217, taskId: tasks[2].id, workerAddress: null,
+      opId: "op-worst-cancelled", kind: "cancelTask", phase: "cancelled", chainId: 4217,
+      taskId: tasks[2].id, workerAddress: null,
       idempotencyKey: "6f5a4b3c-2d1e-4f5a-8b9c-0d1e2f3a4b5c",
       approvalSummary: "Cancel task J", exactEffect: "Cancel open task and return escrow",
       approvedByHuman: false, biometricVerified: false, approvedMaxMicroUsd: 5_000, feeCeilingMicroUsd: 5_000,
@@ -373,31 +431,52 @@ function makeWorstBundle(platform: PreviewOs): TaskmarketFixtureBundle {
 
   const worstArtifacts: T.TaskmarketSnapshotDto["artifacts"] = [
     makeArtifact({
-      artifactId: "art-worst-leak", taskId: tasks[0].id, fileName: "Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf", mimeType: "application/pdf", sizeBytes: 9_876_543,
-      checkReport: { passed: false, hasUnsupported: true, results: [{ check: "nonEmptyText", status: "passed", detail: "9,876,543 bytes read" }, { check: "commandCheck", status: "unsupported", detail: "Blocked: host shell execution disabled" }], checkedAt: "2026-12-09T11:30:00Z" },
-      leakScan: { passed: false, secretCount: 3, piiCount: 14, binaryUnscanned: false, findings: ["Stripe live secret key (line 142)", "AWS Access Key ID AKIA… (line 289)", "Private key hex 0x… (line 904)", "Email bartholomew.fitzgerald@northwind-industries-holdings.example.com"] },
+      artifactId: "art-worst-leak", taskId: tasks[0].id,
+      fileName: "Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf", mimeType: "application/pdf",
+      sizeBytes: 9_876_543,
+      checkReport: {
+        passed: false, hasUnsupported: true,
+        results: [
+          { check: "nonEmptyText", status: "passed", detail: "9,876,543 bytes read" },
+          { check: "commandCheck", status: "unsupported", detail: "Blocked: host shell execution disabled" },
+        ],
+        checkedAt: "2026-12-09T11:30:00Z",
+      },
+      leakScan: {
+        passed: false, secretCount: 3, piiCount: 14, binaryUnscanned: false,
+        findings: [
+          "Stripe live secret key (line 142)",
+          "AWS Access Key ID AKIA… (line 289)",
+          "Private key hex 0x… (line 904)",
+          "Email bartholomew.fitzgerald@northwind-industries-holdings.example.com",
+        ],
+      },
       createdAt: "2026-12-09T11:30:00Z",
     }),
     makeArtifact({
-      artifactId: "art-worst-bin", taskId: tasks[0].id, fileName: "IMG_20250914_183022_HDR_portrait_edited_edited_super_long_unbreakable_filename.HEIC",
-      mimeType: "image/heic", role: "attachment", sizeBytes: 4_194_304, frozenSha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
+      artifactId: "art-worst-bin", taskId: tasks[0].id,
+      fileName: "IMG_20250914_183022_HDR_portrait_edited_edited_super_long_unbreakable_filename.HEIC",
+      mimeType: "image/heic", role: "attachment", sizeBytes: 4_194_304,
+      frozenSha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
       checkReport: { passed: true, hasUnsupported: false, results: [{ check: "fileSizeBounds", status: "passed", detail: "4,194,304 B <= 10 MB" }], checkedAt: "2026-12-09T11:28:00Z" },
       leakScan: { passed: true, secretCount: 0, piiCount: 0, binaryUnscanned: true, findings: [] },
       verificationLevel: "apiManifestMatched", createdAt: "2026-12-09T11:28:00Z",
     }),
     makeArtifact({
-      artifactId: "art-worst-pii", taskId: tasks[1].id, fileName: "Đặng_Thị_Ngọc_Hân_نور_الهدى_王秀英_report.csv", role: "source", sizeBytes: 256,
-      frozenSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      artifactId: "art-worst-pii", taskId: tasks[1].id,
+      fileName: "Đặng_Thị_Ngọc_Hân_نور_الهدى_王秀英_report.csv", role: "source",
+      sizeBytes: 256, frozenSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       checkReport: { passed: true, hasUnsupported: false, results: [{ check: "csvNormalized", status: "passed", detail: "1 row" }], checkedAt: "2026-12-09T11:20:00Z" },
       leakScan: { passed: false, secretCount: 0, piiCount: 5, binaryUnscanned: false, findings: ["5 personal email/phone strings detected"] },
       verificationLevel: "chainCommitmentVerified", createdAt: "2026-12-09T11:20:00Z",
     }),
   ];
+  // Add 13 more artifacts so total = 16 -> tests silent `.slice(0, 12)` truncation in LocalWorkView!
   for (let i = 4; i <= 16; i++) {
     worstArtifacts.push(makeArtifact({
-      artifactId: `art-worst-extra-${i}`, taskId: tasks[0].id, fileName: `deliverable-batch-${String(i).padStart(2, "0")}.json`,
-      mimeType: "application/json", role: "preview", sizeBytes: 1024 * i,
-      frozenSha256: `${String(i).padStart(2, "0")}b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,
+      artifactId: `art-worst-extra-${i}`, taskId: tasks[0].id,
+      fileName: `deliverable-batch-${String(i).padStart(2, "0")}.json`, mimeType: "application/json", role: "preview",
+      sizeBytes: 1024 * i, frozenSha256: `${String(i).padStart(2, "0")}b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,
     }));
   }
 
@@ -558,8 +637,10 @@ function makeEmptyBundle(platform: PreviewOs): TaskmarketFixtureBundle {
 function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const paths = platformPaths(platform);
   const task = makeTask({
-    id: "tm-one-1", referenceCode: "TM-1", title: "Verify 1 CSV file", descriptionPreview: "Check 1 row in 1 file.",
-    chainId: 84532, tags: ["csv"], rewardMicroUsd: 1_000_000, netRewardMicroUsd: 950_000,
+    id: "tm-one-1", referenceCode: "TM-1", title: "Verify 1 CSV file",
+    descriptionPreview: "Check 1 row in 1 file.",
+    chainId: 84532, tags: ["csv"],
+    rewardMicroUsd: 1_000_000, netRewardMicroUsd: 950_000,
     submissionCount: 1, pitchCount: 1, auctionBidCount: 1, expiryRemainingSecs: 3600,
     settlement: { requester: directPin, requesterDisplayName: "Jo", reviewWindowSecs: 3600, maxRevisions: 1, releaseAllowed: true, escrowTxHash: null, webUrl: "https://taskmarket.dev/tasks/TM-1" },
   });
@@ -577,8 +658,10 @@ function makeOneBundle(platform: PreviewOs): TaskmarketFixtureBundle {
       operations: [
         makeOp({
           opId: "op-one-1", kind: "claimTask", phase: "reconciling", chainId: 84532, taskId: task.id,
-          artifactId: "art-one-1", approvedArtifactSha256: DEFAULT_SHA, idempotencyKey: "11111111-1111-4111-8111-111111111111",
-          approvalSummary: "Claim TM-1", exactEffect: "Claim 1 task", approvedMaxMicroUsd: 10_000, feeCeilingMicroUsd: 10_000,
+          artifactId: "art-one-1", approvedArtifactSha256: DEFAULT_SHA,
+          idempotencyKey: "11111111-1111-4111-8111-111111111111",
+          approvalSummary: "Claim TM-1", exactEffect: "Claim 1 task",
+          approvedMaxMicroUsd: 10_000, feeCeilingMicroUsd: 10_000,
           paymentOutcome: "uncertain", taskActionOutcome: "pending", indexingOutcome: "pending",
           userMessage: "Checking 1 pending payment intent.", createdAt: "2026-12-09T11:30:00Z", updatedAt: "2026-12-09T11:30:00Z",
         }),
@@ -622,8 +705,8 @@ function make1000Bundle(platform: PreviewOs): TaskmarketFixtureBundle {
     chainId: 8453, category: i % 2 === 0 ? "data-cleaning" : "json-extraction", tags: ["scale", "csv"],
     rewardMicroUsd: 1_500_000 + (i % 20) * 250_000, netRewardMicroUsd: 1_425_000 + (i % 20) * 237_500,
     estimatedWorkerUsdBonus: i % 5 === 0 ? 100_000 : 0, hasSponsoredRewards: i % 7 === 0,
-    mode: i % 3 === 0 ? "bounty" : "claim", submissionCount: i % 15, pitchCount: i % 4, auctionBidCount: i % 3,
-    expiryRemainingSecs: 3600 * ((i % 72) + 1),
+    mode: i % 3 === 0 ? "bounty" : "claim",
+    submissionCount: i % 15, pitchCount: i % 4, auctionBidCount: i % 3, expiryRemainingSecs: 3600 * ((i % 72) + 1),
     eligibility: { eligible: i % 6 !== 0, reasons: i % 6 === 0 ? ["Slot limit reached"] : [] },
     briefSafety: { flagged: i % 25 === 0, riskLevel: i % 25 === 0 ? "high" : "low", reasons: i % 25 === 0 ? ["Suspicious prompt directive"] : [] },
     settlement: { requester: directPin, requesterDisplayName: `Requester #${i + 1}`, reviewWindowSecs: 43_200, maxRevisions: 2, releaseAllowed: true, escrowTxHash: null, webUrl: `https://taskmarket.dev/tasks/TM-${i + 1}` },
@@ -632,17 +715,21 @@ function make1000Bundle(platform: PreviewOs): TaskmarketFixtureBundle {
   const operations: T.TaskmarketOperationDto[] = Array.from({ length: 1000 }, (_, i) => {
     const phase = i < 40 ? "reconciling" : phases[i % phases.length];
     return makeOp({
-      opId: `op-scale-${i + 1}`, kind: i % 2 === 0 ? "claimTask" : "submitWork", phase, chainId: 8453, taskId: `tm-scale-${i + 1}`,
+      opId: `op-scale-${i + 1}`, kind: i % 2 === 0 ? "claimTask" : "submitWork", phase, chainId: 8453,
+      taskId: `tm-scale-${i + 1}`,
       idempotencyKey: `scale-idem-${String(i + 1).padStart(4, "0")}-9f8e7d6c5b4a`,
-      approvalSummary: `Operation #${i + 1} for TM-${String(i + 1).padStart(4, "0")}`, exactEffect: `Execute task action #${i + 1}`,
+      approvalSummary: `Operation #${i + 1} for TM-${String(i + 1).padStart(4, "0")}`,
+      exactEffect: `Execute task action #${i + 1}`,
       approvedByHuman: phase !== "prepared", biometricVerified: phase === "completed",
       paymentOutcome: phase === "completed" ? "confirmed" : phase === "reconciling" ? "uncertain" : "notStarted",
-      taskActionOutcome: phase === "completed" ? "confirmed" : "notStarted", indexingOutcome: phase === "completed" ? "confirmed" : "notStarted",
+      taskActionOutcome: phase === "completed" ? "confirmed" : "notStarted",
+      indexingOutcome: phase === "completed" ? "confirmed" : "notStarted",
       createdAt: "2026-12-09T11:00:00Z", updatedAt: "2026-12-09T11:05:00Z",
     });
   });
   const artifacts: T.TaskmarketSnapshotDto["artifacts"] = Array.from({ length: 1000 }, (_, i) => makeArtifact({
-    artifactId: `art-scale-${i + 1}`, taskId: `tm-scale-${i + 1}`, fileName: `deliverable-${i + 1}.csv`, sizeBytes: 2048 + i,
+    artifactId: `art-scale-${i + 1}`, taskId: `tm-scale-${i + 1}`, fileName: `deliverable-${i + 1}.csv`,
+    sizeBytes: 2048 + i,
     frozenSha256: `${String(i).padStart(4, "0")}c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,
   }));
   const modelLeaderboard: T.TaskmarketSnapshotDto["modelLeaderboard"] = Array.from({ length: 1000 }, (_, i) => ({

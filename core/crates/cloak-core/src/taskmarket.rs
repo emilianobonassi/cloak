@@ -3204,6 +3204,13 @@ impl From<TaskmarketError> for TaskmarketDispatchError {
 pub struct TaskmarketDispatchCtx<'a> {
     pub include_raw_in_highlighted: bool,
     pub require_export_output_path: bool,
+    /// Only trusted native host bridges (e.g. macOS Swift `cloak-ffi`) may accept caller-supplied
+    /// `spendPolicy` params; untrusted WebView IPC (Windows/Linux Tauri) must leave this `false`
+    /// so `default_spend_policy` is authoritative.
+    pub allow_param_spend_policy: bool,
+    /// Only trusted native host bridges may accept caller-supplied `privateCorpus` params;
+    /// untrusted WebView IPC must leave this `false` so `fallback_private_corpus` is authoritative.
+    pub allow_param_private_corpus: bool,
     pub default_spend_policy: Option<&'a SpendPolicy>,
     pub default_caller_label: Option<&'a str>,
     pub fallback_private_corpus: &'a [(String, String)],
@@ -3274,8 +3281,16 @@ enum SharedTaskmarketAction {
 fn to_dispatch_val<T: Serialize>(v: T) -> Result<Value, TaskmarketDispatchError> {
     serde_json::to_value(v).map_err(|e| TaskmarketDispatchError::Core(TaskmarketError::InvalidState(e.to_string())))
 }
-fn resolve_dispatch_corpus(raw: Vec<[String; 2]>, fallback: &[(String, String)]) -> Vec<(String, String)> {
-    if raw.is_empty() { fallback.to_vec() } else { raw.into_iter().map(|[l, d]| (l, d)).collect() }
+fn resolve_dispatch_corpus(
+    raw: Vec<[String; 2]>,
+    fallback: &[(String, String)],
+    allow_param: bool,
+) -> Vec<(String, String)> {
+    if !allow_param || raw.is_empty() {
+        fallback.to_vec()
+    } else {
+        raw.into_iter().map(|[l, d]| (l, d)).collect()
+    }
 }
 /// Shared cross-host dispatcher for the core Taskmarket actions used identically by `cloak-ffi` (macOS) and `windows/src-tauri` (Windows/Linux).
 /// Returns `Ok(None)` when `action` is host-specific (e.g. OS biometric approval, snapshot decoration, MCP/companion helpers).
@@ -3354,7 +3369,11 @@ pub async fn dispatch_taskmarket_action(
                 None => c.load_vault_signer()?.ok_or_else(|| TaskmarketError::InvalidState("No Taskmarket wallet configured in vault; create or import one first.".into()))?,
             };
             let adp = c.build_adapter(c.journal.get(op_id).map_or(0, |o| o.approved_max_micro_usd))?;
-            let pol = spend_policy.as_ref().or(ctx.default_spend_policy).cloned().unwrap_or_default();
+            let pol = if ctx.allow_param_spend_policy {
+                spend_policy.as_ref().or(ctx.default_spend_policy).cloned().unwrap_or_default()
+            } else {
+                ctx.default_spend_policy.cloned().unwrap_or_default()
+            };
             to_dispatch_val(c.execute_op(op_id, adp.as_ref(), &signer, caller_auth.as_ref(), &pol).await?)?
         }
         SharedTaskmarketAction::RetryOp { op_id, caller_auth } => {
@@ -3369,21 +3388,21 @@ pub async fn dispatch_taskmarket_action(
         SharedTaskmarketAction::ActionQueue { limit, cursor, caller_auth } => { let adp = c.build_adapter(0)?; c.get_action_queue(adp.as_ref(), limit.unwrap_or(20), cursor.as_deref(), caller_auth.as_ref()).await? }
         SharedTaskmarketAction::TermsBounds { chain_id } => c.build_adapter(0)?.terms_bounds(chain_id.or(Some(c.config.chain_id))).await?,
         SharedTaskmarketAction::StageAndCheckArtifact { task_id, source_path, file_name, mime_type, role, checks, scrub_metadata, private_corpus } => {
-            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus);
+            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus, ctx.allow_param_private_corpus);
             to_dispatch_val(c.stage_artifact_with_options(&task_id, &source_path, &file_name, &mime_type, role.as_deref().unwrap_or("final"), &checks, scrub_metadata.unwrap_or(true), &corpus)?)?
         }
         SharedTaskmarketAction::RegisterMarginBudget { task_id, reward_micro_usd, margin_cap_bps, harness_id } => {
             to_dispatch_val(register_task_margin_budget(data_dir, &task_id, reward_micro_usd, margin_cap_bps.unwrap_or(c.config.worker_margin_cap_bps), harness_id.as_deref())?)?
         }
         SharedTaskmarketAction::AbstractTask { private_corpus, input } => {
-            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus);
+            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus, ctx.allow_param_private_corpus);
             to_dispatch_val(c.compile_clean_room(input, data_dir, &corpus)?)?
         }
         SharedTaskmarketAction::DeabstractSubmission(input) => to_dispatch_val(c.deabstract_submission(input, false)?)?,
         SharedTaskmarketAction::ApplyReintegration { session_id, approved_manifest_sha256 } => to_dispatch_val(c.apply_clean_room_reintegration(&session_id, &approved_manifest_sha256)?)?,
         SharedTaskmarketAction::RegisterHoldoutSuite { draft_id, task_id, pass_threshold_pct, checks } => to_dispatch_val(c.register_holdout_suite(draft_id, task_id, pass_threshold_pct.unwrap_or(100), checks)?)?,
         SharedTaskmarketAction::DraftTaskRequest { caller_label, private_corpus, input } => {
-            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus);
+            let corpus = resolve_dispatch_corpus(private_corpus, ctx.fallback_private_corpus, ctx.allow_param_private_corpus);
             to_dispatch_val(c.draft_task_request(input, caller_label.as_deref(), false, data_dir, &corpus)?)?
         }
         SharedTaskmarketAction::PrepareCreateTaskFromDraft { draft_id, fee_ceiling_micro_usd, caller_label } => to_dispatch_val(c.prepare_create_task_from_draft(&draft_id, fee_ceiling_micro_usd.unwrap_or(10_000), caller_label.as_deref())?)?,
