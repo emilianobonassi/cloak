@@ -122,29 +122,13 @@ public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
         case policyEpoch, postureHash, hardBlockedScopes, capturedAt
     }
 
-    public init(
-        policyEpoch: UInt64,
-        postureHash: String,
-        dimensions: PolicyDimensions = .init(),
-        hardBlockedScopes: [CapabilityScope] = CapabilityScope.hardBlockedScopes,
-        capturedAt: Date = .now
-    ) {
-        self.policyEpoch = policyEpoch
-        self.postureHash = postureHash
-        self.dimensions = dimensions
-        self.hardBlockedScopes = hardBlockedScopes
-        self.capturedAt = capturedAt
-    }
-
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            policyEpoch: try c.decode(UInt64.self, forKey: .policyEpoch),
-            postureHash: try c.decode(String.self, forKey: .postureHash),
-            dimensions: try PolicyDimensions(from: decoder),
-            hardBlockedScopes: try c.decodeIfPresent([CapabilityScope].self, forKey: .hardBlockedScopes) ?? CapabilityScope.hardBlockedScopes,
-            capturedAt: try c.decode(Date.self, forKey: .capturedAt)
-        )
+        policyEpoch = try c.decode(UInt64.self, forKey: .policyEpoch)
+        postureHash = try c.decode(String.self, forKey: .postureHash)
+        dimensions = try PolicyDimensions(from: decoder)
+        hardBlockedScopes = try c.decodeIfPresent([CapabilityScope].self, forKey: .hardBlockedScopes) ?? CapabilityScope.hardBlockedScopes
+        capturedAt = try c.decode(Date.self, forKey: .capturedAt)
     }
 
     public func encode(to encoder: any Encoder) throws {
