@@ -126,6 +126,8 @@ export function PrivacyPoolsPanel({
   const assetSyms = Array.from(new Set([...Object.keys(state?.spendableByAsset ?? {}), ...Object.keys(state?.pendingByAsset ?? {})]));
   const notes = state?.notes ?? [], inFlight = state?.inFlightOps ?? [], cached = state?.cachedCircuits?.length ?? 0;
   const canOperate = Boolean(onlineAllowed && sidecarVerified && canSend && state?.workerAvailable);
+  const hasSpendable = Object.values(state?.spendableByAsset ?? {}).some((v) => Number(v) > 0);
+  const hasRagequitEligible = notes.some((n) => n.ragequitEligible);
 
   return (
     <div className="space-y-4">
@@ -163,7 +165,7 @@ export function PrivacyPoolsPanel({
             <div className="grid gap-2.5 sm:grid-cols-2">{assetSyms.map((sym) => { const pending = state?.pendingByAsset?.[sym]; return <SubtlePanel key={sym} className="min-w-0 p-3 space-y-1"><p className="text-[11.5px] text-sec [overflow-wrap:anywhere]">{sym} · Spendable</p><p className="text-[18px] font-semibold tabular-nums [overflow-wrap:anywhere]">{formatDecimalString(state?.spendableByAsset?.[sym] ?? "0")} {sym}</p>{pending && pending !== "0" && <div className="flex flex-wrap items-center gap-2 text-[11.5px]"><StatusPill tone="amber" icon={<Clock aria-hidden="true" className="h-3 w-3" />}>ASP Pending</StatusPill><span className="tabular-nums text-sec [overflow-wrap:anywhere]">+{formatDecimalString(pending)} {sym}</span></div>}</SubtlePanel>; })}</div>
           )}
         </div>
-        {canSend && <div className="flex flex-wrap items-center gap-2 pt-1">{(Object.keys(OP_META) as PrivacyPoolsOpKind[]).map((k) => { const { btn, Icon, primary } = OP_META[k]; return <button key={k} type="button" className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={!canOperate} onClick={() => openOp(k)}><Icon aria-hidden="true" className="h-3.5 w-3.5" /><span>{btn}</span></button>; })}</div>}
+        {canSend && <div className="flex flex-wrap items-center gap-2 pt-1">{(Object.keys(OP_META) as PrivacyPoolsOpKind[]).map((k) => { const { btn, Icon, primary } = OP_META[k]; const noNotes = (k === "relayed_withdraw" || k === "private_transfer") ? !hasSpendable : (k === "ragequit_public_exit" ? !hasRagequitEligible : false); return <button key={k} type="button" className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={!canOperate || noNotes} title={noNotes ? (k === "ragequit_public_exit" ? "No ragequit-eligible notes on this chain." : "No ASP-approved spendable notes yet.") : undefined} onClick={() => openOp(k)}><Icon aria-hidden="true" className="h-3.5 w-3.5" /><span>{btn}</span></button>; })}</div>}
       </SectionCard>
 
       {notes.length > 0 && (

@@ -65,14 +65,23 @@ function LaunchAtLogin({ stamp }: { stamp: AppStateSnapshot }) {
 
 type BackupPill = ["green" | "amber" | "neutral", string];
 
-function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPrivateFunds }: { platform: CloakPlatform; securityProfile: SecurityProfile; onOpenFunds: () => void; onOpenPrivateFunds: () => void }) {
-  const [status, setStatus] = useState<{ operating: boolean; evm: ShieldedWalletStatusDto; zcash: boolean } | null>(null), [error, setError] = useState<string | null>(null);
-  useEffect(() => { void Promise.all([cloakIpc.listVaultWallets(), shieldedWalletIpc.status(), rpc<{ hasWallet: boolean }>("zcash_wallet_call", { op: "status" })]).then(([wallets, evm, zcash]) => setStatus({ operating: wallets.length > 0, evm, zcash: zcash.hasWallet }), (err) => setError(errText(err))); }, []);
-  const pending: BackupPill = ["neutral", error ? "Unknown" : "Checking…"], device = deviceNoun(platform);
+function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPrivateFunds }: { platform: CloakPlatform; securityProfile: SecurityProfile; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void }) {
+  const [status, setStatus] = useState<{ operating: boolean | null; evm: ShieldedWalletStatusDto | null; zcash: { hasWallet: boolean; isOpen?: boolean } | null } | null>(null), [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    void Promise.allSettled([cloakIpc.listVaultWallets(), shieldedWalletIpc.status(), rpc<{ hasWallet: boolean; isOpen?: boolean }>("zcash_wallet_call", { op: "status" })]).then(([wR, eR, zR]) => {
+      const errs: string[] = [];
+      if (wR.status === "rejected") errs.push(`Operating wallets: ${errText(wR.reason)}`);
+      if (eR.status === "rejected") errs.push(`Private Funds EVM: ${errText(eR.reason)}`);
+      if (zR.status === "rejected") errs.push(`Private Funds Zcash: ${errText(zR.reason)}`);
+      setError(errs.length ? errs.join(" · ") : null);
+      setStatus({ operating: wR.status === "fulfilled" ? wR.value.length > 0 : null, evm: eR.status === "fulfilled" ? eR.value : null, zcash: zR.status === "fulfilled" ? zR.value : null });
+    });
+  }, []);
+  const pending: BackupPill = ["neutral", "Checking…"], unknown: BackupPill = ["neutral", "Unknown"], device = deviceNoun(platform);
   const rows: Array<{ title: string; caption: string; pill: BackupPill; label: string; ariaLabel: string; onClick: () => void; blocked: string | null }> = [
-    { title: "Operating Wallets", caption: "Venice, Boundless, Surplus, Arc, Taskmarket · exported via encrypted .cloakvault v1.", pill: status ? (status.operating ? ["green", "Active · .cloakvault"] : ["neutral", "Not set up"]) : pending, label: "Back Up…", ariaLabel: "Back Up Operating Wallets", onClick: onOpenFunds, blocked: securityProfile === "localOnly" ? "Turn on zkAPI only or Cloud allowed above to back up." : null },
-    { title: "Private Funds · EVM", caption: "Separate 12-word seed — never included in .cloakvault v1 backups.", pill: status ? (status.evm.isOpen ? ["amber", "Active · 12-word"] : status.evm.hasWallet ? ["amber", "Locked · 12-word"] : ["neutral", "Not created"]) : pending, label: "Open…", ariaLabel: "Open Private Funds · EVM", onClick: onOpenPrivateFunds, blocked: null },
-    { title: "Private Funds · Zcash", caption: "Isolated 24-word ZIP-32 seed + birthday height — back up with Reveal 24-word Seed.", pill: status ? (status.zcash ? ["amber", "Active · 24-word"] : ["neutral", "Not created"]) : pending, label: "Open…", ariaLabel: "Open Private Funds · Zcash", onClick: onOpenPrivateFunds, blocked: null },
+    { title: "Operating Wallets", caption: "Venice, Boundless, Surplus, Arc, Taskmarket · exported via encrypted .cloakvault v1.", pill: !status ? pending : status.operating === null ? unknown : (status.operating ? ["green", "Active · .cloakvault"] : ["neutral", "Not set up"]), label: "Back Up…", ariaLabel: "Back Up Operating Wallets", onClick: onOpenFunds, blocked: securityProfile === "localOnly" ? "Turn on zkAPI only or Cloud allowed above to back up." : null },
+    { title: "Private Funds · EVM", caption: "Separate 12-word seed — never included in .cloakvault v1 backups.", pill: !status ? pending : !status.evm ? unknown : (status.evm.isOpen ? ["amber", "Active · 12-word"] : status.evm.hasWallet ? ["amber", "Locked · 12-word"] : ["neutral", "Not created"]), label: "Open…", ariaLabel: "Open Private Funds · EVM", onClick: () => onOpenPrivateFunds("evm"), blocked: null },
+    { title: "Private Funds · Zcash", caption: "Isolated 24-word ZIP-32 seed + birthday height — back up with Reveal 24-word Seed.", pill: !status ? pending : !status.zcash ? unknown : (status.zcash.isOpen ? ["amber", "Active · 24-word"] : status.zcash.hasWallet ? ["amber", "Locked · 24-word"] : ["neutral", "Not created"]), label: "Open…", ariaLabel: "Open Private Funds · Zcash", onClick: () => onOpenPrivateFunds("zcash"), blocked: null },
   ];
   return (
     <SectionCard headingId="wallet-backups-heading" title="Wallet Backups" className="p-5 space-y-3">
@@ -101,7 +110,7 @@ export function GeneralView({
   onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>; onUpdateRule: (patch: FirewallRulePatch) => Promise<void>;
   onChangeSaveChatHistory: (v: boolean) => void; onSelectProfile: (profile: SecurityProfile) => Promise<void>;
   onSelectPreset: (preset: FirewallPreset) => Promise<void>; onOpenAppsFirewall: () => void; onOpenQuickBar: () => Promise<void>;
-  onPreviewTripwire: () => Promise<void>; onOpenTour: () => void; onRestoreDefaults: () => Promise<void>; onOpenFunds: () => void; onOpenPrivateFunds: () => void; onAnnounce: (msg: string) => void;
+  onPreviewTripwire: () => Promise<void>; onOpenTour: () => void; onRestoreDefaults: () => Promise<void>; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void; onAnnounce: (msg: string) => void;
   checkUpdates: boolean; onUpdatesChecked: () => void; trustProofsRequestSeq?: number; phonePairRequestSeq?: number;
 }) {
   const [tab, setTab] = useState<SettingsTab>(requestedTab?.tab ?? "preferences"), [modal, setModal] = useState<null | "credits" | "restore" | "trust">(null);

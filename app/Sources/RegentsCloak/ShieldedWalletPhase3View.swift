@@ -89,8 +89,17 @@ struct ShieldedPrivateSwapView: View {
             sellAmountDecimal: sellAmount.trimmingCharacters(in: .whitespacesAndNewlines), maxSlippageBps: maxSlippageBps, preferredRail: preferredRail)
     }
 
+    private var availableRails: [ShieldedBridgeRail] {
+        sourceChainId == destinationChainId
+            ? ShieldedBridgeRail.allCases.filter { $0 != .across }
+            : ShieldedBridgeRail.allCases.filter { $0 != .cow }
+    }
+    private var isSameChainSameToken: Bool { sourceChainId == destinationChainId && sellTokenSymbol == buyTokenSymbol }
+    private var isRailIncompatible: Bool { (preferredRail == .cow && sourceChainId != destinationChainId) || (preferredRail == .across && sourceChainId == destinationChainId) }
+    private var isMainnetPreviewOnly: Bool { !sourceChainId.isTestnet }
+
     var body: some View {
-        TimelineView(.everyMinute) { content(nowUnix: Int64($0.date.timeIntervalSince1970)) }
+        TimelineView(.periodic(from: .now, by: activeQuote == nil ? 60 : 1)) { content(nowUnix: Int64($0.date.timeIntervalSince1970)) }
             .task { if chains.isEmpty { await reloadChains() } }
     }
 
@@ -115,13 +124,16 @@ struct ShieldedPrivateSwapView: View {
                 Picker("Sell", selection: $sellTokenSymbol) { Text("USDC").tag("USDC"); Text("ETH").tag("ETH") }.disabled(isSubmitting)
                 LabeledContent("Amount") { TextField("", text: $sellAmount, prompt: Text("100")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).frame(width: 140).disabled(isSubmitting) }
                 Picker("Receive", selection: $buyTokenSymbol) { Text("ETH").tag("ETH"); Text("USDC").tag("USDC") }.disabled(isSubmitting)
-                Picker("Venue rail", selection: $preferredRail) { ForEach(ShieldedBridgeRail.allCases) { Text($0.title).tag($0) } }.disabled(isSubmitting)
+                Picker("Venue rail", selection: $preferredRail) { ForEach(availableRails) { Text($0.title).tag($0) } }.disabled(isSubmitting)
                 Picker("Max slippage", selection: $maxSlippageBps) { ForEach(Self.slippagePresets, id: \.bps) { Text($0.label).tag($0.bps) } }.pickerStyle(.segmented).disabled(isSubmitting)
+                if isSameChainSameToken {
+                    Text("Choose a different receive token or destination chain (selling and receiving the same token on the same chain is blocked).").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     Spacer(); if isLoadingQuote { ProgressView().controlSize(.small) }
                     Button(activeQuote == nil ? "Get quote" : "Refresh quote", action: fetchQuote)
                         .buttonStyle(.cloakProminent)
-                        .disabled(!securityProfile.allowsAnyCloud || isLoadingQuote || isSubmitting || ShieldedDecimalParser.parsePositiveAmount(sellAmount) == nil)
+                        .disabled(!securityProfile.allowsAnyCloud || isLoadingQuote || isSubmitting || isSameChainSameToken || isRailIncompatible || ShieldedDecimalParser.parsePositiveAmount(sellAmount) == nil)
                 }
             } header: { Text("Private swap") } footer: { if !securityProfile.allowsAnyCloud { Text(securityProfile.refusalMessage(for: "Private swaps")) } }
 
@@ -141,7 +153,10 @@ struct ShieldedPrivateSwapView: View {
                 }
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
-            .onChange(of: "\(sourceChainId)-\(destinationChainId)-\(sellTokenSymbol)-\(buyTokenSymbol)-\(sellAmount)-\(maxSlippageBps)-\(preferredRail)") { invalidateQuote() }
+            .onChange(of: "\(sourceChainId)-\(destinationChainId)-\(sellTokenSymbol)-\(buyTokenSymbol)-\(sellAmount)-\(maxSlippageBps)-\(preferredRail)") {
+                if !availableRails.contains(preferredRail) { preferredRail = sourceChainId == destinationChainId ? .cow : .across }
+                invalidateQuote()
+            }
     }
 
     private func quoteReviewSection(quote: PrivateSwapQuote, request: PrivateSwapQuoteRequest, verification: PrivateSwapVerificationResult, nowUnix: Int64) -> some View {
@@ -161,23 +176,16 @@ struct ShieldedPrivateSwapView: View {
             }
             LabeledContent("Price impact") { Text(String(format: "%.2f%%", Double(quote.priceImpactBps) / 100.0)).monospacedDigit() }
             LabeledContent("Fee") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sellTokenSymbol)").monospacedDigit() }
-            LabeledContent("Expires") {
-                let rem = max(0, quote.expiresAtUnix - nowUnix)
-                Text(rem == 0 ? "Expired" : "In \(NoteLockReason.formatCountdown(rem))").monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary)
-            }
-            LabeledContent("Quote SHA-256") {
-                let sha = quote.exactQuoteSha256
-                HStack(spacing: 4) {
-                    Text(sha.count > 16 ? "\(sha.prefix(8))…\(sha.suffix(6))" : sha).font(.caption.monospaced()).foregroundStyle(.secondary).tip(sha)
-                    ShieldedCopyButton(text: sha, sensitive: true).buttonStyle(.borderless).accessibilityLabel("Copy quote SHA-256")
-                }
-            }
-            if !verification.isApproved { VStack(alignment: .leading, spacing: 6) { ForEach(verification.reasons) { ShieldedWalletProblemText(message: $0.message) } }.padding(.vertical, 4) }
-            HStack {
-                if isSubmitting { ProgressView().controlSize(.small); Text(isAuthenticating ? "Waiting for Touch ID…" : "Submitting verified swap…").font(.callout).foregroundStyle(.secondary) }
-                Spacer()
-                Button("Confirm with Touch ID") { confirmSwap(quote: quote, request: request) }.buttonStyle(.cloakProminent).disabled(!verification.isApproved || isSubmitting)
-            }
+            ShieldedQuoteReviewTail(
+                expiresAtUnix: quote.expiresAtUnix, nowUnix: nowUnix, quoteSha256: quote.exactQuoteSha256,
+                verificationErrors: verification.isApproved ? [] : verification.reasons.map(\.message),
+                isMainnetPreviewOnly: isMainnetPreviewOnly,
+                previewBannerBody: "Mainnet RAILGUN swap execution is preview-only until the atomic RelayAdapt broadcaster rail ships. Quote verification runs locally, but execution is disabled before Touch ID.",
+                isSubmitting: isSubmitting,
+                submittingLabel: isAuthenticating ? "Waiting for Touch ID…" : "Submitting verified swap…",
+                confirmLabel: "Confirm with Touch ID",
+                canConfirm: verification.isApproved
+            ) { confirmSwap(quote: quote, request: request) }
         }
     }
 
@@ -263,8 +271,10 @@ struct ShieldedFundPrivateAIView: View {
             sourceAmountDecimal: amountText.trimmingCharacters(in: .whitespacesAndNewlines), maxSlippageBps: 50, requireIsolatedTorCircuit: true, destinationDepositAddress: dest.isEmpty ? nil : dest)
     }
 
+    private var isMainnetPreviewOnly: Bool { !sourceChainId.isTestnet }
+
     var body: some View {
-        TimelineView(.everyMinute) { content(nowUnix: Int64($0.date.timeIntervalSince1970)) }
+        TimelineView(.periodic(from: .now, by: activeQuote == nil ? 60 : 1)) { content(nowUnix: Int64($0.date.timeIntervalSince1970)) }
             .task(id: selectedTarget) { if let s = await suggestedDestination?(selectedTarget) { destinationDepositAddress = s } }
     }
 
@@ -359,18 +369,18 @@ struct ShieldedFundPrivateAIView: View {
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
             LabeledContent("Fee") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sourceTokenSymbol)").monospacedDigit() }
-            LabeledContent("Expires") {
-                let rem = max(0, quote.expiresAtUnix - nowUnix)
-                Text(rem == 0 ? "Expired" : "In \(NoteLockReason.formatCountdown(rem))").monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary)
-            }
             if !quote.privacyGuarantees.isEmpty { bulletBlock("What this protects", items: quote.privacyGuarantees, icon: "checkmark.shield", tint: .green, secondaryText: false) }
             if !quote.residualRisks.isEmpty { bulletBlock("Residual risks", items: quote.residualRisks, icon: "exclamationmark.triangle", tint: .orange, secondaryText: true) }
-            if !verification.isApproved { VStack(alignment: .leading, spacing: 6) { ForEach(verification.reasons) { ShieldedWalletProblemText(message: $0.message) } }.padding(.vertical, 4) }
-            HStack {
-                if isSubmitting { ProgressView().controlSize(.small); Text(isAuthenticating ? "Waiting for Touch ID…" : "Funding \(quote.target.shortTitle)…").font(.callout).foregroundStyle(.secondary) }
-                Spacer()
-                Button("Fund \(quote.target.shortTitle) with Touch ID") { confirmFunding(quote: quote, request: request) }.buttonStyle(.cloakProminent).disabled(!verification.isApproved || isSubmitting)
-            }
+            ShieldedQuoteReviewTail(
+                expiresAtUnix: quote.expiresAtUnix, nowUnix: nowUnix, quoteSha256: quote.exactQuoteSha256,
+                verificationErrors: verification.isApproved ? [] : verification.reasons.map(\.message),
+                isMainnetPreviewOnly: isMainnetPreviewOnly,
+                previewBannerBody: "Mainnet RAILGUN 1-click AI execution is preview-only until the gasless broadcaster rail ships. Use Privacy Pools v2 Relayed Withdraw for live private exits today.",
+                isSubmitting: isSubmitting,
+                submittingLabel: isAuthenticating ? "Waiting for Touch ID…" : "Funding \(quote.target.shortTitle)…",
+                confirmLabel: "Fund \(quote.target.shortTitle) with Touch ID",
+                canConfirm: verification.isApproved
+            ) { confirmFunding(quote: quote, request: request) }
         }
     }
 
@@ -436,6 +446,42 @@ struct ShieldedFundPrivateAIView: View {
                 }
                 errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
             }
+        }
+    }
+}
+
+private struct ShieldedQuoteReviewTail: View {
+    let expiresAtUnix, nowUnix: Int64
+    var quoteSha256: String? = nil
+    let verificationErrors: [String]
+    let isMainnetPreviewOnly: Bool
+    let previewBannerBody: String
+    let isSubmitting: Bool
+    let submittingLabel, confirmLabel: String
+    let canConfirm: Bool
+    let onConfirm: () -> Void
+    var body: some View {
+        LabeledContent("Expires") {
+            let rem = max(0, expiresAtUnix - nowUnix)
+            Text(rem == 0 ? "Expired" : "In \(NoteLockReason.formatCountdown(rem))").monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary)
+        }
+        if let sha = quoteSha256 {
+            LabeledContent("Quote SHA-256") {
+                HStack(spacing: 4) {
+                    Text(sha.count > 16 ? "\(sha.prefix(8))…\(sha.suffix(6))" : sha).font(.caption.monospaced()).foregroundStyle(.secondary).tip(sha)
+                    ShieldedCopyButton(text: sha, sensitive: true).buttonStyle(.borderless).accessibilityLabel("Copy quote SHA-256")
+                }
+            }
+        }
+        if !verificationErrors.isEmpty {
+            VStack(alignment: .leading, spacing: 6) { ForEach(verificationErrors, id: \.self) { ShieldedWalletProblemText(message: $0) } }.padding(.vertical, 4)
+        }
+        if isMainnetPreviewOnly { InlineNoticeBanner(previewBannerBody, title: "Preview Only (Mainnet Gated)", tone: .off, symbol: "lock.fill") }
+        HStack {
+            if isSubmitting { ProgressView().controlSize(.small); Text(submittingLabel).font(.callout).foregroundStyle(.secondary) }
+            Spacer()
+            Button(isMainnetPreviewOnly ? "Preview Only (Mainnet Gated)" : confirmLabel, action: onConfirm)
+                .buttonStyle(.cloakProminent).disabled(isMainnetPreviewOnly || !canConfirm || isSubmitting)
         }
     }
 }

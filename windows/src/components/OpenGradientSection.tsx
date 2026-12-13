@@ -49,6 +49,20 @@ function validateOpgCap(raw: string): string | null {
   return null;
 }
 
+const OG_RELAY_HOSTS = new Set(["chat-api.memchat.io", "chat-api.opengradient.ai"]);
+const OG_RELAY_PATHS = new Set(["/api/v1/developer/ohttp", "/api/v1/chat/ohttp"]);
+function validateRelayUrl(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return "Enter an allowlisted OpenGradient HTTPS OHTTP relay URL.";
+  try {
+    const u = new URL(t);
+    if (u.protocol !== "https:" || u.username || u.password || u.hash) return "Relay URL must be clean HTTPS without credentials or fragments.";
+    if (!OG_RELAY_HOSTS.has(u.hostname.toLowerCase())) return "Host must be chat-api.memchat.io or chat-api.opengradient.ai.";
+    if (!OG_RELAY_PATHS.has(u.pathname)) return "Path must be /api/v1/developer/ohttp or /api/v1/chat/ohttp.";
+    return null;
+  } catch { return "Enter a valid HTTPS OpenGradient relay URL."; }
+}
+
 export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOverview, onAnnounce }: {
   canReachCloud: boolean; termsAccepted: boolean; onOpenOverview: () => void; onAnnounce: (msg: string) => void;
 }) {
@@ -86,6 +100,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
   };
 
   const capError = useMemo(() => validateOpgCap(capDraft), [capDraft]);
+  const relayError = useMemo(() => validateRelayUrl(relayDraft), [relayDraft]);
   const filteredTees = useMemo(() => {
     const q = teeQuery.trim().toLowerCase();
     if (!q) return tees;
@@ -148,9 +163,10 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
             <SubtlePanel className="p-3.5 space-y-2">
               <p className="text-[12px] font-medium text-sec">OHTTP Relay URL (allowlisted OpenGradient hosts only)</p>
               <div className="flex flex-wrap gap-2">
-                <input type="text" value={relayDraft} onChange={(e) => setRelayDraft(e.target.value)} className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
-                <button type="button" disabled={busy || !relayDraft.trim()} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { await cloakIpc.opengradientAction("set_relay_url", { relayUrl: relayDraft.trim() }); setNote("Updated OHTTP relay URL."); })}>Save Relay</button>
+                <input type="text" value={relayDraft} onChange={(e) => setRelayDraft(e.target.value)} aria-invalid={relayError !== null} className="cloak-input font-mono-cloak min-w-[12rem] flex-1" />
+                <button type="button" disabled={busy || relayError !== null} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { await cloakIpc.opengradientAction("set_relay_url", { relayUrl: relayDraft.trim() }); setNote("Updated OHTTP relay URL."); })}>Save Relay</button>
               </div>
+              {relayError && <p role="alert" className="text-[11px] text-err">{relayError}</p>}
             </SubtlePanel>
           </div>
         )}
@@ -190,9 +206,10 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[12px] text-sec">Bounded Permit2 cap ($OPG):</span>
                         <input type="text" inputMode="decimal" value={capDraft} onChange={(e) => setCapDraft(e.target.value)} aria-invalid={capError !== null} className="cloak-input font-mono-cloak min-w-[6rem] w-28" />
-                        <button type="button" disabled={busy || !canReachCloud || capError !== null} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { const r = await cloakIpc.opengradientAction<{ txHash: string }>("opg_approve_permit2", { opgCap: capDraft.trim() }); setNote(`Permit2 bounded approval broadcast: ${r.txHash}`); })}>Approve Permit2 Cap</button>
+                        <button type="button" disabled={busy || !canReachCloud || capError !== null || Boolean(status.paymentUncertainPending) || (opg !== null && !opg.hasMinimumGas)} title={status.paymentUncertainPending ? "Clear the pending payment guard first." : opg !== null && !opg.hasMinimumGas ? "Fund at least 0.0002 Base ETH for gas before approving Permit2." : undefined} className="cloak-btn-secondary shrink-0" onClick={() => void run(async () => { const r = await cloakIpc.opengradientAction<{ txHash: string }>("opg_approve_permit2", { opgCap: capDraft.trim() }); setNote(`Permit2 bounded approval broadcast: ${r.txHash}`); })}>Approve Permit2 Cap</button>
                       </div>
                       {capError && <p role="alert" className="text-[11px] text-err">{capError}</p>}
+                      {!capError && opg !== null && !opg.hasMinimumGas && <p className="text-[11px] text-warn">Base ETH gas is below 0.0002 ETH — fund Base ETH before approving Permit2.</p>}
                     </div>
                   )}
                 </SubtlePanel>

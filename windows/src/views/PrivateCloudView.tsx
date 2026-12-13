@@ -440,26 +440,44 @@ export function PrivateCloudView({
             );
           })()}
 
-          {activeTab === "boundless" && (
+          {activeTab === "boundless" && (() => {
+            const tempoWallet = wallets.find((w) => w.kind === "tempo") ?? null;
+            const tempoBal = balances?.chains.find((c) => c.id === "tempo") ?? null;
+            const boundlessBlocked = boundlessAct.busy || !tempoWallet || profile !== "privateCloud" || (fw.tokenTor && !torRunning);
+            return (
             <ProviderCard title="Boundless" rail="Tempo USDC.e · pay per prompt" summary="Pays per prompt in USDC.e on Tempo, with gas paid in USDC.e too. Cloak builds each payment on this PC and signs only those payments."
               status={creds?.senderSidecarAvailable ? <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Ready</StatusPill> : <StatusPill tone="neutral">Unavailable</StatusPill>}
               advancedOpen={Boolean(openAdv.boundless)} onToggleAdvanced={() => toggleAdv("boundless")}
               advancedContent={<div className="space-y-3">{tokenTorToggle}<ToggleRow bordered title="Boundless attribution" description="Off by default. Tells Boundless your requests come from Cloak. Never sent to other providers, and always off under Local PC only and zkAPI only." disabled={profile !== "privateCloud"} checked={fw.boundlessAttribution} onChange={(boundlessAttribution) => void onUpdateRule({ boundlessAttribution })} /></div>}>
               {profile === "privateCloud" && fw.tokenTor && <InlineTorBanner message="Tor routing is enabled for Boundless, but Tor is currently stopped." running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
               {!termsAccepted ? termsPrompt : (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
+                  <SubtlePanel className="p-3 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                      <span className="font-medium">Tempo USDC.e Wallet</span>
+                      {tempoWallet ? <span className="tabular-nums font-semibold">{tempoBal?.amountText ?? "Not read"}</span> : <button type="button" className="cloak-btn-primary text-[11.5px]" onClick={() => { setCreateSeed({ kind: "tempo", label: "Boundless Tempo Wallet" }); setModal("createWallet"); }}>Create Tempo Wallet</button>}
+                    </div>
+                    {tempoWallet && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <code className="font-mono-cloak text-[11px] text-sec break-all select-text">{tempoWallet.address}</code>
+                        <CopyButton value={tempoWallet.address} label="Copy" ariaLabel="Copy Tempo wallet address" onAnnounce={onAnnounce} announceMsg="Copied Tempo wallet address." />
+                      </div>
+                    )}
+                    <p className="text-[11px] text-muted">Tempo MPP channels settle in Bridged USDC (USDC.e) on Tempo Mainnet (chain 4217), and Tempo gas is paid in USDC.e too.</p>
+                  </SubtlePanel>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[12px] text-sec">Close refunds what is unspent. Withdraw works without Boundless: it asks the network to close the deposit, then returns it 15 minutes later.</p>
                     <div className="flex items-center gap-1.5">
-                      <button type="button" disabled={boundlessAct.busy} title="Refunds what's unspent." className="cloak-btn-secondary" onClick={() => void boundlessAct.run("Closing…", async () => { await cloakIpc.closeBoundlessChannel(state.chatModels.tempo ?? BOUNDLESS_DEFAULT_MODEL); return "Deposit closed. What was unspent went back to the wallet."; })}>Close Deposit</button>
-                      <button type="button" disabled={boundlessAct.busy} title="Asks the network to close the deposit, then returns it 15 minutes later." className="cloak-btn-secondary" onClick={() => void boundlessAct.run("Submitting…", async () => (await cloakIpc.withdrawBoundlessChannel()).step === "requested" ? "Close requested. Press Withdraw again in 15 minutes to take the deposit back." : "Deposit returned to the wallet.")}>Withdraw</button>
+                      <button type="button" disabled={boundlessBlocked} title={!tempoWallet ? "Create a Tempo wallet first." : fw.tokenTor && !torRunning ? "Start Tor before closing deposit." : "Refunds what's unspent."} className="cloak-btn-secondary" onClick={() => void boundlessAct.run("Closing…", async () => { await cloakIpc.closeBoundlessChannel(state.chatModels.tempo ?? BOUNDLESS_DEFAULT_MODEL); return "Deposit closed. What was unspent went back to the wallet."; })}>Close Deposit</button>
+                      <button type="button" disabled={boundlessBlocked} title={!tempoWallet ? "Create a Tempo wallet first." : fw.tokenTor && !torRunning ? "Start Tor before withdrawing." : "Asks the network to close the deposit, then returns it 15 minutes later."} className="cloak-btn-secondary" onClick={() => void boundlessAct.run("Submitting…", async () => (await cloakIpc.withdrawBoundlessChannel()).step === "requested" ? "Close requested. Press Withdraw again in 15 minutes to take the deposit back." : "Deposit returned to the wallet.")}>Withdraw</button>
                     </div>
                   </div>
                   <p role="status" aria-live="polite" className={`min-h-8 text-[12px] leading-4 ${boundlessNote?.error ? "text-err" : "text-sec"}`}>{boundlessNote?.text}</p>
                 </div>
               )}
             </ProviderCard>
-          )}
+            );
+          })()}
 
           {activeTab === "venice" && (
             <ProviderCard title="Venice" rail={state.venicePays === "key" ? "Venice account (DIEM / USD credits) · Private ZDR" : "Base USDC (x402 prepaid) · Private ZDR"} summary="Contract-enforced zero data retention on Private/TEE models. Cloak does not verify Venice TEE quotes yet."
@@ -470,7 +488,7 @@ export function PrivateCloudView({
               {profile === "privateCloud" && fw.tokenTor && <InlineTorBanner message="Tor routing is enabled for Venice, but Tor is currently stopped." running={torRunning} starting={torBusy} onStart={() => toggleDaemon("tor")} />}
               <ProviderApiKeyForm id="venice-api-key-input" label="Venice API key" hasKey={Boolean(creds?.hasVeniceKey)} onSave={(k) => saveKey("venice", k)} onClear={() => saveKey("venice", null)}
                 extra={<button type="button" disabled={veniceTestAct.busy || profile !== "privateCloud"} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void veniceTestAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${veniceTestAct.busy ? "animate-spin" : ""}`} />{veniceTestAct.busy ? "Testing…" : "Test Key"}</button>} />
-              <VeniceAccountCreditSection hasVeniceKey={Boolean(creds?.hasVeniceKey)} canReachCloud={profile === "privateCloud"} credit={veniceCredit} refreshing={refreshBalAct.busy} onRefresh={() => void refreshBalances()} />
+              <VeniceAccountCreditSection hasVeniceKey={Boolean(creds?.hasVeniceKey)} canReachCloud={profile === "privateCloud"} credit={veniceCredit} refreshing={refreshBalAct.busy} veniceWalletAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} onRefresh={() => void refreshBalances()} />
               {termsAccepted ? <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2 text-[12px]"><div className="flex flex-wrap items-center gap-2 tabular-nums"><span className="text-sec">Venice x402 wallet credit (Base USDC):</span><span className="font-semibold">{veniceCredit?.walletCreditUsd != null ? dollarsToCents(veniceCredit.walletCreditUsd) : (veniceCredit?.walletCreditStop ?? "Not read")}</span>{veniceCredit?.walletBaseUsdcMicro != null && <span className="text-muted">· Base USDC: {formatMicroUsd(veniceCredit.walletBaseUsdcMicro)}</span>}</div><button type="button" onClick={() => { setVeniceTopUpSeen(true); setModal("veniceTopUp"); }} className="cloak-btn-secondary">Top Up…</button></div> : termsPrompt}
               {veniceTestAct.error && <p role="alert" className="text-[12px] text-err">{veniceTestAct.error}</p>}
               {veniceCheck && <div className={`rounded-[8px] p-3 space-y-2 text-[12px] ${veniceCheck.ok ? "cloak-tone-ok" : "cloak-tone-warn"}`}><div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold">{veniceCheck.summary}</span><div className="flex items-center gap-2 tabular-nums"><StatusPill tone={veniceCheck.viaTor ? "green" : "neutral"}>{veniceCheck.viaTor ? "Tor on" : "Tor off"}</StatusPill>{veniceCheck.ok && <span className="text-sec">{plural(veniceCheck.modelCount, "model", "models")} · {formatInt(veniceCheck.latencyMs)}ms</span>}</div></div>{veniceCheck.sampleModels.length > 0 && <div className="flex flex-wrap gap-1.5">{veniceCheck.sampleModels.map((m) => <code key={m} className="font-mono-cloak rounded border border-hairline bg-card px-2 py-0.5 text-[11px]">{m}</code>)}</div>}</div>}
@@ -579,8 +597,8 @@ export function PrivateCloudView({
       )}
 
       <Suspense fallback={null}>
-        {modal === "bridge" && <BridgeModal open securityProfile={profile} balances={balances} onClose={() => setModal(null)} onBalancesChanged={async () => { await refreshBalances(); }} onAnnounce={onAnnounce} />}
-        {modal === "arc" && <ArcTransfersModal open veniceAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} onBalancesChanged={refreshBalances} onAnnounce={onAnnounce} onClose={() => setModal(null)} />}
+        {modal === "bridge" && <BridgeModal open securityProfile={profile} balances={balances} torRequired={fw.tokenTor} torRunning={torRunning} torStarting={torBusy} onStartTor={() => toggleDaemon("tor")} onClose={() => setModal(null)} onBalancesChanged={async () => { await refreshBalances(); }} onAnnounce={onAnnounce} />}
+        {modal === "arc" && <ArcTransfersModal open veniceAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} balances={balances} onBalancesChanged={refreshBalances} onAnnounce={onAnnounce} onClose={() => setModal(null)} />}
         {veniceTopUpSeen && <VeniceTopUpModal open={modal === "veniceTopUp"} credit={veniceCredit} uncertainTopUp={state.veniceUncertainTopUp ?? null} onStateUpdated={onStateUpdated} onRefresh={refreshBalances} onAnnounce={onAnnounce} onClose={() => setModal(null)} />}
         {modal === "traces" && <NearTracesModal open chats={chats} onOpenChat={onOpenChat} onAnnounce={onAnnounce} onClose={() => setModal(null)} />}
         {qrTarget && <WalletQrModal open title={qrTarget.title} address={qrTarget.address} assetHint={qrTarget.assetHint} onAnnounce={onAnnounce} onClose={() => setQrTarget(null)} />}

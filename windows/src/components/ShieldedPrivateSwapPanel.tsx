@@ -60,8 +60,8 @@ function useQuoteFlow<Q extends { expiresAtUnix: number }, R>(
   return { sourceChains, sourceChainId, setSourceChainId, quoteResp, quote, verification, receipt, confirmed, setConfirmed, nowUnix, secondsLeft, expired, quoteAct, execAct, invalidate, error: execAct.error ?? quoteAct.error, canCheck: Boolean(verification?.approved && !expired && canSend) };
 }
 
-function QuoteResults<Q extends { expiresAtUnix: number }, R>({ flow, onlineAllowed, sidecarVerified, unavailableFallback, review, receipt }: {
-  flow: ReturnType<typeof useQuoteFlow<Q, R>>; onlineAllowed: boolean; sidecarVerified: boolean; unavailableFallback: string;
+function QuoteResults<Q extends { expiresAtUnix: number }, R>({ flow, onlineAllowed, sidecarVerified, previewOnly = false, unavailableFallback, review, receipt }: {
+  flow: ReturnType<typeof useQuoteFlow<Q, R>>; onlineAllowed: boolean; sidecarVerified: boolean; previewOnly?: boolean; unavailableFallback: string;
   review: (q: Q, v: NonNullable<QuoteEnv<Q>["verification"]>) => { ariaLabel: string; titles: { expired: string; approved: string; blocked: string }; approvedDetail: ReactNode; confirmLabel: ReactNode; busyLabel: string; actionLabel: string; body: ReactNode };
   receipt: (r: R) => { title: string; detail: string };
 }) {
@@ -70,7 +70,7 @@ function QuoteResults<Q extends { expiresAtUnix: number }, R>({ flow, onlineAllo
     <TechnicalErrorBanner error={flow.error} />
     {flow.quoteResp?.status === "unavailable" && <section role="status" className="cloak-card p-4 flex items-start gap-2.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><p>{flow.quoteResp.reason ?? unavailableFallback}</p></section>}
     {rev && flow.verification && (
-      <ShieldedQuoteReviewCard ariaLabel={rev.ariaLabel} approved={flow.verification.approved} expired={flow.expired} secondsLeft={flow.secondsLeft} titles={rev.titles} approvedDetail={rev.approvedDetail} reasons={flow.verification.reasons} confirmLabel={rev.confirmLabel} confirmed={flow.confirmed} onConfirmedChange={flow.setConfirmed} canCheck={flow.canCheck} canConfirm={Boolean(flow.canCheck && flow.confirmed && onlineAllowed && sidecarVerified && !flow.execAct.busy)} executing={flow.execAct.busy} busyLabel={rev.busyLabel} actionLabel={rev.actionLabel} onExecute={() => void flow.execAct.run()}>{rev.body}</ShieldedQuoteReviewCard>
+      <ShieldedQuoteReviewCard ariaLabel={rev.ariaLabel} approved={flow.verification.approved} expired={flow.expired} secondsLeft={flow.secondsLeft} titles={rev.titles} approvedDetail={rev.approvedDetail} reasons={flow.verification.reasons} confirmLabel={rev.confirmLabel} confirmed={previewOnly ? false : flow.confirmed} onConfirmedChange={flow.setConfirmed} canCheck={!previewOnly && flow.canCheck} canConfirm={Boolean(!previewOnly && flow.canCheck && flow.confirmed && onlineAllowed && sidecarVerified && !flow.execAct.busy)} executing={flow.execAct.busy} busyLabel={rev.busyLabel} actionLabel={previewOnly ? "Preview Only (Mainnet Gated)" : rev.actionLabel} onExecute={() => { if (!previewOnly) void flow.execAct.run(); }}>{rev.body}</ShieldedQuoteReviewCard>
     )}
     {rec && <AlertBanner tone="ok" role="status" title={rec.title}><p className="font-mono-cloak text-[11.5px] text-sec">{rec.detail}</p></AlertBanner>}
   </>;
@@ -94,6 +94,14 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
   const dstTokens = chains.find((c) => c.chainId === f.destChainId)?.supportedTokens ?? ["ETH", "USDC", "USDC.e"];
   const swapHints = useMemo(() => (flow.quote ? evaluatePhase3SwapHints({ sellAmountDecimal: flow.quote.sellAmountDecimal, sellSymbol: flow.quote.sellTokenSymbol, sourceChainId: flow.quote.sourceChainId, destinationChainId: flow.quote.destinationChainId, transportMode, hasIsolatedTorCircuit: transportMode === "tor" && Boolean(flow.quote.isolatedTorCircuitId), priceImpactBps: flow.quote.priceImpactBps }) : []), [flow.quote, transportMode]);
 
+  const isSameChain = flow.sourceChainId === f.destChainId;
+  const isSameTokenSameChain = isSameChain && f.sellToken === f.buyToken;
+  const availRailOptions = useMemo(() => RAIL_OPTIONS.filter((o) => (isSameChain ? o.value !== "across" : o.value !== "cow")), [isSameChain]);
+  useEffect(() => {
+    if ((isSameChain && f.preferredRail === "across") || (!isSameChain && f.preferredRail === "cow")) {
+      setF((c) => ({ ...c, preferredRail: "auto" }));
+    }
+  }, [isSameChain, f.preferredRail]);
   const isTestnet = activeChainId === 31337 || activeChainId === 11155111;
   return (
     <div className="space-y-4">
@@ -107,19 +115,20 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
             <SelectRow id={`${id}-sell`} label="Sell asset" value={f.sellToken} disabled={flow.execAct.busy} onChange={(v) => patch({ sellToken: v })} options={srcTokens.map((s) => ({ value: s, label: s }))} />
             <SelectRow id={`${id}-buy`} label="Receive asset" value={f.buyToken} disabled={flow.execAct.busy} onChange={(v) => patch({ buyToken: v })} options={dstTokens.map((s) => ({ value: s, label: s }))} />
             <FormRow label={`Amount to swap (${f.sellToken})`} htmlFor={`${id}-amt`}><input id={`${id}-amt`} type="text" inputMode="decimal" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.sellAmount} onChange={(e) => patch({ sellAmount: e.target.value })} placeholder="100" className="cloak-input w-full font-mono-cloak tabular-nums" /></FormRow>
-            <SelectRow id={`${id}-rail`} label="Preferred settlement rail" value={f.preferredRail} disabled={flow.execAct.busy} onChange={(v) => patch({ preferredRail: v as ShieldedBridgeRail | "auto" })} options={RAIL_OPTIONS} />
+            <SelectRow id={`${id}-rail`} label="Preferred settlement rail" value={f.preferredRail} disabled={flow.execAct.busy} onChange={(v) => patch({ preferredRail: v as ShieldedBridgeRail | "auto" })} options={availRailOptions} />
           </div>
+          {isSameTokenSameChain && <p className="text-[12px] text-warn">Choose a different receive token or destination chain (selling and receiving the same token on the same chain is blocked).</p>}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <fieldset className="flex flex-wrap items-center gap-1.5" disabled={flow.execAct.busy}><legend className="sr-only">Maximum slippage tolerance</legend><span className="text-[12px] font-medium mr-1 text-sec">Max slippage:</span><PresetChips options={SLIPPAGE_PRESETS} selected={f.maxSlippageBps} format={formatBpsPercent} onSelect={(maxSlippageBps) => patch({ maxSlippageBps })} /><span className="text-[11px] text-muted">(hard cap 3.00%)</span></fieldset>
             <div className="flex-1 min-w-[200px] max-w-[320px]"><label htmlFor={`${id}-rcpt`} className="sr-only">Optional destination address (EIP-55 checked)</label><input id={`${id}-rcpt`} type="text" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.recipient} onChange={(e) => patch({ recipient: e.target.value })} placeholder="Optional 0x recipient (defaults to shielded pool)" className="cloak-input w-full font-mono-cloak text-[12px]" /></div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <p className="text-[11.5px] text-muted">Quoting never signs or broadcasts a transaction.</p>
-            <button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || flow.quoteAct.busy || flow.execAct.busy || !f.sellAmount.trim()}>{flow.quoteAct.busy ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />}<span>{flow.quoteAct.busy ? "Checking quote…" : "Review verified quote"}</span></button>
+            <button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || flow.quoteAct.busy || flow.execAct.busy || isSameTokenSameChain || !f.sellAmount.trim()}>{flow.quoteAct.busy ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />}<span>{flow.quoteAct.busy ? "Checking quote…" : "Review verified quote"}</span></button>
           </div>
         </form>
       </SectionCard>
-      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} unavailableFallback="Private swap quoting is unavailable in this cloak-wallet build."
+      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="Private swap quoting is unavailable in this cloak-wallet build."
         receipt={(r) => ({ title: `Private swap submitted (${r.status})`, detail: `Tx: ${shortShieldedAddress(r.txHash)} · Quote SHA-256: ${r.exactQuoteSha256.slice(0, 16)}…` })}
         review={(q, v) => ({
           ariaLabel: "Verified swap quote review", titles: { expired: "Quote expired — request a fresh quote", approved: "Independently verified on this PC", blocked: "Blocked by fail-closed quote verifier" },
@@ -148,7 +157,6 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
     (ok, q) => ok ? `Fresh ephemeral address prepared for ${q ? targetTitle(q.target) : activeTarget.title}` : "AI funding quote blocked by local fail-closed verifier", (r) => `Private AI funding submitted (${r.status})`, onCompleted, onAnnounce,
   );
   const patch = (p: Partial<typeof f>) => { setF((c) => ({ ...c, ...p })); flow.invalidate(); };
-
   const isTestnet = activeChainId === 31337 || activeChainId === 11155111;
   return (
     <div className="space-y-4">
@@ -176,7 +184,7 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
           </div>
         </form>
       </SectionCard>
-      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} unavailableFallback="1-click Private AI funding is unavailable in this cloak-wallet build."
+      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="1-click Private AI funding is unavailable in this cloak-wallet build."
         receipt={(r) => ({ title: `Private AI funding submitted (${r.status})`, detail: `Ephemeral: ${shortShieldedAddress(r.freshEphemeralAddress)} · Tx: ${shortShieldedAddress(r.txHash)}` })}
         review={(q) => ({
           ariaLabel: "1-click Private AI funding review", titles: { expired: "Funding quote expired — request a fresh quote", approved: "Fresh ephemeral address & quote verified on this PC", blocked: "Blocked by fail-closed AI funding verifier" },

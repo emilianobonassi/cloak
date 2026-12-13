@@ -141,7 +141,7 @@ struct ArcFundsSections: View {
                         Text("Updated \(refreshedAt.formatted(date: .omitted, time: .standard))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if arc.reading { ProgressView().controlSize(.mini) }
-                    Button { Task { await arc.refresh(); refreshedAt = .now } } label: { Label(arc.reading ? "Refreshing…" : "Refresh Arc", systemImage: "arrow.clockwise") }
+                    Button { Task { await arc.refresh(); if arc.stop == nil { refreshedAt = .now } } } label: { Label(arc.reading ? "Refreshing…" : "Refresh Arc", systemImage: "arrow.clockwise") }
                         .controlSize(.small).fixedSize().disabled(arc.working || arc.reading)
                 }
                 ViewThatFits(in: .horizontal) {
@@ -165,12 +165,16 @@ struct ArcFundsSections: View {
                 Picker("Protocol", selection: $bridgeProtocol) { railChoices }.pickerStyle(.menu)
             }
             if bridgeProtocol == .gateway {
+                let depMicros = ArcUSDC.parseUSD(gatewayDepositText)?.microUnits ?? 0
+                let arcAvail = arc.status?.erc20USDC.microUnits
+                let depOver = arcAvail.map { depMicros > $0 } ?? false
+                let depDisabledTip: String? = arc.working ? "Another Arc operation is running." : (depMicros == 0 ? "Enter an amount greater than 0." : (depOver ? "Amount exceeds available Arc USDC balance." : nil))
                 let depositControls = HStack(spacing: 6) {
                     Text("$").foregroundStyle(.secondary)
                     TextField("Gateway deposit amount", text: $gatewayDepositText, prompt: Text("5")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
                     Button(arc.activeAction == .depositingGateway ? "Depositing…" : "Deposit") {
                         if let p = ArcUSDC.parseUSD(gatewayDepositText), p.microUnits > 0 { confirmingAction = .depositGateway(p) }
-                    }.controlSize(.small).fixedSize().disabled(arc.working || (ArcUSDC.parseUSD(gatewayDepositText)?.microUnits ?? 0) == 0)
+                    }.controlSize(.small).fixedSize().disabled(depDisabledTip != nil).tip(depDisabledTip ?? "Deposit Arc USDC into Circle Gateway.")
                 }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { Text("Deposit to Gateway").fixedSize(); Spacer(minLength: 8); depositControls }
@@ -191,7 +195,13 @@ struct ArcFundsSections: View {
                 }
             }
             let label = arc.activeAction == .estimatingGateway ? "Quoting Fee…" : ((arc.activeAction == .bridgingGateway || arc.activeAction == .bridgingCCTP) ? "Signing…" : (bridgeProtocol == .gateway ? "Bridge (Gateway)" : "Burn (CCTP V2)"))
-            let bridgeDisabledTip: String? = arc.working ? "Another Arc operation is already running." : (!ArcClient.isValidEVMAddress(bridgeRecipient) ? "Enter a valid 0x Base recipient address." : ((ArcUSDC.parseUSD(bridgeAmountText)?.microUnits ?? 0) == 0 ? "Enter a USDC amount greater than 0." : nil))
+            let bridgeMicros = ArcUSDC.parseUSD(bridgeAmountText)?.microUnits ?? 0
+            let bridgeAvail: UInt64? = bridgeProtocol == .gateway ? arc.status?.gatewayArcUnits?.units : arc.status?.erc20USDC.microUnits
+            let bridgeOver = bridgeAvail.map { bridgeMicros > $0 } ?? false
+            let bridgeDisabledTip: String? = arc.working ? "Another Arc operation is already running."
+                : (!ArcClient.isValidEVMAddress(bridgeRecipient) ? "Enter a valid 0x Base recipient address."
+                    : (bridgeMicros == 0 ? "Enter a USDC amount greater than 0."
+                        : (bridgeOver ? (bridgeProtocol == .gateway ? "Amount exceeds your Circle Gateway Arc balance." : "Amount exceeds your Arc USDC balance.") : nil)))
             let bridgeControls = HStack(spacing: 6) {
                 Text("$").foregroundStyle(.secondary)
                 TextField("Bridge amount", text: $bridgeAmountText, prompt: Text("5")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
@@ -201,7 +211,7 @@ struct ArcFundsSections: View {
                     if bridgeProtocol == .gateway {
                         Task { let q = await arc.estimateGatewayBridge(recipient: dest, amount: p); if arc.stop == nil { confirmingAction = .bridgeGateway(recipient: dest, amount: p, estimate: q) } }
                     } else { confirmingAction = .bridgeCCTP(recipient: dest, amount: p) }
-                }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(arc.working || !ArcClient.isValidEVMAddress(bridgeRecipient) || (ArcUSDC.parseUSD(bridgeAmountText)?.microUnits ?? 0) == 0)
+                }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(bridgeDisabledTip != nil)
                     .tip(bridgeDisabledTip ?? "Bridge USDC from Arc Mainnet to Base.")
             }
             ViewThatFits(in: .horizontal) {
@@ -291,7 +301,9 @@ struct ArcFundsSections: View {
     private var transferSection: some View {
         Section("Transfer") {
             LabeledContent("Recipient") { TextField("Arc recipient address", text: $sendRecipient, prompt: Text("0x… Arc address")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced()).frame(maxWidth: 260) }
-            let sendDisabledTip: String? = arc.working ? "Another Arc operation is already running." : (!ArcClient.isValidEVMAddress(sendRecipient) ? "Enter a valid 0x Arc recipient address." : ((ArcUSDC.parseUSD(sendAmountText)?.microUnits ?? 0) == 0 ? "Enter an amount greater than 0." : nil))
+            let sendMicros = ArcUSDC.parseUSD(sendAmountText)?.microUnits ?? 0
+            let sendOver = arc.status.map { sendMicros > $0.erc20USDC.microUnits } ?? false
+            let sendDisabledTip: String? = arc.working ? "Another Arc operation is already running." : (!ArcClient.isValidEVMAddress(sendRecipient) ? "Enter a valid 0x Arc recipient address." : (sendMicros == 0 ? "Enter an amount greater than 0." : (sendOver ? "Amount exceeds available Arc USDC balance." : nil)))
             let sendControls = HStack(spacing: 6) {
                 Text("$").foregroundStyle(.secondary)
                 TextField("Send amount", text: $sendAmountText, prompt: Text("1")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
@@ -299,7 +311,7 @@ struct ArcFundsSections: View {
                     guard let p = ArcUSDC.parseUSD(sendAmountText), p.microUnits > 0 else { return }
                     let dest = sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines); guard ArcClient.isValidEVMAddress(dest) else { return }
                     confirmingAction = .sendArc(recipient: dest, amount: p)
-                }.controlSize(.small).fixedSize().disabled(arc.working || !ArcClient.isValidEVMAddress(sendRecipient) || (ArcUSDC.parseUSD(sendAmountText)?.microUnits ?? 0) == 0)
+                }.controlSize(.small).fixedSize().disabled(sendDisabledTip != nil)
                     .tip(sendDisabledTip ?? "Send ERC-20 USDC on Arc Mainnet.")
             }
             ViewThatFits(in: .horizontal) {

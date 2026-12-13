@@ -22,8 +22,8 @@ const fmtExpiry = (iso: string | null | undefined, now: number): { label: string
   return days <= 0 ? { label: `Key expired ${d}`, tone: "red" } : days <= 1 ? { label: `Key expires within 24h (${d})`, tone: "red" } : days <= 7 ? { label: `Key expires in ${Math.ceil(days)}d (${d})`, tone: "amber" } : { label: `Key expires ${d}`, tone: "neutral" };
 };
 
-export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit, refreshing, onRefresh }: {
-  hasVeniceKey: boolean; canReachCloud: boolean; credit: VeniceCreditBalanceDto | null; refreshing: boolean; onRefresh: () => void;
+export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit, refreshing, veniceWalletAddress = null, onRefresh }: {
+  hasVeniceKey: boolean; canReachCloud: boolean; credit: VeniceCreditBalanceDto | null; refreshing: boolean; veniceWalletAddress?: string | null; onRefresh: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now()), [openDisc, setOpenDisc] = useState<Record<string, boolean>>({}), [limitCount, setLimitCount] = useState(50);
   const [watchAddr, setWatchAddr] = useState(() => { try { return window.localStorage.getItem(WATCH_KEY) ?? ""; } catch { return ""; } });
@@ -70,6 +70,9 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
           <p className="text-[11.5px] leading-relaxed text-sec">Read-only Base Mainnet ERC-20 balance check for any public address (no private key required). Kept strictly separate from Venice API daily DIEM credits above.</p>
           <div className="flex flex-wrap gap-2">
             <input type="text" value={watchAddr} placeholder="0x… public Base watch address" aria-label="Base watch address for VVV, sVVV, and DIEM" spellCheck={false} className="cloak-input font-mono-cloak flex-1 min-w-[220px]" onChange={(e) => { setWatchAddr(e.target.value); try { window.localStorage.setItem(WATCH_KEY, e.target.value); } catch { /* ignore */ } }} />
+            {veniceWalletAddress && watchAddr.trim().toLowerCase() !== veniceWalletAddress.toLowerCase() && (
+              <button type="button" className="cloak-btn-secondary shrink-0" onClick={() => { setWatchAddr(veniceWalletAddress); try { window.localStorage.setItem(WATCH_KEY, veniceWalletAddress); } catch { /* ignore */ } }}>Use Cloak Venice Base wallet</button>
+            )}
             <button type="button" disabled={checkHoldings.busy || !canReachCloud || !watchAddr.trim()} onClick={() => void checkHoldings.run()} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Coins aria-hidden="true" className="h-3.5 w-3.5" />{checkHoldings.busy ? "Reading Base…" : "Check holdings"}</button>
           </div>
           {checkHoldings.error && <p role="alert" className="text-[12px] min-w-0 [overflow-wrap:anywhere] text-err">{checkHoldings.error}</p>}

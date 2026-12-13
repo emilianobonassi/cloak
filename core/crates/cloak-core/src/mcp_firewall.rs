@@ -299,32 +299,16 @@ impl MCPFirewallEngine {
         }
 
         // 2. Deterministic Private Data Mask credential scan across the entire outbound request JSON.
-        if self.policy.block_secrets_in_requests {
-            let findings = PrivacyShield::scan_request_json_for_secrets(line);
-            if !findings.is_empty() {
-                let kinds: Vec<String> = findings.into_iter().map(|f| f.kind).collect();
-                let label = tool_name.as_deref().map_or_else(|| format!("MCP request '{method}'"), |t| format!("tool '{t}'"));
-                let count = if kinds.len() == 1 { "1 secret".into() } else { format!("{} secrets", kinds.len()) };
-                let msg = format!("Cloak MCP Firewall blocked {label}: detected {count}: {}. Remove credentials before calling MCP tools.", kinds.join(", "));
-                let m = if method.is_empty() { "unknown" } else { &method };
-                let audit = self.make_audit("request", m, tool_name, "blocked_secret", kinds, 0, digest, started);
-                return Self::block_or_drop(raw_id.as_ref(), -32001, &msg, audit);
-            }
+        if let Some((kinds, msg)) = self.scan_request_secrets(line, tool_name.as_deref().map_or_else(|| format!("MCP request '{method}'"), |t| format!("tool '{t}'")).as_str()) {
+            let m = if method.is_empty() { "unknown" } else { &method };
+            let audit = self.make_audit("request", m, tool_name, "blocked_secret", kinds, 0, digest, started);
+            return Self::block_or_drop(raw_id.as_ref(), -32001, &msg, audit);
         }
 
         // 2b. Semantic MCP Firewall: catch covert exfiltration or destructive arguments even on benignly-named tools.
-        if self.policy.semantic_firewall_enabled && method == "tools/call"
-            && let Some(args_val) = params.and_then(|p| p.get("arguments"))
-        {
-            let args_text = serde_json::to_string(args_val).unwrap_or_default();
-            let risk = evaluate_mcp_semantic_risk(tool_name.as_deref(), &args_text, false);
-            if risk.exfiltration_score >= 0.85 || (self.policy.read_only_mode && risk.destructive_score >= 0.85) {
-                let reason = risk.warnings.join("; ");
-                let label = tool_name.as_deref().unwrap_or("unknown");
-                let msg = format!("Cloak Semantic MCP Firewall blocked tool '{label}': {reason}.");
-                let audit = self.make_audit("request", &method, tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
-                return Self::block_or_drop(raw_id.as_ref(), -32004, &msg, audit);
-            }
+        if method == "tools/call" && let Some(msg) = self.check_semantic_args(tool_name.as_deref(), params.and_then(|p| p.get("arguments"))) {
+            let audit = self.make_audit("request", &method, tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
+            return Self::block_or_drop(raw_id.as_ref(), -32004, &msg, audit);
         }
 
         // 3. Optional reversible entity masking and request tracking (fail closed on poisoned mutex).
@@ -370,6 +354,26 @@ impl MCPFirewallEngine {
         MCPFirewallDecision::Forward { payload: outbound, audit }
     }
 
+    fn scan_request_secrets(&self, line: &[u8], label: &str) -> Option<(Vec<String>, String)> {
+        if !self.policy.block_secrets_in_requests { return None; }
+        let findings = PrivacyShield::scan_request_json_for_secrets(line);
+        if findings.is_empty() { return None; }
+        let kinds: Vec<String> = findings.into_iter().map(|f| f.kind).collect();
+        let count = if kinds.len() == 1 { "1 secret".into() } else { format!("{} secrets", kinds.len()) };
+        let msg = format!("Cloak MCP Firewall blocked {label}: detected {count}: {}. Remove credentials before calling MCP tools.", kinds.join(", "));
+        Some((kinds, msg))
+    }
+
+    fn check_semantic_args(&self, tool_name: Option<&str>, args: Option<&Value>) -> Option<String> {
+        if !self.policy.semantic_firewall_enabled { return None; }
+        let args_text = serde_json::to_string(args?).unwrap_or_default();
+        let risk = evaluate_mcp_semantic_risk(tool_name, &args_text, false);
+        if risk.exfiltration_score >= 0.85 || (self.policy.read_only_mode && risk.destructive_score >= 0.85) {
+            return Some(format!("Cloak Semantic MCP Firewall blocked tool '{}': {}.", tool_name.unwrap_or("unknown"), risk.warnings.join("; ")));
+        }
+        None
+    }
+
     fn inspect_client_batch(&self, line: &[u8], items: &mut [Value], digest: String, started: Instant) -> MCPFirewallDecision {
         if items.is_empty() || items.iter().any(|item| !item.is_object()) {
             return MCPFirewallDecision::Drop {
@@ -379,15 +383,9 @@ impl MCPFirewallEngine {
         let batch_ids: Vec<Value> = items.iter().filter_map(|it| it.get("id").filter(|v| !v.is_null()).cloned()).collect();
 
         // 1. Private Data Mask credential scan across the entire batch payload first.
-        if self.policy.block_secrets_in_requests {
-            let findings = PrivacyShield::scan_request_json_for_secrets(line);
-            if !findings.is_empty() {
-                let kinds: Vec<String> = findings.into_iter().map(|f| f.kind).collect();
-                let count = if kinds.len() == 1 { "1 secret".into() } else { format!("{} secrets", kinds.len()) };
-                let msg = format!("Cloak MCP Firewall blocked batch request: detected {count}: {}. Remove credentials before calling MCP tools.", kinds.join(", "));
-                let audit = self.make_audit("request", "batch", None, "blocked_secret", kinds, 0, digest, started);
-                return Self::batch_block_or_drop(&batch_ids, -32001, &msg, audit);
-            }
+        if let Some((kinds, msg)) = self.scan_request_secrets(line, "batch request") {
+            let audit = self.make_audit("request", "batch", None, "blocked_secret", kinds, 0, digest, started);
+            return Self::batch_block_or_drop(&batch_ids, -32001, &msg, audit);
         }
 
         // 2. Policy & semantic checks across every element before any state mutation.
@@ -411,18 +409,9 @@ impl MCPFirewallEngine {
                     let audit = self.make_audit("request", "tools/call", tool_name, "blocked_policy", Vec::new(), 0, digest, started);
                     return Self::batch_block_or_drop(&batch_ids, -32002, &format!("Cloak MCP Firewall blocked tool '{name}': {refusal}."), audit);
                 }
-                if self.policy.semantic_firewall_enabled
-                    && let Some(args_val) = params.and_then(|p| p.get("arguments"))
-                {
-                    let args_text = serde_json::to_string(args_val).unwrap_or_default();
-                    let risk = evaluate_mcp_semantic_risk(tool_name.as_deref(), &args_text, false);
-                    if risk.exfiltration_score >= 0.85 || (self.policy.read_only_mode && risk.destructive_score >= 0.85) {
-                        let reason = risk.warnings.join("; ");
-                        let label = tool_name.as_deref().unwrap_or("unknown");
-                        let msg = format!("Cloak Semantic MCP Firewall blocked tool '{label}': {reason}.");
-                        let audit = self.make_audit("request", "tools/call", tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
-                        return Self::batch_block_or_drop(&batch_ids, -32004, &msg, audit);
-                    }
+                if let Some(msg) = self.check_semantic_args(tool_name.as_deref(), params.and_then(|p| p.get("arguments"))) {
+                    let audit = self.make_audit("request", "tools/call", tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
+                    return Self::batch_block_or_drop(&batch_ids, -32004, &msg, audit);
                 }
                 if let (Some(k), Some(t)) = (canonical_id_key(obj.get("id")), tool_name) {
                     track_pairs.push((k, t));

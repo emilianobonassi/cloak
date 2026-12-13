@@ -826,9 +826,17 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                 }
                 if let errorMsg { ShieldedWalletProblemText(message: errorMsg) }
                 if let ex = executed {
+                    let st = ex.status.lowercased()
+                    let isReverted = st.contains("revert") || st == "failed"
+                    let isPending = st.contains("in_flight") || st.contains("pending")
+                    let statusTitle = isReverted ? "Withdrawal reverted on-chain — funds remain in pool"
+                        : (isPending ? "Withdrawal submitted — awaiting on-chain confirmation"
+                            : "Withdrawal confirmed on-chain (confirm provider credit separately)")
+                    let statusSymbol = isReverted ? "exclamationmark.triangle.fill" : (isPending ? "clock.fill" : "checkmark.circle.fill")
+                    let statusColor: Color = isReverted ? .red : (isPending ? .orange : .green)
                     TMFlowLayout(spacing: 6, lineSpacing: 4) {
-                        Label("Funded over isolated Tor circuit", systemImage: "checkmark.circle.fill")
-                            .font(.callout).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
+                        Label(statusTitle, systemImage: statusSymbol)
+                            .font(.callout).foregroundStyle(statusColor).fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 4) {
                             Text("tx").font(.caption).foregroundStyle(.secondary).fixedSize()
                             ShieldedWalletAddress(address: ex.txHash, sensitive: false, copyLabel: "Copy transaction hash").fixedSize()
@@ -848,13 +856,22 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                     }.frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
-            Section("Offline Split & Delay Planner (Zero-Network)") {
+            Section("Offline Split & Delay Planner (Manual Step Plan · Zero-Network)") {
                 HStack(spacing: 8) {
-                    TextField("", text: $plannerAmt, prompt: Text(target.isBase ? "e.g. 362.45 USDC" : "e.g. 0.378 ETH")).labelsHidden().textFieldStyle(.roundedBorder).monospacedDigit().onChange(of: plannerAmt) { plannerError = nil }
+                    TextField("", text: $plannerAmt, prompt: Text(target.isBase ? "e.g. 362.45 USDC" : "e.g. 0.378 ETH")).labelsHidden().textFieldStyle(.roundedBorder).monospacedDigit().onChange(of: plannerAmt) { plannerError = nil; schedule = nil }
                     Button("Plan Clean Legs") { runOfflinePlanner() }.controlSize(.small).buttonStyle(.cloakPush).fixedSize()
                 }
                 if let plannerError { Text(plannerError).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 if let s = schedule {
+                    if let first = s.legs.first {
+                        HStack(spacing: 8) {
+                            Text("Manual step plan (no background auto-scheduler):").font(.caption2).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button("Use Step 1 in Withdraw (\(ShieldedDecimalParser.formattedDisplay(first.amount)) \(s.tokenSymbol))") {
+                                amount = first.amount; clearQuote()
+                            }.controlSize(.mini).buttonStyle(.cloakPush).disabled(busy)
+                        }
+                    }
                     ForEach(s.legs) { leg in
                         let formattedAmt = ShieldedDecimalParser.formattedDisplay(leg.amount)
                         ViewThatFits(in: .horizontal) {
@@ -877,7 +894,7 @@ struct ShieldedPPv2CloudWorkFunderView: View {
         .onAppear { applyInitialTarget() }.task { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded() }
         .onChange(of: wallet.pendingPrivateFund) { _, _ in applyInitialTarget() }
         .onChange(of: wallet.network) { ephemeral = nil; applyInitialTarget(); clearQuote() }
-        .onChange(of: target) { ephemeral = nil; amount = target.presets[min(1, target.presets.count - 1)]; clearQuote() }
+        .onChange(of: target) { ephemeral = nil; schedule = nil; plannerError = nil; amount = target.presets[min(1, target.presets.count - 1)]; clearQuote() }
         .task(id: prepared?.opId) { guard prepared != nil else { return }; while !Task.isCancelled { nowUnix = Int64(Date().timeIntervalSince1970); try? await Task.sleep(for: .seconds(1)) } }
     }
     @ViewBuilder private var funderActionButtons: some View {
@@ -937,7 +954,11 @@ struct ShieldedPPv2CloudWorkFunderView: View {
         do {
             let reply = try await wallet.executePrivacyPools(plan, explicitRagequitAck: false)
             guard prepareGen == gen else { return }
-            executed = reply; prepared = nil; ephemeral = nil
+            executed = reply; prepared = nil
+            let st = reply.status.lowercased()
+            if !st.contains("in_flight") && !st.contains("pending") && !st.contains("revert") && st != "failed" {
+                ephemeral = nil
+            }
         } catch { if prepareGen == gen { errorMsg = ShieldedWallet.message(for: error) } }
     }
 }

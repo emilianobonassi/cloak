@@ -632,33 +632,15 @@ impl OrbioService {
 
         run_drop_guard.armed = false;
 
+        let mut fail = |reached: bool, msg: &str, emit_stage: bool| -> OrbioError {
+            if emit_stage { on_stage(OrbioProgressStage::OutcomeUnknown); }
+            self.handle_post_or_pre_failure(journal_op_id, reservation_id, reached, req.provider, &req.model, msg, spend_sink)
+        };
         let raw = match call_res {
             Ok(val) if !was_cancelled => val,
-            Ok(_) => {
-                on_stage(OrbioProgressStage::OutcomeUnknown);
-                return Err(self.handle_post_or_pre_failure(
-                    journal_op_id,
-                    reservation_id,
-                    reached_enclave,
-                    req.provider,
-                    &req.model,
-                    "Cancelled by user.",
-                    spend_sink,
-                ));
-            }
+            Ok(_) => return Err(fail(reached_enclave, "Cancelled by user.", true)),
             Err(err) => {
-                if reached_enclave {
-                    on_stage(OrbioProgressStage::OutcomeUnknown);
-                    return Err(self.handle_post_or_pre_failure(
-                        journal_op_id,
-                        reservation_id,
-                        true,
-                        req.provider,
-                        &req.model,
-                        &err.to_string(),
-                        spend_sink,
-                    ));
-                }
+                if reached_enclave { return Err(fail(true, &err.to_string(), true)); }
                 spend_sink.release(reservation_id, true);
                 if let Ok(mut j) = self.journal.lock() {
                     let _ = j.transition(journal_op_id, OperationState::Cancelled, None, Utc::now());
@@ -670,34 +652,11 @@ impl OrbioService {
         // Cryptographic evidence & scope verification BEFORE releasing answer text.
         let mut receipt = match policy::verify_worker_evidence_payload(journal_op_id, req.provider, &req.model, &raw) {
             Ok(r) => r,
-            Err(verr) => {
-                on_stage(OrbioProgressStage::OutcomeUnknown);
-                return Err(self.handle_post_or_pre_failure(
-                    journal_op_id,
-                    reservation_id,
-                    true,
-                    req.provider,
-                    &req.model,
-                    &verr.to_string(),
-                    spend_sink,
-                ));
-            }
+            Err(verr) => return Err(fail(true, &verr.to_string(), true)),
         };
 
-        let text = raw
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                self.handle_post_or_pre_failure(
-                    journal_op_id,
-                    reservation_id,
-                    true,
-                    req.provider,
-                    &req.model,
-                    "Verified payload missing answer text.",
-                    spend_sink,
-                )
-            })?
+        let text = raw.get("text").and_then(Value::as_str)
+            .ok_or_else(|| fail(true, "Verified payload missing answer text.", false))?
             .to_string();
         let reasoning = raw.get("reasoning").and_then(Value::as_str).map(str::to_string);
 
@@ -838,104 +797,30 @@ impl OrbioService {
         tools::list_tools(profile, &self.oauth, &self.broker, Some(&self.api_v1_base), via_tor).await
     }
 
-    pub async fn call_tool(
-        &self,
-        profile: SecurityProfile,
-        req: &OrbioToolCallRequest,
-        spend_policy: &SpendPolicy,
-        spend_ledger: &mut SpendLedger,
-    ) -> Result<OrbioToolCallResult, OrbioError> {
-        tools::call_tool(
-            profile,
-            &self.oauth,
-            &self.broker,
-            Some(&self.api_v1_base),
-            req,
-            spend_policy,
-            spend_ledger,
-        )
-        .await
+    pub async fn call_tool(&self, profile: SecurityProfile, req: &OrbioToolCallRequest, spend_policy: &SpendPolicy, spend_ledger: &mut SpendLedger) -> Result<OrbioToolCallResult, OrbioError> {
+        tools::call_tool(profile, &self.oauth, &self.broker, Some(&self.api_v1_base), req, spend_policy, spend_ledger).await
     }
 
-    pub async fn call_tool_with_sink(
-        &self,
-        profile: SecurityProfile,
-        req: &OrbioToolCallRequest,
-        spend_policy: &SpendPolicy,
-        spend_sink: &dyn OrbioSpendSink,
-    ) -> Result<OrbioToolCallResult, OrbioError> {
-        tools::call_tool_with_sink(
-            profile,
-            &self.oauth,
-            &self.broker,
-            Some(&self.api_v1_base),
-            req,
-            spend_policy,
-            spend_sink,
-        )
-        .await
+    pub async fn call_tool_with_sink(&self, profile: SecurityProfile, req: &OrbioToolCallRequest, spend_policy: &SpendPolicy, spend_sink: &dyn OrbioSpendSink) -> Result<OrbioToolCallResult, OrbioError> {
+        tools::call_tool_with_sink(profile, &self.oauth, &self.broker, Some(&self.api_v1_base), req, spend_policy, spend_sink).await
     }
 
-    pub async fn list_infra_tools(
-        &self,
-        profile: SecurityProfile,
-        via_tor: bool,
-    ) -> Result<Vec<OrbioInfraToolSpec>, OrbioError> {
-        let list = infra::list_infra_tools(
-            profile,
-            &self.oauth,
-            &self.broker,
-            Some(&self.api_v1_base),
-            via_tor,
-        )
-        .await?;
+    pub async fn list_infra_tools(&self, profile: SecurityProfile, via_tor: bool) -> Result<Vec<OrbioInfraToolSpec>, OrbioError> {
+        let list = infra::list_infra_tools(profile, &self.oauth, &self.broker, Some(&self.api_v1_base), via_tor).await?;
         if let Ok(mut cache) = self.infra_mutates_cache.lock() {
-            for item in &list {
-                cache.insert(item.name.clone(), item.mutates_remote_state);
-            }
+            for item in &list { cache.insert(item.name.clone(), item.mutates_remote_state); }
         }
         Ok(list)
     }
 
-    pub async fn call_infra_tool(
-        &self,
-        profile: SecurityProfile,
-        req: &OrbioInfraCallRequest,
-        spend_policy: &SpendPolicy,
-        spend_ledger: &mut SpendLedger,
-    ) -> Result<OrbioInfraCallResult, OrbioError> {
-        let sink = Mutex::new(std::mem::replace(spend_ledger, SpendLedger::in_memory()));
-        let res = self
-            .call_infra_tool_with_sink(profile, req, spend_policy, &sink)
-            .await;
-        *spend_ledger = sink.into_inner().unwrap_or_else(|e| e.into_inner());
-        res
+    pub async fn call_infra_tool(&self, profile: SecurityProfile, req: &OrbioInfraCallRequest, spend_policy: &SpendPolicy, spend_ledger: &mut SpendLedger) -> Result<OrbioInfraCallResult, OrbioError> {
+        let guard = super::TempLedgerSink::new(spend_ledger);
+        self.call_infra_tool_with_sink(profile, req, spend_policy, &guard.sink).await
     }
 
-    pub async fn call_infra_tool_with_sink(
-        &self,
-        profile: SecurityProfile,
-        req: &OrbioInfraCallRequest,
-        spend_policy: &SpendPolicy,
-        spend_sink: &dyn OrbioSpendSink,
-    ) -> Result<OrbioInfraCallResult, OrbioError> {
-        let cached_mutates = self
-            .infra_mutates_cache
-            .lock()
-            .ok()
-            .and_then(|c| c.get(req.tool_name.trim()).copied());
-        infra::call_infra_tool_with_sink(
-            profile,
-            &self.oauth,
-            &self.broker,
-            Some(&self.api_v1_base),
-            req,
-            &self.journal,
-            spend_policy,
-            spend_sink,
-            cached_mutates,
-        )
-        .await
+    pub async fn call_infra_tool_with_sink(&self, profile: SecurityProfile, req: &OrbioInfraCallRequest, spend_policy: &SpendPolicy, spend_sink: &dyn OrbioSpendSink) -> Result<OrbioInfraCallResult, OrbioError> {
+        let cached_mutates = self.infra_mutates_cache.lock().ok().and_then(|c| c.get(req.tool_name.trim()).copied());
+        infra::call_infra_tool_with_sink(profile, &self.oauth, &self.broker, Some(&self.api_v1_base), req, &self.journal, spend_policy, spend_sink, cached_mutates).await
     }
 }
 

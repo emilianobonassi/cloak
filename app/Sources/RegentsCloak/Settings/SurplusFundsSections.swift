@@ -74,7 +74,11 @@ struct SurplusFundsSections: View {
                 Text("Test route & model integrity").fontWeight(.medium)
                 Text("Sends a tiny zero-PII prompt (`max_tokens: 24`, capped at $0.05) to inspect serving provider, privacy level, latency, and echoed model ID.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            let probeBtn = Button(surplus.probing ? "Testing…" : "Run Check") { Task { await surplus.runRouteProbe() } }.controlSize(.small).fixedSize().disabled(!running || surplus.probing)
+            let probeBlocked: String? = !running ? "Start Tor (or switch off Tor) and accept wallet terms first."
+                : (settings.surplusRequireZDR && surplus.providerCatalog?.zdrRoutingAvailable == false ? "Surplus Zero Data Retention is currently unavailable upstream."
+                    : (settings.surplusPays == .key ? (surplus.hasKey != true ? "Add your Surplus API key first." : nil)
+                        : (surplus.presence.address == nil ? "Create a Surplus Base USDC wallet first." : (surplus.paymentUncertain ? "Waiting for an earlier signed payment to settle." : nil))))
+            let probeBtn = Button(surplus.probing ? "Testing…" : "Run Check") { Task { await surplus.runRouteProbe() } }.controlSize(.small).fixedSize().disabled(probeBlocked != nil || surplus.probing).tip(probeBlocked ?? "Send a tiny zero-PII probe prompt (capped at $0.05).")
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { probeInfo.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); probeBtn }
                 VStack(alignment: .leading, spacing: 6) { probeInfo; HStack { Spacer(minLength: 0); probeBtn } }
@@ -135,7 +139,7 @@ struct SurplusFundsSections: View {
                             Text(balanceUpdatedAt.formatted(date: .omitted, time: .standard)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         if surplus.reading > 0 { ProgressView().controlSize(.mini) }
-                        Button("Refresh") { Task { await surplus.refreshBalances(); balanceUpdatedAt = .now } }
+                        Button("Refresh") { Task { await surplus.refreshBalances(); if !surplus.fundsFailed && surplus.keyAccountStop == nil { balanceUpdatedAt = .now } } }
                             .controlSize(.small).fixedSize().disabled(surplus.reading > 0).tip("Refresh Base USDC balance and Permit2 allowance.")
                     }
                 }

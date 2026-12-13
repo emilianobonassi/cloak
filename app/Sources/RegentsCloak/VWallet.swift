@@ -202,6 +202,9 @@ private struct Held: View {
                         }
                     }
                 }
+                if notifPermission == .denied || notifPermission == .unavailable {
+                    Label("macOS notifications are off — Cloak can’t deliver expiry reminders unless you allow notifications in System Settings or keep Auto-withdraw enabled.", systemImage: "bell.slash.fill").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 Toggle("Auto-withdraw 3 days before expiry", isOn: $settings.autoWithdrawBeforeExpiry).tip("Automatically withdraws unspent ETH back to your wallet 3 days before expiry while Cloak is open and running.")
                 if band == .near { Label("Expires \(expiry.formatted(.dateTime.day().month())). Withdraw before then.", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 else if band == .due { Label("Expired. Withdraw now.", systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }

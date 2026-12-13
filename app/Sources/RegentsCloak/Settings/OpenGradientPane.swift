@@ -155,7 +155,8 @@ struct OpenGradientPane: View {
                         HStack(spacing: 8) {
                             Button("Approve Permit2 Cap") { og.approvePermit2(opgCap: opgCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)) }
                                 .controlSize(.small)
-                                .disabled(og.busyMessage != nil || opgCapError != nil || og.status?.paymentUncertainPending == true)
+                                .disabled(og.busyMessage != nil || opgCapError != nil || og.status?.paymentUncertainPending == true || og.opgWallet?.hasMinimumGas == false)
+                                .tip(og.opgWallet?.hasMinimumGas == false ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 approval gas." : "Approve a bounded $OPG Permit2 cap.")
                             Button("Refresh Balances") { og.refreshOpgWalletStatus() }
                                 .controlSize(.small)
                                 .disabled(og.busyMessage != nil)
@@ -306,6 +307,7 @@ struct OpenGradientPane: View {
                 || og.models.isEmpty
                 || promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || promptDraft.count > Self.maxPromptChars
+                || (!verifiedX402 && !og.isPrivateConfigured)
                 || (verifiedX402 && (!settings.walletTermsAccepted || og.walletAddress == nil || og.status?.paymentUncertainPending == true))
         )
     }

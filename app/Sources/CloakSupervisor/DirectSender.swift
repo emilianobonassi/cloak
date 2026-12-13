@@ -98,7 +98,8 @@ actor DirectSender {
 
     private func prepareSocketPath() throws -> String {
         let preferred = layout.directSenderSocket
-        if preferred.path.utf8.count < 100 { try Places.makeOwnerOnly(preferred.deletingLastPathComponent()); return preferred.path }
+        // Reserve 16 bytes for `.tmp.<pid>` / NUL so sockaddr_un (104 bytes on macOS) never overflows.
+        if preferred.path.utf8.count < 88 { try Places.makeOwnerOnly(preferred.deletingLastPathComponent()); return preferred.path }
         let fallbackDir = FileManager.default.temporaryDirectory.appending(path: "cloak-sender-\(getuid())")
         try Places.makeOwnerOnly(fallbackDir)
         return fallbackDir.appending(path: "s-\(getpid()).sock").path

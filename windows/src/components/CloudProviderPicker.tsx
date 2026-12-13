@@ -90,8 +90,8 @@ export function CloudProviderPicker({
     .filter((p) => (p.route !== "tempo" || tempoAvailable) && routeAllowedInProfile(p.route, state.securityProfile))
     .map((provider) => ({
       provider,
-      item: evaluateCloudProviderState(provider.route, { state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg }),
-    })), [tempoAvailable, state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg]);
+      item: evaluateCloudProviderState(provider.route, { state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg, showCredits }),
+    })), [tempoAvailable, state, credentialsStatus, phase3Status, balances, veniceCredit, orbio, og, ogOpg, showCredits]);
   const privateGroup = providers.filter(({ provider }) => provider.group === "private");
   const otherGroup = providers.filter(({ provider }) => provider.group === "other");
   const activeMeta = CLOUD_PROVIDERS.find((p) => p.route === route);

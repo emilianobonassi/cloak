@@ -736,6 +736,16 @@ pub struct EphemeralVaultStatus {
     pub funded_amount_decimal: String,
     pub live_usdc_decimal: String,
     pub live_eth_decimal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_weth_decimal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polled_chain_id: Option<u64>,
+    #[serde(default)]
+    pub balance_read_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_sweep_on_active_network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_blocked_reason: Option<String>,
     pub funding_tx_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_deposit_address: Option<String>,
@@ -799,6 +809,8 @@ pub struct SweepEphemeralResponse {
     pub destination_protocol: Option<String>,
     pub tx_hash: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -822,6 +834,8 @@ pub struct PrivacyAuditReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle_age_seconds: Option<i64>,
     pub poi_posture: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poi_synced: Option<bool>,
     pub tls_resumption_disabled: bool,
     pub ephemeral_vault_count: usize,
     pub ephemeral_reuse_count: usize,

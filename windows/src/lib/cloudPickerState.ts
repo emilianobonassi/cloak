@@ -66,9 +66,11 @@ export function evaluateCloudProviderState(
     orbio: OrbioSuiteStatusDto | null;
     og: OgStatusLite | null;
     ogOpg: OgOpgLite | null;
+    showCredits?: boolean;
   },
 ): CloudProviderItemState {
-  const { state, credentialsStatus: creds, phase3Status: p3, balances, veniceCredit, orbio, og, ogOpg } = ctx;
+  const { state, credentialsStatus: creds, phase3Status: p3, balances, veniceCredit, orbio, og, ogOpg, showCredits = true } = ctx;
+  const creditsHidden = showCredits === false;
   const findChain = (pred: (id: string, name: string) => boolean) =>
     balances?.chains.find((c) => pred(c.id.toLowerCase(), c.name.toLowerCase()));
 
@@ -76,6 +78,9 @@ export function evaluateCloudProviderState(
     case "zkapi": {
       if (state.platform === "linux" || p3?.zkapiSupported === false) {
         return { isReady: false, actionLabel: "Configure", creditsText: "Unavailable", detail: "Sealed VM / zkAPI is not available on this platform yet" };
+      }
+      if (creditsHidden && !balances) {
+        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check zkAPI ETH deposit balance" };
       }
       const ethChain = findChain((id, name) => id.includes("zkapi") || id.includes("eth") || name.includes("zkapi"));
       if (ethChain?.unavailable) {
@@ -94,6 +99,9 @@ export function evaluateCloudProviderState(
       return { isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a NEAR AI API key in Cloud AI" };
     }
     case "tempo": {
+      if (creditsHidden && !balances) {
+        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Tempo USDC.e balance" };
+      }
       const chain = findChain((id, name) => id.includes("tempo") || id.includes("boundless") || name.includes("tempo") || name.includes("boundless"));
       if (chain?.unavailable) {
         return { isReady: false, actionLabel: "Configure", creditsText: "Check failed", detail: chain.error ?? "Could not read Boundless balance" };
@@ -130,6 +138,9 @@ export function evaluateCloudProviderState(
         const creditsText = parts.length > 0 ? parts.join(" · ") : "API key";
         return { isReady: true, actionLabel: "Configure", creditsText, detail: `Ready · ${creditsText}` };
       }
+      if (creditsHidden && !veniceCredit && !balances) {
+        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Venice wallet balance" };
+      }
       const walletUsd = veniceCredit?.walletCreditUsd ?? 0;
       const baseMicro = veniceCredit?.walletBaseUsdcMicro ?? 0;
       const chain = findChain((id, name) => id.includes("venice") || name.includes("venice"));
@@ -152,6 +163,9 @@ export function evaluateCloudProviderState(
     case "surplus": {
       if (creds?.hasSurplusKey) {
         return { isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "Surplus API key saved" };
+      }
+      if (creditsHidden && !balances) {
+        return { isReady: true, actionLabel: "Configure", creditsText: "Credits off", detail: "Turn on Show Credits to check Surplus Base USDC balance" };
       }
       const chain = findChain((id, name) => id.includes("surplus") || name.includes("surplus"));
       if (chain?.hasBalance) {

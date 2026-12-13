@@ -446,22 +446,34 @@ fn infer_quant_label(filename: &str) -> String { let upper = filename.to_ascii_u
     "GGUF".into() }
 fn build_hf_client() -> Result<reqwest::Client, StudioError> { reqwest::Client::builder().connect_timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(REMOTE_INSPECT_TIMEOUT_SECS)).user_agent("RegentsCloak/0.9").build().map_err(|e| StudioError::Network(e.to_string())) }
-pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, config: &HfInspectConfig,) -> Result<HfRepoInspection, StudioError> {
-    check_provisioning_allowed(config.security_profile, config.offline_session_enforced, "Hugging Face repository inspection").map_err(StudioError::PolicyBlocked)?;
-    let repo_id = normalize_hf_repo_id(repo_ref)?; let base = config.base_url.trim_end_matches('/'); let browser_url = format!("https://huggingface.co/{repo_id}");
-    let client = build_hf_client()?; let meta_url = format!("{base}/api/models/{repo_id}?blobs=true"); let mut req = client.get(&meta_url).header(ACCEPT, "application/json");
+struct HfRepoMeta { repo_id: String, base: String, browser_url: String, client: reqwest::Client, api: HfApiModelResponse, commit_sha: String, gated: bool, license: Option<String> }
+enum HfMetaFetch { Ready(HfRepoMeta), Gated { repo_id: String, browser_url: String } }
+async fn fetch_hf_model_metadata(repo_ref: &str, config: &HfInspectConfig, label: &str) -> Result<HfMetaFetch, StudioError> {
+    check_provisioning_allowed(config.security_profile, config.offline_session_enforced, label).map_err(StudioError::PolicyBlocked)?;
+    let repo_id = normalize_hf_repo_id(repo_ref)?; let base = config.base_url.trim_end_matches('/').to_string(); let browser_url = format!("https://huggingface.co/{repo_id}");
+    let client = build_hf_client()?; let mut req = client.get(format!("{base}/api/models/{repo_id}?blobs=true")).header(ACCEPT, "application/json");
     if let Some(tok) = config.bearer_token.as_deref().filter(|s| !s.trim().is_empty()) { req = req.header(AUTHORIZATION, format!("Bearer {}", tok.trim())); }
-    let resp = req.send().await.map_err(|e| StudioError::Network(e.to_string()))?; let status = resp.status().as_u16(); if status == 401 || status == 403 {
-        return Ok(HfRepoInspection { repo_id, commit_sha: String::new(), browser_url, gated: true, gated_notice: Some(HF_GATED_NOTICE.into()), license: None,
-            candidates: Vec::new(), selected_candidate_id: None, selected_artifact: None, inspect_stats: None,
-            compatibility: CompatibilityVerdict::Unsupported { reason: "Gated or private repository requires Hugging Face approval/authentication.".into() },
-            privacy_notice: HF_PRIVACY_NOTICE.into(), }); }
+    let resp = req.send().await.map_err(|e| StudioError::Network(e.to_string()))?; let status = resp.status().as_u16();
+    if status == 401 || status == 403 { return Ok(HfMetaFetch::Gated { repo_id, browser_url }); }
     if status != 200 { return Err(StudioError::Network(format!("Hugging Face API returned HTTP {status} for {repo_id}"))); }
-    let api: HfApiModelResponse = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?; let commit_sha = api.sha.unwrap_or_default().trim().to_string();
-    if commit_sha.is_empty() { return Err(StudioError::Network("Hugging Face API response omitted immutable commit SHA".into())); } let gated = match &api.gated {
-        serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false, };
+    let api: HfApiModelResponse = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?;
+    let commit_sha = api.sha.clone().unwrap_or_default().trim().to_string();
+    if commit_sha.is_empty() { return Err(StudioError::Network("Hugging Face API response omitted immutable commit SHA".into())); }
+    let gated = match &api.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
     let license = api.card_data.as_ref().and_then(|c| c.get("license")).and_then(|v| v.as_str()).map(str::to_string)
         .or_else(|| api.tags.iter().find_map(|t| t.strip_prefix("license:").map(str::to_string)));
+    Ok(HfMetaFetch::Ready(HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license }))
+}
+pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, config: &HfInspectConfig,) -> Result<HfRepoInspection, StudioError> {
+    let HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license } = match fetch_hf_model_metadata(repo_ref, config, "Hugging Face repository inspection").await? {
+        HfMetaFetch::Ready(m) => m,
+        HfMetaFetch::Gated { repo_id, browser_url } => return Ok(HfRepoInspection {
+            repo_id, commit_sha: String::new(), browser_url, gated: true, gated_notice: Some(HF_GATED_NOTICE.into()), license: None,
+            candidates: Vec::new(), selected_candidate_id: None, selected_artifact: None, inspect_stats: None,
+            compatibility: CompatibilityVerdict::Unsupported { reason: "Gated or private repository requires Hugging Face approval/authentication.".into() },
+            privacy_notice: HF_PRIVACY_NOTICE.into(),
+        }),
+    };
     let mmproj_entry: Option<(ArtifactFileEntry, Option<ModelFileSpec>)> = api.siblings.iter().find(|s| { let l = s.rfilename.to_ascii_lowercase();
         l.ends_with(".gguf") && l.contains("mmproj") }).map(|s| { let sz = s.lfs.as_ref().and_then(|l| l.size).or(s.size); let sha = s.lfs.as_ref().and_then(|l| l.oid.clone());
         let entry = ArtifactFileEntry { path: s.rfilename.clone(), size_bytes: sz, sha256: sha.clone(), role: "mmproj".into() };
@@ -668,21 +680,16 @@ async fn fetch_bounded_small_file(client: &reqwest::Client, url: &str, bearer_to
 /// fetching ONLY bounded JSON metadata (`config.json` and optional `model.safetensors.index.json`),
 /// never downloading safetensors weights during inspection.
 pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> Result<HfMlxInspection, StudioError> {
-    check_provisioning_allowed(config.security_profile, config.offline_session_enforced, "Hugging Face MLX repository inspection").map_err(StudioError::PolicyBlocked)?;
-    let repo_id = normalize_hf_repo_id(repo_ref)?; let base = config.base_url.trim_end_matches('/'); let browser_url = format!("https://huggingface.co/{repo_id}");
-    let client = build_hf_client()?; let meta_url = format!("{base}/api/models/{repo_id}?blobs=true"); let mut req = client.get(&meta_url).header(ACCEPT, "application/json");
-    if let Some(tok) = config.bearer_token.as_deref().filter(|s| !s.trim().is_empty()) { req = req.header(AUTHORIZATION, format!("Bearer {}", tok.trim())); }
-    let resp = req.send().await.map_err(|e| StudioError::Network(e.to_string()))?; let status = resp.status().as_u16(); if status == 401 || status == 403 {
-        return Ok(HfMlxInspection { repo_id, commit_sha: String::new(), browser_url, gated: true,
-            gated_notice: Some(HF_GATED_NOTICE.into()), license: None, mlx_metadata: None, artifact: None, download_specs: Vec::new(), missing_indexed_shards: Vec::new(),
+    let HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license } = match fetch_hf_model_metadata(repo_ref, config, "Hugging Face MLX repository inspection").await? {
+        HfMetaFetch::Ready(m) => m,
+        HfMetaFetch::Gated { repo_id, browser_url } => return Ok(HfMlxInspection {
+            repo_id, commit_sha: String::new(), browser_url, gated: true, gated_notice: Some(HF_GATED_NOTICE.into()), license: None,
+            mlx_metadata: None, artifact: None, download_specs: Vec::new(), missing_indexed_shards: Vec::new(),
             compatibility: CompatibilityVerdict::Unsupported { reason: "Gated or private MLX repository requires Hugging Face approval/authentication.".into() },
-            privacy_notice: HF_PRIVACY_NOTICE.into(), }); }
-    if status != 200 { return Err(StudioError::Network(format!("Hugging Face API returned HTTP {status} for {repo_id}"))); }
-    let api: HfApiModelResponse = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?; let commit_sha = api.sha.unwrap_or_default().trim().to_string();
-    if commit_sha.is_empty() { return Err(StudioError::Network("Hugging Face API response omitted immutable commit SHA".into())); } let gated = match &api.gated {
-        serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false, };
-    let license = api.card_data.as_ref().and_then(|c| c.get("license")).and_then(|v| v.as_str()).map(str::to_string)
-        .or_else(|| api.tags.iter().find_map(|t| t.strip_prefix("license:").map(str::to_string))); let mut files = Vec::new(); let mut download_specs = Vec::new();
+            privacy_notice: HF_PRIVACY_NOTICE.into(),
+        }),
+    };
+    let mut files = Vec::new(); let mut download_specs = Vec::new();
     let mut present_names = BTreeSet::new(); let mut shard_count = 0u32; for s in &api.siblings { let Some(role) = is_mlx_support_file(&s.rfilename) else { continue; };
         present_names.insert(s.rfilename.clone()); if role == "weights" { shard_count += 1; } let sz = s.lfs.as_ref().and_then(|l| l.size).or(s.size);
         let sha = s.lfs.as_ref().and_then(|l| l.oid.clone()); files.push(ArtifactFileEntry { path: s.rfilename.clone(), size_bytes: sz, sha256: sha.clone(), role: role.into() });

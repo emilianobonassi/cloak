@@ -349,13 +349,17 @@ public struct ShieldedWalletPhase3PreviewSource: ShieldedWalletPhase3DataSource 
 public struct EphemeralVaultStatus: Codable, Hashable, Sendable, Identifiable {
     public let addressIndex: UInt32; public let ephemeralAddress, target: String; public let destinationChainId: UInt64
     public let tokenSymbol, fundedAmountDecimal, liveUsdcDecimal, liveEthDecimal, fundingTxHash: String
+    public let liveWethDecimal: String?; public let polledChainId: UInt64?; public let balanceReadFailed: Bool?
+    public let canSweepOnActiveNetwork: Bool?; public let sweepBlockedReason: String?
     public let destinationDepositAddress, activationTxHash, activationStatus: String?
     public let createdAtUnix: Int64; public let status: String; public let sweepTxHash: String?
     public var id: UInt32 { addressIndex }
     public var isActivated: Bool { status.lowercased() == "activated" || activationStatus?.lowercased() == "activated" }
     public var hasRecoverableBalance: Bool {
+        if let can = canSweepOnActiveNetwork { return can }
+        if balanceReadFailed == true { return false }
         let minEth = destinationChainId == 8453 ? Decimal(string: "0.0002")! : Decimal(string: "0.003")!
-        return (ShieldedDecimalParser.parsePOSIX(liveUsdcDecimal) ?? 0) > 0 || (ShieldedDecimalParser.parsePOSIX(liveEthDecimal) ?? 0) > minEth
+        return (ShieldedDecimalParser.parsePOSIX(liveUsdcDecimal) ?? 0) > 0 || (ShieldedDecimalParser.parsePOSIX(liveEthDecimal) ?? 0) > minEth || (ShieldedDecimalParser.parsePOSIX(liveWethDecimal ?? "0") ?? 0) > 0
     }
     public var isSwept: Bool { status.lowercased() == "swept" }
 }
@@ -363,10 +367,12 @@ public struct EphemeralVaultStatus: Codable, Hashable, Sendable, Identifiable {
 public struct EphemeralVaultsResponse: ShieldedRPCModel, Hashable, Sendable { public let vaults: [EphemeralVaultStatus]; public init(vaults: [EphemeralVaultStatus]) { self.vaults = vaults } }
 public struct SweepEphemeralRequest: ShieldedRPCModel, Hashable, Sendable { public let addressIndex: UInt32; public init(addressIndex: UInt32) { self.addressIndex = addressIndex } }
 public struct SweepEphemeralResponse: ShieldedRPCModel, Hashable, Sendable {
-    public let addressIndex: UInt32; public let ephemeralAddress, sweptTokenSymbol, sweptAmountDecimal, destinationPrivateAddress: String; public let destinationProtocol: String?; public let txHash, status: String
+    public let addressIndex: UInt32; public let ephemeralAddress, sweptTokenSymbol, sweptAmountDecimal, destinationPrivateAddress: String; public let destinationProtocol: String?; public let txHash, status: String; public let settlementStatus: String?
     public var isPrivacyPoolsV2: Bool { destinationProtocol == "privacy_pools_v2" }
-    public init(addressIndex: UInt32, ephemeralAddress: String, sweptTokenSymbol: String, sweptAmountDecimal: String, destinationPrivateAddress: String, destinationProtocol: String? = nil, txHash: String, status: String) {
-        self.addressIndex = addressIndex; self.ephemeralAddress = ephemeralAddress; self.sweptTokenSymbol = sweptTokenSymbol; self.sweptAmountDecimal = sweptAmountDecimal; self.destinationPrivateAddress = destinationPrivateAddress; self.destinationProtocol = destinationProtocol; self.txHash = txHash; self.status = status
+    public var isReverted: Bool { settlementStatus == "deposit_reverted" || settlementStatus == "reverted_on_chain" }
+    public var isPendingInFlight: Bool { settlementStatus == "in_flight_submitted" || settlementStatus == "asp_screening_pending" }
+    public init(addressIndex: UInt32, ephemeralAddress: String, sweptTokenSymbol: String, sweptAmountDecimal: String, destinationPrivateAddress: String, destinationProtocol: String? = nil, txHash: String, status: String, settlementStatus: String? = nil) {
+        self.addressIndex = addressIndex; self.ephemeralAddress = ephemeralAddress; self.sweptTokenSymbol = sweptTokenSymbol; self.sweptAmountDecimal = sweptAmountDecimal; self.destinationPrivateAddress = destinationPrivateAddress; self.destinationProtocol = destinationProtocol; self.txHash = txHash; self.status = status; self.settlementStatus = settlementStatus
     }
 }
 public struct ShieldedCryptoPosture: Codable, Hashable, Sendable { public let accountAuthorization, applicationProofAndWrapper, privacyRailSpendAuth, noteEncryption, recoveryAndUpgradeAuthority: String }
@@ -465,6 +471,7 @@ public struct PrivacyAuditReport: ShieldedRPCModel, Hashable, Sendable {
     public let chainId: UInt64; public let auditedAtUnix: Int64
     public let stateFileEncryptedV2, opaqueStateFilename, rpcQuorumAgreed, chainlinkLive, tlsResumptionDisabled: Bool
     public let statePermissionsOctal, poiPosture: String
+    public let poiSynced: Bool?
     public let artifactsVerifiedCount, artifactsTotalPinned, rpcQuorumCount, ephemeralVaultCount, ephemeralReuseCount, mainEoaCollisionCount, consumedQuoteCount: Int
     public let tamperedArtifactPaths: [String]; public let ethUsdPrice, usdcUsdPrice: String?; public let oracleAgeSeconds: Int64?
     public let cryptoPosture: ShieldedCryptoPosture?; public let networkPrivacyInventory: NetworkPrivacyInventory?
@@ -475,7 +482,7 @@ public struct PrivacyAuditReport: ShieldedRPCModel, Hashable, Sendable {
     public init(
         chainId: UInt64, auditedAtUnix: Int64, stateFileEncryptedV2: Bool, statePermissionsOctal: String, opaqueStateFilename: Bool,
         artifactsVerifiedCount: Int, artifactsTotalPinned: Int, tamperedArtifactPaths: [String], rpcQuorumCount: Int, rpcQuorumAgreed: Bool,
-        chainlinkLive: Bool, ethUsdPrice: String?, usdcUsdPrice: String?, oracleAgeSeconds: Int64?, poiPosture: String, tlsResumptionDisabled: Bool,
+        chainlinkLive: Bool, ethUsdPrice: String?, usdcUsdPrice: String?, oracleAgeSeconds: Int64?, poiPosture: String, poiSynced: Bool? = nil, tlsResumptionDisabled: Bool,
         ephemeralVaultCount: Int, ephemeralReuseCount: Int, mainEoaCollisionCount: Int, consumedQuoteCount: Int,
         cryptoPosture: ShieldedCryptoPosture? = nil, networkPrivacyInventory: NetworkPrivacyInventory? = nil,
         syncCacheInstalled: Bool? = nil, syncCacheFinalizedBlock: UInt64? = nil,
@@ -487,7 +494,7 @@ public struct PrivacyAuditReport: ShieldedRPCModel, Hashable, Sendable {
         self.artifactsVerifiedCount = artifactsVerifiedCount; self.artifactsTotalPinned = artifactsTotalPinned
         self.tamperedArtifactPaths = tamperedArtifactPaths; self.rpcQuorumCount = rpcQuorumCount; self.rpcQuorumAgreed = rpcQuorumAgreed
         self.chainlinkLive = chainlinkLive; self.ethUsdPrice = ethUsdPrice; self.usdcUsdPrice = usdcUsdPrice
-        self.oracleAgeSeconds = oracleAgeSeconds; self.poiPosture = poiPosture; self.tlsResumptionDisabled = tlsResumptionDisabled
+        self.oracleAgeSeconds = oracleAgeSeconds; self.poiPosture = poiPosture; self.poiSynced = poiSynced; self.tlsResumptionDisabled = tlsResumptionDisabled
         self.ephemeralVaultCount = ephemeralVaultCount; self.ephemeralReuseCount = ephemeralReuseCount
         self.mainEoaCollisionCount = mainEoaCollisionCount; self.consumedQuoteCount = consumedQuoteCount
         self.cryptoPosture = cryptoPosture; self.networkPrivacyInventory = networkPrivacyInventory

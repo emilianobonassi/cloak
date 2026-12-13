@@ -12,6 +12,7 @@ struct CrossRailBridgeSheet: View {
     @State private var destination: BridgeAsset = .baseUSDC
     @State private var amountText = "5"; @State private var customRecipient = ""; @State private var useCustomRecipient = false
     @State private var quoteState: CrossRailQuoteState = .idle
+    @State private var quoteExpiresAtUnix: Int64?
     @State private var quoteTask: Task<Void, Never>?
     @State private var checkingIDs: Set<String> = []; @State private var pollTasks: [String: Task<Void, Never>] = [:]
     @State private var errorMessage: String?; @State private var successNotice: String?
@@ -52,9 +53,27 @@ struct CrossRailBridgeSheet: View {
     }
     private var effectiveRecipient: String { useCustomRecipient ? customRecipient.trimmingCharacters(in: .whitespacesAndNewlines) : (address(for: destination) ?? "") }
     private var originAddress: String? { address(for: origin) }
+    private var amountExceedsOriginBalance: Bool {
+        guard let atomic = origin.parseAtomicAmount(amountText) else { return false }
+        switch origin {
+        case .arcUSDC:
+            guard let avail = arcMode.status?.erc20USDC.microUnits, let req = UInt64(atomic) else { return false }
+            return req > avail
+        case .baseUSDC:
+            guard let avail = veniceMode.funds?.units, let req = UInt64(atomic) else { return false }
+            return req > avail
+        case .tempoUSDCe:
+            guard let avail = wallet.look?.balance.units, let req = UInt64(atomic) else { return false }
+            return req > avail
+        case .ethereumETH:
+            guard let raw = payer.funding?.ethBalance, let avail = Decimal(string: raw), let req = Decimal(string: atomic) else { return false }
+            return req > avail
+        }
+    }
     private var canQuote: Bool {
         settings.securityProfile == .privateCloud && settings.walletTermsAccepted && journalCorruption == nil && !needsTorRunning && !zkAPIClearnetBlocked
-            && origin != destination && originAddress != nil && ArcClient.isValidEVMAddress(effectiveRecipient) && origin.parseAtomicAmount(amountText) != nil && !quoting && !executing
+            && origin != destination && originAddress != nil && ArcClient.isValidEVMAddress(effectiveRecipient)
+            && origin.parseAtomicAmount(amountText) != nil && !amountExceedsOriginBalance && !quoting && !executing
     }
 
     var body: some View {
@@ -204,7 +223,8 @@ struct CrossRailBridgeSheet: View {
                             : (needsTorRunning ? "Start Cloak (Tor) first."
                                 : (originAddress == nil ? "Create your \(origin.shortLabel) wallet first."
                                     : (!ArcClient.isValidEVMAddress(effectiveRecipient) ? "Enter a valid 0x destination address or create the destination wallet."
-                                        : (origin.parseAtomicAmount(amountText) == nil ? "Enter a valid amount greater than 0." : nil)))))))
+                                        : (origin.parseAtomicAmount(amountText) == nil ? "Enter a valid amount greater than 0."
+                                            : (amountExceedsOriginBalance ? "Amount exceeds available \(origin.shortLabel) balance." : nil))))))))
             HStack(spacing: 8) {
                 if quoting {
                     ProgressView().controlSize(.small)
@@ -218,43 +238,51 @@ struct CrossRailBridgeSheet: View {
     }
 
     private func quoteReviewSection(_ quote: RelayBridgeQuote, boundParams: CrossRailQuoteParams) -> some View {
-        Section("Quote") {
-            LabeledContent("You send") { Text("\(quote.amountInFormatted) \(quote.amountInSymbol)").font(.callout.weight(.semibold).monospacedDigit()) }
-            LabeledContent("Estimated receive") { Text("\(quote.amountOutFormatted) \(quote.amountOutSymbol)").font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(.green) }
-            LabeledContent("Estimated arrival") { Text(quote.formattedETA).font(.callout.monospacedDigit()) }
-            LabeledContent("Relay fee + gas") {
-                HStack(spacing: 6) {
-                    Text(quote.formattedTotalFeeUSD).font(.callout.monospacedDigit())
-                    if quote.executionKind == .baseEip3009Permit { StatusPill("Gasless", .ready).fixedSize() }
-                }
-            }
-            if !boundParams.recipient.isEmpty { CopyableAddressRow("Recipient", value: boundParams.recipient, copyTitle: "Copy recipient address") }
-            if let depAddr = quote.depositAddress { CopyableAddressRow("Relay deposit address", value: depAddr, copyTitle: "Copy deposit address") }
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "eye").foregroundStyle(.orange).padding(.top, 1).accessibilityHidden(true)
-                Text(CrossRailBridgePolicy.privacyNotice(from: boundParams.origin, to: boundParams.destination)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }.padding(.vertical, 2)
-            VStack(alignment: .leading, spacing: 8) {
-                if executing {
-                    HStack(alignment: .top, spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(boundParams.origin == .baseUSDC ? "Signing gasless EIP-3009 permit…" : "Signing & broadcasting on \(boundParams.origin.network.name)…")
-                            .font(.callout).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let now = Int64(ctx.date.timeIntervalSince1970)
+            let rem = quoteExpiresAtUnix.map { max(0, $0 - now) } ?? 60
+            let expired = rem == 0
+            Section("Quote") {
+                LabeledContent("You send") { Text("\(quote.amountInFormatted) \(quote.amountInSymbol)").font(.callout.weight(.semibold).monospacedDigit()) }
+                LabeledContent("Estimated receive") { Text("\(quote.amountOutFormatted) \(quote.amountOutSymbol)").font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(.green) }
+                LabeledContent("Estimated arrival") { Text(quote.formattedETA).font(.callout.monospacedDigit()) }
+                LabeledContent("Relay fee + gas") {
+                    HStack(spacing: 6) {
+                        Text(quote.formattedTotalFeeUSD).font(.callout.monospacedDigit())
+                        if quote.executionKind == .baseEip3009Permit { StatusPill("Gasless", .ready).fixedSize() }
                     }
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        Spacer(minLength: 0)
-                        Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().layoutPriority(1).disabled(executing)
-                        Button(boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge") { Task { await executeBoundQuote() } }
-                            .buttonStyle(.cloakProminent).fixedSize().layoutPriority(1).disabled(executing)
+                LabeledContent("Quote expires") {
+                    Text(expired ? "Expired — fetch a fresh quote" : "In \(rem)s").font(.callout.monospacedDigit()).foregroundStyle(expired ? .red : .secondary)
+                }
+                if !boundParams.recipient.isEmpty { CopyableAddressRow("Recipient", value: boundParams.recipient, copyTitle: "Copy recipient address") }
+                if let depAddr = quote.depositAddress { CopyableAddressRow("Relay deposit address", value: depAddr, copyTitle: "Copy deposit address") }
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "eye").foregroundStyle(.orange).padding(.top, 1).accessibilityHidden(true)
+                    Text(CrossRailBridgePolicy.privacyNotice(from: boundParams.origin, to: boundParams.destination)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }.padding(.vertical, 2)
+                VStack(alignment: .leading, spacing: 8) {
+                    if executing {
+                        HStack(alignment: .top, spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(boundParams.origin == .baseUSDC ? "Signing gasless EIP-3009 permit…" : "Signing & broadcasting on \(boundParams.origin.network.name)…")
+                                .font(.callout).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    VStack(alignment: .trailing, spacing: 6) {
-                        Button(boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge") { Task { await executeBoundQuote() } }
-                            .buttonStyle(.cloakProminent).fixedSize().disabled(executing)
-                        Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().disabled(executing)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().layoutPriority(1).disabled(executing)
+                            Button(boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge") { Task { await executeBoundQuote() } }
+                                .buttonStyle(.cloakProminent).fixedSize().layoutPriority(1).disabled(executing || expired)
+                        }
+                        VStack(alignment: .trailing, spacing: 6) {
+                            Button(boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge") { Task { await executeBoundQuote() } }
+                                .buttonStyle(.cloakProminent).fixedSize().disabled(executing || expired)
+                            Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().disabled(executing)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
         }
@@ -302,7 +330,7 @@ struct CrossRailBridgeSheet: View {
     private func invalidateQuote(clearError: Bool) {
         guard !executing else { return }
         quoteTask?.cancel(); quoteTask = nil
-        quoteState = .idle
+        quoteState = .idle; quoteExpiresAtUnix = nil
         if clearError { errorMessage = nil }
     }
 
@@ -330,7 +358,9 @@ struct CrossRailBridgeSheet: View {
                 guard !Task.isCancelled else { return }
                 switch CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.securityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
                 case .success:
-                    _ = quoteState.acceptQuote(quote, id: quoteID, params: params)
+                    if quoteState.acceptQuote(quote, id: quoteID, params: params) {
+                        quoteExpiresAtUnix = Int64(Date().timeIntervalSince1970) + 60
+                    }
                 case .failure(let v):
                     if quoteState.failQuoting(id: quoteID) { errorMessage = v.message }
                 }

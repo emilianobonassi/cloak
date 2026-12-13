@@ -528,6 +528,12 @@ final class ShieldedWallet {
         let gen = sessionGeneration; let r = try await engine().ephemeralVaults()
         if showing, sessionGeneration == gen { ephemeralVaults = r.vaults }; return r.vaults
     }
+    /// Switches the active Private Funds network and awaits the newly opened engine session
+    /// (zero fixed sleep timers) before callers inspect or sweep ephemeral vaults.
+    func switchNetworkAndAwaitReady(_ next: ShieldedWalletNetwork) async throws {
+        if network != next { network = next }
+        _ = try await engine()
+    }
     func sweepEphemeralVault(addressIndex: UInt32) async throws -> SweepEphemeralResponse {
         guard online else { throw ShieldedWalletProblem.offline }
         let gen = sessionGeneration

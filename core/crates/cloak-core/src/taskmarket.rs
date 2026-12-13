@@ -668,14 +668,27 @@ pub trait TaskmarketAdapter: Send + Sync {
     fn post_legal_accept<'a>(&'a self, body: &'a Value,) -> BoxFuture<'a, Result<Value, TaskmarketError>>;
     fn fetch_text_document<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<String, TaskmarketError>> { Box::pin(async { Err(TaskmarketError::Adapter("adapter does not support fetching legal documents".into())) }) }
 }
+#[cfg(unix)]
+fn resolve_tor_port_with_unix(tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, require_tor: bool) -> Result<(Option<u16>, Option<UnixTorBridge>), TaskmarketError> {
+    if require_tor && tor_socks_port.is_none() {
+        let sock = tor_socks_unix_path.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| TaskmarketError::TorRequired("Tor SOCKS5 port/socket unavailable".into()))?;
+        let b = UnixTorBridge::start(sock.to_string())?;
+        return Ok((Some(b.loopback_port()), Some(b)));
+    }
+    Ok((tor_socks_port, None))
+}
 pub struct DirectApiAdapter { base_url: String, client: reqwest::Client, max_429_retries: u8, #[cfg(unix)] _tor_bridge: Option<UnixTorBridge> }
 impl DirectApiAdapter {
     pub fn new(base_url: impl Into<String>, profile: SecurityProfile, tor_socks_port: Option<u16>, require_tor: bool,) -> Result<Self, TaskmarketError> { Self::new_with_unix(base_url, profile, tor_socks_port, None, require_tor) }
     pub fn new_with_unix(
         base_url: impl Into<String>, profile: SecurityProfile, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<&str>, require_tor: bool,
     ) -> Result<Self, TaskmarketError> {
-        validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?; #[cfg(unix)] let (effective_port, tor_bridge) = if require_tor && tor_socks_port.is_none() { let sock = tor_socks_unix_path.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| { TaskmarketError::TorRequired("Tor SOCKS5 port/socket unavailable".into()) })?; let b = UnixTorBridge::start(sock.to_string())?; let p = b.loopback_port(); (Some(p), Some(b)) } else { (tor_socks_port, None) };
-        #[cfg(not(unix))] let effective_port = tor_socks_port; let client = build_isolated_http_client(profile, effective_port, require_tor)?; Ok(Self { base_url: base_url.into().trim_end_matches('/').into(), client, max_429_retries: 2, #[cfg(unix)] _tor_bridge: tor_bridge, }) } fn url(&self, path: &str) -> String { format!("{}/{}", self.base_url, path.trim_start_matches('/')) }
+        validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
+        #[cfg(unix)] let (effective_port, tor_bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, require_tor)?;
+        #[cfg(not(unix))] let effective_port = tor_socks_port;
+        let client = build_isolated_http_client(profile, effective_port, require_tor)?;
+        Ok(Self { base_url: base_url.into().trim_end_matches('/').into(), client, max_429_retries: 2, #[cfg(unix)] _tor_bridge: tor_bridge })
+    } fn url(&self, path: &str) -> String { format!("{}/{}", self.base_url, path.trim_start_matches('/')) }
     fn with_auth(mut rb: reqwest::RequestBuilder, auth: Option<&CallerAuth>,) -> reqwest::RequestBuilder { if let Some(a) = auth { rb = rb .header(HEADER_CALLER_ADDRESS, &a.address) .header(HEADER_CALLER_SIGNATURE, &a.signature); } rb }
     fn classify_reqwest_error(err: reqwest::Error, paid_dispatched: bool) -> TaskmarketError { if !paid_dispatched || err.is_connect() || err.is_builder() { TaskmarketError::TransportPreSend(err.to_string()) } else { TaskmarketError::TransportAmbiguous(err.to_string()) } }
     /// Bug 24.3: Respects server `Retry-After` up to 15s (returning structured 429 immediately if
@@ -890,7 +903,7 @@ impl BundledCliAdapter {
     ) -> Result<Value, TaskmarketError> {
         validate_network_gate_with_unix(self.security_profile, self.tor_socks_port, self.tor_socks_unix_path.as_deref(), self.require_tor,)?; Self::validate_subcommand(group)?;
         if debit > self.max_debit_ceiling_micro_usd { return Err(TaskmarketError::SpendGuardRejected(format!( "CLI debit {debit} > ceiling {}", self.max_debit_ceiling_micro_usd ))); }
-        #[cfg(unix)] let _bridge: Option<UnixTorBridge>; #[cfg(unix)] let tor_port = if self.require_tor && self.tor_socks_port.is_none() { let sock = self.tor_socks_unix_path.as_deref().ok_or_else(|| TaskmarketError::TorRequired("Tor socket unavailable".into()))?; let b = UnixTorBridge::start(sock.to_string())?; let p = b.loopback_port(); _bridge = Some(b); Some(p) } else { _bridge = None; self.tor_socks_port };
+        #[cfg(unix)] let (tor_port, _bridge) = resolve_tor_port_with_unix(self.tor_socks_port, self.tor_socks_unix_path.as_deref(), self.require_tor)?;
         #[cfg(not(unix))] let tor_port = self.tor_socks_port; let net = self.cli_network_name(); let mut cmd = tokio::process::Command::new(&self.cli_path); cmd.env_clear().env("TASKMARKET_API_URL", self.cli_api_origin()).env("TASKMARKET_HOME", &self.wallet_dir).env("TASKMARKET_NETWORK", net).stdin(std::process::Stdio::null()).kill_on_drop(true).arg("--network").arg(net).arg(group).args(args); for k in ["PATH", "SYSTEMROOT", "WINDIR"] { if let Ok(v) = std::env::var(k) { cmd.env(k, v); } }
         #[cfg(windows)] { cmd.creation_flags(0x0800_0000); } #[cfg(target_os = "linux")] { crate::configure_child_death_signal(cmd.as_std_mut()); }
         if let Some(k) = idem { cmd.env("TASKMARKET_IDEMPOTENCY_KEY", k); }
@@ -1194,8 +1207,8 @@ pub async fn fetch_wallet_balance_with_unix(
 ) -> Result<WalletBalanceSummary, TaskmarketError> {
     let addr = wallet_address.trim();
     if !is_valid_evm_address(addr) { return Err(TaskmarketError::InvalidState(format!( "invalid EVM address '{addr}'" ))); }
-    validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?; #[cfg(unix)] let _bridge: Option<UnixTorBridge>;
-    #[cfg(unix)] let eff_port = if require_tor && tor_socks_port.is_none() { let sock = tor_socks_unix_path.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| TaskmarketError::TorRequired("Tor socket unavailable".into()))?; let b = UnixTorBridge::start(sock.to_string())?; let p = b.loopback_port(); _bridge = Some(b); Some(p) } else { _bridge = None; tor_socks_port };
+    validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, require_tor)?;
+    #[cfg(unix)] let (eff_port, _bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, require_tor)?;
     #[cfg(not(unix))] let eff_port = tor_socks_port; let client = build_isolated_http_client(profile, eff_port, require_tor)?; let spec = network_spec_for_chain(chain_id); let (def_rpc, native_sym, stable_sym, token, gas_sponsored) = match spec { Some(s) => (s.rpc_url, s.native_symbol, s.token_symbol, s.token_contract, s.gas_sponsored,), None => ("https://sepolia.base.org", "ETH", "USDC", TASKMARKET_BASE_SEPOLIA_USDC, false,) };
     let mut out = WalletBalanceSummary { chain_id, wallet_address: addr.into(), native_symbol: native_sym.into(), native_wei: "0".into(), stable_symbol: stable_sym.into(), stable_micro_usd: 0, rpc_error: None }; let call_data = format!("0x70a08231{:0>64}", addr.trim_start_matches("0x").to_ascii_lowercase());
     let batch = if gas_sponsored { json!([{ "jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{ "to": token, "data": call_data }, "latest"] }]) } else { json!([{ "jsonrpc": "2.0", "id": 1, "method": "eth_getBalance", "params": [addr, "latest"] }, { "jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{ "to": token, "data": call_data }, "latest"] }]) };
@@ -1236,8 +1249,7 @@ pub async fn send_base_transfer_over_tor_sponsored(
     let amount: u128 = amount_atomic.trim().parse().ok().filter(|&v| v > 0).ok_or_else(|| TaskmarketError::InvalidState("transfer amount must be a positive integer".into()))?;
     let asset_up = asset.trim().to_ascii_uppercase(); if !matches!(asset_up.as_str(), "USDC" | "ETH") { return Err(TaskmarketError::InvalidState(format!("unsupported Base transfer asset '{asset}' (expected USDC or ETH)"))); }
     validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, true)?;
-    #[cfg(unix)] let _bridge: Option<UnixTorBridge>;
-    #[cfg(unix)] let eff_port = if tor_socks_port.is_none() { let sock = tor_socks_unix_path.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| TaskmarketError::TorRequired("Tor socket unavailable".into()))?; let b = UnixTorBridge::start(sock.to_string())?; let p = b.loopback_port(); _bridge = Some(b); Some(p) } else { _bridge = None; tor_socks_port };
+    #[cfg(unix)] let (eff_port, _bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, true)?;
     #[cfg(not(unix))] let eff_port = tor_socks_port;
     let client = build_isolated_http_client(profile, eff_port, true)?; let spec = network_spec_for_chain(chain_id).ok_or_else(|| TaskmarketError::InvalidState("missing Base network spec".into()))?;
     let rpc = rpc_url_override.unwrap_or(spec.rpc_url); let from = signer.payer_address();
@@ -1297,8 +1309,7 @@ pub async fn relay_base_usdc_permit_over_tor(
     let asset_up = destination_asset.trim().to_ascii_uppercase();
     let dst_cur = match asset_up.as_str() { "ETH" => "0x0000000000000000000000000000000000000000", "USDC" => "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", _ => return Err(TaskmarketError::InvalidState(format!("unsupported Relay destination asset '{destination_asset}' (expected ETH or USDC)"))) };
     validate_network_gate_with_unix(profile, tor_socks_port, tor_socks_unix_path, true)?;
-    #[cfg(unix)] let _bridge: Option<UnixTorBridge>;
-    #[cfg(unix)] let eff_port = if tor_socks_port.is_none() { let sock = tor_socks_unix_path.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| TaskmarketError::TorRequired("Tor socket unavailable".into()))?; let b = UnixTorBridge::start(sock.to_string())?; let p = b.loopback_port(); _bridge = Some(b); Some(p) } else { _bridge = None; tor_socks_port };
+    #[cfg(unix)] let (eff_port, _bridge) = resolve_tor_port_with_unix(tor_socks_port, tor_socks_unix_path, true)?;
     #[cfg(not(unix))] let eff_port = tor_socks_port;
     let client = build_isolated_http_client(profile, eff_port, true)?; let base = api_base_override.unwrap_or("https://api.relay.link").trim_end_matches('/');
     let from = signer.payer_address(); let amt_str = amount_micro_usd.to_string();

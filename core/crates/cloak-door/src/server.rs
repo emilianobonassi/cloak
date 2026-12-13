@@ -437,23 +437,29 @@ impl DoorState {
         if route.is_cloud() { self.lock_inner().models_cache.insert(route, (Instant::now(), fresh.clone())); }
         Ok(fresh)
     }
+    async fn load_candidate_models(&self, app: &AdmittedApp, route: DoorRoute, has_fallback: bool) -> Result<Option<(Vec<u8>, Vec<String>)>, Result<DoorFailure, String>> {
+        if route.is_cloud() && self.app_local_only(app.id) { return Ok(None); }
+        let profile = self.try_lock_inner().map_err(Ok)?.config.security_profile();
+        if let Some(refusal) = profile.route_refusal(route) { return Err(Err(refusal)); }
+        let loaded = match self.models(route).await {
+            Ok(_) if route.is_cloud() && self.app_local_only(app.id) => Err(cloud_switched_off()),
+            Ok(list) => ordered_ids(&list).map(|o| (list, o)).ok_or_else(DoorFailure::invalid_upstream),
+            Err(e) => Err(e),
+        };
+        match loaded {
+            Ok((_, ordered)) if ordered.is_empty() && has_fallback => Err(Ok(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, unavailable_code(route), format!("{} lists no models right now.", route.provider_name())))),
+            Ok(pair) => Ok(Some(pair)),
+            Err(e) => Err(Ok(e)),
+        }
+    }
     async fn resolve_route_and_models(&self, app: &AdmittedApp) -> Result<Resolved, DoorFailure> {
         let (mut first_refusal, mut first_failure) = (None, None);
         for (idx, &route) in app.candidates.iter().enumerate() {
-            if route.is_cloud() && self.app_local_only(app.id) { continue; }
-            let profile = self.try_lock_inner()?.config.security_profile();
-            if let Some(refusal) = profile.route_refusal(route) { first_refusal.get_or_insert(refusal); continue; }
-            let loaded = match self.models(route).await {
-                Ok(_) if route.is_cloud() && self.app_local_only(app.id) => Err(cloud_switched_off()),
-                Ok(list) => ordered_ids(&list).map(|o| (list, o)).ok_or_else(DoorFailure::invalid_upstream),
-                Err(e) => Err(e),
-            };
-            match loaded {
-                Ok((_, ordered)) if ordered.is_empty() && idx + 1 < app.candidates.len() => {
-                    first_failure.get_or_insert_with(|| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, unavailable_code(route), format!("{} lists no models right now.", route.provider_name())));
-                }
-                Ok((list, _)) => return Ok(Resolved { list }),
-                Err(e) => { first_failure.get_or_insert(e); }
+            match self.load_candidate_models(app, route, idx + 1 < app.candidates.len()).await {
+                Ok(Some((list, _))) => return Ok(Resolved { list }),
+                Ok(None) => {}
+                Err(Ok(e)) => { first_failure.get_or_insert(e); }
+                Err(Err(r)) => { first_refusal.get_or_insert(r); }
             }
         }
         Err(first_failure
@@ -461,56 +467,41 @@ impl DoorState {
             .unwrap_or_else(|| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "route_unavailable", "No configured route is available for this app.")))
     }
     async fn resolve_route_and_model(
-        &self,
-        app: &AdmittedApp,
-        cfg: &CloakConfig,
-        requested_model: &str,
-        req: &ExecutionRequirements,
-        anthropic: bool,
+        &self, app: &AdmittedApp, cfg: &CloakConfig, requested_model: &str, req: &ExecutionRequirements, anthropic: bool,
     ) -> Result<(DoorRoute, Vec<u8>, String), DoorFailure> {
         let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (mut first_refusal, mut first_failure, mut first_incompat, mut first_busy) = (None, None, None, None);
         for (idx, &route) in app.candidates.iter().enumerate() {
-            if route.is_cloud() && self.app_local_only(app.id) { continue; }
-            let profile = self.try_lock_inner()?.config.security_profile();
-            if let Some(refusal) = profile.route_refusal(route) { first_refusal.get_or_insert(refusal); continue; }
-            let loaded = match self.models(route).await {
-                Ok(_) if route.is_cloud() && self.app_local_only(app.id) => Err(cloud_switched_off()),
-                Ok(list) => ordered_ids(&list).map(|o| (list, o)).ok_or_else(DoorFailure::invalid_upstream),
-                Err(e) => Err(e),
+            let (list, ordered) = match self.load_candidate_models(app, route, idx + 1 < app.candidates.len()).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(Ok(e)) => { first_failure.get_or_insert(e); continue; }
+                Err(Err(r)) => { first_refusal.get_or_insert(r); continue; }
             };
-            match loaded {
-                Ok((_, ordered)) if ordered.is_empty() && idx + 1 < app.candidates.len() => {
-                    first_failure.get_or_insert_with(|| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, unavailable_code(route), format!("{} lists no models right now.", route.provider_name())));
-                }
-                Ok((list, ordered)) => {
-                    let model = match effective_model(route, &ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
-                        Ok(m) => m,
-                        Err(e) => { first_failure.get_or_insert(e); continue; }
-                    };
-                    if req.has_strict_feature_requirements() && let Ok(root) = serde_json::from_slice::<Value>(&list) {
-                        let evs = parse_target_evidence_from_models_list(route.provider_name(), route.as_str(), &root, now_unix, 60);
-                        if let Some(ev) = evs.into_iter().find(|t| t.exact_model_id == model && t.source >= EvidenceSource::ProviderDeclared) {
-                            let mut strict_req = req.clone();
-                            strict_req.strict_capability_matching = true;
-                            strict_req.minimum_evidence = Some(EvidenceSource::ProviderDeclared);
-                            if ev.serving_context_limit.is_none() { strict_req.requested_context_budget = None; }
-                            let decision = evaluate_target_candidates(&[ev], &strict_req, now_unix);
-                            if decision.selected.is_none() {
-                                let reason = decision.rejected.first().map(|r| r.reason.clone()).unwrap_or_else(|| "Selected target does not satisfy request capabilities.".into());
-                                first_incompat.get_or_insert_with(|| DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability", format!("{} ({model}) cannot satisfy this request: {reason}", route.provider_name())));
-                                continue;
-                            }
-                        }
-                    }
-                    if idx + 1 < app.candidates.len() && self.lock_inner().provider_health.is_model_busy(route, &model, Instant::now()) {
-                        first_busy.get_or_insert((route, list, model));
+            let model = match effective_model(route, &ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
+                Ok(m) => m,
+                Err(e) => { first_failure.get_or_insert(e); continue; }
+            };
+            if req.has_strict_feature_requirements() && let Ok(root) = serde_json::from_slice::<Value>(&list) {
+                let evs = parse_target_evidence_from_models_list(route.provider_name(), route.as_str(), &root, now_unix, 60);
+                if let Some(ev) = evs.into_iter().find(|t| t.exact_model_id == model && t.source >= EvidenceSource::ProviderDeclared) {
+                    let mut strict_req = req.clone();
+                    strict_req.strict_capability_matching = true;
+                    strict_req.minimum_evidence = Some(EvidenceSource::ProviderDeclared);
+                    if ev.serving_context_limit.is_none() { strict_req.requested_context_budget = None; }
+                    let decision = evaluate_target_candidates(&[ev], &strict_req, now_unix);
+                    if decision.selected.is_none() {
+                        let reason = decision.rejected.first().map(|r| r.reason.clone()).unwrap_or_else(|| "Selected target does not satisfy request capabilities.".into());
+                        first_incompat.get_or_insert_with(|| DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability", format!("{} ({model}) cannot satisfy this request: {reason}", route.provider_name())));
                         continue;
                     }
-                    return Ok((route, list, model));
                 }
-                Err(e) => { first_failure.get_or_insert(e); }
             }
+            if idx + 1 < app.candidates.len() && self.lock_inner().provider_health.is_model_busy(route, &model, Instant::now()) {
+                first_busy.get_or_insert((route, list, model));
+                continue;
+            }
+            return Ok((route, list, model));
         }
         if let Some(busy_fallback) = first_busy {
             return Ok(busy_fallback);

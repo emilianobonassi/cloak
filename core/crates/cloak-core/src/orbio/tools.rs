@@ -104,18 +104,11 @@ pub async fn list_tools(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn call_tool(
-    profile: SecurityProfile,
-    oauth: &OrbioOAuthManager,
-    broker: &OrbioNetworkBroker,
-    api_v1_base: Option<&str>,
-    req: &OrbioToolCallRequest,
-    spend_policy: &SpendPolicy,
-    spend_ledger: &mut SpendLedger,
+    profile: SecurityProfile, oauth: &OrbioOAuthManager, broker: &OrbioNetworkBroker, api_v1_base: Option<&str>,
+    req: &OrbioToolCallRequest, spend_policy: &SpendPolicy, spend_ledger: &mut SpendLedger,
 ) -> Result<OrbioToolCallResult, OrbioError> {
-    let sink = std::sync::Mutex::new(std::mem::replace(spend_ledger, SpendLedger::in_memory()));
-    let res = call_tool_with_sink(profile, oauth, broker, api_v1_base, req, spend_policy, &sink).await;
-    *spend_ledger = sink.into_inner().unwrap_or_else(|e| e.into_inner());
-    res
+    let guard = super::TempLedgerSink::new(spend_ledger);
+    call_tool_with_sink(profile, oauth, broker, api_v1_base, req, spend_policy, &guard.sink).await
 }
 
 #[allow(clippy::too_many_arguments)]

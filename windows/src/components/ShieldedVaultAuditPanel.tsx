@@ -35,34 +35,48 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
     void sweepAct.run(String(v.addressIndex), async () => {
       const r = await shieldedWalletIpc.sweepEphemeral({ addressIndex: v.addressIndex, destinationPrivateAddress: ownPrivateAddress });
       const dst = r.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : "your 0zk pool";
-      setLastSweep(r); onAnnounce(`Shielded ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from ephemeral vault #${r.addressIndex} directly into ${dst}`);
+      setLastSweep(r);
+      const st = (r.settlementStatus ?? "").toLowerCase();
+      onAnnounce(st.includes("revert") ? `Sweep tx reverted on-chain — Vault #${r.addressIndex} funds remain recoverable` : st === "in_flight_submitted" || st === "asp_screening_pending" ? `Submitted ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from vault #${r.addressIndex} → ${dst} (${st})` : `Shielded ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from ephemeral vault #${r.addressIndex} directly into ${dst}`);
       onCompleted?.(); await loadAct.run();
     });
   };
 
-  const err = sweepAct.error ?? whirAct.error ?? loadAct.error, report = auditData?.report ?? null, checks = report ? evaluatePrivacyAuditChecks(report) : [], posture = report?.cryptoPosture;
+  const err = sweepAct.error ?? whirAct.error ?? loadAct.error, report = auditData?.report ?? null, checks = report ? evaluatePrivacyAuditChecks(report, onlineAllowed) : [], posture = report?.cryptoPosture;
   return (
     <div className="space-y-4">
       {err && <AlertBanner tone="err" role="alert"><span>{err}</span></AlertBanner>}
       <SectionCard headingId={`${id}-vaults`} title="Ephemeral AI Funding Vaults" icon={<Vault aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
         subtitle={<>Re-shield leftover balances or Darkbloom payouts from one-time ephemeral vaults directly into your Private Funds pool (Privacy Pools v2 on Base, <code className="font-mono-cloak">0zk</code> elsewhere). Sweeping to any public <code className="font-mono-cloak">0x</code> EOA is refused fail-closed.</>}
         actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={loadAct.busy} onClick={() => void loadAct.run()}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loadAct.busy ? "animate-spin" : ""}`} /><span>{loadAct.busy ? "Refreshing…" : "Refresh"}</span></button>}>
-        {lastSweep && <AlertBanner tone="ok" role="status" actions={<code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(lastSweep.txHash)}</code>}><span className="font-medium text-ok">Shielded {lastSweep.sweptAmountDecimal} {lastSweep.sweptTokenSymbol} from vault #{lastSweep.addressIndex} into {lastSweep.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : shortShieldedAddress(lastSweep.destinationPrivateAddress)}</span></AlertBanner>}
+        {lastSweep && (() => {
+          const st = (lastSweep.settlementStatus ?? "").toLowerCase(), isRev = st.includes("revert"), isPend = st === "in_flight_submitted" || st === "asp_screening_pending";
+          const dst = lastSweep.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : shortShieldedAddress(lastSweep.destinationPrivateAddress);
+          return <AlertBanner tone={isRev ? "err" : isPend ? "warn" : "ok"} role="status" actions={<code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(lastSweep.txHash)}</code>}><span className="font-medium">{isRev ? `Sweep tx reverted on-chain — Vault #${lastSweep.addressIndex} funds remain recoverable` : isPend ? `Submitted ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} → ${dst} (${st === "asp_screening_pending" ? "awaiting ASP approval" : "awaiting confirmation"})` : `Shielded ${lastSweep.sweptAmountDecimal} ${lastSweep.sweptTokenSymbol} from vault #${lastSweep.addressIndex} into ${dst}`}</span></AlertBanner>;
+        })()}
         {vaultsData?.status === "unavailable" ? <SubtlePanel className="flex items-start gap-2 p-3.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><span>{vaultsData.reason}</span></SubtlePanel>
           : !vaultsData?.vaults.length ? <p className="text-[12.5px] py-2 text-sec">No ephemeral funding vaults recorded yet. Vaults created by 1-Click Fund Private AI will appear here with their live sweepable balances.</p> : (
             <>
               <ul className="space-y-2.5" aria-label="Ephemeral funding vaults">
                 {vaultsData.vaults.slice(0, vaultsLimit).map((v) => {
                   const isSwept = v.status === "swept", isSweeping = sweepAct.isBusy(String(v.addressIndex));
+                  const canSweep = v.canSweepOnActiveNetwork ?? (!isSwept && !v.balanceReadFailed);
+                  const liveParts = v.balanceReadFailed ? [] : [
+                    ...(Number(v.liveUsdcDecimal || "0") > 0 ? [`${v.liveUsdcDecimal} USDC`] : []),
+                    ...(Number(v.liveEthDecimal || "0") > 0 ? [`${v.liveEthDecimal} ETH`] : []),
+                    ...(v.liveWethDecimal && Number(v.liveWethDecimal) > 0 ? [`${v.liveWethDecimal} WETH`] : []),
+                  ];
+                  const liveText = v.balanceReadFailed ? "Balance read failed over RPC" : (liveParts.length ? liveParts.join(" · ") : "0");
                   return (
                     <li key={`${v.addressIndex}-${v.ephemeralAddress}`} className="cloak-subtle p-3.5 space-y-2.5">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="space-y-0.5 min-w-0">
                           <div className="flex flex-wrap items-center gap-2"><span className="text-[13px] font-semibold">Vault #{v.addressIndex} · {formatAiTargetLabel(v.target)}</span><StatusPill tone={isSwept ? "green" : v.status === "activated" ? "neutral" : "amber"}>{v.status}</StatusPill></div>
-                          <p className="text-[12px] tabular-nums text-sec">{chainDisplayName(v.destinationChainId as ShieldedChainId)} · Funded {v.fundedAmountDecimal} {v.tokenSymbol} · Live leftover <strong className="text-ink">{v.tokenSymbol === "ETH" ? `${v.liveEthDecimal} ETH` : `${v.liveUsdcDecimal} ${v.tokenSymbol}`}</strong></p>
+                          <p className="text-[12px] tabular-nums text-sec">{chainDisplayName((v.polledChainId ?? v.destinationChainId) as ShieldedChainId)} · Funded {v.fundedAmountDecimal} {v.tokenSymbol} · Live leftover <strong className={v.balanceReadFailed ? "text-warn" : "text-ink"}>{liveText}</strong></p>
+                          {!canSweep && !isSwept && v.sweepBlockedReason && <p className="text-[11.5px] text-warn">{v.sweepBlockedReason}</p>}
                         </div>
                         {!isSwept && canSend && ownPrivateAddress && (
-                          <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5 shrink-0" disabled={!onlineAllowed || sweepAct.busy} onClick={() => handleSweep(v)}>
+                          <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5 shrink-0" disabled={!onlineAllowed || sweepAct.busy || !canSweep} title={v.sweepBlockedReason ?? undefined} onClick={() => handleSweep(v)}>
                             {isSweeping ? <><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /><span>{activeChainId === 8453 ? "Shielding into PPv2…" : "Sweeping to 0zk…"}</span></> : <><ArrowDownToLine aria-hidden="true" className="h-3.5 w-3.5" /><span>{activeChainId === 8453 ? "Shield into Privacy Pools v2" : "Sweep to my 0zk pool"}</span></>}
                           </button>
                         )}
@@ -101,6 +115,7 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
           <SubtlePanel className="p-3.5 space-y-1.5 text-[11.5px] text-sec">
             <div className="text-[12.5px] font-semibold text-ink">Cryptographic Posture (5-Layer Boundary · 4 Unified Rails)</div>
             <KvList className="space-y-1" rows={[{ label: "Account Auth", value: posture.accountAuthorization }, { label: "Proof / Wrapper", value: posture.applicationProofAndWrapper }, { label: "Privacy Rail Spend", value: posture.privacyRailSpendAuth }, { label: "Note Encryption", value: posture.noteEncryption }, { label: "Recovery Authority", value: posture.recoveryAndUpgradeAuthority }]} />
+            <div className="pt-1">Execution &amp; Sync Hardening: Sync-cache v2 {report.syncCacheInstalled ? `installed at block ${formatInt(report.syncCacheFinalizedBlock ?? 0)}` : "not installed"} · EIP-7702 collision guard {(report.eip7702CollisionGuardEnabled ?? true) ? "ON" : "OFF"} · Raw tail-calls {(report.rawTailCallsBlocked ?? true) ? "BLOCKED" : "ALLOWED"}</div>
             <div className="pt-1">Unified Rails: (1) RAILGUN v2 Kohaku (Groth16 BN254 classical ZK) · (2) Privacy Pools v2 @0xbow/sdk@1.1.0 (Groth16 BN254 + bulk ASP) · (3) LeanSPHINCS + EIP-8141/8250 Frames (Daisugi devnet-0 software PQ auth only) · (4) leanPCS WHIR PR #15 (synthetic non-ZK only)</div>
             {report.networkPrivacyInventory && <div className="pt-1 [overflow-wrap:anywhere]">Tor Request Inventory ({plural(report.networkPrivacyInventory.isolatedTorRequestClasses.length, "class", "classes")}): {report.networkPrivacyInventory.isolatedTorRequestClasses.join(", ")}</div>}
           </SubtlePanel>

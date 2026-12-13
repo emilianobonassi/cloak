@@ -86,16 +86,17 @@ export type HardwareDevicesResponseDto = StatusRes<{
 }>;
 export interface HardwareDeriveRequestDto { vendor: string; model: string; transport: string; firmwareVersion: string; appVersion: string | null; accountIndex: number; deviceAddress: string; signatureHex: string; disclosureAcknowledged: boolean; }
 export interface HardwareDeriveResultDto { walletId: string; privateAddress: string; publicAddress: string; custody: HwCustody; }
-export interface EphemeralVaultStatusDto { addressIndex: number; ephemeralAddress: string; target: string; destinationChainId: number; tokenSymbol: string; fundedAmountDecimal: string; liveUsdcDecimal: string; liveEthDecimal: string; destinationDepositAddress: string | null; activationTxHash: string | null; status: "funded" | "activated" | "swept" | string; sweepTxHash: string | null; }
+export interface EphemeralVaultStatusDto { addressIndex: number; ephemeralAddress: string; target: string; destinationChainId: number; tokenSymbol: string; fundedAmountDecimal: string; liveUsdcDecimal: string; liveEthDecimal: string; liveWethDecimal?: string | null; polledChainId?: number | null; balanceReadFailed?: boolean; canSweepOnActiveNetwork?: boolean | null; sweepBlockedReason?: string | null; destinationDepositAddress: string | null; activationTxHash: string | null; status: "funded" | "activated" | "swept" | string; sweepTxHash: string | null; }
 export type EphemeralVaultsResponseDto = StatusRes<{ vaults: EphemeralVaultStatusDto[] }>;
 export interface SweepEphemeralRequestDto { addressIndex: number; destinationPrivateAddress?: string | null; }
-export interface SweepEphemeralResponseDto { addressIndex: number; ephemeralAddress: string; sweptTokenSymbol: string; sweptAmountDecimal: string; destinationPrivateAddress: string; destinationProtocol?: string | null; txHash: string; status: string; }
+export interface SweepEphemeralResponseDto { addressIndex: number; ephemeralAddress: string; sweptTokenSymbol: string; sweptAmountDecimal: string; destinationPrivateAddress: string; destinationProtocol?: string | null; txHash: string; status: string; settlementStatus?: string | null; }
 export interface PrivacyAuditReportDto {
   chainId: number; auditedAtUnix: number; stateFileEncryptedV2: boolean; statePermissionsOctal: string; opaqueStateFilename: boolean;
   artifactsVerifiedCount: number; artifactsTotalPinned: number; tamperedArtifactPaths: string[]; rpcQuorumCount: number;
   rpcQuorumAgreed: boolean; chainlinkLive: boolean; ethUsdPrice: string | null; usdcUsdPrice: string | null;
-  oracleAgeSeconds: number | null; poiPosture: string; tlsResumptionDisabled: boolean; ephemeralVaultCount: number;
+  oracleAgeSeconds: number | null; poiPosture: string; poiSynced?: boolean | null; tlsResumptionDisabled: boolean; ephemeralVaultCount: number;
   ephemeralReuseCount: number; mainEoaCollisionCount: number; consumedQuoteCount: number;
+  syncCacheInstalled?: boolean | null; syncCacheFinalizedBlock?: number | null; eip7702CollisionGuardEnabled?: boolean | null; rawTailCallsBlocked?: boolean | null;
   cryptoPosture?: Record<"accountAuthorization" | "applicationProofAndWrapper" | "privacyRailSpendAuth" | "noteEncryption" | "recoveryAndUpgradeAuthority", string> | null;
   networkPrivacyInventory?: { tlsResumptionDisabled: boolean; isolatedTorRequestClasses: string[] } | null;
 }

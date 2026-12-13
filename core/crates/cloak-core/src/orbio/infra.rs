@@ -122,30 +122,11 @@ pub async fn list_infra_tools(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn call_infra_tool(
-    profile: SecurityProfile,
-    oauth: &OrbioOAuthManager,
-    broker: &OrbioNetworkBroker,
-    api_v1_base: Option<&str>,
-    req: &OrbioInfraCallRequest,
-    journal: &Mutex<OperationJournal>,
-    spend_policy: &SpendPolicy,
-    spend_ledger: &mut SpendLedger,
+    profile: SecurityProfile, oauth: &OrbioOAuthManager, broker: &OrbioNetworkBroker, api_v1_base: Option<&str>,
+    req: &OrbioInfraCallRequest, journal: &Mutex<OperationJournal>, spend_policy: &SpendPolicy, spend_ledger: &mut SpendLedger,
 ) -> Result<OrbioInfraCallResult, OrbioError> {
-    let sink = std::sync::Mutex::new(std::mem::replace(spend_ledger, SpendLedger::in_memory()));
-    let res = call_infra_tool_with_sink(
-        profile,
-        oauth,
-        broker,
-        api_v1_base,
-        req,
-        journal,
-        spend_policy,
-        &sink,
-        None,
-    )
-    .await;
-    *spend_ledger = sink.into_inner().unwrap_or_else(|e| e.into_inner());
-    res
+    let guard = super::TempLedgerSink::new(spend_ledger);
+    call_infra_tool_with_sink(profile, oauth, broker, api_v1_base, req, journal, spend_policy, &guard.sink, None).await
 }
 
 #[allow(clippy::too_many_arguments)]

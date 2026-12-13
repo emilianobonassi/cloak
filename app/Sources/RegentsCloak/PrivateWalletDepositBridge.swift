@@ -10,15 +10,26 @@ import SwiftUI
 
 struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
     enum SourceKind: String, Sendable { case taskmarket, darkbloom, venice, surplus, openGradient }
+    enum ReadState: Equatable, Sendable { case unchecked, loaded, unavailable(String) }
     let id: String; let kind: SourceKind; let category, label: String; let address: String?; let stableMicroUsd: UInt64; let nativeWei: String
+    let readState: ReadState
+    init(id: String, kind: SourceKind, category: String, label: String, address: String?, stableMicroUsd: UInt64, nativeWei: String, readState: ReadState = .loaded) {
+        self.id = id; self.kind = kind; self.category = category; self.label = label; self.address = address; self.stableMicroUsd = stableMicroUsd; self.nativeWei = nativeWei; self.readState = readState
+    }
     var hasNonZeroNativeWei: Bool {
         let clean = nativeWei.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.allSatisfy(\.isASCII), clean.allSatisfy(\.isNumber) else { return false }
         return clean.contains { $0 != "0" }
     }
     var hasNonZeroBalance: Bool { stableMicroUsd > 0 || hasNonZeroNativeWei }
+    var isUnavailable: Bool { if case .unavailable = readState { true } else { false } }
     var hasBaseEthGas: Bool { hasNonZeroNativeWei && (Double(nativeWei.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) >= 100_000_000_000_000 }
     var balanceSummary: String {
+        if case .unchecked = readState { return "Not checked" }
+        if case .unavailable = readState { return hasNonZeroBalance ? "\(loadedAmountSummary) (stale)" : "Unavailable" }
+        return loadedAmountSummary
+    }
+    private var loadedAmountSummary: String {
         var parts: [String] = []
         if stableMicroUsd > 0 { parts.append("\(TaskmarketHelpers.formatMicro(stableMicroUsd)) \(kind == .darkbloom ? "USD" : "USDC")") }
         if hasNonZeroNativeWei { parts.append("\(VeniceBaseTokens.format18Decimal(nativeWei, maxFractionDigits: 5)) ETH") }
@@ -58,19 +69,30 @@ struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
         if let v = try? await VeniceWalletKeychain.address(), !v.isEmpty { candidates.append((.venice, "Cloud", "Venice · Base", v)) }
         if let s = try? await SurplusWalletKeychain.address(), !s.isEmpty { candidates.append((.surplus, "Cloud", "Surplus · Base", s)) }
         if let og = try? await OpenGradientWalletKeychain.address(), !og.isEmpty { candidates.append((.openGradient, "Cloud", "OpenGradient · Base", og)) }
+        let prevByID = Dictionary(uniqueKeysWithValues: allSources.map { ($0.id, $0) })
         var results: [CloakFundedSourceWallet] = []
+        var anyRpcSucceeded = false
         for (kind, cat, label, addr) in candidates {
-            var stable: UInt64 = 0; var wei = "0"
+            let id = "\(kind.rawValue)-\(addr.lowercased())", prev = prevByID[id]
+            var stable: UInt64 = prev?.stableMicroUsd ?? 0; var wei = prev?.nativeWei ?? "0"
+            var readState: CloakFundedSourceWallet.ReadState = prev?.readState ?? .unchecked
             if canQueryOverTor, let sock = torSocket {
                 let bal: TMWalletBalance? = await Task.detached(priority: .userInitiated) { struct U: Encodable { let dataDir, securityProfile: String; let torSocksUnixPath: String? }; struct P: Encodable { let dataDir: String; let chainId: UInt64; let walletAddress: String }; _ = try? CloakFFI.invoke("taskmarket.update_config", params: U(dataDir: dataDir, securityProfile: profileRaw, torSocksUnixPath: sock)) as TMSnapshot; return try? CloakFFI.invoke("taskmarket.wallet_balance", params: P(dataDir: dataDir, chainId: 8453, walletAddress: addr)) as TMWalletBalance }.value
-                if let bal, bal.rpcError == nil { stable = bal.stableMicroUsd; wei = bal.nativeWei }
+                if let bal, bal.rpcError == nil {
+                    stable = bal.stableMicroUsd; wei = bal.nativeWei; readState = .loaded; anyRpcSucceeded = true
+                } else {
+                    readState = .unavailable(bal?.rpcError ?? "Base RPC read failed over Tor")
+                }
+            } else if prev == nil {
+                readState = .unchecked
             }
-            results.append(CloakFundedSourceWallet(id: "\(kind.rawValue)-\(addr.lowercased())", kind: kind, category: cat, label: label, address: addr, stableMicroUsd: stable, nativeWei: wei))
+            results.append(CloakFundedSourceWallet(id: id, kind: kind, category: cat, label: label, address: addr, stableMicroUsd: stable, nativeWei: wei, readState: readState))
         }
         #if DARKBLOOM
-        if let db = AppDelegate.current?.madeDarkbloomMode, let bal = db.cloudEarnings?.balanceMicroUsd, bal > 0 { results.append(CloakFundedSourceWallet(id: "darkbloom-payout", kind: .darkbloom, category: "Work", label: "Darkbloom · Payout Balance", address: nil, stableMicroUsd: bal, nativeWei: "0")) }
+        if let db = AppDelegate.current?.madeDarkbloomMode, let bal = db.cloudEarnings?.balanceMicroUsd, bal > 0 { results.append(CloakFundedSourceWallet(id: "darkbloom-payout", kind: .darkbloom, category: "Work", label: "Darkbloom · Payout Balance", address: nil, stableMicroUsd: bal, nativeWei: "0", readState: .loaded)) }
         #endif
-        allSources = results; lastCheckedAt = .now
+        allSources = results
+        if anyRpcSucceeded || candidates.isEmpty { lastCheckedAt = .now }
     }
 }
 
@@ -80,8 +102,8 @@ struct SendToPrivateWalletSheet: View {
     @Bindable var settings: AppSettings = .standard; @Bindable var shielded: ShieldedWallet = .shared; @Bindable var fundedStore: CloakFundedWalletsStore = .shared
     let supervisor: Supervisor = Launch.supervisor
     @State private var rail: PrivateDepositRailChoice = PrivateDepositRailChoice.saved; @State private var selectedSourceID = ""; @State private var asset = "USDC"; @State private var amountText = ""; @State private var useGaslessEthPPv2 = false
-    @State private var busy = false; @State private var statusMessage: String?; @State private var errorMessage: String?; @State private var completedTxRef: String?; @State private var completedShield: ShieldedWallet.PendingShieldDeposit?
-    @State private var freshDarkbloomDest: String?; @State private var allocatingDarkbloom = false; @State private var sweepingVaultIndex: UInt32?; @State private var vaultsLimit = 4
+    @State private var busy = false; @State private var statusMessage: String?; @State private var errorMessage: String?; @State private var step1TxRef: String?; @State private var completedShield: ShieldedWallet.PendingShieldDeposit?
+    @State private var directShieldReceipt: (txHash: String, detail: String, tone: Tone)?; @State private var freshDarkbloomDest: String?; @State private var allocatingDarkbloom = false; @State private var sweepingVaultIndex: UInt32?; @State private var vaultsLimit = 4
     private var isBusyAction: Bool { busy || allocatingDarkbloom || sweepingVaultIndex != nil }
 
     private var selectableSources: [CloakFundedSourceWallet] {
@@ -108,9 +130,10 @@ struct SendToPrivateWalletSheet: View {
         ActionSheetChrome(title: "Deposit into Private Funds", subtitle: "2-step deposit over Tor: Step 1 transfers publicly to staging, Step 2 shields into the pool.", symbol: "lock.shield.fill", width: 600, minWidth: 320, minHeight: 460, height: 680, maxHeight: 740, onDismissRequest: { if !isBusyAction { close() } }) {
             Form {
                 Section("2-Step Deposit Progress") {
-                    let step1Done = completedTxRef != nil
+                    let step1Done = step1TxRef != nil || directShieldReceipt?.tone == .ready
+                    let step2Done = directShieldReceipt?.tone == .ready
                     let step1Label = Label(step1Done ? "Step 1 of 2 · Public transfer ✓" : "Step 1 of 2 · Public transfer", systemImage: step1Done ? "checkmark.circle.fill" : "1.circle.fill").font(.caption.weight(.semibold)).foregroundStyle(step1Done ? .green : .accentColor)
-                    let step2Label = Label("Step 2 of 2 · Shield into pool (required)", systemImage: "2.circle.fill").font(.caption.weight(.semibold)).foregroundStyle(step1Done ? .orange : .secondary)
+                    let step2Label = Label(step2Done ? "Step 2 of 2 · Shielded into pool ✓" : "Step 2 of 2 · Shield into pool (required)", systemImage: step2Done ? "checkmark.circle.fill" : "2.circle.fill").font(.caption.weight(.semibold)).foregroundStyle(step2Done ? .green : (step1Done ? .orange : .secondary))
                     VStack(alignment: .leading, spacing: 6) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 6) {
@@ -123,7 +146,7 @@ struct SendToPrivateWalletSheet: View {
                                 step2Label.fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        Label(step1Done ? "Step 1 complete — NOT private yet! Funds are sitting on your public 0x staging address. Complete Step 2 below to shield into \(rail.shortTitle)." : (activeSource?.kind == .darkbloom ? "Not private after Step 1: withdrawing from console.darkbloom.dev to a fresh 0x staging address is public on-chain. Complete Step 2 (Shield into pool) for privacy." : "Not private after Step 1: moving funds to your Private Funds 0x staging address is public on-chain. Complete Step 2 (Shield into pool) for privacy."), systemImage: step1Done ? "exclamationmark.triangle.fill" : "info.circle.fill").font(.caption).foregroundStyle(step1Done ? .orange : .secondary).fixedSize(horizontal: false, vertical: true)
+                        Label(step2Done ? "Step 2 complete: funds were shielded directly into \(rail.shortTitle) over Tor." : (step1Done ? "Step 1 complete — NOT private yet! Funds are sitting on your public 0x staging address. Complete Step 2 below to shield into \(rail.shortTitle)." : (activeSource?.kind == .darkbloom ? "Not private after Step 1: withdrawing from console.darkbloom.dev to a fresh 0x staging address is public on-chain. Complete Step 2 (Shield into pool) for privacy." : "Not private after Step 1: moving funds to your Private Funds 0x staging address is public on-chain. Complete Step 2 (Shield into pool) for privacy.")), systemImage: step2Done ? "checkmark.shield.fill" : (step1Done ? "exclamationmark.triangle.fill" : "info.circle.fill")).font(.caption).foregroundStyle(step2Done ? .green : (step1Done ? .orange : .secondary)).fixedSize(horizontal: false, vertical: true)
                     }.padding(.vertical, 2)
                 }
                 Section("Privacy & Tor Gate (Required)") {
@@ -182,10 +205,16 @@ struct SendToPrivateWalletSheet: View {
                 }
                 if let statusMessage { Section { Label(statusMessage, systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) } }
                 if let errorMessage { Section { Label(errorMessage, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) } }
-                if let tx = completedTxRef { Section("Step 2 of 2 — Shield into \(rail.shortTitle) (Required for Privacy)") { LabeledContent("Step 1 Transfer / Intent") { ShieldedWalletAddress(address: tx, sensitive: false) }; Button { closeAndOpenPrivate(prefill: completedShield) } label: { Label("Step 2: Open Private Funds & Shield Now", systemImage: "lock.shield.fill") }.buttonStyle(.cloakProminent) } }
+                if let ds = directShieldReceipt {
+                    Section("Step 2 Direct Shield Result") {
+                        InlineNoticeBanner(ds.detail, tone: ds.tone)
+                        LabeledContent("Shield Transaction") { ShieldedWalletAddress(address: ds.txHash, sensitive: false) }
+                    }
+                }
+                if let tx = step1TxRef { Section("Step 2 of 2 — Shield into \(rail.shortTitle) (Required for Privacy)") { LabeledContent("Step 1 Transfer / Intent") { ShieldedWalletAddress(address: tx, sensitive: false) }; Button { closeAndOpenPrivate(prefill: completedShield) } label: { Label("Step 2: Open Private Funds & Shield Now", systemImage: "lock.shield.fill") }.buttonStyle(.cloakProminent) } }
             }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
         } footer: {
-            let showPrimary = activeSource?.kind != .darkbloom && completedTxRef == nil
+            let showPrimary = activeSource?.kind != .darkbloom && step1TxRef == nil
             let primaryDisabled = !guardsReady || activeSource == nil || amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy
             let closeBtn = Button("Close") { if !isBusyAction { close() } }.keyboardShortcut(.cancelAction).disabled(isBusyAction).fixedSize()
             ViewThatFits(in: .horizontal) {
@@ -210,7 +239,13 @@ struct SendToPrivateWalletSheet: View {
                 }
             }
         }
-        .onChange(of: rail) { _, next in PrivateDepositRailChoice.saved = next; if next == .railgun { asset = "USDC" }; errorMessage = nil }
+        .onChange(of: rail) { _, next in
+            PrivateDepositRailChoice.saved = next; if next == .railgun { asset = "USDC" }; errorMessage = nil
+            if guardsReady && activeSource?.kind == .darkbloom {
+                let net: ShieldedWalletNetwork = next == .privacyPoolsV2 ? .base : .ethereum
+                Task { do { try await shielded.switchNetworkAndAwaitReady(net); _ = try await shielded.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+            }
+        }
         .modalEditingGuard(isBusyAction || !amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .onChange(of: needsGaslessFallback, initial: true) { _, need in if need { useGaslessEthPPv2 = true } }
         .task { if settings.anonFundsTermsAccepted { shielded.setPaneVisible(true) }; await fundedStore.refresh(); if selectedSourceID.isEmpty, let match = selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first { selectedSourceID = match.id }; if needsGaslessFallback { useGaslessEthPPv2 = true }; if guardsReady { _ = try? await shielded.loadEphemeralVaults() } }
@@ -235,14 +270,35 @@ struct SendToPrivateWalletSheet: View {
                 Divider(); Text("Darkbloom Staging Addresses (Step 2 Direct Shield)").font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(darkbloomVaults.prefix(vaultsLimit)) { v in
-                        let balancesText = "\(ShieldedDecimalParser.formattedDisplay(v.liveUsdcDecimal)) USDC · \(ShieldedDecimalParser.formattedDisplay(v.liveEthDecimal)) ETH"
+                        let wethPart = v.liveWethDecimal.map { " · \(ShieldedDecimalParser.formattedDisplay($0)) WETH" } ?? ""
+                        let netTag = v.polledChainId.map { $0 == 8453 ? "Base" : ($0 == 1 ? "Ethereum" : "Chain \($0)") } ?? ""
+                        let balancesText = v.balanceReadFailed == true ? "Balance read failed over RPC — refresh" : "\(ShieldedDecimalParser.formattedDisplay(v.liveUsdcDecimal)) USDC · \(ShieldedDecimalParser.formattedDisplay(v.liveEthDecimal)) ETH\(wethPart)\(netTag.isEmpty ? "" : " (\(netTag))")"
                         let vaultAction = Group {
                             if sweepingVaultIndex == v.addressIndex { ProgressView().controlSize(.small) }
                             else if v.hasRecoverableBalance {
                                 Button("Step 2: Shield into \(rail == .privacyPoolsV2 ? "PPv2" : "0zk")") {
-                                    sweepingVaultIndex = v.addressIndex; errorMessage = nil; statusMessage = nil; let net: ShieldedWalletNetwork = rail == .privacyPoolsV2 ? .base : .ethereum
-                                    Task { defer { sweepingVaultIndex = nil }; do { if shielded.network != net { shielded.network = net; try? await Task.sleep(for: .milliseconds(350)) }; let r = try await shielded.sweepEphemeralVault(addressIndex: v.addressIndex); completedTxRef = r.txHash; statusMessage = "Step 2 complete: shielded \(ShieldedDecimalParser.formattedDisplay(r.sweptAmountDecimal)) \(r.sweptTokenSymbol) from Vault #\(v.addressIndex.formatted()) directly into \(r.isPrivacyPoolsV2 ? "Privacy Pools v2" : "RAILGUN 0zk") over Tor." } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+                                    sweepingVaultIndex = v.addressIndex; errorMessage = nil; statusMessage = nil; directShieldReceipt = nil
+                                    let net: ShieldedWalletNetwork = rail == .privacyPoolsV2 ? .base : .ethereum
+                                    Task {
+                                        defer { sweepingVaultIndex = nil }
+                                        do {
+                                            try await shielded.switchNetworkAndAwaitReady(net)
+                                            let r = try await shielded.sweepEphemeralVault(addressIndex: v.addressIndex)
+                                            let proto = r.isPrivacyPoolsV2 ? "Privacy Pools v2" : "RAILGUN 0zk"
+                                            let amt = ShieldedDecimalParser.formattedDisplay(r.sweptAmountDecimal)
+                                            if r.isReverted {
+                                                directShieldReceipt = (r.txHash, "Shield transaction reverted on-chain — funds remain recoverable in Vault #\(v.addressIndex.formatted()).", .attention)
+                                            } else if r.isPendingInFlight {
+                                                let note = r.settlementStatus == "asp_screening_pending" ? "Step 2 submitted (\(amt) \(r.sweptTokenSymbol)) into \(proto) — waiting for ASP screening approval." : "Step 2 transaction submitted (\(amt) \(r.sweptTokenSymbol)) — waiting for on-chain confirmation. Vault stays open until settled."
+                                                directShieldReceipt = (r.txHash, note, .working)
+                                            } else {
+                                                directShieldReceipt = (r.txHash, "Step 2 complete: shielded \(amt) \(r.sweptTokenSymbol) from Vault #\(v.addressIndex.formatted()) directly into \(proto) over Tor.", .ready)
+                                            }
+                                        } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription }
+                                    }
                                 }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!guardsReady || sweepingVaultIndex != nil)
+                            } else if let blocked = v.sweepBlockedReason {
+                                Text(blocked).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                             } else { Text("Awaiting payout").font(.caption2).foregroundStyle(.tertiary).fixedSize() }
                         }
                         ViewThatFits(in: .horizontal) {
@@ -284,8 +340,28 @@ struct SendToPrivateWalletSheet: View {
         }
     }
     private func fillFraction(_ fraction: Double, from src: CloakFundedSourceWallet) {
-        if rail == .privacyPoolsV2 && asset == "ETH" { if let wei = Double(src.nativeWei.trimmingCharacters(in: .whitespacesAndNewlines)), wei > 0 { amountText = String(format: "%.6f", (wei / 1e18) * fraction) } }
-        else if src.stableMicroUsd > 0 { amountText = String(format: "%.2f", Double(src.stableMicroUsd) * fraction / 1_000_000.0) }
+        if rail == .privacyPoolsV2 && asset == "ETH" {
+            let digits = src.nativeWei.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !digits.isEmpty, digits.allSatisfy(\.isNumber) else { return }
+            let targetWei = fraction < 1.0 ? Self.divideDecimalByTwoFloor(digits) : digits
+            amountText = Self.formatDecimalFloor(atomic: targetWei, decimals: 18, maxFractionDigits: 6)
+        } else if src.stableMicroUsd > 0 {
+            let targetMicros = fraction < 1.0 ? (src.stableMicroUsd / 2) : src.stableMicroUsd
+            amountText = Self.formatDecimalFloor(atomic: String(targetMicros), decimals: 6, maxFractionDigits: 6, minFractionDigits: 2)
+        }
+    }
+    private static func divideDecimalByTwoFloor(_ digits: String) -> String {
+        var out = ""; var rem = 0
+        for ch in digits { let d = rem * 10 + Int(ch.asciiValue! - 48); let q = d / 2; rem = d % 2; if !(out.isEmpty && q == 0) { out.append(String(q)) } }
+        return out.isEmpty ? "0" : out
+    }
+    private static func formatDecimalFloor(atomic: String, decimals: Int, maxFractionDigits: Int, minFractionDigits: Int = 0) -> String {
+        let s = String(atomic.drop { $0 == "0" }); guard !s.isEmpty else { return minFractionDigits > 0 ? "0." + String(repeating: "0", count: minFractionDigits) : "0" }
+        let padded = s.count <= decimals ? String(repeating: "0", count: decimals - s.count + 1) + s : s
+        let split = padded.index(padded.endIndex, offsetBy: -decimals)
+        let whole = String(padded[..<split]); var frac = String(padded[split...].prefix(maxFractionDigits))
+        while frac.count > minFractionDigits && frac.last == "0" { frac.removeLast() }
+        return frac.isEmpty ? whole : "\(whole).\(frac)"
     }
     nonisolated private static func loadSourceKeyHex(_ kind: CloakFundedSourceWallet.SourceKind) throws -> String? {
         let data: Data? = switch kind { case .taskmarket, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() }
@@ -303,7 +379,7 @@ struct SendToPrivateWalletSheet: View {
             do {
                 let r: TMBaseTorTransferReceipt = try await Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir: String; let chainId: UInt64; let to, asset, amountAtomic, securityProfile, torSocksUnixPath: String; let privateKeyHex: String? }; return try CloakFFI.invoke("taskmarket.base_transfer_tor", params: P(dataDir: dir, chainId: 8453, to: dest, asset: selAsset, amountAtomic: atomic, securityProfile: profile, torSocksUnixPath: torSock, privateKeyHex: keyHex)) }.value
                 let cleanAmt = ShieldedPoolAdvisor.snapToCleanBucket(amountDecimal: amountText, tokenSymbol: selAsset, snapshot: activePoolSnap)?.suggestedAmount ?? amountText
-                completedTxRef = r.txHash; completedShield = .init(rail: .privacyPoolsV2, network: .base, symbol: selAsset, amount: cleanAmt)
+                step1TxRef = r.txHash; completedShield = .init(rail: .privacyPoolsV2, network: .base, symbol: selAsset, amount: cleanAmt)
                 statusMessage = "Step 1 complete (public transfer of \(amountText) Base \(selAsset) over Tor — NOT private yet). Finish Step 2 below to shield into clean bucket \(cleanAmt) \(selAsset)."; await fundedStore.refresh()
             } catch { errorMessage = error.localizedDescription }
         } else {
@@ -312,7 +388,7 @@ struct SendToPrivateWalletSheet: View {
                 let r: TMRelayBasePermitReceipt = try await Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir, to, destinationAsset, securityProfile, torSocksUnixPath: String; let amountMicroUsd: UInt64; let privateKeyHex: String? }; return try CloakFFI.invoke("taskmarket.relay_base_permit_tor", params: P(dataDir: dir, to: dest, destinationAsset: "ETH", securityProfile: profile, torSocksUnixPath: torSock, amountMicroUsd: micros, privateKeyHex: keyHex)) }.value
                 let snapped = ShieldedPoolAdvisor.snapToCleanBucket(amountDecimal: r.amountOutFormatted, tokenSymbol: "ETH", snapshot: activePoolSnap)
                 let cleanEth = snapped?.suggestedAmount ?? r.amountOutFormatted
-                completedTxRef = r.requestId; completedShield = .init(rail: rail, network: .ethereum, symbol: "ETH", amount: cleanEth)
+                step1TxRef = r.requestId; completedShield = .init(rail: rail, network: .ethereum, symbol: "ETH", amount: cleanEth)
                 statusMessage = "Step 1 complete (gasless bridge of \(amountText) Base USDC → ~\(r.amountOutFormatted) ETH over Tor — NOT private yet). Settlement takes ~5–30s; once ETH arrives, finish Step 2 below to shield into clean bucket \(cleanEth) ETH."; await fundedStore.refresh()
             } catch { errorMessage = error.localizedDescription }
         }

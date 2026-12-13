@@ -221,7 +221,13 @@ export function ZkApiFundsSection({ vmRunning, stop, starting, onStartAgain, aut
               </>}
             </div>
           )}
-          {s.kind === "depositing" && <div className="space-y-1.5"><KvList rows={[{ label: "Depositing", value: wallet.funding.transactionHash ? shortHash(wallet.funding.transactionHash) : "" }]} /><p className="text-[11.5px] text-sec">{ZK_STAGE[s.stage] ?? "Sent. Waiting for confirmation."}</p></div>}
+          {s.kind === "depositing" && (
+            <div className="space-y-1.5">
+              <KvList rows={[{ label: s.stage === "reverted" ? "Deposit Reverted" : "Depositing", value: wallet.funding.transactionHash ? shortHash(wallet.funding.transactionHash) : "" }]} />
+              <p className={`text-[11.5px] ${s.stage === "reverted" ? "text-warn" : "text-sec"}`}>{s.stage === "reverted" ? "The last deposit reverted on-chain. Reset and request a new quote to try again." : (ZK_STAGE[s.stage] ?? "Sent. Waiting for confirmation.")}</p>
+              {s.stage === "reverted" && <button type="button" disabled={reading} onClick={() => void refresh(true)} className="cloak-btn-secondary">Try Again</button>}
+            </div>
+          )}
           {(s.kind === "ready" || s.kind === "settling") && (
             <div className="space-y-1.5">
               <KvList rows={[{ label: "Balance", value: `${ethTextGwei(wallet.withdrawal.privateBalance)} · ${s.kind === "settling" ? "Settling the last request" : "Ready"}` }, { label: "Expires", value: expiryTs !== null ? formatDateTime(expiryTs, { dateStyle: "medium", timeStyle: "short" }) : "", show: expiryTs !== null }]} />
@@ -321,8 +327,8 @@ export function VeniceTopUpModal({ open, credit, uncertainTopUp = null, onStateU
 const isArcAddr = (t: string) => { const b = /^0x([0-9a-fA-F]{40})$/.exec(t.trim())?.[1]; return b !== undefined && /[^0]/.test(b); };
 const gatewayTone = (s: string): "green" | "amber" | "red" => { const w = s.toLowerCase(); return w === "complete" || w === "completed" ? "green" : w === "failed" || w === "expired" ? "red" : "amber"; };
 
-export function ArcTransfersModal({ open, veniceAddress, onBalancesChanged, onAnnounce, onClose }: {
-  open: boolean; veniceAddress: string | null; onBalancesChanged: () => Promise<unknown>; onAnnounce: (msg: string) => void; onClose: () => void;
+export function ArcTransfersModal({ open, veniceAddress, balances = null, onBalancesChanged, onAnnounce, onClose }: {
+  open: boolean; veniceAddress: string | null; balances?: import("../types/cloak").ChainBalanceSummaryDto | null; onBalancesChanged: () => Promise<unknown>; onAnnounce: (msg: string) => void; onClose: () => void;
 }) {
   const [tab, setTab] = useState<"send" | "bridge">("send"), [route, setRoute] = useState<"gateway" | "cctp">("gateway");
   const [f, setF] = useState({ sendTo: "", sendAmt: "1", depAmt: "5", bridgeTo: "", bridgeAmt: "5", resume: "", gasWallet: (veniceAddress ? "venice" : "arc") as "venice" | "surplus" | "arc" });
@@ -353,34 +359,40 @@ export function ArcTransfersModal({ open, veniceAddress, onBalancesChanged, onAn
     });
   };
   const checkBurn = (h: string) => run("Checking…", async () => { const c = await cloakIpc.checkCctpBurn(h); return c.alreadyMinted ? `Burn ${shortHash(h.trim())} was already minted on Base — cleared from pending queue.` : c.ready ? "Circle is ready. Choose a Base ETH gas wallet and press Mint to receive it on Base." : `Circle hasn't finished burn ${shortHash(h.trim())} yet. Check again in a few seconds.`; });
+  const arcRow = balances?.chains.find((c) => c.id.toLowerCase() === "arc");
+  const arcAvailMicros = arcRow && !arcRow.unavailable ? parseArcUsd(arcRow.amountText.replace(/[^0-9.]/g, "")) : null;
+  const gwMatch = arcRow?.detailText?.match(/Gateway\s*\$?([0-9.,]+)/i);
+  const gwAvailMicros = gwMatch ? parseArcUsd(gwMatch[1].replaceAll(",", "")) : null;
+  const amtInvalid = (raw: string, avail: number | null) => { const m = parseArcUsd(raw); return !m || (avail !== null && m > avail); };
   const textRow = (id: string, label: string, val: string, onChange: (v: string) => void, ph: string, extra?: ReactNode) => <div className="flex flex-wrap items-center gap-2"><label htmlFor={id} className="text-[12.5px] font-medium min-w-[72px] shrink-0">{label}</label><input id={id} type="text" value={val} onChange={(e) => onChange(e.target.value)} placeholder={ph} className="cloak-input font-mono-cloak min-w-0 flex-1" />{extra}</div>;
-  const amtRow = (id: string, label: string, val: string, onChange: (v: string) => void, btn: string, onClick: () => void, primary = true) => <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><label htmlFor={id} className="text-[12.5px] font-medium min-w-[72px] shrink-0">{label}</label><span className="text-muted">$</span><input id={id} type="text" inputMode="decimal" value={val} onChange={(e) => onChange(e.target.value)} className="cloak-input font-mono-cloak w-[110px]" /></div><button type="button" disabled={busy} onClick={onClick} className={primary ? "cloak-btn-primary" : "cloak-btn-secondary"}>{btn}</button></div>;
+  const amtRow = (id: string, label: string, val: string, onChange: (v: string) => void, btn: string, onClick: () => void, primary = true, disabled = false) => <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><label htmlFor={id} className="text-[12.5px] font-medium min-w-[72px] shrink-0">{label}</label><span className="text-muted">$</span><input id={id} type="text" inputMode="decimal" value={val} onChange={(e) => onChange(e.target.value)} className="cloak-input font-mono-cloak w-[110px]" /></div><button type="button" disabled={busy || disabled} onClick={onClick} className={primary ? "cloak-btn-primary" : "cloak-btn-secondary"}>{btn}</button></div>;
 
   return (
     <>
       <Modal open={open} title="Arc USDC" subtitle="Arc is a public ledger. Anyone can see these transfers." onClose={onClose} maxWidth="max-w-lg">
         <div className="space-y-4">
+          {arcRow && <MetricStrip cols="grid-cols-2" items={[{ label: "Arc USDC available", value: arcRow.unavailable ? "Unavailable" : arcRow.amountText }, { label: "Circle Gateway", value: arcRow.detailText || "Check balance in Overview" }]} />}
           <SegmentedControl<"send" | "bridge"> ariaLabel="Arc action" value={tab} onChange={(n) => { setTab(n); setNote(null); }} options={[{ value: "send", label: "Send" }, { value: "bridge", label: "Bridge" }]} />
           <div className="grid grid-cols-1">
             <StackPane show={tab === "send"} className="space-y-3">
               {textRow("arc-recipient", "Recipient", f.sendTo, (sendTo) => setField({ sendTo }), "0x… Arc address")}
-              {amtRow("arc-amount", "Amount", f.sendAmt, (sendAmt) => setField({ sendAmt }), "Send", () => { if (busyRef.current) return; const p = parseArc(f.sendAmt, f.sendTo); if (p) askConfirm("Send", `Send ${p.amt} USDC on Arc to ${p.addr}?\n\nAnyone can see this on Arc's public ledger, and it can't be undone once sent.`, "Sending…", async () => `Sent ${p.amt} USDC on Arc. Transaction ${shortHash((await cloakIpc.sendArcUsdc(p.addr, p.micros)).txHash)}.`); })}
+              {amtRow("arc-amount", "Amount", f.sendAmt, (sendAmt) => setField({ sendAmt }), "Send", () => { if (busyRef.current) return; const p = parseArc(f.sendAmt, f.sendTo); if (p) askConfirm("Send", `Send ${p.amt} USDC on Arc to ${p.addr}?\n\nAnyone can see this on Arc's public ledger, and it can't be undone once sent.`, "Sending…", async () => `Sent ${p.amt} USDC on Arc. Transaction ${shortHash((await cloakIpc.sendArcUsdc(p.addr, p.micros)).txHash)}.`); }, true, !isArcAddr(f.sendTo) || amtInvalid(f.sendAmt, arcAvailMicros))}
             </StackPane>
             <StackPane show={tab === "bridge"} className="space-y-3">
               <SegmentedControl<"gateway" | "cctp"> ariaLabel="Bridge route" value={route} onChange={(n) => { setRoute(n); setNote(null); }} options={[{ value: "gateway", label: "Gateway" }, { value: "cctp", label: "CCTP V2" }]} />
               <div className="grid grid-cols-1">
-                <StackPane show={route === "gateway"}>{amtRow("gw-deposit", "Deposit", f.depAmt, (depAmt) => setField({ depAmt }), "Deposit", () => { if (busyRef.current) return; const p = parseArc(f.depAmt); if (p) askConfirm("Deposit", `Deposit ${p.amt} USDC into Circle Gateway?\n\nThis approves and deposits it into your Circle Gateway balance on Arc, which only this wallet can spend. The network fee is paid in Arc USDC.`, "Depositing…", async () => `Deposited ${p.amt} USDC into Circle Gateway. Transaction ${shortHash((await cloakIpc.circleGatewayDeposit(p.micros)).depositTxHash)}.`); }, false)}</StackPane>
+                <StackPane show={route === "gateway"}>{amtRow("gw-deposit", "Deposit", f.depAmt, (depAmt) => setField({ depAmt }), "Deposit", () => { if (busyRef.current) return; const p = parseArc(f.depAmt); if (p) askConfirm("Deposit", `Deposit ${p.amt} USDC into Circle Gateway?\n\nThis approves and deposits it into your Circle Gateway balance on Arc, which only this wallet can spend. The network fee is paid in Arc USDC.`, "Depositing…", async () => `Deposited ${p.amt} USDC into Circle Gateway. Transaction ${shortHash((await cloakIpc.circleGatewayDeposit(p.micros)).depositTxHash)}.`); }, false, amtInvalid(f.depAmt, arcAvailMicros))}</StackPane>
                 <StackPane show={route === "cctp"}>{textRow("cctp-resume", "Resume", f.resume, (resume) => setField({ resume }), "0x… burn transaction", <button type="button" disabled={busy} onClick={() => checkBurn(f.resume)} className="cloak-btn-secondary shrink-0">Check</button>)}</StackPane>
               </div>
               {textRow("gw-recipient", "Recipient", f.bridgeTo, (bridgeTo) => setField({ bridgeTo }), "0x… Base address", veniceAddress && f.bridgeTo.trim().toLowerCase() !== veniceAddress.toLowerCase() ? <button type="button" onClick={() => setField({ bridgeTo: veniceAddress })} className="cloak-btn-secondary">Use Venice Wallet</button> : undefined)}
-              {amtRow("gw-amount", route === "gateway" ? "Bridge" : "Burn", f.bridgeAmt, (bridgeAmt) => setField({ bridgeAmt }), route === "gateway" ? "Bridge" : "Burn", () => void prepareBridge())}
+              {amtRow("gw-amount", route === "gateway" ? "Bridge" : "Burn", f.bridgeAmt, (bridgeAmt) => setField({ bridgeAmt }), route === "gateway" ? "Bridge" : "Burn", () => void prepareBridge(), true, !isArcAddr(f.bridgeTo) || amtInvalid(f.bridgeAmt, route === "gateway" ? gwAvailMicros : arcAvailMicros))}
               {kept.cctpBurns.length > 0 && (
                 <div className="space-y-2.5 pt-1 text-[12px]">
                   <div className="flex flex-wrap items-center justify-between gap-2"><label htmlFor="cctp-mint-gas-wallet" className="text-[11.5px] font-medium text-sec">Base ETH gas wallet for Mint</label><select id="cctp-mint-gas-wallet" value={f.gasWallet} disabled={busy} onChange={(e) => setField({ gasWallet: e.target.value as "venice" | "surplus" | "arc" })} className="cloak-input py-1 text-[11.5px]"><option value="venice">Venice Base Wallet</option><option value="surplus">Surplus Base Wallet</option><option value="arc">Arc Wallet</option></select></div>
                   {kept.cctpBurns.map((b) => (
                     <div key={b.burnTxHash} className="space-y-1">
                       <p className="flex items-center gap-2 font-medium tabular-nums">{b.amountMicroUnits > 0 ? `Burn ${exactUsd(b.amountMicroUnits)} USDC to Base` : "Burn to Base"}<StatusPill tone={b.ready ? "green" : "amber"}>{b.ready ? "Ready" : "Waiting"}</StatusPill></p>
-                      <div className="flex items-center justify-between gap-2"><p className="font-mono-cloak min-w-0 truncate text-[11px] text-muted">{b.burnTxHash}</p><div className="flex shrink-0 gap-2"><button type="button" disabled={busy} onClick={() => checkBurn(b.burnTxHash)} className="cloak-btn-secondary">Check Status</button><button type="button" disabled={busy} onClick={() => run("Signing…", async () => { const r = await cloakIpc.circleCctpMint(b.burnTxHash, f.gasWallet); return r.alreadyMinted ? `Burn ${shortHash(b.burnTxHash.trim())} was already minted on Base — cleared from pending queue.` : `Minted ${b.amountMicroUnits > 0 ? `${exactUsd(b.amountMicroUnits)} ` : ""}USDC on Base. Transaction ${shortHash(r.mintTxHash)}.`; })} className="cloak-btn-primary">Mint</button><button type="button" disabled={busy} onClick={() => run("Clearing…", async () => { await cloakIpc.clearCctpBurn(b.burnTxHash); return `Cleared. To finish it later, use Resume with ${b.burnTxHash}.`; })} className="cloak-btn-secondary">Clear</button></div></div>
+                      <div className="flex items-center justify-between gap-2"><p className="font-mono-cloak min-w-0 truncate text-[11px] text-muted">{b.burnTxHash}</p><div className="flex shrink-0 gap-2"><button type="button" disabled={busy} onClick={() => checkBurn(b.burnTxHash)} className="cloak-btn-secondary">Check Status</button><button type="button" disabled={busy || !b.ready} title={!b.ready ? "Check Status first — waiting for Circle IRIS attestation before minting." : "Mint USDC on Base"} onClick={() => run("Signing…", async () => { const r = await cloakIpc.circleCctpMint(b.burnTxHash, f.gasWallet); return r.alreadyMinted ? `Burn ${shortHash(b.burnTxHash.trim())} was already minted on Base — cleared from pending queue.` : `Minted ${b.amountMicroUnits > 0 ? `${exactUsd(b.amountMicroUnits)} ` : ""}USDC on Base. Transaction ${shortHash(r.mintTxHash)}.`; })} className="cloak-btn-primary">Mint</button><button type="button" disabled={busy} onClick={() => run("Clearing…", async () => { await cloakIpc.clearCctpBurn(b.burnTxHash); return `Cleared. To finish it later, use Resume with ${b.burnTxHash}.`; })} className="cloak-btn-secondary">Clear</button></div></div>
                     </div>
                   ))}
                 </div>

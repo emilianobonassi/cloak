@@ -23,12 +23,13 @@ enum ShieldedMacUSBHardwareScanner {
             let vid = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
             let pid = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0
             let transportRaw = IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String ?? "unknown"
+            let productName = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? ""
             let serial = IOHIDDeviceGetProperty(device, kIOHIDSerialNumberKey as CFString) as? String ?? "\(vid)-\(pid)"
             let deviceId = "hid-\(String(vid, radix: 16))-\(String(pid, radix: 16))-\(serial)"
             guard seen.insert(deviceId).inserted else { continue }
             let isUSB = transportRaw.caseInsensitiveCompare("USB") == .orderedSame
             let transport = isUSB ? "usb_hid" : transportRaw.lowercased()
-            let (vendor, model) = identifyModel(vendorID: vid, productID: pid)
+            let (vendor, model) = identifyModel(vendorID: vid, productID: pid, productName: productName)
             let decision = ShieldedHardwarePolicy.evaluate(vendor: vendor, model: model, transport: transport, firmwareVersion: "0.0.0", appVersion: nil)
             results.append(HardwareDeviceInfo(
                 deviceId: deviceId, vendor: vendor, model: model, transport: transport, firmwareVersion: "unverified",
@@ -39,7 +40,7 @@ enum ShieldedMacUSBHardwareScanner {
         return results
     }
 
-    private static func identifyModel(vendorID: Int, productID: Int) -> (vendor: String, model: String) {
+    private static func identifyModel(vendorID: Int, productID: Int, productName: String = "") -> (vendor: String, model: String) {
         if vendorID == ShieldedHardwarePolicy.ledgerUSBVendorID {
             let model = switch (productID >> 8) & 0xFF {
             case 0x00, 0x10: "nano_s"; case 0x40: "nano_x"; case 0x50: "nano_s_plus"
@@ -48,7 +49,13 @@ enum ShieldedMacUSBHardwareScanner {
             return ("ledger", model)
         }
         if ShieldedHardwarePolicy.trezorUSBVendorIDs.contains(vendorID) {
-            return ("trezor", productID == 0x0001 ? "trezor_one" : (productID == 0x53C1 ? "trezor_model_t" : "trezor_safe_3"))
+            let low = productName.lowercased()
+            let model: String = if low.contains("safe 5") || productID == 0x53C2 { "trezor_safe_5" }
+                else if low.contains("safe 3") { "trezor_safe_3" }
+                else if productID == 0x0001 || low.contains("one") { "trezor_one" }
+                else if productID == 0x53C1 { "trezor_model_t" }
+                else { "trezor_safe_3" }
+            return ("trezor", model)
         }
         return ("unknown", "unknown")
     }
@@ -143,13 +150,7 @@ struct ShieldedWalletHardwareSheet: View {
                     }
                     Picker("Hardware vendor", selection: $vendor) {
                         Text("Ledger (USB HID)").tag("ledger"); Text("Trezor (USB HID)").tag("trezor")
-                    }.disabled(isDeriving).onChange(of: vendor) {
-                        if let v = usbDevices.first(where: { $0.versionAllowed && $0.transport == "usb_hid" && $0.firmwareVersion != "unverified" && $0.vendor.caseInsensitiveCompare(vendor) == .orderedSame }) {
-                            model = v.model; firmwareVersion = v.firmwareVersion; appVersion = v.appVersion ?? ""
-                        } else {
-                            model = vendor == "ledger" ? "nano_x" : "trezor_safe_3"; firmwareVersion = ""; appVersion = ""
-                        }
-                    }
+                    }.disabled(isDeriving).onChange(of: vendor) { applyVendorSelection() }
                     Picker("Device model", selection: $model) { ForEach(availableModels, id: \.id) { Text($0.title).tag($0.id) } }.disabled(isDeriving)
                     TextField("Firmware version", text: $firmwareVersion, prompt: Text(vendor == "ledger" ? "e.g. 2.2.4" : "e.g. 2.8.0")).monospacedDigit().disabled(isDeriving)
                     if vendor == "ledger" { TextField("Ethereum App version", text: $appVersion, prompt: Text("e.g. 1.12.0")).monospacedDigit().disabled(isDeriving) }
@@ -190,44 +191,28 @@ struct ShieldedWalletHardwareSheet: View {
                 if let errorMessage { Section { ShieldedWalletProblemText(message: errorMessage) } }
             }.formStyle(.grouped)
         } footer: {
-            let missingAddr = deviceAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let missingSig = signatureHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let deriveDisabledReason: String? = isDeriving ? "Deriving wallet…"
-                : (!disclosureAcknowledged ? "Check the custody disclosure box above first."
-                    : (!policyDecision.isAllowed ? (policyDecision.blockReason ?? "Hardware firmware/app version below minimum safe version.")
-                        : (missingAddr ? "Enter your USB device's 0x Ethereum address."
-                            : (missingSig ? "Paste the 65-byte USB personal_sign signature." : nil))))
+            let reason = deriveDisabledReason
             let cancelBtn = Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(isDeriving).fixedSize()
             let deriveBtn = Button("Verify & Derive 0zk Wallet", action: deriveAndSave).buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction)
-                .disabled(deriveDisabledReason != nil).fixedSize()
-                .tip(deriveDisabledReason ?? "Verify the USB hardware signature and derive your local 0zk wallet.")
+                .disabled(reason != nil).fixedSize()
+                .tip(reason ?? "Verify the USB hardware signature and derive your local 0zk wallet.")
+            let statusView = HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Deriving 0zk wallet…").font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    if isDeriving {
-                        ProgressView().controlSize(.small)
-                        Text("Deriving 0zk wallet…").font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85).fixedSize()
-                    }
+                    if isDeriving { statusView.fixedSize() }
                     Spacer(minLength: 4)
                     cancelBtn
                     deriveBtn
                 }
                 VStack(alignment: .trailing, spacing: 6) {
-                    if isDeriving {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Deriving 0zk wallet…").font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
-                            Spacer(minLength: 0)
-                        }
-                    }
+                    if isDeriving { HStack { statusView; Spacer(minLength: 0) } }
                     HStack(spacing: 8) { Spacer(minLength: 0); cancelBtn; deriveBtn }
                 }
                 VStack(alignment: .trailing, spacing: 6) {
-                    if isDeriving {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Deriving 0zk wallet…").font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
-                        }
-                    }
+                    if isDeriving { statusView }
                     cancelBtn
                     deriveBtn
                 }.frame(maxWidth: .infinity, alignment: .trailing)
@@ -246,6 +231,29 @@ struct ShieldedWalletHardwareSheet: View {
         let fw = dev.firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let app = dev.appVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return [fw.isEmpty ? nil : "Firmware \(fw)", app.isEmpty ? nil : "Eth App \(app)"].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var deriveDisabledReason: String? {
+        if isDeriving { return "Deriving wallet…" }
+        if !disclosureAcknowledged { return "Check the custody disclosure box above first." }
+        if firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter the firmware version shown on your USB device." }
+        if vendor == "ledger" && appVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter the Ledger Ethereum App version shown on your device." }
+        if !policyDecision.isAllowed { return policyDecision.blockReason ?? "Hardware firmware/app version below minimum safe version." }
+        let addrTrim = deviceAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !EthereumAddressValidator.isValidAddress(addrTrim) { return "Enter a valid 42-character EIP-55 0x Ethereum address from your USB device." }
+        let sigTrim = signatureHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !(sigTrim.hasPrefix("0x") && sigTrim.count == 132 && sigTrim.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }) {
+            return "Paste a valid 65-byte (132-character 0x…) hex personal_sign signature."
+        }
+        return nil
+    }
+
+    private func applyVendorSelection() {
+        if let v = usbDevices.first(where: { $0.versionAllowed && $0.transport == "usb_hid" && $0.firmwareVersion != "unverified" && $0.vendor.caseInsensitiveCompare(vendor) == .orderedSame }) {
+            model = v.model; firmwareVersion = v.firmwareVersion; appVersion = v.appVersion ?? ""
+        } else {
+            model = vendor == "ledger" ? "nano_x" : "trezor_safe_3"; firmwareVersion = ""; appVersion = ""
+        }
     }
 
     private func refreshDevices() async {

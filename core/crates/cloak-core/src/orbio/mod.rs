@@ -792,6 +792,23 @@ pub(super) async fn post_orbio_tool_json(
     Ok((resp.status, parsed))
 }
 
+pub(super) struct TempLedgerSink<'a> {
+    target: &'a mut crate::spend_guard::SpendLedger,
+    pub sink: std::sync::Mutex<crate::spend_guard::SpendLedger>,
+}
+impl<'a> TempLedgerSink<'a> {
+    pub fn new(target: &'a mut crate::spend_guard::SpendLedger) -> Self {
+        let owned = std::mem::replace(target, crate::spend_guard::SpendLedger::in_memory());
+        Self { target, sink: std::sync::Mutex::new(owned) }
+    }
+}
+impl Drop for TempLedgerSink<'_> {
+    fn drop(&mut self) {
+        let mut g = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        *self.target = std::mem::replace(&mut *g, crate::spend_guard::SpendLedger::in_memory());
+    }
+}
+
 pub(super) struct ReservationDropGuard<'a> {
     pub journal: Option<(&'a std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
     pub spend_sink: &'a dyn OrbioSpendSink,

@@ -183,7 +183,7 @@ struct ZcashWalletView: View {
                 } else { Text("Not synced yet — click Sync to scan shielded blocks over Tor.").font(.caption2).foregroundStyle(.secondary) }
             }.padding(.vertical, 2)
             TMFlowLayout(spacing: 10, lineSpacing: 8) {
-                Button { activeSheet = .send } label: { Label("Send ZEC", systemImage: "paperplane.fill") }.buttonStyle(.cloakProminent).disabled(!wallet.online || hasUnknownOutcome).tip(hasUnknownOutcome ? "Reconcile pending broadcast before sending again." : (!wallet.online ? "Switch Connections out of Local only to send." : ""))
+                Button { activeSheet = .send } label: { Label("Send ZEC", systemImage: "paperplane.fill") }.buttonStyle(.cloakProminent).disabled(!wallet.online || hasUnknownOutcome || avail == 0).tip(hasUnknownOutcome ? "Reconcile pending broadcast before sending again." : (!wallet.online ? "Switch Connections out of Local only to send." : (avail == 0 ? "Receive Testnet ZEC first (0 spendable)." : "")))
                 if case .synchronizing = wallet.state { HStack(spacing: 6) { ProgressView().controlSize(.small); Button("Pause Sync") { Task { await wallet.pauseSync() } } } }
                 else { Button { Task { await wallet.startSync() } } label: { Label("Sync", systemImage: "arrow.clockwise") }.disabled(!wallet.online) }
                 if wallet.network == .testnet && total == 0 && pend == 0 && (wallet.receiveAddress?.unifiedAddress ?? wallet.opened?.unifiedAddress) != nil {

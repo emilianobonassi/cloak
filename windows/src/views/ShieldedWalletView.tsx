@@ -101,16 +101,18 @@ function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onF
 }
 
 export function ShieldedWalletView({
-  platform, secretBacking, termsAccepted, termsAcceptedAt, onStateUpdated, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce,
+  platform, secretBacking, termsAccepted, termsAcceptedAt, requestedRail, onStateUpdated, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce,
 }: {
   platform: CloakPlatform; secretBacking?: SecretBackingDto | null; termsAccepted: boolean; termsAcceptedAt: string | null;
+  requestedRail?: { rail: "evm" | "zcash"; seq: number } | null;
   onStateUpdated: (next: AppStateSnapshot) => void; onOpenPrivateCloud: () => void; onStartTor?: () => void; onOpenGeneral: () => void; onAnnounce: (msg: string) => void;
 }) {
   const [status, setStatus] = useState<ShieldedWalletStatusDto | null>(null);
   const [phase2, setPhase2] = useState<{ pool: PoolStatsResponseDto | null; notes: NotesAndUtxosResponseDto | null; activity: ActivityHistoryResponseDto | null; chains: SupportedChainsResponseDto | null }>({ pool: null, notes: null, activity: null, chains: null });
   const [phase2Error, setPhase2Error] = useState<string | null>(null), [loadingPhase2, setLoadingPhase2] = useState(false);
   const [stealth, setStealth] = useState<StealthAddressInfoDto | null>(null), [advisory, setAdvisory] = useState<Bn254AdvisoryDto | null>(null), [advisoryOpen, setAdvisoryOpen] = useState(false);
-  const [subTab, setSubTab] = useState<SubTab>("overview"), [fundsRail, setFundsRail] = useState<"evm" | "zcash">(() => (import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("rail") === "zcash" ? "zcash" : "evm")), [syncing, setSyncing] = useState(false), [syncSeq, setSyncSeq] = useState(0);
+  const [subTab, setSubTab] = useState<SubTab>("overview"), [fundsRail, setFundsRail] = useState<"evm" | "zcash">(() => requestedRail?.rail ?? (import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("rail") === "zcash" ? "zcash" : "evm")), [syncing, setSyncing] = useState(false), [syncSeq, setSyncSeq] = useState(0);
+  useEffect(() => { if (requestedRail) setFundsRail(requestedRail.rail); }, [requestedRail]);
   const [syncProg, setSyncProg] = useState<{ block: number; target: number } | null>(null), [artifactProg, setArtifactProg] = useState<{ circuit: string; done: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null), [notesOpen, setNotesOpen] = useState(false), [modal, setModal] = useState<ActiveModal>(null);
   const [actionModal, setActionModal] = useState<{ kind: ShieldedActionKind; initialAmount?: string } | null>(null);

@@ -42,12 +42,13 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
     if (!sel) return;
     setScanErr(null);
     const firmwareVersion = (verifiedSel && sel.firmwareVersion ? sel.firmwareVersion : form.fw).trim(), appVersion = sel.vendor === "ledger" ? (verifiedSel && sel.appVersion ? sel.appVersion : form.app).trim() : null;
+    const addr = form.address.trim(), sig = form.sig.trim();
     const checks: Array<[boolean, string]> = [
       [!form.ack, "Acknowledge the hardware-derived software custody disclosure before deriving keys."],
       [!firmwareVersion, "Enter the firmware version shown on your USB hardware wallet screen (e.g. 2.2.4)."],
       [sel.vendor === "ledger" && !appVersion, "Enter the Ledger Ethereum app version shown on your device screen (minimum 1.11.0)."],
-      [!form.address.trim(), "Enter the EIP-55 checksummed 0x address shown on your USB device."],
-      [!form.sig.trim(), "Paste the 65-byte hex signature produced by signing the USB challenge."],
+      [!/^0x[0-9a-fA-F]{40}$/.test(addr) || /^0x0{40}$/i.test(addr), "Enter a valid 42-character EIP-55 0x Ethereum address shown on your USB device."],
+      [!/^0x[0-9a-fA-F]{130}$/.test(sig), "Paste a valid 65-byte (0x + 130 hex chars) signature produced by signing the USB challenge."],
     ];
     const failed = checks.find(([bad]) => bad);
     if (failed) throw new Error(failed[1]);
@@ -62,7 +63,7 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
     <SectionCard headingId={`${id}-heading`} title="Hardware-Derived Custody (Ledger & Trezor)" icon={<Usb aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
       badge={<StatusPill tone="amber" icon={<ShieldAlert aria-hidden="true" className="h-3 w-3" />}>USB policy · manual sign</StatusPill>}
       subtitle={<>Deterministically derive your RAILGUN <code className="font-mono-cloak">0zk</code> wallet from a one-time USB challenge signature, sealed inside {vaultName}.</>}
-      actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={loading || deriveAct.busy} onClick={() => void refreshDevices(accountIndex)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /><span>{loading ? "Scanning USB…" : "Scan USB"}</span></button>}>
+      actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={platform === "linux" || loading || deriveAct.busy} title={platform === "linux" ? "USB HID scanning is not available on Linux yet — verify device version manually on-screen." : "Scan connected USB Ledger or Trezor devices"} onClick={() => void refreshDevices(accountIndex)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /><span>{platform === "linux" ? "USB Scan (Unavailable on Linux)" : loading ? "Scanning USB…" : "Scan USB"}</span></button>}>
       <div role="note" className="flex items-start gap-2.5 rounded-[8px] px-3.5 py-3 text-[12.5px] cloak-tone-warn">
         <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
         <div className="space-y-1"><p className="font-semibold text-warn">Honest custody disclosure: hardware-derived software custody (NOT on-device 0zk signing)</p><p className="text-sec">{data?.disclosureSummary ?? `Your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted in ${vaultName} on this ${dev} — spending proofs are NOT signed on the hardware screen.`}</p></div>
@@ -120,7 +121,13 @@ export function ShieldedHardwareCustodyCard({ platform, hasWallet, sidecarVerifi
             <MonoInput id={`${id}-sig`} type="password" label="3. 65-byte challenge signature (hex)" placeholder="0x… (130 hex characters)" value={form.sig} onChange={(sig) => setForm((p) => ({ ...p, sig }))} />
           </div>
           <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={form.ack} onChange={(e) => setForm((p) => ({ ...p, ack: e.target.checked }))} /><span>I understand this uses <strong>hardware-derived software custody</strong> (not on-device <code className="font-mono-cloak">0zk</code> signing) and seals derived keys inside {vaultName} on this {dev}.</span></label>
-          <div className="flex justify-end"><button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!sel || !form.ack || !data.engineSupported || !sidecarVerified || deriveAct.busy}>{deriveAct.busy ? <><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /><span>Deriving &amp; sealing…</span></> : <><Usb aria-hidden="true" className="h-3.5 w-3.5" /><span>Derive &amp; save to local vault</span></>}</button></div>
+          {(() => {
+            const addrOk = /^0x[0-9a-fA-F]{40}$/.test(form.address.trim()) && !/^0x0{40}$/i.test(form.address.trim());
+            const sigOk = /^0x[0-9a-fA-F]{130}$/.test(form.sig.trim());
+            const fwOk = Boolean(!needsFw || form.fw.trim()), appOk = Boolean(!needsApp || form.app.trim());
+            const formReady = Boolean(sel && form.ack && data.engineSupported && sidecarVerified && addrOk && sigOk && fwOk && appOk);
+            return <div className="flex justify-end"><button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!formReady || deriveAct.busy}>{deriveAct.busy ? <><Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /><span>Deriving &amp; sealing…</span></> : <><Usb aria-hidden="true" className="h-3.5 w-3.5" /><span>Derive &amp; save to local vault</span></>}</button></div>;
+          })()}
         </form>
       )}
     </SectionCard>

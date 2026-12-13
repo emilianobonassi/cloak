@@ -5,36 +5,46 @@ import { cloakIpc, plural } from "../lib/ipc";
 import { formatCountdown, formatInt } from "../lib/format";
 import { useAsyncAction, useKeyedAsync } from "../lib/hooks";
 import { Modal, StatusPill } from "./Controls";
-import { AlertBanner, ConfirmActionBar, CopyableField, FormRow, KvList, MetricStrip, PresetChips, SubtlePanel, TechnicalErrorBanner } from "./primitives";
+import { InlineTorBanner } from "./NetworkTrafficSigil";
+import { AlertBanner, ConfirmActionBar, CopyableField, FormRow, KvList, MetricStrip, PresetChips, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
 
 const ASSETS: BridgeAsset[] = ["arcUSDC", "baseUSDC", "tempoUSDCe", "ethereumETH"];
 const ORIGIN_ASSETS: BridgeAsset[] = ["arcUSDC", "baseUSDC", "tempoUSDCe"];
 const CHAIN_ID: Record<BridgeAsset, string> = { arcUSDC: "arc", baseUSDC: "base", tempoUSDCe: "tempo", ethereumETH: "ethereum" };
 
-export function BridgeModal({ open, securityProfile, balances, onClose, onBalancesChanged, onAnnounce }: {
-  open: boolean; securityProfile: SecurityProfile; balances: ChainBalanceSummaryDto | null; onClose: () => void; onBalancesChanged: () => Promise<void>; onAnnounce: (msg: string) => void;
+export function BridgeModal({ open, securityProfile, balances, torRequired = false, torRunning = true, torStarting = false, onStartTor, onClose, onBalancesChanged, onAnnounce }: {
+  open: boolean; securityProfile: SecurityProfile; balances: ChainBalanceSummaryDto | null; torRequired?: boolean; torRunning?: boolean; torStarting?: boolean; onStartTor?: () => void; onClose: () => void; onBalancesChanged: () => Promise<void>; onAnnounce: (msg: string) => void;
 }) {
   const [f, setF] = useState({ origin: "arcUSDC" as BridgeAsset, dest: "baseUSDC" as BridgeAsset, amt: "5", custom: false, rcpt: "" });
-  const [quote, setQuote] = useState<BridgeQuoteDto | null>(null), [records, setRecords] = useState<BridgeTransferRecordDto[]>([]), [showAll, setShowAll] = useState(false), [success, setSuccess] = useState<string | null>(null);
+  const [quote, setQuote] = useState<BridgeQuoteDto | null>(null), [quoteExpUnix, setQuoteExpUnix] = useState<number | null>(null), [records, setRecords] = useState<BridgeTransferRecordDto[]>([]), [showAll, setShowAll] = useState(false), [success, setSuccess] = useState<string | null>(null);
   const refreshAct = useKeyedAsync();
+  const { secondsLeft } = useQuoteCountdown(quoteExpUnix ?? undefined), quoteExpired = Boolean(quote && quoteExpUnix !== null && secondsLeft <= 0);
 
   const quoteAct = useAsyncAction(async () => {
-    setSuccess(null); setQuote(null);
-    setQuote(await cloakIpc.quoteChainBridge({ origin: f.origin, destination: f.dest, amountText: f.amt.trim(), customRecipient: f.custom ? f.rcpt.trim() : null }));
+    setSuccess(null); setQuote(null); setQuoteExpUnix(null);
+    const q = await cloakIpc.quoteChainBridge({ origin: f.origin, destination: f.dest, amountText: f.amt.trim(), customRecipient: f.custom ? f.rcpt.trim() : null });
+    setQuote(q); setQuoteExpUnix(Math.floor(Date.now() / 1000) + 60);
   });
   const execAct = useAsyncAction(async () => {
-    if (!quote) return;
+    if (!quote || quoteExpired) return;
     setSuccess(null);
     const rec = await cloakIpc.executeChainBridge({ requestId: quote.requestId, origin: quote.origin, destination: quote.destination, amountText: f.amt.trim(), customRecipient: f.custom ? f.rcpt.trim() : null });
-    setQuote(null); setSuccess(rec.summary); setRecords((p) => [rec, ...p.filter((r) => r.requestId !== rec.requestId)]);
+    setQuote(null); setQuoteExpUnix(null); setSuccess(rec.summary); setRecords((p) => [rec, ...p.filter((r) => r.requestId !== rec.requestId)]);
     await onBalancesChanged(); onAnnounce(rec.summary);
   });
 
-  const clear = () => { setQuote(null); setSuccess(null); quoteAct.clearError(); execAct.clearError(); refreshAct.clearError(); };
+  const clear = () => { setQuote(null); setQuoteExpUnix(null); setSuccess(null); quoteAct.clearError(); execAct.clearError(); refreshAct.clearError(); };
   useEffect(() => { if (open) { clear(); void cloakIpc.listBridgeTransfers().then(setRecords).catch(() => setRecords([])); } }, [open]);
 
   const originMeta = BRIDGE_ASSET_META[f.origin], destMeta = BRIDGE_ASSET_META[f.dest];
   const originRow = balances?.chains.find((c) => c.id === CHAIN_ID[f.origin]), destRow = balances?.chains.find((c) => c.id === CHAIN_ID[f.dest]);
+  const amtNum = Number.parseFloat(f.amt.trim().replace(/[$,]/g, "")), validAmt = Number.isFinite(amtNum) && amtNum > 0;
+  const availNum = originRow?.amountText ? Number.parseFloat(originRow.amountText.replace(/[^0-9.]/g, "")) : NaN;
+  const overAvail = Boolean(originRow && !originRow.unavailable && Number.isFinite(availNum) && validAmt && amtNum > availNum);
+  const badCustom = f.custom && !/^0x[0-9a-fA-F]{40}$/.test(f.rcpt.trim());
+  const missingOrigin = Boolean(originRow && !originRow.address);
+  const needsTorBanner = (torRequired || f.origin === "ethereumETH" || f.dest === "ethereumETH") && !torRunning;
+  const quoteBlockedReason = needsTorBanner ? "Start Tor before quoting or bridging over Tor." : f.origin === f.dest ? "Origin and destination must differ." : missingOrigin ? `Create your ${originMeta.shortLabel} wallet first.` : !validAmt ? "Enter an amount greater than 0." : overAvail ? `Amount exceeds available ${originMeta.shortLabel} balance (${originRow?.amountText}).` : badCustom ? "Enter a valid 42-character 0x recipient address." : null;
   const setPair = (origin: BridgeAsset, dest: BridgeAsset) => { setF((p) => ({ ...p, origin, dest, amt: BRIDGE_ASSET_META[origin].presets[0] })); clear(); };
 
   return (
@@ -51,6 +61,7 @@ export function BridgeModal({ open, securityProfile, balances, onClose, onBalanc
                 <select id="bridge-destination" value={f.dest} className="cloak-input w-full" onChange={(e) => { setF((p) => ({ ...p, dest: e.target.value as BridgeAsset })); clear(); }}>{ASSETS.filter((a) => a !== f.origin).map((a) => <option key={a} value={a}>{BRIDGE_ASSET_META[a].displayName}</option>)}</select>
               </FormRow>
             </div>
+            {needsTorBanner && onStartTor && <InlineTorBanner message="Tor routing is required for this bridge route, but Tor is currently stopped." running={torRunning} starting={torStarting} onStart={onStartTor} />}
             {(f.origin === "arcUSDC" || f.dest === "arcUSDC") && <AlertBanner tone="warn" icon={<Eye aria-hidden="true" className="h-3.5 w-3.5" />}><p><strong>Public ledger.</strong> Arc&apos;s private transfers are not live yet. Anyone can see this transfer and this wallet&apos;s balance.</p></AlertBanner>}
             <SubtlePanel className="px-3 py-2.5"><KvList rows={[{ label: `Available on ${originMeta.shortLabel}`, value: originRow?.amountText ?? "Refresh to read" }, { label: "Origin gas", value: <span className={f.origin === "baseUSDC" ? "text-ok" : "text-sec"}>{originMeta.gasSummary}</span> }]} /></SubtlePanel>
             <FormRow label={`Amount (${originMeta.symbol})`} htmlFor="bridge-amount" actions={<PresetChips options={originMeta.presets} selected={f.amt} format={(p) => (originMeta.isUsdStablecoin ? `$${p}` : `${p} ETH`)} onSelect={(amt) => { setF((p) => ({ ...p, amt })); setQuote(null); }} />}>
@@ -61,16 +72,17 @@ export function BridgeModal({ open, securityProfile, balances, onClose, onBalanc
               {f.custom ? <input type="text" aria-label="Recipient address" value={f.rcpt} onChange={(e) => { setF((p) => ({ ...p, rcpt: e.target.value })); setQuote(null); }} placeholder="0x…" className="cloak-input font-mono-cloak w-full" />
                 : destRow?.address ? <CopyableField label={`Destination (${destMeta.shortLabel})`} value={destRow.address} onAnnounce={onAnnounce} /> : <p className="text-[11.5px] text-muted">Destination ({destMeta.shortLabel}): Your Cloak wallet</p>}
             </div>
-            <div className="flex justify-end"><button type="submit" disabled={quoteAct.busy || execAct.busy || !f.amt.trim()} className="cloak-btn-primary inline-flex items-center gap-1.5"><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${quoteAct.busy ? "animate-spin" : ""}`} />{quoteAct.busy ? "Fetching Quote…" : "Get Quote"}</button></div>
+            {quoteBlockedReason && <p className="text-[11.5px] text-warn">{quoteBlockedReason}</p>}
+            <div className="flex justify-end"><button type="submit" disabled={quoteAct.busy || execAct.busy || quoteBlockedReason !== null} title={quoteBlockedReason ?? undefined} className="cloak-btn-primary inline-flex items-center gap-1.5"><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${quoteAct.busy ? "animate-spin" : ""}`} />{quoteAct.busy ? "Fetching Quote…" : "Get Quote"}</button></div>
           </form>
 
           {quote && (
             <div className="rounded-[9px] bg-subtle border border-strong p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-[13.5px] font-semibold">Quote</h3><div className="flex items-center gap-1.5">{quote.gaslessPermit && <StatusPill tone="green" icon={<Sparkles aria-hidden="true" className="h-3 w-3" />}>Gasless EIP-3009</StatusPill>}<StatusPill tone="neutral" icon={<Clock aria-hidden="true" className="h-3 w-3" />}>~{formatCountdown(quote.etaSeconds)} ETA</StatusPill></div></div>
-              <MetricStrip cols="grid-cols-1 sm:grid-cols-2" items={[{ label: "You send", value: `${quote.amountInFormatted} ${quote.amountInSymbol}` }, { label: "Estimated receive", value: `${quote.amountOutFormatted} ${quote.amountOutSymbol}` }, { label: "Relay fee", value: quote.feeUsd }, { label: "Estimated arrival", value: `~${formatCountdown(quote.etaSeconds)}` }]} />
+              <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-[13.5px] font-semibold">Quote</h3><div className="flex items-center gap-1.5">{quote.gaslessPermit && <StatusPill tone="green" icon={<Sparkles aria-hidden="true" className="h-3 w-3" />}>Gasless EIP-3009</StatusPill>}<StatusPill tone={quoteExpired ? "red" : "neutral"} icon={<Clock aria-hidden="true" className="h-3 w-3" />}>{quoteExpired ? "Expired — re-quote" : `Expires in ${secondsLeft}s`}</StatusPill><StatusPill tone="neutral" icon={<Clock aria-hidden="true" className="h-3 w-3" />}>~{formatCountdown(quote.etaSeconds)} ETA</StatusPill></div></div>
+              <MetricStrip cols="grid-cols-1 sm:grid-cols-2" items={[{ label: "You send", value: `${quote.amountInFormatted} ${quote.amountInSymbol}` }, { label: "Estimated receive", value: `${quote.amountOutFormatted} ${quote.amountOutSymbol}` }, { label: "Relay fee + est. gas", value: `${quote.feeUsd}${quote.gaslessPermit ? " (gasless)" : " + origin gas"}` }, { label: "Estimated arrival", value: `~${formatCountdown(quote.etaSeconds)}` }]} />
               <CopyableField label="Deposit address" value={quote.depositAddress} onAnnounce={onAnnounce} />
               <AlertBanner tone="neutral"><p>{quote.privacyNotice}</p>{quote.circleNote && <p className="text-muted">{quote.circleNote}</p>}</AlertBanner>
-              <ConfirmActionBar cancelLabel="Discard" confirmLabel="Confirm & Bridge" busyLabel="Bridging…" busy={execAct.busy} onCancel={() => setQuote(null)} onConfirm={() => void execAct.run()} left={<span className="inline-flex items-center gap-1 text-[11.5px] text-sec"><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 text-ok" />Verified route</span>} />
+              <ConfirmActionBar cancelLabel="Discard" confirmLabel={quoteExpired ? "Quote Expired" : "Confirm & Bridge"} busyLabel="Bridging…" busy={execAct.busy} disabled={quoteExpired} onCancel={() => { setQuote(null); setQuoteExpUnix(null); }} onConfirm={() => void execAct.run()} left={<span className="inline-flex items-center gap-1 text-[11.5px] text-sec"><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 text-ok" />Verified route</span>} />
             </div>
           )}
           <TechnicalErrorBanner error={execAct.error ?? quoteAct.error ?? refreshAct.error} />

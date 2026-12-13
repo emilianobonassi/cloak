@@ -24,8 +24,19 @@ struct ShieldedPrivacyAuditSheet: View {
                     Section("Cryptography & Storage") {
                         AuditCheckRow(title: "Encrypted Local State (CSW2 AEAD)", detail: r.stateFileEncryptedV2 ? "Verified CSW2 magic · POSIX \(r.statePermissionsOctal) · opaque HMAC filename" : "State \(r.statePermissionsOctal) · opaque filename \(r.opaqueStateFilename ? "ready" : "invalid")", passed: r.opaqueStateFilename && (r.stateFileEncryptedV2 || r.statePermissionsOctal == "unsaved"))
                         AuditCheckRow(title: "Groth16 Circuit Artifacts (SHA-256)", detail: artifactsDetail(r), status: !r.tamperedArtifactPaths.isEmpty ? .attention : (r.artifactsVerifiedCount == 0 && r.artifactsTotalPinned > 0 ? .pending : .passed))
-                        AuditCheckRow(title: "Chainlink On-Chain Oracles", detail: oracleDetail(r), passed: r.chainlinkLive)
-                        AuditCheckRow(title: "Proof of Innocence", detail: r.poiPosture == "local-merkle-poi" ? "Range-synced local Merkle POI (zero per-note blinded queries)" : (r.poiPosture == "privacy-pools-asp-only" ? "Privacy Pools v2 bulk ASP (root verified on-chain)" : "Local test chain (no external POI)"), passed: true)
+                        AuditCheckRow(title: "Chainlink On-Chain Oracles", detail: !wallet.online ? "Offline — check when online" : oracleDetail(r), status: r.chainlinkLive ? .passed : (!wallet.online ? .pending : .attention))
+                        let poiStatus: AuditCheckRow.Status = {
+                            if r.poiPosture.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || r.poiPosture == "disabled" { return .attention }
+                            if r.poiSynced == true { return .passed }
+                            if r.poiSynced == false { return wallet.online ? .pending : .pending }
+                            return r.poiPosture == "local-testchain" ? .pending : .attention
+                        }()
+                        let poiDetail: String = switch r.poiPosture {
+                        case "local-merkle-poi": r.poiSynced == true ? "Range-synced local Merkle POI (zero per-note blinded queries)" : "Local Merkle POI not synced yet — sync wallet to verify"
+                        case "privacy-pools-asp-only": r.poiSynced == true ? "Privacy Pools v2 bulk ASP (root & verifier codehash verified on-chain)" : "Privacy Pools v2 ASP not synced yet — run Sync ASP"
+                        default: "Local test chain (no external POI)"
+                        }
+                        AuditCheckRow(title: "Proof of Innocence", detail: poiDetail, status: poiStatus)
                     }
                     Section("Private Swaps & Ephemeral AI Vaults") {
                         AuditCheckRow(title: "Ephemeral Address Uniqueness & EOA Disjointness", detail: "\(r.ephemeralVaultCount.formatted()) \(r.ephemeralVaultCount == 1 ? "vault" : "vaults") derived · \(r.ephemeralReuseCount.formatted()) reuse · \(r.mainEoaCollisionCount.formatted()) \(r.mainEoaCollisionCount == 1 ? "main-EOA collision" : "main-EOA collisions") · \(r.consumedQuoteCount.formatted()) \(r.consumedQuoteCount == 1 ? "burned quote" : "burned quotes")", passed: r.ephemeralReuseCount == 0 && r.mainEoaCollisionCount == 0)
@@ -180,7 +191,7 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
                 Button("Refresh") { Task { await reload() } }.controlSize(.small).disabled(isLoading || sweepingIndex != nil).fixedSize()
             }
             if let errorMessage { ShieldedWalletProblemText(message: errorMessage) }
-            if let sweptNotice { Label(sweptNotice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
+            if let sweptNotice { Label(sweptNotice, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(sweptNotice.contains("reverted") ? .red : (sweptNotice.contains("awaiting") || sweptNotice.contains("screening") ? .orange : .green)).fixedSize(horizontal: false, vertical: true) }
             if wallet.ephemeralVaults.isEmpty {
                 Text("One-time addresses derived for Private AI funding appear here so any leftover funds can always be re-shielded back to your private 0zk pool.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
@@ -206,7 +217,17 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
     private func reload() async { isLoading = true; errorMessage = nil; defer { isLoading = false }; do { _ = try await wallet.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
     private func sweep(_ index: UInt32) {
         errorMessage = nil; sweptNotice = nil; sweepingIndex = index
-        Task { defer { sweepingIndex = nil }; do { let r = try await wallet.sweepEphemeralVault(addressIndex: index); sweptNotice = "Shielded \(ShieldedDecimalParser.formattedDisplay(r.sweptAmountDecimal)) \(r.sweptTokenSymbol) from Vault #\(index.formatted()) directly into \(r.isPrivacyPoolsV2 ? "Privacy Pools v2" : "your shielded 0zk pool")." } catch { if let msg = ShieldedWallet.message(for: error) { errorMessage = msg } } }
+        Task {
+            defer { sweepingIndex = nil }
+            do {
+                let r = try await wallet.sweepEphemeralVault(addressIndex: index)
+                let proto = r.isPrivacyPoolsV2 ? "Privacy Pools v2" : "your shielded 0zk pool"
+                let amt = ShieldedDecimalParser.formattedDisplay(r.sweptAmountDecimal)
+                if r.isReverted { errorMessage = "Sweep tx \(ShieldedWalletAddress.short(r.txHash)) reverted on-chain — funds remain recoverable in Vault #\(index.formatted())." }
+                else if r.isPendingInFlight { sweptNotice = r.settlementStatus == "asp_screening_pending" ? "Submitted \(amt) \(r.sweptTokenSymbol) into \(proto) — awaiting ASP screening approval." : "Submitted \(amt) \(r.sweptTokenSymbol) sweep tx (\(ShieldedWalletAddress.short(r.txHash))) — awaiting on-chain confirmation." }
+                else { sweptNotice = "Shielded \(amt) \(r.sweptTokenSymbol) from Vault #\(index.formatted()) directly into \(proto)." }
+            } catch { if let msg = ShieldedWallet.message(for: error) { errorMessage = msg } }
+        }
     }
 }
 
@@ -222,7 +243,10 @@ private struct EphemeralVaultRow: View {
         else { Text(vault.isSwept ? (isBasePPv2 ? "Shielded (PPv2)" : "Swept to 0zk") : (vault.isActivated ? "Activated" : "Funded")).font(.caption).foregroundStyle(.secondary).fixedSize() }
     }
     private var liveBalancesText: String {
-        "Live: \(ShieldedDecimalParser.formattedDisplay(vault.liveUsdcDecimal)) USDC · \(ShieldedDecimalParser.formattedDisplay(vault.liveEthDecimal)) ETH"
+        if vault.balanceReadFailed == true { return "Balance read failed over RPC — refresh" }
+        let weth = vault.liveWethDecimal.map { " · \(ShieldedDecimalParser.formattedDisplay($0)) WETH" } ?? ""
+        let net = vault.polledChainId.map { $0 == 8453 ? " (Base)" : ($0 == 1 ? " (Ethereum)" : "") } ?? ""
+        return "Live: \(ShieldedDecimalParser.formattedDisplay(vault.liveUsdcDecimal)) USDC · \(ShieldedDecimalParser.formattedDisplay(vault.liveEthDecimal)) ETH\(weth)\(net)"
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -287,6 +311,8 @@ private struct EphemeralVaultRow: View {
             }
         } else if canSweep {
             Button(isBasePPv2 ? "Shield into PPv2" : "Sweep to 0zk", action: onSweep).controlSize(.small).buttonStyle(.cloakPush).fixedSize()
+        } else if let blocked = vault.sweepBlockedReason, !vault.isSwept {
+            Text(blocked).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

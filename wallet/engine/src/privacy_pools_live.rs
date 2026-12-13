@@ -1587,15 +1587,7 @@ impl PrivacyPoolsLiveSession {
                 }
             }
             if !row.output_commitments.is_empty() {
-                self.state.notes.retain(|n| {
-                    !(row.output_commitments.contains(&n.commitment) && n.status == PrivacyPoolsNoteStatus::InFlight)
-                });
-                for c in &row.output_commitments {
-                    if !self.state.notes.iter().any(|n| &n.commitment == c) {
-                        self.state.note_secrets.remove(c);
-                        self.state.note_label_hashes.remove(c);
-                    }
-                }
+                self.cleanup_reverted_in_flight_outputs(&row.output_commitments);
             }
             if let Some(entry) = self.state.recovery_rows.get_mut(row_key) {
                 entry.status = "reverted_on_chain".to_owned();
@@ -1628,6 +1620,16 @@ impl PrivacyPoolsLiveSession {
             entry.pending_output_note = None;
         }
         Ok(())
+    }
+
+    fn cleanup_reverted_in_flight_outputs(&mut self, output_commitments: &[String]) {
+        self.state.notes.retain(|n| !(output_commitments.contains(&n.commitment) && n.status == PrivacyPoolsNoteStatus::InFlight));
+        for c in output_commitments {
+            if !self.state.notes.iter().any(|n| &n.commitment == c) {
+                self.state.note_secrets.remove(c);
+                self.state.note_label_hashes.remove(c);
+            }
+        }
     }
 
     async fn reconcile_deposit_row(&mut self, row_key: &str, row: &PrivacyPoolsRecoveryRow) -> Result<(), Failure> {
@@ -1673,15 +1675,7 @@ impl PrivacyPoolsLiveSession {
                 }
             } else {
                 // Confirmed on-chain revert (status 0x0): safe to clean up InFlight note and its secret.
-                self.state.notes.retain(|n| {
-                    !(row.output_commitments.contains(&n.commitment) && n.status == PrivacyPoolsNoteStatus::InFlight)
-                });
-                for c in &row.output_commitments {
-                    if !self.state.notes.iter().any(|n| &n.commitment == c) {
-                        self.state.note_secrets.remove(c);
-                        self.state.note_label_hashes.remove(c);
-                    }
-                }
+                self.cleanup_reverted_in_flight_outputs(&row.output_commitments);
                 if let Some(e) = self.state.recovery_rows.get_mut(row_key) {
                     e.status = "deposit_reverted".to_owned();
                     e.pending_output_note = None;

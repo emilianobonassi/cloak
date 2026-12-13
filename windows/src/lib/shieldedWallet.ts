@@ -196,16 +196,27 @@ export function isSweepDestinationAllowed0zk(destination: string, ownPrivateAddr
 export type PrivacyAuditCheckStatus = "passed" | "pending" | "attention";
 export interface PrivacyAuditCheckItem { id: string; label: string; passed: boolean; status: PrivacyAuditCheckStatus; detail: string; }
 const auditRow = (id: string, label: string, passed: boolean, detail: string, status: PrivacyAuditCheckStatus = passed ? "passed" : "attention"): PrivacyAuditCheckItem => ({ id, label, passed, status, detail });
-export const evaluatePrivacyAuditChecks = (r: PrivacyAuditReportDto): PrivacyAuditCheckItem[] => {
+export const evaluatePrivacyAuditChecks = (r: PrivacyAuditReportDto, onlineAllowed = true): PrivacyAuditCheckItem[] => {
   const stateOk = r.stateFileEncryptedV2 && r.opaqueStateFilename && (r.statePermissionsOctal === "0600" || r.statePermissionsOctal === "0400");
   const uncached = r.artifactsTotalPinned > 0 && r.artifactsVerifiedCount === 0 && r.tamperedArtifactPaths.length === 0;
   const artOk = r.artifactsTotalPinned > 0 && r.artifactsVerifiedCount === r.artifactsTotalPinned && r.tamperedArtifactPaths.length === 0;
+  const posture = r.poiPosture.trim().toLowerCase();
+  const poiDisabled = !r.tlsResumptionDisabled || !posture || posture === "disabled" || posture === "none";
+  const poiPending = !poiDisabled && (r.poiSynced === false || posture === "local-testchain");
+  const poiStatus: PrivacyAuditCheckStatus = poiDisabled ? "attention" : poiPending ? "pending" : "passed";
+  const poiDetail = poiPending
+    ? (posture === "local-testchain" ? "PoI: local-testchain (no external POI) · TLS resumption disabled: yes" : `PoI: ${r.poiPosture} (not synced yet — sync wallet) · TLS resumption disabled: yes`)
+    : `PoI: ${r.poiPosture || "missing"} · TLS resumption disabled: ${r.tlsResumptionDisabled ? "yes" : "no"}`;
+  const oracleStatus: PrivacyAuditCheckStatus = r.chainlinkLive ? "passed" : !onlineAllowed ? "pending" : "attention";
+  const oracleDetail = r.chainlinkLive
+    ? `Live${r.ethUsdPrice ? ` · ETH $${r.ethUsdPrice}` : ""}${r.usdcUsdPrice ? ` · USDC $${r.usdcUsdPrice}` : ""}${r.oracleAgeSeconds !== null ? ` · ${formatCountdown(r.oracleAgeSeconds)} old` : ""}`
+    : (!onlineAllowed ? "Offline — check when online" : "Oracle unavailable or stale");
   return [
     auditRow("state-encryption", "Encrypted local state & opaque filename", stateOk, `v2 encryption: ${r.stateFileEncryptedV2 ? "yes" : "no"} · permissions: ${r.statePermissionsOctal} · opaque filename: ${r.opaqueStateFilename ? "yes" : "no"}`),
     auditRow("pinned-artifacts", "Pinned ZK prover artifacts", artOk, uncached ? `0/${r.artifactsTotalPinned} cached · pre-warm in Overview before proving` : `${r.artifactsVerifiedCount}/${r.artifactsTotalPinned} verified · ${r.tamperedArtifactPaths.length} tampered`, artOk ? "passed" : uncached ? "pending" : "attention"),
-    auditRow("rpc-quorum", "Multi-provider RPC quorum", r.rpcQuorumAgreed && r.rpcQuorumCount > 0, `${formatCount(r.rpcQuorumCount, "provider", "providers")} · ${r.rpcQuorumAgreed ? "consensus agreed" : "consensus mismatch"}`),
-    auditRow("chainlink-oracle", "Chainlink reference oracle", r.chainlinkLive, r.chainlinkLive ? `Live${r.ethUsdPrice ? ` · ETH $${r.ethUsdPrice}` : ""}${r.usdcUsdPrice ? ` · USDC $${r.usdcUsdPrice}` : ""}${r.oracleAgeSeconds !== null ? ` · ${formatCountdown(r.oracleAgeSeconds)} old` : ""}` : "Oracle unavailable or stale"),
-    auditRow("poi-tls", "PoI posture & TLS session isolation", r.tlsResumptionDisabled && r.poiPosture.trim().length > 0, `PoI: ${r.poiPosture} · TLS resumption disabled: ${r.tlsResumptionDisabled ? "yes" : "no"}`),
+    auditRow("rpc-quorum", "Multi-provider RPC quorum", r.rpcQuorumAgreed && r.rpcQuorumCount > 0, `${formatCount(r.rpcQuorumCount, "provider", "providers")} · ${r.rpcQuorumAgreed ? "consensus agreed" : "consensus mismatch"}`, r.rpcQuorumAgreed && r.rpcQuorumCount > 0 ? "passed" : !onlineAllowed ? "pending" : "attention"),
+    auditRow("chainlink-oracle", "Chainlink reference oracle", r.chainlinkLive, oracleDetail, oracleStatus),
+    auditRow("poi-tls", "PoI posture & TLS session isolation", poiStatus === "passed", poiDetail, poiStatus),
     auditRow("ephemeral-isolation", "Ephemeral vault & main EOA separation", r.ephemeralReuseCount === 0 && r.mainEoaCollisionCount === 0, `${formatCount(r.ephemeralVaultCount, "vault", "vaults")} · ${r.ephemeralReuseCount} reused · ${r.mainEoaCollisionCount} EOA collisions · ${formatCount(r.consumedQuoteCount, "single-use quote", "single-use quotes")}`),
   ];
 };
