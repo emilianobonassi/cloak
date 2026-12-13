@@ -229,7 +229,7 @@ pub struct AuthContext {
 pub enum TrustBadge { PublisherSigned, RegentsCurated, OpenFaceWitnessAttested, UnknownExternalInspectOnly }
 
 pub fn derive_trust_badge(ctx: &AuthContext) -> TrustBadge {
-    if ctx.revoked_or_blocked { return TrustBadge::UnknownExternalInspectOnly; }
+    if ctx.revoked_or_blocked || !ctx.metadata_fresh { return TrustBadge::UnknownExternalInspectOnly; }
     if ctx.verified_publisher_key_id.is_some() && ctx.verified_regents_tuf_targets { return TrustBadge::PublisherSigned; }
     if ctx.verified_regents_tuf_targets { return TrustBadge::RegentsCurated; }
     TrustBadge::UnknownExternalInspectOnly

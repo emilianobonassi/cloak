@@ -213,6 +213,8 @@ pub struct ShareRuntimeManager {
     handles: Mutex<BTreeMap<String, ManagedHandle>>,
     /// The long-lived coordinator owning each data directory this process has touched.
     coordinators: Mutex<BTreeMap<PathBuf, ModelDistributionCoordinator>>,
+    /// Authoritative policy synced by the host; prevents stale transfer-start RPCs from regressing it.
+    synced_policy: Mutex<Option<(SecurityProfile, bool)>>,
 }
 
 static GLOBAL_SHARE_RUNTIME: OnceLock<Arc<ShareRuntimeManager>> = OnceLock::new();
@@ -263,13 +265,15 @@ fn default_idle_arbiter(upload_cap_bps: Option<u64>) -> cloak_core::ComputeArbit
     })
 }
 
-/// Record each share's exit confirmation alongside its last uploaded byte count.
+/// Record each stopped share and download job exit confirmation in the coordinator journal.
 fn settle_stopped(coord: &mut ModelDistributionCoordinator, report: &StopReport, reason: &str) -> Result<Vec<String>, CoordinatorError> {
     let mut ended = Vec::new();
     for (id, uploaded, confirmed) in &report.targets {
         let outcome = if *confirmed { Ok(reason) } else { Err(UNCONFIRMED_STOP) };
         if coord.journal.shares.contains_key(id) && coord.record_share_stop(id, *uploaded, outcome)? {
             ended.push(id.clone());
+        } else if coord.journal.jobs.contains_key(id) {
+            let _ = coord.record_job_stop(id, *confirmed, if *confirmed { reason } else { UNCONFIRMED_STOP })?;
         }
     }
     Ok(ended)
@@ -409,6 +413,21 @@ impl ShareRuntimeManager {
         }
     }
 
+    fn enforce_policy_for_start(
+        &self,
+        caller_profile: SecurityProfile,
+        caller_offline: bool,
+        source: ModelTransferSource,
+        label: &str,
+    ) -> Result<(SecurityProfile, bool), String> {
+        check_model_transfer_allowed(caller_profile, caller_offline, source, label)?;
+        if let Some((synced_profile, synced_offline)) = *self.synced_policy.lock().unwrap_or_else(|e| e.into_inner()) {
+            check_model_transfer_allowed(synced_profile, synced_offline, source, label)?;
+            return Ok((synced_profile, synced_offline));
+        }
+        Ok((caller_profile, caller_offline))
+    }
+
     /// Starts a verified HTTPS (default) or opt-in confined P2P (`disable-upload`) download for an OpenFace repo.
     #[allow(clippy::too_many_arguments)]
     pub async fn start_openface_download(
@@ -422,7 +441,8 @@ impl ShareRuntimeManager {
         explicit_p2p_consent: bool,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
         let source = if use_p2p { ModelTransferSource::P2pDownload } else { ModelTransferSource::HttpsProvisioning };
-        check_model_transfer_allowed(profile, offline_session_enforced, source, "OpenFace model download")
+        let (eff_profile, eff_offline) = self
+            .enforce_policy_for_start(profile, offline_session_enforced, source, "OpenFace model download")
             .map_err(OpenFaceError::PolicyDenied)?;
         if use_p2p && !explicit_p2p_consent {
             return Err(OpenFaceError::PolicyDenied("Explicit user consent is required before joining a public P2P swarm.".into()));
@@ -453,17 +473,20 @@ impl ShareRuntimeManager {
             self.handles.lock().unwrap_or_else(|e| e.into_inner()).insert(status.id.clone(), handle);
             Self::insert_status(&mut map, status.clone());
         }
-        let lookup = fetch_openface_verified_package(&selection, profile, offline_session_enforced);
+        let lookup = fetch_openface_verified_package(&selection, eff_profile, eff_offline);
         let prepared = unless_stopped(&mut signals.stop, lookup).await
             .unwrap_or(Err(OpenFaceError::Stopped))
             .and_then(|(pkg, record)| {
                 let job = self.with_coordinator(&data_dir, |coord| {
                     if *signals.stop.borrow() { return Err(CoordinatorError::PolicyRevoked(STOPPED_REASON.into())); }
-                    coord.sync_policy(profile, offline_session_enforced)?;
+                    let (ap, ao) = self
+                        .enforce_policy_for_start(profile, offline_session_enforced, source, "OpenFace model download")
+                        .map_err(CoordinatorError::PolicyRevoked)?;
+                    coord.sync_policy(ap, ao)?;
                     let plan = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, posture.p2p_allowed())?;
                     let avail_bytes = available_volume_bytes(&data_dir).unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
                     let idem = format!("openface-{}-{}-{}", pkg.audited.infohash_v1, if use_p2p { "p2p" } else { "https" }, id.simple());
-                    coord.start_install_job_with_id(id, &idem, &plan, source, avail_bytes, explicit_p2p_consent, 4 * 3600)
+                    coord.start_install_job_with_id(id, &idem, &plan, source, avail_bytes, posture.p2p_allowed(), 4 * 3600)
                 }).map_err(|e| OpenFaceError::Transfer(e.to_string()))?;
                 Ok((pkg, record, job))
             });
@@ -527,7 +550,7 @@ impl ShareRuntimeManager {
                     s.live_peers = 0;
                 }),
                 Err(err) => {
-                    let _ = mgr.with_coordinator(&data_dir, |c| c.cancel_job(&job_id));
+                    let _ = mgr.with_coordinator(&data_dir, |c| c.record_job_stop(&job_id, confirmed, &err));
                     if owned {
                         mgr.update_status(&job_id, |s| {
                             s.phase = "failed".into();
@@ -546,7 +569,7 @@ impl ShareRuntimeManager {
     /// Downloads every file over verified HTTPS into the job's staging directory. A stop drops the
     /// download at once, which aborts its in-flight requests.
     async fn run_https_download_task(
-        &self,
+        self: &Arc<Self>,
         data_dir: &Path,
         job_id: &str,
         staging_dir: &Path,
@@ -560,7 +583,7 @@ impl ShareRuntimeManager {
         let staging_leaf = staging_dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| "invalid staging leaf".to_string())?;
         let reuse = local_weight_search_roots(&data_dir.join("models"));
         let job_id_owned = job_id.to_string();
-        let mgr_ref = global_share_runtime();
+        let mgr_ref = self.clone();
         let download = download_files_verified_with_cancel(
             staging_parent,
             staging_leaf,
@@ -651,7 +674,7 @@ impl ShareRuntimeManager {
         offline_session_enforced: bool,
         explicit_seed_consent: bool,
     ) -> Result<LiveTransferStatus, String> {
-        check_model_transfer_allowed(profile, offline_session_enforced, ModelTransferSource::P2pSeeding, "OpenFace/ModelTorrent swarm seeding")?;
+        let _ = self.enforce_policy_for_start(profile, offline_session_enforced, ModelTransferSource::P2pSeeding, "OpenFace/ModelTorrent swarm seeding")?;
         if !explicit_seed_consent {
             return Err("Explicit user consent is required before seeding model weights.".into());
         }
@@ -733,7 +756,10 @@ impl ShareRuntimeManager {
         let cap = upload_cap_bps.unwrap_or(DEFAULT_MODEL_SEEDING_UPLOAD_BPS).clamp(64 * 1024, 256 * 1024 * 1024);
         let arbiter = default_idle_arbiter(Some(cap));
         self.with_coordinator(data_dir, |coord| {
-            coord.sync_policy(profile, offline_session_enforced)?;
+            let (ap, ao) = self
+                .enforce_policy_for_start(profile, offline_session_enforced, ModelTransferSource::P2pSeeding, "OpenFace/ModelTorrent swarm seeding")
+                .map_err(CoordinatorError::PolicyRevoked)?;
+            coord.sync_policy(ap, ao)?;
             let inst = coord.journal.installs.get(install_id).cloned()
                 .ok_or_else(|| CoordinatorError::NotFound(format!("committed install '{install_id}'")))?;
             let permission = coord.load_share_permission(&inst)?;
@@ -765,14 +791,17 @@ impl ShareRuntimeManager {
         let torrent_bytes = fs::read(&inst.metainfo_path).map_err(|e| (format!("missing metainfo: {e}"), None))?;
         let parsed = crate::bencode::parse_v1_torrent_bytes(&torrent_bytes).map_err(|e| (e.to_string(), None))?;
         let share_id = &share.share_id;
-        let mut handle = launch_confined_worker(WorkerLaunchConfig {
+        let launch = launch_confined_worker(WorkerLaunchConfig {
             worker_bin,
             job_id: share_id.clone(),
             writable_staging_dir: None,
             readonly_seed_dir: Some(inst.payload_dir.clone()),
-        })
-        .await
-        .map_err(|e| (e.to_string(), None))?;
+        });
+        let mut handle = match unless_stopped(stop, launch).await {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => return Err((e.to_string(), None)),
+            None => return Err(("Sharing cancelled.".into(), None)),
+        };
 
         let trackers = if !parsed.announce_urls.is_empty() {
             parsed.announce_urls.clone()
@@ -924,12 +953,22 @@ impl ShareRuntimeManager {
             let avail = available_volume_bytes(data_dir).unwrap_or(plan.required_reservation_bytes.saturating_add(1 << 30));
             coord.start_install_job(&format!("local-pack-{}", Uuid::new_v4().simple()), &plan, ModelTransferSource::LocalImport, avail, false, 3600)
         }).map_err(|e| e.to_string())?;
-        for (rel, src_path, _) in &collected {
-            let dst = job.staging_dir.join(rel);
-            if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())?; }
-            fs::copy(src_path, &dst).map_err(|e| e.to_string())?;
+        let commit_res = (|| -> Result<CommittedInstallRecord, String> {
+            for (rel, src_path, _) in &collected {
+                let dst = job.staging_dir.join(rel);
+                if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+                fs::copy(src_path, &dst).map_err(|e| e.to_string())?;
+            }
+            self.commit_verified_package(data_dir, &job.job_id, &pkg)
+        })();
+        if commit_res.is_err() {
+            let _ = self.with_coordinator(data_dir, |c| {
+                let _ = c.cancel_job(&job.job_id);
+                let _ = c.discard_staging(&job.job_id);
+                Ok(())
+            });
         }
-        self.commit_verified_package(data_dir, &job.job_id, &pkg)
+        commit_res
     }
 
     /// Stops one live transfer (`target_id`) or all of them, bounded by `STOP_CONFIRM_BOUND` (`NET-02`, `SM-04`),
@@ -987,6 +1026,7 @@ impl ShareRuntimeManager {
     /// Enforces `SecurityProfile` + `offlineSessionEnforced` changes immediately (`NET-02`, `SM-03`):
     /// live transfers the new policy forbids stop first, then the coordinator records the change.
     pub async fn sync_policy(&self, data_dir: &Path, profile: SecurityProfile, offline_session_enforced: bool) -> Result<PolicySyncOutcome, String> {
+        *self.synced_policy.lock().unwrap_or_else(|e| e.into_inner()) = Some((profile, offline_session_enforced));
         let disallow_https = offline_session_enforced || matches!(profile, SecurityProfile::AnonCloud);
         let disallow_p2p = offline_session_enforced || !matches!(profile, SecurityProfile::PrivateCloud);
         let to_revoke: Vec<String> = self.statuses.lock().map(|m| {
