@@ -90,7 +90,7 @@ struct DetailsView: View {
                     Label("\(stalePacks.count) runtime packs have newer verified pins.", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                         .font(.callout.weight(.medium)).foregroundStyle(.orange)
                     Spacer(minLength: 8)
-                    Button("Update All (\(sizeText))") { for pack in stalePacks { supervisor.runtimePacks.startDownload(pack.id) } }
+                    Button("Update All (\(sizeText))") { supervisor.runtimePacks.startDownloads(stalePacks.map(\.id)) }
                         .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
                 }
             }
@@ -110,7 +110,11 @@ struct DetailsView: View {
                         }
                         Spacer(minLength: 8); runtimePackAction(pack: pack, state: packState)
                     }
-                    RuntimePackStateDetail(state: packState, staleNote: "Installed files match an earlier Cloak release. Update to match this version’s verified pin.")
+                    RuntimePackStateDetail(
+                        state: packState,
+                        staleNote: "Installed files match an earlier Cloak release. Update to match this version’s verified pin.",
+                        bytesPerSecond: supervisor.runtimePacks.bytesPerSecond(for: pack.id),
+                        secondsLeft: supervisor.runtimePacks.secondsLeft(for: pack.id))
                 }.padding(.vertical, 2)
             }
         } header: { Text("Runtimes") } footer: {
@@ -138,7 +142,7 @@ struct DetailsView: View {
             let offline = AppSettings.standard.securityProfile == .localOnly
             Button("\(state == .notInstalled ? "Download" : "Retry") \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline)
                 .tip(offline ? "Switch Connections out of Local only to download runtime packs." : "Download verified runtime pack from GitHub.")
-        case .downloading, .extracting:
+        case .queued, .downloading, .extracting:
             Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
         }
     }

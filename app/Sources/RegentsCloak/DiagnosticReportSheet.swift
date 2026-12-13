@@ -105,7 +105,7 @@ struct DiagnosticReportSheet: View {
             let packLabel: (RuntimePackManager.PackState) -> String = { st in
                 switch st {
                 case .bundled: "bundled"; case .installed: "installed"; case .stalePin: "stale_pin"; case .notInstalled: "not_installed"
-                case .downloading: "downloading"; case .extracting: "extracting"; case .failed: "failed"
+                case .queued: "queued"; case .downloading: "downloading"; case .extracting: "extracting"; case .failed: "failed"
                 }
             }
             let vmPack = packLabel(supervisor.runtimePacks.state(for: .linuxVM))

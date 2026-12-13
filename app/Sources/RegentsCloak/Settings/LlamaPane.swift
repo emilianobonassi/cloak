@@ -522,7 +522,11 @@ struct LlamaPane: View {
                         }
                     }
                 }
-                RuntimePackStateDetail(state: state, subject: "vMLX")
+                RuntimePackStateDetail(
+                    state: state,
+                    subject: "vMLX",
+                    bytesPerSecond: Launch.supervisor.runtimePacks.bytesPerSecond(for: .vmlx),
+                    secondsLeft: Launch.supervisor.runtimePacks.secondsLeft(for: .vmlx))
             }.padding(.vertical, 2)
         } header: { Text("Apple Silicon MLX Engine") }
     }

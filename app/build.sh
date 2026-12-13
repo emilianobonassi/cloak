@@ -67,14 +67,61 @@ if [ -n "$dev" ]; then export CLOAK_WORKSPACE_AGENT=1; else unset CLOAK_WORKSPAC
 sign() {
 	codesign -s "$identity" -f -o runtime --timestamp "$@"
 }
+signed_runtime_cache="${CLOAK_SIGNED_RUNTIME_CACHE:-$HOME/Library/Caches/sh.regents.cloak.build/signed-runtime-cache}"
+# Reuses an already Developer-ID-signed, timestamped runtime binary whenever the
+# unsigned input bytes, signing identity, entitlements, and identifier match.
+# Prevents unchanged runtime packs from changing SHA-256 pins on every release.
+sign_cached() {
+	_ent=""
+	_ident=""
+	while [ "$#" -gt 1 ]; do
+		case "$1" in
+		--entitlements) _ent="$2"; shift 2 ;;
+		--identifier) _ident="$2"; shift 2 ;;
+		*) break ;;
+		esac
+	done
+	_target="$1"
+	_in_sha=$(shasum -a 256 "$_target" | awk '{print $1}')
+	_ent_sha="none"
+	if [ -n "$_ent" ] && [ -f "$_ent" ]; then
+		_ent_sha=$(shasum -a 256 "$_ent" | awk '{print $1}')
+	fi
+	_key=$(printf '%s|%s|%s|%s\n' "$_in_sha" "$identity" "$_ent_sha" "${_ident:-default}" | shasum -a 256 | awk '{print $1}')
+	mkdir -p "$signed_runtime_cache"
+	_cached="$signed_runtime_cache/$_key.bin"
+	if [ "${CLOAK_NO_SIGNED_RUNTIME_CACHE:-0}" != "1" ] && [ -f "$_cached" ]; then
+		_details=$(codesign -dvv "$_cached" 2>&1 || true)
+		if codesign --verify --strict "$_cached" >/dev/null 2>&1 &&
+			printf '%s\n' "$_details" | grep -q '^CodeDirectory .*flags=0x[0-9a-f]*([^)]*runtime' &&
+			printf '%s\n' "$_details" | grep -q '^Timestamp='; then
+			cp -p "$_cached" "$_target"
+			return 0
+		fi
+		rm -f "$_cached"
+	fi
+	if [ -n "$_ent" ] && [ -n "$_ident" ]; then
+		sign --identifier "$_ident" --entitlements "$_ent" "$_target"
+	elif [ -n "$_ent" ]; then
+		sign --entitlements "$_ent" "$_target"
+	elif [ -n "$_ident" ]; then
+		sign --identifier "$_ident" "$_target"
+	else
+		sign "$_target"
+	fi
+	codesign --verify --strict "$_target" >/dev/null 2>&1
+	_tmp="$signed_runtime_cache/$_key.tmp.$$"
+	cp -p "$_target" "$_tmp"
+	mv -f "$_tmp" "$_cached"
+}
 
 worker=llama-worker/.xcode/Build/Products/Release/cloak-rewriter-llama
 vmlx_worker=vmlx-worker/.build/release/cloak-worker-vmlx
 sign_vmlx() {
 	if [ -n "$dev" ]; then
-		sign --identifier sh.regents.cloak.dev.worker-vmlx --entitlements vmlx-worker/cloak-vmlx-dev.entitlements "$1"
+		sign_cached --identifier sh.regents.cloak.dev.worker-vmlx --entitlements vmlx-worker/cloak-vmlx-dev.entitlements "$1"
 	else
-		sign --entitlements vmlx-worker/cloak-vmlx.entitlements "$1"
+		sign_cached --entitlements vmlx-worker/cloak-vmlx.entitlements "$1"
 	fi
 }
 vmlx_bundle=vmlx-worker/.build/release/mlx-swift_Cmlx.bundle
@@ -324,14 +371,14 @@ if [ "$pack_mode" = "slim" ]; then
 			mkdir -p "$packs_stage/anon_funds_ppv2/worker"
 			cp -L "$ppv2_node" "$packs_stage/anon_funds_ppv2/node"
 			chmod 755 "$packs_stage/anon_funds_ppv2/node"
-			sign --entitlements app/CloakNode.entitlements "$packs_stage/anon_funds_ppv2/node"
+			sign_cached --entitlements app/CloakNode.entitlements "$packs_stage/anon_funds_ppv2/node"
 			cp wallet/privacy-pools-worker/package.json "$packs_stage/anon_funds_ppv2/worker/"
 			cp -R wallet/privacy-pools-worker/src "$packs_stage/anon_funds_ppv2/worker/src"
 			cp -R wallet/privacy-pools-worker/node_modules "$packs_stage/anon_funds_ppv2/worker/node_modules"
 			find "$packs_stage/anon_funds_ppv2/worker/node_modules" -type l -delete
 			find "$packs_stage/anon_funds_ppv2/worker/node_modules" -type d \( -name 'darwin-x64' -o -name 'win32-*' -o -name 'linux-*' \) -prune -exec rm -rf {} +
 			find "$packs_stage/anon_funds_ppv2/worker/node_modules" -type f -name '*.node' | while IFS= read -r addon; do
-				if file "$addon" | grep -q 'arm64'; then sign "$addon"; else rm -f "$addon"; fi
+				if file "$addon" | grep -q 'arm64'; then sign_cached "$addon"; else rm -f "$addon"; fi
 			done
 			ppv2_tmp="$packs_out/anon_funds_ppv2.tar.gz"
 			COPYFILE_DISABLE=1 tar -czf "$ppv2_tmp" -C "$packs_stage" anon_funds_ppv2
@@ -346,7 +393,7 @@ if [ "$pack_mode" = "slim" ]; then
 	if [ -f "$zcash_bin" ]; then
 		mkdir -p "$packs_stage/anon_funds_zcash"
 		install -m 0755 "$zcash_bin" "$packs_stage/anon_funds_zcash/cloak-zcash-wallet"
-		sign "$packs_stage/anon_funds_zcash/cloak-zcash-wallet"
+		sign_cached "$packs_stage/anon_funds_zcash/cloak-zcash-wallet"
 		if [ -n "${CLOAK_ZCASH_SAPLING_DIR:-}" ] && [ -f "$CLOAK_ZCASH_SAPLING_DIR/sapling-spend.params" ] && [ -f "$CLOAK_ZCASH_SAPLING_DIR/sapling-output.params" ]; then
 			mkdir -p "$packs_stage/anon_funds_zcash/params"
 			install -m 0644 "$CLOAK_ZCASH_SAPLING_DIR/sapling-spend.params" "$CLOAK_ZCASH_SAPLING_DIR/sapling-output.params" "$packs_stage/anon_funds_zcash/params/"
@@ -365,14 +412,14 @@ if [ "$pack_mode" = "slim" ]; then
 			mkdir -p "$packs_stage/orbio_incognito/worker"
 			cp -L "$ppv2_node" "$packs_stage/orbio_incognito/node"
 			chmod 755 "$packs_stage/orbio_incognito/node"
-			sign --entitlements app/CloakNode.entitlements "$packs_stage/orbio_incognito/node"
+			sign_cached --entitlements app/CloakNode.entitlements "$packs_stage/orbio_incognito/node"
 			cp workers/orbio-incognito/package.json "$packs_stage/orbio_incognito/worker/"
 			cp -R workers/orbio-incognito/src "$packs_stage/orbio_incognito/worker/src"
 			cp -R workers/orbio-incognito/node_modules "$packs_stage/orbio_incognito/worker/node_modules"
 			find "$packs_stage/orbio_incognito/worker/node_modules" -type l -delete
 			find "$packs_stage/orbio_incognito/worker/node_modules" -type d \( -name 'darwin-x64' -o -name 'win32-*' -o -name 'linux-*' \) -prune -exec rm -rf {} +
 			find "$packs_stage/orbio_incognito/worker/node_modules" -type f -name '*.node' | while IFS= read -r addon; do
-				if file "$addon" | grep -q 'arm64'; then sign "$addon"; else rm -f "$addon"; fi
+				if file "$addon" | grep -q 'arm64'; then sign_cached "$addon"; else rm -f "$addon"; fi
 			done
 			orbio_tmp="$packs_out/orbio_incognito.tar.gz"
 			COPYFILE_DISABLE=1 tar -czf "$orbio_tmp" -C "$packs_stage" orbio_incognito

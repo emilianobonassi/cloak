@@ -224,4 +224,133 @@ struct RuntimePackTests {
         #expect(manager.state(for: .vmlx) == .installed(bytesOnDisk: Int64(workerBytes.count)))
         #expect(try Data(contentsOf: layout.url(workerPin)) == workerBytes)
     }
+    @Test("RuntimePackManager downloads verified archive across 4 parallel HTTP Range streams and rejects bad ranges")
+    @MainActor func parallelRangeDownloadAndResume() async throws {
+        let root = try Self.makeTempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let bundleDir = root.appending(path: "bundle"), supportDir = root.appending(path: "support")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        // Build a deterministic incompressible payload (> 32 KiB compressed) so 4 Range segments are exercised.
+        var payload = Data(capacity: 96 * 1024)
+        var state: UInt64 = 0x1234_5678_9abc_def0
+        for _ in 0..<(96 * 1024 / 8) {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            withUnsafeBytes(of: state.littleEndian) { payload.append(contentsOf: $0) }
+        }
+        let archiveData = try Self.makeTarGz(files: [("worker/cloak-worker-vmlx", payload)], root: root)
+        #expect(archiveData.count > 16 * 1024)
+        let workerPin = Manifest.Pin(part: .vmlxWorker, path: "worker/cloak-worker-vmlx", sha256: Self.sha256Hex(payload))
+        let pack = Manifest.RuntimePack(
+            id: .vmlx, title: "vMLX", summary: "Parallel Range test",
+            archiveURL: URL(string: "https://example.invalid/vmlx-parallel.tar.gz")!,
+            archiveSize: archiveData.count, archiveSHA256: Self.sha256Hex(archiveData), parts: [.vmlxWorker]
+        )
+        final class RangeRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var headCount = 0
+            var rangeHeaders: [String] = []
+        }
+        let rec = RangeRecorder()
+        StubURLProtocol.handler = { req in
+            let total = archiveData.count
+            if req.httpMethod == "HEAD" {
+                rec.lock.withLock { rec.headCount += 1 }
+                let resp = HTTPURLResponse(
+                    url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                    headerFields: ["Accept-Ranges": "bytes", "Content-Length": "\(total)"]
+                )!
+                return (resp, Data())
+            }
+            let range = req.value(forHTTPHeaderField: "Range") ?? ""
+            rec.lock.withLock { rec.rangeHeaders.append(range) }
+            guard range.hasPrefix("bytes=") else {
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(total)"])!, archiveData)
+            }
+            let parts = range.dropFirst(6).split(separator: "-", maxSplits: 1)
+            let start = Int(parts[0])!
+            let end = parts.count > 1 && !parts[1].isEmpty ? Int(parts[1])! : (total - 1)
+            let slice = archiveData.subdata(in: start..<(end + 1))
+            let resp = HTTPURLResponse(
+                url: req.url!, statusCode: 206, httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": "\(slice.count)",
+                    "Content-Range": "bytes \(start)-\(end)/\(total)",
+                ]
+            )!
+            return (resp, slice)
+        }
+        let cfg = URLSessionConfiguration.ephemeral; cfg.protocolClasses = [StubURLProtocol.self]
+        let layout = Layout(bundle: bundleDir, support: supportDir)
+        let manager = RuntimePackManager(manifest: Self.sampleManifest(pins: [workerPin], packs: [pack]), layout: layout, session: URLSession(configuration: cfg))
+        manager.parallelThresholdBytes = 4096
+        manager.parallelStreams = 4
+        try await manager.ensureInstalled(.vmlx)
+        #expect(rec.lock.withLock { rec.headCount } == 1)
+        #expect(rec.lock.withLock { rec.rangeHeaders.count } == 4)
+        #expect(manager.state(for: .vmlx) == .installed(bytesOnDisk: Int64(payload.count)))
+        #expect(try Data(contentsOf: layout.url(workerPin)) == payload)
+        #expect(!FileManager.default.fileExists(atPath: layout.runtimes.appending(path: ".vmlx.tar.gz.part.json").path))
+    }
+    @Test("RuntimePackManager single-pass tar parser handles spaces, numeric owners, symlinks, and path traversal")
+    func singlePassTarVerboseParser() {
+        let regular = RuntimePackManager.parseTarVerboseEntry("-rw-r--r--  0 501    20          2 Dec 13 12:30 sub dir/file name.txt")
+        #expect(regular?.typeChar == "-")
+        #expect(regular?.path == "sub dir/file name.txt")
+        let dir = RuntimePackManager.parseTarVerboseEntry("drwxr-xr-x  0 501    20          0 Dec 31  2025 anon_funds_ppv2/")
+        #expect(dir?.typeChar == "d")
+        #expect(dir?.path == "anon_funds_ppv2/")
+        let sym = RuntimePackManager.parseTarVerboseEntry("lrwxr-xr-x  0 501    20          0 Dec 13 12:30 link -> target")
+        #expect(sym?.typeChar == "l")
+        let hard = RuntimePackManager.parseTarVerboseEntry("hrw-r--r--  0 0      0           0 Dec 31  1969 hard.txt link to a.txt")
+        #expect(hard?.typeChar == "h")
+        #expect(RuntimePackManager.parseTarVerboseEntry("-rw-r--r-- malformed") == nil)
+        let rangeParsed = RuntimePackManager.parseContentRange("bytes 0-1023/4096")
+        #expect(rangeParsed?.0 == 0 && rangeParsed?.1 == 1023 && rangeParsed?.2 == 4096)
+        #expect(RuntimePackManager.parseContentRange("bytes 0-1023/*") == nil)
+    }
+    @Test("RuntimePackManager startDownloads queues packs sequentially and supports cancel/cancelAll")
+    @MainActor func queuedSequentialDownloadsAndCancel() async throws {
+        let root = try Self.makeTempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let bundleDir = root.appending(path: "bundle"), supportDir = root.appending(path: "support")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        let vmlxBytes = Data("vmlx-bin".utf8), vmBytes = Data("kernel-bin".utf8)
+        let vmlxArchive = try Self.makeTarGz(files: [("worker/cloak-worker-vmlx", vmlxBytes)], root: root)
+        let vmArchive = try Self.makeTarGz(files: [("guest/Image", vmBytes)], root: root)
+        let vmlxPin = Manifest.Pin(part: .vmlxWorker, path: "worker/cloak-worker-vmlx", sha256: Self.sha256Hex(vmlxBytes))
+        let vmPin = Manifest.Pin(part: .kernel, path: "guest/Image", sha256: Self.sha256Hex(vmBytes))
+        let p1 = Manifest.RuntimePack(id: .vmlx, title: "vMLX", summary: "p1", archiveURL: URL(string: "https://example.invalid/p1.tar.gz")!, archiveSize: vmlxArchive.count, archiveSHA256: Self.sha256Hex(vmlxArchive), parts: [.vmlxWorker])
+        let p2 = Manifest.RuntimePack(id: .linuxVM, title: "Linux VM", summary: "p2", archiveURL: URL(string: "https://example.invalid/p2.tar.gz")!, archiveSize: vmArchive.count, archiveSHA256: Self.sha256Hex(vmArchive), parts: [.kernel])
+        final class SeqBox: @unchecked Sendable {
+            let lock = NSLock()
+            var active = 0
+            var maxConcurrent = 0
+            var order: [String] = []
+        }
+        let seq = SeqBox()
+        StubURLProtocol.handler = { req in
+            let name = req.url!.lastPathComponent
+            seq.lock.withLock {
+                seq.active += 1
+                seq.maxConcurrent = max(seq.maxConcurrent, seq.active)
+                seq.order.append(name)
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+            seq.lock.withLock { seq.active -= 1 }
+            let data = name == "p1.tar.gz" ? vmlxArchive : vmArchive
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(data.count)"])!, data)
+        }
+        let cfg = URLSessionConfiguration.ephemeral; cfg.protocolClasses = [StubURLProtocol.self]
+        let layout = Layout(bundle: bundleDir, support: supportDir)
+        let manager = RuntimePackManager(manifest: Self.sampleManifest(pins: [vmlxPin, vmPin], packs: [p1, p2]), layout: layout, session: URLSession(configuration: cfg))
+        manager.startDownloads([.vmlx, .linuxVM])
+        #expect(manager.state(for: .linuxVM) == .queued)
+        for _ in 0..<100 where manager.state(for: .vmlx).isBusy || manager.state(for: .linuxVM).isBusy {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(manager.state(for: .vmlx).isReady && manager.state(for: .linuxVM).isReady)
+        #expect(seq.lock.withLock { seq.maxConcurrent } == 1)
+        #expect(seq.lock.withLock { seq.order } == ["p1.tar.gz", "p2.tar.gz"])
+    }
 }

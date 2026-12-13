@@ -53,8 +53,13 @@ struct LocalBusy: View {
         if !answering.partial.isEmpty { return "Writing reply…" }
         if let packState = activeVmlxState {
             switch packState {
+            case .queued: return "Queued engine download…"
             case .downloading(let done, let total):
-                return "Downloading the engine (\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)))…"
+                let rate = DownloadSection.rateSuffix(
+                    bytesPerSecond: runtimePacks.bytesPerSecond(for: .vmlx),
+                    secondsLeft: runtimePacks.secondsLeft(for: .vmlx)
+                )
+                return "Downloading the engine (\(ByteCountFormatter.string(fromByteCount: done, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))\(rate))…"
             case .extracting: return "Checking the engine…"
             default: break
             }

@@ -534,8 +534,13 @@ struct StartupProgressView: View {
     private func stepLabel(_ step: Supervisor.StartStep, cover: Bool) -> String {
         if step == .checking {
             switch supervisor.runtimePacks.state(for: .linuxVM) {
+            case .queued: return "Queued sandbox download…"
             case .downloading(let d, let t):
-                return "Downloading the sandbox (\(CloakByteFormat.string(d)) / \(CloakByteFormat.string(t)))…"
+                let rate = DownloadSection.rateSuffix(
+                    bytesPerSecond: supervisor.runtimePacks.bytesPerSecond(for: .linuxVM),
+                    secondsLeft: supervisor.runtimePacks.secondsLeft(for: .linuxVM)
+                )
+                return "Downloading the sandbox (\(CloakByteFormat.string(d)) / \(CloakByteFormat.string(t))\(rate))…"
             case .extracting: return "Checking the sandbox…"
             default: break
             }

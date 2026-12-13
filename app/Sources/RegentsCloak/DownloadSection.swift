@@ -14,6 +14,7 @@ struct RuntimePackInstallCard: View {
     let fallbackURL: URL; let summary: String; let offlineNotice: String
     let online: Bool; var busyNote: String? = nil; var routeLabel: String? = nil; var errorDetail: String? = nil
     var readyDetail: String? = nil; var activateLabel: String? = nil; var activating: Bool = false
+    var bytesPerSecond: Double? = nil; var secondsLeft: Double? = nil
     let onStart: () -> Void; let onCancel: () -> Void; var onActivate: (() -> Void)? = nil; var onDismiss: (() -> Void)? = nil
 
     var body: some View {
@@ -31,11 +32,19 @@ struct RuntimePackInstallCard: View {
             DownloadSourceLink(url: sourceURL)
             if let pack {
                 let sizeText = CloakByteFormat.string(pack.archiveSize)
-                if case .downloading(let done, let total) = state, total > 0 {
+                if case .queued = state {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Queued — waiting for current download…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("Cancel", action: onCancel).controlSize(.small).fixedSize()
+                    }
+                } else if case .downloading(let done, let total) = state, total > 0 {
                     let clamped = min(max(Int64(0), done), total), pct = Int((Double(clamped) / Double(total) * 100).rounded())
+                    let rate = DownloadSection.rateSuffix(bytesPerSecond: bytesPerSecond, secondsLeft: secondsLeft)
                     ProgressView(value: Double(clamped), total: Double(total)).controlSize(.small).accessibilityLabel("\(title) download")
                     HStack(spacing: 8) {
-                        Text("Downloading \(CloakByteFormat.string(clamped)) / \(CloakByteFormat.string(total)) (\(pct)%)\(suffix)…")
+                        Text("Downloading \(CloakByteFormat.string(clamped)) / \(CloakByteFormat.string(total)) (\(pct)%)\(rate)\(suffix)…")
                             .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
                         Button("Cancel Download", action: onCancel).controlSize(.small).fixedSize()
@@ -78,6 +87,7 @@ struct RuntimePackStatusPill: View {
         case .installed: StatusPill(verifiedLabel ? "Verified" : "Installed", .ready)
         case .stalePin: StatusPill("Update required", .attention)
         case .notInstalled: StatusPill("Not installed", .off)
+        case .queued: StatusPill("Queued", .working)
         case .downloading: StatusPill("Downloading", .working)
         case .extracting: StatusPill(verifiedLabel ? "Verifying SHA-256" : "Checking", .working)
         case .failed: StatusPill("Failed", .attention)
@@ -89,15 +99,19 @@ struct RuntimePackStatusPill: View {
 struct RuntimePackStateDetail: View {
     let state: RuntimePackManager.PackState
     var subject: String? = nil; var progressLabel = "Download"; var staleNote: String? = nil; var verifiedNote: String? = nil
+    var bytesPerSecond: Double? = nil; var secondsLeft: Double? = nil
     var body: some View {
         let suffix = subject.map { " \($0)" } ?? ""
         switch state {
+        case .queued:
+            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Queued — waiting for current download…").font(.caption).foregroundStyle(.secondary) }
         case .downloading(let done, let total):
             if total > 0 {
                 let pct = min(100, Int((Double(done) / Double(total)) * 100.0))
+                let rate = DownloadSection.rateSuffix(bytesPerSecond: bytesPerSecond, secondsLeft: secondsLeft)
                 HStack(spacing: 8) {
                     ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel(progressLabel)
-                    Text("\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)) (\(pct)%)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)) (\(pct)%)\(rate)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 }
             } else {
                 HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Connecting and downloading\(suffix)…").font(.caption).foregroundStyle(.secondary) }
@@ -210,15 +224,23 @@ struct DownloadSection: View {
         return "\(progress) · \(Self.speed(speed)) · \(timeLeft(seconds)) left"
     }
 
-    private static func speed(_ bytesPerSecond: Double) -> String {
+    static func speed(_ bytesPerSecond: Double) -> String {
         if bytesPerSecond < 100_000 { return "\(Self.text(Int(bytesPerSecond.rounded(.up))))/s" }
         let mb = bytesPerSecond / 1e6
         return "\(mb.formatted(.number.precision(.fractionLength(mb < 1 ? 1 : 0)))) MB/s"
     }
 
-    private static func timeLeft(_ seconds: Double) -> String {
+    static func timeLeft(_ seconds: Double) -> String {
         let rounded = seconds >= 60 ? (seconds / 60).rounded(.up) * 60 : max(seconds.rounded(.up), 1)
         return Duration.seconds(rounded).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+    }
+
+    static func rateSuffix(bytesPerSecond: Double?, secondsLeft: Double?) -> String {
+        guard let bytesPerSecond, bytesPerSecond > 0 else { return "" }
+        if let secondsLeft, secondsLeft.isFinite, secondsLeft > 0 {
+            return " · \(speed(bytesPerSecond)) · \(timeLeft(secondsLeft)) left"
+        }
+        return " · \(speed(bytesPerSecond))"
     }
 
     static func note(_ download: ModelDownload) -> String? {

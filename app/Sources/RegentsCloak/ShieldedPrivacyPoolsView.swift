@@ -364,6 +364,8 @@ struct ShieldedPrivacyPoolsTabView: View {
             online: wallet.online, readyDetail: readyDetail,
             activateLabel: workerReady ? nil : "Refresh",
             activating: !workerReady && (wallet.ppRefreshing || wallet.syncs > 0 || loadingPoolStats),
+            bytesPerSecond: manager.bytesPerSecond(for: .privacyPoolsV2),
+            secondsLeft: manager.secondsLeft(for: .privacyPoolsV2),
             onStart: { manager.startDownload(.privacyPoolsV2) },
             onCancel: { manager.cancel(.privacyPoolsV2) },
             onActivate: workerReady ? nil : { Task { await wallet.refreshPrivacyPoolsState() } },
@@ -507,6 +509,8 @@ private struct PrivacyPoolsOperationSheet: View {
                             summary: ppPack.summary, offlineNotice: "Local only blocks downloading the Privacy Pools v2 runtime pack.",
                             online: wallet.online, readyDetail: "Installed and verified. Activate runtime to quote.",
                             activateLabel: "Activate Runtime", activating: wallet.ppRefreshing,
+                            bytesPerSecond: runtimePacks.bytesPerSecond(for: .privacyPoolsV2),
+                            secondsLeft: runtimePacks.secondsLeft(for: .privacyPoolsV2),
                             onStart: { runtimePacks.startDownload(.privacyPoolsV2) },
                             onCancel: { runtimePacks.cancel(.privacyPoolsV2) },
                             onActivate: { Task { await wallet.refreshPrivacyPoolsState() } }

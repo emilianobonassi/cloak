@@ -381,7 +381,9 @@ struct MenuPanelView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini); Text(runtimePackStatusText(pack: pack, state: state)).font(.caption.weight(.medium)).lineLimit(2); Spacer(minLength: 4)
-                if case .downloading = state { Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.buttonStyle(.borderless).font(.caption2.weight(.medium)).foregroundStyle(.secondary) }
+                if state == .queued || ({ if case .downloading = state { return true }; return false }()) {
+                    Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.buttonStyle(.borderless).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                }
             }
             if case .downloading(let done, let total) = state, total > 0 { ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel("Download") }
             DownloadSourceLink(url: pack.archiveURL)
@@ -390,8 +392,18 @@ struct MenuPanelView: View {
 
     private func runtimePackStatusText(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState) -> String {
         switch state {
-        case .downloading(let done, let total): "Downloading \(pack.title) (\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)))…"
-        case .extracting: "Checking \(pack.title)…"; default: pack.title
+        case .queued:
+            return "Queued \(pack.title)…"
+        case .downloading(let done, let total):
+            let rate = DownloadSection.rateSuffix(
+                bytesPerSecond: supervisor.runtimePacks.bytesPerSecond(for: pack.id),
+                secondsLeft: supervisor.runtimePacks.secondsLeft(for: pack.id)
+            )
+            return "Downloading \(pack.title) (\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total))\(rate))…"
+        case .extracting:
+            return "Checking \(pack.title)…"
+        default:
+            return pack.title
         }
     }
 

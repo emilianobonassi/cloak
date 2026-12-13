@@ -52,6 +52,8 @@ private struct ZcashRuntimePackInstallView: View {
             summary: summary, offlineNotice: "Local only blocks downloading the Zcash runtime pack. Switch Connections to Anon only or All modes to download over Tor.",
             online: wallet.online, busyNote: busyNote, routeLabel: routeLabel, errorDetail: wallet.lastError,
             readyDetail: "Zcash runtime pack (anon_funds_zcash) verified against this build’s SHA-256 pin and ready for \(purpose).",
+            bytesPerSecond: Launch.supervisor.runtimePacks.bytesPerSecond(for: .zcash),
+            secondsLeft: Launch.supervisor.runtimePacks.secondsLeft(for: .zcash),
             onStart: { Task { await wallet.installRuntimePack() } },
             onCancel: { Launch.supervisor.runtimePacks.cancel(.zcash) },
             onDismiss: onDismiss

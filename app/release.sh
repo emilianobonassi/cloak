@@ -65,13 +65,17 @@ if [ ! -x "$generate_appcast" ]; then
 fi
 
 out=app/build/release
-history=app/build/release-history
+history="${CLOAK_RELEASE_HISTORY:-$HOME/Library/Caches/sh.regents.cloak.build/release-history}"
+notary_cache="${CLOAK_SIGNED_RUNTIME_CACHE:-$HOME/Library/Caches/sh.regents.cloak.build/signed-runtime-cache}/notarized"
 work=app/build/notarize
-mkdir -p "$history"
-# Preserve previously released DMGs before clearing $out so Sparkle can build
-# signed binary deltas from recent versions without re-downloading them.
-for prev in "$out"/Regents-Cloak-*-*.dmg; do
-	[ -f "$prev" ] && ln -f "$prev" "$history/$(basename "$prev")"
+mkdir -p "$history" "$notary_cache"
+# Preserve previously released DMGs across worktrees before clearing $out so
+# Sparkle can build signed binary deltas from recent versions without re-downloading.
+for prev in app/build/release-history/Regents-Cloak-*-*.dmg "$out"/Regents-Cloak-*-*.dmg; do
+	if [ -f "$prev" ]; then
+		prev_dst="$history/$(basename "$prev")"
+		[ -f "$prev_dst" ] || ln -f "$prev" "$prev_dst" 2>/dev/null || cp -p "$prev" "$prev_dst"
+	fi
 done
 rm -rf "$out" "$work"
 mkdir -p "$out" "$work/volume" "$work/appcast"
@@ -95,29 +99,48 @@ notarize "$work/Cloak.zip"
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 
+# Skips redundant notarytool submissions for cached signed runtime binaries whose
+# exact signed SHA-256 was already Accepted by Apple's notary service.
+notarize_pack_once() {
+	_label="$1"
+	_zip="$2"
+	_digest="$3"
+	_marker="$notary_cache/${_label}-${_digest}.accepted"
+	if [ "${CLOAK_FORCE_NOTARIZE_PACKS:-0}" != "1" ] && [ -f "$_marker" ]; then
+		echo "Skipping notarization for unchanged $_label pack (${_digest%"${_digest#????????????}"})."
+		return 0
+	fi
+	notarize "$_zip"
+	: > "$_marker"
+}
+
 # Notarize the on-demand vMLX executable binary (when slim build produced runtime packs)
 # so Apple's notarization service registers its CDHash before users fetch it on demand.
 if [ -f "app/build/runtime-packs-staging/vmlx/worker/cloak-worker-vmlx" ]; then
+	vmlx_notary_digest=$(shasum -a 256 "app/build/runtime-packs-staging/vmlx/worker/cloak-worker-vmlx" | awk '{print $1}')
 	ditto -c -k "app/build/runtime-packs-staging/vmlx/worker/cloak-worker-vmlx" "$work/cloak-worker-vmlx.zip"
-	notarize "$work/cloak-worker-vmlx.zip"
+	notarize_pack_once "vmlx" "$work/cloak-worker-vmlx.zip" "$vmlx_notary_digest"
 fi
 if [ -f "app/build/runtime-packs-staging/anon_funds_ppv2/node" ]; then
 	mkdir -p "$work/ppv2-notary"
 	cp "app/build/runtime-packs-staging/anon_funds_ppv2/node" "$work/ppv2-notary/node"
 	find "app/build/runtime-packs-staging/anon_funds_ppv2/worker/node_modules" -type f -name '*.node' -exec cp {} "$work/ppv2-notary/" \;
+	ppv2_notary_digest=$(find "$work/ppv2-notary" -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
 	ditto -c -k "$work/ppv2-notary" "$work/anon-funds-ppv2-notary.zip"
-	notarize "$work/anon-funds-ppv2-notary.zip"
+	notarize_pack_once "ppv2" "$work/anon-funds-ppv2-notary.zip" "$ppv2_notary_digest"
 fi
 if [ -f "app/build/runtime-packs-staging/orbio_incognito/node" ]; then
 	mkdir -p "$work/orbio-notary"
 	cp "app/build/runtime-packs-staging/orbio_incognito/node" "$work/orbio-notary/node"
 	find "app/build/runtime-packs-staging/orbio_incognito/worker/node_modules" -type f -name '*.node' -exec cp {} "$work/orbio-notary/" \;
+	orbio_notary_digest=$(find "$work/orbio-notary" -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
 	ditto -c -k "$work/orbio-notary" "$work/orbio-incognito-notary.zip"
-	notarize "$work/orbio-incognito-notary.zip"
+	notarize_pack_once "orbio" "$work/orbio-incognito-notary.zip" "$orbio_notary_digest"
 fi
 if [ -f "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" ]; then
+	zcash_notary_digest=$(shasum -a 256 "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" | awk '{print $1}')
 	ditto -c -k "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" "$work/cloak-zcash-wallet.zip"
-	notarize "$work/cloak-zcash-wallet.zip"
+	notarize_pack_once "zcash" "$work/cloak-zcash-wallet.zip" "$zcash_notary_digest"
 fi
 for pack in app/build/runtime-packs/Cloak-Runtime-*.tar.gz; do [ -f "$pack" ] && cp "$pack" "$out/"; done
 python3 -c 'import json,os,sys; m=json.load(open(sys.argv[1])); d=sys.argv[2]; req={"linux_vm","vmlx","anon_funds_ppv2","orbio_incognito"}; p={x["id"]:os.path.basename(x["archive_url"]) for x in m.get("runtime_packs",[])}; miss=sorted(req-set(p)); assert not miss, f"Missing runtime packs: {miss}"; [sys.exit(f"Missing pack archive: {p[k]}") for k in sorted(req) if not os.path.isfile(os.path.join(d,p[k]))]; print("RUNTIME_PACKS_OK:", ",".join(sorted(req)))' "$app/Contents/Resources/manifest.json" "$out"
@@ -167,16 +190,97 @@ case $code in
 	exit 1
 	;;
 esac
-ln -f "$dmg" "$work/appcast/$(basename "$dmg")"
-# Stage up to 3 most recent previous DMGs for delta generation.
+ln -f "$dmg" "$work/appcast/$(basename "$dmg")" 2>/dev/null || cp -p "$dmg" "$work/appcast/$(basename "$dmg")"
+public_key=$(plutil -extract SUPublicEDKey raw "$app/Contents/Info.plist")
+# Stage the 3 newest previous DMGs for delta generation. If local $history is
+# missing any of the last 3 published releases (e.g. cutting from a fresh worktree),
+# backfill them from GitHub Releases and verify each DMG's Sparkle EdDSA signature.
+if [ "$channel" = beta ]; then
+	stable_feed=$(plutil -extract update_feed raw app/release.json)
+	stable_code=$(curl --silent --show-error --location --output "$work/appcast/stable-appcast.xml" --write-out '%{http_code}' "$stable_feed" || echo 000)
+	[ "$stable_code" = "200" ] || rm -f "$work/appcast/stable-appcast.xml"
+fi
 delta_sources=0
-for prev in $(ls -t "$history"/Regents-Cloak-*-*.dmg 2>/dev/null || true); do
-	prev_base=$(basename "$prev")
-	[ "$prev_base" = "Regents-Cloak-$tag.dmg" ] && continue
-	ln -f "$prev" "$work/appcast/$prev_base"
-	delta_sources=$((delta_sources + 1))
-	[ "$delta_sources" -ge 3 ] && break
-done
+delta_candidates="$work/delta-candidates.tsv"
+python3 - "$delta_candidates" "$downloads" "Regents-Cloak-$tag.dmg" "$work/appcast/appcast.xml" "$work/appcast/stable-appcast.xml" <<'PY'
+import os, re, sys, xml.etree.ElementTree as ET
+
+out_path, downloads_base, current_dmg = sys.argv[1:4]
+feed_paths = [p for p in sys.argv[4:] if os.path.isfile(p)]
+ns = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+prefix = downloads_base.rstrip("/") + "/"
+by_name = {}
+for feed_path in feed_paths:
+    try:
+        root = ET.parse(feed_path).getroot()
+    except Exception:
+        continue
+    for item in root.findall("./channel/item"):
+        enc = item.find("enclosure")
+        if enc is None:
+            continue
+        url = (enc.attrib.get("url") or "").strip()
+        sig = (enc.attrib.get("{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature") or "").strip()
+        if not url.startswith(prefix) or not sig:
+            continue
+        name = os.path.basename(url)
+        if name == current_dmg or not re.fullmatch(r"Regents-Cloak-[0-9A-Za-z._-]+\.dmg", name):
+            continue
+        ver_el = item.find("sparkle:version", ns)
+        ver_raw = (ver_el.text or "").strip() if ver_el is not None else ""
+        ver_num = int(ver_raw) if ver_raw.isdigit() else 0
+        if name not in by_name or ver_num > by_name[name][0]:
+            by_name[name] = (ver_num, url, sig)
+ranked = sorted(by_name.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)[:3]
+with open(out_path, "w", encoding="utf-8") as f:
+    for name, (_, url, sig) in ranked:
+        f.write(f"{name}\t{url}\t{sig}\n")
+PY
+while IFS="$(printf '\t')" read -r prev_base prev_url prev_sig; do
+	[ -n "$prev_base" ] || continue
+	prev_path="$history/$prev_base"
+	if [ ! -f "$prev_path" ] && [ "${CLOAK_NO_DELTA_BACKFILL:-0}" != "1" ]; then
+		echo "Backfilling $prev_base from GitHub Releases for Sparkle delta generation..."
+		part_path="$work/$prev_base.part"
+		if curl --fail --silent --show-error --location "$prev_url" -o "$part_path"; then
+			if swift - "$part_path" "$prev_sig" "$public_key" <<'SWIFT'
+import Foundation
+import CryptoKit
+let args = CommandLine.arguments
+guard let sig = Data(base64Encoded: args[2]),
+      let key = Data(base64Encoded: args[3]),
+      try Curve25519.Signing.PublicKey(rawRepresentation: key).isValidSignature(
+          sig, for: Data(contentsOf: URL(fileURLWithPath: args[1]), options: .mappedIfSafe)) else {
+    exit(1)
+}
+SWIFT
+			then
+				mv -f "$part_path" "$prev_path"
+			else
+				echo "Warning: EdDSA verification failed for backfilled $prev_base; skipping." >&2
+				rm -f "$part_path"
+			fi
+		else
+			echo "Warning: could not download $prev_base from $prev_url; continuing without it." >&2
+			rm -f "$part_path"
+		fi
+	fi
+	if [ -f "$prev_path" ] && [ ! -f "$work/appcast/$prev_base" ]; then
+		ln -f "$prev_path" "$work/appcast/$prev_base" 2>/dev/null || cp -p "$prev_path" "$work/appcast/$prev_base"
+		delta_sources=$((delta_sources + 1))
+	fi
+done < "$delta_candidates"
+rm -f "$work/appcast/stable-appcast.xml" "$delta_candidates"
+if [ "$delta_sources" -lt 3 ]; then
+	for prev in $(ls -t "$history"/Regents-Cloak-*-*.dmg 2>/dev/null || true); do
+		prev_base=$(basename "$prev")
+		[ "$prev_base" = "Regents-Cloak-$tag.dmg" ] && continue
+		[ -f "$work/appcast/$prev_base" ] && continue
+		ln -f "$prev" "$work/appcast/$prev_base" 2>/dev/null || cp -p "$prev" "$work/appcast/$prev_base"
+		delta_sources=$((delta_sources + 1))
+		[ "$delta_sources" -ge 3 ] && break
+	done
+fi
 # Release notes are read from a file named as the image; .txt is plain text.
 cp app/release-notes.md "$work/appcast/Regents-Cloak-$tag.txt"
 "$generate_appcast" "$@" --account cloak --embed-release-notes --maximum-versions 0 \
@@ -203,7 +307,6 @@ for delta in "$work/appcast"/*.delta; do
 done
 # Check the exact enclosure against the key that ships in the app. Sparkle can
 # warn about a signing mismatch and still return success.
-public_key=$(plutil -extract SUPublicEDKey raw "$app/Contents/Info.plist")
 swift - "$out/appcast.xml" "$dmg" "$downloads/$tag/$(basename "$dmg")" "$channel" "$public_key" <<'SWIFT'
 import Foundation
 import CryptoKit
@@ -223,9 +326,9 @@ guard items.count == 1, let item = items.first as? XMLElement,
 }
 SWIFT
 
-# Keep this DMG in local release history (pruned to newest 5) for future deltas.
-ln -f "$dmg" "$history/Regents-Cloak-$tag.dmg"
-ls -t "$history"/Regents-Cloak-*-*.dmg 2>/dev/null | tail -n +6 | while IFS= read -r stale; do
+# Keep this DMG in local release history (pruned to newest 6) for future deltas.
+ln -f "$dmg" "$history/Regents-Cloak-$tag.dmg" 2>/dev/null || cp -p "$dmg" "$history/Regents-Cloak-$tag.dmg"
+ls -t "$history"/Regents-Cloak-*-*.dmg 2>/dev/null | tail -n +7 | while IFS= read -r stale; do
 	rm -f "$stale"
 done
 

@@ -129,7 +129,7 @@ struct GeneralPane: View {
         let failedPacks = allPacks.filter { if case .failed = supervisor.runtimePacks.state(for: $0.id) { return true }; return false }
         let visiblePacks = allPacks.filter { pack in
             switch supervisor.runtimePacks.state(for: pack.id) {
-            case .stalePin, .downloading, .extracting, .failed: true
+            case .stalePin, .queued, .downloading, .extracting, .failed: true
             case .installed, .bundled: trackedPackUpdateIDs.contains(pack.id)
             case .notInstalled: false
             }
@@ -148,7 +148,8 @@ struct GeneralPane: View {
                         }
                         Spacer(minLength: 8)
                         Button("Update All (\(sizeText))") {
-                            for pack in stalePacks { trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id) }
+                            for pack in stalePacks { trackedPackUpdateIDs.insert(pack.id) }
+                            supervisor.runtimePacks.startDownloads(stalePacks.map(\.id))
                         }
                         .buttonStyle(.cloakProminent).controlSize(.small).disabled(profile == .localOnly)
                         .tip(profile == .localOnly ? "Switch Connections out of Local only to update runtime packs." : "Download and SHA-256 verify all stale runtime packs.")
@@ -159,13 +160,14 @@ struct GeneralPane: View {
                             Text("Downloading and checking SHA-256 pins against this build’s notarized manifest.").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 8)
-                        Button("Cancel All") { for pack in activePacks { supervisor.runtimePacks.cancel(pack.id) } }.controlSize(.small)
+                        Button("Cancel All") { supervisor.runtimePacks.cancelAll() }.controlSize(.small)
                     } else if !failedPacks.isEmpty {
                         Label("\(failedPacks.count) runtime \(failedPacks.count == 1 ? "pack" : "packs") failed to update", systemImage: "exclamationmark.triangle.fill")
                             .font(.callout.weight(.semibold)).foregroundStyle(.orange)
                         Spacer(minLength: 8)
                         Button("Retry Failed") {
-                            for pack in failedPacks { trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id) }
+                            for pack in failedPacks { trackedPackUpdateIDs.insert(pack.id) }
+                            supervisor.runtimePacks.startDownloads(failedPacks.map(\.id))
                         }.buttonStyle(.cloakProminent).controlSize(.small).disabled(profile == .localOnly)
                     } else {
                         Label("Runtime packs verified & up to date (SHA-256 matched)", systemImage: "checkmark.seal.fill")
@@ -187,7 +189,7 @@ struct GeneralPane: View {
                                 Button("Update \(CloakByteFormat.string(pack.archiveSize))") {
                                     trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
                                 }.controlSize(.small).disabled(profile == .localOnly)
-                            case .downloading, .extracting:
+                            case .queued, .downloading, .extracting:
                                 Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
                             case .failed:
                                 Button("Retry") {
@@ -199,7 +201,9 @@ struct GeneralPane: View {
                         RuntimePackStateDetail(
                             state: st, progressLabel: "Downloading \(pack.title)",
                             staleNote: "Installed files match an earlier Cloak release. Update to match this build’s verified SHA-256 pin.",
-                            verifiedNote: "SHA-256 verified and installed.")
+                            verifiedNote: "SHA-256 verified and installed.",
+                            bytesPerSecond: supervisor.runtimePacks.bytesPerSecond(for: pack.id),
+                            secondsLeft: supervisor.runtimePacks.secondsLeft(for: pack.id))
                         DownloadSourceLink(url: pack.archiveURL)
                     }.padding(.vertical, 2)
                 }
