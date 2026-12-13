@@ -489,7 +489,7 @@ impl PrivacyPoolsLiveSession {
     pub async fn sync_with_options(&mut self, signer: &PrivateKeySigner, rescan_notes: bool) -> Result<PrivacyPoolsLiveState, Failure> {
         self.ensure_worker_unlocked(signer).await?;
         let op_id = format!("sync-{}", random_hex_tag());
-        self.verify_verifier_codehashes(&op_id, false).await?;
+        self.verify_verifier_codehashes(&op_id).await?;
 
         let rel = self.call_worker("verify_relayer_details", verify_relayer_details_params(&self.relayer_base_url, &self.manifest, &op_id)).await?;
         if rel["processorValid"] != Value::Bool(true) {
@@ -643,18 +643,17 @@ impl PrivacyPoolsLiveSession {
         Ok(self.live_state())
     }
 
-    async fn verify_verifier_codehashes(&mut self, op_id: &str, ragequit_only: bool) -> Result<(), Failure> {
-        let targets: &[(&str, &str)] = if ragequit_only {
-            &[(self.manifest.ragequit_verifier, self.manifest.ragequit_verifier_codehash)]
-        } else {
-            &[
-                (self.manifest.deposit_verifier, self.manifest.deposit_verifier_codehash),
-                (self.manifest.ragequit_verifier, self.manifest.ragequit_verifier_codehash),
-            ]
-        };
-        for &(addr, codehash) in targets {
+    async fn verify_verifier_codehashes(&mut self, op_id: &str) -> Result<(), Failure> {
+        let targets: [(&str, &str); 2] = [
+            (self.manifest.deposit_verifier, self.manifest.deposit_verifier_codehash),
+            (self.manifest.ragequit_verifier, self.manifest.ragequit_verifier_codehash),
+        ];
+        for (addr, codehash) in targets {
             let res = self.call_worker("check_contract_codehash", json!({
-                "rpcUrl": self.rpc_url, "address": addr, "expectedCodehash": codehash, "opId": op_id,
+                "rpcUrl": self.rpc_url,
+                "address": addr,
+                "expectedCodehash": codehash,
+                "opId": op_id,
             })).await?;
             if res["matches"] != Value::Bool(true) {
                 self.state.verifier_codehash_verified = false;
@@ -743,7 +742,7 @@ impl PrivacyPoolsLiveSession {
             if !self.state.verifier_codehash_verified || self.cached_keystore_leaves.is_empty() {
                 self.ensure_worker_unlocked(signer).await?;
                 if !self.state.verifier_codehash_verified {
-                    self.verify_verifier_codehashes(&op_id, true).await?;
+                    self.verify_verifier_codehashes(&op_id).await?;
                 }
                 if self.cached_keystore_leaves.is_empty() {
                     self.refresh_keystore_tree_rpc_only(&op_id).await?;
