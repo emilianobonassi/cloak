@@ -34,19 +34,18 @@ enum WorkReadConnection: Equatable, Sendable {
     }
 
     func session(_ configuration: URLSessionConfiguration) -> URLSession? {
-        switch self {
-        case .hidden, .blocked, .needsTor: return nil
-        case .tor(let socket):
+        guard canRead else { return nil }
+        let cfg = (configuration.copy() as? URLSessionConfiguration) ?? configuration
+        if case .tor(let socket) = self {
             var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: socket))
             proxy.allowFailover = false
             proxy.applyCredential(username: UUID().uuidString, password: "cloak")
-            configuration.proxyConfigurations = [proxy]
-        case .direct: configuration.proxyConfigurations = []
-        }
-        configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 25
-        return publicWorkSession(configuration)
+            cfg.proxyConfigurations = [proxy]
+        } else { cfg.proxyConfigurations = [] }
+        cfg.httpShouldSetCookies = false
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        return publicWorkSession(cfg)
     }
 }
 
