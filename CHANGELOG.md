@@ -6,9 +6,9 @@ All notable changes to Cloak are documented in this file.
 
 - **LM Studio add-on.** The optional [add-on](lmstudio-plugin/README.md) routes text chats through Cloak Incognito on the same computer. Replies arrive in one piece. Only local stand-ins have been exercised.
 
-## v0.11.0 (Mac Beta, pending publication) — 2026-12-12
+## v0.11.0 (Mac Beta) — 2026-12-13
 
-This is a release candidate. The current [Mac download](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) is 0.10.10 (919).
+[Mac 0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) ships on the separate Beta feed (signed, Apple-notarized, with a 15 MB binary delta from build 919 and 5 notarized runtime packs). Mac Stable and GitHub Latest remain [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919).
 
 ### Work
 
@@ -18,9 +18,9 @@ This is a release candidate. The current [Mac download](https://github.com/regen
 - **Taskmarket recovery.** Rollbacks and dismissed alerts keep their own result if refreshing the task list fails.
 - **40-integration hardening.** Cloud provider taxonomy gates now honor Chutes E2EE and required Tor status, OpenAI-compatible connection tests report live catalog counts, Work→Chat handoffs (POIDH, IMD, Arkhai, Taskmarket) use isolated drafts with inline Settings/Chat recovery, Private Funds fixes settlement/sweep/rounding/quote-expiry bugs across Privacy Pools v2, RAILGUN, Kohaku, Zcash, Chainlink, Ledger, Trezor, Circle Arc, Relay, CoW, and Across, and download/setup cards show full clickable source URLs and stay visible through completion.
 
-## v0.11.0-beta.1 (Windows and Linux, pending publication) — 2026-12-12
+## v0.11.0-beta.1 (Windows and Linux) — 2026-12-13
 
-This candidate is under review. The [Windows and Linux downloads](README.md#windows-11--linux) are still 0.10.7-beta.1.
+Published as prereleases: [windows-0.11.0-beta.1](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.0-beta.1) (NSIS Setup + MSI with signed in-app update feed `windows/beta-update.json`) and [linux-0.11.0-beta.1](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.0-beta.1) (x64 & arm64 DEB/RPM + x64 AppImage).
 
 ### Work
 

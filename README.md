@@ -14,10 +14,10 @@
 ![Regents Cloak](docs/media/cloak-hero.jpg)
 
 > **Desktop releases**
-> - **macOS** [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919) is the same build for Stable and Beta. It preserves settings for verified GGUF reimports and checks Taskmarket IDs.
+> - **macOS** Stable is [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919); the separate **Beta** feed offers [0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) with isolated Taskmarket drafts and 40-integration hardening.
 > - **Upgrading from 0.10.8 (774)?** In **All modes**, choose **Check for Updates…** in the Cloak menu. See [Mac update instructions](docs/release.md#updating-cloak-on-macos) for offline installation and future previews.
-> - **Windows 11** [windows-0.10.7-beta.1](https://github.com/regents-ai/cloak/releases/tag/windows-0.10.7-beta.1) includes Setup and MSI installers.
-> - **Linux** [linux-0.10.7-beta.1](https://github.com/regents-ai/cloak/releases/tag/linux-0.10.7-beta.1) includes DEB and RPM packages for x64 and arm64, plus an x64 AppImage.
+> - **Windows 11** [windows-0.11.0-beta.1](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.0-beta.1) includes Setup and MSI installers with a signed in-app update feed.
+> - **Linux** [linux-0.11.0-beta.1](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.0-beta.1) includes DEB and RPM packages for x64 and arm64, plus an x64 AppImage.
 > - **Fast-follow releases** keep Windows and Linux close behind each Mac release. Each follows promptly once its own checks pass. Both use GitHub prereleases so the Mac updater keeps its Latest feed. Check your platform’s tag before relying on a feature in [Unreleased](CHANGELOG.md#unreleased).
 > - **Security & beta notice:** Regents Cloak is **beta software** and has not yet undergone an independent third-party security audit. Formal verification (`formal/`) runs **44 Everystate TLA+ models (205 configs)**, **6 decisive OpenShell Z3 containment checks**, and **13 Lean 4 `CloakPPv2` theorems (`0` `sorryAx`)** during development/CI (not at runtime and not a substitute for an external audit). Keep wallet balances small, back up or withdraw funds before wiping your machine, and read [Wallet Security, Recovery & 30-Day zkAPI Limit](docs/wallet-security.md) ([web copy](https://regents.sh/docs/cloak/wallets)).
 
@@ -25,7 +25,7 @@
 
 ### macOS (Apple Silicon, macOS 26+; macOS 27+ for optional Darkbloom Earn)
 
-**Mac 0.11.0 Beta is in preparation.** In Work → Taskmarket, choose Cloak Isolated Chat to open the brief and checks in an editable Local Chat draft. Your earlier draft and attachments stay in their own conversation while Cloak is open. Check the ID, network and destination before sending. If the task changes, refresh and inspect it again. Check the copy result before pasting a launch command. Opening the workspace does not run the command.
+**[Mac 0.11.0 Beta (985)](https://github.com/regents-ai/cloak/releases/tag/0.11.0-985) is live on the separate Beta feed** (Stable remains [0.10.10 (919)](https://github.com/regents-ai/cloak/releases/tag/0.10.10-919)). In Work → Taskmarket, choose Cloak Isolated Chat to open the brief and checks in an editable Local Chat draft. Your earlier draft and attachments stay in their own conversation while Cloak is open. Check the ID, network and destination before sending. If the task changes, refresh and inspect it again. Check the copy result before pasting a launch command. Opening the workspace does not run the command.
 
 **Update Cloak on Mac.** If **Connections** is set to **All modes**, choose **Check for Updates…** in the Cloak menu. Build 774 checks Stable with either channel selected. When offered **0.10.10**, choose **Install Update**, then **Install and Relaunch**. If you already have build 919, you can skip installation.
 
@@ -69,7 +69,7 @@ Both the DMG and `Cloak.app` are signed with Apple Developer ID (team `367G3Z7G3
 
 ### Windows 11 & Linux
 
-For Windows, choose Setup or MSI from the [Windows beta](https://github.com/regents-ai/cloak/releases/tag/windows-0.10.7-beta.1). On Linux, download the [Linux package](https://github.com/regents-ai/cloak/releases/tag/linux-0.10.7-beta.1) for your processor. Linux updates are manual. Quit Cloak, install the new DEB or RPM with your package manager, or replace the x64 AppImage and mark it executable. Reopen Cloak.
+For Windows, choose Setup or MSI from the [Windows beta](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.0-beta.1). On Linux, download the [Linux package](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.0-beta.1) for your processor. Linux updates are manual. Quit Cloak, install the new DEB or RPM with your package manager, or replace the x64 AppImage and mark it executable. Reopen Cloak.
 
 See the [desktop platform guide](docs/windows-plan.md) for system requirements.
 
