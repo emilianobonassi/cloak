@@ -713,7 +713,7 @@ pub fn stage_science_payload(
         staged_path,
         size_bytes: clean.len(),
         frozen_sha256: frozen_sha256.clone(),
-        ready_for_review: leak_scan.secret_count == 0,
+        ready_for_review: leak_scan.secret_count == 0 && leak_scan.private_term_hits.is_empty() && leak_scan.corpus_overlap_hits.is_empty(),
         disclosure: DisclosurePreview {
             destination: destination.into(),
             privacy_profile,

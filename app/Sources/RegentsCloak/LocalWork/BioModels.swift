@@ -118,15 +118,46 @@ struct BioResearchPreviewResponseDTO: Codable, Sendable {
     let disclosurePreview: BioDisclosurePreviewDTO
 }
 
+struct ArtifactLeakScanDTO: Codable, Sendable {
+    let passed: Bool
+    let secretCount: Int
+    let piiCount: Int
+    let binaryUnscanned: Bool
+    let privateTermHits: [String]
+    let findings: [String]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        passed = (try? c.decode(Bool.self, forKey: .passed)) ?? true
+        secretCount = (try? c.decode(Int.self, forKey: .secretCount)) ?? 0
+        piiCount = (try? c.decode(Int.self, forKey: .piiCount)) ?? 0
+        binaryUnscanned = (try? c.decode(Bool.self, forKey: .binaryUnscanned)) ?? false
+        privateTermHits = (try? c.decode([String].self, forKey: .privateTermHits)) ?? []
+        findings = (try? c.decode([String].self, forKey: .findings)) ?? []
+    }
+}
+
+struct MetadataScrubReportDTO: Codable, Sendable {
+    let scrubbed: Bool
+    let format: String
+    let removedFields: [String]
+    let warning: String?
+}
+
 struct BioDisclosurePreviewDTO: Codable, Sendable {
     let payloadSha256: String
     let exactPreview: String
     let reversible: Bool
+    let leakScan: ArtifactLeakScanDTO?
+    let metadataScrubbed: MetadataScrubReportDTO?
 }
 
-struct StagedSciencePayloadDTO: Codable, Sendable {
+struct StagedSciencePayloadDTO: Codable, Sendable, Identifiable {
+    var id: String { stageId }
+    let stageId: String
     let fileName: String
     let sizeBytes: Int
     let frozenSha256: String
     let readyForReview: Bool
+    let disclosure: BioDisclosurePreviewDTO?
 }

@@ -189,5 +189,41 @@ struct BioMoleculeAndNotebookFFITests {
         struct OpOut: Decodable { let phase: String }
         let cancelled: OpOut = try CloakFFI.invoke("science.cancel_op", params: CancelReq(dataDir: dir.path, opId: proposed.operation.opId))
         #expect(cancelled.phase == "cancelled")
+
+        // Upgrade #2: Custom privateTerms trigger IP X-Ray block on molecule.stage_upload.
+        struct XRayReq: Encodable { let dataDir, labId, fileName, mimeType, inlineContent: String; let privateTerms: [String] }
+        struct XRayOut: Decodable {
+            let readyForReview: Bool
+            let disclosure: Disc
+            struct Disc: Decodable {
+                let leakScan: Scan
+                struct Scan: Decodable { let privateTermHits: [String] }
+            }
+        }
+        let xray: XRayOut = try CloakFFI.invoke("molecule.stage_upload", params: XRayReq(
+            dataDir: dir.path, labId: "mol-local-draft-lab", fileName: "draft.md", mimeType: "text/markdown",
+            inlineContent: "Assay summary for unpublished CMPD-409 cohort.", privateTerms: ["CMPD-409"]
+        ))
+        #expect(xray.readyForReview == false)
+        #expect(xray.disclosure.leakScan.privateTermHits.contains("CMPD-409"))
+
+        // Upgrade #5: Inline agent diff propose -> dismiss & propose -> commit roundtrip.
+        struct ProposeReq: Encodable { let dataDir, documentId, cellId, code, rationale, proposedBy: String }
+        struct PropOut: Decodable { let proposalId: String }
+        let p1: PropOut = try CloakFFI.invoke("notebooks.propose_edit", params: ProposeReq(
+            dataDir: dir.path, documentId: nb.documentId, cellId: "cell-2",
+            code: "x = 1\nreturn (x,)", rationale: "test dismiss", proposedBy: "Claude Code"
+        ))
+        struct ProposalActionReq: Encodable { let dataDir, documentId, proposalId: String }
+        let _: NBDoc = try CloakFFI.invoke("notebooks.dismiss_edit", params: ProposalActionReq(
+            dataDir: dir.path, documentId: nb.documentId, proposalId: p1.proposalId
+        ))
+        let p2: PropOut = try CloakFFI.invoke("notebooks.propose_edit", params: ProposeReq(
+            dataDir: dir.path, documentId: nb.documentId, cellId: "cell-2",
+            code: "x = 2\nreturn (x,)", rationale: "test commit", proposedBy: "Claude Code"
+        ))
+        let _: NBDoc = try CloakFFI.invoke("notebooks.commit_edit", params: ProposalActionReq(
+            dataDir: dir.path, documentId: nb.documentId, proposalId: p2.proposalId
+        ))
     }
 }

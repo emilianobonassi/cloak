@@ -168,10 +168,14 @@ fn release_bar_15_16_17_memory_governor_bio_consumer_mcp_and_sm4_to_sm7() {
     let downgraded = svc.set_trust_and_runtime(&doc.document_id, NotebookTrustLevel::SourceOnly, NotebookRuntimeKind::LocalPython, NotebookNetworkPolicy::Off, SecurityProfile::LocalOnly, false).unwrap();
     assert!(downgraded.active_run_id.is_none() && downgraded.execution_history[0].exit_status == "interrupted_by_policy_change");
 
-    // SM-6: double-commit refusal.
+    // SM-6: double-commit refusal + dismiss_cell_edit removes pending proposals cleanly.
     let prop = svc.propose_cell_edit(&doc.document_id, "cell-2", "x = 7\nreturn (x,)", "update", "human", false).unwrap();
     svc.commit_cell_edits(&doc.document_id, &prop.proposal_id, false).unwrap();
     assert!(matches!(svc.commit_cell_edits(&doc.document_id, &prop.proposal_id, false), Err(ScienceError::InvalidState(_))));
+    assert!(matches!(svc.dismiss_cell_edit(&doc.document_id, &prop.proposal_id), Err(ScienceError::InvalidState(_))));
+    let pending = svc.propose_cell_edit(&doc.document_id, "cell-2", "x = 9\nreturn (x,)", "alt", "claude-code", false).unwrap();
+    let after_dismiss = svc.dismiss_cell_edit(&doc.document_id, &pending.proposal_id).unwrap();
+    assert!(!after_dismiss.proposed_edits.iter().any(|p| p.proposal_id == pending.proposal_id));
 
     let remote_ctx = NotebookMcpContext { caller_label: Some("remote".into()), is_remote: true, ..Default::default() };
     let attach_err = dispatch_notebook_mcp_tool_with_context(

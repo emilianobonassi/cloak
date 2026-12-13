@@ -71,6 +71,16 @@ struct NotebookCellDTO: Codable, Sendable, Identifiable {
     let code: String
 }
 
+struct ProposedCellEditDTO: Codable, Sendable, Identifiable {
+    var id: String { proposalId }
+    let proposalId: String
+    let cellId: String
+    let proposedCode: String
+    let rationale: String
+    let proposedBy: String
+    let committed: Bool
+}
+
 struct NotebookFileGrantDTO: Codable, Sendable, Identifiable {
     var id: String { grantId }
     let grantId: String
@@ -115,9 +125,30 @@ struct NotebookDocumentDTO: Codable, Sendable, Identifiable {
     let provenance: NotebookProvenanceDTO
     let localDocumentRevision: UInt64
     let cells: [NotebookCellDTO]
+    let proposedEdits: [ProposedCellEditDTO]
     let executionHistory: [NotebookExecutionRecordDTO]
     let dirtyTransientOutputsLost: Bool
     let conversionWarnings: [String]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        documentId = try c.decode(String.self, forKey: .documentId)
+        title = try c.decode(String.self, forKey: .title)
+        sourceSha256 = try c.decode(String.self, forKey: .sourceSha256)
+        trustState = try c.decode(String.self, forKey: .trustState)
+        runtimeKind = try c.decode(String.self, forKey: .runtimeKind)
+        networkPolicy = try c.decode(NotebookNetworkPolicyDTO.self, forKey: .networkPolicy)
+        dependencies = (try? c.decode([String].self, forKey: .dependencies)) ?? []
+        fileGrants = (try? c.decode([NotebookFileGrantDTO].self, forKey: .fileGrants)) ?? []
+        permission = try c.decode(NotebookPermissionDTO.self, forKey: .permission)
+        provenance = try c.decode(NotebookProvenanceDTO.self, forKey: .provenance)
+        localDocumentRevision = try c.decode(UInt64.self, forKey: .localDocumentRevision)
+        cells = (try? c.decode([NotebookCellDTO].self, forKey: .cells)) ?? []
+        proposedEdits = (try? c.decode([ProposedCellEditDTO].self, forKey: .proposedEdits)) ?? []
+        executionHistory = (try? c.decode([NotebookExecutionRecordDTO].self, forKey: .executionHistory)) ?? []
+        dirtyTransientOutputsLost = (try? c.decode(Bool.self, forKey: .dirtyTransientOutputsLost)) ?? false
+        conversionWarnings = (try? c.decode([String].self, forKey: .conversionWarnings)) ?? []
+    }
 }
 
 struct NotebookLibrarySnapshotDTO: Codable, Sendable {

@@ -108,7 +108,25 @@ struct NotebookLibraryView: View {
                     ).padding(.horizontal, 12).padding(.top, 6)
                 }
                 if !doc.conversionWarnings.isEmpty { warningsBox(doc.conversionWarnings) }
+                let pendingDiffs = doc.proposedEdits.filter { !$0.committed }
                 if let url = store.activeEditorURL, let spec = store.activeLaunchSpec, spec.documentId == doc.documentId {
+                    if !pendingDiffs.isEmpty {
+                        ScrollView {
+                            VStack(spacing: 8) {
+                                ForEach(pendingDiffs.prefix(3)) { prop in
+                                    let oldCode = doc.cells.first(where: { $0.cellId == prop.cellId })?.code ?? ""
+                                    NotebookCellDiffCard(
+                                        proposal: prop, existingCode: oldCode,
+                                        networkLabel: doc.networkPolicy.label, fileGrantsCount: doc.fileGrants.count,
+                                        isBusy: store.isBusy,
+                                        onCommit: { Task { await store.commitProposal(docID: doc.documentId, proposalID: prop.proposalId) } },
+                                        onDismiss: { Task { await store.dismissProposal(docID: doc.documentId, proposalID: prop.proposalId) } }
+                                    )
+                                }
+                            }.padding(10)
+                        }.frame(maxHeight: 220)
+                        Divider()
+                    }
                     MarimoWebView(url: url, allowedPort: spec.port) { target in
                         confirmExternalURL = NotebookExternalURL(url: target)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -156,6 +174,10 @@ struct NotebookLibraryView: View {
                 TMFlowLayout(spacing: 6) {
                     StatusPill("Local · \(doc.networkPolicy.label)", .ready, symbol: "lock.shield")
                     StatusPill(trustShortLabel(doc.trustState), doc.trustState == "sourceOnly" ? .attention : .working)
+                    let pendingCount = doc.proposedEdits.filter { !$0.committed }.count
+                    if pendingCount > 0 {
+                        StatusPill(ScienceUI.plural(pendingCount, "Agent Diff", "Agent Diffs"), .working, symbol: "sparkles")
+                    }
                 }
             }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 6) {
@@ -189,13 +211,34 @@ struct NotebookLibraryView: View {
     }
 
     private func sourcePreviewPane(_ doc: NotebookDocumentDTO) -> some View {
-        ScrollView {
+        let pending = doc.proposedEdits.filter { !$0.committed }
+        let knownCellIDs = Set(doc.cells.map(\.cellId))
+        let newCellProposals = pending.filter { !knownCellIDs.contains($0.cellId) }
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(newCellProposals) { prop in
+                    NotebookCellDiffCard(
+                        proposal: prop, existingCode: "",
+                        networkLabel: doc.networkPolicy.label, fileGrantsCount: doc.fileGrants.count,
+                        isBusy: store.isBusy,
+                        onCommit: { Task { await store.commitProposal(docID: doc.documentId, proposalID: prop.proposalId) } },
+                        onDismiss: { Task { await store.dismissProposal(docID: doc.documentId, proposalID: prop.proposalId) } }
+                    )
+                }
                 if doc.cells.isEmpty {
                     ScienceUI.wrappedNote("This notebook has no cells yet.")
                 } else {
                     ForEach(doc.cells) { cell in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(pending.filter { $0.cellId == cell.cellId }) { prop in
+                                NotebookCellDiffCard(
+                                    proposal: prop, existingCode: cell.code,
+                                    networkLabel: doc.networkPolicy.label, fileGrantsCount: doc.fileGrants.count,
+                                    isBusy: store.isBusy,
+                                    onCommit: { Task { await store.commitProposal(docID: doc.documentId, proposalID: prop.proposalId) } },
+                                    onDismiss: { Task { await store.dismissProposal(docID: doc.documentId, proposalID: prop.proposalId) } }
+                                )
+                            }
                             HStack {
                                 Text(verbatim: ScienceUI.nonEmpty(cell.name, cell.cellId))
                                     .font(.caption.monospaced().weight(.semibold)).lineLimit(1).truncationMode(.tail)
@@ -288,6 +331,9 @@ struct NotebookLibraryView: View {
                         LabeledContent("Propose / Commit", value: "\(doc.permission.proposeEdits ? "Yes" : "No") / \(doc.permission.commitEdits ? "Yes" : "No")")
                         LabeledContent("Run Cells", value: doc.permission.runCells ? "Authorized" : "Denied")
                         LabeledContent("Install Packages", value: doc.permission.installPackages ? "Yes" : "No")
+                        Button("Preview Agent Cell Diff") { Task { await store.proposeSampleAgentEdit(doc: doc) } }
+                            .buttonStyle(.cloakPush).controlSize(.small)
+                            .help("Queue a sample Claude Code cell proposal to test inline diff review.")
                     }
                 case .export:
                     Section("Export with Provenance") {
