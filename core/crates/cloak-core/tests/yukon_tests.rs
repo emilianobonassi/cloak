@@ -2,9 +2,10 @@ use axum::{Router, http::{HeaderMap, StatusCode}, routing::get};
 use cloak_core::{
     SecurityProfile,
     yukon::{
-        LABINIUS_ARM_ID, LABINIUS_X86_ID, YukonReceipt, YukonReply, YukonRequest,
+        LABINIUS_ARM_ID, LABINIUS_X86_ID, PREFLIGHT_MAX_BYTES, YukonPreflightFile,
+        YukonPreflightRequest, YukonReceipt, YukonReply, YukonRequest,
         cancel_request, decode_catalog_bytes, decode_history_bytes,
-        parse_retry_after_seconds, rank_leaderboard, run_with_base,
+        parse_retry_after_seconds, preflight_scan, rank_leaderboard, run_with_base,
     },
 };
 use serde_json::json;
@@ -205,4 +206,170 @@ async fn policy_rate_limit_503_and_early_cancel_tombstone_work() {
     )
     .await;
     assert_eq!(tampered.unwrap_err().code(), "yukon_checksum_mismatch");
+}
+
+#[test]
+fn frontier_progression_steps_records_both_directions_and_downsamples_losslessly() {
+    let track_id = Uuid::new_v4();
+    let eval_id = Uuid::new_v4();
+    let solver = Uuid::new_v4();
+    let mk = |sec: u32, score: &str, status: &str, promo: Option<&str>| YukonReceipt {
+        id: Uuid::new_v4(),
+        benchmark_id: track_id,
+        solver_account_id: Some(solver),
+        evaluation_id: Some(eval_id),
+        status: Some(status.into()),
+        created_at: Some(format!("2026-12-13T00:{:02}:{:02}Z", sec / 60, sec % 60)),
+        promotion_status: promo.map(Into::into),
+        official_score_exact: Some(score.into()),
+        solver: "alice".into(),
+        ..YukonReceipt::default()
+    };
+
+    // Lower wins: 300 (record) -> 250 (record) -> 255 (not record) -> 210 (record + promoted); rejected 100 ignored.
+    let rows = vec![
+        mk(3, "255.0", "accepted", None),
+        mk(1, "300.0", "accepted", None),
+        mk(4, "210.0", "accepted", Some("promoted")),
+        mk(2, "250.0", "accepted", None),
+        mk(5, "100.0", "rejected", None),
+    ];
+    let board = rank_leaderboard(track_id, &format!("{eval_id}:scalar:-"), &rows);
+    assert_eq!(board.frontier.len(), 4);
+    assert_eq!(
+        board.frontier.iter().map(|p| (p.score_text.as_str(), p.is_record, p.promoted)).collect::<Vec<_>>(),
+        vec![
+            ("300.0", true, false),
+            ("250.0", true, false),
+            ("255.0", false, false),
+            ("210.0", true, true),
+        ]
+    );
+
+    // Higher wins: 10 (record) -> 15 (record) -> 12 (not record) -> 20 (record).
+    let up_rows = vec![
+        mk(1, "10.0", "accepted", None),
+        mk(2, "15.0", "accepted", None),
+        mk(3, "12.0", "accepted", None),
+        mk(4, "20.0", "accepted", None),
+    ];
+    let up_board = rank_leaderboard(track_id, &format!("{eval_id}:scalar:+"), &up_rows);
+    assert_eq!(up_board.frontier.iter().map(|p| p.is_record).collect::<Vec<_>>(), vec![true, true, false, true]);
+
+    // 250 submissions downsample to <= 200 while preserving every record and promoted point.
+    let many: Vec<_> = (0..250u32)
+        .map(|i| {
+            let is_best = i == 0 || i == 75 || i == 200;
+            let score = if i == 0 { "500.0" } else if i == 75 { "300.0" } else if i == 200 { "180.0" } else { "600.0" };
+            let promo = if i == 123 || is_best { Some("promoted") } else { None };
+            mk(i, score, "accepted", promo)
+        })
+        .collect();
+    let sampled = rank_leaderboard(track_id, &format!("{eval_id}:scalar:-"), &many);
+    assert!(sampled.frontier.len() <= 200);
+    assert_eq!(sampled.frontier.iter().filter(|p| p.is_record).count(), 3);
+    assert!(sampled.frontier.iter().filter(|p| p.promoted).count() >= 4);
+}
+
+#[test]
+fn pareto_frontier_ranks_nondominated_points_and_rejects_unknown_direction() {
+    let track_id = Uuid::new_v4();
+    let eval_id = Uuid::new_v4();
+    let mk = |name: &str, x: f64, y: f64, promo: Option<&str>| YukonReceipt {
+        id: Uuid::new_v4(),
+        benchmark_id: track_id,
+        evaluation_id: Some(eval_id),
+        status: Some("accepted".into()),
+        solver: name.into(),
+        promotion_status: promo.map(Into::into),
+        objective_values: vec![x, y],
+        ..YukonReceipt::default()
+    };
+    let rows = vec![
+        mk("fast-heavy", 1.0, 10.0, Some("promoted")),
+        mk("balanced", 3.0, 4.0, None),
+        mk("dominated", 5.0, 6.0, None),
+        mk("slow-tiny", 8.0, 1.0, None),
+    ];
+
+    // Minimize both (--): fast-heavy, balanced, slow-tiny are non-dominated; dominated is not.
+    let min_min = rank_leaderboard(track_id, &format!("{eval_id}:pareto:--"), &rows);
+    assert!(min_min.unranked_reason.is_some());
+    let front_names: Vec<_> = min_min.pareto_points.iter().filter(|p| p.on_frontier).map(|p| p.solver.as_str()).collect();
+    assert_eq!(front_names, vec!["fast-heavy", "balanced", "slow-tiny"]);
+    assert!(!min_min.pareto_points.iter().find(|p| p.solver == "dominated").unwrap().on_frontier);
+
+    // Minimize X, maximize Y (-+): only fast-heavy (1.0, 10.0) dominates every other point!
+    let min_max = rank_leaderboard(track_id, &format!("{eval_id}:pareto:-+"), &rows);
+    let front_mp: Vec<_> = min_max.pareto_points.iter().filter(|p| p.on_frontier).map(|p| p.solver.as_str()).collect();
+    assert_eq!(front_mp, vec!["fast-heavy"]);
+
+    // Unknown direction fails closed to empty Pareto array.
+    let unknown_dir = rank_leaderboard(track_id, &format!("{eval_id}:pareto:-?"), &rows);
+    assert!(unknown_dir.pareto_points.is_empty());
+}
+
+#[test]
+fn preflight_scan_detects_single_and_multiline_secrets_scrubs_notes_and_enforces_cap() {
+    let fake_gh = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let fake_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtest\n-----END PRIVATE KEY-----";
+    let reply = preflight_scan(YukonPreflightRequest {
+        files: vec![
+            YukonPreflightFile {
+                path: "solution-arm/lib.rs".into(),
+                content: format!("// ok line 1\nconst TOKEN: &str = \"{fake_gh}\";\n"),
+            },
+            YukonPreflightFile {
+                path: "solution-arm/key.pem".into(),
+                content: format!("# header\n{fake_pem}\n"),
+            },
+        ],
+        notes: Some(format!(
+            "Tested on /Users/alice/dev with {fake_gh}, contact alice@example.com about ProjectOrion"
+        )),
+        private_terms: vec!["ProjectOrion".into()],
+    })
+    .unwrap();
+
+    assert!(reply.findings.iter().any(|f| f.path == "solution-arm/lib.rs" && f.line == 2));
+    assert!(reply.findings.iter().any(|f| f.path == "solution-arm/key.pem" && f.line == 2));
+    // Findings must NEVER retain raw secret bytes.
+    let serialized = serde_json::to_string(&reply.findings).unwrap();
+    assert!(!serialized.contains(&fake_gh));
+    assert!(!serialized.contains("MIIEvQIBADAN"));
+
+    let clean = reply.scrubbed_notes.expect("scrubbed notes present");
+    assert!(!clean.contains(&fake_gh));
+    assert!(!clean.contains("alice@example.com"));
+    assert!(!clean.contains("/Users/alice/dev"));
+    assert!(!clean.contains("ProjectOrion"));
+    assert!(reply.scrubbed_count >= 4);
+
+    // Oversized > 16 MiB fails closed with yukon_oversized.
+    let oversized = preflight_scan(YukonPreflightRequest {
+        files: vec![YukonPreflightFile {
+            path: "solution-arm/huge.txt".into(),
+            content: "a".repeat(PREFLIGHT_MAX_BYTES + 1),
+        }],
+        notes: None,
+        private_terms: vec![],
+    });
+    assert_eq!(oversized.unwrap_err().code(), "yukon_oversized");
+}
+
+#[tokio::test]
+async fn tor_socks_proxy_validation_rejects_non_loopback_and_traversal() {
+    for bad_proxy in ["socks5h://evil.example:9050", "unix:/tmp/../escape.sock", "http://127.0.0.1:9050"] {
+        let res = run_with_base(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1/SKILL.md",
+            SecurityProfile::PrivateCloud,
+            false,
+            true,
+            Some(bad_proxy),
+            YukonRequest::Catalog { request_id: None },
+        )
+        .await;
+        assert_eq!(res.unwrap_err().code(), "yukon_needs_tor", "expected rejection for {bad_proxy}");
+    }
 }

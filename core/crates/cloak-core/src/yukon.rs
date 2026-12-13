@@ -1,12 +1,15 @@
 //! Public read-only Yukon discovery, history decoding, pinned guidance fetch,
-//! canonical DTO projection, and lossless signed decimal leaderboard ranking.
+//! canonical DTO projection, lossless signed decimal leaderboard & frontier
+//! progression, 2D Pareto analysis, and offline `PrivacyShield` pre-flight scanning.
 //!
 //! Cloak never invokes the `yukon` CLI, never sends credentials or submissions,
 //! and enforces fail-closed security profile, offline, Tor, redirect, byte-cap,
 //! and `Retry-After` boundaries here.
 
 use crate::{
-    SecurityProfile,
+    PrivacyShield, SecurityProfile,
+    regents_work::validate_tor_socks_proxy,
+    scrub_engine::ScrubEngine,
     taskmarket_tempo::TorSocksResolver,
     work_http::{self, BoundedReadError, InFlightRegistry},
 };
@@ -14,7 +17,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::{cmp::Ordering, collections::{HashMap, HashSet}, sync::LazyLock, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub use crate::work_http::parse_retry_after_seconds;
@@ -23,6 +31,7 @@ pub const DEFAULT_API_BASE: &str = "https://api.yukon.org";
 pub const DEFAULT_GUIDANCE_URL: &str = "https://regents.sh/keyfleet/skills/yukon/SKILL.md";
 pub const CATALOG_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const HISTORY_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const PREFLIGHT_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const GUIDANCE_EXACT_BYTES: usize = 6_946;
 pub const GUIDANCE_PINNED_SHA256: &str = "ef0eb3fd571e68ba283d62d56e251a02d8f699b1ebc5fe8d3f791dfd43415e64";
 pub const LABINIUS_ARM_ID: &str = "7fad96f1-b6aa-4799-9fa9-39ea77e9ebf6";
@@ -30,6 +39,8 @@ pub const LABINIUS_X86_ID: &str = "77b7cea5-4441-44a8-bb7b-eef3bdd108ea";
 const INKLING_ID: &str = "070c4841-7475-4a61-8971-de8bbecc0d20";
 const LABINIUS_REPO: &str = "https://github.com/Layr-Labs/labinius-fast-challenge";
 const LABINIUS_REF: &str = "881029e44fd75cbee853cfa046421e2b795cab6b";
+const MAX_PLOT_POINTS: usize = 200;
+const MAX_PREFLIGHT_FINDINGS: usize = 128;
 
 const CRYPTO_PAGES: &[(&str, &str)] = &[
     ("2aacb053-5a7f-4460-beba-97498945412f", "labinius"), ("540711e8-58e9-4586-a576-610569d8dcbb", "evmfast"),
@@ -66,7 +77,7 @@ pub struct YukonObjective { pub name: String, pub direction: String }
 #[serde(rename_all = "camelCase")]
 pub struct YukonDetailLine { pub text: String, pub mono: bool }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct YukonTrack {
     pub id: Uuid,
@@ -79,8 +90,8 @@ pub struct YukonTrack {
     #[serde(default, skip_serializing)] pub hardware: Option<String>,
     #[serde(default, skip_serializing)] pub direction: Option<String>,
     #[serde(default, skip_serializing)] pub mode: Option<String>,
-    #[serde(default, skip_serializing)] pub editable_paths: Option<Vec<String>>,
-    #[serde(default, skip_serializing)] pub objectives: Option<Vec<YukonObjective>>,
+    #[serde(default)] pub editable_paths: Option<Vec<String>>,
+    #[serde(default)] pub objectives: Option<Vec<YukonObjective>>,
     #[serde(default, skip_serializing)] pub current_best_score_exact: Option<String>,
     #[serde(default, skip_serializing, deserialize_with = "deserialize_opt_raw_number")] pub current_best_score: Option<String>,
     #[serde(default, skip_serializing)] pub source_ref: Option<String>,
@@ -90,7 +101,7 @@ pub struct YukonTrack {
     #[serde(default, skip_serializing)] pub deleted_at: Option<String>,
     #[serde(default, skip_serializing)] pub hidden: Option<bool>,
     #[serde(default, skip_serializing)] pub dependency_declaration_required: Option<bool>,
-    #[serde(default, skip_serializing)] pub max_submission_bytes: Option<u64>,
+    #[serde(default)] pub max_submission_bytes: Option<u64>,
     #[serde(default)] pub title: String,
     #[serde(default)] pub page: Option<String>,
     #[serde(default)] pub crypto: bool,
@@ -100,11 +111,13 @@ pub struct YukonTrack {
     #[serde(default)] pub measure: String,
     #[serde(default)] pub can_inspect: bool,
     #[serde(default)] pub eval_key: String,
+    #[serde(default)] pub best_score_value: Option<f64>,
+    #[serde(default)] pub higher_is_better: Option<bool>,
     #[serde(default)] pub summary_lines: Vec<String>,
     #[serde(default)] pub rule_lines: Vec<YukonDetailLine>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct YukonReceipt {
     pub id: Uuid,
@@ -124,21 +137,54 @@ pub struct YukonReceipt {
     #[serde(default, skip_serializing, deserialize_with = "deserialize_opt_raw_number")] pub official_score: Option<String>,
     #[serde(default, skip_serializing)] pub claimed_score_exact: Option<String>,
     #[serde(default, skip_serializing, deserialize_with = "deserialize_opt_raw_number")] pub claimed_score: Option<String>,
+    #[serde(default, skip_serializing, alias = "officialObjectives")] pub objective_scores: Option<serde_json::Value>,
     #[serde(default)] pub solver: String,
     #[serde(default)] pub decision: String,
     #[serde(default)] pub score: Option<String>,
+    #[serde(default)] pub score_value: Option<f64>,
+    #[serde(default)] pub claimed_score_text: Option<String>,
+    #[serde(default)] pub objective_values: Vec<f64>,
+    #[serde(default)] pub is_accepted: bool,
+    #[serde(default)] pub submitted_rev: Option<String>,
+    #[serde(default)] pub evaluated_rev: Option<String>,
+    #[serde(default)] pub promoted_rev: Option<String>,
     #[serde(default)] pub details: Vec<YukonDetailLine>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonFrontierPoint {
+    pub id: Uuid,
+    pub solver: String,
+    pub created_at: Option<String>,
+    pub score_text: String,
+    pub score_value: f64,
+    pub is_record: bool,
+    pub promoted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonParetoPoint {
+    pub id: Uuid,
+    pub solver: String,
+    pub x: f64,
+    pub y: f64,
+    pub on_frontier: bool,
+    pub promoted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct YukonLeaderboard {
     pub leader_ids: Vec<Uuid>,
     pub unranked_reason: Option<String>,
     pub eval_key: String,
+    #[serde(default)] pub frontier: Vec<YukonFrontierPoint>,
+    #[serde(default)] pub pareto_points: Vec<YukonParetoPoint>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum YukonReply {
     Catalog { tracks: Vec<YukonTrack>, fetched_at: String },
@@ -146,6 +192,37 @@ pub enum YukonReply {
     Guidance { content: String },
     Cancelled,
     RateLimited { retry_after_secs: u64, message: String },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct YukonPreflightFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct YukonPreflightRequest {
+    #[serde(default)] pub files: Vec<YukonPreflightFile>,
+    #[serde(default)] pub notes: Option<String>,
+    #[serde(default)] pub private_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonPreflightFinding {
+    pub path: String,
+    pub line: usize,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YukonPreflightReply {
+    pub findings: Vec<YukonPreflightFinding>,
+    pub scrubbed_notes: Option<String>,
+    pub scrubbed_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -180,6 +257,22 @@ fn prefer(exact: Option<&str>, fallback: Option<&str>) -> Option<String> {
     exact.map(str::trim).filter(|s| !s.is_empty()).or(fallback).map(ToOwned::to_owned)
 }
 
+fn parse_finite_f64(raw: Option<&str>) -> Option<f64> {
+    raw.and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+}
+
+fn extract_objective_values(val: Option<&serde_json::Value>) -> Vec<f64> {
+    match val {
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|v| v.as_f64()).filter(|n| n.is_finite()).take(8).collect(),
+        Some(serde_json::Value::Object(map)) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            keys.into_iter().filter_map(|k| map.get(k).and_then(|v| v.as_f64())).filter(|n| n.is_finite()).take(8).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn detail_lines<const N: usize>(items: [(Option<String>, bool); N]) -> Vec<YukonDetailLine> {
     items.into_iter().filter_map(|(t, mono)| t.map(|text| YukonDetailLine { text, mono })).collect()
 }
@@ -210,6 +303,12 @@ fn enrich_track(t: &mut YukonTrack) {
         _ => t.hardware.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .unwrap_or("Check the repository for hardware requirements.").into(),
     };
+    t.higher_is_better = match t.direction.as_deref() {
+        Some("+") => Some(true),
+        Some("-") => Some(false),
+        _ if lab => Some(false),
+        _ => None,
+    };
     t.measure = if lab {
         "Median of five trials · ms · lower wins".into()
     } else if t.mode.as_deref() == Some("pareto") {
@@ -217,11 +316,18 @@ fn enrich_track(t: &mut YukonTrack) {
     } else {
         match t.direction.as_deref() { Some("+") => "Higher wins", Some("-") => "Lower wins", _ => "Direction unknown" }.into()
     };
+    let dir_part = if t.mode.as_deref() == Some("pareto") {
+        t.objectives.as_deref().unwrap_or(&[]).iter().take(2)
+            .map(|obj| match obj.direction.as_str() { "+" => '+', "-" => '-', _ => '?' })
+            .collect()
+    } else {
+        t.direction.clone().unwrap_or_default()
+    };
     t.eval_key = format!(
         "{}:{}:{}",
         t.active_evaluation_id.map(|u| u.hyphenated().to_string()).unwrap_or_default(),
         t.mode.as_deref().unwrap_or(""),
-        t.direction.as_deref().unwrap_or(""),
+        dir_part,
     );
     let expected_dir = if pilot == Some("arm") { "solution-arm" } else { "solution" };
     t.can_inspect = lab
@@ -230,7 +336,9 @@ fn enrich_track(t: &mut YukonTrack) {
         && t.root_dir.is_none()
         && t.editable_paths.as_deref().is_some_and(|p| p == [expected_dir]);
     t.summary_lines.clear();
-    if let Some(best) = prefer(t.current_best_score_exact.as_deref(), t.current_best_score.as_deref()) {
+    let best = prefer(t.current_best_score_exact.as_deref(), t.current_best_score.as_deref());
+    t.best_score_value = parse_finite_f64(best.as_deref());
+    if let Some(best) = best {
         t.summary_lines.push(format!("Catalog best · {best}{}", if lab { " ms" } else { "" }));
     }
     for obj in t.objectives.as_deref().unwrap_or(&[]) {
@@ -252,6 +360,7 @@ fn enrich_track(t: &mut YukonTrack) {
 fn enrich_receipt(r: &mut YukonReceipt) {
     r.solver = r.solver_username.as_deref().map(single_line).filter(|s| !s.is_empty())
         .or_else(|| r.solver_account_id.map(|u| u.hyphenated().to_string())).unwrap_or_else(|| "Unknown solver".into());
+    r.is_accepted = r.status.as_deref() == Some("accepted");
     r.decision = match r.status.as_deref() {
         Some(s @ ("accepted" | "rejected" | "cancelled" | "failed" | "queued" | "running" | "pending" | "interrupted")) => {
             let mut chars = s.chars();
@@ -264,10 +373,15 @@ fn enrich_receipt(r: &mut YukonReceipt) {
         }
     };
     r.score = prefer(r.official_score_exact.as_deref(), r.official_score.as_deref());
-    let claimed = prefer(r.claimed_score_exact.as_deref(), r.claimed_score.as_deref());
+    r.score_value = parse_finite_f64(r.score.as_deref());
+    r.claimed_score_text = prefer(r.claimed_score_exact.as_deref(), r.claimed_score.as_deref());
+    r.objective_values = extract_objective_values(r.objective_scores.as_ref());
+    r.submitted_rev = r.submission_commit_sha.clone();
+    r.evaluated_rev = r.evaluated_commit_sha.clone();
+    r.promoted_rev = r.promoted_source_ref.clone();
     r.details = detail_lines([
         (r.solver_account_id.map(|u| format!("Solver ID · {}", u.hyphenated())), true),
-        (claimed.map(|s| format!("Claimed · {s}")), false),
+        (r.claimed_score_text.as_ref().map(|s| format!("Claimed · {s}")), false),
         (r.rejection_reason.clone(), false),
         (r.promotion_reason.clone(), false),
         (r.evaluation_id.map(|u| format!("Evaluation · {}", u.hyphenated())), true),
@@ -343,24 +457,102 @@ fn cmp_plain_decimal(a: (bool, &str, &str), b: (bool, &str, &str)) -> Ordering {
     }
 }
 
-/// Arbitrary-precision signed plain-decimal scalar leaderboard; fails closed on conflicts.
+fn is_promoted(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.eq_ignore_ascii_case("promoted"))
+}
+
+fn build_pareto_points(track_id: Uuid, eval_id: Uuid, dirs: &str, submissions: &[YukonReceipt]) -> Vec<YukonParetoPoint> {
+    let bytes = dirs.as_bytes();
+    if bytes.len() < 2 || !matches!(bytes[0], b'+' | b'-') || !matches!(bytes[1], b'+' | b'-') {
+        return Vec::new();
+    }
+    let (max_x, max_y) = (bytes[0] == b'+', bytes[1] == b'+');
+    let mut pts: Vec<YukonParetoPoint> = submissions.iter()
+        .filter(|r| r.benchmark_id == track_id && r.evaluation_id == Some(eval_id) && r.status.as_deref() == Some("accepted"))
+        .filter_map(|r| {
+            let (&x, &y) = (r.objective_values.first()?, r.objective_values.get(1)?);
+            Some(YukonParetoPoint {
+                id: r.id, solver: if r.solver.is_empty() { "Unknown solver".into() } else { r.solver.clone() },
+                x, y, on_frontier: false, promoted: is_promoted(r.promotion_status.as_deref()),
+            })
+        })
+        .collect();
+    for i in 0..pts.len() {
+        let (ix, iy) = (pts[i].x, pts[i].y);
+        let dominated = pts.iter().enumerate().any(|(j, other)| {
+            if i == j { return false }
+            let bx = if max_x { other.x >= ix } else { other.x <= ix };
+            let by = if max_y { other.y >= iy } else { other.y <= iy };
+            let sx = if max_x { other.x > ix } else { other.x < ix };
+            let sy = if max_y { other.y > iy } else { other.y < iy };
+            bx && by && (sx || sy)
+        });
+        pts[i].on_frontier = !dominated;
+    }
+    pts.sort_by(|a, b| b.on_frontier.cmp(&a.on_frontier).then_with(|| a.x.total_cmp(&b.x)).then_with(|| a.id.cmp(&b.id)));
+    pts.truncate(MAX_PLOT_POINTS);
+    pts
+}
+
+fn build_frontier_points(
+    mut ordered: Vec<(&YukonReceipt, (bool, &str, &str), &str)>,
+    higher_wins: bool,
+) -> Vec<YukonFrontierPoint> {
+    ordered.sort_by(|a, b| {
+        a.0.created_at.as_deref().unwrap_or("").cmp(b.0.created_at.as_deref().unwrap_or("")).then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    let mut best: Option<(bool, &str, &str)> = None;
+    let mut all = Vec::with_capacity(ordered.len());
+    for (row, dec, raw_text) in ordered {
+        let Some(score_value) = parse_finite_f64(Some(raw_text)) else { continue };
+        let is_record = best.is_none_or(|prev| {
+            let ord = cmp_plain_decimal(dec, prev);
+            if higher_wins { ord == Ordering::Greater } else { ord == Ordering::Less }
+        });
+        if is_record { best = Some(dec); }
+        all.push(YukonFrontierPoint {
+            id: row.id, solver: if row.solver.is_empty() { "Unknown solver".into() } else { row.solver.clone() },
+            created_at: row.created_at.clone(), score_text: raw_text.to_owned(),
+            score_value, is_record, promoted: is_promoted(row.promotion_status.as_deref()),
+        });
+    }
+    if all.len() <= MAX_PLOT_POINTS { return all }
+    let (last_idx, stride) = (all.len() - 1, (all.len() / MAX_PLOT_POINTS).max(2));
+    let sampled: Vec<_> = all.into_iter().enumerate()
+        .filter(|(idx, pt)| pt.is_record || pt.promoted || *idx == 0 || *idx == last_idx || *idx % stride == 0)
+        .map(|(_, pt)| pt)
+        .collect();
+    if sampled.len() <= MAX_PLOT_POINTS { return sampled }
+    let mut records: Vec<_> = sampled.into_iter().filter(|p| p.is_record || p.promoted).collect();
+    records.truncate(MAX_PLOT_POINTS);
+    records
+}
+
+/// Arbitrary-precision signed plain-decimal scalar leaderboard, frontier progression,
+/// and 2D Pareto analysis; fails closed on exact/numeric score conflicts.
 pub fn rank_leaderboard(track_id: Uuid, key: &str, submissions: &[YukonReceipt]) -> YukonLeaderboard {
-    let mk = |ids: Vec<Uuid>, reason: Option<&str>| YukonLeaderboard {
-        leader_ids: ids, unranked_reason: reason.map(Into::into), eval_key: key.to_owned(),
+    let mk = |ids: Vec<Uuid>, reason: Option<&str>, frontier: Vec<YukonFrontierPoint>, pareto_points: Vec<YukonParetoPoint>| YukonLeaderboard {
+        leader_ids: ids,
+        unranked_reason: reason.map(Into::into),
+        eval_key: key.to_owned(),
+        frontier,
+        pareto_points,
     };
     let mut parts = key.splitn(3, ':');
     let eval_id = parts.next().and_then(|s| Uuid::parse_str(s).ok());
     let mode = parts.next().unwrap_or("");
     let direction = parts.next().unwrap_or("");
     let Some(eval_id) = eval_id else {
-        return mk(vec![], Some("Current evaluation unknown. Public results remain unranked."));
+        return mk(vec![], Some("Current evaluation unknown. Public results remain unranked."), vec![], vec![]);
     };
+    let pareto_points = if mode == "pareto" { build_pareto_points(track_id, eval_id, direction, submissions) } else { vec![] };
     let higher_wins = match (mode, direction) {
         ("scalar", "+") => true,
         ("scalar", "-") => false,
-        _ => return mk(vec![], Some("No comparable scalar ranking for this track. Check Yukon for official standings.")),
+        _ => return mk(vec![], Some("No comparable scalar ranking for this track. Check Yukon for official standings."), vec![], pareto_points),
     };
     let mut best: HashMap<Uuid, ((bool, &str, &str), Uuid)> = HashMap::new();
+    let mut frontier_entries = Vec::new();
     for row in submissions {
         if row.benchmark_id != track_id || row.evaluation_id != Some(eval_id) || row.status.as_deref() != Some("accepted") {
             continue;
@@ -369,16 +561,17 @@ pub fn rank_leaderboard(track_id: Uuid, key: &str, submissions: &[YukonReceipt])
         let (exact, numeric) = (row.official_score_exact.as_deref(), row.official_score.as_deref());
         let (Some(primary), secondary) = (exact.or(numeric), exact.and(numeric)) else { continue };
         let Some(parsed) = parse_plain_decimal(primary) else {
-            return mk(vec![], Some("Official scores use an unsupported format. Public history remains unranked."));
+            return mk(vec![], Some("Official scores use an unsupported format. Public history remains unranked."), vec![], vec![]);
         };
         if let Some(other) = secondary {
             let Some(other_parsed) = parse_plain_decimal(other) else {
-                return mk(vec![], Some("Official scores use an unsupported format. Public history remains unranked."));
+                return mk(vec![], Some("Official scores use an unsupported format. Public history remains unranked."), vec![], vec![]);
             };
             if cmp_plain_decimal(parsed, other_parsed) != Ordering::Equal {
-                return mk(vec![], Some("Official score fields disagreed. Public history remains unranked."));
+                return mk(vec![], Some("Official score fields disagreed. Public history remains unranked."), vec![], vec![]);
             }
         }
+        frontier_entries.push((row, parsed, primary));
         let replace = match best.get(&solver) {
             None => true,
             Some((prev, prev_id)) => {
@@ -391,14 +584,55 @@ pub fn rank_leaderboard(track_id: Uuid, key: &str, submissions: &[YukonReceipt])
         }
     }
     if best.is_empty() {
-        return mk(vec![], Some("No comparable accepted scores. Check Yukon for official rankings and multi-objective results."));
+        return mk(vec![], Some("No comparable accepted scores. Check Yukon for official rankings and multi-objective results."), vec![], vec![]);
     }
+    let frontier = build_frontier_points(frontier_entries, higher_wins);
     let mut ranked: Vec<_> = best.into_values().collect();
     ranked.sort_by(|(a_val, a_id), (b_val, b_id)| {
         let ord = if higher_wins { cmp_plain_decimal(*b_val, *a_val) } else { cmp_plain_decimal(*a_val, *b_val) };
         ord.then_with(|| a_id.cmp(b_id))
     });
-    mk(ranked.into_iter().take(10).map(|(_, id)| id).collect(), None)
+    mk(ranked.into_iter().take(10).map(|(_, id)| id).collect(), None, frontier, vec![])
+}
+
+/// Pure offline Privacy Shield scan for editable scope files and submission/discussion drafts.
+/// Never retains raw secret values and never performs network I/O.
+pub fn preflight_scan(req: YukonPreflightRequest) -> Result<YukonPreflightReply, YukonError> {
+    let total_bytes: usize = req.files.iter().map(|f| f.content.len()).sum::<usize>()
+        .saturating_add(req.notes.as_ref().map_or(0, String::len));
+    if total_bytes > PREFLIGHT_MAX_BYTES {
+        return Err(YukonError::new("yukon_oversized", "Pre-flight scan input exceeded the 16 MiB safety limit."));
+    }
+    let mut findings = Vec::new();
+    for file in &req.files {
+        if findings.len() >= MAX_PREFLIGHT_FINDINGS { break }
+        let whole = PrivacyShield::detect_secrets(&file.content);
+        if whole.is_empty() { continue }
+        let mut matched_kinds = HashSet::new();
+        for (idx, line) in file.content.lines().enumerate() {
+            for hit in PrivacyShield::detect_secrets(line) {
+                matched_kinds.insert(hit.kind.clone());
+                findings.push(YukonPreflightFinding { path: file.path.clone(), line: idx + 1, kind: hit.kind });
+                if findings.len() >= MAX_PREFLIGHT_FINDINGS { break }
+            }
+            if findings.len() >= MAX_PREFLIGHT_FINDINGS { break }
+        }
+        for hit in whole {
+            if findings.len() >= MAX_PREFLIGHT_FINDINGS { break }
+            if !matched_kinds.contains(&hit.kind) {
+                let pem_line = file.content.lines().position(|l| l.contains("PRIVATE KEY")).map_or(1, |i| i + 1);
+                findings.push(YukonPreflightFinding { path: file.path.clone(), line: pem_line, kind: hit.kind });
+            }
+        }
+    }
+    let (scrubbed_notes, scrubbed_count) = match req.notes {
+        Some(notes) => {
+            let res = ScrubEngine::scrub_text(&notes, true, &req.private_terms);
+            (Some(res.scrubbed), res.secret_count + res.entity_count)
+        }
+        None => (None, 0),
+    };
+    Ok(YukonPreflightReply { findings, scrubbed_notes, scrubbed_count })
 }
 
 pub async fn run(
@@ -433,10 +667,12 @@ pub async fn run_with_base(
         Err("canceled") => return Ok(YukonReply::Cancelled),
         Err(_) => return Err(YukonError::new("yukon_in_progress", "Request already in progress.")),
     };
+    let tor_msg = "Start Tor to read public Yukon data, or turn off Tor for cloud connections.";
+    validate_tor_socks_proxy(via_tor, tor_socks_proxy, tor_msg).map_err(|m| YukonError::new("yukon_needs_tor", m))?;
     let unreach = || YukonError::new("yukon_unreachable", "Couldn’t reach Yukon. Check your connection and retry.");
     let tor = TorSocksResolver::new(tor_socks_proxy.map(ToOwned::to_owned));
     let client = tor.build_http_client(
-        via_tor, Duration::from_secs(60), None, "Start Tor to read public Yukon data, or turn off Tor for cloud connections.",
+        via_tor, Duration::from_secs(60), None, tor_msg,
         |m| YukonError::new("yukon_needs_tor", m), |_| unreach(),
     )?;
     let fetch_fut = async {

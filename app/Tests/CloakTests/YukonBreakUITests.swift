@@ -69,4 +69,56 @@ struct YukonBreakUITests {
         #expect(receipts.filter { $0.matches("Đặng Thị") }.count == 1)
         #expect(receipts.filter { $0.matches("10000000-0000-4000-8000-000000000777") }.count == 1)
     }
+
+    @MainActor
+    @Test("Phase 2 /break-ui worst-case charts, trials, byte caps, and RTL/XSS hypotheses")
+    func phase2WorstCaseChartsTrialsAndSanitization() throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "yukon-breakui-p2-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1,000-point frontier & Pareto arrays with non-finite outliers and extreme magnitudes.
+        let frontier: [YukonFrontierPoint] = (0..<1000).map { i in
+            let solver = i == 0 ? "نور الهدى · [xss](javascript:alert(1))" : "s-\(i)"
+            let scoreText = i == 5 ? "NaN" : "\(1000 - i)"
+            let scoreValue: Double = i == 5 ? .nan : (i == 6 ? .infinity : Double(1000 - i))
+            return YukonFrontierPoint(
+                id: UUID(), solver: solver, scoreText: scoreText,
+                scoreValue: scoreValue, isRecord: i % 100 == 0, promoted: i == 900
+            )
+        }
+        let pareto: [YukonParetoPoint] = (0..<1000).map { i in
+            let x: Double = i == 3 ? .nan : Double(i)
+            let y: Double = i == 4 ? -.infinity : Double(1000 - i)
+            return YukonParetoPoint(
+                id: UUID(), solver: "p-\(i)", x: x, y: y,
+                onFrontier: i < 50, promoted: i == 0
+            )
+        }
+        let board = YukonLeaderboard(leaderIds: [], evalKey: "1:scalar:-", frontier: frontier, paretoPoints: pareto)
+        #expect(board.frontier.filter { $0.scoreValue.isFinite }.count == 998)
+        #expect(board.paretoPoints.filter { $0.x.isFinite && $0.y.isFinite }.count == 998)
+
+        // Huge maxSubmissionBytes + 0-trial / identical-trial experiments + overlong RTL/XSS hypothesis truncation.
+        let hugeJSON = """
+        {"id":"\(UUID().uuidString)","name":"huge-bench","status":"open","title":"Huge Bench","requirements":"Check repo","measure":"Lower wins","evalKey":"1:scalar:-","maxSubmissionBytes":18446744073709551615,"crypto":false,"linuxRequired":false,"canInspect":false,"summaryLines":[],"ruleLines":[]}
+        """
+        let hugeTrack = try JSONDecoder().decode(YukonTrack.self, from: Data(hugeJSON.utf8))
+        #expect(hugeTrack.maxSubmissionBytes == UInt64.max)
+
+        let store = YukonStore(directory: tmp)
+        store.select(hugeTrack)
+        let longHyp = String(repeating: "أ", count: 500)
+        let longPath = String(repeating: "a/", count: 150)
+        let exp = try #require(store.addExperiment(lens: .transfer, hypothesis: longHyp, targetFile: longPath, baselineMs: .infinity))
+        #expect(exp.hypothesis.count == 240)
+        #expect(exp.targetFile.count == 160)
+        #expect(exp.baselineMs == nil)
+        #expect(exp.medianMs == nil)
+
+        // Identical trial samples produce exact median with zero spread (division-by-zero safe in strip view).
+        for _ in 0..<5 { store.recordTrial(42.5, for: exp.id) }
+        let updated = try #require(store.trackState.experiments.first)
+        #expect(updated.medianMs == 42.5)
+        #expect(updated.spreadMs?.min == 42.5 && updated.spreadMs?.max == 42.5)
+    }
 }

@@ -1,4 +1,5 @@
 import CloakControl
+import CloakFFI
 import CryptoKit
 import Darwin
 import Foundation
@@ -12,16 +13,36 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
         public let executable: Bool?
     }
 
+    public struct DiffSummary: Equatable, Sendable {
+        public let added: Int
+        public let changed: Int
+        public let removed: Int
+        public let byteDelta: Int
+    }
+
     public let date: Date
     public let files: [Entry]
     public let manifest, folder: String
     public var reviewedAt: Date?
+    public let preflightFindings: [YukonPreflightFinding]?
 
     public static let supportedManifest = "626ddcd8618c9b691a783655fd26c6a99abe8d63ea79d318229ad2627d7c900a"
+
+    public var totalBytes: Int {
+        files.reduce(0) { $0 + $1.bytes }
+    }
 
     public func matches(arm: Bool) -> Bool {
         folder == (arm ? "solution-arm" : "solution") && manifest == Self.supportedManifest
             && !files.isEmpty && files.allSatisfy { $0.id.hasPrefix(folder + "/") }
+    }
+
+    public static func diffSummary(current: YukonCandidate, previous: YukonCandidate) -> DiffSummary {
+        let old = Dictionary(previous.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let added = current.files.filter { old[$0.id] == nil }.count
+        let changed = current.files.filter { if let prev = old[$0.id] { return prev != $0 } else { return false } }.count
+        let removed = Set(old.keys).subtracting(current.files.map(\.id)).count
+        return DiffSummary(added: added, changed: changed, removed: removed, byteDelta: current.totalBytes - previous.totalBytes)
     }
 
     @concurrent public static func inspect(_ root: URL, arm: Bool) async throws -> Self {
@@ -33,6 +54,7 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
         guard hash == supportedManifest else { throw CocoaError(.fileReadCorruptFile) }
         let solution = try ApprovedCollectionDirectory(source)
         var files: [Entry] = []
+        var scanInputs: [PreflightInput] = []
         var remaining = 16 * 1024 * 1024
         var readFailed = false
         guard let entries = FileManager.default.enumerator(
@@ -61,20 +83,32 @@ public struct YukonCandidate: Codable, Sendable, Equatable {
             }
             let (data, executable) = try solution.readEntry(file, limit: remaining, requireSingleLink: true)
             remaining -= data.count
+            let relPath = try checkout.relativePath(of: file)
+            let isBinary = data.contains(0) || !isValidUTF8(data)
+            if !isBinary, let text = String(data: data, encoding: .utf8) {
+                scanInputs.append(PreflightInput(path: relPath, content: text))
+            }
             files.append(Entry(
-                id: try checkout.relativePath(of: file),
-                digest: SHA256.hash(data: data).cloakHexString,
-                bytes: data.count,
-                binary: data.contains(0) || !isValidUTF8(data),
-                executable: executable
+                id: relPath, digest: SHA256.hash(data: data).cloakHexString,
+                bytes: data.count, binary: isBinary, executable: executable
             ))
         }
         if readFailed { throw CocoaError(.fileReadNoPermission) }
         try solution.check()
         try checkout.check()
         guard !files.isEmpty else { throw CocoaError(.fileReadUnknown) }
-        return Self(date: .now, files: files.sorted { $0.id < $1.id }, manifest: hash, folder: folder)
+        // Run offline PrivacyShield scan in memory before discarding source bytes.
+        let findings: [YukonPreflightFinding]? = (try? CloakFFI.invoke(
+            "yukon.preflight_scan", params: PreflightPayload(files: scanInputs)
+        ) as YukonPreflightReply)?.findings
+        return Self(
+            date: .now, files: files.sorted { $0.id < $1.id },
+            manifest: hash, folder: folder, reviewedAt: nil, preflightFindings: findings
+        )
     }
+
+    private struct PreflightInput: Encodable, Sendable { let path, content: String }
+    private struct PreflightPayload: Encodable, Sendable { let files: [PreflightInput] }
 
     private static func isValidUTF8(_ data: Data) -> Bool {
         var decoder = UTF8()

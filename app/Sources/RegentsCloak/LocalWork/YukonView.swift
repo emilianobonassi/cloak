@@ -11,11 +11,13 @@ struct YukonView: View {
     let door: Door
     let visible, chatAvailable: Bool
     let openDraft: (String) -> Void
+    let onExternalURL: (URL) -> Void
     @State private var expandedDescriptions: Set<UUID> = []
     @State private var tools: YukonToolStatus?
     @State private var toolCheckToken = 0
 
     private static let agentNames = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi"]
+    private static let teeRoutes: Set<Door.MacRoute> = [.phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified]
 
     private var policy: YukonStore.TransportPolicy {
         .init(
@@ -29,6 +31,34 @@ struct YukonView: View {
 
     private var online: Bool { policy.isOnline }
     private var agentName: String { Self.agentNames[settings.yukonRunnerConfig.agentCLI] ?? "Unknown agent" }
+
+    private var privateTermsList: [String] {
+        settings.doorPrivateTerms
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+    }
+
+    private var observedAttribution: YukonObservedAttribution {
+        let matched = door.requests.filter { req in
+            req.senderName?.caseInsensitiveCompare(agentName) == .orderedSame
+                || req.senderName?.caseInsensitiveCompare(settings.yukonRunnerConfig.agentCLI) == .orderedSame
+        }
+        guard !matched.isEmpty else { return .empty }
+        let models = Array(Set(matched.compactMap(\.model).filter { !$0.isEmpty })).sorted()
+        let routes = Array(Set(matched.compactMap { $0.route?.providerName })).sorted()
+        return YukonObservedAttribution(
+            requestCount: matched.count,
+            models: models,
+            routes: routes,
+            promptTokens: matched.compactMap(\.promptTokens).reduce(0, +),
+            completionTokens: matched.compactMap(\.completionTokens).reduce(0, +),
+            cachedPromptTokens: matched.compactMap(\.cachedPromptTokens).reduce(0, +),
+            chargedMicroUSD: matched.compactMap(\.chargedMicroUSD).reduce(0, +),
+            teeVerifiedCount: matched.filter { r in r.route.map { Self.teeRoutes.contains($0) } == true }.count,
+            secretsBlockedCount: matched.filter { $0.blockedSecret != nil }.count
+        )
+    }
 
     var body: some View {
         TimelineView(.explicit(store.scheduleDates())) { clock in
@@ -72,6 +102,12 @@ struct YukonView: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading).background(.bar).focusSection()
+    }
+
+    private func externalLink(_ title: String, url: URL) -> some View {
+        Button { onExternalURL(url) } label: {
+            Label(title, systemImage: "arrow.up.right.square").font(.callout)
+        }.buttonStyle(.link)
     }
 
     private func banner(icon: String, text: String, tint: Color? = nil, button: String, action: @escaping () -> Void) -> some View {
@@ -127,7 +163,7 @@ struct YukonView: View {
                     if let until = store.retryAfter, until > now {
                         StatusPill("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention).fixedSize()
                     }
-                    if online { Link("Yukon Points", destination: URL(string: "https://www.yukon.org/leaderboard")!) }
+                    if online { externalLink("Yukon Points", url: URL(string: "https://www.yukon.org/leaderboard")!) }
                 }
             }
         }
@@ -180,10 +216,15 @@ struct YukonView: View {
         YukonLine(text: track.requirements)
         YukonLine(text: track.deadline.map { "Deadline · \($0.formatted())" } ?? "Deadline unknown", secondary: track.deadline == nil, digits: true)
         ForEach(Array(track.summaryLines.enumerated()), id: \.offset) { _, line in YukonLine(text: line, digits: true) }
+        if let history = store.trackState.history {
+            frontierChart(for: track, history: history)
+        }
         TMFlowLayout(spacing: 8) {
             Button("Leaderboard and results") { store.page = .submissions }
-            Button("Review run") { store.page = .runs }
-            if online, let page = track.page, let url = URL(string: "https://www.yukon.org/\(page)") { Link("Challenge", destination: url) }
+            Button("Open research lab") { store.page = .runs }
+            if online, let page = track.page, let url = URL(string: "https://www.yukon.org/\(page)") {
+                externalLink("Challenge", url: url)
+            }
         }
         DisclosureGroup("Source and rules") {
             detailLines(track.ruleLines)
@@ -198,13 +239,35 @@ struct YukonView: View {
             }
             if online, let source = track.sourceUrl, let url = URL(string: source),
                url.scheme == "https", url.host == "github.com", url.user == nil, url.password == nil {
-                DownloadSourceLink(url: url)
+                Button { onExternalURL(url) } label: {
+                    YukonLine(text: url.absoluteString, mono: true)
+                }.buttonStyle(.link)
             }
             if online && track.labinius {
                 TMFlowLayout(spacing: 12) {
-                    Link("Labinius terms", destination: URL(string: "https://www.yukon.org/labinius/terms")!)
-                    Link("Labinius privacy", destination: URL(string: "https://www.yukon.org/labinius/privacy")!)
+                    externalLink("Labinius terms", url: URL(string: "https://www.yukon.org/labinius/terms")!)
+                    externalLink("Labinius privacy", url: URL(string: "https://www.yukon.org/labinius/privacy")!)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private func frontierChart(for track: YukonTrack, history: YukonHistory) -> some View {
+        let board = history.leaderboard
+        if !board.paretoPoints.isEmpty {
+            YukonParetoChartView(points: board.paretoPoints, objectives: track.objectives ?? []) { id in
+                store.resultQuery = id.uuidString
+                store.page = .submissions
+            }
+        } else if !board.frontier.isEmpty {
+            YukonFrontierChartView(
+                points: board.frontier,
+                unitSuffix: track.labinius ? " ms" : "",
+                higherWins: track.higherIsBetter == true,
+                localEstimateMs: store.bestLocalMedianMs
+            ) { id in
+                store.resultQuery = id.uuidString
+                store.page = .submissions
             }
         }
     }
@@ -237,7 +300,7 @@ struct YukonView: View {
                 YukonLine(text: track.requirements)
                 if track.labinius {
                     let arm = track.isArmPilot
-                    YukonLine(text: "Choose the checkout containing benchmark.json. Cloak saves file names, sizes, and SHA-256 hashes from \(arm ? "solution-arm/" : "solution/") for the last two inspections. No code runs.")
+                    YukonLine(text: "Choose the checkout containing benchmark.json. Cloak saves file names, sizes, SHA-256 hashes, and Privacy Shield leak status from \(arm ? "solution-arm/" : "solution/"). No code runs.")
                     if store.canInspect {
                         inspectButton(track)
                     } else {
@@ -250,7 +313,7 @@ struct YukonView: View {
                 }
             }
             if let current = store.trackState.candidates.first {
-                YukonInventory(current: current, previous: store.trackState.candidates.dropFirst().first).id(current.date)
+                YukonInventory(current: current, previous: store.trackState.candidates.dropFirst().first, maxBytes: track.maxSubmissionBytes).id(current.date)
                 Section("Local review") {
                     if let reviewed = current.reviewedAt {
                         YukonLine(text: "Past inventory review · \(reviewed.formatted(date: .abbreviated, time: .standard)). Inspect again to check for later edits.")
@@ -263,30 +326,23 @@ struct YukonView: View {
                     }
                 }
             }
+            YukonExperimentLedgerSection(
+                store: store,
+                track: track,
+                attribution: observedAttribution,
+                privateTerms: privateTermsList,
+                chatAvailable: chatAvailable,
+                openDraft: openDraft
+            )
         }
-        Section("Cloak Incognito") {
-            let apps = door.apps.filter { $0.name.caseInsensitiveCompare(agentName) == .orderedSame }
-            let gatewayOpen = door.state == .open && !door.isPaused && !settings.doorPaused
-            let dailyCap = settings.spendGuardEnabled ? ArcUSDC.parseUSD(settings.spendDailyLimitUSD) : nil
-            LabeledContent("Preferred agent", value: agentName)
-            LabeledContent("Actual solver model", value: "Unknown")
-            if apps.count == 1, let app = apps.first {
-                LabeledContent("Matching app", value: app.policy.isPaused ? "Paused" : "Registered · connection unverified")
-                LabeledContent("Configured route", value: door.effectiveRoute(for: app).providerName)
-                LabeledContent("Model override", value: app.policy.modelOverride ?? (settings.doorModel.isEmpty ? "None" : settings.doorModel))
-            } else {
-                YukonLine(text: "No unique matching app. Review the connection and model in Connected Apps.")
-            }
-            LabeledContent("Gateway", value: gatewayOpen ? "Open" : "Unavailable")
-            if let cap = dailyCap {
-                LabeledContent("Daily cap", value: cap.formattedUSD)
-                YukonLine(text: "Shared daily cap. No per-run allowance has been granted.", secondary: true)
-            } else {
-                YukonLine(text: "Set a daily spend cap in Connected Apps.")
-            }
-            if door.spendSnapshot.corruption != nil { Text("Spend history needs attention in Connected Apps.").foregroundStyle(.orange) }
-            Button("Open Connected Apps") { AppDelegate.current?.showAgents() }
-        }
+        YukonCrossCloakStackSection(
+            store: store,
+            settings: settings,
+            track: store.cache.selected,
+            agentName: agentName,
+            attribution: observedAttribution,
+            door: door
+        )
     }
 
     @ViewBuilder private var submissions: some View {
@@ -315,7 +371,8 @@ struct YukonView: View {
             }
             if let history = state.history {
                 let board = store.leaderboardStatus
-                Section("Track leaderboard") {
+                Section("Frontier & track leaderboard") {
+                    frontierChart(for: track, history: history)
                     if let reason = board.reason {
                         YukonLine(text: reason)
                     } else {
@@ -336,6 +393,14 @@ struct YukonView: View {
                     ForEach(rows.prefix(store.limit)) { row in
                         DisclosureGroup {
                             YukonLine(text: row.id.uuidString, mono: true)
+                            YukonReceiptProvenanceView(receipt: row) {
+                                Task { @MainActor in
+                                    await copyOrDraftYukonExport(
+                                        store: store, kind: .submissionNote, track: track, receipt: row,
+                                        attribution: observedAttribution, privateTerms: privateTermsList
+                                    )
+                                }
+                            }
                             if row == store.unsavedReceipt {
                                 Button("Retry saving this receipt") { store.pin(row) }
                             } else if row != state.savedReceipt?.receipt {
@@ -372,12 +437,17 @@ struct YukonView: View {
             LabeledContent("Trace capture", value: "Unknown")
             LabeledContent("CLI telemetry", value: "Unknown")
             YukonLine(text: "Trace capture can be on even if telemetry is off or no transcript is present. Cloak skips the CLI status check because it can sync transcripts in the background.", secondary: true)
-            if online { Link("Yukon setup", destination: URL(string: "https://www.yukon.org/")!) }
+            if online { externalLink("Yukon setup", url: URL(string: "https://www.yukon.org/")!) }
         }
         Section("Optional Regents guidance") {
             YukonLine(text: "Installs research instructions for local agents. Review the source before installing. This is separate from the Yukon CLI.")
-            if online { DownloadSourceLink(url: YukonRunnerConfig.skillURL) }
-            else { YukonLine(text: YukonRunnerConfig.skillURL.absoluteString, mono: true, secondary: true) }
+            if online {
+                Button { onExternalURL(YukonRunnerConfig.skillURL) } label: {
+                    YukonLine(text: YukonRunnerConfig.skillURL.absoluteString, mono: true)
+                }.buttonStyle(.link)
+            } else {
+                YukonLine(text: YukonRunnerConfig.skillURL.absoluteString, mono: true, secondary: true)
+            }
             TMFlowLayout(spacing: 8) {
                 Button("Install or update guidance") { store.installGuidance() }
                     .disabled(!online || store.isBusy || store.isRateLimited(at: now)).fixedSize()
@@ -387,7 +457,7 @@ struct YukonView: View {
             }
         }
         Section("Offline storage") {
-            YukonLine(text: "Cloak stores the dated catalog, per-track results, pinned receipts, and local file inventories on this Mac. Clearing removes only saved Yukon data.", secondary: true)
+            YukonLine(text: "Cloak stores the dated catalog, per-track results, pinned receipts, research ledger, and local file inventories on this Mac. Clearing removes only saved Yukon data.", secondary: true)
             if store.confirmingClear {
                 TMFlowLayout(spacing: 8) {
                     Button("Confirm clear", role: .destructive) { store.clearSavedData() }.disabled(store.isBusy)
@@ -410,7 +480,7 @@ struct YukonView: View {
                 YukonLine(text: "Local time, 24-hour clock. Matching hours allow the full day.", secondary: true)
             }
             TextField("Optional Keyfleet ID", text: $settings.yukonRunnerConfig.fleetID)
-            if online { Link("Personal fleets", destination: URL(string: "https://regents.sh/keyfleet/personal")!) }
+            if online { externalLink("Personal fleets", url: URL(string: "https://regents.sh/keyfleet/personal")!) }
             YukonLine(text: "Scheduling, fleet sharing and publication are unavailable. Saved preferences grant no permission.", secondary: true)
         }
     }
@@ -464,6 +534,7 @@ private struct YukonLine: View {
 private struct YukonInventory: View {
     let current: YukonCandidate
     let previous: YukonCandidate?
+    let maxBytes: UInt64?
     @State private var filter = ""
     @State private var fileLimit = 50
     @State private var changeLimit = 50
@@ -472,6 +543,7 @@ private struct YukonInventory: View {
         let binaryCount = current.files.filter(\.binary).count
         Section("Local inspection · \(current.date.formatted(date: .abbreviated, time: .standard))") {
             YukonLine(text: "\(current.folder)/ · \(current.files.count.formatted()) \(current.files.count == 1 ? "file" : "files") · \(binaryCount.formatted()) binary", digits: true)
+            YukonScopePreflightCard(current: current, previous: previous, maxBytes: maxBytes)
             YukonLine(text: "No local score. The source revision and Yukon upload contents are unverified. This inspection cannot authorize publication.", secondary: true)
             if let previous {
                 let old = Dictionary(previous.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

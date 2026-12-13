@@ -217,6 +217,10 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
             val(ffi_runtime().block_on(cloak_core::regents_work::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request, &p.data_dir)).map_err(|e| FfiError::failed("regents_work", e))?)
         }
+        "yukon" if op == "yukon.preflight_scan" => {
+            let req: cloak_core::yukon::YukonPreflightRequest = serde_json::from_value(params).map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(cloak_core::yukon::preflight_scan(req).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
+        }
         "yukon" if op == "yukon.cancel" => {
             let p = ffi_params!(params; request_id: String);
             cloak_core::yukon::cancel_request(&p.request_id);
