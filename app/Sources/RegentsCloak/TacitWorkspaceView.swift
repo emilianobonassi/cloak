@@ -8,10 +8,34 @@ struct TacitWorkspaceView: View {
     @State private var breakUI = BreakUIStore.shared
     private var activeFixture: TacitBreakUIFixture? { breakUI.tacitFixture }
     private var effectiveArchiveState: TacitPreviewSession.ArchiveState {
-        activeFixture?.archiveState ?? session.archiveState
+        guard let fixture = activeFixture else { return session.archiveState }
+        guard let report = fixture.report else { return .idle }
+        let copies = max(1, fixture.moveRepeat ?? 1)
+        guard copies > 1, let seed = report.moves.first else { return .verified(report) }
+        let expanded = (0..<copies).map { index in
+            StarfishMoveDTO(
+                block: seed.block + index,
+                position: index,
+                bookmark: "STARFISH V2 | \(report.chainId) | \(seed.block + index) | \(index) | 0x"
+                    + String(repeating: "cd", count: 32),
+                destination: seed.destination,
+                item: "0x" + String(format: "%064x", index + 1),
+                totals: seed.totals
+            )
+        }
+        return .verified(
+            StarfishArchiveReportDTO(
+                example: report.example,
+                chainId: report.chainId,
+                blockCount: report.blockCount,
+                moves: expanded
+            )
+        )
     }
     private var effectiveProverState: TacitPreviewSession.ProverState {
-        activeFixture?.proverState ?? session.proverState
+        guard let fixture = activeFixture else { return session.proverState }
+        guard let status = fixture.proverStatus else { return .unchecked }
+        return fixture.proverHealthy == true ? .healthy(status) : .unavailable(status)
     }
     private var effectivePreFlight: TacitCeremonyPreFlight {
         activeFixture?.preFlight ?? session.currentPreFlight()
@@ -20,10 +44,27 @@ struct TacitWorkspaceView: View {
         activeFixture != nil ? activeFixture?.registry : session.registry
     }
     private var effectivePayDraft: TacitPayDraft? {
-        activeFixture != nil ? activeFixture?.payDraft : session.payDraft
+        guard let fixture = activeFixture else { return session.payDraft }
+        guard let amount = fixture.payAmount else { return nil }
+        return try? TacitPayDraft.build(
+            asset: fixture.payAsset ?? .eth,
+            amountText: amount,
+            memo: fixture.payMemo ?? ""
+        )
     }
     private var effectivePayError: String? {
-        activeFixture != nil ? activeFixture?.payError : session.payError
+        guard let fixture = activeFixture else { return session.payError }
+        guard let amount = fixture.payAmount else { return nil }
+        do {
+            _ = try TacitPayDraft.build(
+                asset: fixture.payAsset ?? .eth,
+                amountText: amount,
+                memo: fixture.payMemo ?? ""
+            )
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
     #else
     private var effectiveArchiveState: TacitPreviewSession.ArchiveState { session.archiveState }

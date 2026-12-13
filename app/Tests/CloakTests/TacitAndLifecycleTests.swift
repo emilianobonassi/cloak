@@ -183,5 +183,39 @@ struct TacitAndLifecycleTests {
         #expect(reg.quantumStatusNotice.contains("ML-KEM-768"))
         #expect(reg.quantumStatusNotice.contains("Ziren"))
     }
+
+    @Test("Tacit /break-ui JSON fixtures cover all 5 active modes and validate cleanly")
+    func breakUIFixturesDecodeAndValidate() throws {
+        struct RawFixture: Decodable {
+            let proverHealthy: Bool?
+            let proverStatus: String?
+            let preFlight: TacitCeremonyPreFlight
+            let payAsset: TacitAsset?
+            let payAmount: String?
+            let payMemo: String?
+            let moveRepeat: Int?
+        }
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/tacit_break_ui.json")
+        let data = try Data(contentsOf: url)
+        let fixtures = try JSONDecoder().decode([String: RawFixture].self, from: data)
+        for mode in ["Empty", "One", "Demo", "Worst case", "1,000 rows"] {
+            let item = try #require(fixtures[mode], "Missing fixture mode: \(mode)")
+            if let amount = item.payAmount {
+                let draft = try TacitPayDraft.build(
+                    asset: item.payAsset ?? .eth,
+                    amountText: amount,
+                    memo: item.payMemo ?? ""
+                )
+                #expect(draft.previewLine.hasPrefix("PREVIEW (local format only, unbroadcast) ·"))
+            }
+        }
+        #expect(fixtures["Empty"]?.preFlight.diskReady == false)
+        #expect(fixtures["Empty"]?.proverStatus == nil)
+        #expect(fixtures["Demo"]?.proverHealthy == true)
+        #expect(fixtures["Worst case"]?.moveRepeat == 25)
+        #expect(fixtures["1,000 rows"]?.moveRepeat == 1000)
+    }
     #endif
 }

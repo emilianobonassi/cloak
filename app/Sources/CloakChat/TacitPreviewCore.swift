@@ -4,7 +4,7 @@ import Foundation
 
 /// Pure value-layer helpers for the dev-gated Tacit V2 STARFISH & Swarm Node preview.
 /// Reuses `ShieldedAmount`; strictly zero-disk, zero-signing, and zero-network.
-public enum TacitAsset: String, CaseIterable, Identifiable, Sendable {
+public enum TacitAsset: String, Codable, CaseIterable, Identifiable, Sendable {
     case eth = "ETH"
     case tac = "TAC"
     case dai = "DAI"
@@ -104,7 +104,7 @@ public struct TacitPayDraft: Equatable, Sendable {
 }
 
 /// Pre-flight safety checker for BLS12-381 Phase-1 ceremony & Swarm prover binaries.
-public struct TacitCeremonyPreFlight: Equatable, Sendable {
+public struct TacitCeremonyPreFlight: Codable, Equatable, Sendable {
     public static let requiredFreeBytes: Int64 = 22_000_000_000
     public static let requiredCores: Int = 4
     public static let pinnedDarwinArm64Sha256 =

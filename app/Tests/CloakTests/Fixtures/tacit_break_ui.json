@@ -1,0 +1,232 @@
+{
+  "Empty": {
+    "report": {
+      "example": true,
+      "chainId": 31337,
+      "blockCount": 0,
+      "moves": []
+    },
+    "proverHealthy": null,
+    "proverStatus": null,
+    "preFlight": {
+      "freeBytes": 0,
+      "cpuCores": 1,
+      "qosPauseReason": "Paused on battery. Plug in to keep earning.",
+      "transportOptIn": false
+    },
+    "registry": null,
+    "payAsset": null,
+    "payAmount": null,
+    "payMemo": null,
+    "moveRepeat": null
+  },
+  "One": {
+    "report": {
+      "example": false,
+      "chainId": 1,
+      "blockCount": 1,
+      "moves": [
+        {
+          "block": 1,
+          "position": 0,
+          "bookmark": "STARFISH V2 | 1 | 1 | 0 | 0x22..22 | 0xaa | 0xbb",
+          "destination": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "item": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "totals": {
+            "ETH": "1000000000"
+          }
+        }
+      ]
+    },
+    "proverHealthy": true,
+    "proverStatus": "Running on 127.0.0.1:47815 (ok)",
+    "preFlight": {
+      "freeBytes": 25000000000,
+      "cpuCores": 1,
+      "qosPauseReason": null,
+      "transportOptIn": true
+    },
+    "registry": {
+      "quantumStatusNotice": "V2 block proofs on the Ziren leg are hash-based, with no known quantum attack. Their parameters are chosen for a stated target under named assumptions, and a complete quantum security proof does not exist yet. Note memos are hybrid ML-KEM-768 and secp256k1, so reading one takes breaking both.",
+      "ceremonyTransportDisclosure": "Streams ~20 GB over raw HTTP 136.36.139.116:18518.",
+      "contracts": [
+        {
+          "label": "TacitBlocksV2",
+          "address": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "category": "STARFISH V2",
+          "note": "Single pool contract."
+        }
+      ]
+    },
+    "payAsset": "ETH",
+    "payAmount": "1",
+    "payMemo": "J",
+    "moveRepeat": null
+  },
+  "Demo": {
+    "report": {
+      "example": false,
+      "chainId": 1,
+      "blockCount": 96,
+      "moves": [
+        {
+          "block": 96,
+          "position": 0,
+          "bookmark": "STARFISH V2 | 1 | 96 | 0 | 0x22..22 | 0xaa | 0xbb",
+          "destination": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "item": "0xabababababababababababababababababababababababababababababababab",
+          "totals": {
+            "ETH": "500000000",
+            "TAC": "2500000000"
+          }
+        }
+      ]
+    },
+    "proverHealthy": true,
+    "proverStatus": "Running on 127.0.0.1:47815 (tacit-prover v0.7.1)",
+    "preFlight": {
+      "freeBytes": 128000000000,
+      "cpuCores": 14,
+      "qosPauseReason": null,
+      "transportOptIn": false
+    },
+    "registry": {
+      "quantumStatusNotice": "V2 block proofs on the Ziren leg are hash-based, with no known quantum attack. Their parameters are chosen for a stated target under named assumptions, and a complete quantum security proof does not exist yet. Note memos are hybrid ML-KEM-768 and secp256k1, so reading one takes breaking both.",
+      "ceremonyTransportDisclosure": "BLS12-381 Phase-1 ceremony streams ~10 GB down / ~10 GB up over raw HTTP IP 136.36.139.116:18518 authenticated by pinned Ed25519 coordinator key.",
+      "contracts": [
+        {
+          "label": "TacitBlocksV2 (STARFISH Chain)",
+          "address": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "category": "STARFISH V2",
+          "note": "ETH/TAC/DAI/wstETH pools; 10 bps exit fee; 7d reclaim; 1h force; 30d exodus"
+        },
+        {
+          "label": "TacitSeatsV2",
+          "address": "0x000000000001d9435df37952cec1fa0745303698",
+          "category": "STARFISH V2",
+          "note": "1,000 TAC/seat staking; 10-min exclusive leader window"
+        },
+        {
+          "label": "ZirenBlockVerifier (Leg 0 Entry)",
+          "address": "0x000000000001a487b4bf52ac31f5f678f6375644",
+          "category": "STARFISH V2",
+          "note": "Hash-based WHIR over KoalaBear + 30-round Poseidon2"
+        },
+        {
+          "label": "PQRecoveryRegistry (ERC-8810)",
+          "address": "0x0000000000002128fD14004c9f5EA831e93f2022",
+          "category": "ERC-8810 PQ",
+          "note": "ML-DSA-44 backup registry on Ethereum, Base, Arbitrum & OP"
+        }
+      ]
+    },
+    "payAsset": "ETH",
+    "payAmount": "0.25",
+    "payMemo": "Coffee check",
+    "moveRepeat": null
+  },
+  "Worst case": {
+    "report": {
+      "example": false,
+      "chainId": 1,
+      "blockCount": 1284,
+      "moves": [
+        {
+          "block": 1284,
+          "position": 0,
+          "bookmark": "STARFISH V2 | 1 | 1284 | 0 | 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "destination": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "item": "0x0000000000000000000000000000000000000000000000000000000000000001",
+          "totals": {
+            "ETH": "123456789012345678901234567",
+            "TAC": "999999999999999999999999999",
+            "DAI": "25000000000000000000000",
+            "wstETH": "10000000000000000000"
+          }
+        }
+      ]
+    },
+    "proverHealthy": false,
+    "proverStatus": "HTTP 503 from https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments · bartholomew.fitzgerald@northwind-industries-holdings.example.com",
+    "preFlight": {
+      "freeBytes": 8000000000,
+      "cpuCores": 192,
+      "qosPauseReason": "Paused while this Mac is hot (Benachrichtigungseinstellungen). Resumes when it cools.",
+      "transportOptIn": true
+    },
+    "registry": {
+      "quantumStatusNotice": "V2 block proofs on the Ziren leg are hash-based, with no known quantum attack. Their parameters are chosen for a stated target under named assumptions, and a complete quantum security proof does not exist yet. Note memos are hybrid ML-KEM-768 and secp256k1, so reading one takes breaking both.",
+      "ceremonyTransportDisclosure": "Benachrichtigungseinstellungen · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · <script>alert(1)</script>",
+      "contracts": [
+        {
+          "label": "Aleksandra Wiśniewska-Kowalczyk — Senior Product Design Engineer, Platform Infrastructure (Benachrichtigungseinstellungen)",
+          "address": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "category": "Invitation expired 12 days ago",
+          "note": "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved"
+        },
+        {
+          "label": "J",
+          "address": "0x0000000000002128fD14004c9f5EA831e93f2022",
+          "category": "PQ",
+          "note": "<script>alert(1)</script> &amp; **bold**"
+        }
+      ]
+    },
+    "payAsset": "TAC",
+    "payAmount": "12345678.9",
+    "payMemo": "bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya",
+    "moveRepeat": 25
+  },
+  "1,000 rows": {
+    "report": {
+      "example": false,
+      "chainId": 1,
+      "blockCount": 1284,
+      "moves": [
+        {
+          "block": 1284,
+          "position": 0,
+          "bookmark": "STARFISH V2 | 1 | 1284 | 0 | 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "destination": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "item": "0x0000000000000000000000000000000000000000000000000000000000000001",
+          "totals": {
+            "ETH": "123456789012345678901234567",
+            "TAC": "999999999999999999999999999",
+            "DAI": "25000000000000000000000",
+            "wstETH": "10000000000000000000"
+          }
+        }
+      ]
+    },
+    "proverHealthy": false,
+    "proverStatus": "HTTP 503 from https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments · bartholomew.fitzgerald@northwind-industries-holdings.example.com",
+    "preFlight": {
+      "freeBytes": 8000000000,
+      "cpuCores": 192,
+      "qosPauseReason": "Paused while this Mac is hot (Benachrichtigungseinstellungen). Resumes when it cools.",
+      "transportOptIn": true
+    },
+    "registry": {
+      "quantumStatusNotice": "V2 block proofs on the Ziren leg are hash-based, with no known quantum attack. Their parameters are chosen for a stated target under named assumptions, and a complete quantum security proof does not exist yet. Note memos are hybrid ML-KEM-768 and secp256k1, so reading one takes breaking both.",
+      "ceremonyTransportDisclosure": "Benachrichtigungseinstellungen · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · <script>alert(1)</script>",
+      "contracts": [
+        {
+          "label": "Aleksandra Wiśniewska-Kowalczyk — Senior Product Design Engineer, Platform Infrastructure (Benachrichtigungseinstellungen)",
+          "address": "0x0000000000000c9e1d42cbd694a1dd3715e22d83",
+          "category": "Invitation expired 12 days ago",
+          "note": "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved"
+        },
+        {
+          "label": "J",
+          "address": "0x0000000000002128fD14004c9f5EA831e93f2022",
+          "category": "PQ",
+          "note": "<script>alert(1)</script> &amp; **bold**"
+        }
+      ]
+    },
+    "payAsset": "TAC",
+    "payAmount": "12345678.9",
+    "payMemo": "bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya",
+    "moveRepeat": 1000
+  }
+}
