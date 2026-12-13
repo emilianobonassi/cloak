@@ -186,6 +186,7 @@ pub fn capabilities_json() -> Value {
         .into_iter()
         .chain(cloak_core::science_mcp_tool_definitions())
         .chain(cloak_core::notebook_mcp_tool_definitions())
+        .chain(cloak_core::agent_home_mcp_tool_definitions())
     {
         if let Some(n) = def.get("name").and_then(Value::as_str) { mcp_tools.push(n.to_string()); }
     }
@@ -198,7 +199,7 @@ pub fn capabilities_json() -> Value {
             "search": "/v1/context/search", "drafts": "/v1/context/drafts", "mcp": "/v1/context/mcp"
         },
         "grantableScopes": ["read_library_files", "read_ai_profile", "read_memory", "read_projects", "write_drafts"],
-        "hardBlockedScopes": ["read_financial_info", "external_publication"],
+        "hardBlockedScopes": ["read_financial_info", "external_publication", "modify_security_posture"],
         "mcpTools": mcp_tools
     })
 }
@@ -242,6 +243,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
     all_tools.extend(cloak_core::local_ai_mcp_tool_definitions());
     all_tools.extend(cloak_core::science_mcp_tool_definitions());
     all_tools.extend(cloak_core::notebook_mcp_tool_definitions());
+    all_tools.extend(cloak_core::agent_home_mcp_tool_definitions());
     match method {
         "initialize" => (rpc_ok(id, json!({
             "protocolVersion": "2025-03-26",
@@ -399,6 +401,29 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Err(e) => Err(e),
                     }
                 }
+                n if n.starts_with("cloak_pack_") => {
+                    let is_remote = allowed_tools.is_some();
+                    if is_remote && n == "cloak_pack_rehearse_handoff" {
+                        Err(DoorFailure::new(StatusCode::FORBIDDEN, "remote_mcp_tool_forbidden", format!("Tool '{n}' is not permitted over Remote MCP Bridge.")))
+                    } else {
+                        let required_scope = if n == "cloak_pack_rehearse_handoff" { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadProjects };
+                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
+                            Ok(_) => {
+                                let (data_dir, tool_name, args_owned) = (backend.taskmarket_data_dir(), n.to_string(), args.clone());
+                                let ctx = cloak_core::AgentHomeMcpContext {
+                                    principal_id: Some(app_id), caller_label: app_name.to_string(), harness_id: None, is_remote,
+                                    security_profile: backend.taskmarket_runtime_context().map(|(sp, _, _)| sp),
+                                    offline_session_enforced: backend.offline_session_enforced(),
+                                };
+                                tokio::task::spawn_blocking(move || cloak_core::dispatch_agent_home_mcp_tool(&data_dir, &tool_name, &args_owned, &ctx))
+                                    .await
+                                    .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "agent_home_mcp_join", e.to_string()))
+                                    .and_then(|r| r.map_err(|e| DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_REQUEST), e.code(), e.to_string())))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
                 "cloak_regents_describe" | "cloak_regents_prepare" => {
                     let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());
                     cloak_core::dispatch_local_ai_mcp_tool(&backend.taskmarket_data_dir(), &home, name, &args, SecurityProfile::LocalOnly)
@@ -417,16 +442,19 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => ContextPermissionScope::ReadLibraryFiles,
                         _ => ContextPermissionScope::ReadProjects,
                     };
-                    authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {name}")).await.and_then(|_| {
-                        let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());
-                        let profile = if backend.offline_session_enforced() {
-                            SecurityProfile::LocalOnly
-                        } else {
-                            backend.taskmarket_runtime_context().map(|(p, _, _)| p).unwrap_or(SecurityProfile::LocalOnly)
-                        };
-                        cloak_core::dispatch_local_ai_mcp_tool(&backend.taskmarket_data_dir(), &home, name, &args, profile)
-                            .map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e))
-                    })
+                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {name}")).await {
+                        Ok(_) => {
+                            let data_dir = backend.taskmarket_data_dir();
+                            let home = cloak_core::user_home_dir().unwrap_or_else(|| data_dir.clone());
+                            let profile = if backend.offline_session_enforced() { SecurityProfile::LocalOnly } else { backend.taskmarket_runtime_context().map(|(p, _, _)| p).unwrap_or(SecurityProfile::LocalOnly) };
+                            let (tool_name, args_owned) = (name.to_string(), args.clone());
+                            tokio::task::spawn_blocking(move || cloak_core::dispatch_local_ai_mcp_tool(&data_dir, &home, &tool_name, &args_owned, profile))
+                                .await
+                                .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "local_ai_mcp_join", e.to_string()))
+                                .and_then(|res| res.map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e)))
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 _ => return (rpc_err(id, -32601, format!("Unknown tool '{name}'"), None), 0),
             };

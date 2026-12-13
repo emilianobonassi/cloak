@@ -201,6 +201,33 @@ pub fn record_key_id(data_dir: &Path) -> Result<Option<String>, JobRecordError> 
     Ok(load_key(data_dir)?.map(|key| key_id_of(key.public_key().as_ref())))
 }
 
+/// Signs an already-computed `"sha256:..."` JCS payload digest with this computer's Ed25519
+/// record key, returning `(key_id, public_key_b64, signature_b64)`.
+pub(crate) fn sign_digest(data_dir: &Path, payload_digest: &str) -> Result<(String, String, String), JobRecordError> {
+    let key = load_or_make_key(data_dir)?;
+    let public_key = key.public_key().as_ref();
+    let key_id = key_id_of(public_key);
+    let sig_b64 = B64.encode(key.sign(payload_digest.as_bytes()));
+    Ok((key_id, B64.encode(public_key), sig_b64))
+}
+
+/// Verifies an Ed25519 signature over `"sha256:..."` payload digest against embedded key metadata.
+pub(crate) fn verify_digest_signature(
+    payload_digest: &str,
+    key_id: &str,
+    public_key_b64: &str,
+    signature_b64: &str,
+) -> bool {
+    let Ok(public_key) = B64.decode(public_key_b64) else { return false };
+    if key_id_of(&public_key) != key_id {
+        return false;
+    }
+    let Ok(signature) = B64.decode(signature_b64) else { return false };
+    UnparsedPublicKey::new(&ED25519, &public_key)
+        .verify(payload_digest.as_bytes(), &signature)
+        .is_ok()
+}
+
 /// Signs `record` with this computer's record key (made on first use), writes it owner-only
 /// to `<data_dir>/job-records/<job id>.json` and returns it.
 pub fn seal(data_dir: &Path, record: &JobRecord) -> Result<SignedJobRecord, JobRecordError> {

@@ -142,6 +142,7 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_notebook_propose_cell_edit", "cloak_notebook_commit_cell_edits", "cloak_notebook_run_cells",
             "cloak_notebook_interrupt", "cloak_notebook_get_outputs", "cloak_notebook_add_dependency",
             "cloak_notebook_attach_file", "cloak_notebook_export",
+            "cloak_pack_get", "cloak_pack_list_handoffs", "cloak_pack_rehearse_handoff",
         ]
         #expect(toolNames == expectedTools)
         // Verify macOS Door exposes Taskmarket MCP tools under PermissionCenter enforcement!

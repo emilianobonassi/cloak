@@ -77,6 +77,8 @@ enum LocalContextAPI {
             return await denyHardBlocked(.readFinancialInfo, path: "/v1/context/financial", fallback: "Private financial information is not permitted.", app: app, purpose: purpose, pc: permissionCenter)
         case (_, "/v1/context/publish"):
             return await denyHardBlocked(.externalPublication, path: "/v1/context/publish", fallback: "External publication is not permitted.", app: app, purpose: purpose, pc: permissionCenter)
+        case (_, "/v1/context/posture"):
+            return await denyHardBlocked(.modifySecurityPosture, path: "/v1/context/posture", fallback: "Modifying security posture or policy is not permitted.", app: app, purpose: purpose, pc: permissionCenter)
         case (_, "/v1/context/capabilities"), (_, "/v1/context/profile"), (_, "/v1/context/memory"),
              (_, "/v1/context/projects"), (_, "/v1/context/search"), (_, "/v1/context/drafts"), (_, "/v1/context/mcp"):
             return errorJSON(405, "method_not_allowed", "Method not allowed.")
@@ -222,6 +224,12 @@ enum LocalContextAPI {
         _ request: HTTPRequest, body: [UInt8], lease: HermesRemoteMcpValidatedDTO, dataDir: String,
         permissionCenter: PermissionCenter, snapshot: LocalContextSnapshot
     ) async -> HTTPResponse {
+        if snapshot.offlineSessionEnforced {
+            return errorJSON(403, "offline_session_blocked", "Offline Session is active — Remote MCP Bridge is disabled.")
+        }
+        if snapshot.taskmarketSecurityProfile != "privateCloud" {
+            return errorJSON(403, "security_profile_blocked", "Remote MCP Bridge requires Cloud allowed (Private Cloud) posture with zero clearnet exceptions under Local-only or Tor-only.")
+        }
         let syntheticApp = AgentApp(
             id: UUID(uuidString: lease.leaseId) ?? UUID(),
             name: "[Remote Agent: \(lease.label)]",
@@ -295,6 +303,8 @@ enum LocalContextAPI {
                 outcome = await domainToolData(op: "science.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let nb where nb.hasPrefix("cloak_notebook_"):
                 outcome = await domainToolData(op: "notebooks.mcp_call", name: nb, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let pack where pack.hasPrefix("cloak_pack_"):
+                outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case "cloak_regents_describe", "cloak_regents_prepare",
                  "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
@@ -372,6 +382,9 @@ enum LocalContextAPI {
                 try CloakFFI.localAIMcpDispatch(dataDir: dataDir, homeDir: home, name: name, argumentsJSON: argData, profile: profile)
             }.value
             let obj = (try? JSONSerialization.jsonObject(with: resData) as? [String: Any]) ?? ["result": String(data: resData, encoding: .utf8) ?? "{}"]
+            if let scope {
+                pc.appendOutcomeAudit(appID: app.id, appName: app.name, endpoint: endpoint, scope: scope, purpose: purpose, detail: "Invoked Local AI MCP tool \(name).")
+            }
             return .success(obj)
         } catch {
             return .failure(APIError(status: 400, code: "local_ai_mcp_error", message: error.localizedDescription))
@@ -447,17 +460,20 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
+        if isRemote && name == "cloak_pack_rehearse_handoff" {
+            return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
+        }
         let scope: AgentPermissionScope = switch name {
         case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
         case "cloak_notebook_attach_file": .readLibraryFiles
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change": .writeDrafts
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff": .writeDrafts
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
         }
         switch await pc.authorize(appID: app.id, appName: app.name, scope: scope, endpoint: endpoint, purpose: purpose ?? "Cloak MCP tool \(name)") {
         case .denied(let c, let m): return .failure(APIError(status: 403, code: c, message: m))
         case .allowed:
-            var payload: [String: Any] = ["name": name, "arguments": args, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
+            var payload: [String: Any] = ["name": name, "arguments": args, "principalId": app.id.uuidString, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
             if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
             if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
             if op == "science.mcp_call" {
@@ -482,7 +498,13 @@ enum LocalContextAPI {
                 pc.appendOutcomeAudit(appID: app.id, appName: app.name, endpoint: endpoint, scope: scope, purpose: purpose, detail: "Invoked \(name).")
                 return .success(obj)
             case .failure(let err):
-                let forbidden = ["scientific_safety_boundary_violation", "network_gate_blocked", "tor_required", "unverified_contract", "legal_non_delegable", "approval_required", "remote_host_path_forbidden", "unsafe_path", "disclosure_blocked"].contains(err.code)
+                let forbidden = [
+                    "scientific_safety_boundary_violation", "network_gate_blocked", "tor_required", "unverified_contract",
+                    "legal_non_delegable", "approval_required", "remote_host_path_forbidden", "unsafe_path", "disclosure_blocked",
+                    "secret_detected", "handoff_secret_detected", "handoff_tampered_or_stale", "handoff_unreadable_or_symlink",
+                    "handoff_not_regular_file", "security_profile_blocked", "offline_session_blocked", "tor_only_clearnet_blocked",
+                    "remote_mcp_tool_forbidden", "permission_forbidden", "policy_epoch_drift", "state_snapshot_drift",
+                ].contains(err.code)
                 return .failure(APIError(status: forbidden ? 403 : 400, code: err.code, message: err.message))
             }
         }
@@ -493,7 +515,7 @@ enum LocalContextAPI {
         if let localAI = (try? CloakFFI.localAIMcpToolDefsJSON()).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) {
             list.append(contentsOf: localAI)
         }
-        for op in ["taskmarket.mcp_tools", "science.mcp_tools", "notebooks.mcp_tools"] {
+        for op in ["taskmarket.mcp_tools", "science.mcp_tools", "notebooks.mcp_tools", "agent_home.mcp_tools"] {
             if let data = try? CloakFFI.invokeRawJSONData(op),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let tools = obj["tools"] as? [[String: Any]] {

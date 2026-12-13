@@ -1,0 +1,632 @@
+import CloakFFI
+import Foundation
+
+// MARK: - Canonical 8-Object Personal Agent Home Contracts (Shared Leaf Target: CloakControl)
+// Interlocked with Rust `core/crates/cloak-core/src/agent_home.rs` and Stage 5 Antseed (`CloakAntseed`).
+
+public enum CapabilityScope: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case readLibraryFiles, readAiProfile, readMemory, readProjects, writeDrafts
+    case readPackHandoffs, writePackHandoffs, operateLocalAi, operateWorkService, reserveDevice
+    case readFinancialInfo, externalPublication, modifySecurityPosture
+
+    public var id: Self { self }
+    public static let hardBlockedScopes: [CapabilityScope] = [
+        .readFinancialInfo,
+        .externalPublication,
+        .modifySecurityPosture,
+    ]
+    public var isHardBlocked: Bool { Self.hardBlockedScopes.contains(self) }
+}
+
+public enum AgentPrincipalKind: String, CaseIterable, Codable, Hashable, Sendable {
+    case owner, localApp, confinedHelper, sealedVmRunner, remoteMcpLease, localRoutine
+}
+
+/// Object 1: Canonical caller principal (avoids collision with `CloakChat.Agent`).
+public struct AgentPrincipal: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let principalId: UUID
+    public let kind: AgentPrincipalKind
+    public let label: String
+    public let parentPrincipalId: UUID?
+    public let harnessId: String?
+    public var id: UUID { principalId }
+
+    public init(
+        principalId: UUID = UUID(),
+        kind: AgentPrincipalKind,
+        label: String,
+        parentPrincipalId: UUID? = nil,
+        harnessId: String? = nil
+    ) {
+        self.principalId = principalId
+        self.kind = kind
+        self.label = label
+        self.parentPrincipalId = parentPrincipalId
+        self.harnessId = harnessId
+    }
+}
+
+public enum NetworkRequirement: String, CaseIterable, Codable, Hashable, Sendable {
+    case none, loopbackOnly, torRequired, externalAllowed
+}
+
+public enum ReversibilityClass: String, CaseIterable, Codable, Hashable, Sendable {
+    case readOnly, locallyReversible, compensatable, irreversible
+}
+
+public enum RiskTier: String, CaseIterable, Codable, Hashable, Comparable, Sendable {
+    case tier0Read, tier1LocalWrite, tier2ExternalOrSpend, tier3CustodyOrIrreversible
+
+    private var rank: Int {
+        switch self {
+        case .tier0Read: 0
+        case .tier1LocalWrite: 1
+        case .tier2ExternalOrSpend: 2
+        case .tier3CustodyOrIrreversible: 3
+        }
+    }
+    public static func < (lhs: RiskTier, rhs: RiskTier) -> Bool { lhs.rank < rhs.rank }
+}
+
+/// Six orthogonal policy dimensions (D1–D6), shared by `PolicySnapshot` and `PersonalAgentHomeClient`.
+public struct PolicyDimensions: Codable, Equatable, Hashable, Sendable {
+    public var securityProfile = "localOnly"
+    public var appsPaused = false
+    public var offlineSessionEnforced = false
+    public var torRunning = false
+    public var requireTorForCloud = true
+    public var requireTorForWork = true
+    public var coverTrafficEnabled = false
+    public var localRewriterRequired = false
+    public var allowHttpsProvisioning = false
+    public var allowP2pDownload = false
+    public var allowP2pSeeding = false
+    public var servingEnabled = false
+    public var activeDeviceReservations: [String] = []
+    public var firewallLevel = "standard"
+    public var neuralPiiFailClosed = true
+    public var globalPrivateTermsDigest = ""
+    public var spendDailyRemainingMicroUsd: UInt64?
+
+    public init(
+        securityProfile: String = "localOnly",
+        offlineSessionEnforced: Bool = false,
+        torRunning: Bool = false,
+        appsPaused: Bool = false,
+        servingEnabled: Bool = false
+    ) {
+        self.securityProfile = securityProfile
+        self.offlineSessionEnforced = offlineSessionEnforced
+        self.torRunning = torRunning
+        self.appsPaused = appsPaused
+        self.servingEnabled = servingEnabled
+    }
+}
+
+/// Object 2: 6-dimension PolicySnapshot + monotonic `policyEpoch` & JCS `postureHash`.
+/// Flattens `dimensions` on the wire to match Rust `#[serde(flatten)]` 1:1.
+public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
+    public let policyEpoch: UInt64
+    public let postureHash: String
+    public let dimensions: PolicyDimensions
+    public let hardBlockedScopes: [CapabilityScope]
+    public let capturedAt: Date
+
+    public var securityProfile: String { dimensions.securityProfile }
+    public var appsPaused: Bool { dimensions.appsPaused }
+    public var offlineSessionEnforced: Bool { dimensions.offlineSessionEnforced }
+    public var torRunning: Bool { dimensions.torRunning }
+    public var servingEnabled: Bool { dimensions.servingEnabled }
+
+    enum CodingKeys: String, CodingKey {
+        case policyEpoch, postureHash, hardBlockedScopes, capturedAt
+    }
+
+    public init(
+        policyEpoch: UInt64,
+        postureHash: String,
+        dimensions: PolicyDimensions = .init(),
+        hardBlockedScopes: [CapabilityScope] = CapabilityScope.hardBlockedScopes,
+        capturedAt: Date = .now
+    ) {
+        self.policyEpoch = policyEpoch
+        self.postureHash = postureHash
+        self.dimensions = dimensions
+        self.hardBlockedScopes = hardBlockedScopes
+        self.capturedAt = capturedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            policyEpoch: try c.decode(UInt64.self, forKey: .policyEpoch),
+            postureHash: try c.decode(String.self, forKey: .postureHash),
+            dimensions: try PolicyDimensions(from: decoder),
+            hardBlockedScopes: try c.decodeIfPresent([CapabilityScope].self, forKey: .hardBlockedScopes) ?? CapabilityScope.hardBlockedScopes,
+            capturedAt: try c.decode(Date.self, forKey: .capturedAt)
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        try dimensions.encode(to: encoder)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(policyEpoch, forKey: .policyEpoch)
+        try c.encode(postureHash, forKey: .postureHash)
+        try c.encode(hardBlockedScopes, forKey: .hardBlockedScopes)
+        try c.encode(capturedAt, forKey: .capturedAt)
+    }
+
+    public func allowsNetwork(_ requirement: NetworkRequirement) -> Bool {
+        switch requirement {
+        case .none, .loopbackOnly: true
+        case .torRequired: !offlineSessionEnforced && securityProfile != "localOnly" && torRunning
+        case .externalAllowed: !offlineSessionEnforced && securityProfile == "privateCloud"
+        }
+    }
+
+    public var allowsRemoteBridge: Bool { allowsNetwork(.externalAllowed) }
+}
+
+public typealias RuntimePosture = PolicySnapshot
+
+public enum AgentResourceKind: String, CaseIterable, Codable, Hashable, Sendable {
+    case contextPack, libraryFolder, inboxItem, handoffArtifact, modelArtifact, notebook, deviceSlot, externalService
+}
+
+/// Object 3: Typed handle referencing a Cloak resource without leaking host paths.
+public struct AgentResource: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let resourceId: String
+    public let kind: AgentResourceKind
+    public let projectId: UUID?
+    public let displayLabel: String
+    public let contentSha256: String?
+    public var id: String { resourceId }
+}
+
+/// Object 4: Bounded capability grant (strips hard-blocked scopes on construction and decode).
+public struct AgentGrant: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let grantId: UUID
+    public let parentGrantId: UUID?
+    public let principalId: UUID
+    public let projectId: UUID?
+    public var scopes: Set<CapabilityScope>
+    public var allowedOperations: [String] = []
+    public var allowedFolders: [String] = []
+    public var allowedOutputFolder: String?
+    public var allowedRecipients: [String] = []
+    public var requireTor = false
+    public var budgetMicroUsd: UInt64?
+    public var spentMicroUsd: UInt64 = 0
+    public var maxSteps: UInt32 = 16
+    public var usedSteps: UInt32 = 0
+    public var maxConcurrency: UInt32 = 2
+    public var expiresAt: Date?
+    public var revokedAt: Date?
+    public var remainingUses: UInt32?
+    public var id: UUID { grantId }
+
+    public init(
+        grantId: UUID = UUID(),
+        parentGrantId: UUID? = nil,
+        principalId: UUID,
+        projectId: UUID? = nil,
+        scopes: Set<CapabilityScope>
+    ) {
+        self.grantId = grantId
+        self.parentGrantId = parentGrantId
+        self.principalId = principalId
+        self.projectId = projectId
+        self.scopes = scopes.filter { !$0.isHardBlocked }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            grantId: try c.decode(UUID.self, forKey: .grantId),
+            parentGrantId: try c.decodeIfPresent(UUID.self, forKey: .parentGrantId),
+            principalId: try c.decode(UUID.self, forKey: .principalId),
+            projectId: try c.decodeIfPresent(UUID.self, forKey: .projectId),
+            scopes: Set(try c.decodeIfPresent([CapabilityScope].self, forKey: .scopes) ?? [])
+        )
+        allowedOperations = try c.decodeIfPresent([String].self, forKey: .allowedOperations) ?? []
+        allowedFolders = try c.decodeIfPresent([String].self, forKey: .allowedFolders) ?? []
+        allowedOutputFolder = try c.decodeIfPresent(String.self, forKey: .allowedOutputFolder)
+        allowedRecipients = try c.decodeIfPresent([String].self, forKey: .allowedRecipients) ?? []
+        requireTor = try c.decodeIfPresent(Bool.self, forKey: .requireTor) ?? false
+        budgetMicroUsd = try c.decodeIfPresent(UInt64.self, forKey: .budgetMicroUsd)
+        spentMicroUsd = try c.decodeIfPresent(UInt64.self, forKey: .spentMicroUsd) ?? 0
+        maxSteps = try c.decodeIfPresent(UInt32.self, forKey: .maxSteps) ?? 16
+        usedSteps = try c.decodeIfPresent(UInt32.self, forKey: .usedSteps) ?? 0
+        maxConcurrency = try c.decodeIfPresent(UInt32.self, forKey: .maxConcurrency) ?? 2
+        expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+        revokedAt = try c.decodeIfPresent(Date.self, forKey: .revokedAt)
+        remainingUses = try c.decodeIfPresent(UInt32.self, forKey: .remainingUses)
+    }
+}
+
+/// Object 5: Declarative operation descriptor registered by capability providers.
+public struct OperationDescriptor: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let opId: String
+    public let domain: String
+    public let title: String
+    public let requiredScopes: [CapabilityScope]
+    public let networkRequirement: NetworkRequirement
+    public let reversibility: ReversibilityClass
+    public let riskTier: RiskTier
+    public let disclosureScanRequired: Bool
+    public let remoteSafe: Bool
+    public let ownerAuthRequired: Bool
+    public var id: String { opId }
+
+    public init(
+        opId: String,
+        domain: String,
+        title: String,
+        requiredScopes: [CapabilityScope],
+        networkRequirement: NetworkRequirement,
+        reversibility: ReversibilityClass,
+        riskTier: RiskTier,
+        disclosureScanRequired: Bool = false,
+        remoteSafe: Bool = false,
+        ownerAuthRequired: Bool = false
+    ) {
+        self.opId = opId
+        self.domain = domain
+        self.title = title
+        self.requiredScopes = requiredScopes
+        self.networkRequirement = networkRequirement
+        self.reversibility = reversibility
+        self.riskTier = riskTier
+        self.disclosureScanRequired = disclosureScanRequired
+        self.remoteSafe = remoteSafe
+        self.ownerAuthRequired = ownerAuthRequired
+    }
+}
+
+public enum WorkProposalStatus: String, CaseIterable, Codable, Hashable, Sendable {
+    case pending, approved, rejected, expired, stale
+}
+
+/// Object 6: Immutable rehearsed plan bound to exact `policyEpoch`, `postureHash`, and `proposalHash`.
+public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let proposalId: UUID
+    public let principalId: UUID
+    public let projectId: UUID?
+    public let opId: String
+    public let policyEpoch: UInt64
+    public let postureHash: String
+    public let stateSnapshotHash: String
+    public let proposalHash: String
+    public let plainEnglishSummary: String
+    public let exactEffect: String
+    public let reversibility: ReversibilityClass
+    public let touchedResources: [AgentResource]
+    public let secretCount: Int
+    public let redactedTermCount: Int
+    public let destinationLabel: String
+    public let costCeilingMicroUsd: UInt64
+    public let expiresAt: Date
+    public var status: WorkProposalStatus
+    public var id: UUID { proposalId }
+}
+
+/// All 14 canonical durable job states (interlocked with Rust `JobJournal` and Antseed Stage 5).
+public enum JobState: String, CaseIterable, Codable, Hashable, Sendable {
+    case drafted, rehearsing, awaitingApproval, queued, running
+    case stopRequested, stopped, stopUnconfirmed, suspendedOnSleep, reconciling
+    case completed, partialCompleted, failed, cancelled
+}
+
+public enum JobStopResult: Equatable, Sendable {
+    case stopped
+    case stopUnconfirmed(reason: String)
+}
+
+public struct DeviceReservation: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let reservationId: UUID
+    public let ownerJobId: UUID
+    public let reason: String
+    public let acquiredAt: Date
+    public let expiresAt: Date
+    public var releasedAt: Date?
+    public var id: UUID { reservationId }
+}
+
+public struct ServingYieldLease: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let leaseId: UUID
+    public let jobId: UUID
+    public let serviceId: String
+    public let preYieldPostureHash: String
+    public var ownerCancelledDuringYield: Bool
+    public var sleptDuringYield: Bool
+    public var state: String
+    public var updatedAt: Date
+    public var id: UUID { leaseId }
+}
+
+/// Object 7: Crash-safe durable job persisted in `<data_dir>/jobs/journal.json`.
+public struct DurableJob: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let jobId: UUID
+    public var parentJobId: UUID?
+    public var proposalId: UUID?
+    public var grantId: UUID?
+    public let principalId: UUID
+    public var projectId: UUID?
+    public let opId: String
+    public var state: JobState
+    public var spendReservationIds: [UUID] = []
+    public var deviceReservationId: UUID?
+    public var outputResourceIds: [String] = []
+    public var stopRequestedAt: Date?
+    public var stopConfirmedAt: Date?
+    public var stopUnconfirmedReason: String?
+    private var checkpointJson: RawJSONBox?
+    public let createdAt: Date
+    public var updatedAt: Date
+    public var id: UUID { jobId }
+
+    public var checkpointJSON: Data? {
+        get { checkpointJson?.data }
+        set { checkpointJson = newValue.map(RawJSONBox.init) }
+    }
+
+    public init(
+        jobId: UUID = UUID(),
+        principalId: UUID,
+        projectId: UUID? = nil,
+        opId: String,
+        state: JobState,
+        checkpointJSON: Data? = nil,
+        createdAt: Date = .now,
+        updatedAt: Date = .now
+    ) {
+        self.jobId = jobId
+        self.principalId = principalId
+        self.projectId = projectId
+        self.opId = opId
+        self.state = state
+        self.checkpointJson = checkpointJSON.map(RawJSONBox.init)
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public enum ReceiptVisibilityPolicy: String, CaseIterable, Codable, Hashable, Sendable {
+    case publicStreamAllowed, privateLocalEncryptedOnly, merchantScopedRedacted
+}
+
+public struct ExecutionReceiptPayload: Codable, Equatable, Hashable, Sendable {
+    public let receiptId: UUID
+    public let jobId: UUID
+    public let proposalId: UUID?
+    public let principalId: UUID
+    public let projectId: UUID?
+    public let opId: String
+    public let policyEpoch: UInt64
+    public let postureHash: String
+    public let secretCount: Int
+    public let redactedTermCount: Int
+    public let costMicroUsd: UInt64
+    public let outputDigests: [String]
+    public let visibility: ReceiptVisibilityPolicy
+    public let recordedAt: Date
+}
+
+/// Object 8: Ed25519-signed execution receipt persisted under `<data_dir>/job-records/`.
+public struct ExecutionReceiptRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let payload: ExecutionReceiptPayload
+    public let payloadDigest: String
+    public let signerKeyId: String
+    public let publicKeyB64: String
+    public let signatureB64: String
+    public var id: UUID { payload.receiptId }
+}
+
+// MARK: - Stage 2 Project Context Packs & Handoffs
+
+public struct HandoffArtifactRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let artifactId: UUID
+    public let fileName: String
+    public let relativePath: String
+    public let sha256: String
+    public let title: String
+    public let createdByPrincipal: String
+    public let createdByHarness: String?
+    public let createdAt: Date
+    public let bytes: Int
+    public let receiptId: UUID
+    public var id: UUID { artifactId }
+}
+
+public struct ProjectContextPack: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let projectId: UUID
+    public var name: String
+    public var packVersion: UInt64 = 1
+    public var packSha256 = ""
+    public var approvedFolders: [String] = []
+    public var outputFolder: String?
+    public var privateTerms: [String] = []
+    public var localNotes = ""
+    public var allowedProviders: [String] = []
+    public var maxTaskCostMicroUsd: UInt64?
+    public var handoffArtifacts: [HandoffArtifactRecord] = []
+    public var updatedAt: Date
+    public var id: UUID { projectId }
+
+    public init(
+        projectId: UUID = UUID(),
+        name: String,
+        approvedFolders: [String] = [],
+        outputFolder: String? = nil,
+        privateTerms: [String] = [],
+        localNotes: String = "",
+        updatedAt: Date = .now
+    ) {
+        self.projectId = projectId
+        self.name = name
+        self.approvedFolders = approvedFolders
+        self.outputFolder = outputFolder
+        self.privateTerms = privateTerms
+        self.localNotes = localNotes
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct HandoffCommitOutcome: Codable, Equatable, Sendable {
+    public let pack: ProjectContextPack
+    public let artifact: HandoffArtifactRecord
+    public let job: DurableJob
+    public let receipt: ExecutionReceiptRecord
+}
+
+public struct VerifiedHandoffReadResult: Codable, Equatable, Sendable {
+    public let artifact: HandoffArtifactRecord
+    public let content: String
+    public let verifiedSha256: String
+    public let secretCount: Int
+    public let privateTermHits: Int
+}
+
+// MARK: - Provider & Work Inbox Interlock Protocols (Locked with Antseed Stage 5)
+
+public struct CapabilityContext: Sendable {
+    public let principal: AgentPrincipal
+    public let policy: PolicySnapshot
+    public let grant: AgentGrant?
+    public let projectPack: ProjectContextPack?
+    public let dataDir: URL
+
+    public init(
+        principal: AgentPrincipal,
+        policy: PolicySnapshot,
+        grant: AgentGrant? = nil,
+        projectPack: ProjectContextPack? = nil,
+        dataDir: URL
+    ) {
+        self.principal = principal
+        self.policy = policy
+        self.grant = grant
+        self.projectPack = projectPack
+        self.dataDir = dataDir
+    }
+}
+
+public struct CapabilityExecutionResult: Sendable {
+    public let job: DurableJob
+    public let outputJSON: Data
+    public let receipt: ExecutionReceiptRecord?
+
+    public init(job: DurableJob, outputJSON: Data, receipt: ExecutionReceiptRecord? = nil) {
+        self.job = job
+        self.outputJSON = outputJSON
+        self.receipt = receipt
+    }
+}
+
+/// Non-eager capability provider protocol implemented by domain modules (e.g. `CloakAntseed`).
+public protocol CloakCapabilityProvider: Sendable {
+    var domain: String { get }
+    static var staticDescriptors: [OperationDescriptor] { get }
+    func rehearse(opId: String, argumentsJSON: Data, context: CapabilityContext) async throws -> WorkProposal
+    func execute(job: DurableJob, proposal: WorkProposal?, argumentsJSON: Data, context: CapabilityContext) async throws -> CapabilityExecutionResult
+    func reconcile(job: DurableJob, context: CapabilityContext) async throws -> JobState
+    func stop(job: DurableJob) async -> JobStopResult
+}
+
+public protocol WorkInboxSubmitting: Sendable {
+    func submitProposal(_ proposal: WorkProposal) async throws
+    func reportAttention(jobId: UUID, summary: String, actionHint: String) async
+}
+
+// MARK: - Detached Async FFI Facade (Zero @MainActor Blocking I/O)
+
+public struct HandoffCommitRequest: Encodable, Sendable {
+    public let dataDir: String
+    public let proposalId: UUID
+    public let expectedProposalHash: String
+    public let approver: AgentPrincipal
+    public let proposer: AgentPrincipal
+    public let livePolicy: PolicySnapshot
+    public let title: String
+    public let content: String
+
+    public init(
+        dataDir: String,
+        proposalId: UUID,
+        expectedProposalHash: String,
+        approver: AgentPrincipal,
+        proposer: AgentPrincipal,
+        livePolicy: PolicySnapshot,
+        title: String,
+        content: String
+    ) {
+        self.dataDir = dataDir
+        self.proposalId = proposalId
+        self.expectedProposalHash = expectedProposalHash
+        self.approver = approver
+        self.proposer = proposer
+        self.livePolicy = livePolicy
+        self.title = title
+        self.content = content
+    }
+}
+
+public enum PersonalAgentHomeClient {
+    public static func observePolicy(dataDir: String, dimensions: PolicyDimensions) async throws -> PolicySnapshot {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let dimensions: PolicyDimensions
+        }
+        return try await CloakFFI.invokeDetached("agent_home.policy_snapshot", params: Req(dataDir: dataDir, dimensions: dimensions))
+    }
+
+    public static func upsertPack(dataDir: String, pack: ProjectContextPack) async throws -> ProjectContextPack {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let pack: ProjectContextPack
+        }
+        return try await CloakFFI.invokeDetached("agent_home.pack_upsert", params: Req(dataDir: dataDir, pack: pack))
+    }
+
+    public static func commitHandoff(_ request: HandoffCommitRequest) async throws -> HandoffCommitOutcome {
+        try await CloakFFI.invokeDetached("agent_home.handoff_commit", params: request)
+    }
+
+    public static func listJobs(dataDir: String) async throws -> [DurableJob] {
+        try await CloakFFI.invokeDetached("agent_home.job_list", params: CloakFFIDataDirParams(dataDir: dataDir))
+    }
+
+    public static func upsertJob(dataDir: String, job: DurableJob) async throws -> DurableJob {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let job: DurableJob
+        }
+        return try await CloakFFI.invokeDetached("agent_home.job_upsert", params: Req(dataDir: dataDir, job: job))
+    }
+}
+
+private struct RawJSONBox: Codable, Equatable, Hashable, Sendable {
+    let data: Data
+    init(_ data: Data) { self.data = data }
+    init(from decoder: any Decoder) throws {
+        let val = try AnyJSONValue(from: decoder).foundation
+        self.data = try JSONSerialization.data(withJSONObject: val, options: [.fragmentsAllowed, .sortedKeys])
+    }
+    func encode(to encoder: any Encoder) throws {
+        try CloakFFIRawValue(String(decoding: data, as: UTF8.self)).encode(to: encoder)
+    }
+}
+
+private struct AnyJSONValue: Decodable {
+    let foundation: Any
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { foundation = NSNull() }
+        else if let b = try? c.decode(Bool.self) { foundation = b }
+        else if let i = try? c.decode(Int64.self) { foundation = i }
+        else if let d = try? c.decode(Double.self) { foundation = d }
+        else if let s = try? c.decode(String.self) { foundation = s }
+        else if let a = try? c.decode([AnyJSONValue].self) { foundation = a.map(\.foundation) }
+        else { foundation = try c.decode([String: AnyJSONValue].self).mapValues(\.foundation) }
+    }
+}

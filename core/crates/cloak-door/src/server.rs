@@ -736,7 +736,9 @@ fn router(state: DoorState, side: Side) -> Router {
             .route("/v1/context/search", post(handle_context_search))
             .route("/v1/context/drafts", post(handle_context_drafts))
             .route("/v1/context/financial", any(handle_context_financial))
-            .route("/v1/context/publish", any(handle_context_publish)).route("/v1/context/mcp", post(handle_context_mcp))
+            .route("/v1/context/publish", any(handle_context_publish))
+            .route("/v1/context/posture", any(handle_context_posture))
+            .route("/v1/context/mcp", post(handle_context_mcp))
             .route("/v1/cloak/private-pay/capabilities", get(handle_private_pay_capabilities))
             .route("/v1/cloak/private-pay/propose", post(handle_private_pay_propose)),
         Side::Guest => routes,
@@ -1069,6 +1071,10 @@ async fn handle_context_financial(State(s): State<DoorState>, h: HeaderMap) -> R
 
 async fn handle_context_publish(State(s): State<DoorState>, h: HeaderMap) -> Response {
     handle_context_blocked(&s, &h, ContextPermissionScope::ExternalPublication, "External publication via Local Context API is permanently blocked.").await
+}
+
+async fn handle_context_posture(State(s): State<DoorState>, h: HeaderMap) -> Response {
+    handle_context_blocked(&s, &h, ContextPermissionScope::ModifySecurityPosture, "Modifying security posture or policy via Local Context API is permanently blocked.").await
 }
 
 async fn handle_private_pay_capabilities(State(state): State<DoorState>, headers: HeaderMap) -> Response {

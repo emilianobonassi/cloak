@@ -24,6 +24,7 @@
 //! - [`jcs`]: RFC 8785 canonical JSON, a strict parser that refuses duplicate keys, and `sha256:` digests over it
 //! - [`job_record`]: A signed record of each job the Sealed VM runs, sealed with this computer's record key, and its check
 
+pub mod agent_home;
 pub mod agent_task;
 pub mod agents;
 pub mod ai_profile;
@@ -93,6 +94,15 @@ pub mod vault;
 pub(crate) mod work_http;
 pub mod yukon;
 
+pub use agent_home::{
+    AgentHomeError, AgentHomeMcpContext, AuthorityCheckRequest, AuthorityDecision, CapabilityScope,
+    DurableJob, ExecutionReceiptPayload, ExecutionReceiptRecord, Grant, HandoffArtifactRecord,
+    HandoffCommitOutcome, JobJournal, JobState, NetworkRequirement, OperationDescriptor,
+    PolicyDimensions, PolicyEpochStore, PolicySnapshot, Principal, PrincipalKind,
+    ProjectContextPack, ProjectContextPackStore, Proposal, ProposalStatus, Resource, ResourceKind,
+    ReversibilityClass, RiskTier, VerifiedHandoffReadResult, agent_home_mcp_tool_definitions,
+    dispatch_agent_home_mcp_tool, evaluate_authority, local_ai_operation_descriptors,
+};
 pub use agent_task::{
     AgentStep, PiEvent, RUNNER_MAX_FRAME_BYTES, RunnerExit, RunnerRequest, RunnerStop, TaskEnd,
     TaskLines, run_task,
