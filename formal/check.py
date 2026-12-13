@@ -268,6 +268,15 @@ MODEL_CHECKS = [
     ("ModelDistributionLifecycle", "ModelDistributionUnsafeGcLiveLease", 12, "invariant", "NoGcOfLiveLease"),
     ("ModelDistributionLifecycle", "ModelDistributionUnsafeRevocationResurrection", 12, "invariant", "NoPermissionResurrectionAfterRevocation"),
     ("ModelDistributionLifecycle", "ModelDistributionUnsafeDualStagingWriter", 12, "invariant", "SingleWriterPerStagingTarget"),
+    ("AgentHomeAuthority", "AgentHomeAuthority", 0, "ok", None),
+    ("AgentHomeAuthority", "AgentHomeUnsafeHardBlockGrant", 12, "invariant", "NoHardBlockedScopeGranted"),
+    ("AgentHomeAuthority", "AgentHomeUnsafeSelfEscalation", 12, "invariant", "NoAgentSelfEscalation"),
+    ("AgentHomeAuthority", "AgentHomeUnsafeChildWidening", 12, "invariant", "ChildGrantNeverWidensParent"),
+    ("AgentHomeAuthority", "AgentHomeUnsafeClearnetBypass", 12, "invariant", "NoClearnetUnderLocalOrAnon"),
+    ("AgentHomeProposalAndHandoff", "AgentHomeProposalAndHandoff", 0, "ok", None),
+    ("AgentHomeProposalAndHandoff", "AgentHomeUnsafeEpochDrift", 12, "invariant", "NoCommitOnStalePolicyEpoch"),
+    ("AgentHomeProposalAndHandoff", "AgentHomeUnsafeTamperedHandoff", 12, "invariant", "NoDeliveryOfTamperedHandoff"),
+    ("AgentHomeProposalAndHandoff", "AgentHomeUnsafeLieStopped", 12, "invariant", "NoFalseStoppedWithoutConfirm"),
 ]
 
 CONFORM_CHECKS = [

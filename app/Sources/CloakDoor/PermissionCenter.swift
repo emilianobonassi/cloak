@@ -7,7 +7,8 @@ import os
 
 public enum AgentPermissionScope: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case readLibraryFiles = "read_library_files", readAIProfile = "read_ai_profile", readMemory = "read_memory"
-    case readProjects = "read_projects", writeDrafts = "write_drafts", readFinancialInfo = "read_financial_info", externalPublication = "external_publication"
+    case readProjects = "read_projects", writeDrafts = "write_drafts", readFinancialInfo = "read_financial_info"
+    case externalPublication = "external_publication", modifySecurityPosture = "modify_security_posture"
 
     public var id: Self { self }
     public var title: String { meta.0 }
@@ -21,10 +22,11 @@ public enum AgentPermissionScope: String, CaseIterable, Codable, Hashable, Ident
         case .writeDrafts: ("Write drafts to approved output", "square.and.pencil")
         case .readFinancialInfo: ("Private financial information", "banknote")
         case .externalPublication: ("External publication", "globe")
+        case .modifySecurityPosture: ("Modify security posture or policy", "slider.horizontal.3")
         }
     }
     public static let grantableContextScopes: [AgentPermissionScope] = [.readLibraryFiles, .readAIProfile, .readMemory, .readProjects, .writeDrafts]
-    public static let hardBlockedScopes: [AgentPermissionScope] = [.readFinancialInfo, .externalPublication]
+    public static let hardBlockedScopes: [AgentPermissionScope] = [.readFinancialInfo, .externalPublication, .modifySecurityPosture]
     public var isHardBlocked: Bool { Self.hardBlockedScopes.contains(self) }
 }
 

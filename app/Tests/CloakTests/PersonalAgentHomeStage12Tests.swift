@@ -1,0 +1,300 @@
+import CloakChat
+import CloakControl
+import CloakDoor
+import CloakFFI
+import CryptoKit
+import Foundation
+import Testing
+
+@Suite("Personal Agent Home Stage 1–2: Canonical 8 Objects, Local AI Auth Fix, and LocalOnly Two-Agent Handoff")
+struct PersonalAgentHomeStage12Tests {
+    @Test("Canonical 8 CloakControl DTOs strip hard-blocked scopes and round-trip cleanly with Rust cloak-ffi")
+    func canonicalEightObjectsAndFFIRoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-agent-home-dto-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. AgentGrant strips hard-blocked scopes on both init and JSON decode.
+        let appID = UUID()
+        let constructed = AgentGrant(
+            principalId: appID,
+            scopes: [.readProjects, .readFinancialInfo, .externalPublication, .modifySecurityPosture]
+        )
+        #expect(constructed.scopes == [.readProjects])
+
+        let poisonedJSON = """
+        {
+          "grantId": "\(UUID().uuidString)",
+          "principalId": "\(appID.uuidString)",
+          "scopes": ["readProjects", "modifySecurityPosture", "readFinancialInfo", "externalPublication"],
+          "maxSteps": 8,
+          "maxConcurrency": 1
+        }
+        """
+        let decodedGrant = try JSONDecoder().decode(AgentGrant.self, from: Data(poisonedJSON.utf8))
+        #expect(decodedGrant.scopes == [.readProjects])
+
+        // 2. PolicySnapshot / RuntimePosture monotonic policyEpoch across Rust FFI.
+        let p1: RuntimePosture = try await PersonalAgentHomeClient.observePolicy(
+            dataDir: root.path,
+            dimensions: PolicyDimensions(securityProfile: "localOnly", offlineSessionEnforced: true)
+        )
+        #expect(p1.policyEpoch == 1)
+        #expect(!p1.allowsNetwork(.torRequired))
+        #expect(!p1.allowsNetwork(.externalAllowed))
+        #expect(!p1.allowsRemoteBridge)
+        #expect(p1.hardBlockedScopes.contains(.modifySecurityPosture))
+
+        let p2 = try await PersonalAgentHomeClient.observePolicy(
+            dataDir: root.path,
+            dimensions: PolicyDimensions(securityProfile: "anonCloud", offlineSessionEnforced: false, torRunning: true)
+        )
+        #expect(p2.policyEpoch == 2)
+        #expect(p2.postureHash != p1.postureHash)
+        #expect(p2.allowsNetwork(.torRequired))
+        #expect(!p2.allowsNetwork(.externalAllowed))
+        #expect(!p2.allowsRemoteBridge)
+
+        // 3. DurableJob + checkpointJSON round-trip through Rust JobJournal via detached FFI.
+        let checkpoint = try JSONSerialization.data(withJSONObject: ["cursor": "page-2", "step": 3], options: [.sortedKeys])
+        let job = DurableJob(
+            principalId: appID,
+            opId: "antseed.serving.yield",
+            state: .suspendedOnSleep,
+            checkpointJSON: checkpoint
+        )
+        let saved = try await PersonalAgentHomeClient.upsertJob(dataDir: root.path, job: job)
+        #expect(saved.jobId == job.jobId)
+        #expect(saved.state == .suspendedOnSleep)
+        let savedCheckpoint = try #require(saved.checkpointJSON)
+        let parsedCheckpoint = try #require(try JSONSerialization.jsonObject(with: savedCheckpoint) as? [String: Any])
+        #expect(parsedCheckpoint["cursor"] as? String == "page-2")
+        #expect(parsedCheckpoint["step"] as? Int == 3)
+        let listed = try await PersonalAgentHomeClient.listJobs(dataDir: root.path)
+        #expect(listed.contains { $0.jobId == job.jobId })
+    }
+
+    @Test("Stage 1: Door enforces PermissionCenter on Local AI MCP tools and hard-blocks /v1/context/posture")
+    @MainActor
+    func stage1DoorClosesLocalAIMcpBypassAndBlocksPostureMutation() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-stage1-door-\(UUID().uuidString)")
+        let permDir = root.appending(path: "permissions", directoryHint: .isDirectory)
+        let walletDir = root.appending(path: "wallet", directoryHint: .isDirectory)
+        let agentsFile = root.appending(path: "agents")
+        try FileManager.default.createDirectory(at: walletDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sealingKey = SymmetricKey(size: .bits256)
+        let permCenter = PermissionCenter(folder: permDir)
+        let snapshot = LocalContextSnapshot(
+            taskmarketDataDir: root.path,
+            taskmarketSecurityProfile: "localOnly",
+            offlineSessionEnforced: true
+        )
+        let parts = Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue { _, _ in throw POSIXError(.EIO) },
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { sealingKey },
+            macRoute: { .local },
+            routeAllowed: { $0 == .local ? nil : "Cloud blocked" },
+            contextProvider: { _ in snapshot }
+        )
+        let door = Door(file: agentsFile, wallet: walletDir, parts: parts, permissionCenter: permCenter, port: { 0 })
+        await door.open()
+        defer { Task { await door.close() } }
+
+        let apiKey = try #require(await door.add("Claude Code"))
+        let app = try #require(door.apps.first { $0.name == "Claude Code" })
+
+        // 1. /v1/context/posture is permanently hard-blocked (403) and cannot be granted.
+        let attempted = permCenter.grant(appID: app.id, appName: app.name, scopes: [.modifySecurityPosture], duration: .untilRevoked)
+        #expect(attempted.scopes.isEmpty)
+        let postureResp = try await cloakTestSendHTTP(method: "POST", url: "\(door.contextBaseURL)/posture", apiKey: apiKey, body: Data("{}".utf8))
+        #expect(postureResp.status == 403)
+
+        // 2. Local AI MCP tool MUST fail closed (-32003) before PermissionCenter authorization!
+        let ungrantedRes = try await cloakTestSendHTTP(
+            method: "POST",
+            url: door.contextMCPURL,
+            apiKey: apiKey,
+            body: try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": ["name": "cloak_models_matrix", "arguments": ["platform": "macos", "ramGib": 16]],
+            ])
+        )
+        let ungrantedJSON = try #require(try JSONSerialization.jsonObject(with: ungrantedRes.data) as? [String: Any])
+        #expect((ungrantedJSON["error"] as? [String: Any])?["code"] as? Int == -32003)
+
+        // 3. Granting .readProjects authorizes read-only cloak_models_matrix AND appends an audit entry,
+        //    while mutating cloak_routines_manage(upsert) STILL fails closed until .writeDrafts is granted!
+        permCenter.grant(appID: app.id, appName: app.name, scopes: [.readProjects], purpose: "Inspect model matrix", duration: .oneHour)
+        let grantedRes = try await cloakTestSendHTTP(
+            method: "POST",
+            url: door.contextMCPURL,
+            apiKey: apiKey,
+            body: try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": ["name": "cloak_models_matrix", "arguments": ["platform": "macos", "ramGib": 16]],
+            ])
+        )
+        let grantedJSON = try #require(try JSONSerialization.jsonObject(with: grantedRes.data) as? [String: Any])
+        #expect(grantedJSON["error"] == nil)
+        #expect((grantedJSON["result"] as? [String: Any])?["isError"] as? Bool == false)
+        #expect(permCenter.auditLog.contains { $0.endpoint == "mcp:cloak_models_matrix" })
+
+        let prepDenied = try await cloakTestSendHTTP(
+            method: "POST",
+            url: door.contextMCPURL,
+            apiKey: apiKey,
+            body: try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": ["name": "cloak_routines_manage", "arguments": ["action": "upsert", "routine": ["id": "r1", "title": "Nightly"]]],
+            ])
+        )
+        let prepDeniedJSON = try #require(try JSONSerialization.jsonObject(with: prepDenied.data) as? [String: Any])
+        #expect((prepDeniedJSON["error"] as? [String: Any])?["code"] as? Int == -32003)
+    }
+
+    @Test("Stage 2: LocalOnly two-agent verified handoff demo (Claude Code -> Owner Approval -> Codex) + tamper fail-closed")
+    @MainActor
+    func stage2LocalOnlyTwoAgentHandoffDemoEndToEnd() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-stage2-handoff-\(UUID().uuidString)")
+        let repoDir = root.appending(path: "Workspace", directoryHint: .isDirectory)
+        let permDir = root.appending(path: "permissions", directoryHint: .isDirectory)
+        let walletDir = root.appending(path: "wallet", directoryHint: .isDirectory)
+        let agentsFile = root.appending(path: "agents")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: walletDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Owner sets up a LocalOnly Project Context Pack.
+        let policy = try await PersonalAgentHomeClient.observePolicy(
+            dataDir: root.path,
+            dimensions: PolicyDimensions(securityProfile: "localOnly", offlineSessionEnforced: true)
+        )
+        let pack = try await PersonalAgentHomeClient.upsertPack(
+            dataDir: root.path,
+            pack: ProjectContextPack(
+                name: "LocalOnly Handoff Demo",
+                approvedFolders: [repoDir.path],
+                privateTerms: ["ConfidentialPartnerAlpha"],
+                localNotes: "Strict zero-network collaboration between Claude Code and Codex."
+            )
+        )
+
+        let sealingKey = SymmetricKey(size: .bits256)
+        let permCenter = PermissionCenter(folder: permDir)
+        let snapshot = LocalContextSnapshot(
+            approvedFolders: [repoDir.path],
+            taskmarketDataDir: root.path,
+            taskmarketSecurityProfile: "localOnly",
+            offlineSessionEnforced: true
+        )
+        let parts = Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue { _, _ in throw POSIXError(.EIO) },
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { sealingKey },
+            macRoute: { .local },
+            routeAllowed: { $0 == .local ? nil : "Cloud blocked" },
+            contextProvider: { _ in snapshot }
+        )
+        let door = Door(file: agentsFile, wallet: walletDir, parts: parts, permissionCenter: permCenter, port: { 0 })
+        await door.open()
+        defer { Task { await door.close() } }
+
+        let claudeKey = try #require(await door.add("Claude Code"))
+        let codexKey = try #require(await door.add("Codex"))
+        let claudeApp = try #require(door.apps.first { $0.name == "Claude Code" })
+        let codexApp = try #require(door.apps.first { $0.name == "Codex" })
+
+        // 1. Agent #1 (Claude Code) requires .writeDrafts before rehearsing a handoff.
+        let handoffTitle = "API Audit Notes"
+        let handoffContent = "# Findings\n- Reviewed ConfidentialPartnerAlpha boundary.\n- Ready for Codex tests.\n"
+        let rehearseBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": [
+                "name": "cloak_pack_rehearse_handoff",
+                "arguments": [
+                    "projectId": pack.projectId.uuidString,
+                    "title": handoffTitle,
+                    "content": handoffContent,
+                ],
+            ],
+        ])
+        let deniedRehearse = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: claudeKey, body: rehearseBody)
+        let deniedRehearseJSON = try #require(try JSONSerialization.jsonObject(with: deniedRehearse.data) as? [String: Any])
+        #expect((deniedRehearseJSON["error"] as? [String: Any])?["code"] as? Int == -32003)
+
+        // Grant Claude Code .writeDrafts and rehearse via live Door MCP.
+        permCenter.grant(appID: claudeApp.id, appName: claudeApp.name, scopes: [.writeDrafts], purpose: "Rehearse handoff", duration: .oneHour)
+        let rehearseRes = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: claudeKey, body: rehearseBody)
+        let rehearseRoot = try #require(try JSONSerialization.jsonObject(with: rehearseRes.data) as? [String: Any])
+        let rehearseSC = try #require((rehearseRoot["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        let propDict = try #require(rehearseSC["proposal"] as? [String: Any])
+        let proposalID = try #require(UUID(uuidString: try #require(propDict["proposalId"] as? String)))
+        let proposalHash = try #require(propDict["proposalHash"] as? String)
+        #expect(propDict["redactedTermCount"] as? Int == 1)
+
+        // 2. Owner approves exact epoch + hash via CloakControl detached FFI client.
+        let owner = AgentPrincipal(kind: .owner, label: "Sean (Owner)")
+        let claudePrincipal = AgentPrincipal(principalId: claudeApp.id, kind: .localApp, label: claudeApp.name, harnessId: "claude-code")
+        let commit = try await PersonalAgentHomeClient.commitHandoff(HandoffCommitRequest(
+            dataDir: root.path,
+            proposalId: proposalID,
+            expectedProposalHash: proposalHash,
+            approver: owner,
+            proposer: claudePrincipal,
+            livePolicy: policy,
+            title: handoffTitle,
+            content: handoffContent
+        ))
+        #expect(commit.job.state == .completed)
+        #expect(!commit.receipt.signatureB64.isEmpty)
+
+        // 3. Agent #2 (Codex) gets .readProjects and reads verified handoff via live Door MCP!
+        permCenter.grant(appID: codexApp.id, appName: codexApp.name, scopes: [.readProjects], purpose: "Read verified handoff", duration: .oneHour)
+        let getPackBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": [
+                "name": "cloak_pack_get",
+                "arguments": ["projectId": pack.projectId.uuidString, "includeLatestHandoff": true],
+            ],
+        ])
+        let codexRes = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: codexKey, body: getPackBody)
+        let codexRoot = try #require(try JSONSerialization.jsonObject(with: codexRes.data) as? [String: Any])
+        let codexSC = try #require((codexRoot["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        let latest = try #require(codexSC["latestHandoff"] as? [String: Any])
+        #expect(latest["verifiedSha256"] as? String == commit.artifact.sha256)
+        #expect((latest["content"] as? String)?.contains("Ready for Codex tests") == true)
+
+        // 4. Out-of-band disk tamper causes Codex's MCP read to FAIL CLOSED (-32003)!
+        let handoffPath = root
+            .appending(path: "agent-home")
+            .appending(path: "packs")
+            .appending(path: pack.projectId.uuidString.lowercased())
+            .appending(path: "handoffs")
+            .appending(path: commit.artifact.fileName)
+        try "TAMPERED BY EXTERNAL PROCESS".write(to: handoffPath, atomically: true, encoding: .utf8)
+
+        let tamperedRes = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: codexKey, body: getPackBody)
+        let tamperedRoot = try #require(try JSONSerialization.jsonObject(with: tamperedRes.data) as? [String: Any])
+        let errObj = try #require(tamperedRoot["error"] as? [String: Any])
+        #expect(errObj["code"] as? Int == -32003)
+    }
+}

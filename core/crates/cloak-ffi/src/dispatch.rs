@@ -183,6 +183,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "taskmarket" => dispatch_taskmarket(op, params),
         "bio" | "molecule" | "science" => dispatch_science(op, params),
         "notebooks" => dispatch_notebooks(op, params),
+        "agent_home" => dispatch_agent_home(op, params),
         "regents_agent" if op == "regents_agent.run" => {
             let p = ffi_params!(params; data_dir: PathBuf, security_profile: SecurityProfile, offline_session_enforced: bool, #[serde(default = "default_true")] via_tor: bool, tor_socks_proxy: Option<String>, request: cloak_core::regents_work::AgentRequest);
             let (profile, offline) = effective_regents_policy(p.security_profile, p.offline_session_enforced);
@@ -1481,5 +1482,56 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported notebooks op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
+    let err = |e: cloak_core::AgentHomeError| FfiError::new(e.code(), e.to_string());
+    let dir = params.get("dataDir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let now = Utc::now();
+    let packs = || cloak_core::ProjectContextPackStore::open(&dir).map_err(err);
+    let jobs = || cloak_core::JobJournal::open(&dir).map_err(err);
+    match op {
+        "agent_home.policy_snapshot" => {
+            let p = ffi_params!(params; #[serde(default)] dimensions: cloak_core::PolicyDimensions);
+            val(cloak_core::PolicyEpochStore::open(&dir).observe(p.dimensions, now).map_err(err)?)
+        }
+        "agent_home.evaluate_authority" => val(cloak_core::evaluate_authority(&parse_params(params)?, now)),
+        "agent_home.pack_list" => val(packs()?.list_packs().map_err(err)?),
+        "agent_home.pack_upsert" => val(packs()?.upsert_pack(ffi_params!(params; pack: cloak_core::ProjectContextPack).pack, now).map_err(err)?),
+        "agent_home.pack_get" => val(packs()?.get_pack(ffi_params!(params; project_id: Uuid).project_id).map_err(err)?),
+        "agent_home.handoff_rehearse" => {
+            let p = ffi_params!(params; principal: cloak_core::Principal, policy: cloak_core::PolicySnapshot, project_id: Uuid, title: String, content: String);
+            val(packs()?.rehearse_handoff(&p.principal, &p.policy, p.project_id, &p.title, &p.content, now).map_err(err)?)
+        }
+        "agent_home.handoff_commit" => {
+            let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, proposer: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot, title: String, content: String);
+            val(packs()?.commit_handoff_from_approved_proposal(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.proposer, &p.live_policy, &p.title, &p.content, now).map_err(err)?)
+        }
+        "agent_home.handoff_read_verified" => {
+            let p = ffi_params!(params; project_id: Uuid, artifact_id: Uuid);
+            val(packs()?.read_verified_handoff(p.project_id, p.artifact_id).map_err(err)?)
+        }
+        "agent_home.job_list" => val(jobs()?.list().map_err(err)?),
+        "agent_home.job_upsert" => val(jobs()?.upsert(ffi_params!(params; job: cloak_core::DurableJob).job).map_err(err)?),
+        "agent_home.job_request_stop" => val(jobs()?.request_stop(ffi_params!(params; job_id: Uuid).job_id, now).map_err(err)?),
+        "agent_home.job_confirm_stop" => val(jobs()?.confirm_stop(ffi_params!(params; job_id: Uuid).job_id, now).map_err(err)?),
+        "agent_home.job_mark_stop_unconfirmed" => {
+            let p = ffi_params!(params; job_id: Uuid, reason: String);
+            val(jobs()?.mark_stop_unconfirmed(p.job_id, p.reason, now).map_err(err)?)
+        }
+        "agent_home.local_ai_descriptors" => val(cloak_core::local_ai_operation_descriptors()),
+        "agent_home.mcp_tools" => Ok(json!({ "tools": cloak_core::agent_home_mcp_tool_definitions() })),
+        "agent_home.mcp_call" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                name: String,
+                #[serde(default)] arguments: Value,
+                #[serde(flatten)] ctx: cloak_core::AgentHomeMcpContext
+            );
+            cloak_core::dispatch_agent_home_mcp_tool(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &p.ctx).map_err(err)
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported agent_home op: {op}"))),
     }
 }

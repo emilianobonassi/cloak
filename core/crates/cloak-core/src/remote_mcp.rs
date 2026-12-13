@@ -11,7 +11,15 @@ pub const CLOAK_TASK_ID_HEADER: &str = "X-Cloak-Task-Id";
 pub const REMOTE_MCP_TOKEN_PREFIX: &str = "cloak-rmcp-";
 const MAX_ACTIVE_REMOTE_MCP_LEASES: usize = 32;
 const MAX_MCP_BRIDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &["cloak_get_profile", "cloak_search_library", "cloak_get_projects", "cloak_get_memory", "cloak_write_draft"];
+pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &[
+    "cloak_get_profile",
+    "cloak_search_library",
+    "cloak_get_projects",
+    "cloak_get_memory",
+    "cloak_write_draft",
+    "cloak_pack_get",
+    "cloak_pack_list_handoffs",
+];
 pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &["cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_search_playbooks", "cloak_tm_notify_match"];
 pub const REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS: &[&str] = &["cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_stage_and_check", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_propose_action", "cloak_tm_reconcile_op", "cloak_tm_record_dead_end"];
 pub const REMOTE_MCP_SCIENCE_READ_TOOLS: &[&str] = &["cloak_bio_search_research", "cloak_bio_get_project", "cloak_bio_get_research_result", "cloak_mol_list_labs", "cloak_mol_get_lab", "cloak_mol_list_files", "cloak_science_list_ops"];
@@ -97,7 +105,13 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
     let clean_label = { let t = opts.label.trim(); if t.is_empty() { "Remote Agent".to_string() } else { t.chars().take(48).collect() } };
     let clamped_ttl = i64::from(opts.ttl_minutes.clamp(5, 480));
     let mut allowed_tools: Vec<String> = Vec::new();
-    if opts.allow_context_read { allowed_tools.extend(["cloak_get_profile", "cloak_search_library", "cloak_get_projects"].into_iter().map(str::to_string)); }
+    if opts.allow_context_read {
+        allowed_tools.extend(
+            ["cloak_get_profile", "cloak_search_library", "cloak_get_projects", "cloak_pack_get", "cloak_pack_list_handoffs"]
+                .into_iter()
+                .map(str::to_string),
+        );
+    }
     if opts.allow_memory { allowed_tools.push("cloak_get_memory".into()); }
     if opts.allow_write_draft { allowed_tools.push("cloak_write_draft".into()); }
     if opts.allow_taskmarket_read || opts.allow_taskmarket_propose { allowed_tools.extend(REMOTE_MCP_TASKMARKET_READ_TOOLS.iter().map(|s| (*s).to_string())); }

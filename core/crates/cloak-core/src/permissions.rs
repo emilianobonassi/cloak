@@ -14,23 +14,45 @@ const MAX_PERMISSION_AUDIT_ENTRIES: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ContextPermissionScope { ReadLibraryFiles, ReadAiProfile, ReadMemory, ReadProjects, WriteDrafts, ReadFinancialInfo, ExternalPublication }
+pub enum ContextPermissionScope {
+    ReadLibraryFiles,
+    ReadAiProfile,
+    ReadMemory,
+    ReadProjects,
+    WriteDrafts,
+    ReadFinancialInfo,
+    ExternalPublication,
+    ModifySecurityPosture,
+}
 
 impl ContextPermissionScope {
-    pub const ALL: [Self; 7] = [Self::ReadLibraryFiles, Self::ReadAiProfile, Self::ReadMemory, Self::ReadProjects, Self::WriteDrafts, Self::ReadFinancialInfo, Self::ExternalPublication];
-    pub const fn is_hard_blocked(self) -> bool { matches!(self, Self::ReadFinancialInfo | Self::ExternalPublication) }
+    pub const ALL: [Self; 8] = [
+        Self::ReadLibraryFiles,
+        Self::ReadAiProfile,
+        Self::ReadMemory,
+        Self::ReadProjects,
+        Self::WriteDrafts,
+        Self::ReadFinancialInfo,
+        Self::ExternalPublication,
+        Self::ModifySecurityPosture,
+    ];
+    pub const fn is_hard_blocked(self) -> bool {
+        matches!(self, Self::ReadFinancialInfo | Self::ExternalPublication | Self::ModifySecurityPosture)
+    }
     pub const fn title(self) -> &'static str {
         match self {
             Self::ReadLibraryFiles => "Read approved library files", Self::ReadAiProfile => "Read Portable AI Profile",
             Self::ReadMemory => "Read local memory", Self::ReadProjects => "Read saved projects",
             Self::WriteDrafts => "Write drafts to approved output", Self::ReadFinancialInfo => "Read financial & wallet info",
             Self::ExternalPublication => "Publish or post externally",
+            Self::ModifySecurityPosture => "Modify security posture or policy",
         }
     }
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReadLibraryFiles => "read_library_files", Self::ReadAiProfile => "read_ai_profile", Self::ReadMemory => "read_memory",
             Self::ReadProjects => "read_projects", Self::WriteDrafts => "write_drafts", Self::ReadFinancialInfo => "read_financial_info", Self::ExternalPublication => "external_publication",
+            Self::ModifySecurityPosture => "modify_security_posture",
         }
     }
     pub fn parse(raw: &str) -> Option<Self> {
@@ -38,7 +60,9 @@ impl ContextPermissionScope {
             "read_library_files" | "library" => Some(Self::ReadLibraryFiles), "read_ai_profile" | "profile" => Some(Self::ReadAiProfile),
             "read_memory" | "memory" => Some(Self::ReadMemory), "read_projects" | "projects" => Some(Self::ReadProjects),
             "write_drafts" | "drafts" => Some(Self::WriteDrafts), "read_financial_info" | "financial" => Some(Self::ReadFinancialInfo),
-            "external_publication" | "publish" => Some(Self::ExternalPublication), _ => None,
+            "external_publication" | "publish" => Some(Self::ExternalPublication),
+            "modify_security_posture" | "posture" => Some(Self::ModifySecurityPosture),
+            _ => None,
         }
     }
 }

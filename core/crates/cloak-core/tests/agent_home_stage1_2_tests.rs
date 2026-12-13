@@ -1,0 +1,780 @@
+//! Stage 1–2 integration tests for Personal Agent Home:
+//! - 6-dimension PolicySnapshot + monotonic PolicyEpoch + JCS postureHash
+//! - Zero clearnet exceptions under LocalOnly / AnonCloud / offlineSessionEnforced + Teardown Always Allowed
+//! - Hard-blocked scopes, non-self-escalation, strict child narrowing (`child <= parent`)
+//! - Lattice intersection authority (`OwnerPolicy ∩ Grant ∩ ProjectContextPack ∩ RemoteLease`)
+//! - Crash-recovering JobJournal + honest stop states (`StopRequested -> Stopped | StopUnconfirmed`)
+//! - End-to-end Stage 2 LocalOnly two-agent verified handoff demo (`Claude Code` -> Owner -> `Codex`)
+//!   including out-of-band tamper, symlink attack, secret injection, and policyEpoch drift.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::{Duration, Utc};
+use cloak_core::agent_home::{
+    AgentHomeMcpContext, AuthorityCheckRequest, AuthorityDecision, CapabilityScope, DurableJob,
+    Grant, JobJournal, JobState, NetworkRequirement, OperationDescriptor, PolicyDimensions,
+    PolicyEpochStore, PolicySnapshot, Principal, PrincipalKind, ProjectContextPack,
+    ProjectContextPackStore, ProposalStatus, ReversibilityClass, RiskTier,
+    agent_home_mcp_tool_definitions, dispatch_agent_home_mcp_tool, evaluate_authority,
+    local_ai_operation_descriptors,
+};
+use cloak_core::{
+    ContextPermissionScope, PermissionCenter, PermissionCheckOutcome, PermissionDuration,
+    RemoteMcpLeaseOptions, SecurityProfile, create_remote_mcp_lease, validate_remote_mcp_token,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+fn owner_principal() -> Principal {
+    Principal {
+        principal_id: Uuid::new_v4(),
+        kind: PrincipalKind::Owner,
+        label: "Sean (Owner)".into(),
+        parent_principal_id: None,
+        harness_id: None,
+    }
+}
+
+fn app_principal(label: &str, harness: &str) -> Principal {
+    Principal {
+        principal_id: Uuid::new_v4(),
+        kind: PrincipalKind::LocalApp,
+        label: label.into(),
+        parent_principal_id: None,
+        harness_id: Some(harness.into()),
+    }
+}
+
+fn base_descriptor(op_id: &str, scope: CapabilityScope, net: NetworkRequirement) -> OperationDescriptor {
+    OperationDescriptor {
+        op_id: op_id.into(),
+        domain: "agent_home".into(),
+        title: op_id.into(),
+        required_scopes: vec![scope],
+        network_requirement: net,
+        reversibility: ReversibilityClass::ReadOnly,
+        risk_tier: RiskTier::Tier0Read,
+        disclosure_scan_required: false,
+        remote_safe: false,
+        owner_auth_required: false,
+    }
+}
+
+#[test]
+fn six_dimension_policy_snapshot_monotonic_epoch_and_integrity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+
+    let mut store = PolicyEpochStore::open(tmp.path());
+    let d0 = PolicyDimensions::default();
+    let s1 = store.observe(d0.clone(), now).unwrap();
+    assert_eq!(s1.policy_epoch, 1);
+    assert!(s1.verify_hash());
+    assert_eq!(s1.hard_blocked_scopes.len(), 3);
+    assert!(s1.hard_blocked_scopes.contains(&CapabilityScope::ModifySecurityPosture));
+
+    // Observing identical posture does not bump epoch.
+    let s1_again = store.observe(d0.clone(), now + Duration::seconds(5)).unwrap();
+    assert_eq!(s1_again.policy_epoch, 1);
+    assert_eq!(s1_again.posture_hash, s1.posture_hash);
+
+    // Mutating each of the 6 orthogonal dimensions strictly increments persisted policy_epoch.
+    let mut dims = d0;
+    let mutations: Vec<Box<dyn FnOnce(&mut PolicyDimensions)>> = vec![
+        Box::new(|d| d.security_profile = SecurityProfile::AnonCloud),             // D1
+        Box::new(|d| d.offline_session_enforced = true),                            // D2
+        Box::new(|d| d.tor_running = true),                                         // D3
+        Box::new(|d| d.allow_p2p_seeding = true),                                   // D4
+        Box::new(|d| d.serving_enabled = true),                                     // D5
+        Box::new(|d| d.spend_daily_remaining_micro_usd = Some(5_000_000)),          // D6
+    ];
+    let mut expected_epoch = 1u64;
+    let mut prev_hash = s1.posture_hash.clone();
+    for mutate in mutations {
+        mutate(&mut dims);
+        expected_epoch += 1;
+        // Re-open store each time to prove disk persistence of monotonic epoch.
+        let mut reopened = PolicyEpochStore::open(tmp.path());
+        let snap = reopened.observe(dims.clone(), now).unwrap();
+        assert_eq!(snap.policy_epoch, expected_epoch);
+        assert_ne!(snap.posture_hash, prev_hash);
+        assert!(snap.verify_hash());
+        prev_hash = snap.posture_hash;
+    }
+
+    // Tampered postureHash fails closed during authority evaluation.
+    let mut tampered = s1;
+    tampered.posture_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000".into();
+    assert!(!tampered.verify_hash());
+    let decision = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: owner_principal(),
+            policy: tampered,
+            descriptor: base_descriptor("pack.get", CapabilityScope::ReadProjects, NetworkRequirement::None),
+            grant: None,
+            project_pack: None,
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(decision, AuthorityDecision::Denied { ref code, .. } if code == "invalid_policy_snapshot"));
+}
+
+#[test]
+fn zero_clearnet_exceptions_under_local_anon_offline_and_teardown_always_allowed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+
+    // LocalOnly blocks TorRequired, ExternalAllowed, and remote MCP leases.
+    let local_snap = PolicySnapshot::build(1, PolicyDimensions::default(), now).unwrap();
+    assert!(local_snap.allows_network(NetworkRequirement::None).is_ok());
+    assert!(local_snap.allows_network(NetworkRequirement::LoopbackOnly).is_ok());
+    assert_eq!(local_snap.allows_network(NetworkRequirement::TorRequired).unwrap_err().code(), "security_profile_blocked");
+    assert_eq!(local_snap.allows_network(NetworkRequirement::ExternalAllowed).unwrap_err().code(), "security_profile_blocked");
+    assert!(local_snap.allows_remote_bridge().is_err());
+
+    // AnonCloud (Tor-only) permits TorRequired when Tor is running, but blocks clearnet & Remote MCP Bridge!
+    let anon_dims = PolicyDimensions {
+        security_profile: SecurityProfile::AnonCloud,
+        tor_running: true,
+        ..Default::default()
+    };
+    let anon_snap = PolicySnapshot::build(2, anon_dims, now).unwrap();
+    assert!(anon_snap.allows_network(NetworkRequirement::TorRequired).is_ok());
+    assert_eq!(anon_snap.allows_network(NetworkRequirement::ExternalAllowed).unwrap_err().code(), "tor_only_clearnet_blocked");
+    assert_eq!(anon_snap.allows_remote_bridge().unwrap_err().code(), "tor_only_clearnet_blocked");
+
+    let lease_opts = RemoteMcpLeaseOptions {
+        label: "Cloud Agent".into(),
+        allow_context_read: true,
+        ..Default::default()
+    };
+    assert!(create_remote_mcp_lease(tmp.path(), 8742, &lease_opts, SecurityProfile::AnonCloud, false).is_err());
+    let created = create_remote_mcp_lease(tmp.path(), 8742, &lease_opts, SecurityProfile::PrivateCloud, false).unwrap();
+    assert!(created.lease.allowed_tools.contains(&"cloak_pack_get".to_string()));
+    assert!(created.lease.allowed_tools.contains(&"cloak_pack_list_handoffs".to_string()));
+    assert!(!created.lease.allowed_tools.contains(&"cloak_pack_rehearse_handoff".to_string()));
+    assert!(validate_remote_mcp_token(tmp.path(), &created.one_time_token, SecurityProfile::PrivateCloud, false).is_some());
+    assert!(validate_remote_mcp_token(tmp.path(), &created.one_time_token, SecurityProfile::AnonCloud, false).is_none());
+    assert!(validate_remote_mcp_token(tmp.path(), &created.one_time_token, SecurityProfile::PrivateCloud, true).is_none());
+
+    // Offline session blocks even PrivateCloud + TorRequired, while Teardown (`*.stop`, NetworkRequirement::None) stays allowed even when apps_paused=true!
+    let paused_offline = PolicySnapshot::build(
+        3,
+        PolicyDimensions {
+            security_profile: SecurityProfile::PrivateCloud,
+            apps_paused: true,
+            offline_session_enforced: true,
+            tor_running: true,
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(paused_offline.allows_network(NetworkRequirement::TorRequired).unwrap_err().code(), "offline_session_blocked");
+
+    let app = app_principal("Antseed Helper", "antseed");
+    let grant = Grant {
+        grant_id: Uuid::new_v4(),
+        parent_grant_id: None,
+        principal_id: app.principal_id,
+        project_id: None,
+        scopes: BTreeSet::from([CapabilityScope::OperateWorkService]),
+        allowed_operations: vec!["antseed.service.stop".into(), "antseed.service.start".into()],
+        allowed_folders: vec![],
+        allowed_output_folder: None,
+        allowed_recipients: vec![],
+        require_tor: false,
+        budget_micro_usd: None,
+        spent_micro_usd: 0,
+        max_steps: 4,
+        used_steps: 0,
+        max_concurrency: 1,
+        expires_at: Some(now + Duration::hours(1)),
+        revoked_at: None,
+        remaining_uses: None,
+    };
+    let stop_decision = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: app.clone(),
+            policy: paused_offline.clone(),
+            descriptor: base_descriptor("antseed.service.stop", CapabilityScope::OperateWorkService, NetworkRequirement::None),
+            grant: Some(grant.clone()),
+            project_pack: None,
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(stop_decision, AuthorityDecision::Allowed { .. }), "Teardown must remain allowed under apps_paused + offline");
+
+    let start_decision = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: app,
+            policy: paused_offline,
+            descriptor: base_descriptor("antseed.service.start", CapabilityScope::OperateWorkService, NetworkRequirement::ExternalAllowed),
+            grant: Some(grant),
+            project_pack: None,
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(start_decision, AuthorityDecision::Denied { ref code, .. } if code == "apps_paused"));
+}
+
+#[test]
+fn hard_blocked_scopes_child_narrowing_and_lattice_intersection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+
+    // PermissionCenter permanently hard-blocks ModifySecurityPosture alongside financial & publish.
+    let mut pc = PermissionCenter::open(tmp.path());
+    let app_id = Uuid::new_v4();
+    assert!(ContextPermissionScope::ModifySecurityPosture.is_hard_blocked());
+    assert!(pc.grant(app_id, "Claude Code", ContextPermissionScope::ModifySecurityPosture, PermissionDuration::OneHour, vec![], now).is_err());
+    assert!(matches!(
+        pc.check_and_consume(app_id, "Claude Code", ContextPermissionScope::ModifySecurityPosture, now),
+        PermissionCheckOutcome::HardBlocked { .. }
+    ));
+
+    // Operations requiring hard-blocked scopes are denied even for Owner!
+    let policy = PolicySnapshot::build(
+        1,
+        PolicyDimensions {
+            security_profile: SecurityProfile::PrivateCloud,
+            tor_running: true,
+            spend_daily_remaining_micro_usd: Some(5_000_000),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let hard_blocked_decision = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: owner_principal(),
+            policy: policy.clone(),
+            descriptor: base_descriptor("policy.mutate", CapabilityScope::ModifySecurityPosture, NetworkRequirement::None),
+            grant: None,
+            project_pack: None,
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(hard_blocked_decision, AuthorityDecision::Denied { ref code, .. } if code == "permission_forbidden"));
+
+    // Child grant narrowing: reject every widening attempt, accept strictly narrower child.
+    let project_id = Uuid::new_v4();
+    let claude = app_principal("Claude Code", "claude-code");
+    let parent = Grant {
+        grant_id: Uuid::new_v4(),
+        parent_grant_id: None,
+        principal_id: claude.principal_id,
+        project_id: Some(project_id),
+        scopes: BTreeSet::from([
+            CapabilityScope::ReadProjects,
+            CapabilityScope::WriteDrafts,
+            CapabilityScope::ModifySecurityPosture, // stripped by sanitized()
+        ]),
+        allowed_operations: vec!["cloak_pack_get".into(), "cloak_pack_rehearse_handoff".into()],
+        allowed_folders: vec!["/repo/docs".into(), "/repo/src".into()],
+        allowed_output_folder: Some("/repo/docs".into()),
+        allowed_recipients: vec!["venice".into(), "near".into()],
+        require_tor: true,
+        budget_micro_usd: Some(2_000_000),
+        spent_micro_usd: 500_000, // 1_500_000 remaining
+        max_steps: 10,
+        used_steps: 2, // 8 remaining
+        max_concurrency: 2,
+        expires_at: Some(now + Duration::minutes(30)),
+        revoked_at: None,
+        remaining_uses: None,
+    };
+
+    let helper_id = Uuid::new_v4();
+    let valid_child = Grant {
+        grant_id: Uuid::new_v4(),
+        parent_grant_id: None,
+        principal_id: helper_id,
+        project_id: Some(project_id),
+        scopes: BTreeSet::from([CapabilityScope::ReadProjects]),
+        allowed_operations: vec!["cloak_pack_get".into()],
+        allowed_folders: vec!["/repo/docs".into()],
+        allowed_output_folder: Some("/repo/docs".into()),
+        allowed_recipients: vec!["near".into()],
+        require_tor: true,
+        budget_micro_usd: Some(1_000_000),
+        spent_micro_usd: 0,
+        max_steps: 4,
+        used_steps: 0,
+        max_concurrency: 1,
+        expires_at: Some(now + Duration::minutes(15)),
+        revoked_at: None,
+        remaining_uses: None,
+    };
+    let derived = parent.derive_child(valid_child.clone(), now).unwrap();
+    assert_eq!(derived.parent_grant_id, Some(parent.grant_id));
+
+    // Reject each widening axis individually.
+    let mut bad_scope = valid_child.clone();
+    bad_scope.scopes.insert(CapabilityScope::ReadMemory);
+    assert_eq!(parent.derive_child(bad_scope, now).unwrap_err().code(), "child_widens_scopes");
+
+    let mut bad_hard_block = valid_child.clone();
+    bad_hard_block.scopes.insert(CapabilityScope::ReadFinancialInfo);
+    assert_eq!(parent.derive_child(bad_hard_block, now).unwrap_err().code(), "hard_blocked_scope");
+
+    let mut bad_tor = valid_child.clone();
+    bad_tor.require_tor = false;
+    assert_eq!(parent.derive_child(bad_tor, now).unwrap_err().code(), "child_weakens_tor");
+
+    let mut bad_budget = valid_child.clone();
+    bad_budget.budget_micro_usd = Some(1_600_000); // > 1_500_000 remaining
+    assert_eq!(parent.derive_child(bad_budget, now).unwrap_err().code(), "child_widens_budget");
+
+    let mut bad_steps = valid_child.clone();
+    bad_steps.max_steps = 9; // > 8 remaining
+    assert_eq!(parent.derive_child(bad_steps, now).unwrap_err().code(), "child_widens_steps");
+
+    let mut bad_expiry = valid_child.clone();
+    bad_expiry.expires_at = Some(now + Duration::minutes(45));
+    assert_eq!(parent.derive_child(bad_expiry, now).unwrap_err().code(), "child_widens_expiry");
+
+    let mut bad_folder = valid_child.clone();
+    bad_folder.allowed_folders = vec!["/etc".into()];
+    assert_eq!(parent.derive_child(bad_folder, now).unwrap_err().code(), "child_widens_folders");
+
+    // Lattice intersection: ProjectPack ∩ Grant narrows folders, recipients, and budget cap.
+    let pack = ProjectContextPack {
+        project_id,
+        name: "Alpha".into(),
+        pack_version: 1,
+        pack_sha256: "sha256:abc".into(),
+        approved_folders: vec!["/repo/docs".into(), "/repo/only-pack".into()],
+        output_folder: Some("/repo/docs".into()),
+        private_terms: vec![],
+        local_notes: String::new(),
+        allowed_providers: vec!["near".into()],
+        max_task_cost_micro_usd: Some(800_000), // tighter than policy (5M) & grant (1.5M)
+        handoff_artifacts: vec![],
+        updated_at: now,
+    };
+    let ok = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: claude.clone(),
+            policy: policy.clone(),
+            descriptor: base_descriptor("cloak_pack_get", CapabilityScope::ReadProjects, NetworkRequirement::TorRequired),
+            grant: Some(parent.clone()),
+            project_pack: Some(pack.clone()),
+            remote_lease_tools: vec![],
+            requested_folders: vec!["/repo/docs".into()],
+            requested_output_folder: Some("/repo/docs".into()),
+            requested_recipient: Some("near".into()),
+            estimated_cost_micro_usd: 750_000,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    match ok {
+        AuthorityDecision::Allowed {
+            effective_folders,
+            effective_budget_cap_micro_usd,
+            ..
+        } => {
+            assert_eq!(effective_folders, vec!["/repo/docs".to_string()]);
+            assert_eq!(effective_budget_cap_micro_usd, Some(800_000));
+        }
+        other => panic!("expected Allowed, got {other:?}"),
+    }
+
+    // Requesting a folder outside intersection or a recipient outside pack allowlist or cost > 800_000 fails closed.
+    let bad_rec = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: claude.clone(),
+            policy: policy.clone(),
+            descriptor: base_descriptor("cloak_pack_get", CapabilityScope::ReadProjects, NetworkRequirement::TorRequired),
+            grant: Some(parent.clone()),
+            project_pack: Some(pack.clone()),
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: Some("venice".into()), // allowed in grant, NOT in pack
+            estimated_cost_micro_usd: 100_000,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(bad_rec, AuthorityDecision::Denied { ref code, .. } if code == "recipient_not_allowed"));
+
+    let over_budget = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: claude,
+            policy,
+            descriptor: base_descriptor("cloak_pack_get", CapabilityScope::ReadProjects, NetworkRequirement::TorRequired),
+            grant: Some(parent),
+            project_pack: Some(pack),
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: Some("near".into()),
+            estimated_cost_micro_usd: 900_000, // exceeds pack's 800_000
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(over_budget, AuthorityDecision::Denied { ref code, .. } if code == "budget_exceeded"));
+}
+
+#[test]
+fn job_journal_crash_recovery_and_honest_stop_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut journal = JobJournal::open(tmp.path()).unwrap();
+
+    let running_id = Uuid::new_v4();
+    let stopping_id = Uuid::new_v4();
+    let principal_id = Uuid::new_v4();
+
+    let mk_job = |job_id, state| DurableJob {
+        job_id,
+        parent_job_id: None,
+        proposal_id: None,
+        grant_id: None,
+        principal_id,
+        project_id: None,
+        op_id: "local_ai.lora.run".into(),
+        state,
+        spend_reservation_ids: vec![],
+        device_reservation_id: None,
+        output_resource_ids: vec![],
+        stop_requested_at: None,
+        stop_confirmed_at: None,
+        stop_unconfirmed_reason: None,
+        checkpoint_json: Some(json!({"step": 42, "epoch": 1})),
+        created_at: now,
+        updated_at: now,
+    };
+
+    journal.upsert(mk_job(running_id, JobState::Running)).unwrap();
+    journal.upsert(mk_job(stopping_id, JobState::Running)).unwrap();
+    // Cannot lie "Stopped" directly from Running!
+    assert_eq!(journal.confirm_stop(running_id, now).unwrap_err().code(), "invalid_stop_transition");
+
+    let req_stop = journal.request_stop(stopping_id, now).unwrap();
+    assert_eq!(req_stop.state, JobState::StopRequested);
+    assert!(req_stop.stop_requested_at.is_some());
+
+    // Simulate process crash and restart: both Running and StopRequested MUST become Reconciling!
+    let mut recovered = JobJournal::open(tmp.path()).unwrap();
+    let list = recovered.list().unwrap();
+    assert_eq!(list.iter().find(|j| j.job_id == running_id).unwrap().state, JobState::Reconciling);
+    assert_eq!(list.iter().find(|j| j.job_id == stopping_id).unwrap().state, JobState::Reconciling);
+
+    // Honest stop lifecycle: request_stop -> mark_stop_unconfirmed -> later confirm_stop.
+    recovered.request_stop(running_id, now).unwrap();
+    let unconfirmed = recovered.mark_stop_unconfirmed(running_id, "child pid 9123 did not exit within 5s", now).unwrap();
+    assert_eq!(unconfirmed.state, JobState::StopUnconfirmed);
+    assert!(unconfirmed.stop_confirmed_at.is_none());
+    let confirmed = recovered.confirm_stop(running_id, now).unwrap();
+    assert_eq!(confirmed.state, JobState::Stopped);
+    assert!(confirmed.stop_confirmed_at.is_some());
+    assert!(confirmed.stop_unconfirmed_reason.is_none());
+}
+
+#[test]
+fn stage2_local_only_two_agent_handoff_demo_and_adversarial_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("cloak-data");
+    let repo_dir = tmp.path().join("project-repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    let now = Utc::now();
+
+    // Verify all 9 Local AI descriptors & 3 Agent Home MCP tools are declared cleanly.
+    let ai_descs = local_ai_operation_descriptors();
+    assert_eq!(ai_descs.len(), 9);
+    assert!(ai_descs.iter().all(|d| !d.remote_safe && d.network_requirement == NetworkRequirement::None));
+    let mcp_defs = agent_home_mcp_tool_definitions();
+    let mcp_names: Vec<&str> = mcp_defs.iter().filter_map(|v| v["name"].as_str()).collect();
+    assert_eq!(mcp_names, vec!["cloak_pack_get", "cloak_pack_list_handoffs", "cloak_pack_rehearse_handoff"]);
+
+    // 1. Strict LocalOnly + Offline Session policy snapshot.
+    let mut epoch_store = PolicyEpochStore::open(&data_dir);
+    let local_dims = PolicyDimensions {
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        ..Default::default()
+    };
+    let live_policy = epoch_store.observe(local_dims.clone(), now).unwrap();
+    assert_eq!(live_policy.policy_epoch, 1);
+
+    // 2. Owner creates Project Context Pack (refusing sensitive .env path first!).
+    let mut pack_store = ProjectContextPackStore::open(&data_dir).unwrap();
+    let env_file = repo_dir.join(".env");
+    fs::write(&env_file, "SECRET=123").unwrap();
+    let bad_pack = ProjectContextPack {
+        project_id: Uuid::new_v4(),
+        name: "Bad Pack".into(),
+        pack_version: 1,
+        pack_sha256: String::new(),
+        approved_folders: vec![env_file.to_string_lossy().into_owned()],
+        output_folder: None,
+        private_terms: vec![],
+        local_notes: String::new(),
+        allowed_providers: vec![],
+        max_task_cost_micro_usd: None,
+        handoff_artifacts: vec![],
+        updated_at: now,
+    };
+    assert_eq!(pack_store.upsert_pack(bad_pack, now).unwrap_err().code(), "secret_file_refused");
+
+    let project_id = Uuid::new_v4();
+    let pack = pack_store
+        .upsert_pack(
+            ProjectContextPack {
+                project_id,
+                name: "Regents Personal Agent Home".into(),
+                pack_version: 1,
+                pack_sha256: String::new(),
+                approved_folders: vec![repo_dir.to_string_lossy().into_owned()],
+                output_folder: None, // defaults to owner-only Pack Private Handoffs dir
+                private_terms: vec!["ProjectApolloSecretCodename".into()],
+                local_notes: "Coordinate Stage 2 handoff strictly offline in LocalOnly mode.".into(),
+                allowed_providers: vec![],
+                max_task_cost_micro_usd: Some(0),
+                handoff_artifacts: vec![],
+                updated_at: now,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(!pack.pack_sha256.is_empty());
+
+    // 3. Agent #1 (Claude Code) attempts to rehearse a secret-leaking handoff via MCP -> BLOCKED!
+    let claude = app_principal("Claude Code", "claude-code");
+    let claude_ctx = AgentHomeMcpContext {
+        principal_id: Some(claude.principal_id),
+        caller_label: claude.label.clone(),
+        harness_id: claude.harness_id.clone(),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: true,
+    };
+    let leaked_key = format!("{}_{}", "sk_live", "0123456789abcdefghijklmno");
+    let secret_err = dispatch_agent_home_mcp_tool(
+        &data_dir,
+        "cloak_pack_rehearse_handoff",
+        &json!({
+            "projectId": project_id,
+            "title": "Bad Handoff",
+            "content": format!("Token: {leaked_key}")
+        }),
+        &claude_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(secret_err.code(), "secret_detected");
+
+    // 4. Agent #1 (Claude Code) rehearses a clean handoff mentioning a private term -> Proposal created!
+    let handoff_title = "Architecture Review Handoff";
+    let handoff_body = "# Review Summary\n- Checked ProjectApolloSecretCodename invariants.\n- Ready for Codex implementation pass.\n";
+    let rehearsed_val = dispatch_agent_home_mcp_tool(
+        &data_dir,
+        "cloak_pack_rehearse_handoff",
+        &json!({
+            "projectId": project_id,
+            "title": handoff_title,
+            "content": handoff_body
+        }),
+        &claude_ctx,
+    )
+    .unwrap();
+    assert_eq!(rehearsed_val["awaitingHumanApproval"], json!(true));
+    let proposal: cloak_core::Proposal = serde_json::from_value(rehearsed_val["proposal"].clone()).unwrap();
+    assert_eq!(proposal.policy_epoch, 1);
+    assert_eq!(proposal.redacted_term_count, 1);
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+
+    // 5a. Non-owner self-approval MUST FAIL (`self_escalation_forbidden`).
+    let mut reopened_pack_store = ProjectContextPackStore::open(&data_dir).unwrap();
+    assert_eq!(
+        reopened_pack_store
+            .commit_handoff_from_approved_proposal(
+                proposal.proposal_id,
+                &proposal.proposal_hash,
+                &claude, // non-owner!
+                &claude,
+                &live_policy,
+                handoff_title,
+                handoff_body,
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "self_escalation_forbidden"
+    );
+
+    // 5b. Mutated content bytes at commit time MUST FAIL (`content_digest_mismatch`).
+    let owner = owner_principal();
+    assert_eq!(
+        reopened_pack_store
+            .commit_handoff_from_approved_proposal(
+                proposal.proposal_id,
+                &proposal.proposal_hash,
+                &owner,
+                &claude,
+                &live_policy,
+                handoff_title,
+                "Tampered body after rehearsal",
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "content_digest_mismatch"
+    );
+
+    // 6. Owner approves exact epoch + exact hash -> non-overwriting 0600 file + DurableJob + verified Ed25519 receipt!
+    let outcome = reopened_pack_store
+        .commit_handoff_from_approved_proposal(
+            proposal.proposal_id,
+            &proposal.proposal_hash,
+            &owner,
+            &claude,
+            &live_policy,
+            handoff_title,
+            handoff_body,
+            now,
+        )
+        .unwrap();
+    assert_eq!(outcome.job.state, JobState::Completed);
+    assert!(outcome.receipt.verify(), "Ed25519 ExecutionReceiptRecord must verify cleanly");
+    assert_eq!(outcome.pack.pack_version, 2);
+    assert_eq!(outcome.pack.handoff_artifacts.len(), 1);
+    let saved_file: PathBuf = data_dir
+        .join("agent-home")
+        .join("packs")
+        .join(project_id.to_string())
+        .join("handoffs")
+        .join(&outcome.artifact.file_name);
+    assert!(saved_file.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&saved_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // 7. Rehearsing & committing a second handoff with the SAME title creates a non-overwriting `-1.md` file!
+    let second_prop = reopened_pack_store
+        .rehearse_handoff(&claude, &live_policy, project_id, handoff_title, "Second pass notes.", now)
+        .unwrap();
+    let second_outcome = reopened_pack_store
+        .commit_handoff_from_approved_proposal(
+            second_prop.proposal_id,
+            &second_prop.proposal_hash,
+            &owner,
+            &claude,
+            &live_policy,
+            handoff_title,
+            "Second pass notes.",
+            now,
+        )
+        .unwrap();
+    assert_ne!(second_outcome.artifact.file_name, outcome.artifact.file_name);
+    assert!(second_outcome.artifact.file_name.ends_with("-1.md"));
+
+    // 8. Agent #2 (Codex) reads the verified handoff via MCP in LocalOnly mode!
+    let codex = app_principal("Codex", "codex");
+    let codex_ctx = AgentHomeMcpContext {
+        principal_id: Some(codex.principal_id),
+        caller_label: codex.label.clone(),
+        harness_id: codex.harness_id.clone(),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: true,
+    };
+    let codex_read = dispatch_agent_home_mcp_tool(
+        &data_dir,
+        "cloak_pack_list_handoffs",
+        &json!({
+            "projectId": project_id,
+            "artifactId": outcome.artifact.artifact_id
+        }),
+        &codex_ctx,
+    )
+    .unwrap();
+    assert_eq!(codex_read["handoff"]["verifiedSha256"], json!(outcome.artifact.sha256));
+    assert_eq!(codex_read["handoff"]["secretCount"], json!(0));
+    assert_eq!(codex_read["handoff"]["privateTermHits"], json!(1));
+    assert!(codex_read["handoff"]["content"].as_str().unwrap().contains("Codex implementation pass"));
+
+    // 9. Out-of-band disk tamper -> Agent #2 read FAILS CLOSED (`handoff_tampered_or_stale`)!
+    fs::write(&saved_file, "EXTERNALLY TAMPERED PROMPT INJECTION").unwrap();
+    let tamper_err = dispatch_agent_home_mcp_tool(
+        &data_dir,
+        "cloak_pack_list_handoffs",
+        &json!({
+            "projectId": project_id,
+            "artifactId": outcome.artifact.artifact_id
+        }),
+        &codex_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(tamper_err.code(), "handoff_tampered_or_stale");
+
+    // 10. Symlink replacement attack on Unix -> FAILS CLOSED!
+    #[cfg(unix)]
+    {
+        fs::remove_file(&saved_file).unwrap();
+        let target = tmp.path().join("outside.txt");
+        fs::write(&target, "outside data").unwrap();
+        std::os::unix::fs::symlink(&target, &saved_file).unwrap();
+        let sym_err = reopened_pack_store
+            .read_verified_handoff(project_id, outcome.artifact.artifact_id)
+            .unwrap_err();
+        assert!(matches!(sym_err.code(), "unsafe_path" | "handoff_unreadable_or_symlink"));
+    }
+
+    // 11. PolicyEpoch drift between rehearsal and commit -> FAILS CLOSED (`policy_epoch_drift`) and marks proposal Stale!
+    let drift_prop = reopened_pack_store
+        .rehearse_handoff(&claude, &live_policy, project_id, "Drift Check", "Clean draft.", now)
+        .unwrap();
+    let next_dims = PolicyDimensions {
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: false, // D2 changed -> epoch bumps from 1 to 2!
+        ..Default::default()
+    };
+    let next_policy = epoch_store.observe(next_dims, now).unwrap();
+    assert_eq!(next_policy.policy_epoch, 2);
+    let drift_err = reopened_pack_store
+        .commit_handoff_from_approved_proposal(
+            drift_prop.proposal_id,
+            &drift_prop.proposal_hash,
+            &owner,
+            &claude,
+            &next_policy,
+            "Drift Check",
+            "Clean draft.",
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(drift_err.code(), "policy_epoch_drift");
+}

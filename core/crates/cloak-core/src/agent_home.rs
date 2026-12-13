@@ -1,0 +1,1306 @@
+//! Personal Agent Home (Stages 1–2):
+//! - 6-dimension `PolicySnapshot` + monotonic persisted `policy_epoch` & canonical `posture_hash`
+//! - 8-object canonical vocabulary (`Principal`, `PolicySnapshot`, `Resource`, `Grant`,
+//!   `OperationDescriptor`, `Proposal`, `DurableJob` + `JobJournal`, `ExecutionReceiptRecord`)
+//! - Lattice Intersection Authority (`OwnerPolicy ∩ Grant ∩ ProjectPack ∩ RemoteLease ∩ TaskLimits`)
+//!   with hard-blocked scopes (`readFinancialInfo`, `externalPublication`, `modifySecurityPosture`),
+//!   non-self-escalation, child narrowing (`child <= parent`), and zero clearnet exceptions
+//! - Stage 2 `ProjectContextPackStore` with rehearsed `Proposal`s, exact-epoch approval binding,
+//!   non-overwriting `0600` handoff commits, Ed25519 signed receipts, and read-time `O_NOFOLLOW`
+//!   SHA-256 + `PrivacyShield` re-verification.
+
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::jcs::sha256_prefixed_jcs;
+use crate::job_record::{sign_digest, verify_digest_signature};
+use crate::privacy_shield::PrivacyShield;
+use crate::private_inbox::{is_refused_secret_file, safe_library_slug};
+use crate::science::reject_any_symlink_in_path;
+use crate::security_profile::SecurityProfile;
+use crate::storage::{SyncedJsonStore, make_owner_only_dir, write_owner_only_atomically};
+use crate::task_grant::ReceiptVisibilityPolicy;
+
+const MAX_HANDOFF_BYTES: usize = 64 * 1024;
+const MAX_PROPOSAL_TTL_SECS: i64 = 900;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum AgentHomeError {
+    #[error("Agent Home blocked ({code}): {message}")]
+    Coded { status: u16, code: &'static str, message: String },
+    #[error("Invalid request: {0}")]
+    Invalid(String),
+    #[error("Not found: {0}")]
+    NotFound(String),
+    #[error("Storage failed closed: {0}")]
+    Storage(String),
+}
+
+impl AgentHomeError {
+    pub fn denied(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::Coded { status: 403, code, message: msg.into() }
+    }
+    pub fn integrity(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::Coded { status: 409, code, message: msg.into() }
+    }
+
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Coded { code, .. } => code,
+            Self::Invalid(_) => "invalid_request",
+            Self::NotFound(_) => "not_found",
+            Self::Storage(_) => "storage_failed_closed",
+        }
+    }
+
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            Self::Coded { status, .. } => *status,
+            Self::Invalid(_) => 400,
+            Self::NotFound(_) => 404,
+            Self::Storage(_) => 503,
+        }
+    }
+}
+
+impl From<std::io::Error> for AgentHomeError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Storage(e.to_string())
+    }
+}
+
+fn ensure(cond: bool, err: impl FnOnce() -> AgentHomeError) -> Result<(), AgentHomeError> {
+    if cond { Ok(()) } else { Err(err()) }
+}
+
+// ---- 1. Canonical 8-Object Vocabulary ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityScope {
+    ReadLibraryFiles,
+    ReadAiProfile,
+    ReadMemory,
+    ReadProjects,
+    WriteDrafts,
+    ReadPackHandoffs,
+    WritePackHandoffs,
+    OperateLocalAi,
+    OperateWorkService,
+    ReserveDevice,
+    ReadFinancialInfo,
+    ExternalPublication,
+    ModifySecurityPosture,
+}
+
+impl CapabilityScope {
+    pub const HARD_BLOCKED: [Self; 3] = [
+        Self::ReadFinancialInfo,
+        Self::ExternalPublication,
+        Self::ModifySecurityPosture,
+    ];
+
+    pub const fn is_hard_blocked(self) -> bool {
+        matches!(self, Self::ReadFinancialInfo | Self::ExternalPublication | Self::ModifySecurityPosture)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrincipalKind {
+    Owner,
+    LocalApp,
+    ConfinedHelper,
+    SealedVmRunner,
+    RemoteMcpLease,
+    LocalRoutine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Principal {
+    pub principal_id: Uuid,
+    pub kind: PrincipalKind,
+    pub label: String,
+    pub parent_principal_id: Option<Uuid>,
+    pub harness_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResourceKind {
+    ContextPack,
+    LibraryFolder,
+    InboxItem,
+    HandoffArtifact,
+    ModelArtifact,
+    Notebook,
+    DeviceSlot,
+    ExternalService,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resource {
+    pub resource_id: String,
+    pub kind: ResourceKind,
+    pub project_id: Option<Uuid>,
+    pub display_label: String,
+    pub content_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NetworkRequirement {
+    None,
+    LoopbackOnly,
+    TorRequired,
+    ExternalAllowed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReversibilityClass {
+    ReadOnly,
+    LocallyReversible,
+    Compensatable,
+    Irreversible,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RiskTier {
+    Tier0Read,
+    Tier1LocalWrite,
+    Tier2ExternalOrSpend,
+    Tier3CustodyOrIrreversible,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationDescriptor {
+    pub op_id: String,
+    pub domain: String,
+    pub title: String,
+    #[serde(default)]
+    pub required_scopes: Vec<CapabilityScope>,
+    pub network_requirement: NetworkRequirement,
+    pub reversibility: ReversibilityClass,
+    pub risk_tier: RiskTier,
+    pub disclosure_scan_required: bool,
+    pub remote_safe: bool,
+    pub owner_auth_required: bool,
+}
+
+fn default_hard_blocked_scopes() -> Vec<CapabilityScope> {
+    CapabilityScope::HARD_BLOCKED.to_vec()
+}
+fn default_max_steps() -> u32 {
+    16
+}
+fn default_max_concurrency() -> u32 {
+    2
+}
+fn default_pack_version() -> u64 {
+    1
+}
+
+/// Six orthogonal policy dimensions (D1–D6) flattened inside `PolicySnapshot`.
+/// Container-level `#[serde(default)]` ensures missing JSON fields inherit fail-closed defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PolicyDimensions {
+    pub security_profile: SecurityProfile,
+    pub apps_paused: bool,
+    pub offline_session_enforced: bool,
+    pub tor_running: bool,
+    pub require_tor_for_cloud: bool,
+    pub require_tor_for_work: bool,
+    pub cover_traffic_enabled: bool,
+    pub local_rewriter_required: bool,
+    pub allow_https_provisioning: bool,
+    pub allow_p2p_download: bool,
+    pub allow_p2p_seeding: bool,
+    pub serving_enabled: bool,
+    pub active_device_reservations: Vec<String>,
+    pub firewall_level: String,
+    pub neural_pii_fail_closed: bool,
+    pub global_private_terms_digest: String,
+    pub spend_daily_remaining_micro_usd: Option<u64>,
+}
+
+impl Default for PolicyDimensions {
+    fn default() -> Self {
+        Self {
+            security_profile: SecurityProfile::LocalOnly,
+            apps_paused: false,
+            offline_session_enforced: false,
+            tor_running: false,
+            require_tor_for_cloud: true,
+            require_tor_for_work: true,
+            cover_traffic_enabled: false,
+            local_rewriter_required: false,
+            allow_https_provisioning: false,
+            allow_p2p_download: false,
+            allow_p2p_seeding: false,
+            serving_enabled: false,
+            active_device_reservations: Vec::new(),
+            firewall_level: "standard".into(),
+            neural_pii_fail_closed: true,
+            global_private_terms_digest: String::new(),
+            spend_daily_remaining_micro_usd: None,
+        }
+    }
+}
+
+impl PolicyDimensions {
+    pub fn canonical_hash(&self) -> Result<String, AgentHomeError> {
+        sha256_prefixed_jcs(self).map_err(|e| AgentHomeError::Storage(format!("posture hash: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicySnapshot {
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+    #[serde(flatten)]
+    pub dimensions: PolicyDimensions,
+    #[serde(default = "default_hard_blocked_scopes")]
+    pub hard_blocked_scopes: Vec<CapabilityScope>,
+    pub captured_at: DateTime<Utc>,
+}
+
+impl PolicySnapshot {
+    pub fn build(policy_epoch: u64, dimensions: PolicyDimensions, now: DateTime<Utc>) -> Result<Self, AgentHomeError> {
+        let posture_hash = dimensions.canonical_hash()?;
+        Ok(Self {
+            policy_epoch,
+            posture_hash,
+            dimensions,
+            hard_blocked_scopes: default_hard_blocked_scopes(),
+            captured_at: now,
+        })
+    }
+
+    pub fn verify_hash(&self) -> bool {
+        self.dimensions.canonical_hash().is_ok_and(|h| h == self.posture_hash)
+    }
+
+    /// App-wide fail-closed enforcement across LocalOnly, Offline Session, and AnonCloud
+    /// (zero per-service clearnet exceptions). Teardown (`NetworkRequirement::None`) is always allowed.
+    pub fn allows_network(&self, req: NetworkRequirement) -> Result<(), AgentHomeError> {
+        match req {
+            NetworkRequirement::None | NetworkRequirement::LoopbackOnly => Ok(()),
+            NetworkRequirement::TorRequired => {
+                ensure(!self.dimensions.offline_session_enforced, || AgentHomeError::denied("offline_session_blocked", "Offline Session blocks external network requests."))?;
+                ensure(self.dimensions.security_profile != SecurityProfile::LocalOnly, || AgentHomeError::denied("security_profile_blocked", "Local-only posture blocks external network requests."))?;
+                ensure(self.dimensions.tor_running, || AgentHomeError::denied("tor_required", "Tor is required and is not running."))
+            }
+            NetworkRequirement::ExternalAllowed => {
+                ensure(!self.dimensions.offline_session_enforced, || AgentHomeError::denied("offline_session_blocked", "Offline Session blocks external network requests."))?;
+                match self.dimensions.security_profile {
+                    SecurityProfile::LocalOnly => Err(AgentHomeError::denied("security_profile_blocked", "Local-only posture blocks external access (zero per-service exceptions).")),
+                    SecurityProfile::AnonCloud => Err(AgentHomeError::denied("tor_only_clearnet_blocked", "Tor-only (Anon Cloud) blocks clearnet access (zero per-service exceptions).")),
+                    SecurityProfile::PrivateCloud => Ok(()),
+                }
+            }
+        }
+    }
+
+    pub fn allows_remote_bridge(&self) -> Result<(), AgentHomeError> {
+        self.allows_network(NetworkRequirement::ExternalAllowed)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPolicyEpoch {
+    policy_epoch: u64,
+    last_posture_hash: String,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted monotonic `policy_epoch` store: increments whenever any of D1–D6 changes.
+pub struct PolicyEpochStore {
+    store: SyncedJsonStore<PersistedPolicyEpoch>,
+}
+
+impl PolicyEpochStore {
+    pub fn open(data_dir: &Path) -> Self {
+        let path = data_dir.join("agent-home").join("policy-epoch.json");
+        Self { store: SyncedJsonStore::open(path, "PolicyEpochStore", "policy-epoch") }
+    }
+
+    pub fn observe(&mut self, dimensions: PolicyDimensions, now: DateTime<Utc>) -> Result<PolicySnapshot, AgentHomeError> {
+        let posture_hash = dimensions.canonical_hash()?;
+        let epoch = self.store.mutate_locked(AgentHomeError::Storage, |state| {
+            if state.policy_epoch == 0 || state.last_posture_hash != posture_hash {
+                state.policy_epoch = state.policy_epoch.saturating_add(1);
+                state.last_posture_hash = posture_hash.clone();
+                state.updated_at = Some(now);
+            }
+            Ok(state.policy_epoch)
+        })?;
+        Ok(PolicySnapshot {
+            policy_epoch: epoch,
+            posture_hash,
+            dimensions,
+            hard_blocked_scopes: default_hard_blocked_scopes(),
+            captured_at: now,
+        })
+    }
+}
+
+/// Bounded capability grant obeying intersection authority and strict child narrowing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Grant {
+    pub grant_id: Uuid,
+    pub parent_grant_id: Option<Uuid>,
+    pub principal_id: Uuid,
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub scopes: BTreeSet<CapabilityScope>,
+    #[serde(default)]
+    pub allowed_operations: Vec<String>,
+    #[serde(default)]
+    pub allowed_folders: Vec<String>,
+    pub allowed_output_folder: Option<String>,
+    #[serde(default)]
+    pub allowed_recipients: Vec<String>,
+    #[serde(default)]
+    pub require_tor: bool,
+    pub budget_micro_usd: Option<u64>,
+    #[serde(default)]
+    pub spent_micro_usd: u64,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub used_steps: u32,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: u32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub remaining_uses: Option<u32>,
+}
+
+impl Grant {
+    pub fn sanitized(mut self) -> Self {
+        self.scopes.retain(|s| !s.is_hard_blocked());
+        self
+    }
+
+    pub fn remaining_budget_micro_usd(&self) -> Option<u64> {
+        self.budget_micro_usd.map(|cap| cap.saturating_sub(self.spent_micro_usd))
+    }
+
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none()
+            && self.expires_at.is_none_or(|e| now < e)
+            && self.remaining_uses.is_none_or(|u| u > 0)
+            && !self.scopes.is_empty()
+            && self.scopes.iter().all(|s| !s.is_hard_blocked())
+    }
+
+    /// Derives a child grant strictly narrower than `self` (`child <= parent` on every axis).
+    pub fn derive_child(&self, child: Grant, now: DateTime<Utc>) -> Result<Grant, AgentHomeError> {
+        let parent = self.clone().sanitized();
+        let subset_of = |parent_list: &[String], child_list: &[String], ci: bool| -> bool {
+            parent_list.is_empty()
+                || (!child_list.is_empty()
+                    && child_list.iter().all(|c| parent_list.iter().any(|p| if ci { p.eq_ignore_ascii_case(c) } else { p == c })))
+        };
+        ensure(parent.is_active(now), || AgentHomeError::denied("parent_grant_inactive", "Cannot delegate from an inactive parent grant."))?;
+        ensure(!child.scopes.iter().any(|s| s.is_hard_blocked()), || AgentHomeError::denied("hard_blocked_scope", "Hard-blocked scopes can never be delegated."))?;
+        ensure(!child.scopes.is_empty() && child.scopes.is_subset(&parent.scopes), || AgentHomeError::denied("child_widens_scopes", "Child scopes must be a non-empty subset of parent scopes."))?;
+        ensure(parent.project_id.is_none_or(|p| child.project_id == Some(p)), || AgentHomeError::denied("child_widens_project", "Child grant must remain bound to parent project."))?;
+        ensure(subset_of(&parent.allowed_operations, &child.allowed_operations, false), || AgentHomeError::denied("child_widens_operations", "Child operations must be a subset of parent operations."))?;
+        ensure(subset_of(&parent.allowed_folders, &child.allowed_folders, false), || AgentHomeError::denied("child_widens_folders", "Child folders must be a subset of parent folders."))?;
+        ensure(
+            match (&parent.allowed_output_folder, &child.allowed_output_folder) {
+                (Some(p_out), Some(c_out)) => c_out == p_out,
+                (None, Some(_)) => false,
+                _ => true,
+            },
+            || AgentHomeError::denied("child_widens_output", "Child output folder cannot widen parent grant."),
+        )?;
+        ensure(subset_of(&parent.allowed_recipients, &child.allowed_recipients, true), || AgentHomeError::denied("child_widens_recipients", "Child recipients must be a subset of parent recipients."))?;
+        ensure(!parent.require_tor || child.require_tor, || AgentHomeError::denied("child_weakens_tor", "Child grant cannot drop parent Tor requirement."))?;
+        ensure(parent.remaining_budget_micro_usd().is_none_or(|p_rem| child.budget_micro_usd.is_some_and(|c| c <= p_rem)), || AgentHomeError::denied("child_widens_budget", "Child budget exceeds remaining parent budget."))?;
+        ensure(child.max_steps > 0 && child.max_steps <= parent.max_steps.saturating_sub(parent.used_steps), || AgentHomeError::denied("child_widens_steps", "Child step limit exceeds parent remaining steps."))?;
+        ensure(child.max_concurrency > 0 && child.max_concurrency <= parent.max_concurrency, || AgentHomeError::denied("child_widens_concurrency", "Child concurrency exceeds parent concurrency."))?;
+        ensure(parent.expires_at.is_none_or(|p_exp| child.expires_at.is_some_and(|c| c <= p_exp)), || AgentHomeError::denied("child_widens_expiry", "Child expiry cannot outlive parent grant."))?;
+        let mut derived = child.sanitized();
+        derived.parent_grant_id = Some(parent.grant_id);
+        Ok(derived)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProposalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proposal {
+    pub proposal_id: Uuid,
+    pub principal_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub op_id: String,
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+    pub state_snapshot_hash: String,
+    pub proposal_hash: String,
+    pub plain_english_summary: String,
+    pub exact_effect: String,
+    pub reversibility: ReversibilityClass,
+    #[serde(default)]
+    pub touched_resources: Vec<Resource>,
+    pub secret_count: usize,
+    pub redacted_term_count: usize,
+    pub destination_label: String,
+    pub cost_ceiling_micro_usd: u64,
+    pub expires_at: DateTime<Utc>,
+    pub status: ProposalStatus,
+}
+
+impl Proposal {
+    /// Strict exact-epoch, exact-state-hash, owner-only approval verification.
+    pub fn verify_approval(
+        &self,
+        live_policy: &PolicySnapshot,
+        live_state_snapshot_hash: &str,
+        expected_proposal_hash: &str,
+        approver: &Principal,
+        now: DateTime<Utc>,
+    ) -> Result<(), AgentHomeError> {
+        ensure(approver.kind == PrincipalKind::Owner, || AgentHomeError::denied("self_escalation_forbidden", "Only the human owner may approve a Work Proposal."))?;
+        ensure(self.status == ProposalStatus::Pending, || AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", self.status)))?;
+        ensure(now < self.expires_at, || AgentHomeError::integrity("proposal_expired", "Proposal expired before approval; rehearse again."))?;
+        ensure(
+            live_policy.verify_hash() && live_policy.policy_epoch == self.policy_epoch && live_policy.posture_hash == self.posture_hash,
+            || AgentHomeError::integrity("policy_epoch_drift", "Security posture changed since rehearsal; proposal is stale."),
+        )?;
+        ensure(live_state_snapshot_hash == self.state_snapshot_hash, || AgentHomeError::integrity("state_snapshot_drift", "Project state changed since rehearsal; proposal is stale."))?;
+        ensure(expected_proposal_hash == self.proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Approved digest does not match rehearsed proposalHash."))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobState {
+    #[default]
+    Drafted,
+    Rehearsing,
+    AwaitingApproval,
+    Queued,
+    Running,
+    StopRequested,
+    Stopped,
+    StopUnconfirmed,
+    SuspendedOnSleep,
+    Reconciling,
+    Completed,
+    PartialCompleted,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableJob {
+    pub job_id: Uuid,
+    pub parent_job_id: Option<Uuid>,
+    pub proposal_id: Option<Uuid>,
+    pub grant_id: Option<Uuid>,
+    pub principal_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub op_id: String,
+    pub state: JobState,
+    #[serde(default)]
+    pub spend_reservation_ids: Vec<Uuid>,
+    pub device_reservation_id: Option<Uuid>,
+    #[serde(default)]
+    pub output_resource_ids: Vec<String>,
+    pub stop_requested_at: Option<DateTime<Utc>>,
+    pub stop_confirmed_at: Option<DateTime<Utc>>,
+    pub stop_unconfirmed_reason: Option<String>,
+    pub checkpoint_json: Option<Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Shared Rust-owned durable job journal (`<data_dir>/jobs/journal.json`, `0600` atomic).
+pub struct JobJournal {
+    store: SyncedJsonStore<Vec<DurableJob>>,
+}
+
+impl JobJournal {
+    pub fn open(data_dir: &Path) -> Result<Self, AgentHomeError> {
+        let path = data_dir.join("jobs").join("journal.json");
+        let mut store = SyncedJsonStore::<Vec<DurableJob>>::open(path, "JobJournal", "jobs-journal");
+        if let Some(reason) = store.corrupt_reason() {
+            return Err(AgentHomeError::Storage(reason.to_string()));
+        }
+        let now = Utc::now();
+        if store.data.iter().any(|j| matches!(j.state, JobState::Running | JobState::StopRequested)) {
+            store.mutate_locked(AgentHomeError::Storage, |jobs| {
+                for job in jobs.iter_mut() {
+                    if matches!(job.state, JobState::Running | JobState::StopRequested) {
+                        job.state = JobState::Reconciling;
+                        job.updated_at = now;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Self { store })
+    }
+
+    pub fn list(&self) -> Result<Vec<DurableJob>, AgentHomeError> {
+        let (jobs, corrupt) = self.store.snapshot();
+        corrupt.map_or(Ok(jobs), |r| Err(AgentHomeError::Storage(r)))
+    }
+
+    pub fn upsert(&mut self, job: DurableJob) -> Result<DurableJob, AgentHomeError> {
+        self.store.mutate_locked(AgentHomeError::Storage, |jobs| {
+            if let Some(existing) = jobs.iter_mut().find(|j| j.job_id == job.job_id) {
+                *existing = job.clone();
+            } else {
+                jobs.insert(0, job.clone());
+                jobs.truncate(500);
+            }
+            Ok(job)
+        })
+    }
+
+    fn mutate_job(&mut self, job_id: Uuid, f: impl FnOnce(&mut DurableJob) -> Result<(), AgentHomeError>) -> Result<DurableJob, AgentHomeError> {
+        self.store.mutate_locked(AgentHomeError::Storage, |jobs| {
+            let job = jobs.iter_mut().find(|j| j.job_id == job_id).ok_or_else(|| AgentHomeError::NotFound(format!("job {job_id}")))?;
+            f(job)?;
+            Ok(job.clone())
+        })
+    }
+
+    pub fn request_stop(&mut self, job_id: Uuid, now: DateTime<Utc>) -> Result<DurableJob, AgentHomeError> {
+        self.mutate_job(job_id, |job| {
+            job.state = JobState::StopRequested;
+            job.stop_requested_at = Some(now);
+            job.stop_confirmed_at = None;
+            job.stop_unconfirmed_reason = None;
+            job.updated_at = now;
+            Ok(())
+        })
+    }
+
+    pub fn confirm_stop(&mut self, job_id: Uuid, now: DateTime<Utc>) -> Result<DurableJob, AgentHomeError> {
+        self.mutate_job(job_id, |job| {
+            ensure(
+                matches!(job.state, JobState::StopRequested | JobState::StopUnconfirmed),
+                || AgentHomeError::integrity("invalid_stop_transition", format!("Cannot confirm stop from state {:?}.", job.state)),
+            )?;
+            job.state = JobState::Stopped;
+            job.stop_confirmed_at = Some(now);
+            job.stop_unconfirmed_reason = None;
+            job.updated_at = now;
+            Ok(())
+        })
+    }
+
+    pub fn mark_stop_unconfirmed(&mut self, job_id: Uuid, reason: impl Into<String>, now: DateTime<Utc>) -> Result<DurableJob, AgentHomeError> {
+        let reason = reason.into();
+        self.mutate_job(job_id, |job| {
+            job.state = JobState::StopUnconfirmed;
+            job.stop_unconfirmed_reason = Some(reason);
+            job.updated_at = now;
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionReceiptPayload {
+    pub receipt_id: Uuid,
+    pub job_id: Uuid,
+    pub proposal_id: Option<Uuid>,
+    pub principal_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub op_id: String,
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+    pub secret_count: usize,
+    pub redacted_term_count: usize,
+    pub cost_micro_usd: u64,
+    #[serde(default)]
+    pub output_digests: Vec<String>,
+    pub visibility: ReceiptVisibilityPolicy,
+    pub recorded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionReceiptRecord {
+    pub payload: ExecutionReceiptPayload,
+    pub payload_digest: String,
+    pub signer_key_id: String,
+    pub public_key_b64: String,
+    pub signature_b64: String,
+}
+
+impl ExecutionReceiptRecord {
+    pub fn seal(data_dir: &Path, payload: ExecutionReceiptPayload) -> Result<Self, AgentHomeError> {
+        let payload_digest = sha256_prefixed_jcs(&payload).map_err(|e| AgentHomeError::Storage(format!("receipt digest: {e}")))?;
+        let (signer_key_id, public_key_b64, signature_b64) = sign_digest(data_dir, &payload_digest).map_err(|e| AgentHomeError::Storage(format!("receipt sign: {e}")))?;
+        let record = Self { payload, payload_digest, signer_key_id, public_key_b64, signature_b64 };
+        let path = data_dir.join("job-records").join(format!("receipt-{}.json", record.payload.receipt_id));
+        if let Some(parent) = path.parent() {
+            make_owner_only_dir(parent)?;
+        }
+        write_owner_only_atomically(&path, &serde_json::to_vec_pretty(&record).map_err(|e| AgentHomeError::Storage(format!("receipt encode: {e}")))?)?;
+        Ok(record)
+    }
+
+    pub fn verify(&self) -> bool {
+        sha256_prefixed_jcs(&self.payload).is_ok_and(|computed| {
+            computed == self.payload_digest
+                && verify_digest_signature(&self.payload_digest, &self.signer_key_id, &self.public_key_b64, &self.signature_b64)
+        })
+    }
+}
+
+// ---- 2. Lattice Intersection Authority ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorityCheckRequest {
+    pub principal: Principal,
+    pub policy: PolicySnapshot,
+    pub descriptor: OperationDescriptor,
+    pub grant: Option<Grant>,
+    pub project_pack: Option<ProjectContextPack>,
+    #[serde(default)]
+    pub remote_lease_tools: Vec<String>,
+    #[serde(default)]
+    pub requested_folders: Vec<String>,
+    pub requested_output_folder: Option<String>,
+    pub requested_recipient: Option<String>,
+    #[serde(default)]
+    pub estimated_cost_micro_usd: u64,
+    #[serde(default)]
+    pub active_concurrency: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum AuthorityDecision {
+    Allowed {
+        effective_folders: Vec<String>,
+        effective_output_folder: Option<String>,
+        effective_budget_cap_micro_usd: Option<u64>,
+        requires_human_proposal: bool,
+    },
+    Denied {
+        code: String,
+        reason: String,
+    },
+}
+
+pub fn evaluate_authority(req: &AuthorityCheckRequest, now: DateTime<Utc>) -> AuthorityDecision {
+    match evaluate_authority_inner(req, now) {
+        Ok(allowed) => allowed,
+        Err(err) => AuthorityDecision::Denied { code: err.code().into(), reason: err.to_string() },
+    }
+}
+
+fn evaluate_authority_inner(req: &AuthorityCheckRequest, now: DateTime<Utc>) -> Result<AuthorityDecision, AgentHomeError> {
+    ensure(req.policy.verify_hash(), || AgentHomeError::integrity("invalid_policy_snapshot", "PolicySnapshot postureHash failed integrity verification."))?;
+    ensure(!req.descriptor.required_scopes.iter().any(|s| s.is_hard_blocked()), || AgentHomeError::denied("permission_forbidden", "Operation requires a permanently hard-blocked scope."))?;
+    let is_teardown = req.descriptor.network_requirement == NetworkRequirement::None && req.descriptor.op_id.ends_with(".stop");
+    ensure(!req.policy.dimensions.apps_paused || is_teardown || req.principal.kind == PrincipalKind::Owner, || AgentHomeError::denied("apps_paused", "Connected apps are paused by the owner."))?;
+    req.policy.allows_network(req.descriptor.network_requirement)?;
+    if req.principal.kind == PrincipalKind::RemoteMcpLease {
+        req.policy.allows_remote_bridge()?;
+        ensure(req.descriptor.remote_safe, || AgentHomeError::denied("remote_mcp_tool_forbidden", "Operation is not permitted over Remote MCP Bridge."))?;
+        ensure(req.remote_lease_tools.iter().any(|t| t == &req.descriptor.op_id), || AgentHomeError::denied("remote_lease_scope_violation", "Operation is outside this Remote MCP Bridge lease."))?;
+    }
+    if req.principal.kind == PrincipalKind::Owner {
+        return Ok(AuthorityDecision::Allowed {
+            effective_folders: req.project_pack.as_ref().map(|p| p.approved_folders.clone()).unwrap_or_else(|| req.requested_folders.clone()),
+            effective_output_folder: req.requested_output_folder.clone().or_else(|| req.project_pack.as_ref().and_then(|p| p.output_folder.clone())),
+            effective_budget_cap_micro_usd: req.policy.dimensions.spend_daily_remaining_micro_usd,
+            requires_human_proposal: false,
+        });
+    }
+
+    let grant = req.grant.as_ref().ok_or_else(|| AgentHomeError::denied("grant_required", "No active capability grant for this principal."))?.clone().sanitized();
+    ensure(grant.is_active(now), || AgentHomeError::denied("grant_inactive", "Capability grant is expired, revoked, or exhausted."))?;
+    ensure(grant.principal_id == req.principal.principal_id, || AgentHomeError::denied("principal_mismatch", "Grant belongs to a different principal."))?;
+    ensure(req.descriptor.required_scopes.iter().all(|s| grant.scopes.contains(s)), || AgentHomeError::denied("scope_not_granted", "Grant does not cover all required capability scopes."))?;
+    ensure(grant.allowed_operations.is_empty() || grant.allowed_operations.contains(&req.descriptor.op_id), || AgentHomeError::denied("operation_not_allowed", "Operation is outside grant allowlist."))?;
+    ensure(!grant.require_tor || req.descriptor.network_requirement == NetworkRequirement::None || req.policy.dimensions.tor_running, || AgentHomeError::denied("tor_required", "Grant requires Tor transport."))?;
+    ensure(grant.used_steps < grant.max_steps, || AgentHomeError::denied("max_steps_exceeded", "Grant step ceiling reached."))?;
+    ensure(req.active_concurrency < grant.max_concurrency, || AgentHomeError::denied("max_concurrency_exceeded", "Grant concurrency ceiling reached."))?;
+    if let Some(ref pack) = req.project_pack {
+        ensure(grant.project_id.is_none_or(|g| g == pack.project_id), || AgentHomeError::denied("project_mismatch", "Grant is bound to a different Project Context Pack."))?;
+    }
+
+    let base_folders: Vec<String> = match (&req.project_pack, grant.allowed_folders.is_empty()) {
+        (Some(pack), true) => pack.approved_folders.clone(),
+        (Some(pack), false) => pack.approved_folders.iter().filter(|f| grant.allowed_folders.contains(f)).cloned().collect(),
+        (None, _) => grant.allowed_folders.clone(),
+    };
+    ensure(req.requested_folders.is_empty() || req.requested_folders.iter().all(|rf| base_folders.contains(rf)), || AgentHomeError::denied("folder_not_approved", "Requested folder falls outside Project ∩ Grant approved folders."))?;
+    let effective_output_folder = match (&req.requested_output_folder, &grant.allowed_output_folder) {
+        (Some(req_out), Some(grant_out)) if req_out == grant_out => Some(grant_out.clone()),
+        (Some(_), _) => return Err(AgentHomeError::denied("output_folder_not_approved", "Requested output folder is not permitted by grant.")),
+        (None, Some(grant_out)) => Some(grant_out.clone()),
+        (None, None) => req.project_pack.as_ref().and_then(|p| p.output_folder.clone()),
+    };
+    if let Some(ref recipient) = req.requested_recipient {
+        let in_grant = grant.allowed_recipients.is_empty() || grant.allowed_recipients.iter().any(|r| r.eq_ignore_ascii_case(recipient));
+        let in_pack = req.project_pack.as_ref().is_none_or(|p| p.allowed_providers.is_empty() || p.allowed_providers.iter().any(|x| x.eq_ignore_ascii_case(recipient)));
+        ensure(in_grant && in_pack, || AgentHomeError::denied("recipient_not_allowed", "Recipient falls outside Grant ∩ Project Context Pack allowlist."))?;
+    }
+    let effective_cap = [
+        req.policy.dimensions.spend_daily_remaining_micro_usd,
+        req.project_pack.as_ref().and_then(|p| p.max_task_cost_micro_usd),
+        grant.remaining_budget_micro_usd(),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    ensure(!effective_cap.is_some_and(|cap| req.estimated_cost_micro_usd > cap), || AgentHomeError::denied("budget_exceeded", "Estimated cost exceeds effective Policy ∩ Project ∩ Grant cap."))?;
+    let requires_human_proposal = req.descriptor.owner_auth_required
+        || matches!(req.descriptor.reversibility, ReversibilityClass::Compensatable | ReversibilityClass::Irreversible)
+        || req.descriptor.risk_tier >= RiskTier::Tier2ExternalOrSpend;
+    Ok(AuthorityDecision::Allowed {
+        effective_folders: base_folders,
+        effective_output_folder,
+        effective_budget_cap_micro_usd: effective_cap,
+        requires_human_proposal,
+    })
+}
+
+// ---- 3. Stage 2 Project Context Packs & Verified Two-Agent Handoffs ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffArtifactRecord {
+    pub artifact_id: Uuid,
+    pub file_name: String,
+    pub relative_path: String,
+    pub sha256: String,
+    pub title: String,
+    pub created_by_principal: String,
+    pub created_by_harness: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub bytes: usize,
+    pub receipt_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectContextPack {
+    pub project_id: Uuid,
+    pub name: String,
+    #[serde(default = "default_pack_version")]
+    pub pack_version: u64,
+    #[serde(default)]
+    pub pack_sha256: String,
+    #[serde(default)]
+    pub approved_folders: Vec<String>,
+    pub output_folder: Option<String>,
+    #[serde(default)]
+    pub private_terms: Vec<String>,
+    #[serde(default)]
+    pub local_notes: String,
+    #[serde(default)]
+    pub allowed_providers: Vec<String>,
+    pub max_task_cost_micro_usd: Option<u64>,
+    #[serde(default)]
+    pub handoff_artifacts: Vec<HandoffArtifactRecord>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ProjectContextPack {
+    pub fn compute_digest(&self) -> Result<String, AgentHomeError> {
+        let mut norm = self.clone();
+        norm.pack_sha256.clear();
+        sha256_prefixed_jcs(&norm).map_err(|e| AgentHomeError::Storage(format!("pack digest: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffCommitOutcome {
+    pub pack: ProjectContextPack,
+    pub artifact: HandoffArtifactRecord,
+    pub job: DurableJob,
+    pub receipt: ExecutionReceiptRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedHandoffReadResult {
+    pub artifact: HandoffArtifactRecord,
+    pub content: String,
+    pub verified_sha256: String,
+    pub secret_count: usize,
+    pub private_term_hits: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPacksState {
+    packs: Vec<ProjectContextPack>,
+    proposals: Vec<Proposal>,
+}
+
+pub struct ProjectContextPackStore {
+    data_dir: PathBuf,
+    store: SyncedJsonStore<PersistedPacksState>,
+}
+
+impl ProjectContextPackStore {
+    pub fn open(data_dir: &Path) -> Result<Self, AgentHomeError> {
+        let path = data_dir.join("agent-home").join("packs.json");
+        let store = SyncedJsonStore::open(path, "ProjectContextPackStore", "agent-home-packs");
+        if let Some(reason) = store.corrupt_reason() {
+            return Err(AgentHomeError::Storage(reason.to_string()));
+        }
+        Ok(Self { data_dir: data_dir.to_path_buf(), store })
+    }
+
+    fn snapshot(&self) -> Result<PersistedPacksState, AgentHomeError> {
+        let (state, corrupt) = self.store.snapshot();
+        corrupt.map_or(Ok(state), |r| Err(AgentHomeError::Storage(r)))
+    }
+
+    pub fn list_packs(&self) -> Result<Vec<ProjectContextPack>, AgentHomeError> {
+        Ok(self.snapshot()?.packs)
+    }
+
+    pub fn get_pack(&self, project_id: Uuid) -> Result<ProjectContextPack, AgentHomeError> {
+        self.list_packs()?
+            .into_iter()
+            .find(|p| p.project_id == project_id)
+            .ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {project_id}")))
+    }
+
+    pub fn upsert_pack(&mut self, mut pack: ProjectContextPack, now: DateTime<Utc>) -> Result<ProjectContextPack, AgentHomeError> {
+        let clean_name = pack.name.trim();
+        ensure(!clean_name.is_empty() && clean_name.chars().count() <= 80, || AgentHomeError::Invalid("Project pack name must be 1..=80 characters.".into()))?;
+        pack.name = clean_name.to_string();
+        let mut deduped = Vec::new();
+        for folder in &pack.approved_folders {
+            let trimmed = folder.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let path = Path::new(trimmed);
+            ensure(!is_refused_secret_file(path), || AgentHomeError::denied("secret_file_refused", format!("Refused sensitive path '{trimmed}' in Project Context Pack.")))?;
+            let canonical = canonical_string(path);
+            if !deduped.contains(&canonical) {
+                deduped.push(canonical);
+            }
+        }
+        pack.approved_folders = deduped;
+        if let Some(out) = pack.output_folder.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let canon = canonical_string(Path::new(&out));
+            ensure(pack.approved_folders.contains(&canon), || AgentHomeError::denied("output_folder_not_approved", "Pack output_folder must be inside approved_folders."))?;
+            pack.output_folder = Some(canon);
+        }
+        pack.updated_at = now;
+        self.store.mutate_locked(AgentHomeError::Storage, |state| {
+            if let Some(existing) = state.packs.iter_mut().find(|p| p.project_id == pack.project_id) {
+                pack.pack_version = existing.pack_version.saturating_add(1);
+                if pack.handoff_artifacts.is_empty() {
+                    pack.handoff_artifacts = existing.handoff_artifacts.clone();
+                }
+                pack.pack_sha256 = pack.compute_digest()?;
+                *existing = pack.clone();
+            } else {
+                pack.pack_version = pack.pack_version.max(1);
+                pack.pack_sha256 = pack.compute_digest()?;
+                state.packs.insert(0, pack.clone());
+            }
+            Ok(pack)
+        })
+    }
+
+    fn handoff_dir_for(&self, pack: &ProjectContextPack) -> PathBuf {
+        match &pack.output_folder {
+            Some(out) => PathBuf::from(out),
+            None => self.data_dir.join("agent-home").join("packs").join(pack.project_id.to_string()).join("handoffs"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rehearse_handoff(
+        &mut self,
+        principal: &Principal,
+        policy: &PolicySnapshot,
+        project_id: Uuid,
+        title: &str,
+        content: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Proposal, AgentHomeError> {
+        ensure(policy.verify_hash(), || AgentHomeError::integrity("invalid_policy_snapshot", "PolicySnapshot postureHash failed integrity verification."))?;
+        let (clean_title, clean_content) = (title.trim(), content.trim());
+        ensure(!clean_title.is_empty() && clean_title.chars().count() <= 120, || AgentHomeError::Invalid("Handoff title must be 1..=120 characters.".into()))?;
+        ensure(!clean_content.is_empty() && clean_content.len() <= MAX_HANDOFF_BYTES, || AgentHomeError::Invalid("Handoff content must be 1..=65536 bytes.".into()))?;
+        let secrets = PrivacyShield::detect_secrets(clean_content);
+        ensure(secrets.is_empty(), || AgentHomeError::denied("secret_detected", format!("Refused handoff containing {} detected credential(s).", secrets.len())))?;
+        let pack = self.get_pack(project_id)?;
+        let redacted_term_count = count_private_term_hits(clean_content, &pack.private_terms);
+        let file_name = safe_library_slug(clean_title);
+        let dest_label = pack
+            .output_folder
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()))
+            .map(|n| format!("{n}/{file_name}"))
+            .unwrap_or_else(|| format!("Pack Private Handoffs/{file_name}"));
+        let content_sha256 = sha256_hex(clean_content.as_bytes());
+        let proposal_hash = sha256_prefixed_jcs(&json!({
+            "opId": "cloak_pack_save_handoff", "projectId": pack.project_id, "packSha256": pack.pack_sha256,
+            "fileName": file_name, "title": clean_title, "contentSha256": content_sha256,
+            "policyEpoch": policy.policy_epoch, "postureHash": policy.posture_hash,
+        }))
+        .map_err(|e| AgentHomeError::Storage(format!("proposal hash: {e}")))?;
+        let proposal = Proposal {
+            proposal_id: Uuid::new_v4(),
+            principal_id: principal.principal_id,
+            project_id: Some(pack.project_id),
+            op_id: "cloak_pack_save_handoff".into(),
+            policy_epoch: policy.policy_epoch,
+            posture_hash: policy.posture_hash.clone(),
+            state_snapshot_hash: pack.pack_sha256.clone(),
+            proposal_hash,
+            plain_english_summary: format!("{} wants to save project handoff \"{clean_title}\" ({} bytes) for {}.", principal.label, clean_content.len(), pack.name),
+            exact_effect: format!("Save new file {dest_label} (non-overwriting, 0600)"),
+            reversibility: ReversibilityClass::LocallyReversible,
+            touched_resources: vec![Resource {
+                resource_id: format!("pack:{}:handoff:{file_name}", pack.project_id),
+                kind: ResourceKind::HandoffArtifact,
+                project_id: Some(pack.project_id),
+                display_label: dest_label.clone(),
+                content_sha256: Some(content_sha256),
+            }],
+            secret_count: 0,
+            redacted_term_count,
+            destination_label: dest_label,
+            cost_ceiling_micro_usd: 0,
+            expires_at: now + Duration::seconds(MAX_PROPOSAL_TTL_SECS),
+            status: ProposalStatus::Pending,
+        };
+        self.store.mutate_locked(AgentHomeError::Storage, |state| {
+            state.proposals.insert(0, proposal.clone());
+            state.proposals.truncate(200);
+            Ok(proposal)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_handoff_from_approved_proposal(
+        &mut self,
+        proposal_id: Uuid,
+        expected_proposal_hash: &str,
+        approver: &Principal,
+        proposer: &Principal,
+        live_policy: &PolicySnapshot,
+        title: &str,
+        content: &str,
+        now: DateTime<Utc>,
+    ) -> Result<HandoffCommitOutcome, AgentHomeError> {
+        let state = self.snapshot()?;
+        let proposal = state.proposals.into_iter().find(|p| p.proposal_id == proposal_id).ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let pid = proposal.project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+        let pack = state.packs.into_iter().find(|p| p.project_id == pid).ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {pid}")))?;
+
+        if let Err(err) = proposal.verify_approval(live_policy, &pack.pack_sha256, expected_proposal_hash, approver, now) {
+            if matches!(err.code(), "policy_epoch_drift" | "state_snapshot_drift") {
+                let _ = self.store.mutate_locked(AgentHomeError::Storage, |s| {
+                    if let Some(p) = s.proposals.iter_mut().find(|x| x.proposal_id == proposal_id) {
+                        p.status = ProposalStatus::Stale;
+                    }
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+
+        let (clean_title, clean_content) = (title.trim(), content.trim());
+        let content_sha256 = sha256_hex(clean_content.as_bytes());
+        let expected_sha = proposal.touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
+        ensure(content_sha256 == expected_sha, || AgentHomeError::integrity("content_digest_mismatch", "Committed handoff bytes differ from rehearsed proposal."))?;
+        ensure(PrivacyShield::detect_secrets(clean_content).is_empty(), || AgentHomeError::denied("secret_detected", "Refused handoff commit containing credentials."))?;
+
+        let target_dir = self.handoff_dir_for(&pack);
+        make_owner_only_dir(&target_dir)?;
+        check_no_symlinks(&target_dir)?;
+        let (file_name, file_path) = unique_non_overwriting_path(&target_dir, &safe_library_slug(clean_title))?;
+        check_no_symlinks(&file_path)?;
+        write_new_owner_only_file(&file_path, clean_content.as_bytes())?;
+
+        let (artifact_id, job_id, receipt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let artifact = HandoffArtifactRecord {
+            artifact_id,
+            file_name: file_name.clone(),
+            relative_path: file_name,
+            sha256: content_sha256.clone(),
+            title: clean_title.to_string(),
+            created_by_principal: proposer.label.clone(),
+            created_by_harness: proposer.harness_id.clone(),
+            created_at: now,
+            bytes: clean_content.len(),
+            receipt_id,
+        };
+        let receipt = ExecutionReceiptRecord::seal(
+            &self.data_dir,
+            ExecutionReceiptPayload {
+                receipt_id,
+                job_id,
+                proposal_id: Some(proposal.proposal_id),
+                principal_id: proposer.principal_id,
+                project_id: Some(pack.project_id),
+                op_id: proposal.op_id.clone(),
+                policy_epoch: live_policy.policy_epoch,
+                posture_hash: live_policy.posture_hash.clone(),
+                secret_count: 0,
+                redacted_term_count: proposal.redacted_term_count,
+                cost_micro_usd: 0,
+                output_digests: vec![format!("sha256:{content_sha256}")],
+                visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly,
+                recorded_at: now,
+            },
+        )?;
+        let job = JobJournal::open(&self.data_dir)?.upsert(DurableJob {
+            job_id,
+            proposal_id: Some(proposal.proposal_id),
+            principal_id: proposer.principal_id,
+            project_id: Some(pack.project_id),
+            op_id: proposal.op_id.clone(),
+            state: JobState::Completed,
+            output_resource_ids: vec![format!("handoff:{artifact_id}")],
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        })?;
+        let updated_pack = self.store.mutate_locked(AgentHomeError::Storage, |s| {
+            if let Some(p) = s.proposals.iter_mut().find(|x| x.proposal_id == proposal_id) {
+                p.status = ProposalStatus::Approved;
+            }
+            let p = s.packs.iter_mut().find(|x| x.project_id == pack.project_id).ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {}", pack.project_id)))?;
+            p.handoff_artifacts.insert(0, artifact.clone());
+            p.pack_version = p.pack_version.saturating_add(1);
+            p.updated_at = now;
+            p.pack_sha256 = p.compute_digest()?;
+            Ok(p.clone())
+        })?;
+        Ok(HandoffCommitOutcome { pack: updated_pack, artifact, job, receipt })
+    }
+
+    pub fn read_verified_handoff(&self, project_id: Uuid, artifact_id: Uuid) -> Result<VerifiedHandoffReadResult, AgentHomeError> {
+        let pack = self.get_pack(project_id)?;
+        let artifact = pack.handoff_artifacts.iter().find(|a| a.artifact_id == artifact_id).cloned().ok_or_else(|| AgentHomeError::NotFound(format!("handoff artifact {artifact_id}")))?;
+        let path = self.handoff_dir_for(&pack).join(&artifact.file_name);
+        check_no_symlinks(&path)?;
+        let bytes = read_file_no_follow(&path, MAX_HANDOFF_BYTES)?;
+        let live_sha = sha256_hex(&bytes);
+        ensure(live_sha == artifact.sha256, || AgentHomeError::integrity("handoff_tampered_or_stale", format!("Handoff '{}' failed live SHA-256 check (expected {}, got {}).", artifact.file_name, artifact.sha256, live_sha)))?;
+        let content = String::from_utf8(bytes).map_err(|_| AgentHomeError::integrity("handoff_non_utf8", "Handoff artifact is not valid UTF-8."))?;
+        let secrets = PrivacyShield::detect_secrets(&content);
+        ensure(secrets.is_empty(), || AgentHomeError::denied("handoff_secret_detected", format!("Refused handoff '{}': detected {} credential(s) on read.", artifact.file_name, secrets.len())))?;
+        let private_term_hits = count_private_term_hits(&content, &pack.private_terms);
+        Ok(VerifiedHandoffReadResult { artifact, content, verified_sha256: live_sha, secret_count: 0, private_term_hits })
+    }
+}
+
+// ---- 4. Unified Operation Descriptors & Stage 2 MCP Dispatcher ----
+
+pub fn local_ai_operation_descriptors() -> Vec<OperationDescriptor> {
+    [
+        ("cloak_models_matrix", "Inspect machine model matrix", CapabilityScope::ReadProjects, ReversibilityClass::ReadOnly, RiskTier::Tier0Read),
+        ("cloak_models_adopt_scan", "Scan or adopt local model weights", CapabilityScope::OperateLocalAi, ReversibilityClass::LocallyReversible, RiskTier::Tier1LocalWrite),
+        ("cloak_sessions_import_scrub", "Import and scrub local coding sessions", CapabilityScope::ReadLibraryFiles, ReversibilityClass::ReadOnly, RiskTier::Tier1LocalWrite),
+        ("cloak_kv_cache_inspect", "Inspect encrypted KV cache", CapabilityScope::ReadProjects, ReversibilityClass::ReadOnly, RiskTier::Tier0Read),
+        ("cloak_lora_plan_or_propose", "Plan or propose local MLX LoRA job", CapabilityScope::WriteDrafts, ReversibilityClass::LocallyReversible, RiskTier::Tier1LocalWrite),
+        ("cloak_speculative_check", "Check speculative draft compatibility", CapabilityScope::ReadProjects, ReversibilityClass::ReadOnly, RiskTier::Tier0Read),
+        ("cloak_routines_manage", "Manage scheduled private local routines", CapabilityScope::WriteDrafts, ReversibilityClass::Compensatable, RiskTier::Tier1LocalWrite),
+        ("cloak_regents_describe", "Describe Regents local work capability", CapabilityScope::ReadProjects, ReversibilityClass::ReadOnly, RiskTier::Tier0Read),
+        ("cloak_regents_prepare", "Prepare Regents local work preview", CapabilityScope::WriteDrafts, ReversibilityClass::LocallyReversible, RiskTier::Tier1LocalWrite),
+    ]
+    .into_iter()
+    .map(|(op_id, title, scope, reversibility, risk_tier)| OperationDescriptor {
+        op_id: op_id.into(),
+        domain: "local_ai".into(),
+        title: title.into(),
+        required_scopes: vec![scope],
+        network_requirement: NetworkRequirement::None,
+        reversibility,
+        risk_tier,
+        disclosure_scan_required: false,
+        remote_safe: false,
+        owner_auth_required: false,
+    })
+    .collect()
+}
+
+pub fn agent_home_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({"name": "cloak_pack_get", "description": "Read an approved Project Context Pack and latest verified handoff (live O_NOFOLLOW SHA-256 + Privacy Shield).", "inputSchema": {"type": "object", "properties": {"projectId": {"type": "string"}, "includeLatestHandoff": {"type": "boolean"}, "purpose": {"type": "string"}}}}),
+        json!({"name": "cloak_pack_list_handoffs", "description": "List saved handoff artifacts for a Project Context Pack and optionally read one verified by artifactId.", "inputSchema": {"type": "object", "properties": {"projectId": {"type": "string"}, "artifactId": {"type": "string"}, "purpose": {"type": "string"}}}}),
+        json!({"name": "cloak_pack_rehearse_handoff", "description": "Rehearse saving a project handoff Markdown draft for human approval (scans secrets & private terms, non-overwriting, exact policyEpoch).", "inputSchema": {"type": "object", "required": ["projectId", "title", "content"], "properties": {"projectId": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}, "purpose": {"type": "string"}}}}),
+    ]
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentHomeMcpContext {
+    pub principal_id: Option<Uuid>,
+    pub caller_label: String,
+    pub harness_id: Option<String>,
+    pub is_remote: bool,
+    pub security_profile: Option<SecurityProfile>,
+    pub offline_session_enforced: bool,
+}
+
+pub fn dispatch_agent_home_mcp_tool(data_dir: &Path, name: &str, args: &Value, ctx: &AgentHomeMcpContext) -> Result<Value, AgentHomeError> {
+    let now = Utc::now();
+    let policy = PolicyEpochStore::open(data_dir).observe(
+        PolicyDimensions {
+            security_profile: ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+            offline_session_enforced: ctx.offline_session_enforced,
+            ..Default::default()
+        },
+        now,
+    )?;
+    if ctx.is_remote {
+        policy.allows_remote_bridge()?;
+    }
+    let mut store = ProjectContextPackStore::open(data_dir)?;
+    let pid = if let Some(raw) = args.get("projectId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Uuid::parse_str(raw).map_err(|_| AgentHomeError::Invalid("projectId must be a valid UUID.".into()))?
+    } else {
+        store.list_packs()?.first().map(|p| p.project_id).ok_or_else(|| AgentHomeError::NotFound("No Project Context Pack configured.".into()))?
+    };
+
+    match name {
+        "cloak_pack_get" => {
+            let pack = store.get_pack(pid)?;
+            let folder_names: Vec<String> = pack.approved_folders.iter().filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).map(str::to_string)).collect();
+            let include_latest = args.get("includeLatestHandoff").and_then(Value::as_bool).unwrap_or(true);
+            let latest_handoff = if include_latest && let Some(first) = pack.handoff_artifacts.first() {
+                Some(store.read_verified_handoff(pid, first.artifact_id)?)
+            } else {
+                None
+            };
+            Ok(json!({
+                "projectId": pack.project_id, "name": pack.name, "packVersion": pack.pack_version, "packSha256": pack.pack_sha256,
+                "approvedFolderNames": folder_names, "localNotes": pack.local_notes, "handoffCount": pack.handoff_artifacts.len(),
+                "handoffArtifacts": pack.handoff_artifacts, "latestHandoff": latest_handoff, "policyEpoch": policy.policy_epoch,
+            }))
+        }
+        "cloak_pack_list_handoffs" => {
+            let pack = store.get_pack(pid)?;
+            if let Some(aid_str) = args.get("artifactId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let aid = Uuid::parse_str(aid_str).map_err(|_| AgentHomeError::Invalid("artifactId must be a valid UUID.".into()))?;
+                return Ok(json!({ "projectId": pid, "handoff": store.read_verified_handoff(pid, aid)? }));
+            }
+            Ok(json!({ "projectId": pid, "name": pack.name, "packSha256": pack.pack_sha256, "handoffArtifacts": pack.handoff_artifacts }))
+        }
+        "cloak_pack_rehearse_handoff" => {
+            ensure(!ctx.is_remote, || AgentHomeError::denied("remote_mcp_tool_forbidden", "cloak_pack_rehearse_handoff is not enabled for Remote MCP Bridge leases in Stage 2."))?;
+            let title = args.get("title").and_then(Value::as_str).ok_or_else(|| AgentHomeError::Invalid("title is required.".into()))?;
+            let content = args.get("content").and_then(Value::as_str).ok_or_else(|| AgentHomeError::Invalid("content is required.".into()))?;
+            let principal = Principal {
+                principal_id: ctx.principal_id.unwrap_or_else(Uuid::new_v4),
+                kind: PrincipalKind::LocalApp,
+                label: if ctx.caller_label.trim().is_empty() { "Local Agent".into() } else { ctx.caller_label.clone() },
+                parent_principal_id: None,
+                harness_id: ctx.harness_id.clone(),
+            };
+            let proposal = store.rehearse_handoff(&principal, &policy, pid, title, content, now)?;
+            Ok(json!({ "proposal": proposal, "awaitingHumanApproval": true }))
+        }
+        _ => Err(AgentHomeError::Invalid(format!("Unknown agent_home MCP tool '{name}'."))),
+    }
+}
+
+// ---- Helpers ----
+
+fn canonical_string(path: &Path) -> String {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
+}
+
+fn check_no_symlinks(path: &Path) -> Result<(), AgentHomeError> {
+    reject_any_symlink_in_path(path).map_err(|e| AgentHomeError::integrity("unsafe_path", e.to_string()))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn count_private_term_hits(text: &str, private_terms: &[String]) -> usize {
+    let lower = text.to_ascii_lowercase();
+    private_terms.iter().map(|t| t.trim()).filter(|t| t.len() >= 2 && lower.contains(&t.to_ascii_lowercase())).count()
+}
+
+fn unique_non_overwriting_path(dir: &Path, base_slug: &str) -> Result<(String, PathBuf), AgentHomeError> {
+    let stem = base_slug.strip_suffix(".md").unwrap_or(base_slug);
+    for idx in 0..1000u32 {
+        let name = if idx == 0 { format!("{stem}.md") } else { format!("{stem}-{idx}.md") };
+        let candidate = dir.join(&name);
+        if !candidate.exists() {
+            return Ok((name, candidate));
+        }
+    }
+    Err(AgentHomeError::Storage("Could not allocate unique non-overwriting handoff filename.".into()))
+}
+
+fn write_new_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), AgentHomeError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_file_no_follow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AgentHomeError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).map_err(|e| AgentHomeError::integrity("handoff_unreadable_or_symlink", format!("Could not safely open handoff '{}': {e}", path.display())))?;
+    ensure(file.metadata()?.is_file(), || AgentHomeError::integrity("handoff_not_regular_file", format!("Refused non-regular handoff file '{}'.", path.display())))?;
+    let mut buf = Vec::new();
+    file.by_ref().take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    ensure(buf.len() <= max_bytes, || AgentHomeError::integrity("handoff_too_large", "Handoff artifact exceeds maximum size limit."))?;
+    Ok(buf)
+}
