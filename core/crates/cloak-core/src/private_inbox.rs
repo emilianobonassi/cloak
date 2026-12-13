@@ -69,7 +69,6 @@ impl PrivateInboxStore {
     pub fn is_corrupted(&self) -> bool { self.store.is_corrupted() }
     pub fn corrupt_reason(&self) -> Option<&str> { self.store.corrupt_reason() }
     pub fn quarantined_path(&self) -> Option<&Path> { self.store.quarantined_path() }
-    pub fn acknowledge_corrupt_reset(&mut self) -> Result<(), PrivateInboxError> { Ok(self.store.reset_corrupt()?) }
     fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<PrivateInboxItem>) -> Result<R, PrivateInboxError>) -> Result<R, PrivateInboxError> {
         self.store.mutate_locked(PrivateInboxError::Corrupted, f)
     }

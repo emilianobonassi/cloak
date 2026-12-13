@@ -98,12 +98,6 @@ pub(crate) fn encode_dep_verify_payload(triples: &[DependencyTriple], include_sc
 }
 
 impl DaisugiFrame {
-    /// Computes the exact EIP-8288 `DepVerifyFrameMode` gas limit required by Nethermind:
-    /// sum of per-scheme verification gas (`3_000` for `0x10`, `30_000` for `0x11`).
-    pub fn expected_dep_verify_gas(triples: &[DependencyTriple]) -> u64 {
-        encode_dep_verify_payload(triples, false).1
-    }
-
     /// Builds a `DEP_VERIFY_FRAME_MODE` (`mode = 4`) frame carrying one or more 96-byte triples
     /// with the exact EIP-8288 per-scheme verification gas sum.
     pub fn dep_verify(triples: &[DependencyTriple]) -> Self {
@@ -179,20 +173,18 @@ pub(crate) fn rlp_encode_frame_tuple(mode: u8, flags: u8, target: Option<[u8; 20
 
 impl DaisugiFrameSignature {
     pub fn rlp_encode(&self, elide_canonical_sig: bool) -> Vec<u8> {
-        let mut items = Vec::with_capacity(4);
-        items.push(rlp_u64(u64::from(self.scheme)));
-        match self.signer {
-            Some(addr) => items.push(rlp_bytes(&addr)),
-            None => items.push(rlp_bytes(&[])),
-        }
-        items.push(rlp_bytes(&self.msg));
-        if elide_canonical_sig && self.msg.is_empty() {
-            // EIPs#12502: canonical sig_hash commits to signature length, not signature bytes.
-            items.push(rlp_u64(self.signature.len() as u64));
+        // EIPs#12502: canonical sig_hash commits to signature length, not signature bytes.
+        let sig_rlp = if elide_canonical_sig && self.msg.is_empty() {
+            rlp_u64(self.signature.len() as u64)
         } else {
-            items.push(rlp_bytes(&self.signature));
-        }
-        rlp_list(&items)
+            rlp_bytes(&self.signature)
+        };
+        rlp_list(&[
+            rlp_u64(u64::from(self.scheme)),
+            self.signer.map_or_else(|| rlp_bytes(&[]), |a| rlp_bytes(&a)),
+            rlp_bytes(&self.msg),
+            sig_rlp,
+        ])
     }
 }
 

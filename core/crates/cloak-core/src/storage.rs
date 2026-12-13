@@ -130,11 +130,6 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> SyncedJsonStore<T> {
         }
         self.save_io().map_err(|e| format!("write {}: {e}", self.path.display()))
     }
-    pub(crate) fn reset_corrupt(&mut self) -> io::Result<()> {
-        self.corrupt_error = None;
-        self.data = T::default();
-        self.save_io()
-    }
     pub(crate) fn mutate_locked<R, E: From<io::Error>>(
         &mut self,
         on_corrupt: impl FnOnce(String) -> E,

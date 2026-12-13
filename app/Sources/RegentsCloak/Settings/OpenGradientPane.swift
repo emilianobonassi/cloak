@@ -52,10 +52,8 @@ struct OpenGradientPane: View {
             }
             let shownTab = previewTab ?? tab
             let trackBinding = Binding(get: { shownTab }, set: { tab = $0 })
-            let trackItems = Group { Text("OHTTP").tag(0); Text("$OPG x402").tag(1); Text("Receipts").tag(2) }
-            ViewThatFits(in: .horizontal) {
-                Picker("Track", selection: trackBinding) { trackItems }.pickerStyle(.segmented)
-                Picker("Track", selection: trackBinding) { trackItems }.pickerStyle(.menu)
+            AdaptiveSegmentedPicker(title: "Track", selection: trackBinding, labelsHidden: false, fixedSegmented: false) {
+                Text("OHTTP").tag(0); Text("$OPG x402").tag(1); Text("Receipts").tag(2)
             }
         }.onAppear { if pcrPinDraft.isEmpty, let pin = og.status?.expectedPcrHash { pcrPinDraft = pin } }
         .onChange(of: settings.securityProfile) { _, _ in og.refreshStatus() }
@@ -124,14 +122,12 @@ struct OpenGradientPane: View {
             let keyField = SecureField("Developer API Key", text: $apiKeyDraft, prompt: Text("Paste key (df_sk_…)")).labelsHidden().textFieldStyle(.roundedBorder).focused($apiKeyFocused)
                 .onSubmit { guard og.busyMessage == nil, !apiKeyDraft.trimmingCharacters(in: .whitespaces).isEmpty else { return }; og.saveApiKey(apiKeyDraft); apiKeyDraft = "" }
             let saveBtn = Button("Save Key") { og.saveApiKey(apiKeyDraft); apiKeyDraft = "" }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(og.busyMessage != nil || apiKeyDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-            ViewThatFits(in: .horizontal) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                Text("Developer API Key").fixedSize().onTapGesture { apiKeyFocused = true }
+            } trailing: {
                 HStack(spacing: 8) {
-                    HStack(spacing: 0) { Text("Developer API Key").fixedSize(); Spacer(minLength: 8) }.contentShape(Rectangle()).onTapGesture { apiKeyFocused = true }
-                    keyField.frame(minWidth: 140, maxWidth: 220); saveBtn
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Developer API Key").onTapGesture { apiKeyFocused = true }
-                    HStack(spacing: 8) { keyField; saveBtn }
+                    keyField.frame(minWidth: 140, maxWidth: 220)
+                    saveBtn
                 }
             }
             HStack(spacing: 8) {

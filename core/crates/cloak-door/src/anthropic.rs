@@ -1,6 +1,9 @@
 use serde_json::{Map, Value, json};
 
-use crate::asked::{ParsedOpenAiCompletion, parse_bridge_request_object, push_sse_event};
+use crate::asked::{
+    ParsedOpenAiCompletion, build_openai_function_tool, flatten_single_text_part,
+    parse_bridge_request_object, push_sse_event,
+};
 use crate::error::DoorFailure;
 
 #[derive(Debug, Clone)]
@@ -195,13 +198,7 @@ fn translate_user_message(raw_content: Option<&Value>) -> Result<Vec<Value>, Doo
         result.push(json!({"role": "system", "content": system_reminders.join("\n\n")}));
     }
     if !user_parts.is_empty() {
-        if user_parts.len() == 1 && user_parts[0].get("type").and_then(Value::as_str) == Some("text")
-            && let Some(single) = user_parts[0].get("text").and_then(Value::as_str)
-        {
-            result.push(json!({"role": "user", "content": single}));
-        } else {
-            result.push(json!({"role": "user", "content": user_parts}));
-        }
+        result.push(json!({"role": "user", "content": flatten_single_text_part(user_parts)}));
     }
     Ok(result)
 }
@@ -254,18 +251,10 @@ fn flatten_tool_result_content(raw: Option<&Value>) -> Result<(String, Vec<Value
 }
 
 fn translate_tools(raw_tools: &[Value]) -> Vec<Value> {
-    raw_tools.iter().filter_map(|tool| {
-        let obj = tool.as_object()?;
-        let name = obj.get("name")?.as_str().filter(|s| !s.is_empty())?;
-        let mut func = Map::from_iter([
-            ("name".into(), Value::String(name.into())),
-            ("parameters".into(), obj.get("input_schema").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}}))),
-        ]);
-        if let Some(desc) = obj.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            func.insert("description".into(), Value::String(desc.into()));
-        }
-        Some(json!({"type": "function", "function": Value::Object(func)}))
-    }).collect()
+    raw_tools
+        .iter()
+        .filter_map(|tool| build_openai_function_tool(tool.as_object()?, "input_schema"))
+        .collect()
 }
 
 fn translate_tool_choice(raw: &Map<String, Value>) -> Option<Value> {

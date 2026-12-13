@@ -7,6 +7,7 @@ use crate::{
     InteropError, auth_pq::verify_leansphincs_signature_with_evidence,
     clear_sign::{ClearSigningRecord, assert_zero_witness_egress},
     envelope::{DependencyEnvelope, WrapperProofMode, compute_canonical_signing_hash, compute_deps_hash},
+    hex0x,
     spec_profile::{HidingMode, SpecFingerprint},
     traits::{AggregatorAck, EvidenceLevel, HidingAttestation, VerificationEvidence},
 };
@@ -93,11 +94,11 @@ pub mod whir_aggregate {
                 .map_err(|e| InteropError::AggregateVerificationFailed(format!("malformed LWHIR1 aggregate proof payload: {e}")))?;
             if payload.version != 1 { return Err(InteropError::AggregateVerificationFailed(format!("unsupported LWHIR1 aggregate version {}", payload.version))); }
             let expected_spec_digest = expected_spec.canonical_digest();
-            let expected_spec_hex = format!("0x{}", hex::encode(expected_spec_digest));
+            let expected_spec_hex = hex0x(expected_spec_digest);
             if payload.spec_digest_hex != expected_spec_hex {
                 return Err(InteropError::AggregateVerificationFailed(format!("aggregate spec_digest {} != expected {expected_spec_hex}", payload.spec_digest_hex)));
             }
-            let expected_deps_hex = format!("0x{}", hex::encode(expected_deps_hash));
+            let expected_deps_hex = hex0x(expected_deps_hash);
             let (mut ack_sorted, mut payload_sorted) = (ack.covered_deps_hashes_hex.clone(), payload.covered_deps_hashes_hex.clone());
             ack_sorted.sort(); ack_sorted.dedup(); payload_sorted.sort(); payload_sorted.dedup();
             if payload_sorted != ack_sorted || !payload_sorted.contains(&expected_deps_hex) {
@@ -149,16 +150,8 @@ impl LocalVerifier {
         Self { expected_spec, aggregate_verifier }
     }
 
-    pub fn with_aggregate_verifier(expected_spec: SpecFingerprint, aggregate_verifier: Arc<dyn AggregateProofVerifier>) -> Self {
-        Self { expected_spec, aggregate_verifier }
-    }
-
     pub fn verify_envelope(&self, envelope: &DependencyEnvelope, clear_sign: Option<&ClearSigningRecord>, forbidden_witnesses: &[&[u8]]) -> Result<[u8; 32], InteropError> {
         self.verify_envelope_with_evidence(envelope, AuthorizationRequirement::Required, clear_sign, forbidden_witnesses).map(|(d, _)| d)
-    }
-
-    pub fn verify_envelope_with_policy(&self, envelope: &DependencyEnvelope, auth_requirement: AuthorizationRequirement, clear_sign: Option<&ClearSigningRecord>, forbidden_witnesses: &[&[u8]]) -> Result<[u8; 32], InteropError> {
-        self.verify_envelope_with_evidence(envelope, auth_requirement, clear_sign, forbidden_witnesses).map(|(d, _)| d)
     }
 
     pub fn verify_envelope_with_evidence(
@@ -169,7 +162,7 @@ impl LocalVerifier {
         forbidden_witnesses: &[&[u8]],
     ) -> Result<([u8; 32], VerificationEvidence), InteropError> {
         self.expected_spec.assert_matches(&envelope.spec)?;
-        let spec_digest_hex = format!("0x{}", hex::encode(self.expected_spec.canonical_digest()));
+        let spec_digest_hex = hex0x(self.expected_spec.canonical_digest());
         let max_allowed = match envelope.wrapper_mode {
             WrapperProofMode::PerStatement => usize::from(self.expected_spec.max_statements_per_tx),
             WrapperProofMode::RecursiveAggregate => self.expected_spec.max_statements_per_wrapper as usize,
@@ -192,7 +185,7 @@ impl LocalVerifier {
                 return Err(InteropError::InvalidSignature("executable envelope missing required authorization_signature".into()));
             }
             VerificationEvidence::new(
-                EvidenceLevel::StructurallyValid, &spec_digest_hex, format!("0x{}", hex::encode(deps_hash)),
+                EvidenceLevel::StructurallyValid, &spec_digest_hex, hex0x(deps_hash),
                 HidingAttestation::new(self.expected_spec.hiding_mode, "cloak-local-structural-envelope-checker", self.expected_spec.upstream_pins.lean_pcs_rev.clone(), Some(self.expected_spec.artifact_manifest_digest.clone())),
                 "Unsigned draft envelope passed structural prechecks only (no cryptographic signature verified)",
             )
@@ -210,20 +203,12 @@ impl LocalVerifier {
         Ok((deps_hash, evidence))
     }
 
-    pub fn verify_aggregator_response(&self, expected_deps_hash: &[u8; 32], ack: &AggregatorAck) -> Result<Option<[u8; 32]>, InteropError> {
-        match self.verify_aggregator_response_with_evidence(expected_deps_hash, ack)? {
-            AggregateVerificationOutcome::AckOnly { .. } => Ok(None),
-            AggregateVerificationOutcome::MetadataBoundOpeningVerified { opening_digest, .. } => Ok(Some(opening_digest)),
-            AggregateVerificationOutcome::Verified { aggregate_digest, .. } => Ok(Some(aggregate_digest)),
-        }
-    }
-
     pub fn verify_aggregator_response_with_evidence(&self, expected_deps_hash: &[u8; 32], ack: &AggregatorAck) -> Result<AggregateVerificationOutcome, InteropError> {
-        let expected_spec_hex = format!("0x{}", hex::encode(self.expected_spec.canonical_digest()));
+        let expected_spec_hex = hex0x(self.expected_spec.canonical_digest());
         if ack.profile_id != self.expected_spec.profile_id || ack.spec_digest_hex != expected_spec_hex {
             return Err(InteropError::SpecMismatch { expected: format!("{} ({expected_spec_hex})", self.expected_spec.profile_id), actual: format!("{} ({})", ack.profile_id, ack.spec_digest_hex) });
         }
-        let expected_deps_hex = format!("0x{}", hex::encode(expected_deps_hash));
+        let expected_deps_hex = hex0x(expected_deps_hash);
         if ack.deps_hash_hex != expected_deps_hex {
             return Err(InteropError::AggregateVerificationFailed(format!("aggregator deps_hash {} != expected {expected_deps_hex}", ack.deps_hash_hex)));
         }
@@ -243,7 +228,7 @@ impl LocalVerifier {
             .map_err(|e| InteropError::AggregateVerificationFailed(format!("invalid aggregate hex: {e}")))?;
         let claim = self.aggregate_verifier.verify_aggregate(&self.expected_spec, expected_deps_hash, ack, &agg_bytes)?;
         let hiding = HidingAttestation::new(self.aggregate_verifier.compiled_hiding_mode(), self.aggregate_verifier.backend_id(), self.aggregate_verifier.backend_revision(), Some(self.expected_spec.artifact_manifest_digest.clone()));
-        let digest_hex = format!("0x{}", hex::encode(claim.digest));
+        let digest_hex = hex0x(claim.digest);
         match claim.verified_level {
             EvidenceLevel::AggregateVerified => Ok(AggregateVerificationOutcome::Verified {
                 aggregate_digest: claim.digest,

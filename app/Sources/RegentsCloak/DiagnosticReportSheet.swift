@@ -17,17 +17,10 @@ struct DiagnosticReportSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 10) {
-                    headerIdentity.frame(minWidth: 180, alignment: .leading)
-                    Spacer(minLength: 8)
-                    headerPills
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    headerIdentity
-                    if report != nil { headerPills }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 180) {
+                headerIdentity
+            } trailing: {
+                headerPills
             }
             .padding(.horizontal, 20).padding(.vertical, 14)
 
@@ -45,8 +38,7 @@ struct DiagnosticReportSheet: View {
                             .font(.system(.subheadline, design: .monospaced)).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                     }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+                    .cloakTextWell()
                 }
                 .padding(18)
             } else {

@@ -114,11 +114,7 @@ struct PoidhBrowser: View {
     private func provenance(now: Date) -> some View {
         TMFlowLayout(spacing: 6) {
             StatusPill("Indexed", .working, symbol: "list.bullet").fixedSize()
-            switch connection {
-            case .tor: StatusPill("Tor", .working).fixedSize()
-            case .direct: StatusPill("Direct HTTPS", .working).fixedSize()
-            default: StatusPill("Reads paused", .attention).fixedSize()
-            }
+            connection.statusPill.fixedSize()
             if let page = store.page, networkNotice != nil || store.failure != nil || now.timeIntervalSince(page.received) >= 600 {
                 StatusPill("Last known · \(page.received.formatted(date: .omitted, time: .shortened))", .attention).fixedSize()
             }
@@ -129,6 +125,19 @@ struct PoidhBrowser: View {
     private func rowLayout<Content: View>(_ compact: Bool, @ViewBuilder content: () -> Content) -> some View {
         let layout = compact ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
         return layout { content() }
+    }
+
+    @ViewBuilder private func pinSummary(compact: Bool) -> some View {
+        if let pin = store.pinned {
+            Text(verbatim: pin.title)
+                .font(compact ? .callout : .body)
+                .lineLimit(compact ? 2 : 1)
+                .help(pin.title)
+        } else {
+            Text("Reload the list to compare.")
+                .font(compact ? .callout : .body)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func discovery(compact: Bool, now: Date) -> some View {
@@ -156,23 +165,11 @@ struct PoidhBrowser: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Label(id.label, systemImage: "pin.fill").fontWeight(.medium).fixedSize()
-                        if !compact {
-                            if let pin = store.pinned {
-                                Text(verbatim: pin.title).lineLimit(1).help(pin.title)
-                            } else {
-                                Text("Reload the list to compare.").foregroundStyle(.secondary)
-                            }
-                        }
+                        if !compact { pinSummary(compact: false) }
                         Spacer(minLength: 8)
                         Button("Unpin") { store.pin = nil }.disabled(busy).fixedSize()
                     }
-                    if compact {
-                        if let pin = store.pinned {
-                            Text(verbatim: pin.title).font(.callout).lineLimit(2).help(pin.title)
-                        } else {
-                            Text("Reload the list to compare.").font(.callout).foregroundStyle(.secondary)
-                        }
-                    }
+                    if compact { pinSummary(compact: true) }
                     if store.pinHiddenByFilter {
                         Text("\(id.label) is outside the current filters and stays pinned for comparison.")
                             .font(.caption).foregroundStyle(.secondary)

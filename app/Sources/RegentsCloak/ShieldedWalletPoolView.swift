@@ -58,12 +58,12 @@ struct ShieldedWalletPoolView: View {
                 TMFlowLayout(spacing: 8, lineSpacing: 6) {
                     if symbols.count > 1 {
                         let binding = Binding(get: { resolveSelectedSymbol(from: symbols) }, set: { selectedToken = $0; selectedTree = nil; inspectedExactId = nil })
+                        let tokenPicker = Picker("Token", selection: binding) { ForEach(symbols, id: \.self) { Text($0).tag($0) } }
+                            .labelsHidden().accessibilityLabel("Pool token")
                         if symbols.count <= 3 {
-                            Picker("Token", selection: binding) { ForEach(symbols, id: \.self) { Text($0).tag($0) } }
-                                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 180).accessibilityLabel("Pool token")
+                            tokenPicker.pickerStyle(.segmented).frame(maxWidth: 180)
                         } else {
-                            Picker("Token", selection: binding) { ForEach(symbols, id: \.self) { Text($0).tag($0) } }
-                                .pickerStyle(.menu).labelsHidden().frame(maxWidth: 140).accessibilityLabel("Pool token")
+                            tokenPicker.pickerStyle(.menu).frame(maxWidth: 140)
                         }
                     }
                     Picker("Flow", selection: $showExits) {
@@ -367,7 +367,7 @@ struct ShieldedPrivacyChecksCard: View {
                     case .high: ("High linkability risk", .red)
                 }
                 let waitLabel = report.recommendedWaitHours.map { $0 >= 48 ? "Wait ~\($0 / 24)d+" : "Wait ~\($0)h+" }
-                ShieldedAdaptivePair {
+                AdaptiveSplitRow(spacing: 6, verticalSpacing: 5, minSpacer: 6) {
                     HStack(spacing: 6) {
                         ShieldedWalletPill(words: label, color: tint).fixedSize()
                         if let waitLabel { ShieldedWalletPill(words: waitLabel, color: .orange).fixedSize() }

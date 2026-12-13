@@ -6,9 +6,9 @@ import type {
 } from "../types/cloak";
 import { cloakIpc, plural } from "../lib/ipc";
 import { errText, formatInt } from "../lib/format";
-import { useFilteredPage } from "../lib/hooks";
+import { useFilteredPage, useKeyedAsync } from "../lib/hooks";
 import { Modal, SegmentedControl, StatusPill } from "./Controls";
-import { AlertBanner, CollapsiblePills, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, ToggleRow } from "./primitives";
+import { AlertBanner, CollapsiblePills, SectionCard, ShowMoreFooter, SubtlePanel, TechnicalErrorBanner, ToggleRow } from "./primitives";
 import { InlineTorBanner } from "./NetworkTrafficSigil";
 
 type OrbioSubTab = "incognito" | "gateway" | "tools" | "infra";
@@ -78,8 +78,8 @@ export function OrbioSection({
 }) {
   const [tab, setTab] = useState<OrbioSubTab>("incognito");
   const [suite, setSuite] = useState<OrbioSuiteStatusDto | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const act = useKeyedAsync();
+  const { busyKey: busy, error, setError } = act;
   const [provider, setProvider] = useState<"phala" | "near" | "orbio-private">("phala");
   const [model, setModel] = useState("deepseek/deepseek-v3.2");
   const [prompt, setPrompt] = useState("");
@@ -110,24 +110,15 @@ export function OrbioSection({
     } catch (e) {
       setError(errText(e));
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => { void refresh(); }, [refresh, profile]);
 
-  const runAction = async <R,>(label: string, action: string, params?: Record<string, unknown>): Promise<R | null> => {
-    setBusy(label); setError(null);
-    try {
-      const res = await cloakIpc.orbioAction<R>(action, params);
-      await refresh();
-      return res;
-    } catch (e) {
-      setError(errText(e));
-      await refresh();
-      return null;
-    } finally {
-      setBusy(null);
-    }
-  };
+  const runAction = <R,>(label: string, action: string, params?: Record<string, unknown>): Promise<R | null> =>
+    act.run(label, async () => {
+      try { return await cloakIpc.orbioAction<R>(action, params); }
+      finally { await refresh(); }
+    }).then((r) => r ?? null);
 
   const conn = suite?.connection;
   const connected = conn?.state === "connected", uncertain = conn?.state === "refreshUncertain", revoked = conn?.state === "revoked", torBlocked = orbioTor && !torRunning;
@@ -142,23 +133,21 @@ export function OrbioSection({
   const recentReceipts = suite?.recentReceipts ?? [];
 
   return (
-    <section className="cloak-card p-5 space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight">Orbio Suite</h2>
-            <StatusPill tone={connected ? "green" : (uncertain || revoked) ? "amber" : "neutral"}>
-              {connected ? "Connected" : revoked ? "Revoked" : uncertain ? "Reconnect Needed" : "Not Connected"}
-            </StatusPill>
-          </div>
-          <p className="text-[12px] text-sec mt-0.5 [overflow-wrap:anywhere]">
-            Optional OAuth 2.1 provider: Attested Private Text, Standard Cloud Gateway, Hosted Tools, and Managed Infra.
-          </p>
-        </div>
+    <SectionCard
+      title="Orbio Suite"
+      subtitle="Optional OAuth 2.1 provider: Attested Private Text, Standard Cloud Gateway, Hosted Tools, and Managed Infra."
+      badge={
+        <StatusPill tone={connected ? "green" : (uncertain || revoked) ? "amber" : "neutral"}>
+          {connected ? "Connected" : revoked ? "Revoked" : uncertain ? "Reconnect Needed" : "Not Connected"}
+        </StatusPill>
+      }
+      actions={
         <button type="button" onClick={onOpenWebsite} title="Open www.orbio.so in browser…" className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border border-hairline bg-card text-sec hover:text-ink cursor-pointer">
           <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
-      </div>
+      }
+      className="p-5 space-y-4"
+    >
 
       {(uncertain || revoked) && (
         <AlertBanner tone="warn" title={revoked ? "Orbio session revoked upstream" : "OAuth token refresh outcome uncertain"}>
@@ -410,6 +399,6 @@ export function OrbioSection({
           </div>
         </Modal>
       )}
-    </section>
+    </SectionCard>
   );
 }

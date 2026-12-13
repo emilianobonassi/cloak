@@ -74,15 +74,10 @@ struct ChatProviderModelPicker: View {
 
     @ViewBuilder
     private func cloudModels(for provider: CloudPickerProvider) -> some View {
-        let entries = provider.modelEntries(chat: chat, conversation: chat.selected, isActive: true)
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = Array((query.isEmpty ? entries : entries.filter {
-            $0.id.lowercased().contains(query)
-                || $0.name.lowercased().contains(query)
-                || $0.detail.lowercased().contains(query)
-        }).prefix(80))
+        let (total, filtered) = provider.filteredModelEntries(chat: chat, conversation: chat.selected, isActive: true, query: query, limit: 80)
 
-        if entries.isEmpty && provider.isLoadingModels(chat: chat) {
+        if total == 0 && provider.isLoadingModels(chat: chat) {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading \(provider.title) models…").font(.callout).foregroundStyle(.secondary)

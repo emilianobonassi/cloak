@@ -22,8 +22,8 @@ use crate::{
         FRAME_MODE_VERIFY, FRAME_TX_TYPE, encode_dep_verify_payload,
         encode_eip2718_frame_envelope, rlp_bytes, rlp_list, rlp_u64, rlp_u256_be,
     },
-    envelope::{DependencyTriple, compute_deps_hash},
-    hex0x,
+    envelope::{DependencyTriple, canonicalize_unique_triples, compute_deps_hash},
+    hex0x, keccak_parts,
     spec_profile::{HidingMode, ProtocolDialect, SpecFingerprint},
     traits::{EvidenceLevel, HidingAttestation, VerificationEvidence},
 };
@@ -99,34 +99,24 @@ pub fn eip8250_validate_nonce_set(
     nonce_keys: &[[u8; 32]],
     nonce_seq: u64,
 ) -> Result<(), InteropError> {
-    if nonce_keys.len() > MAX_NONCE_KEYS {
-        return Err(InteropError::InvalidEnvelope(format!(
-            "EIP-8250 nonce_keys count {} exceeds MAX_NONCE_KEYS ({MAX_NONCE_KEYS})",
-            nonce_keys.len()
-        )));
-    }
-    if nonce_keys.is_empty() && nonce_seq == MAX_NONCE_SEQ {
-        return Err(InteropError::InvalidEnvelope(
-            "EIP-8250 forbids nonce_keys == [] with nonce_seq == MAX_NONCE_SEQ".to_string(),
-        ));
-    }
-    for pair in nonce_keys.windows(2) {
-        // Unsigned big-endian byte comparison is exact for 256-bit integers.
-        if pair[0] >= pair[1] {
-            return Err(InteropError::InvalidEnvelope(
-                "EIP-8250 nonce_keys MUST be strictly increasing without duplicates".to_string(),
-            ));
-        }
-    }
-    Ok(())
+    invalid_env(
+        nonce_keys.len() <= MAX_NONCE_KEYS,
+        format!("EIP-8250 nonce_keys count {} exceeds MAX_NONCE_KEYS ({MAX_NONCE_KEYS})", nonce_keys.len()),
+    )?;
+    invalid_env(
+        !(nonce_keys.is_empty() && nonce_seq == MAX_NONCE_SEQ),
+        "EIP-8250 forbids nonce_keys == [] with nonce_seq == MAX_NONCE_SEQ",
+    )?;
+    // Unsigned big-endian byte comparison is exact for 256-bit integers.
+    invalid_env(
+        nonce_keys.windows(2).all(|p| p[0] < p[1]),
+        "EIP-8250 nonce_keys MUST be strictly increasing without duplicates",
+    )
 }
 
 /// Computes EIP-8250 `NONCE_MANAGER` storage slot: `keccak256(left_pad_32(sender) || nonce_key)`.
 pub fn eip8250_storage_slot(sender: &[u8; 20], nonce_key: &[u8; 32]) -> [u8; 32] {
-    let mut preimage = [0u8; 64];
-    preimage[12..32].copy_from_slice(sender);
-    preimage[32..64].copy_from_slice(nonce_key);
-    Keccak256::digest(preimage).into()
+    keccak_parts(&[&[0u8; 12], sender, nonce_key])
 }
 
 /// Computes EIP-8250 `TXPARAM(0x0E)` canonical `nonce_keys_hash(tx)`.
@@ -201,13 +191,25 @@ pub struct Eip8250Frame {
 }
 
 impl Eip8250Frame {
+    fn zero_value(
+        mode: u8,
+        flags: u8,
+        target: Option<[u8; 20]>,
+        execution_gas_limit: u64,
+        state_gas_limit: u64,
+        data: Vec<u8>,
+    ) -> Self {
+        Self { mode, flags, target, execution_gas_limit, state_gas_limit, value_wei: 0, data }
+    }
+
     /// Encodes this frame to canonical RLP; when `elide_proof` is true and `mode == PROOF`,
     /// replaces `data = claim(64) || proof` with `RLP([claim(64), len(proof)])` per EIP-8141.
     pub fn rlp_encode(&self, elide_proof: bool) -> Result<Vec<u8>, InteropError> {
         let data_rlp = if self.mode == FRAME_MODE_PROOF {
-            if self.data.len() < 64 {
-                return Err(InteropError::InvalidEnvelope(format!("EIP-8141 PROOF frame data length {} < 64-byte claim", self.data.len())));
-            }
+            invalid_env(
+                self.data.len() >= 64,
+                format!("EIP-8141 PROOF frame data length {} < 64-byte claim", self.data.len()),
+            )?;
             if elide_proof { rlp_list(&[rlp_bytes(&self.data[..64]), rlp_u64((self.data.len() - 64) as u64)]) } else { rlp_bytes(&self.data) }
         } else { rlp_bytes(&self.data) };
         Ok(crate::daisugi_rlp::rlp_encode_frame_tuple(self.mode, self.flags, self.target, self.execution_gas_limit, self.state_gas_limit, self.value_wei, data_rlp))
@@ -215,29 +217,13 @@ impl Eip8250Frame {
 
     /// Builds a `DEP_VERIFY_FRAME_MODE` (`mode = 4`) frame for EIP-8288 dependency triples.
     pub fn dep_verify(triples: &[DependencyTriple]) -> Result<Self, InteropError> {
-        if triples.is_empty() {
-            return Err(InteropError::InvalidEnvelope(
-                "DEP_VERIFY frame must carry at least one EIP-8288 triple".to_string(),
-            ));
-        }
-        let mut sorted = triples.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        if sorted.len() != triples.len() {
-            return Err(InteropError::InvalidEnvelope(
-                "duplicate EIP-8288 triples in DEP_VERIFY frame".to_string(),
-            ));
-        }
+        let sorted = canonicalize_unique_triples(
+            triples,
+            "DEP_VERIFY frame must carry at least one EIP-8288 triple",
+            "duplicate EIP-8288 triples in DEP_VERIFY frame",
+        )?;
         let (data, execution_gas_limit) = encode_dep_verify_payload(&sorted, true);
-        Ok(Self {
-            mode: DEP_VERIFY_FRAME_MODE,
-            flags: APPROVE_NONE,
-            target: None,
-            execution_gas_limit,
-            state_gas_limit: 0,
-            value_wei: 0,
-            data,
-        })
+        Ok(Self::zero_value(DEP_VERIFY_FRAME_MODE, APPROVE_NONE, None, execution_gas_limit, 0, data))
     }
 }
 
@@ -259,16 +245,11 @@ pub struct Eip8250FrameTx {
 impl Eip8250FrameTx {
     fn encode_inner(&self, elide_proofs: bool) -> Result<Vec<u8>, InteropError> {
         eip8250_validate_nonce_set(&self.nonce_keys, self.nonce_seq)?;
-        if self.frames.is_empty() {
-            return Err(InteropError::InvalidEnvelope(
-                "EIP-8141 frame transaction must contain at least one frame".to_string(),
-            ));
-        }
-        if self.max_priority_fee_per_gas > self.max_fee_per_gas {
-            return Err(InteropError::InvalidEnvelope(
-                "max_priority_fee_per_gas cannot exceed max_fee_per_gas".to_string(),
-            ));
-        }
+        invalid_env(!self.frames.is_empty(), "EIP-8141 frame transaction must contain at least one frame")?;
+        invalid_env(
+            self.max_priority_fee_per_gas <= self.max_fee_per_gas,
+            "max_priority_fee_per_gas cannot exceed max_fee_per_gas",
+        )?;
         let frames_rlp = self
             .frames
             .iter()
@@ -307,11 +288,7 @@ impl Eip8250FrameTx {
         let mut out = Vec::new();
         for f in &self.frames {
             if f.mode == FRAME_MODE_PROOF {
-                if f.data.len() < 64 {
-                    return Err(InteropError::InvalidEnvelope(
-                        "PROOF frame shorter than 64-byte claim".to_string(),
-                    ));
-                }
+                invalid_env(f.data.len() >= 64, "PROOF frame shorter than 64-byte claim")?;
                 out.push(Keccak256::digest(&f.data[64..]).into());
             }
         }
@@ -330,13 +307,8 @@ impl Eip8250FrameTx {
 
     /// Canonical EIP-8141 + EIP-8250 identifying hash: `keccak256(0x06 || rlp([sig_hash, witness_hash]))`.
     pub fn compute_tx_hash(&self) -> Result<[u8; 32], InteropError> {
-        let sig_hash = self.compute_sig_hash()?;
-        let witness_hash = self.witness_hash()?;
-        let body = rlp_list(&[rlp_bytes(&sig_hash), rlp_bytes(&witness_hash)]);
-        let mut pre = Vec::with_capacity(1 + body.len());
-        pre.push(FRAME_TX_TYPE);
-        pre.extend_from_slice(&body);
-        Ok(Keccak256::digest(pre).into())
+        let body = rlp_list(&[rlp_bytes(&self.compute_sig_hash()?), rlp_bytes(&self.witness_hash()?)]);
+        Ok(keccak_parts(&[&[FRAME_TX_TYPE], &body]))
     }
 }
 
@@ -356,10 +328,7 @@ pub fn eip8272_storage_domain() -> [u8; 32] {
 
 /// `source_id = keccak256(source_address(20) || salt(32))`.
 pub fn eip8272_source_id(source_address: &[u8; 20], salt: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 52];
-    buf[..20].copy_from_slice(source_address);
-    buf[20..52].copy_from_slice(salt);
-    Keccak256::digest(buf).into()
+    keccak_parts(&[source_address, salt])
 }
 
 /// One 72-byte EIP-8272 recent root reference `(source_id, slot, root)`.
@@ -374,21 +343,12 @@ pub struct RecentRootTuple {
 impl RecentRootTuple {
     /// `entry_hash = keccak256(RECENT_ROOT_ENTRY_DOMAIN || source_id || uint64_be(slot) || root)`.
     pub fn entry_hash(&self) -> [u8; 32] {
-        let mut h = Keccak256::new();
-        h.update(eip8272_entry_domain());
-        h.update(self.source_id);
-        h.update(self.slot.to_be_bytes());
-        h.update(self.root);
-        h.finalize().into()
+        keccak_parts(&[&eip8272_entry_domain(), &self.source_id, &self.slot.to_be_bytes(), &self.root])
     }
 
     /// `storage_key = keccak256(RECENT_ROOT_STORAGE_DOMAIN || source_id || uint64_be(slot % 8192))`.
     pub fn storage_key(&self) -> [u8; 32] {
-        let mut h = Keccak256::new();
-        h.update(eip8272_storage_domain());
-        h.update(self.source_id);
-        h.update((self.slot % RECENT_ROOT_LENGTH).to_be_bytes());
-        h.finalize().into()
+        keccak_parts(&[&eip8272_storage_domain(), &self.source_id, &(self.slot % RECENT_ROOT_LENGTH).to_be_bytes()])
     }
 
     /// Encodes the packed 72-byte tuple: `source_id(32) || uint64_be(slot)(8) || root(32)`.
@@ -402,12 +362,10 @@ impl RecentRootTuple {
 
     /// Decodes a packed 72-byte tuple.
     pub fn decode_72(raw: &[u8]) -> Result<Self, InteropError> {
-        if raw.len() != RECENT_ROOT_TUPLE_BYTES {
-            return Err(InteropError::InvalidEnvelope(format!(
-                "EIP-8272 tuple length {} != {RECENT_ROOT_TUPLE_BYTES}",
-                raw.len()
-            )));
-        }
+        invalid_env(
+            raw.len() == RECENT_ROOT_TUPLE_BYTES,
+            format!("EIP-8272 tuple length {} != {RECENT_ROOT_TUPLE_BYTES}", raw.len()),
+        )?;
         Ok(Self {
             source_id: raw[..32].try_into().unwrap(),
             slot: u64::from_be_bytes(raw[32..40].try_into().unwrap()),
@@ -417,19 +375,15 @@ impl RecentRootTuple {
 
     /// Checks normative EIP-8272 slot window: `slot < current_slot && current_slot - slot <= 8191`.
     pub fn validate_slot_window(&self, current_slot: u64) -> Result<(), InteropError> {
-        if self.slot >= current_slot {
-            return Err(InteropError::VerifierPrecheckFailed(format!(
-                "EIP-8272 tuple slot {} must be strictly before current_slot {current_slot}",
-                self.slot
-            )));
-        }
+        precheck(
+            self.slot < current_slot,
+            format!("EIP-8272 tuple slot {} must be strictly before current_slot {current_slot}", self.slot),
+        )?;
         let age = current_slot - self.slot;
-        if age > RECENT_ROOT_USABLE_WINDOW {
-            return Err(InteropError::VerifierPrecheckFailed(format!(
-                "EIP-8272 tuple age {age} exceeds RECENT_ROOT_USABLE_WINDOW ({RECENT_ROOT_USABLE_WINDOW})"
-            )));
-        }
-        Ok(())
+        precheck(
+            age <= RECENT_ROOT_USABLE_WINDOW,
+            format!("EIP-8272 tuple age {age} exceeds RECENT_ROOT_USABLE_WINDOW ({RECENT_ROOT_USABLE_WINDOW})"),
+        )
     }
 }
 
@@ -443,12 +397,10 @@ pub fn eip8272_encode_write_calldata(salt: &[u8; 32], root: &[u8; 32]) -> [u8; 6
 
 /// Encodes `1..=16` EIP-8272 validation tuples into `n * 72`-byte calldata.
 pub fn eip8272_encode_verify_calldata(tuples: &[RecentRootTuple]) -> Result<Vec<u8>, InteropError> {
-    if tuples.is_empty() || tuples.len() > MAX_RECENT_ROOT_REFERENCES {
-        return Err(InteropError::InvalidEnvelope(format!(
-            "EIP-8272 requires 1..={MAX_RECENT_ROOT_REFERENCES} tuples, got {}",
-            tuples.len()
-        )));
-    }
+    invalid_env(
+        !tuples.is_empty() && tuples.len() <= MAX_RECENT_ROOT_REFERENCES,
+        format!("EIP-8272 requires 1..={MAX_RECENT_ROOT_REFERENCES} tuples, got {}", tuples.len()),
+    )?;
     let mut out = Vec::with_capacity(tuples.len() * RECENT_ROOT_TUPLE_BYTES);
     for t in tuples {
         out.extend_from_slice(&t.encode_72());
@@ -458,18 +410,15 @@ pub fn eip8272_encode_verify_calldata(tuples: &[RecentRootTuple]) -> Result<Vec<
 
 /// Decodes EIP-8272 validation calldata, rejecting empty, unaligned, or >16-tuple inputs.
 pub fn eip8272_decode_verify_calldata(data: &[u8]) -> Result<Vec<RecentRootTuple>, InteropError> {
-    if data.is_empty() || !data.len().is_multiple_of(RECENT_ROOT_TUPLE_BYTES) {
-        return Err(InteropError::InvalidEnvelope(format!(
-            "EIP-8272 validation data length {} must be a nonzero multiple of {RECENT_ROOT_TUPLE_BYTES}",
-            data.len()
-        )));
-    }
+    invalid_env(
+        !data.is_empty() && data.len().is_multiple_of(RECENT_ROOT_TUPLE_BYTES),
+        format!("EIP-8272 validation data length {} must be a nonzero multiple of {RECENT_ROOT_TUPLE_BYTES}", data.len()),
+    )?;
     let count = data.len() / RECENT_ROOT_TUPLE_BYTES;
-    if count > MAX_RECENT_ROOT_REFERENCES {
-        return Err(InteropError::InvalidEnvelope(format!(
-            "EIP-8272 tuple count {count} exceeds MAX_RECENT_ROOT_REFERENCES ({MAX_RECENT_ROOT_REFERENCES})"
-        )));
-    }
+    invalid_env(
+        count <= MAX_RECENT_ROOT_REFERENCES,
+        format!("EIP-8272 tuple count {count} exceeds MAX_RECENT_ROOT_REFERENCES ({MAX_RECENT_ROOT_REFERENCES})"),
+    )?;
     data.chunks_exact(RECENT_ROOT_TUPLE_BYTES)
         .map(RecentRootTuple::decode_72)
         .collect()
@@ -480,15 +429,7 @@ fn canonical_verify_frame(
     execution_gas_limit: u64,
     data: Vec<u8>,
 ) -> Eip8250Frame {
-    Eip8250Frame {
-        mode: FRAME_MODE_VERIFY,
-        flags: APPROVE_NONE,
-        target: Some(target),
-        execution_gas_limit,
-        state_gas_limit: 0,
-        value_wei: 0,
-        data,
-    }
+    Eip8250Frame::zero_value(FRAME_MODE_VERIFY, APPROVE_NONE, Some(target), execution_gas_limit, 0, data)
 }
 
 fn check_canonical_verify_frame(
@@ -511,11 +452,7 @@ pub fn eip8272_recent_root_frame(
     tuples: &[RecentRootTuple],
     execution_gas_limit: u64,
 ) -> Result<Eip8250Frame, InteropError> {
-    if execution_gas_limit == 0 {
-        return Err(InteropError::InvalidEnvelope(
-            "recent_root_verify execution_gas_limit must be non-zero".to_string(),
-        ));
-    }
+    invalid_env(execution_gas_limit != 0, "recent_root_verify execution_gas_limit must be non-zero")?;
     Ok(canonical_verify_frame(
         RECENT_ROOT_ADDR,
         execution_gas_limit,
@@ -581,12 +518,12 @@ pub struct Eip8182StateRootPreimage {
 impl Eip8182StateRootPreimage {
     /// Provisional domain-separated Keccak-256 commitment (`draft-v0`, pending EIP-8182 literal freeze).
     pub fn provisional_state_root(&self) -> [u8; 32] {
-        let mut h = Keccak256::new();
-        h.update(b"eip8182/state-root/draft-v0");
-        h.update(self.note_root);
-        h.update(self.account_root);
-        h.update(self.published_timestamp.to_be_bytes());
-        h.finalize().into()
+        keccak_parts(&[
+            b"eip8182/state-root/draft-v0",
+            &self.note_root,
+            &self.account_root,
+            &self.published_timestamp.to_be_bytes(),
+        ])
     }
 }
 
@@ -613,27 +550,14 @@ impl Eip8182PublicWithdrawal {
 
     /// Enforces EIP-8182 §3.1/§3.2 withdrawal invariants.
     pub fn validate(&self) -> Result<(), InteropError> {
-        if self.amount_be[0] != 0 {
-            return Err(InteropError::InvalidEnvelope(
-                "EIP-8182 public withdrawal amount must be strictly below 2^248".to_string(),
-            ));
-        }
+        invalid_env(self.amount_be[0] == 0, "EIP-8182 public withdrawal amount must be strictly below 2^248")?;
         let recipient_zero = self.recipient_address.iter().all(|&b| b == 0);
         let token_zero = self.token_address.iter().all(|&b| b == 0);
         if self.is_zero_amount() {
-            if !recipient_zero || !token_zero {
-                return Err(InteropError::InvalidEnvelope(
-                    "EIP-8182 requires zero token and recipient when publicAmountOut == 0"
-                        .to_string(),
-                ));
-            }
-        } else if recipient_zero {
-            return Err(InteropError::InvalidEnvelope(
-                "EIP-8182 requires nonzero publicRecipientAddress when publicAmountOut > 0"
-                    .to_string(),
-            ));
+            invalid_env(recipient_zero && token_zero, "EIP-8182 requires zero token and recipient when publicAmountOut == 0")
+        } else {
+            invalid_env(!recipient_zero, "EIP-8182 requires nonzero publicRecipientAddress when publicAmountOut > 0")
         }
-        Ok(())
     }
 }
 
@@ -736,11 +660,7 @@ pub fn compute_eip8182_envelope_hash(
     tx: &Eip8250FrameTx,
     frame_expiry: u64,
 ) -> Result<[u8; 32], InteropError> {
-    if tx.frames.len() < 5 {
-        return Err(InteropError::InvalidEnvelope(
-            "EIP-8182 spend tx requires at least 5 frames (0..=4)".to_string(),
-        ));
-    }
+    invalid_env(tx.frames.len() >= 5, "EIP-8182 spend tx requires at least 5 frames (0..=4)")?;
     let mut h = Keccak256::new();
     h.update(b"eip8182/envelope-hash/draft-v0");
     h.update(tx.max_fee_per_gas.to_be_bytes());
@@ -789,38 +709,35 @@ pub fn build_eip8182_spend_tx(params: &Eip8182SpendParams) -> Result<Eip8182Spen
         params.recent_root_verify_gas,
     )?);
     // Frame 2: pool_verify (VERIFY + APPROVE_EXECUTION_AND_PAYMENT)
-    frames.push(Eip8250Frame {
-        mode: FRAME_MODE_VERIFY,
-        flags: APPROVE_EXECUTION_AND_PAYMENT,
-        target: Some(params.shielded_pool),
-        execution_gas_limit: params.pool_verify_gas,
-        state_gas_limit: params.pool_verify_state_gas,
-        value_wei: 0,
-        data: params.pool_verify_calldata.clone(),
-    });
+    frames.push(Eip8250Frame::zero_value(
+        FRAME_MODE_VERIFY,
+        APPROVE_EXECUTION_AND_PAYMENT,
+        Some(params.shielded_pool),
+        params.pool_verify_gas,
+        params.pool_verify_state_gas,
+        params.pool_verify_calldata.clone(),
+    ));
     // Frame 3: pool_settle (ONLY SENDER frame, zero value, outside any atomic batch)
-    frames.push(Eip8250Frame {
-        mode: FRAME_MODE_SENDER,
-        flags: APPROVE_NONE,
-        target: Some(params.shielded_pool),
-        execution_gas_limit: params.pool_settle_exec_gas,
-        state_gas_limit: params.pool_settle_state_gas,
-        value_wei: 0,
-        data: params.pool_settle_calldata.clone(),
-    });
+    frames.push(Eip8250Frame::zero_value(
+        FRAME_MODE_SENDER,
+        APPROVE_NONE,
+        Some(params.shielded_pool),
+        params.pool_settle_exec_gas,
+        params.pool_settle_state_gas,
+        params.pool_settle_calldata.clone(),
+    ));
     // Frame 4: dep_verify (EIP-8288 DEP_VERIFY_FRAME_MODE carrying leanPCS claims)
     frames.push(Eip8250Frame::dep_verify(&params.pcs_dependencies)?);
     // Frame 5+: optional zero-value DEFAULT frames
     for tf in &params.trailing_default_frames {
-        frames.push(Eip8250Frame {
-            mode: FRAME_MODE_DEFAULT,
-            flags: tf.flags,
-            target: Some(tf.target),
-            execution_gas_limit: tf.execution_gas_limit,
-            state_gas_limit: tf.state_gas_limit,
-            value_wei: 0,
-            data: tf.data.clone(),
-        });
+        frames.push(Eip8250Frame::zero_value(
+            FRAME_MODE_DEFAULT,
+            tf.flags,
+            Some(tf.target),
+            tf.execution_gas_limit,
+            tf.state_gas_limit,
+            tf.data.clone(),
+        ));
     }
 
     let tx = Eip8250FrameTx {
@@ -864,11 +781,11 @@ pub fn build_eip8182_spend_tx(params: &Eip8182SpendParams) -> Result<Eip8182Spen
 }
 
 fn precheck(cond: bool, msg: impl Into<String>) -> Result<(), InteropError> {
-    if cond {
-        Ok(())
-    } else {
-        Err(InteropError::VerifierPrecheckFailed(msg.into()))
-    }
+    if cond { Ok(()) } else { Err(InteropError::VerifierPrecheckFailed(msg.into())) }
+}
+
+fn invalid_env(cond: bool, msg: impl Into<String>) -> Result<(), InteropError> {
+    if cond { Ok(()) } else { Err(InteropError::InvalidEnvelope(msg.into())) }
 }
 
 fn require_eip8182_dialect(spec: &SpecFingerprint) -> Result<(), InteropError> {
@@ -894,9 +811,7 @@ pub fn validate_eip8182_spend_tx(
             actual: format!("chain_id={}", tx.chain_id),
         });
     }
-    if !tx.blob_versioned_hashes.is_empty() {
-        return Err(InteropError::InvalidEnvelope("EIP-8182 spend transactions forbid blobs".to_string()));
-    }
+    invalid_env(tx.blob_versioned_hashes.is_empty(), "EIP-8182 spend transactions forbid blobs")?;
     precheck(tx.sender == ctx.shielded_pool, "EIP-8182 tx.sender must equal SHIELDED_POOL_ADDRESS")?;
     precheck(
         tx.nonce_seq == MAX_NONCE_SEQ && tx.nonce_keys.len() == EIP8182_NOTE_ARITY,
@@ -908,11 +823,10 @@ pub fn validate_eip8182_spend_tx(
         ctx.public_gas_fee_wei >= ctx.max_tx_fee_wei,
         format!("EIP-8182 publicGasFee ({}) < tx.max_fee ({})", ctx.public_gas_fee_wei, ctx.max_tx_fee_wei),
     )?;
-    if tx.frames.len() < 5 {
-        return Err(InteropError::InvalidEnvelope(
-            "EIP-8182 spend tx requires frames 0..=4 (expiry, recent_root, pool_verify, pool_settle, dep_verify)".to_string(),
-        ));
-    }
+    invalid_env(
+        tx.frames.len() >= 5,
+        "EIP-8182 spend tx requires frames 0..=4 (expiry, recent_root, pool_verify, pool_settle, dep_verify)",
+    )?;
 
     // Frame 0: expiry_verify + root freshness bounds
     let frame_expiry = eip8141_validate_expiry_frame(&tx.frames[0])?;
@@ -981,9 +895,7 @@ pub fn validate_eip8182_spend_tx(
     )?;
     let mut triples = Vec::with_capacity(dep_count);
     for chunk in f4.data.chunks_exact(DEPENDENCY_TRIPLE_LEN) {
-        if !chunk[..31].iter().all(|&b| b == 0) {
-            return Err(InteropError::InvalidEnvelope("EIP-8288 triple missing 31-byte zero prefix".to_string()));
-        }
+        invalid_env(chunk[..31].iter().all(|&b| b == 0), "EIP-8288 triple missing 31-byte zero prefix")?;
         let scheme = chunk[31];
         precheck(
             scheme == ctx.spec.proof_scheme,

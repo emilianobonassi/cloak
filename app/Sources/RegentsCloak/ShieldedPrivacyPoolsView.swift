@@ -67,17 +67,12 @@ struct ShieldedAnonFundsTermsGateView: View {
         }
     }
 
-    private func localFooter<Actions: View>(@ViewBuilder actions: () -> Actions) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize()
-                Spacer(minLength: 8)
-                actions()
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) { Spacer(minLength: 0); actions() }
-            }
+    private func localFooter<Actions: View>(@ViewBuilder actions: @escaping () -> Actions) -> some View {
+        AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+            Label("Stored on this Mac only.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } trailing: {
+            actions()
         }
     }
 
@@ -848,16 +843,10 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                     }
                 }
                 ShieldedWalletOfflineNote(wallet: wallet).font(.caption).foregroundStyle(.secondary)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        if busy { ProgressView().controlSize(.small) }
-                        Spacer(minLength: 0)
-                        funderActionButtons
-                    }
-                    VStack(alignment: .trailing, spacing: 6) {
-                        if busy { ProgressView().controlSize(.small) }
-                        funderActionButtons
-                    }.frame(maxWidth: .infinity, alignment: .trailing)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 0, trailingWrap: .trailing) {
+                    if busy { ProgressView().controlSize(.small) }
+                } trailing: {
+                    funderActionButtons
                 }
             }
             Section("Offline Split & Delay Planner (Manual Step Plan · Zero-Network)") {
@@ -878,16 +867,10 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                     }
                     ForEach(s.legs) { leg in
                         let formattedAmt = ShieldedDecimalParser.formattedDisplay(leg.amount)
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                Text("Leg \(leg.id): \(formattedAmt) \(s.tokenSymbol)").font(.caption.monospacedDigit().weight(.medium)).fixedSize()
-                                Spacer(minLength: 8)
-                                Text(leg.note).font(.caption2).foregroundStyle(.secondary).fixedSize()
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Leg \(leg.id): \(formattedAmt) \(s.tokenSymbol)").font(.caption.monospacedDigit().weight(.medium))
-                                Text(leg.note).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 2, minSpacer: 8) {
+                            Text("Leg \(leg.id): \(formattedAmt) \(s.tokenSymbol)").font(.caption.monospacedDigit().weight(.medium)).fixedSize()
+                        } trailing: {
+                            Text(leg.note).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     if let cyc = s.truncatedCyclesNote { Text(cyc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }

@@ -29,6 +29,7 @@ use crate::{
         SURPLUS_PERMIT2_CONTRACT, SURPLUS_UPTO_PERMIT2_PROXY, decimal_uint256_from_bytes,
         parse_decimal_uint256_be, permit2_witness_transfer_digest, sign_base_permit2_digest,
     },
+    taskmarket::PaymentSigner,
 };
 
 /// Strict leaf-DER X.509 certificate pin verifier: ONLY accepts a server presenting the exact
@@ -164,9 +165,8 @@ pub fn parse_opg_x402_challenge(
         if scheme != "upto" || network != OG_BASE_NETWORK || !asset.eq_ignore_ascii_case(OG_BASE_OPG_ADDRESS) {
             continue;
         }
-        let expected_hex = strip_evm_address_hex(expected_tee_payment_address, true, "on-chain TEE paymentAddress is missing or zero; refusing x402 payment")?;
+        strip_evm_address_hex(expected_tee_payment_address, true, "on-chain TEE paymentAddress is missing or zero; refusing x402 payment")?;
         let expected_pay = expected_tee_payment_address.trim();
-        let _ = expected_hex;
         let pay_to = opt
             .get("payTo")
             .or_else(|| opt.get("pay_to"))
@@ -419,14 +419,9 @@ pub async fn send_bounded_opg_permit2_approve(
     wallet_address: &str,
     amount_wei_decimal: &str,
 ) -> Result<String, OpenGradientError> {
-    let key_hex = crate::taskmarket_tempo::strip_hex_prefix(wallet_key);
-    let key_bytes: [u8; 32] = hex::decode(key_hex)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| OpenGradientError::Payment("invalid wallet private key".into()))?;
-    let derived = crate::vault::derive_evm_address_from_key(&key_bytes)
-        .ok_or_else(|| OpenGradientError::Payment("invalid secp256k1 wallet private key".into()))?;
-    if !derived.eq_ignore_ascii_case(wallet_address.trim()) {
+    let signer = crate::taskmarket::EvmSecp256k1Signer::from_private_key_hex(wallet_key.to_string())
+        .map_err(|_| OpenGradientError::Payment("invalid secp256k1 wallet private key".into()))?;
+    if !signer.payer_address().eq_ignore_ascii_case(wallet_address.trim()) {
         return Err(OpenGradientError::Payment(
             "OpenGradient wallet private key does not match expected walletAddress".into(),
         ));
@@ -444,7 +439,11 @@ pub async fn send_bounded_opg_permit2_approve(
     };
     let nonce = parse_u64(1)?;
     let gas_price = parse_u64(2)?.saturating_mul(12).saturating_div(10).max(1_000_000);
-    let raw_tx_hex = sign_eip1559_base_tx(wallet_key, nonce, gas_price, 100_000, OG_BASE_OPG_ADDRESS, &calldata)?;
+    let priority_fee = u128::from((gas_price / 10).max(100_000));
+    let raw = crate::taskmarket::encode_signed_eip1559_tx(
+        &signer, OG_BASE_CHAIN_ID, nonce, priority_fee, u128::from(gas_price), 100_000, OG_BASE_OPG_ADDRESS, 0, &calldata,
+    ).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
+    let raw_tx_hex = format!("0x{}", hex::encode(raw));
     let body: Value = post_json_rpc(
         client,
         base_rpc_url,
@@ -461,21 +460,4 @@ pub async fn send_bounded_opg_permit2_approve(
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| OpenGradientError::Payment("Base RPC returned no tx hash".into()))
-}
-
-fn sign_eip1559_base_tx(
-    wallet_key: &WalletSigningKey,
-    nonce: u64,
-    max_fee_per_gas: u64,
-    gas_limit: u64,
-    to_addr: &str,
-    data: &[u8],
-) -> Result<String, OpenGradientError> {
-    let signer = crate::taskmarket::EvmSecp256k1Signer::from_private_key_hex(wallet_key.to_string())
-        .map_err(|e| OpenGradientError::Payment(e.to_string()))?;
-    let priority_fee = u128::from((max_fee_per_gas / 10).max(100_000));
-    let raw = crate::taskmarket::encode_signed_eip1559_tx(
-        &signer, OG_BASE_CHAIN_ID, nonce, priority_fee, u128::from(max_fee_per_gas), gas_limit, to_addr, 0, data,
-    ).map_err(|e| OpenGradientError::Payment(e.to_string()))?;
-    Ok(format!("0x{}", hex::encode(raw)))
 }

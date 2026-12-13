@@ -1,7 +1,7 @@
 //! Tauri IPC bridge for the Full Orbio Suite (delegates shared actions to `cloak_core::orbio::service`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cloak_core::orbio::{
@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{AppError, CloakRuntime, session_log};
+use crate::{AppError, CloakRuntime, platform_io, session_log};
+
+static LAST_OAUTH_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) fn shared_orbio(data_dir: PathBuf, tor_socks: Option<String>) -> Arc<OrbioService> {
     let svc = OrbioService::shared(data_dir);
@@ -21,20 +23,15 @@ pub(crate) fn shared_orbio(data_dir: PathBuf, tor_socks: Option<String>) -> Arc<
     svc
 }
 
-fn last_oauth_error_slot() -> &'static Mutex<Option<String>> {
-    static ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    ERR.get_or_init(|| Mutex::new(None))
-}
-
 fn set_last_oauth_error(err: Option<String>) {
-    if let Ok(mut g) = last_oauth_error_slot().lock() {
+    if let Ok(mut g) = LAST_OAUTH_ERROR.lock() {
         *g = err;
     }
 }
 
 fn oauth_listener_task() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> {
-    static TASK: OnceLock<Mutex<Option<tokio::task::JoinHandle<()>>>> = OnceLock::new();
-    TASK.get_or_init(|| Mutex::new(None))
+    static TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+    &TASK
 }
 
 fn resolve_via_tor(cfg_tor: bool, p: &Value) -> Result<bool, AppError> {
@@ -44,11 +41,6 @@ fn resolve_via_tor(cfg_tor: bool, p: &Value) -> Result<bool, AppError> {
     }
     Ok(req.unwrap_or(cfg_tor))
 }
-
-fn json_val<T: serde::Serialize>(v: T) -> Result<Value, AppError> {
-    serde_json::to_value(v).map_err(|e| AppError::Runtime(e.to_string()))
-}
-
 fn map_err(e: OrbioError) -> AppError {
     match e {
         OrbioError::ProfileBlocked(msg) => AppError::SecurityProfileBlocked(msg),
@@ -67,7 +59,7 @@ pub async fn orbio_action(
     let (rt, p) = (Arc::clone(&runtime), params.unwrap_or_else(|| json!({})));
     let cfg = rt.door_state.config();
     let profile = cfg.security_profile();
-    let tor_proxy = rt.tor_manager.socks_addr().map(|addr| format!("socks5h://{addr}"));
+    let tor_proxy = platform_io::tor_socks5h_proxy(&rt);
     let via_tor = resolve_via_tor(cfg.orbio_tor, &p)?;
     let svc = shared_orbio(rt.data_dir.clone(), tor_proxy);
 
@@ -76,9 +68,9 @@ pub async fn orbio_action(
     }
     match action.as_str() {
         "status" => {
-            let mut val = json_val(svc.suite_status(profile))?;
+            let mut val = platform_io::to_json_value(svc.suite_status(profile))?;
             if let Some(obj) = val.as_object_mut()
-                && let Some(err) = last_oauth_error_slot().lock().ok().and_then(|g| g.clone())
+                && let Some(err) = LAST_OAUTH_ERROR.lock().ok().and_then(|g| g.clone())
             {
                 obj.insert("lastOauthError".into(), Value::String(err));
             }
@@ -89,9 +81,11 @@ pub async fn orbio_action(
                 return Err(AppError::SecurityProfileBlocked(profile.refusal_message("Orbio")));
             }
             set_last_oauth_error(None);
-            let redirect_uri = p.get("redirectUri").and_then(Value::as_str).unwrap_or(ORBIO_LOOPBACK_REDIRECT_URI);
-            let extra_scopes: Vec<String> = p.get("extraScopes").and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            let redirect_uri = p
+                .get("redirectUri")
+                .and_then(Value::as_str)
+                .unwrap_or(ORBIO_LOOPBACK_REDIRECT_URI);
+            let extra_scopes = platform_io::json_str_list(&p, "extraScopes");
             let prev = (redirect_uri == ORBIO_LOOPBACK_REDIRECT_URI)
                 .then(|| oauth_listener_task().lock().unwrap_or_else(|e| e.into_inner()).take())
                 .flatten();
@@ -122,8 +116,17 @@ pub async fn orbio_action(
                             if cfg_now.offline_session_enforced {
                                 Err(cloak_core::OrbioError::ProfileBlocked("Orbio sign-in is disabled while Offline Session is enabled.".into()))
                             } else {
-                                svc_bg.set_tor_socks_proxy(rt_bg.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")));
-                                svc_bg.complete_oauth(cfg_now.security_profile(), &state, &code, iss.as_deref(), cfg_now.orbio_tor).await.map(|_| ())
+                                svc_bg.set_tor_socks_proxy(platform_io::tor_socks5h_proxy(&rt_bg));
+                                svc_bg
+                                    .complete_oauth(
+                                        cfg_now.security_profile(),
+                                        &state,
+                                        &code,
+                                        iss.as_deref(),
+                                        cfg_now.orbio_tor,
+                                    )
+                                    .await
+                                    .map(|_| ())
                             }
                         }
                         Err(e) => Err(e),
@@ -144,7 +147,7 @@ pub async fn orbio_action(
                 if let Some(h) = oauth_listener_task().lock().unwrap_or_else(|e| e.into_inner()).take() { h.abort(); }
                 return Err(AppError::Runtime(format!("Failed to open browser for Orbio sign-in: {err}")));
             }
-            json_val(pending)
+            platform_io::to_json_value(pending)
         }
         other => {
             let ctx = OrbioDispatchCtx::fail_closed(profile, via_tor, &cfg.spend_policy, &rt.door_state);

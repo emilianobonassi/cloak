@@ -66,8 +66,8 @@ export function AppsFirewallView({
   const [hermesRemote, setHermesRemote] = useState<HermesRemoteMcpStatusDto | null>(null);
   const [hermesLeaseCreated, setHermesLeaseCreated] = useState<HermesRemoteMcpCreateOutcomeDto | null>(null);
   const [hermesRemoteOpts, setHermesRemoteOpts] = useState({ label: "Cloud Agent", ttlMinutes: 60, allowContextRead: true, allowMemory: false, allowWriteDraft: false, allowTaskmarketRead: false, allowTaskmarketPropose: false });
-  const hasCapability = hermesRemoteOpts.allowContextRead || hermesRemoteOpts.allowMemory || hermesRemoteOpts.allowWriteDraft
-    || hermesRemoteOpts.allowTaskmarketRead || hermesRemoteOpts.allowTaskmarketPropose;
+  const hermesMcpCaps = [["allowContextRead", "Context"], ["allowMemory", "Memory"], ["allowWriteDraft", "Drafts"], ["allowTaskmarketRead", "TM Scout"], ["allowTaskmarketPropose", "TM Propose"]] as const;
+  const hasCapability = hermesMcpCaps.some(([k]) => hermesRemoteOpts[k]);
   const [hermesMsg, setHermesMsg] = useState<string | null>(null);
   const { drafts, setDraft, dirtyRef: dirtyDraftsRef } = useDirtyDrafts({ words: state.privateWords, model: state.doorModel, port: String(state.doorPort), daily: formatMicroUsdInput(state.spendPolicy.dailyLimitMicroUsd), monthly: state.spendPolicy.monthlyLimitMicroUsd !== null ? formatMicroUsdInput(state.spendPolicy.monthlyLimitMicroUsd) : "", perCall: formatMicroUsdInput(state.spendPolicy.perCallLimitMicroUsd) });
   const [spendErr, setSpendErr] = useState<string | null>(null), [doorCheck, setDoorCheck] = useState<DoorConnectionCheck | null>(null);
@@ -434,11 +434,9 @@ export function AppsFirewallView({
                         <select value={hermesRemoteOpts.ttlMinutes} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, ttlMinutes: Number(e.target.value) }))} className="cloak-input">
                           <option value={15}>15 min</option><option value={60}>1 hour</option><option value={240}>4 hours</option>
                         </select>
-                        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={hermesRemoteOpts.allowContextRead} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, allowContextRead: e.target.checked }))} />Context</label>
-                        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={hermesRemoteOpts.allowMemory} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, allowMemory: e.target.checked }))} />Memory</label>
-                        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={hermesRemoteOpts.allowWriteDraft} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, allowWriteDraft: e.target.checked }))} />Drafts</label>
-                        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={hermesRemoteOpts.allowTaskmarketRead} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, allowTaskmarketRead: e.target.checked }))} />TM Scout</label>
-                        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={hermesRemoteOpts.allowTaskmarketPropose} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, allowTaskmarketPropose: e.target.checked }))} />TM Propose</label>
+                        {hermesMcpCaps.map(([key, label]) => (
+                          <label key={key} className="inline-flex items-center gap-1"><input type="checkbox" checked={hermesRemoteOpts[key]} onChange={(e) => setHermesRemoteOpts((o) => ({ ...o, [key]: e.target.checked }))} />{label}</label>
+                        ))}
                         {!hasCapability && <span role="status" className="text-sec">Select at least one capability to issue a token.</span>}
                         <button type="button" disabled={!hasCapability || miscOp.isBusy("hermes-rmcp")} className="cloak-btn-primary" onClick={() => void miscOp.run("hermes-rmcp", async () => { const c = await cloakIpc.createHermesRemoteMcpLease({ ...hermesRemoteOpts, label: hermesRemoteOpts.label.trim() || "Cloud Agent" }); setHermesLeaseCreated(c); await refreshHermes(); onAnnounce("Issued Remote MCP Bridge token"); })}>Issue Token</button>
                       </div>

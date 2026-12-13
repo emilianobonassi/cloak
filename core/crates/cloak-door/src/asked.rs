@@ -312,6 +312,33 @@ pub(crate) fn push_sse_event(buf: &mut Vec<u8>, event: &str, payload: Value) -> 
     Ok(())
 }
 
+pub(crate) fn flatten_single_text_part(parts: Vec<Value>) -> Value {
+    if parts.len() == 1
+        && parts[0].get("type").and_then(Value::as_str) == Some("text")
+        && let Some(text) = parts[0].get("text").and_then(Value::as_str)
+    {
+        return Value::String(text.to_string());
+    }
+    Value::Array(parts)
+}
+
+pub(crate) fn build_openai_function_tool(obj: &Map<String, Value>, schema_key: &str) -> Option<Value> {
+    let name = obj.get("name")?.as_str().filter(|s| !s.is_empty())?;
+    let mut func = Map::from_iter([
+        ("name".into(), Value::String(name.into())),
+        (
+            "parameters".into(),
+            obj.get(schema_key)
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+        ),
+    ]);
+    if let Some(desc) = obj.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        func.insert("description".into(), Value::String(desc.into()));
+    }
+    Some(json!({"type": "function", "function": Value::Object(func)}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

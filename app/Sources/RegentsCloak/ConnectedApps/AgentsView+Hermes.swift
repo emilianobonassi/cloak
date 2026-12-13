@@ -13,23 +13,13 @@ extension AgentsView {
         let pill = hermesPill(status: status, profile: profile)
 
         Section {
-            LabeledContent {
-                Toggle("Privacy On for Hermes", isOn: Binding(
-                    get: { isProtected },
-                    set: { setHermesPrivacy(enabled: $0) }
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(hermesBusy)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isProtected ? "Privacy On" : "Turn on privacy for Hermes")
-                    Text(hermesSubtitle(status: status, profile: profile, line: line))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            SubtitledLabeledToggle(
+                isProtected ? "Privacy On" : "Turn on privacy for Hermes",
+                toggleLabel: "Privacy On for Hermes",
+                subtitle: hermesSubtitle(status: status, profile: profile, line: line),
+                isOn: Binding(get: { isProtected }, set: { setHermesPrivacy(enabled: $0) }),
+                disabled: hermesBusy
+            )
 
             if isProtected {
                 HStack(spacing: 6) {
@@ -69,44 +59,31 @@ extension AgentsView {
                     .onChange(of: hermesSelectedProfile) { _, _ in syncHermesTogglesFromStatus() }
                 }
 
-                LabeledContent {
-                    Toggle("Keep background tasks on Local AI ($0)", isOn: $hermesLocalAux)
-                        .toggleStyle(.switch).labelsHidden().disabled(hermesBusy)
-                        .onChange(of: hermesLocalAux) { _, _ in
-                            if isProtected { setHermesPrivacy(enabled: true) }
-                        }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep background tasks on Local AI ($0)")
-                        Text("Routes Hermes context compression & session search to your local model via cloak-local-only.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
+                SubtitledLabeledToggle(
+                    "Keep background tasks on Local AI ($0)",
+                    subtitle: "Routes Hermes context compression & session search to your local model via cloak-local-only.",
+                    isOn: $hermesLocalAux,
+                    disabled: hermesBusy
+                )
+                .onChange(of: hermesLocalAux) { _, _ in
+                    if isProtected { setHermesPrivacy(enabled: true) }
                 }
 
-                LabeledContent {
-                    Toggle("Permissioned Desktop Vault (MCP)", isOn: $hermesWireMCP)
-                        .toggleStyle(.switch).labelsHidden().disabled(hermesBusy)
-                        .onChange(of: hermesWireMCP) { _, _ in
-                            if isProtected { setHermesPrivacy(enabled: true) }
-                        }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Permissioned Desktop Vault (MCP)")
-                        Text("Exposes Cloak's localhost Context MCP with per-scope approval prompts. Never exposes wallets or keys.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
+                SubtitledLabeledToggle(
+                    "Permissioned Desktop Vault (MCP)",
+                    subtitle: "Exposes Cloak's localhost Context MCP with per-scope approval prompts. Never exposes wallets or keys.",
+                    isOn: $hermesWireMCP,
+                    disabled: hermesBusy
+                )
+                .onChange(of: hermesWireMCP) { _, _ in
+                    if isProtected { setHermesPrivacy(enabled: true) }
                 }
 
-                LabeledContent {
-                    Toggle("Share Cloak memory with Hermes", isOn: $settings.localSyncHermesMemory)
-                        .toggleStyle(.switch).labelsHidden()
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Share Cloak memory with Hermes")
-                        Text("Syncs USER.md and MEMORY.md on this Mac between Cloak and Hermes.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                SubtitledLabeledToggle(
+                    "Share Cloak memory with Hermes",
+                    subtitle: "Syncs USER.md and MEMORY.md on this Mac between Cloak and Hermes.",
+                    isOn: $settings.localSyncHermesMemory
+                )
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {

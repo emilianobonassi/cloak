@@ -155,12 +155,11 @@ pub fn build_and_sign_eip1559_tx(
     req: &BuildSignedTxRequest,
     signer: &PrivateKeySigner,
 ) -> Result<SignedPrivacyPoolsTx, Failure> {
-    if matches!(req.chain_id, 1 | 8_453) && !req.allow_mainnet_signing {
-        return Err(Failure::rejected(
-            "Privacy Pools signs on Base and Ethereum only after a sync has checked the pool's verifier contracts and its list of approved deposits. Sync, then try again.",
-            "pp tx mainnet_locked",
-        ));
-    }
+    Failure::reject_if(
+        matches!(req.chain_id, 1 | 8_453) && !req.allow_mainnet_signing,
+        "Privacy Pools signs on Base and Ethereum only after a sync has checked the pool's verifier contracts and its list of approved deposits. Sync, then try again.",
+        "pp tx mainnet_locked",
+    )?;
     let manifest = manifest_for_chain(req.chain_id, "pp tx chain_id")?;
     let to_addr: Address = req
         .to
@@ -229,36 +228,31 @@ pub fn build_and_sign_eip1559_tx(
     let calldata_bytes = hex::decode(calldata_trimmed.trim_start_matches("0x"))
         .map_err(|_| Failure::invalid_request("Invalid hex calldata.", "pp tx calldata_hex"))?;
     let selector = format!("0x{}", hex::encode(&calldata_bytes[..4]));
-    if !allowed_selectors.iter().any(|a| a.eq_ignore_ascii_case(&selector)) {
-        return Err(Failure::rejected(
-            "Calldata 4-byte function selector is not allowlisted for this target contract.",
-            "pp tx selector_not_allowlisted",
-        ));
-    }
+    Failure::reject_if(
+        !allowed_selectors.iter().any(|a| a.eq_ignore_ascii_case(&selector)),
+        "Calldata 4-byte function selector is not allowlisted for this target contract.",
+        "pp tx selector_not_allowlisted",
+    )?;
     if !allowed_approve_spenders.is_empty() {
-        if calldata_bytes.len() != 68 || calldata_bytes[4..16].iter().any(|&b| b != 0) {
-            return Err(Failure::rejected(
-                "Malformed ERC-20 approve calldata.",
-                "pp tx approve_calldata",
-            ));
-        }
+        Failure::reject_if(
+            calldata_bytes.len() != 68 || calldata_bytes[4..16].iter().any(|&b| b != 0),
+            "Malformed ERC-20 approve calldata.",
+            "pp tx approve_calldata",
+        )?;
         let spender_hex = format!("0x{}", hex::encode(&calldata_bytes[16..36]));
-        if !allowed_approve_spenders.iter().any(|s| s.eq_ignore_ascii_case(&spender_hex)) {
-            return Err(Failure::rejected(
-                "ERC-20 approve spender is not an allowlisted Privacy Pools Entrypoint or PPRouter.",
-                "pp tx spender_not_allowlisted",
-            ));
-        }
+        Failure::reject_if(
+            !allowed_approve_spenders.iter().any(|s| s.eq_ignore_ascii_case(&spender_hex)),
+            "ERC-20 approve spender is not an allowlisted Privacy Pools Entrypoint or PPRouter.",
+            "pp tx spender_not_allowlisted",
+        )?;
     }
-    if req.gas_limit == 0
-        || req.max_fee_per_gas_wei == 0
-        || req.max_fee_per_gas_wei < req.max_priority_fee_per_gas_wei
-    {
-        return Err(Failure::rejected(
-            "Invalid EIP-1559 gas limit or fee cap ordering.",
-            "pp tx gas_params",
-        ));
-    }
+    Failure::reject_if(
+        req.gas_limit == 0
+            || req.max_fee_per_gas_wei == 0
+            || req.max_fee_per_gas_wei < req.max_priority_fee_per_gas_wei,
+        "Invalid EIP-1559 gas limit or fee cap ordering.",
+        "pp tx gas_params",
+    )?;
     let value = U256::from_str_radix(req.value_wei.trim(), 10)
         .map_err(|_| Failure::invalid_request("Invalid decimal wei value.", "pp tx value_wei"))?;
 

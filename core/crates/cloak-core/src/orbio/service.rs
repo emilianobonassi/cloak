@@ -54,8 +54,6 @@ pub struct OrbioService {
     oauth: OrbioOAuthManager,
     broker: OrbioNetworkBroker,
     api_v1_base: String,
-    node_bin_override: Option<PathBuf>,
-    worker_script_override: Option<PathBuf>,
     journal: Mutex<OperationJournal>,
     receipts: ReceiptHistory<OrbioVerificationReceipt>,
     cancelled_ops: Arc<Mutex<BTreeSet<Uuid>>>,
@@ -84,8 +82,6 @@ impl OrbioService {
             broker,
             api_v1_base: ORBIO_API_V1_BASE.to_string(),
             data_dir,
-            node_bin_override: None,
-            worker_script_override: None,
             journal: Mutex::new(journal),
             receipts,
             cancelled_ops: Arc::new(Mutex::new(BTreeSet::new())),
@@ -103,11 +99,7 @@ impl OrbioService {
     pub fn broker(&self) -> &OrbioNetworkBroker { &self.broker }
 
     fn resolved_worker_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
-        let (found_node, found_script) = locate_incognito_worker(&self.data_dir);
-        (
-            self.node_bin_override.clone().or(found_node),
-            self.worker_script_override.clone().or(found_script),
-        )
+        locate_incognito_worker(&self.data_dir)
     }
 
     pub fn suite_status(&self, profile: SecurityProfile) -> OrbioSuiteStatus {

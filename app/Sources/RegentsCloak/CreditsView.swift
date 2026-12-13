@@ -50,6 +50,12 @@ struct CreditsView: View {
         .init(name: "Swift Argument Parser", summary: "Command-line interface parsing for the bundled cloak CLI.", license: "Apache-2.0", links: [.init("GitHub", "https://github.com/apple/swift-argument-parser")]),
     ]
 
+    private static let footerLinks: [(title: String, url: URL)] = [
+        ("regents.sh/cloak", URL(string: "https://regents.sh/cloak")!),
+        ("@regents_sh", URL(string: "https://x.com/regents_sh")!),
+        ("Feedback", URL(string: "https://regents.sh/patchbay/cloak")!),
+    ]
+
     private func cardColumns(for count: Int) -> [GridItem] {
         count <= 1 ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 190), spacing: 10)]
     }
@@ -69,25 +75,23 @@ struct CreditsView: View {
                 section("Privacy, Sandbox & Infrastructure", entries: Self.infrastructure)
             }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
             Divider()
+            let links = ForEach(Self.footerLinks, id: \.title) { item in
+                Link(item.title, destination: item.url).font(.callout).fixedSize()
+            }
+            let doneButton = Button("Done", action: closeSheet).keyboardShortcut(.cancelAction).buttonStyle(.cloakProminent).fixedSize()
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     if hasNotices { Button("Full License Notices…") { showingNotices = true }.fixedSize() }
-                    Link("regents.sh/cloak", destination: URL(string: "https://regents.sh/cloak")!).font(.callout).fixedSize()
-                    Link("@regents_sh", destination: URL(string: "https://x.com/regents_sh")!).font(.callout).fixedSize()
-                    Link("Feedback", destination: URL(string: "https://regents.sh/patchbay/cloak")!).font(.callout).fixedSize()
+                    links
                     Spacer(minLength: 4)
-                    Button("Done", action: closeSheet).keyboardShortcut(.cancelAction).buttonStyle(.cloakProminent).fixedSize()
+                    doneButton
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    TMFlowLayout(spacing: 12, lineSpacing: 6) {
-                        Link("regents.sh/cloak", destination: URL(string: "https://regents.sh/cloak")!).font(.callout)
-                        Link("@regents_sh", destination: URL(string: "https://x.com/regents_sh")!).font(.callout)
-                        Link("Feedback", destination: URL(string: "https://regents.sh/patchbay/cloak")!).font(.callout)
-                    }
+                    TMFlowLayout(spacing: 12, lineSpacing: 6) { links }
                     HStack(spacing: 10) {
                         if hasNotices { Button("Full License Notices…") { showingNotices = true }.fixedSize() }
                         Spacer(minLength: 4)
-                        Button("Done", action: closeSheet).keyboardShortcut(.cancelAction).buttonStyle(.cloakProminent).fixedSize()
+                        doneButton
                     }
                 }
             }.padding(.horizontal, 20).padding(.vertical, 12)
@@ -111,22 +115,13 @@ struct CreditsView: View {
         Section(title) {
             ForEach(entries) { e in
                 VStack(alignment: .leading, spacing: 5) {
-                    ViewThatFits(in: .horizontal) {
+                    AdaptiveSplitRow(alignment: .firstTextBaseline, spacing: 10, verticalSpacing: 4, minSpacer: 10, trailingWrap: .flow) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(e.name).fontWeight(.medium).lineLimit(1).fixedSize(horizontal: true, vertical: false).help(e.name)
                             if let lic = e.license { licenseBadge(lic) }
-                            Spacer(minLength: 10)
-                            HStack(spacing: 10) { ForEach(e.links) { Link($0.title, destination: $0.url).font(.callout).lineLimit(1) } }.fixedSize()
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(e.name).fontWeight(.medium).fixedSize(horizontal: false, vertical: true).help(e.name)
-                                if let lic = e.license { licenseBadge(lic) }
-                            }
-                            TMFlowLayout(spacing: 10, lineSpacing: 4) {
-                                ForEach(e.links) { Link($0.title, destination: $0.url).font(.callout).lineLimit(1) }
-                            }
-                        }
+                    } trailing: {
+                        ForEach(e.links) { Link($0.title, destination: $0.url).font(.callout).lineLimit(1).fixedSize() }
                     }
                     Text(e.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.vertical, 2)

@@ -9,6 +9,7 @@ import { useDismissOnOutsideOrEscape } from "../lib/hooks";
 import type { CloudProviderTab } from "../lib/navigation";
 import { CLOUD_PROVIDERS, evaluateCloudProviderState, type OgOpgLite, type OgStatusLite } from "../lib/cloudPickerState";
 import { CloudProviderLogo } from "./ProviderLogos";
+import { Switch } from "./Controls";
 
 const SHOW_CREDITS_KEY = "sh.regents.cloak.pickerShowCredits";
 const readShowCredits = () => {
@@ -32,9 +33,6 @@ const MENU_CLS =
 const ROW_BTN_CLS =
   "flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer " +
   "disabled:opacity-45 disabled:cursor-not-allowed";
-const SWITCH_CLS =
-  "relative inline-flex h-[18px] w-[32px] shrink-0 items-center rounded-full " +
-  "transition-colors cursor-pointer";
 const ReadyDot = ({ ready, title, label }: { ready: boolean; title?: string; label?: string }) => (
   <span title={title} aria-hidden={label ? undefined : true} aria-label={label}
     className={`h-[7px] w-[7px] shrink-0 rounded-full ${ready ? "bg-ok" : "bg-warn"}`} />
@@ -93,8 +91,7 @@ export function CloudProviderPicker({
   useEffect(() => { if (open) void refreshCloudMeta(showCredits); }, [open, showCredits, refreshCloudMeta]);
   useDismissOnOutsideOrEscape(open, containerRef, () => setOpen(false));
 
-  const toggleShowCredits = () => {
-    const next = !showCredits;
+  const toggleShowCredits = (next: boolean) => {
     try { window.localStorage.setItem(SHOW_CREDITS_KEY, String(next)); } catch { /* ignore */ }
     setShowCredits(next);
   };
@@ -167,13 +164,10 @@ export function CloudProviderPicker({
               <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
                 Models &amp; Providers
               </span>
-              <label className="inline-flex items-center gap-2 text-[11.5px] font-medium text-sec cursor-pointer select-none">
+              <div className="inline-flex items-center gap-2 text-[11.5px] font-medium text-sec select-none">
                 <span>Show Credits</span>
-                <button type="button" role="switch" aria-checked={showCredits} onClick={toggleShowCredits}
-                  className={`${SWITCH_CLS} ${showCredits ? "bg-cta" : "bg-hover border border-strong"}`}>
-                  <span className={`inline-block h-[14px] w-[14px] rounded-full bg-card shadow-xs transition-transform ${showCredits ? "translate-x-[15px]" : "translate-x-[1px]"}`} />
-                </button>
-              </label>
+                <Switch label="Show Credits" checked={showCredits} onChange={toggleShowCredits} />
+              </div>
             </div>
           )}
 

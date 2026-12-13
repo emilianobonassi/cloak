@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, type FormEvent, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -65,8 +65,8 @@ export function TrayPanelWindow() {
   const [pinned, setPinned] = useState<PinnedAppDto[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]), [phase3, setPhase3] = useState<Phase3RuntimeStatusDto | null>(null);
   const [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null), [models, setModels] = useState<GgufModelStatusDto[]>([]), [downloads, setDownloads] = useState<Record<string, ModelDownloadProgressEvent>>({});
   const [version, setVersion] = useState("0.11.0"), [draft, setDraft] = useState(""), [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null);
-  const [pinnedLimit, setPinnedLimit] = useState(50), [submittingDraft, setSubmittingDraft] = useState(false), [showEndpoints, setShowEndpoints] = useState(false);
-  const refreshSeq = useSeqGuard(), submittingDraftRef = useRef(false), { copiedKey, copy: copyText } = useCopyText();
+  const [pinnedLimit, setPinnedLimit] = useState(50), [showEndpoints, setShowEndpoints] = useState(false);
+  const refreshSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
 
   const fail = (e: unknown) => setProblem(errText(e)), run = <T,>(p: Promise<T>, onOk?: (v: T) => void) => { setProblem(null); p.then(onOk, fail); };
   const refresh = useEffectEvent(() => {
@@ -108,13 +108,10 @@ export function TrayPanelWindow() {
     catch (err) { const r = await cloakIpc.getPhase3RuntimeStatus(); setPhase3(r); if (!(part === "tor" ? r.torStop : r.vmStop)) fail(err); }
   });
   const copyFlash = (key: string, text: string) => { void copyText(text, undefined, key); };
-  const submitDraft = async (e: FormEvent) => {
-    e.preventDefault(); const text = draft.trim();
-    if (!text || submittingDraftRef.current) return;
-    submittingDraftRef.current = true; setSubmittingDraft(true); setProblem(null);
-    try { await cloakIpc.openChatWithDraft(text); setDraft(""); await dismiss(); }
-    catch (err) { fail(err); } finally { submittingDraftRef.current = false; setSubmittingDraft(false); }
-  };
+  const submitAct = useAsyncAction(async (text: string) => {
+    setProblem(null); await cloakIpc.openChatWithDraft(text); setDraft(""); await dismiss();
+  }, setProblem);
+  const submitDraft = (e: FormEvent) => { e.preventDefault(); const text = draft.trim(); if (text && !submitAct.inFlight()) void submitAct.run(text); };
 
   const port = state?.doorPort ?? 8742, baseUrl = `http://127.0.0.1:${port}`, openaiUrl = `${baseUrl}/v1`, mcpUrl = `${baseUrl}/v1/context/mcp`;
   const torRunning = phase3?.torState === "running", torBooting = phase3?.torState === "bootstrapping" || phase3?.torState === "starting";
@@ -206,7 +203,7 @@ export function TrayPanelWindow() {
           <form onSubmit={submitDraft} className={`${CARD} flex min-h-9 min-w-0 flex-1 items-center gap-2 px-2.5 py-1 focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-[var(--focus-ring)]`}>
             <Lock aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-sec" /><label htmlFor="traypanel-ask" className="sr-only">Ask Cloak</label>
             <input id="traypanel-ask" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Ask Cloak…" autoComplete="off" className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-muted" />
-            {draft.trim() ? <button type="submit" disabled={submittingDraft} aria-label="Open Draft in Chat" className="cloak-icon-btn inline-flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-full text-ink cursor-pointer disabled:opacity-45"><CircleArrowUp aria-hidden="true" className="h-[17px] w-[17px]" /></button> : <span aria-hidden="true" className="w-[18px] shrink-0 text-center text-[11.5px] text-muted">↵</span>}
+            {draft.trim() ? <button type="submit" disabled={submitAct.busy} aria-label="Open Draft in Chat" className="cloak-icon-btn inline-flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-full text-ink cursor-pointer disabled:opacity-45"><CircleArrowUp aria-hidden="true" className="h-[17px] w-[17px]" /></button> : <span aria-hidden="true" className="w-[18px] shrink-0 text-center text-[11.5px] text-muted">↵</span>}
           </form>
           <button type="button" onClick={() => run(dismiss().then(() => cloakIpc.toggleCommandWheel()))} aria-label="Command Wheel" title="Open Cloak Command Wheel (Alt+Shift+Space)" className={`${CARD} inline-flex h-9 w-9 shrink-0 items-center justify-center text-sec cursor-pointer hover:bg-hover hover:text-ink`}><Compass aria-hidden="true" className="h-4 w-4" /></button>
         </div>

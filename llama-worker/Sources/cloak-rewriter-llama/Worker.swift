@@ -42,26 +42,35 @@ final class Worker: Sendable {
         if !Frames.answer(status: status, body: reply) { log.info("supervisor channel closed while writing answer") }
     }
 
+    private func finishReply(_ r: Engine.Rewrite, label: String, failMessage: String, includeReasoning: Bool) -> (UInt16, Data) {
+        let finishReason: String
+        switch r.finish {
+        case .stop: finishReason = "stop"
+        case .length: finishReason = "length"
+        case .tooLong:
+            guard includeReasoning else { preconditionFailure("only a Local Llama answer has a cap") }
+            log.info("answer too long: \(r.promptTokens) prompt tokens"); return (413, Reply.error("conversation too long"))
+        case .thinkingExhausted:
+            guard includeReasoning else { preconditionFailure("only a Local Llama answer has a cap") }
+            log.info("answer exhausted thinking budget after \(r.generatedTokens) tokens"); return (422, Reply.error("thinking limit reached"))
+        case .cancelled: log.info("\(label, privacy: .public) cancelled"); return (499, Reply.error("cancelled"))
+        case .failed(let step, let code):
+            log.error("\(label, privacy: .public) failed at its \(step, privacy: .public) step, llama.cpp code \(code)")
+            return (500, Reply.error(failMessage))
+        }
+        log.info("\(label, privacy: .public) \(finishReason, privacy: .public): \(r.promptTokens) prompt tokens in \(r.promptSeconds, format: .fixed(precision: 2)) s, \(r.generatedTokens) generated in \(r.generateSeconds, format: .fixed(precision: 2)) s; context \(r.contextTokens) tokens, Metal allocated \(r.metalAllocatedBytes) bytes")
+        return (200, Reply.completion(model: pin.name, text: r.text, reasoning: includeReasoning ? r.reasoning : nil,
+                                      promptTokens: r.promptTokens, completionTokens: r.generatedTokens, finishReason: finishReason))
+    }
+
     private func respond(to body: Data) async -> (UInt16, Data) {
         guard let request = try? JSONDecoder().decode(ChatRequest.self, from: body), request.model == pin.name,
               let (ask, grammar) = engine.grammar(for: request) else {
             log.info("rejected a request that is neither the daemon's rewrite request nor Cloak's details request, or went to a model that never rewords")
             return (400, Reply.error("invalid request"))
         }
-        let name = ask == .rewrite ? "rewrite" : "details"
         let r = await engine.rewrite(request, grammar: grammar)
-        let finishReason: String
-        switch r.finish {
-        case .stop: finishReason = "stop"
-        case .length: finishReason = "length"
-        case .tooLong, .thinkingExhausted: preconditionFailure("only a Local Llama answer has a cap")
-        case .cancelled: log.info("\(name, privacy: .public) cancelled"); return (499, Reply.error("cancelled"))
-        case .failed(let step, let code):
-            log.error("\(name, privacy: .public) failed at its \(step, privacy: .public) step, llama.cpp code \(code)")
-            return (500, Reply.error("rewrite failed"))
-        }
-        log.info("\(name, privacy: .public) \(finishReason, privacy: .public): \(r.promptTokens) prompt tokens in \(r.promptSeconds, format: .fixed(precision: 2)) s, \(r.generatedTokens) generated in \(r.generateSeconds, format: .fixed(precision: 2)) s; context \(r.contextTokens) tokens, Metal allocated \(r.metalAllocatedBytes) bytes")
-        return (200, Reply.completion(model: pin.name, text: r.text, promptTokens: r.promptTokens, completionTokens: r.generatedTokens, finishReason: finishReason))
+        return finishReply(r, label: ask == .rewrite ? "rewrite" : "details", failMessage: "rewrite failed", includeReasoning: false)
     }
 
     private func respond(toConversation body: Data) async -> (UInt16, Data) {
@@ -91,18 +100,6 @@ final class Worker: Sendable {
                                     maxContext: answers.contextTokens) { [engine] partial in
             if !Frames.partial(Data(partial.utf8)) { engine.cancel() }
         }
-        let finishReason: String
-        switch a.finish {
-        case .stop: finishReason = "stop"
-        case .length: finishReason = "length"
-        case .tooLong: log.info("answer too long: \(a.promptTokens) prompt tokens"); return (413, Reply.error("conversation too long"))
-        case .thinkingExhausted: log.info("answer exhausted thinking budget after \(a.generatedTokens) tokens"); return (422, Reply.error("thinking limit reached"))
-        case .cancelled: log.info("answer cancelled"); return (499, Reply.error("cancelled"))
-        case .failed(let step, let code):
-            log.error("answer failed at its \(step, privacy: .public) step, llama.cpp code \(code)")
-            return (500, Reply.error("answer failed"))
-        }
-        log.info("answer \(finishReason, privacy: .public): \(a.promptTokens) prompt tokens in \(a.promptSeconds, format: .fixed(precision: 2)) s, \(a.generatedTokens) generated in \(a.generateSeconds, format: .fixed(precision: 2)) s; context \(a.contextTokens) tokens, Metal allocated \(a.metalAllocatedBytes) bytes")
-        return (200, Reply.completion(model: pin.name, text: a.text, reasoning: a.reasoning, promptTokens: a.promptTokens, completionTokens: a.generatedTokens, finishReason: finishReason))
+        return finishReply(a, label: "answer", failMessage: "answer failed", includeReasoning: true)
     }
 }

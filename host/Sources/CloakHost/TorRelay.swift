@@ -22,10 +22,10 @@ final class TorRelay: Sendable {
         guard Relay.write(socks, greeting) else { return }
         let answered = DispatchSemaphore(value: 0)
         Thread {
-            if Self.answer(from: socks, to: guest) { Self.copy(from: socks, to: guest) }
+            if Self.answer(from: socks, to: guest) { Relay.copy(from: socks, to: guest) }
             Self.end(guest, socks); answered.signal()
         }.start()
-        Self.copy(from: guest, to: socks); Self.end(guest, socks); answered.wait()
+        Relay.copy(from: guest, to: socks); Self.end(guest, socks); answered.wait()
     }
 
     private static func greeting(_ socket: Int32) -> Data? {
@@ -41,15 +41,6 @@ final class TorRelay: Sendable {
         guard head[3] == 4 else { return Relay.write(guest, head) }
         guard let address = Relay.read(tor, 18) else { return false }
         return Relay.write(guest, address.allSatisfy { $0 == 0 } ? head.prefix(3) + [1] + Data(count: 6) : head + address)
-    }
-
-    private static func copy(from src: Int32, to dst: Int32) {
-        var buf = Data(count: 1 << 16)
-        while true {
-            let n = buf.withUnsafeMutableBytes { Darwin.read(src, $0.baseAddress!, $0.count) }
-            if n < 0, errno == EINTR { continue }
-            guard n > 0, Relay.write(dst, buf.prefix(n)) else { return }
-        }
     }
 
     private static func end(_ a: Int32, _ b: Int32) { shutdown(a, SHUT_RDWR); shutdown(b, SHUT_RDWR) }

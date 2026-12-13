@@ -32,6 +32,7 @@ pub use lean_sphincs;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha3::{Digest, Keccak256};
 
 /// Decomposed five-layer cryptographic security posture.
 ///
@@ -56,6 +57,15 @@ pub struct CryptoPosture {
 /// Formats bytes as a lowercase `0x`-prefixed hex string.
 pub fn hex0x(bytes: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(bytes))
+}
+
+/// Computes `Keccak256` over a sequence of byte slices.
+pub(crate) fn keccak_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize().into()
 }
 
 impl CryptoPosture {

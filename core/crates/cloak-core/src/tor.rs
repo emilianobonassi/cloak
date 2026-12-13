@@ -72,35 +72,13 @@ pub fn parse_tor_bootstrap_line(line: &str) -> Option<TorBootstrapProgress> {
 
 pub fn locate_tor_binary() -> Option<PathBuf> {
     let bin = if cfg!(windows) { "tor.exe" } else { "tor" };
-    #[cfg(target_os = "linux")]
-    let install_rels: &[&str] = &[
-        "", "tor", "binaries",
-        "../lib/Regents Cloak/binaries", "../lib/Regents Cloak/tor", "../lib/Regents Cloak",
-        "../lib/regents-cloak/binaries", "../lib/regents-cloak/tor", "../lib/regents-cloak",
-    ];
-    #[cfg(not(target_os = "linux"))]
-    let install_rels: &[&str] = &["", "tor", "binaries"];
-    let env_override = crate::sidecar_integrity::env_override_binary("CLOAK_TOR_BIN");
-    let exe = std::env::current_exe().ok();
-    #[cfg(debug_assertions)]
-    let cwd = std::env::current_dir().ok();
-    #[cfg(not(debug_assertions))]
-    let cwd: Option<PathBuf> = None;
-    #[cfg(debug_assertions)]
-    let path_var = std::env::var_os("PATH");
-    #[cfg(not(debug_assertions))]
-    let path_var: Option<std::ffi::OsString> = None;
-
-    crate::sidecar_integrity::resolve_sidecar_path(
-        exe.as_deref(),
-        env_override.as_deref(),
-        cwd.as_deref(),
-        path_var.as_deref(),
+    crate::sidecar_integrity::locate_installed_sidecar(
+        "CLOAK_TOR_BIN",
         &[bin],
-        install_rels,
+        &["", "tor", "binaries"],
+        &["binaries", "tor", ""],
         &["host/.build/tor", "windows/src-tauri/target/cloud-binaries", "windows/src-tauri/binaries"],
         true,
-        !cfg!(debug_assertions),
     )
 }
 

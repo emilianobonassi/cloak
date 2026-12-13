@@ -262,7 +262,7 @@ public final class Relay: Sendable {
     }
 
     @discardableResult
-    static func write(_ socket: Int32, _ data: Data) -> Bool {
+    public static func write(_ socket: Int32, _ data: Data) -> Bool {
         var done = 0
         while done < data.count {
             let n = data.withUnsafeBytes { Darwin.write(socket, $0.baseAddress! + done, data.count - done) }
@@ -271,6 +271,15 @@ public final class Relay: Sendable {
             done += n
         }
         return true
+    }
+
+    public static func copy(from src: Int32, to dst: Int32) {
+        var buf = Data(count: 1 << 16)
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(src, $0.baseAddress!, $0.count) }
+            if n < 0, errno == EINTR { continue }
+            guard n > 0, write(dst, buf.prefix(n)) else { return }
+        }
     }
 
     private static func same(_ a: Data, _ b: Data) -> Bool { a.count == b.count && zip(a, b).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0 }

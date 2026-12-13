@@ -771,26 +771,89 @@ pub(super) fn authorize_orbio_spend(
     }
 }
 
+pub(super) fn finalize_orbio_failure(
+    journal: Option<(&std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
+    spend_sink: &dyn OrbioSpendSink,
+    reservation_id: Option<Uuid>,
+    ambiguous: bool,
+    ambiguous_source: Option<crate::spend_guard::SpendCostSource>,
+) {
+    let (state, cost) = if ambiguous {
+        (crate::task_grant::OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
+    } else {
+        (crate::task_grant::OperationState::Cancelled, None)
+    };
+    if let Some((j, op_id)) = journal {
+        transition_orbio_journal(j, op_id, state, cost);
+    }
+    if let Some(rid) = reservation_id {
+        if ambiguous {
+            spend_sink.mark_ambiguous(rid, ambiguous_source);
+        } else {
+            spend_sink.release(rid, true);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn post_orbio_tool_json(
+pub(super) async fn execute_orbio_tool_post(
     profile: crate::security_profile::SecurityProfile,
+    oauth: &oauth::OrbioOAuthManager,
     broker: &broker::OrbioNetworkBroker,
     api_v1_base: Option<&str>,
     path: &str,
     payload: &[u8],
     idempotency_key: &str,
-    token: &str,
     via_tor: bool,
-) -> Result<(u16, Value), OrbioError> {
+    now: DateTime<Utc>,
+    journal: Option<(&std::sync::Mutex<crate::task_grant::OperationJournal>, Uuid)>,
+    spend_sink: &dyn OrbioSpendSink,
+    reservation_id: Option<Uuid>,
+    fallback_est: Option<u64>,
+    err_code: &str,
+    err_msg: &str,
+    pending_infra_tool: Option<&str>,
+) -> Result<(Value, CostStatus), OrbioError> {
+    let mut drop_guard = ReservationDropGuard::new(journal, spend_sink, reservation_id);
+    let token = oauth.access_token(profile, via_tor, now).await?;
+    if let Some((j, op_id)) = journal {
+        transition_orbio_journal(j, op_id, crate::task_grant::OperationState::Accepted, Some(CostStatus::CostPending));
+    }
+    drop_guard.mark_dispatched();
     let mut headers = std::collections::BTreeMap::new();
     headers.insert("content-type".into(), "application/json".into());
     headers.insert("idempotency-key".into(), idempotency_key.to_string());
-    let (status, bytes) = broker_exchange_raw(
-        profile, broker, api_v1_base, "POST", path, headers, Some(payload), Some(token), via_tor,
-    ).await?;
+    let (status, bytes) = match broker_exchange_raw(
+        profile, broker, api_v1_base, "POST", path, headers, Some(payload), Some(token.as_str()), via_tor,
+    ).await {
+        Ok(r) => r,
+        Err(e) => {
+            drop_guard.disarm();
+            finalize_orbio_failure(journal, spend_sink, reservation_id, true, None);
+            if let (Some((_, op_id)), Some(tool_name)) = (journal, pending_infra_tool) {
+                return Err(OrbioError::ChargeStatusPending {
+                    notice: AMBIGUOUS_CHARGE_NOTICE.into(),
+                    detail: format!("Orbio infra '{tool_name}' response lost ({e}). Reconcile via `operation.get` before retrying."),
+                    operation_id: op_id,
+                });
+            }
+            return Err(e);
+        }
+    };
+    drop_guard.disarm();
     let parsed: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
-    Ok((status, parsed))
+    if !(200..300).contains(&status) {
+        finalize_orbio_failure(journal, spend_sink, reservation_id, status >= 500, None);
+        return Err(extract_upstream_error(status, &parsed, err_code, err_msg));
+    }
+    let cost_status = reservation_id
+        .map(|rid| settle_tool_cost(spend_sink, rid, &parsed, fallback_est, None))
+        .unwrap_or(CostStatus::Settled);
+    if let Some((j, op_id)) = journal {
+        transition_orbio_journal(j, op_id, crate::task_grant::OperationState::Completed, Some(cost_status));
+    }
+    Ok((parsed, cost_status))
 }
 
 pub(super) struct TempLedgerSink<'a> {
@@ -847,20 +910,12 @@ impl Drop for ReservationDropGuard<'_> {
     fn drop(&mut self) {
         if !self.armed { return; }
         let dispatched = self.dispatched.load(std::sync::atomic::Ordering::SeqCst);
-        let (state, cost) = if dispatched {
-            (crate::task_grant::OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
-        } else {
-            (crate::task_grant::OperationState::Cancelled, None)
-        };
-        if let Some((journal, op_id)) = self.journal && let Ok(mut j) = journal.lock() {
-            let _ = j.transition(op_id, state, cost, Utc::now());
-        }
-        if let Some(rid) = self.reservation_id {
-            if dispatched {
-                self.spend_sink.mark_ambiguous(rid, Some(crate::spend_guard::SpendCostSource::Unknown));
-            } else {
-                self.spend_sink.release(rid, true);
-            }
-        }
+        finalize_orbio_failure(
+            self.journal,
+            self.spend_sink,
+            self.reservation_id,
+            dispatched,
+            Some(crate::spend_guard::SpendCostSource::Unknown),
+        );
     }
 }

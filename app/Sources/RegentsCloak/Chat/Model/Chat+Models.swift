@@ -119,6 +119,36 @@ extension Chat {
         }
     }
 
+    private func resolvedTokenModel(
+        for provider: PayProvider,
+        conversation: Conversation?,
+        preferSettingsFallback: Bool
+    ) -> (id: String?, name: String?) {
+        switch provider {
+        case .venice:
+            if let pinnedID = conversation?.venice?.model {
+                let name = veniceMode.models?.first { $0.id == pinnedID }?.name
+                    ?? (preferSettingsFallback && settings.veniceModel?.id == pinnedID ? settings.veniceModel?.name : nil)
+                return (pinnedID, name)
+            }
+            return (veniceMode.effectiveChoice?.id, veniceMode.effectiveChoice?.name)
+        case .surplus:
+            if let pinnedID = conversation?.surplus?.model {
+                let name = surplusMode.models?.first { $0.id == pinnedID }?.name
+                    ?? (preferSettingsFallback && settings.surplusModel?.id == pinnedID ? settings.surplusModel?.name : nil)
+                return (pinnedID, name)
+            }
+            return (surplusMode.effectiveChoice?.id, surplusMode.effectiveChoice?.name)
+        case .boundless:
+            return (wallet.model, nil)
+        case .phala:
+            return (phalaMode.selectedModelID, phalaMode.selectedModel.name)
+        default:
+            let mid = settings.compatModel(for: provider)
+            return (mid, compatModels[provider]?.first { $0.id == mid }?.name)
+        }
+    }
+
     func activeModelName(for mode: Kind, conversation: Conversation? = nil) -> String {
         let isAgentThread = conversation.map(isAgent) ?? agentOn
         switch mode {
@@ -130,29 +160,8 @@ extension Chat {
             return NearModel.displayName(for: resolvedNearModelID(for: conversation), in: nearMode.models)
         case .token:
             let provider = isAgentThread ? (usesVeniceForAgent(in: conversation) ? PayProvider.venice : .boundless) : activePayProvider(for: conversation)
-            switch provider {
-            case .venice:
-                if let pinnedID = conversation?.venice?.model {
-                    return veniceMode.models?.first { $0.id == pinnedID }?.name
-                        ?? (settings.veniceModel?.id == pinnedID ? settings.veniceModel?.name : nil)
-                        ?? Self.shortModelName(pinnedID)
-                }
-                return veniceMode.effectiveChoice?.name ?? "Auto"
-            case .surplus:
-                if let pinnedID = conversation?.surplus?.model {
-                    return surplusMode.models?.first { $0.id == pinnedID }?.name
-                        ?? (settings.surplusModel?.id == pinnedID ? settings.surplusModel?.name : nil)
-                        ?? Self.shortModelName(pinnedID)
-                }
-                return surplusMode.effectiveChoice?.name ?? "Auto"
-            case .boundless:
-                return Self.shortModelName(wallet.model)
-            case .phala:
-                return phalaMode.selectedModel.name
-            default:
-                let mid = settings.compatModel(for: provider)
-                return compatModels[provider]?.first { $0.id == mid }?.name ?? Self.shortModelName(mid)
-            }
+            let resolved = resolvedTokenModel(for: provider, conversation: conversation, preferSettingsFallback: true)
+            return resolved.name ?? resolved.id.map(Self.shortModelName) ?? "Auto"
         case .v:
             if let live = payer.model { return Self.shortModelName(live) }
             if let chosen = settings.vModel, !chosen.isEmpty { return Self.shortModelName(chosen) }
@@ -170,26 +179,11 @@ extension Chat {
             return resolvedNearModelID(for: conversation)
         case .token:
             let provider = activePayProvider(for: conversation)
-            switch provider {
-            case .venice:
-                if let pinnedID = conversation?.venice?.model {
-                    return veniceMode.models?.first { $0.id == pinnedID }.map { "\($0.name) (\($0.id))" } ?? pinnedID
-                }
-                return veniceMode.effectiveChoice.map { "\($0.name) (\($0.id))" }
-                    ?? "Auto (first available private model once Tor starts)"
-            case .surplus:
-                if let pinnedID = conversation?.surplus?.model {
-                    return surplusMode.models?.first { $0.id == pinnedID }.map { "\($0.name) (\($0.id))" } ?? pinnedID
-                }
-                return surplusMode.effectiveChoice.map { "\($0.name) (\($0.id))" } ?? Surplus.defaultModelID
-            case .boundless:
-                return wallet.model
-            case .phala:
-                return "\(phalaMode.selectedModel.name) (\(phalaMode.selectedModelID))"
-            default:
-                let mid = settings.compatModel(for: provider)
-                return compatModels[provider]?.first { $0.id == mid }.map { "\($0.name) (\($0.id))" } ?? mid
+            let resolved = resolvedTokenModel(for: provider, conversation: conversation, preferSettingsFallback: false)
+            if let id = resolved.id {
+                return resolved.name.map { "\($0) (\(id))" } ?? id
             }
+            return provider == .surplus ? Surplus.defaultModelID : "Auto (first available private model once Tor starts)"
         case .v:
             if let live = payer.model { return live }
             if let chosen = settings.vModel, !chosen.isEmpty { return chosen }

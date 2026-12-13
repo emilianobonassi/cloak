@@ -71,15 +71,15 @@ enum Commands {
     /// Bridge stdio MCP (JSON-RPC 2.0) to Cloak Incognito's Streamable HTTP /v1/context/mcp endpoint for any local or remote agent.
     McpBridge(McpBridgeArgs),
     /// Detect, wire, or unwire local coding agents (Claude Code, Codex, OpenCode, Goose, etc.).
-    Agents { #[command(subcommand)] action: AgentsAction },
+    Agents { #[arg(long, global = true)] json: bool, #[command(subcommand)] action: AgentsAction },
     /// Index and search local folders with SQLite FTS5 + Obsidian metadata (100% on-device).
-    Rag { #[command(subcommand)] action: RagAction },
+    Rag { #[arg(long, global = true)] db: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: RagAction },
     /// Export or inspect portable password-encrypted `.cloakvault` wallet backups.
-    Vault { #[command(subcommand)] action: VaultAction },
+    Vault { #[arg(long, global = true)] passphrase_env: Option<String>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: VaultAction },
     /// Inspect, pull, load, update, and manage local GGUF models and `models.user.toml` overrides.
     Models { #[command(subcommand)] action: ModelsAction },
     /// Pair, inspect, and manage zero-trust Cloak Mesh remote GPU hosts (pinned TLS 1.3 + Ed25519).
-    Mesh { #[command(subcommand)] action: MeshAction },
+    Mesh { #[arg(long, global = true)] registry: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: MeshAction },
     /// Validate or fetch Relay.link cross-rail bridge quotes across Arc, Base, Tempo, and Ethereum.
     Bridge { #[command(subcommand)] action: BridgeAction },
     /// Inspect managed Tor Expert Bundle discovery and cover traffic policy.
@@ -87,31 +87,31 @@ enum Commands {
     /// Run Windows HCS / Hyper-V sealed NIC-less Linux MicroVM preflight diagnostics.
     Hyperv { #[command(subcommand)] action: HypervAction },
     /// Inspect local build posture & formal verification catalog, or verify an exported CloudReceiptBundle.
-    Trust { #[command(subcommand)] action: TrustAction },
+    Trust { #[arg(long, global = true)] json: bool, #[command(subcommand)] action: TrustAction },
     /// Report live privacy, firewall, Tor, worker-sandbox, and formal verification posture.
     Posture { #[arg(long)] config: Option<PathBuf>, #[arg(long)] json: bool },
     /// Verify a downloaded Windows/Linux Cloak installer's SHA-256 against a release feed or digest.
     VerifyRelease(VerifyReleaseArgs),
     /// Manage the Linux `systemd --user` background service (`cloakd.service`) for Cloak Incognito.
-    Service { #[command(subcommand)] action: ServiceAction },
+    Service { #[arg(long, global = true)] json: bool, #[command(subcommand)] action: ServiceAction },
     /// Toggle the Regents Cloak Quick Bar in a running desktop session (ideal for Wayland WM shortcuts).
     Quickbar { #[arg(long)] app_bin: Option<PathBuf>, #[arg(long)] json: bool },
     /// Toggle the Regents Cloak 2-ring Radial Command Wheel in a running desktop session (ideal for Wayland WM shortcuts).
     Wheel { #[arg(long)] app_bin: Option<PathBuf>, #[arg(long)] json: bool },
     /// Manage your local Portable AI Profile (5 categories, Review Queue, JSON/Markdown import & export).
-    Profile { #[arg(long)] data_dir: Option<PathBuf>, #[command(subcommand)] action: ProfileAction },
+    Profile { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: ProfileAction },
     /// Capture, list, and triage owner-only Private Inbox notes and files.
-    Inbox { #[arg(long)] data_dir: Option<PathBuf>, #[command(subcommand)] action: InboxAction },
+    Inbox { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: InboxAction },
     /// Inspect, grant, revoke, and audit execution-boundary Personal Permission Center rules.
-    Permissions { #[arg(long)] data_dir: Option<PathBuf>, #[command(subcommand)] action: PermissionsAction },
+    Permissions { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: PermissionsAction },
     /// Run zero-network local verification demos (such as Secret Firewall Demo 03).
     Demo { #[command(subcommand)] action: DemoAction },
     /// Interact with Cloak's supervised Taskmarket engine (JSON-first for agents & power users).
     Taskmarket { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: TaskmarketAction },
     /// Manage native Cloak SIWA agent identities, Regents pairing, and grant-controlled typed signing.
-    Siwa { #[arg(long)] data_dir: Option<PathBuf>, #[command(subcommand)] action: SiwaAction },
+    Siwa { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long, global = true)] json: bool, #[command(subcommand)] action: SiwaAction },
     /// Check a signed record of a Sealed VM job, or show this computer's record key.
-    Record { #[command(subcommand)] action: RecordAction },
+    Record { #[arg(long, global = true)] json: bool, #[command(subcommand)] action: RecordAction },
 }
 
 #[derive(Debug, Args)]
@@ -174,26 +174,25 @@ struct McpBridgeArgs {
 
 #[derive(Debug, Subcommand)]
 enum AgentsAction {
-    Detect { #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16, #[arg(long)] json: bool },
+    Detect { #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16 },
     Wire {
         tool_id: String,
         #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16,
         #[arg(long)] api_key: Option<String>,
-        #[arg(long)] json: bool,
     },
-    Unwire { tool_id: String, #[arg(long)] json: bool },
+    Unwire { tool_id: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum RagAction {
-    Index { path: PathBuf, #[arg(long)] db: Option<PathBuf>, #[arg(long)] json: bool },
-    Search { query: String, #[arg(long, default_value_t = 6)] limit: usize, #[arg(long)] db: Option<PathBuf>, #[arg(long)] json: bool },
+    Index { path: PathBuf },
+    Search { query: String, #[arg(long, default_value_t = 6)] limit: usize },
 }
 
 #[derive(Debug, Subcommand)]
 enum VaultAction {
-    Export { dest: PathBuf, #[arg(long)] passphrase_env: Option<String>, #[arg(long)] credentials: Option<PathBuf>, #[arg(long)] json: bool },
-    Inspect { file: PathBuf, #[arg(long)] passphrase_env: Option<String>, #[arg(long)] json: bool },
+    Export { dest: PathBuf, #[arg(long)] credentials: Option<PathBuf> },
+    Inspect { file: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -237,10 +236,10 @@ enum ModelsAction {
 
 #[derive(Debug, Subcommand)]
 enum MeshAction {
-    Status { #[arg(long)] registry: Option<PathBuf>, #[arg(long)] json: bool },
-    Peers { #[arg(long)] registry: Option<PathBuf>, #[arg(long)] json: bool },
-    Pair { #[arg(long)] id: String, #[arg(long)] name: String, #[arg(long)] url: String, #[arg(long)] spki_pin: String, #[arg(long)] pubkey: String, #[arg(long)] hmac_secret: Option<String>, #[arg(long)] tailscale_host: Option<String>, #[arg(long)] registry: Option<PathBuf>, #[arg(long)] json: bool },
-    Unpair { id: String, #[arg(long)] registry: Option<PathBuf>, #[arg(long)] json: bool },
+    Status,
+    Peers,
+    Pair { #[arg(long)] id: String, #[arg(long)] name: String, #[arg(long)] url: String, #[arg(long)] spki_pin: String, #[arg(long)] pubkey: String, #[arg(long)] hmac_secret: Option<String>, #[arg(long)] tailscale_host: Option<String> },
+    Unpair { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -264,8 +263,8 @@ enum HypervAction { Check { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long)]
 
 #[derive(Debug, Subcommand)]
 enum TrustAction {
-    Status { #[arg(long)] config: Option<PathBuf>, #[arg(long)] json: bool },
-    Verify { path: PathBuf, #[arg(long)] json: bool },
+    Status { #[arg(long)] config: Option<PathBuf> },
+    Verify { path: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -275,10 +274,9 @@ enum RecordAction {
         file: PathBuf,
         /// Cloak's built `manifest.json`; a record is Pinned only when every piece it ran on matches its pins.
         #[arg(long)] manifest: Option<PathBuf>,
-        #[arg(long)] json: bool,
     },
     /// Show this computer's record key, to compare with the key a record names.
-    Key { #[arg(long)] data_dir: Option<PathBuf>, #[arg(long)] json: bool },
+    Key { #[arg(long)] data_dir: Option<PathBuf> },
 }
 
 #[derive(Debug, Args)]
@@ -293,33 +291,33 @@ struct VerifyReleaseArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
-    Install { #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16, #[arg(long)] local_url: Option<String>, #[arg(long)] no_enable: bool, #[arg(long)] json: bool },
-    Status { #[arg(long)] json: bool },
-    Uninstall { #[arg(long)] no_disable: bool, #[arg(long)] json: bool },
+    Install { #[arg(long, default_value_t = DEFAULT_DOOR_PORT)] port: u16, #[arg(long)] local_url: Option<String>, #[arg(long)] no_enable: bool },
+    Status,
+    Uninstall { #[arg(long)] no_disable: bool },
 }
 
 #[derive(Debug, Subcommand)]
 enum ProfileAction {
-    List { #[arg(long)] json: bool },
-    Add { #[arg(long)] category: String, text: String, #[arg(long)] json: bool },
-    Approve { id: String, #[arg(long)] json: bool },
-    Delete { id: String, #[arg(long)] json: bool },
-    Import { path: PathBuf, #[arg(long)] json: bool },
-    Export { #[arg(long)] json: bool },
+    List,
+    Add { #[arg(long)] category: String, text: String },
+    Approve { id: String },
+    Delete { id: String },
+    Import { path: PathBuf },
+    Export,
 }
 
 #[derive(Debug, Subcommand)]
 enum InboxAction {
-    List { #[arg(long)] json: bool },
-    Capture { #[arg(long)] title: Option<String>, body: String, #[arg(long)] json: bool },
-    ImportFile { path: PathBuf, #[arg(long)] json: bool },
-    TriageProfile { id: String, #[arg(long, default_value = "what_ive_learned")] category: String, #[arg(long)] json: bool },
-    Delete { id: String, #[arg(long)] json: bool },
+    List,
+    Capture { #[arg(long)] title: Option<String>, body: String },
+    ImportFile { path: PathBuf },
+    TriageProfile { id: String, #[arg(long, default_value = "what_ive_learned")] category: String },
+    Delete { id: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum PermissionsAction {
-    List { #[arg(long)] json: bool },
+    List,
     Grant {
         #[arg(long)] app_id: String,
         #[arg(long)] app_name: String,
@@ -327,10 +325,9 @@ enum PermissionsAction {
         #[arg(long, default_value = "one_hour")] duration: String,
         #[arg(long)] output_folder: Option<String>,
         #[arg(long)] budget_usd: Option<String>,
-        #[arg(long)] json: bool,
     },
-    Revoke { grant_id: String, #[arg(long)] json: bool },
-    Audit { #[arg(long)] json: bool },
+    Revoke { grant_id: String },
+    Audit,
 }
 
 #[derive(Debug, Subcommand)]
@@ -434,27 +431,27 @@ fn main() -> ExitCode {
         Commands::Scrub(a) => run_cli(|| run_scrub(a)),
         Commands::McpProxy(a) => run_cli(|| run_mcp_proxy(a)),
         Commands::McpBridge(a) => run_cli(|| run_mcp_bridge(a)),
-        Commands::Agents { action } => run_cli(|| run_agents(action)),
-        Commands::Rag { action } => run_cli(|| run_rag(action)),
-        Commands::Vault { action } => run_cli(|| run_vault(action)),
+        Commands::Agents { json, action } => run_cli(|| run_agents(action, json)),
+        Commands::Rag { db, json, action } => run_cli(|| run_rag(db, action, json)),
+        Commands::Vault { passphrase_env, json, action } => run_cli(|| run_vault(passphrase_env, action, json)),
         Commands::Models { action } => run_cli(|| run_models(action)),
-        Commands::Mesh { action } => run_cli(|| run_mesh(action)),
+        Commands::Mesh { registry, json, action } => run_cli(|| run_mesh(registry, action, json)),
         Commands::Bridge { action } => run_cli(|| run_bridge(action)),
         Commands::Tor { action } => run_tor(action),
         Commands::Hyperv { action } => run_hyperv(action),
-        Commands::Trust { action } => run_trust(action),
+        Commands::Trust { json, action } => run_trust(action, json),
         Commands::Posture { config, json } => run_trust_status(config, json),
         Commands::VerifyRelease(a) => run_verify_release(a),
-        Commands::Service { action } => run_cli(|| run_service(action)),
+        Commands::Service { json, action } => run_cli(|| run_service(action, json)),
         Commands::Quickbar { app_bin, json } => run_cli(|| run_desktop_overlay(app_bin, json, "toggle-quickbar", "--quickbar", "Quick Bar", "cloak quickbar")),
         Commands::Wheel { app_bin, json } => run_cli(|| run_desktop_overlay(app_bin, json, "toggle-wheel", "--wheel", "Command Wheel", "cloak wheel")),
-        Commands::Profile { data_dir: d, action } => run_cli(|| run_profile(d, action)),
-        Commands::Inbox { data_dir: d, action } => run_cli(|| run_inbox(d, action)),
-        Commands::Permissions { data_dir: d, action } => run_cli(|| run_permissions(d, action)),
+        Commands::Profile { data_dir: d, json, action } => run_cli(|| run_profile(d, action, json)),
+        Commands::Inbox { data_dir: d, json, action } => run_cli(|| run_inbox(d, action, json)),
+        Commands::Permissions { data_dir: d, json, action } => run_cli(|| run_permissions(d, action, json)),
         Commands::Demo { action } => run_demo(action),
         Commands::Taskmarket { data_dir: d, json: _, action } => run_cli(|| run_taskmarket(d, action)),
-        Commands::Siwa { data_dir: d, action } => run_cli(|| run_siwa(d, action)),
-        Commands::Record { action } => run_cli(|| run_record(action)),
+        Commands::Siwa { data_dir: d, json, action } => run_cli(|| run_siwa(d, action, json)),
+        Commands::Record { json, action } => run_cli(|| run_record(action, json)),
     }
 }
 
@@ -646,6 +643,13 @@ fn log_mcp(logger: &Option<Arc<MCPAuditLogger>>, entry: &MCPAuditEntry) {
     if let Some(l) = logger { let _ = l.append(entry); }
 }
 
+fn log_mcp_oversized(eng: &MCPFirewallEngine, logger: &Option<Arc<MCPAuditLogger>>, dir: &str, max_bytes: usize) {
+    if let MCPFirewallDecision::Drop { audit } = eng.drop_oversized(dir) {
+        log_mcp(logger, &audit);
+        eprintln!("cloak mcp-proxy: dropped oversized {dir} (> {max_bytes} bytes)");
+    }
+}
+
 fn run_mcp_proxy(args: McpProxyArgs) -> CliRes {
     let wrapped = args.command;
     let (executable, child_args) = wrapped.split_first().ok_or_else(|| {
@@ -727,10 +731,7 @@ fn run_mcp_proxy(args: McpProxyArgs) -> CliRes {
                 }
             },
             || {
-                if let MCPFirewallDecision::Drop { audit } = eng_in.drop_oversized("request") {
-                    log_mcp(&log_in, &audit);
-                    eprintln!("cloak mcp-proxy: dropped oversized request (> {max_bytes} bytes)");
-                }
+                log_mcp_oversized(&eng_in, &log_in, "request", max_bytes);
                 !exited_in.load(std::sync::atomic::Ordering::Acquire)
             },
         );
@@ -761,10 +762,7 @@ fn run_mcp_proxy(args: McpProxyArgs) -> CliRes {
                 true
             },
             || {
-                if let MCPFirewallDecision::Drop { audit } = eng_out.drop_oversized("response") {
-                    log_mcp(&log_out, &audit);
-                    eprintln!("cloak mcp-proxy: dropped oversized response (> {max_bytes} bytes)");
-                }
+                log_mcp_oversized(&eng_out, &log_out, "response", max_bytes);
                 true
             },
         );
@@ -834,10 +832,10 @@ fn pump_lines<R: BufRead>(mut reader: R, max_bytes: usize, mut on_line: impl FnM
     }
 }
 
-fn run_agents(action: AgentsAction) -> CliRes {
+fn run_agents(action: AgentsAction, json: bool) -> CliRes {
     let home = storage::user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     match action {
-        AgentsAction::Detect { port, json } => {
+        AgentsAction::Detect { port } => {
             let base = format!("http://127.0.0.1:{port}");
             let mut tools = LocalToolDetector::detect_installed(&home, &base, &format!("{base}/v1"), None, true);
             tools.extend(LocalToolDetector::detect_wsl_tools());
@@ -850,7 +848,7 @@ fn run_agents(action: AgentsAction) -> CliRes {
                 }
             }))
         }
-        AgentsAction::Wire { tool_id, port, api_key, json } => {
+        AgentsAction::Wire { tool_id, port, api_key } => {
             let base = format!("http://127.0.0.1:{port}");
             let tool = DetectedCodingTool {
                 id: tool_id.clone(),
@@ -873,7 +871,7 @@ fn run_agents(action: AgentsAction) -> CliRes {
                 if let Some(hint) = &o.launch_hint { println!("Next: {hint}"); }
             }))
         }
-        AgentsAction::Unwire { tool_id, json } => {
+        AgentsAction::Unwire { tool_id } => {
             let changed = AgentAutoWirer::unwire(&tool_id, &home, None).ctx("cloak agents unwire")?;
             Ok(emit_json_or(json, &json!({ "toolId": tool_id, "unwired": changed }), |_| {
                 if changed { println!("Unwired {tool_id} and restored previous configuration."); }
@@ -896,17 +894,18 @@ fn register_wired_app_key(data_dir: &Path, name: &str, api_key: &str) -> Result<
     }).map_err(|e| format!("failed updating {}: {e}", path.display()))
 }
 
-fn run_rag(action: RagAction) -> CliRes {
+fn run_rag(db: Option<PathBuf>, action: RagAction, json: bool) -> CliRes {
+    let db_path = db.unwrap_or_else(LocalFolderRagIndex::default_db_path);
     match action {
-        RagAction::Index { path, db, json } => {
-            let mut idx = LocalFolderRagIndex::open(&db.unwrap_or_else(LocalFolderRagIndex::default_db_path)).ctx("cloak rag index")?;
+        RagAction::Index { path } => {
+            let mut idx = LocalFolderRagIndex::open(&db_path).ctx("cloak rag index")?;
             let summary = idx.add_and_index_folder(&path).ctx("cloak rag index")?;
             Ok(emit_json_or(json, &summary, |s| {
                 println!("Indexed {} ({}) — {} files, {} chunks, {} tags, {} wikilinks.", s.name, s.path, s.file_count, s.chunk_count, s.tag_count, s.wikilink_count);
             }))
         }
-        RagAction::Search { query, limit, db, json } => {
-            let idx = LocalFolderRagIndex::open(&db.unwrap_or_else(LocalFolderRagIndex::default_db_path)).ctx("cloak rag search")?;
+        RagAction::Search { query, limit } => {
+            let idx = LocalFolderRagIndex::open(&db_path).ctx("cloak rag search")?;
             let hits = idx.search(&query, limit).ctx("cloak rag search")?;
             Ok(emit_json_or(json, &hits, |hits| {
                 if hits.is_empty() { println!("No matches."); }
@@ -933,23 +932,23 @@ fn read_passphrase(env_var: Option<&str>) -> Result<String, String> {
     if trimmed.trim().is_empty() { Err("passphrase is required via --passphrase-env <ENV_VAR> or stdin".into()) } else { Ok(trimmed) }
 }
 
-fn run_vault(action: VaultAction) -> CliRes {
+fn run_vault(passphrase_env: Option<String>, action: VaultAction, json: bool) -> CliRes {
+    let ctx = match action { VaultAction::Export { .. } => "cloak vault export", VaultAction::Inspect { .. } => "cloak vault inspect" };
+    let pass = read_passphrase(passphrase_env.as_deref()).ctx(ctx)?;
     match action {
-        VaultAction::Export { dest, passphrase_env, credentials, json } => {
-            let pass = read_passphrase(passphrase_env.as_deref()).ctx("cloak vault export")?;
+        VaultAction::Export { dest, credentials } => {
             let store = match credentials {
                 Some(p) => {
                     let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(storage::default_data_dir);
                     EncryptedCredentialStore::open(p, SecretStore::new(dir))
                 }
                 None => EncryptedCredentialStore::open_default(),
-            }.ctx("cloak vault export")?;
-            let summary = store.export_cloakvault(&pass, &dest).ctx("cloak vault export")?;
+            }.ctx(ctx)?;
+            let summary = store.export_cloakvault(&pass, &dest).ctx(ctx)?;
             Ok(emit_json_or(json, &summary, |s| println!("{} (sha256: {})", s.summary, s.sha256_prefix)))
         }
-        VaultAction::Inspect { file, passphrase_env, json } => {
-            let pass = read_passphrase(passphrase_env.as_deref()).ctx("cloak vault inspect")?;
-            let summary = EncryptedCredentialStore::inspect_cloakvault(&file, &pass).ctx("cloak vault inspect")?;
+        VaultAction::Inspect { file } => {
+            let summary = EncryptedCredentialStore::inspect_cloakvault(&file, &pass).ctx(ctx)?;
             Ok(emit_json_or(json, &summary, |s| {
                 println!("Valid .cloakvault v{} (exported {}) — {} wallet{}:", s.version, s.exported_at, s.entries.len(), if s.entries.len() == 1 { "" } else { "s" });
                 for e in &s.entries { println!("  - {:?}: {}", e.kind, e.address); }
@@ -1088,25 +1087,24 @@ fn run_models(action: ModelsAction) -> CliRes {
     }
 }
 
-fn run_mesh(action: MeshAction) -> CliRes {
-    let open = |r: Option<PathBuf>| MeshPeerRegistry::open(r.unwrap_or_else(MeshPeerRegistry::default_path));
+fn run_mesh(registry: Option<PathBuf>, action: MeshAction, json: bool) -> CliRes {
+    let reg = MeshPeerRegistry::open(registry.unwrap_or_else(MeshPeerRegistry::default_path));
     match action {
-        MeshAction::Status { registry, json } => {
-            let reg = open(registry);
+        MeshAction::Status => {
             let peers = reg.list();
             let doc = json!({ "registryPath": reg.path(), "peerCount": peers.len(), "enabledPeers": peers.iter().filter(|p| p.enabled).count(), "peers": peers });
             Ok(emit_json_or(json, &doc, |_| println!("Cloak Mesh: {} paired peer(s) ({})", peers.len(), reg.path().display())))
         }
-        MeshAction::Peers { registry, json } => {
-            let peers = open(registry).list();
+        MeshAction::Peers => {
+            let peers = reg.list();
             Ok(emit_json_or(json, &peers, |l| for p in l { println!("  {} ({}) -> {}", p.id, p.name, p.base_url); }))
         }
-        MeshAction::Pair { id, name, url, spki_pin, pubkey, hmac_secret, tailscale_host, registry, json } => {
-            let peer = open(registry).pair(MeshPeerConfig { id, name, base_url: url, spki_sha256_pin: spki_pin, ed25519_pubkey_hex: pubkey, hmac_secret_hex: hmac_secret, tailscale_host, enabled: true }).ctx("cloak mesh pair")?;
+        MeshAction::Pair { id, name, url, spki_pin, pubkey, hmac_secret, tailscale_host } => {
+            let peer = reg.pair(MeshPeerConfig { id, name, base_url: url, spki_sha256_pin: spki_pin, ed25519_pubkey_hex: pubkey, hmac_secret_hex: hmac_secret, tailscale_host, enabled: true }).ctx("cloak mesh pair")?;
             Ok(emit_json_or(json, &peer, |p| println!("Paired peer '{}' ({}) at {}.", p.id, p.name, p.base_url)))
         }
-        MeshAction::Unpair { id, registry, json } => {
-            let removed = open(registry).unpair(&id).ctx("cloak mesh unpair")?;
+        MeshAction::Unpair { id } => {
+            let removed = reg.unpair(&id).ctx("cloak mesh unpair")?;
             Ok(emit_json_or(json, &json!({ "id": id, "unpaired": removed }), |_| println!("Unpair '{id}': {removed}")))
         }
     }
@@ -1312,10 +1310,10 @@ fn run_verify_release(args: VerifyReleaseArgs) -> ExitCode {
     if doc.verified { ExitCode::SUCCESS } else { ExitCode::from(2) }
 }
 
-fn run_trust(action: TrustAction) -> ExitCode {
+fn run_trust(action: TrustAction, json: bool) -> ExitCode {
     match action {
-        TrustAction::Status { config, json } => run_trust_status(config, json),
-        TrustAction::Verify { path, json } => {
+        TrustAction::Status { config } => run_trust_status(config, json),
+        TrustAction::Verify { path } => {
             let check = verify_receipt_bundle_file(&path);
             let (intact, signed, note) = (check.is_intact(), check.is_cryptographically_signed(), check.honesty_summary());
             let doc = TrustVerifyCliDocument { path: path.to_string_lossy().into_owned(), cryptographically_signed: signed, integrity_note: note, check };
@@ -1343,9 +1341,9 @@ fn run_trust(action: TrustAction) -> ExitCode {
 #[serde(rename_all = "camelCase")]
 struct RecordVerifyDocument { path: String, strength: &'static str, key_id: Option<String>, sentence: &'static str }
 
-fn run_record(action: RecordAction) -> CliRes {
+fn run_record(action: RecordAction, json: bool) -> CliRes {
     match action {
-        RecordAction::Verify { file, manifest, json } => {
+        RecordAction::Verify { file, manifest } => {
             let check = job_record::check_file(&file, manifest.as_deref()).map_err(|e| CliErr::invalid(e.to_string()))?;
             let doc = RecordVerifyDocument { path: file.display().to_string(), strength: check.word(), key_id: check.key_id().map(str::to_owned), sentence: check.sentence() };
             let _ = emit_json_or(json, &doc, |d| {
@@ -1355,7 +1353,7 @@ fn run_record(action: RecordAction) -> CliRes {
             });
             Ok(if matches!(check, RecordCheck::Signed { .. } | RecordCheck::Pinned { .. }) { ExitCode::SUCCESS } else { ExitCode::from(2) })
         }
-        RecordAction::Key { data_dir: d, json } => {
+        RecordAction::Key { data_dir: d } => {
             let key_id = job_record::record_key_id(&data_dir(d)).ctx("Couldn't read this computer's record key")?;
             Ok(emit_json_or(json, &json!({ "keyId": key_id }), |_| match &key_id {
                 Some(key_id) => println!("{key_id}"),
@@ -1402,18 +1400,21 @@ fn try_systemctl_user(args: &[&str]) -> Option<Result<String, String>> {
     { let _ = args; None }
 }
 
-fn run_service(action: ServiceAction) -> CliRes {
+fn run_service(action: ServiceAction, json: bool) -> CliRes {
     let unit_path = systemd_user_unit_path();
     let unit_str = unit_path.to_string_lossy().into_owned();
+    let svc_doc = |act: &str, installed: bool, active: Option<&str>, note: Option<&str>| {
+        json!({ "action": act, "installed": installed, "unitPath": unit_str, "activeState": active, "systemctlNote": note })
+    };
     match action {
-        ServiceAction::Install { port, local_url, no_enable, json } => {
+        ServiceAction::Install { port, local_url, no_enable } => {
             if let Some(ref url) = local_url && !cloak_door::is_loopback_url(url) {
                 return Err(CliErr::invalid(format!("cloak service install: refusing non-loopback --local-url '{url}' (must be 127.0.0.1, localhost, or [::1])")));
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cloak"));
             storage::write_owner_only_atomically(&unit_path, render_systemd_unit(&exe, port, local_url.as_deref()).as_bytes())
                 .map_err(|e| CliErr::fail(format!("cloak service install: failed writing {}: {e}", unit_path.display())))?;
-            let note = Some(if no_enable {
+            let note = if no_enable {
                 "Skipped `systemctl --user enable --now` (--no-enable).".into()
             } else {
                 let _ = try_systemctl_user(&["daemon-reload"]);
@@ -1422,23 +1423,18 @@ fn run_service(action: ServiceAction) -> CliRes {
                     Some(Err(m)) => format!("Unit written, but `systemctl --user enable --now cloakd.service` did not complete: {m}"),
                     None => "Unit file written (run `systemctl --user daemon-reload && systemctl --user enable --now cloakd.service` on a systemd Linux host).".into(),
                 }
-            });
-            let doc = json!({ "action": "install", "installed": true, "unitPath": unit_str, "activeState": Option::<String>::None, "systemctlNote": note });
-            Ok(emit_json_or(json, &doc, |_| {
-                println!("Installed systemd user unit: {unit_str}");
-                if let Some(ref n) = note { println!("{n}"); }
-            }))
+            };
+            Ok(emit_json_or(json, &svc_doc("install", true, None, Some(&note)), |_| println!("Installed systemd user unit: {unit_str}\n{note}")))
         }
-        ServiceAction::Status { json } => {
+        ServiceAction::Status => {
             let active = match try_systemctl_user(&["is-active", "cloakd.service"]) { Some(Ok(s) | Err(s)) if !s.is_empty() => Some(s), _ => None };
             let installed = unit_path.is_file();
-            let doc = json!({ "action": "status", "installed": installed, "unitPath": unit_str, "activeState": active, "systemctlNote": Option::<String>::None });
-            Ok(emit_json_or(json, &doc, |_| {
+            Ok(emit_json_or(json, &svc_doc("status", installed, active.as_deref(), None), |_| {
                 println!("Unit file:    {unit_str} ({})", if installed { "installed" } else { "not installed" });
                 if let Some(ref s) = active { println!("systemd user: {s}"); }
             }))
         }
-        ServiceAction::Uninstall { no_disable, json } => {
+        ServiceAction::Uninstall { no_disable } => {
             let note = if no_disable {
                 Some("Skipped `systemctl --user disable --now` (--no-disable).".into())
             } else {
@@ -1446,13 +1442,11 @@ fn run_service(action: ServiceAction) -> CliRes {
                 let _ = try_systemctl_user(&["daemon-reload"]);
                 match res { Some(Ok(_)) => Some("Stopped and disabled cloakd.service.".into()), Some(Err(m)) => Some(format!("systemctl disable note: {m}")), None => None }
             };
-            let removed = if unit_path.exists() {
-                fs::remove_file(&unit_path).map_err(|e| CliErr::fail(format!("cloak service uninstall: failed removing {}: {e}", unit_path.display())))?;
-                true
-            } else { false };
-            let note = note.or_else(|| Some(if removed { "Removed cloakd.service." } else { "cloakd.service was not installed." }.into()));
-            let doc = json!({ "action": "uninstall", "installed": false, "unitPath": unit_str, "activeState": Option::<String>::None, "systemctlNote": note });
-            Ok(emit_json_or(json, &doc, |_| {
+            let removed = unit_path.exists().then(|| {
+                fs::remove_file(&unit_path).map_err(|e| CliErr::fail(format!("cloak service uninstall: failed removing {}: {e}", unit_path.display())))
+            }).transpose()?.is_some();
+            let note = note.unwrap_or_else(|| if removed { "Removed cloakd.service." } else { "cloakd.service was not installed." }.into());
+            Ok(emit_json_or(json, &svc_doc("uninstall", false, None, Some(&note)), |_| {
                 if removed { println!("Removed systemd user unit: {unit_str}"); } else { println!("No systemd user unit found at {unit_str}"); }
             }))
         }
@@ -1512,10 +1506,19 @@ enum BoundedLine {
     Eof,
 }
 
+fn append_bounded(out: &mut Vec<u8>, seg: &[u8], max_bytes: usize, oversized: &mut bool) {
+    if *oversized { return; }
+    if out.len().saturating_add(seg.len()) > max_bytes.saturating_add(1) {
+        *oversized = true;
+        out.clear();
+    } else {
+        out.extend_from_slice(seg);
+    }
+}
+
 fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> BoundedLine {
     out.clear();
-    let mut oversized = false;
-    let mut read_any = false;
+    let (mut oversized, mut read_any) = (false, false);
     loop {
         let buf = match reader.fill_buf() {
             Ok([]) => break,
@@ -1525,37 +1528,19 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: u
         };
         read_any = true;
         if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            append_bounded(out, &buf[..nl], max_bytes, &mut oversized);
             if !oversized {
-                let seg = &buf[..nl];
-                if out.len().saturating_add(seg.len()) > max_bytes.saturating_add(1) {
-                    oversized = true;
-                    out.clear();
-                } else {
-                    out.extend_from_slice(seg);
-                    if out.ends_with(b"\r") { out.pop(); }
-                    if out.len() > max_bytes {
-                        oversized = true;
-                        out.clear();
-                    }
-                }
+                if out.ends_with(b"\r") { out.pop(); }
+                if out.len() > max_bytes { oversized = true; out.clear(); }
             }
             reader.consume(nl + 1);
             return if oversized { BoundedLine::Oversized } else { BoundedLine::Ok };
         }
         let len = buf.len();
-        if !oversized {
-            if out.len().saturating_add(len) > max_bytes.saturating_add(1) {
-                oversized = true;
-                out.clear();
-            } else {
-                out.extend_from_slice(buf);
-            }
-        }
+        append_bounded(out, buf, max_bytes, &mut oversized);
         reader.consume(len);
     }
-    if !read_any {
-        return BoundedLine::Eof;
-    }
+    if !read_any { return BoundedLine::Eof; }
     if out.ends_with(b"\r") { out.pop(); }
     if oversized || out.len() > max_bytes {
         out.clear();
@@ -1603,28 +1588,28 @@ fn parse_permission_duration(raw: &str) -> Option<PermissionDuration> {
     }
 }
 
-fn run_profile(d: Option<PathBuf>, action: ProfileAction) -> CliRes {
+fn run_profile(d: Option<PathBuf>, action: ProfileAction, json: bool) -> CliRes {
     let mut store = AiProfileStore::open(&data_dir(d));
     match action {
-        ProfileAction::List { json } => Ok(emit_json_or(json, &store.snapshot(), |s| {
+        ProfileAction::List => Ok(emit_json_or(json, &store.snapshot(), |s| {
             println!("Portable AI Profile: {} entries ({} categories enabled)", s.entries.len(), s.enabled_categories.len());
             for e in &s.entries { println!("  [{}] ({:?}) {}: {}", e.id, e.status, e.category.title(), e.text); }
         })),
-        ProfileAction::Add { category, text, json } => {
+        ProfileAction::Add { category, text } => {
             let cat = parse_ai_profile_category(&category).ok_or_else(|| format!("Unknown category '{category}'. Expected about_me, how_i_work, my_projects, what_ive_learned, or my_instructions."))?;
             let entry = store.add_manual_entry(cat, text).ctx("Error")?;
             Ok(emit_json_or(json, &entry, |e| println!("Added approved entry {} ({})", e.id, cat.title())))
         }
-        ProfileAction::Approve { id, json } => {
+        ProfileAction::Approve { id } => {
             let entry = store.approve_entry(parse_uuid_arg(&id, "")?).ctx("Error")?;
             Ok(emit_json_or(json, &entry, |e| println!("Approved profile entry {}.", e.id)))
         }
-        ProfileAction::Delete { id, json } => {
+        ProfileAction::Delete { id } => {
             let uuid = parse_uuid_arg(&id, "")?;
             store.delete_entry(uuid).ctx("Error")?;
             Ok(emit_json_or(json, &json!({ "deleted": true, "id": uuid }), |_| println!("Deleted profile entry {uuid}.")))
         }
-        ProfileAction::Import { path, json } => {
+        ProfileAction::Import { path } => {
             let raw = fs::read(&path).map_err(|_| format!("Could not read import file: {}", path.display()))?;
             let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("import");
             let staged = store.import_external_bytes(&raw, label).ctx("Import failed")?;
@@ -1632,33 +1617,33 @@ fn run_profile(d: Option<PathBuf>, action: ProfileAction) -> CliRes {
                 println!("Staged {} pending candidate(s) into the Portable AI Profile Review Queue.", staged.len());
             }))
         }
-        ProfileAction::Export { json } => {
+        ProfileAction::Export => {
             if json { println!("{}", store.export_json().ctx("Export failed")?); } else { print!("{}", store.export_markdown()); }
             Ok(ExitCode::SUCCESS)
         }
     }
 }
 
-fn run_inbox(d: Option<PathBuf>, action: InboxAction) -> CliRes {
+fn run_inbox(d: Option<PathBuf>, action: InboxAction, json: bool) -> CliRes {
     let dir = data_dir(d);
     let mut store = PrivateInboxStore::open(&dir);
     match action {
-        InboxAction::List { json } => Ok(emit_json_or(json, &store.list(), |items| {
+        InboxAction::List => Ok(emit_json_or(json, &store.list(), |items| {
             println!("Private Inbox: {} item(s)", items.len());
             for i in items { println!("  [{}] ({:?}) {}", i.id, i.status, i.title); }
         })),
-        InboxAction::Capture { title, body, json } => {
+        InboxAction::Capture { title, body } => {
             let item = store.add_item(title, body, PrivateInboxSource::Note, None).ctx("Capture failed")?;
             Ok(emit_json_or(json, &item, |i| println!("Captured Private Inbox item {} ({}).", i.id, i.title)))
         }
-        InboxAction::ImportFile { path, json } => {
+        InboxAction::ImportFile { path } => {
             let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             let title = path.file_stem().and_then(|n| n.to_str()).map(ToString::to_string);
             let content = fs::read_to_string(&path).map_err(|_| format!("Could not read text file: {}", path.display()))?;
             let item = store.add_item(title, content, PrivateInboxSource::File, Some(label)).ctx("Refused file import")?;
             Ok(emit_json_or(json, &item, |i| println!("Imported {} into Private Inbox ({}).", path.display(), i.id)))
         }
-        InboxAction::TriageProfile { id, category, json } => {
+        InboxAction::TriageProfile { id, category } => {
             let uuid = parse_uuid_arg(&id, "")?;
             let cat = parse_ai_profile_category(&category).ok_or_else(|| format!("Unknown category '{category}'."))?;
             let item = store.get(uuid).cloned().ok_or_else(|| format!("Private Inbox item {uuid} not found."))?;
@@ -1666,7 +1651,7 @@ fn run_inbox(d: Option<PathBuf>, action: InboxAction) -> CliRes {
             let _ = store.record_promotion(uuid, &format!("AI Profile ({})", cat.title()));
             Ok(emit_json_or(json, &entry, |e| println!("Staged inbox item {uuid} into AI Profile Review Queue ({}).", e.id)))
         }
-        InboxAction::Delete { id, json } => {
+        InboxAction::Delete { id } => {
             let uuid = parse_uuid_arg(&id, "")?;
             store.delete(uuid).ctx("Error")?;
             Ok(emit_json_or(json, &json!({ "deleted": true, "id": uuid }), |_| println!("Deleted Private Inbox item {uuid}.")))
@@ -1674,15 +1659,15 @@ fn run_inbox(d: Option<PathBuf>, action: InboxAction) -> CliRes {
     }
 }
 
-fn run_permissions(d: Option<PathBuf>, action: PermissionsAction) -> CliRes {
+fn run_permissions(d: Option<PathBuf>, action: PermissionsAction, json: bool) -> CliRes {
     let mut center = PermissionCenter::open(&data_dir(d));
     let now = chrono::Utc::now();
     match action {
-        PermissionsAction::List { json } => Ok(emit_json_or(json, &center.list_active_grants(now), |grants| {
+        PermissionsAction::List => Ok(emit_json_or(json, &center.list_active_grants(now), |grants| {
             println!("Active permission grants: {}", grants.len());
             for g in grants { println!("  [{}] {} -> {} ({:?})", g.id, g.app_name, g.scope.as_str(), g.duration); }
         })),
-        PermissionsAction::Grant { app_id, app_name, scope, duration, output_folder, budget_usd, json } => {
+        PermissionsAction::Grant { app_id, app_name, scope, duration, output_folder, budget_usd } => {
             let app_uuid = parse_uuid_arg(&app_id, "app ")?;
             let parsed_scope = ContextPermissionScope::parse(&scope).ok_or_else(|| format!("Unknown permission scope '{scope}'."))?;
             let parsed_duration = parse_permission_duration(&duration).ok_or_else(|| format!("Unknown duration '{duration}'. Expected once, one_hour, or until_revoked."))?;
@@ -1690,7 +1675,7 @@ fn run_permissions(d: Option<PathBuf>, action: PermissionsAction) -> CliRes {
             let grant = center.grant_with_options(app_uuid, app_name, parsed_scope, parsed_duration, Vec::new(), output_folder, budget_micro, now).ctx("Grant refused")?;
             Ok(emit_json_or(json, &grant, |g| println!("Granted {} to {} ({:?}, id={}).", g.scope.as_str(), g.app_name, g.duration, g.id)))
         }
-        PermissionsAction::Revoke { grant_id, json } => {
+        PermissionsAction::Revoke { grant_id } => {
             let uuid = parse_uuid_arg(&grant_id, "grant ")?;
             let revoked = center.revoke(uuid);
             let _ = emit_json_or(json, &json!({ "revoked": revoked, "grantId": uuid }), |_| {
@@ -1698,7 +1683,7 @@ fn run_permissions(d: Option<PathBuf>, action: PermissionsAction) -> CliRes {
             });
             Ok(if revoked { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
-        PermissionsAction::Audit { json } => Ok(emit_json_or(json, &center.list_audit(), |entries| {
+        PermissionsAction::Audit => Ok(emit_json_or(json, &center.list_audit(), |entries| {
             println!("Permission audit log: {} entry(ies)", entries.len());
             for ev in entries.iter().take(30) { println!("  {} [{}] {} {} — {}", ev.timestamp.to_rfc3339(), ev.decision, ev.app_name, ev.scope.as_str(), ev.detail); }
         })),
@@ -1805,6 +1790,16 @@ fn run_taskmarket(d: Option<PathBuf>, action: TaskmarketAction) -> CliRes {
     }
 }
 
+#[derive(Debug, Args)]
+struct SiwaNetArgs {
+    #[arg(long, default_value = "privateCloud")]
+    profile: String,
+    #[arg(long, default_value = cloak_core::DEFAULT_SIWA_BROKER_URL)]
+    broker_url: String,
+    #[arg(long, default_value = cloak_core::DEFAULT_REGENTS_SERVICE_URL)]
+    regents_url: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum SiwaAction {
     /// Create a dedicated local SIWA secp256k1 identity sealed in Cloak (works offline).
@@ -1812,30 +1807,22 @@ enum SiwaAction {
         name: String,
         #[arg(long, default_value_t = cloak_core::DEFAULT_SIWA_CHAIN_ID)]
         chain_id: u64,
-        #[arg(long)]
-        json: bool,
     },
     /// List Cloak-managed SIWA agent identities and custody labels.
-    List { #[arg(long)] json: bool },
+    List,
     /// Pause local signing for an agent identity on this device.
-    Pause { agent_id: String, #[arg(long)] json: bool },
+    Pause { agent_id: String },
     /// Resume local signing for a paused agent identity.
-    Resume { agent_id: String, #[arg(long)] json: bool },
+    Resume { agent_id: String },
     /// Permanently revoke a local SIWA agent identity and erase its sealed key.
-    Revoke { agent_id: String, #[arg(long)] json: bool },
+    Revoke { agent_id: String },
     /// Pair a Cloak SIWA agent with your Regents account using a one-time pairing code (All modes only).
     Pair {
         agent_id: String,
         #[arg(long)]
         code: String,
-        #[arg(long, default_value = "privateCloud")]
-        profile: String,
-        #[arg(long, default_value = cloak_core::DEFAULT_SIWA_BROKER_URL)]
-        broker_url: String,
-        #[arg(long, default_value = cloak_core::DEFAULT_REGENTS_SERVICE_URL)]
-        regents_url: String,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        net: SiwaNetArgs,
     },
     /// Issue a scoped Cloak action grant restricting an agent caller to typed Regents actions.
     Grant {
@@ -1853,8 +1840,6 @@ enum SiwaAction {
         task: Option<String>,
         #[arg(long, default_value = cloak_core::DEFAULT_REGENTS_SERVICE_URL)]
         origin: String,
-        #[arg(long)]
-        json: bool,
     },
     /// Execute a typed SIWA service action enforced by a Cloak grant (refuses operations outside the grant).
     Exec {
@@ -1867,21 +1852,13 @@ enum SiwaAction {
         caller_app: Option<String>,
         #[arg(long)]
         body_json: Option<String>,
-        #[arg(long, default_value = "privateCloud")]
-        profile: String,
-        #[arg(long, default_value = cloak_core::DEFAULT_SIWA_BROKER_URL)]
-        broker_url: String,
-        #[arg(long, default_value = cloak_core::DEFAULT_REGENTS_SERVICE_URL)]
-        regents_url: String,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        net: SiwaNetArgs,
     },
     /// Read secret-free SIWA signing & refusal audit entries.
     Audit {
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1892,61 +1869,56 @@ fn parse_grant_caller(caller_app: Option<String>) -> Result<GrantCaller, CliErr>
     }
 }
 
-fn run_siwa(dir: Option<PathBuf>, action: SiwaAction) -> CliRes {
+fn run_siwa(dir: Option<PathBuf>, action: SiwaAction, json: bool) -> CliRes {
     let base = data_dir(dir);
-    let mgr_for = |broker_url: String, regents_url: String| {
-        SiwaIdentityManager::open(
+    let open_net = |net: SiwaNetArgs| -> Result<(SiwaIdentityManager, SecurityProfile), CliErr> {
+        let prof = parse_profile(&net.profile).ok_or_else(|| CliErr::fail(format!("Invalid --profile '{}'", net.profile)))?;
+        let mgr = SiwaIdentityManager::open(
             &base,
-            SiwaEndpointConfig { broker_url, regents_url, allow_loopback_http: false },
-        )
+            SiwaEndpointConfig { broker_url: net.broker_url, regents_url: net.regents_url, allow_loopback_http: false },
+        );
+        Ok((mgr, prof))
     };
     let default_mgr = || SiwaIdentityManager::open(&base, SiwaEndpointConfig::default());
 
     match action {
-        SiwaAction::Create { name, chain_id, json } => {
+        SiwaAction::Create { name, chain_id } => {
             let rec = default_mgr().create_identity(name, Some(chain_id)).ctx("cloak siwa create")?;
             Ok(emit_json_or(json, &rec, |r| {
-                println!("Created SIWA identity {} ({})", r.name, r.agent_id);
-                println!("  Subject: {}", r.subject);
-                println!("  Custody: {}", r.custody_label);
+                println!("Created SIWA identity {} ({})\n  Subject: {}\n  Custody: {}", r.name, r.agent_id, r.subject, r.custody_label);
             }))
         }
-        SiwaAction::List { json } => {
+        SiwaAction::List => {
             let list = default_mgr().list_identities().ctx("cloak siwa list")?;
             Ok(emit_json_or(json, &list, |items| {
                 if items.is_empty() { println!("No Cloak SIWA agent identities created yet."); }
                 for a in items {
-                    println!("{}  {}  [{:?}]  {}", a.agent_id, a.subject, a.status, a.name);
-                    println!("  Custody: {}", a.custody_label);
+                    println!("{}  {}  [{:?}]  {}\n  Custody: {}", a.agent_id, a.subject, a.status, a.name, a.custody_label);
                 }
             }))
         }
-        SiwaAction::Pause { ref agent_id, json } | SiwaAction::Resume { ref agent_id, json } | SiwaAction::Revoke { ref agent_id, json } => {
+        SiwaAction::Pause { ref agent_id } | SiwaAction::Resume { ref agent_id } | SiwaAction::Revoke { ref agent_id } => {
             let id = parse_uuid_arg(agent_id, "agent ")?;
             let (rec, msg) = match action {
-                SiwaAction::Pause { .. } => { let r = default_mgr().pause_identity(id).ctx("cloak siwa pause")?; (r, "Paused local SIWA signing for") }
-                SiwaAction::Resume { .. } => { let r = default_mgr().resume_identity(id).ctx("cloak siwa resume")?; (r, "Resumed local SIWA signing for") }
-                _ => { let r = default_mgr().revoke_identity(id).ctx("cloak siwa revoke")?; (r, "Revoked SIWA identity") }
+                SiwaAction::Pause { .. } => (default_mgr().pause_identity(id).ctx("cloak siwa pause")?, "Paused local SIWA signing for"),
+                SiwaAction::Resume { .. } => (default_mgr().resume_identity(id).ctx("cloak siwa resume")?, "Resumed local SIWA signing for"),
+                _ => (default_mgr().revoke_identity(id).ctx("cloak siwa revoke")?, "Revoked SIWA identity"),
             };
             let suffix = if msg.starts_with("Revoked") { " and erased local key" } else { "" };
             Ok(emit_json_or(json, &rec, |r| println!("{msg} {} ({}){suffix}", r.name, r.agent_id)))
         }
-        SiwaAction::Pair { agent_id, code, profile, broker_url, regents_url, json } => {
+        SiwaAction::Pair { agent_id, code, net } => {
             let id = parse_uuid_arg(&agent_id, "agent ")?;
-            let prof = parse_profile(&profile).ok_or_else(|| CliErr::fail(format!("Invalid --profile '{profile}'")))?;
-            let mgr = mgr_for(broker_url, regents_url);
+            let (mgr, prof) = open_net(net)?;
             let rec = block_on_current_thread("cloak siwa runtime", mgr.pair_with_regents(id, &code, prof))?.ctx("cloak siwa pair")?;
             Ok(emit_json_or(json, &rec, |r| println!("Paired {} ({}) with Regents account", r.name, r.subject)))
         }
-        SiwaAction::Grant { agent_id, actions, caller_app, max_calls, ttl_minutes, task, origin, json } => {
+        SiwaAction::Grant { agent_id, actions, caller_app, max_calls, ttl_minutes, task, origin } => {
             let id = parse_uuid_arg(&agent_id, "agent ")?;
             let caller = parse_grant_caller(caller_app)?;
-            let mut parsed = Vec::new();
-            for part in actions.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let act = SiwaServiceAction::parse(part)
-                    .ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{part}'")))?;
-                parsed.push(act);
-            }
+            let parsed: Vec<SiwaServiceAction> = actions.split(',').map(str::trim).filter(|s| !s.is_empty())
+                .map(|p| SiwaServiceAction::parse(p).ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{p}'"))))
+                .collect::<Result<_, _>>()?;
             let grant = default_mgr()
                 .create_action_grant(id, caller, cloak_core::DEFAULT_SIWA_AUDIENCE, vec![origin], parsed, max_calls, Some(ttl_minutes), task)
                 .ctx("cloak siwa grant")?;
@@ -1954,30 +1926,22 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction) -> CliRes {
                 println!("Issued SIWA action grant {} (max_calls={}, actions={:?})", g.grant_id, g.max_calls, g.allowed_actions);
             }))
         }
-        SiwaAction::Exec { agent_id, grant, action, caller_app, body_json, profile, broker_url, regents_url, json } => {
-            let aid = parse_uuid_arg(&agent_id, "agent ")?;
-            let gid = parse_uuid_arg(&grant, "grant ")?;
+        SiwaAction::Exec { agent_id, grant, action, caller_app, body_json, net } => {
+            let (aid, gid) = (parse_uuid_arg(&agent_id, "agent ")?, parse_uuid_arg(&grant, "grant ")?);
             let caller = parse_grant_caller(caller_app)?;
-            let act = SiwaServiceAction::parse(&action)
-                .ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{action}'")))?;
-            let prof = parse_profile(&profile).ok_or_else(|| CliErr::fail(format!("Invalid --profile '{profile}'")))?;
-            let body: Option<serde_json::Value> = match body_json {
-                Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| CliErr::fail(format!("Invalid --body-json: {e}")))?),
-                None => None,
-            };
-            let mgr = mgr_for(broker_url, regents_url);
+            let act = SiwaServiceAction::parse(&action).ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{action}'")))?;
+            let body = body_json.map(|raw| serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| CliErr::fail(format!("Invalid --body-json: {e}")))).transpose()?;
+            let (mgr, prof) = open_net(net)?;
             let res = block_on_current_thread("cloak siwa runtime", mgr.execute_typed_action(aid, gid, caller, act, body.as_ref(), prof))?
                 .ctx("cloak siwa exec")?;
             Ok(emit_json_or(json, &res, |r| {
                 println!("Executed {} ({} {}) -> HTTP {} (remaining calls: {})", r.action.as_str(), r.method, r.url, r.http_status, r.remaining_calls);
             }))
         }
-        SiwaAction::Audit { limit, json } => {
+        SiwaAction::Audit { limit } => {
             let entries = default_mgr().read_audit_log(limit).ctx("cloak siwa audit")?;
             Ok(emit_json_or(json, &entries, |items| {
-                if items.is_empty() {
-                    println!("No SIWA audit entries recorded yet.");
-                }
+                if items.is_empty() { println!("No SIWA audit entries recorded yet."); }
                 for e in items {
                     println!("[{}] {}  {}  decision={}  {}", e.recorded_at.to_rfc3339(), e.action, e.subject, e.decision, e.summary);
                 }

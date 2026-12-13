@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Globe, Laptop, Play, Shield, ShieldAlert, ShieldOff, Sliders, Square } from "lucide-react";
 import type { NetworkTelemetrySnapshotDto } from "../types/cloak";
 import { formatInt } from "../lib/format";
-import { useTauriEvent } from "../lib/hooks";
+import { useDismissOnOutsideOrEscape, useTauriEvent } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { IDLE_NETWORK_TELEMETRY, buildWavePath, formatCompactBytes, formatCompactRate, isPolicyAnomaly, sigilPresentation } from "../lib/networkTelemetry";
 import { CopyButton, KvList } from "./primitives";
@@ -47,13 +47,7 @@ export function NetworkTrafficSigil({ telemetry: propTelemetry, torRunning, torS
     const onChange = () => setReduceMotion(mq.matches); mq.addEventListener?.("change", onChange);
     return () => mq.removeEventListener?.("change", onChange);
   }, []);
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); btnRef.current?.focus(); } };
-    window.addEventListener("mousedown", onDown); window.addEventListener("keydown", onKey);
-    return () => { window.removeEventListener("mousedown", onDown); window.removeEventListener("keydown", onKey); };
-  }, [open]);
+  useDismissOnOutsideOrEscape(open, wrapRef, (via) => { setOpen(false); if (via === "escape") btnRef.current?.focus(); });
 
   const snap = propTelemetry ?? liveTelemetry ?? IDLE_NETWORK_TELEMETRY;
   const pres = sigilPresentation(snap), anomaly = isPolicyAnomaly(snap.verdict), hasFlow = snap.uploadBps > 0 || snap.downloadBps > 0;

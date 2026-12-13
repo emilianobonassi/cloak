@@ -1,7 +1,8 @@
-import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useRef, type ReactNode } from "react";
 import Markdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
+import { useCopyText } from "../lib/hooks";
 
 const MathAnswerText = lazy(() => import("./MathAnswerText"));
 const PLAIN_REMARK: Options["remarkPlugins"] = [remarkGfm];
@@ -15,19 +16,11 @@ function Address({ words, address }: { words: ReactNode; address: string }) {
 }
 
 function CodeBlock({ children }: { children?: ReactNode }) {
-  const pre = useRef<HTMLPreElement>(null), timer = useRef<number>(undefined);
-  const [copied, setCopied] = useState(false);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  const copy = () => {
-    void navigator.clipboard.writeText((pre.current?.textContent ?? "").replace(/\n$/, "")).then(() => {
-      setCopied(true); window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setCopied(false), 1500);
-    }, () => {});
-  };
+  const pre = useRef<HTMLPreElement>(null), { copiedKey, copy } = useCopyText(), copied = copiedKey !== null;
   return (
     <div className="answer-code">
       <pre ref={pre} tabIndex={0}>{children}</pre>
-      <button type="button" onClick={copy} aria-label={copied ? "Copied" : "Copy code"} title={copied ? "Copied" : "Copy code"} data-copied={copied || undefined}>
+      <button type="button" onClick={() => void copy((pre.current?.textContent ?? "").replace(/\n$/, ""))} aria-label={copied ? "Copied" : "Copy code"} title={copied ? "Copied" : "Copy code"} data-copied={copied || undefined}>
         {copied ? <><Check aria-hidden="true" className="h-3 w-3" /><span>Copied</span></> : <Copy aria-hidden="true" className="h-3 w-3" />}
       </button>
     </div>

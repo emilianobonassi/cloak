@@ -49,39 +49,25 @@ public enum Reason: String, Codable, Sendable, CaseIterable {
     case workerUnavailable = "worker_unavailable", workerStopped = "worker_stopped"
     case guestFailed = "guest_failed", checkFailed = "check_failed"
 
-    public var title: String {
+    private var details: (title: String, remedy: String) {
         switch self {
-        case .unsupportedHardware: "This Mac isn't supported."
-        case .partMissing: "Part of Cloak is missing."
-        case .partChanged: "Part of Cloak has changed."
-        case .modelMissing: "The model isn't installed."
-        case .modelChanged: "The model has changed."
-        case .modelUnreadable: "Cloak can't open this model."
-        case .torUnavailable: "Couldn't connect to Tor."
-        case .torStopped: "Tor stopped."
-        case .workerUnavailable: "The model couldn't load."
-        case .workerStopped: "The model stopped."
-        case .guestFailed: "The workspace stopped."
-        case .checkFailed: "The startup check failed."
+        case .unsupportedHardware: ("This Mac isn't supported.", "It likely lacks Apple silicon or enough memory for the model. Use a Mac with Apple silicon and more memory.")
+        case .partMissing: ("Part of Cloak is missing.", "A file Cloak needs may have been moved or deleted. Reinstall Cloak.")
+        case .partChanged: ("Part of Cloak has changed.", "A file Cloak needs may have been edited or replaced. Reinstall Cloak.")
+        case .modelMissing: ("The model isn't installed.", "Its download may not have finished. Download the model, then start again.")
+        case .modelChanged: ("The model has changed.", "A file in its folder may have been added or edited. Delete the model's folder, download it again, then start again.")
+        case .modelUnreadable: ("Cloak can't open this model.", "This version of Cloak may not support it. Choose another model, or update Cloak.")
+        case .torUnavailable: ("Couldn't connect to Tor.", "The internet may be down, or this network may block Tor. Check your connection, then start again.")
+        case .torStopped: ("Tor stopped.", "It may have quit unexpectedly, or been closed by another app. Start again.")
+        case .workerUnavailable: ("The model couldn't load.", "Other apps may be using the memory it needs. Quit some, then start again.")
+        case .workerStopped: ("The model stopped.", "It may have run out of memory. Quit some apps, then start again.")
+        case .guestFailed: ("The workspace stopped.", "This Mac may be short of memory, or Keychain couldn't unlock Cloak's Anon Inference wallet. Quit some apps or unlock Keychain, then start again.")
+        case .checkFailed: ("The startup check failed.", "The Mac may have been too busy to finish it in time. Start again.")
         }
     }
 
-    public var remedy: String {
-        switch self {
-        case .unsupportedHardware: "It likely lacks Apple silicon or enough memory for the model. Use a Mac with Apple silicon and more memory."
-        case .partMissing: "A file Cloak needs may have been moved or deleted. Reinstall Cloak."
-        case .partChanged: "A file Cloak needs may have been edited or replaced. Reinstall Cloak."
-        case .modelMissing: "Its download may not have finished. Download the model, then start again."
-        case .modelChanged: "A file in its folder may have been added or edited. Delete the model's folder, download it again, then start again."
-        case .modelUnreadable: "This version of Cloak may not support it. Choose another model, or update Cloak."
-        case .torUnavailable: "The internet may be down, or this network may block Tor. Check your connection, then start again."
-        case .torStopped: "It may have quit unexpectedly, or been closed by another app. Start again."
-        case .workerUnavailable: "Other apps may be using the memory it needs. Quit some, then start again."
-        case .workerStopped: "It may have run out of memory. Quit some apps, then start again."
-        case .guestFailed: "This Mac may be short of memory, or Keychain couldn't unlock Cloak's Anon Inference wallet. Quit some apps or unlock Keychain, then start again."
-        case .checkFailed: "The Mac may have been too busy to finish it in time. Start again."
-        }
-    }
+    public var title: String { details.title }
+    public var remedy: String { details.remedy }
 }
 
 public enum NextAction: String, Codable, Sendable, CaseIterable { case start, pause, wait, none }

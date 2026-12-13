@@ -15,7 +15,7 @@ use sha3::{Digest, Keccak256};
 use crate::{
     InteropError,
     envelope::{LeanPcsProofFrame, PcsOpeningClaim},
-    hex0x,
+    hex0x, keccak_parts,
     spec_profile::{HidingMode, SpecFingerprint},
     traits::{
         EvidenceLevel, HidingAttestation, LocalProofBundle, MembershipProofRequest, ProofClass,
@@ -55,7 +55,7 @@ impl PrototypeKeccakMerkleProver {
         let mut current: [u8; 32] = Keccak256::digest(&leaf_preimage).into();
         let mut idx = leaf_index;
         for level in 0..KECCAK_MERKLE_DEPTH {
-            let sibling = keccak_tagged(b"cloak-synthetic-sibling:", &[&seed_tag.to_be_bytes(), &[level]]);
+            let sibling = keccak_parts(&[b"cloak-synthetic-sibling:", &seed_tag.to_be_bytes(), &[level]]);
             siblings.push(sibling);
             current = merkle_step(&current, &sibling, idx);
             idx >>= 1;
@@ -127,7 +127,11 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
         }
 
         // 2. Build a length-framed Fiat-Shamir PIOP transcript (no raw leaf preimage!).
-        let piop_key = keccak_tagged(b"leanpcs/piop-key/keccak-merkle-d32/v0:", &[&[request.tree_depth], &request.expected_root]);
+        let piop_key = keccak_parts(&[
+            b"leanpcs/piop-key/keccak-merkle-d32/v0:",
+            &[request.tree_depth],
+            &request.expected_root,
+        ]);
         let verifier_key =
             LeanPcsProofFrame::expected_verifier_key(&PROTOTYPE_MERKLE_PIOP_ADDRESS, &piop_key);
 
@@ -142,16 +146,15 @@ impl ProofProvider for PrototypeKeccakMerkleProver {
                 h.update(layer);
             }
             let d1: [u8; 32] = h.finalize().into();
-            let d2 = keccak_tagged(b"leanpcs/proto-gf192-commit-ext/v0:", &[&d1]);
+            let d2 = keccak_parts(&[b"leanpcs/proto-gf192-commit-ext/v0:", &d1]);
             [d1, d2].concat()
         };
 
         // Derive Fiat-Shamir evaluation coordinates & multilinear evaluation claim.
         let mut eval_point = Vec::with_capacity(4);
-        let mut fs_state =
-            keccak_tagged(b"leanpcs/fs-init/v0:", &[&verifier_key, &commitment]);
+        let mut fs_state = keccak_parts(&[b"leanpcs/fs-init/v0:", &verifier_key, &commitment]);
         for round in 0u8..4 {
-            fs_state = keccak_tagged(b"leanpcs/fs-chal/v0:", &[&[round], &fs_state]);
+            fs_state = keccak_parts(&[b"leanpcs/fs-chal/v0:", &[round], &fs_state]);
             eval_point.push(fs_state);
         }
         let claimed_value = {
@@ -244,25 +247,13 @@ fn enforce_non_zk_guard(
     Ok(())
 }
 
-fn keccak_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Keccak256::new();
-    h.update(tag);
-    for p in parts {
-        h.update(p);
-    }
-    h.finalize().into()
-}
-
 fn merkle_step(current: &[u8; 32], sibling: &[u8; 32], idx: u64) -> [u8; 32] {
     let (left, right) = if idx & 1 == 0 {
         (current, sibling)
     } else {
         (sibling, current)
     };
-    let mut h = Keccak256::new();
-    h.update(left);
-    h.update(right);
-    h.finalize().into()
+    keccak_parts(&[left, right])
 }
 
 #[cfg(feature = "leanpcs-whir")]
@@ -303,35 +294,6 @@ pub struct UpstreamWhirProofTelemetry {
     pub peak_rss_bytes: u64,
 }
 
-/// Typed wrapper for upstream plain-WHIR prover (`leanPCS @ db77697f`), enforcing
-/// compile-time `HidingMode::NonZkPrototypeGf192` regardless of caller-supplied `SpecFingerprint`.
-#[cfg(feature = "leanpcs-whir")]
-pub struct UpstreamWhirProver {
-    spec: SpecFingerprint,
-}
-
-#[cfg(feature = "leanpcs-whir")]
-impl UpstreamWhirProver {
-    pub const COMPILED_HIDING_MODE: HidingMode = HidingMode::NonZkPrototypeGf192;
-
-    pub fn new(spec: SpecFingerprint) -> Self {
-        Self { spec }
-    }
-
-    pub const fn compiled_hiding_mode(&self) -> HidingMode {
-        Self::COMPILED_HIDING_MODE
-    }
-
-    pub fn prove_whir_claim(
-        &self,
-        classification: WitnessClassification,
-        num_variables: u8,
-        seed_tag: u64,
-    ) -> Result<UpstreamWhirProofTelemetry, InteropError> {
-        run_upstream_whir_pcs_roundtrip(&self.spec, classification, num_variables, seed_tag)
-    }
-}
-
 #[cfg(feature = "leanpcs-whir")]
 pub fn run_upstream_whir_pcs_roundtrip(
     spec: &SpecFingerprint,
@@ -339,7 +301,7 @@ pub fn run_upstream_whir_pcs_roundtrip(
     num_variables: u8,
     seed_tag: u64,
 ) -> Result<UpstreamWhirProofTelemetry, InteropError> {
-    let compiled = UpstreamWhirProver::COMPILED_HIDING_MODE;
+    let compiled = HidingMode::NonZkPrototypeGf192;
     enforce_non_zk_guard(spec, compiled, classification, "upstream leanPCS WHIR is not zero-knowledge")?;
     let n = usize::from(num_variables);
     if !(pcs_claim::MIN_VARIABLES..=pcs_claim::MAX_VARIABLES).contains(&n) {

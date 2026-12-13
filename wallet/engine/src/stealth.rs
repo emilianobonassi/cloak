@@ -275,24 +275,22 @@ pub struct ResolvedEnsRecord {
 
 pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
     let url = Url::parse(raw).map_err(|_| Failure::rejected("CCIP-Read gateway URL is malformed.", "ens ccip_url_invalid"))?;
-    if url.scheme() != "https" {
-        return Err(Failure::rejected("CCIP-Read gateway must use HTTPS (HTTP and non-web schemes are blocked).", "ens ccip_non_https"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(Failure::rejected("CCIP-Read gateway URL cannot embed credentials.", "ens ccip_credentials"));
-    }
+    Failure::reject_any(&[
+        (url.scheme() != "https", "CCIP-Read gateway must use HTTPS (HTTP and non-web schemes are blocked).", "ens ccip_non_https"),
+        (!url.username().is_empty() || url.password().is_some(), "CCIP-Read gateway URL cannot embed credentials.", "ens ccip_credentials"),
+    ])?;
     let host = url.host_str().ok_or_else(|| Failure::rejected("CCIP-Read gateway has no host.", "ens ccip_no_host"))?.to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
-        return Err(Failure::rejected("CCIP-Read gateway host targets a local/private domain.", "ens ccip_ssrf_host"));
-    }
+    Failure::reject_if(
+        host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal"),
+        "CCIP-Read gateway host targets a local/private domain.",
+        "ens ccip_ssrf_host",
+    )?;
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         let forbidden = match ip {
             IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast(),
             IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unique_local() || v6.is_unicast_link_local(),
         };
-        if forbidden {
-            return Err(Failure::rejected("CCIP-Read gateway IP literal targets a private/loopback address.", "ens ccip_ssrf_ip"));
-        }
+        Failure::reject_if(forbidden, "CCIP-Read gateway IP literal targets a private/loopback address.", "ens ccip_ssrf_ip")?;
     }
     Ok(url)
 }

@@ -40,12 +40,15 @@ pub fn header_bytes(key_id: u8) -> [u8; 7] {
     out
 }
 
+fn to_array<const N: usize>(slice: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    out
+}
+
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let tag = hmac::sign(&k, data);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
-    out
+    to_array(hmac::sign(&k, data).as_ref())
 }
 
 fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out_len: usize) -> Vec<u8> {
@@ -94,24 +97,15 @@ fn key_schedule_base(shared_secret: &[u8; 32], info: &[u8]) -> ([u8; NK], [u8; N
     ks_ctx.extend_from_slice(&info_hash);
 
     let secret = labeled_extract(shared_secret, b"secret", b"", SUITE_ID_HPKE);
-    let key_vec = labeled_expand(&secret, b"key", &ks_ctx, NK, SUITE_ID_HPKE);
-    let nonce_vec = labeled_expand(&secret, b"base_nonce", &ks_ctx, NN, SUITE_ID_HPKE);
-    let exp_vec = labeled_expand(&secret, b"exp", &ks_ctx, 32, SUITE_ID_HPKE);
-
-    let mut key = [0u8; NK];
-    let mut nonce = [0u8; NN];
-    let mut exp = [0u8; 32];
-    key.copy_from_slice(&key_vec);
-    nonce.copy_from_slice(&nonce_vec);
-    exp.copy_from_slice(&exp_vec);
-    (key, nonce, exp)
+    (
+        to_array(&labeled_expand(&secret, b"key", &ks_ctx, NK, SUITE_ID_HPKE)),
+        to_array(&labeled_expand(&secret, b"base_nonce", &ks_ctx, NN, SUITE_ID_HPKE)),
+        to_array(&labeled_expand(&secret, b"exp", &ks_ctx, 32, SUITE_ID_HPKE)),
+    )
 }
 
 fn hpke_export(exporter_secret: &[u8; 32], context: &[u8]) -> [u8; 32] {
-    let v = labeled_expand(exporter_secret, b"sec", context, 32, SUITE_ID_HPKE);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&v);
-    out
+    to_array(&labeled_expand(exporter_secret, b"sec", context, 32, SUITE_ID_HPKE))
 }
 
 fn derive_dhkem_shared_secret(dh: &[u8], enc: &[u8], pk_r: &[u8]) -> [u8; 32] {
@@ -119,10 +113,7 @@ fn derive_dhkem_shared_secret(dh: &[u8], enc: &[u8], pk_r: &[u8]) -> [u8; 32] {
     kem_ctx.extend_from_slice(enc);
     kem_ctx.extend_from_slice(pk_r);
     let eae_prk = labeled_extract(b"", b"eae_prk", dh, SUITE_ID_KEM);
-    let ss = labeled_expand(&eae_prk, b"shared_secret", &kem_ctx, 32, SUITE_ID_KEM);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&ss);
-    out
+    to_array(&labeled_expand(&eae_prk, b"shared_secret", &kem_ctx, 32, SUITE_ID_KEM))
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -149,8 +140,7 @@ pub fn encapsulate_request(
     let eph_pk = eph_sk
         .compute_public_key()
         .map_err(|_| OpenGradientError::Crypto("X25519 public key computation failed".into()))?;
-    let mut enc = [0u8; 32];
-    enc.copy_from_slice(eph_pk.as_ref());
+    let enc: [u8; 32] = to_array(eph_pk.as_ref());
 
     let peer_pk = agreement::UnparsedPublicKey::new(&agreement::X25519, recipient_pk_raw);
     let shared_secret = agreement::agree_ephemeral(eph_sk, &peer_pk, |dh| {
@@ -193,18 +183,21 @@ pub(crate) fn encapsulate_with_shared_secret(
     Ok(EncapsulatedRequest { wire, enc, response_secret, chunked_response_secret })
 }
 
-fn derive_response_keys(response_secret: &[u8; 32], enc: &[u8; 32], response_nonce: &[u8]) -> ([u8; NK], [u8; NN]) {
+fn open_response_cipher(
+    response_secret: &[u8; 32],
+    enc: &[u8; 32],
+    response_nonce: &[u8],
+) -> Result<(ChaCha20Poly1305, [u8; NN]), OpenGradientError> {
     let mut salt = Vec::with_capacity(enc.len() + response_nonce.len());
     salt.extend_from_slice(enc);
     salt.extend_from_slice(response_nonce);
     let prk = hmac_sha256(&salt, response_secret);
-    let key_v = hkdf_expand_sha256(&prk, b"key", NK);
-    let nonce_v = hkdf_expand_sha256(&prk, b"nonce", NN);
-    let mut key = [0u8; NK];
-    let mut nonce = [0u8; NN];
-    key.copy_from_slice(&key_v);
-    nonce.copy_from_slice(&nonce_v);
-    (key, nonce)
+    let mut key: [u8; NK] = to_array(&hkdf_expand_sha256(&prk, b"key", NK));
+    let nonce: [u8; NN] = to_array(&hkdf_expand_sha256(&prk, b"nonce", NN));
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| OpenGradientError::Crypto("invalid ChaCha20 response key".into()))?;
+    key.zeroize();
+    Ok((cipher, nonce))
 }
 
 /// Opens a single-shot RFC 9458 OHTTP response (`response_nonce(32) || ciphertext`).
@@ -216,10 +209,7 @@ pub fn decrypt_single_response(
     if sealed.len() <= NK + 16 {
         return Err(OpenGradientError::Crypto("malformed or truncated single-shot OHTTP response".into()));
     }
-    let (mut key, nonce) = derive_response_keys(response_secret, enc, &sealed[..NK]);
-    let cipher = ChaCha20Poly1305::new_from_slice(&key)
-        .map_err(|_| OpenGradientError::Crypto("invalid ChaCha20 response key".into()))?;
-    key.zeroize();
+    let (cipher, nonce) = open_response_cipher(response_secret, enc, &sealed[..NK])?;
     cipher
         .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[NK..], aad: b"" })
         .map_err(|_| OpenGradientError::VerificationFailed("OHTTP single-shot AEAD tag authentication failed".into()))
@@ -258,10 +248,7 @@ pub fn decrypt_chunked_response(
     if sealed.len() <= NK {
         return Err(OpenGradientError::VerificationFailed("chunked OHTTP response ended before header".into()));
     }
-    let (mut key, base_nonce) = derive_response_keys(chunked_response_secret, enc, &sealed[..NK]);
-    let cipher = ChaCha20Poly1305::new_from_slice(&key)
-        .map_err(|_| OpenGradientError::Crypto("invalid ChaCha20 chunk key".into()))?;
-    key.zeroize();
+    let (cipher, base_nonce) = open_response_cipher(chunked_response_secret, enc, &sealed[..NK])?;
 
     let mut pos = NK;
     let mut counter: u64 = 0;
@@ -277,24 +264,24 @@ pub fn decrypt_chunked_response(
         for i in 0..8 {
             nonce[4 + i] ^= ctr_bytes[i];
         }
+        let (ct, aad, err_msg, next) = if chunk_len == 0 {
+            (&sealed[next_pos..], &b"final"[..], "OHTTP final chunk failed AEAD authentication", sealed.len())
+        } else {
+            let end = next_pos
+                .checked_add(chunk_len)
+                .filter(|&e| e <= sealed.len())
+                .ok_or_else(|| OpenGradientError::VerificationFailed("truncated chunk in OHTTP stream".into()))?;
+            (&sealed[next_pos..end], &b""[..], "OHTTP stream chunk failed AEAD authentication", end)
+        };
+        let pt = cipher
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: ct, aad })
+            .map_err(|_| OpenGradientError::VerificationFailed(err_msg.into()))?;
+        out.extend_from_slice(&pt);
         if chunk_len == 0 {
-            let final_ct = &sealed[next_pos..];
-            let pt = cipher
-                .decrypt(Nonce::from_slice(&nonce), Payload { msg: final_ct, aad: b"final" })
-                .map_err(|_| OpenGradientError::VerificationFailed("OHTTP final chunk failed AEAD authentication".into()))?;
-            out.extend_from_slice(&pt);
             saw_final = true;
             break;
         }
-        if next_pos.checked_add(chunk_len).is_none_or(|end| end > sealed.len()) {
-            return Err(OpenGradientError::VerificationFailed("truncated chunk in OHTTP stream".into()));
-        }
-        let ct = &sealed[next_pos..next_pos + chunk_len];
-        let pt = cipher
-            .decrypt(Nonce::from_slice(&nonce), Payload { msg: ct, aad: b"" })
-            .map_err(|_| OpenGradientError::VerificationFailed("OHTTP stream chunk failed AEAD authentication".into()))?;
-        out.extend_from_slice(&pt);
-        pos = next_pos + chunk_len;
+        pos = next;
         counter = counter.saturating_add(1);
     }
 
@@ -314,8 +301,7 @@ pub(crate) mod test_helpers {
         response_nonce: [u8; 32],
         plaintext: &[u8],
     ) -> Vec<u8> {
-        let (key, nonce) = derive_response_keys(response_secret, enc, &response_nonce);
-        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let (cipher, nonce) = open_response_cipher(response_secret, enc, &response_nonce).unwrap();
         let ct = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: b"" }).unwrap();
         let mut out = response_nonce.to_vec();
         out.extend_from_slice(&ct);
@@ -329,8 +315,7 @@ pub(crate) mod test_helpers {
         chunks: &[&[u8]],
         final_chunk: &[u8],
     ) -> Vec<u8> {
-        let (key, base_nonce) = derive_response_keys(chunked_secret, enc, &response_nonce);
-        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let (cipher, base_nonce) = open_response_cipher(chunked_secret, enc, &response_nonce).unwrap();
         let mut out = response_nonce.to_vec();
         let mut counter: u64 = 0;
         for ch in chunks {

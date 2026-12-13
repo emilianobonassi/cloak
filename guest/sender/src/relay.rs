@@ -5,24 +5,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::network::TransactionBuilder;
 use alloy::primitives::{Address, Bytes, B256, U256};
-use alloy::providers::{Provider, ProviderBuilder};
-use alloy::rpc::client::ClientBuilder;
+use alloy::providers::Provider;
 use alloy::rpc::types::TransactionRequest;
 use alloy::sol_types::{SolCall, SolStruct};
 use mpp::protocol::methods::tempo::CHAIN_ID as TEMPO_CHAIN_ID;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tempo_alloy::contracts::precompiles::ITIP20;
-use tempo_alloy::TempoNetwork;
 
 use crate::arc::{
     connect_domain_signer, require_success_receipt, ARC_CHAIN_ID, ARC_DOMAIN,
     ARC_MIN_GAS_RESERVE_MICROS, ETH_CHAIN_ID,
 };
 use crate::{
-    fresh, sign_hash_hex, signer, submit_tempo_call, usdc as tempo_usdc, usdc_on_base,
-    with_base_rpc, Amount, Code, Network, Stop, BASE_CHAIN, BASE_USDC, IERC20, TEMPO_RPC_FALLBACK,
-    TEMPO_RPC_URL,
+    connect_verified_tempo_rpc, fresh, sign_hash_hex, signer, submit_tempo_call,
+    usdc as tempo_usdc, usdc_on_base, with_base_rpc, Amount, Code, Network, Stop, BASE_CHAIN,
+    BASE_USDC, IERC20,
 };
 
 pub const RELAY_API_BASE: &str = "https://api.relay.link";
@@ -68,6 +66,30 @@ pub struct BasePermitPayload {
     pub api: String,
 }
 
+async fn relay_json_response(resp: reqwest::Response, label: &str, err_prefix: &str, fallback_msg: &str) -> Result<Value, Stop> {
+    let status = resp.status();
+    let payload: Value = resp.json().await.map_err(|e| Stop::failed(format!("{label} JSON: {e}")))?;
+    if !status.is_success() {
+        let msg = payload.get("message").and_then(Value::as_str).unwrap_or(fallback_msg);
+        return Err(Stop::failed(format!("{err_prefix} ({status}): {msg}")));
+    }
+    Ok(payload)
+}
+
+fn parse_json_field<T: std::str::FromStr>(v: &Value, key: &str, err: &str) -> Result<T, Stop> {
+    v.get(key).and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(|| Stop::failed(err))
+}
+
+fn check_bridge_balance(balance: U256, value: U256, reserve: U256, asset: &str, gas_msg: &str) -> Result<(), Stop> {
+    if balance < value {
+        return Err(Stop::new(Code::NoFunds, format!("insufficient {asset} balance for Relay bridge deposit")));
+    }
+    if balance - value < reserve {
+        return Err(Stop::new(Code::NoFunds, gas_msg));
+    }
+    Ok(())
+}
+
 pub async fn relay_quote(
     network: &Network, origin_chain_id: u64, destination_chain_id: u64,
     user: Address, recipient: Address, amount_atomic: &str,
@@ -85,12 +107,7 @@ pub async fn relay_quote(
         "amount": amt, "tradeType": "EXACT_INPUT", "usePermit": use_permit, "useDepositAddress": use_deposit_address,
     });
     let resp = network.rpc_client(&fresh())?.post(format!("{RELAY_API_BASE}/quote/v2")).json(&body).send().await?;
-    let status = resp.status();
-    let payload: Value = resp.json().await.map_err(|e| Stop::failed(format!("Relay quote JSON: {e}")))?;
-    if !status.is_success() {
-        let msg = payload.get("message").and_then(Value::as_str).unwrap_or("Relay quote request failed");
-        return Err(Stop::failed(format!("Relay ({status}): {msg}")));
-    }
+    let payload = relay_json_response(resp, "Relay quote", "Relay", "Relay quote request failed").await?;
     parse_relay_quote_response(&payload, origin_chain_id, destination_chain_id, user, amt, use_permit)
 }
 
@@ -118,21 +135,17 @@ pub fn parse_relay_quote_response(
         let ptype = sign.get("primaryType").and_then(Value::as_str).unwrap_or("");
         if ptype != "ReceiveWithAuthorization" { return Err(Stop::failed(format!("unexpected Relay permit primaryType '{ptype}'"))); }
         let domain = sign.get("domain").ok_or_else(|| Stop::failed("Relay permit missing EIP-712 domain"))?;
-        let verifying: Address = domain.get("verifyingContract").and_then(Value::as_str).and_then(|s| s.parse().ok())
-            .ok_or_else(|| Stop::failed("Relay permit invalid verifyingContract"))?;
+        let verifying: Address = parse_json_field(domain, "verifyingContract", "Relay permit invalid verifyingContract")?;
         if domain.get("chainId").and_then(Value::as_u64).unwrap_or(0) != BASE_CHAIN || verifying != BASE_USDC {
             return Err(Stop::failed("Relay permit domain does not match Base USDC (chain 8453)"));
         }
         let msg = sign.get("value").ok_or_else(|| Stop::failed("Relay permit missing message value"))?;
-        let from: Address = msg.get("from").and_then(Value::as_str).and_then(|s| s.parse().ok())
-            .ok_or_else(|| Stop::failed("Relay permit invalid from address"))?;
-        let to: Address = msg.get("to").and_then(Value::as_str).and_then(|s| s.parse().ok())
-            .ok_or_else(|| Stop::failed("Relay permit invalid to address"))?;
+        let from: Address = parse_json_field(msg, "from", "Relay permit invalid from address")?;
+        let to: Address = parse_json_field(msg, "to", "Relay permit invalid to address")?;
         let value_str = msg.get("value").and_then(Value::as_str).ok_or_else(|| Stop::failed("Relay permit missing value"))?;
         let valid_after = json_u64(msg, "validAfter").unwrap_or(0);
         let valid_before = json_u64(msg, "validBefore").ok_or_else(|| Stop::failed("Relay permit missing validBefore"))?;
-        let nonce: B256 = msg.get("nonce").and_then(Value::as_str).and_then(|s| s.parse().ok())
-            .ok_or_else(|| Stop::failed("Relay permit invalid bytes32 nonce"))?;
+        let nonce: B256 = parse_json_field(msg, "nonce", "Relay permit invalid bytes32 nonce")?;
         if from != expected_user { return Err(Stop::failed("Relay permit signer mismatch (from != local Base wallet)")); }
         if to.is_zero() { return Err(Stop::failed("Relay permit recipient cannot be zero")); }
         if value_str != expected_amount { return Err(Stop::failed(format!("Relay permit value mismatch: requested {expected_amount}, got {value_str}"))); }
@@ -172,12 +185,7 @@ pub async fn relay_status(network: &Network, request_id: &str) -> Result<Value, 
     let trimmed = request_id.trim();
     if !is_valid_request_id(trimmed) { return Err(Stop::failed("invalid Relay requestId")); }
     let resp = network.rpc_client(&fresh())?.get(format!("{RELAY_API_BASE}/intents/status/v3?requestId={trimmed}")).send().await?;
-    let status = resp.status();
-    let payload: Value = resp.json().await.map_err(|e| Stop::failed(format!("Relay status JSON: {e}")))?;
-    if !status.is_success() {
-        let msg = payload.get("message").and_then(Value::as_str).unwrap_or("Relay status check failed");
-        return Err(Stop::failed(format!("Relay status ({status}): {msg}")));
-    }
+    let payload = relay_json_response(resp, "Relay status", "Relay status", "Relay status check failed").await?;
     let str_list = |k: &str| -> Vec<String> {
         payload.get(k).and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect()).unwrap_or_default()
@@ -198,12 +206,7 @@ pub async fn relay_arc_deposit(network: &Network, key: &crate::SecretKey, to: Ad
     let scale = U256::from(1_000_000_000_000u64);
     let value_wei = U256::from(amount_micros.0) * scale;
     let balance = provider.get_balance(from).await?;
-    if balance < value_wei {
-        return Err(Stop::new(Code::NoFunds, "insufficient Arc USDC balance for Relay bridge deposit"));
-    }
-    if balance - value_wei < U256::from(ARC_MIN_GAS_RESERVE_MICROS) * scale {
-        return Err(Stop::new(Code::NoFunds, "leave at least $0.01 Arc USDC for native gas before bridging"));
-    }
+    check_bridge_balance(balance, value_wei, U256::from(ARC_MIN_GAS_RESERVE_MICROS) * scale, "Arc USDC", "leave at least $0.01 Arc USDC for native gas before bridging")?;
     let pending = provider.send_transaction(TransactionRequest::default().with_to(to).with_value(value_wei)).await?;
     let tx_hash = *pending.tx_hash();
     let confirmed = match pending.get_receipt().await {
@@ -218,30 +221,11 @@ pub async fn relay_tempo_deposit(network: &Network, key: &crate::SecretKey, to: 
     if to.is_zero() { return Err(Stop::failed("Relay deposit address cannot be zero")); }
     let pk = signer(key)?;
     let from = pk.address();
-    let mut urls = vec![network.rpc.as_str()];
-    if network.rpc == TEMPO_RPC_URL { urls.push(TEMPO_RPC_FALLBACK); }
-    let (mut selected, mut last_err) = (None, None);
-    for raw_url in urls {
-        let parsed: reqwest::Url = match raw_url.parse() {
-            Ok(u) => u,
-            Err(e) => { last_err = Some(Stop::failed(format!("Tempo RPC URL: {e}"))); continue; }
-        };
-        let cand = ProviderBuilder::<_, _, TempoNetwork>::default()
-            .connect_client(ClientBuilder::default().http_with_client(network.client(&fresh())?, parsed));
-        match cand.get_chain_id().await {
-            Ok(TEMPO_CHAIN_ID) => { selected = Some(cand); break; }
-            Ok(other) => last_err = Some(Stop::failed(format!("Tempo RPC chain ID mismatch: expected {TEMPO_CHAIN_ID}, got {other}"))),
-            Err(e) => last_err = Some(Stop::from(e)),
-        }
-    }
-    let rpc = selected.ok_or_else(|| last_err.unwrap_or_else(|| Stop::failed("Tempo RPC unavailable")))?;
+    let rpc = connect_verified_tempo_rpc(network).await?;
     let token = tempo_usdc();
     let balance = ITIP20::new(token, &rpc).balanceOf(from).call().await?;
     let value = U256::from(amount_micros.0);
-    if balance < value { return Err(Stop::new(Code::NoFunds, "insufficient Tempo USDC.e balance for Relay bridge deposit")); }
-    if balance - value < U256::from(TEMPO_MIN_GAS_RESERVE_MICROS) {
-        return Err(Stop::new(Code::NoFunds, "leave at least $0.01 Tempo USDC.e for network gas before bridging"));
-    }
+    check_bridge_balance(balance, value, U256::from(TEMPO_MIN_GAS_RESERVE_MICROS), "Tempo USDC.e", "leave at least $0.01 Tempo USDC.e for network gas before bridging")?;
     let input = Bytes::from(IERC20::transferCall { to, value }.abi_encode());
     let tx_hash = submit_tempo_call(&rpc, &pk, token, input, "Tempo Relay deposit").await?;
     Ok(json!({ "txHash": format!("{tx_hash:#x}"), "chainId": TEMPO_CHAIN_ID, "from": format!("{from:#x}"), "to": format!("{to:#x}"), "amountMicros": amount_micros, "confirmed": true }))

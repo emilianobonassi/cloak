@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
-use crate::{CryptoPosture, InteropError, envelope::DependencyEnvelope, hex0x};
+use crate::{CryptoPosture, InteropError, envelope::DependencyEnvelope, hex0x, keccak_parts};
 
 /// Plain-language review intent presented to the user before authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,12 +166,12 @@ pub fn compute_local_clear_signing_digest(
 ) -> [u8; 32] {
     let encoded_intent =
         serde_json::to_vec(intent).expect("HumanReadableIntent serialization is infallible");
-    let mut h = Keccak256::new();
-    h.update(b"cloak/clear-signing-audit/v1:");
-    h.update((encoded_intent.len() as u32).to_be_bytes());
-    h.update(&encoded_intent);
-    h.update(canonical_signing_hash);
-    h.finalize().into()
+    keccak_parts(&[
+        b"cloak/clear-signing-audit/v1:",
+        &(encoded_intent.len() as u32).to_be_bytes(),
+        &encoded_intent,
+        canonical_signing_hash,
+    ])
 }
 
 /// Local-only witness sensitivity guardrail.

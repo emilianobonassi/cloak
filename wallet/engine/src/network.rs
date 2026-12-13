@@ -162,35 +162,11 @@ impl Network {
             Network::Ethereum => ChainConfig::mainnet(),
             Network::Arbitrum => chains::arbitrum_railgun_config(),
             Network::Polygon => chains::polygon_railgun_config(),
-            Network::Base => ChainConfig::new(
-                8_453,
-                Address::ZERO,
-                0,
-                Address::ZERO,
-                chains::BASE_WETH,
-                0,
-                0,
-                "",
-                "",
-                std::iter::empty::<&str>(),
-                None,
-                None,
-            ),
+            Network::Base => bare_chain_config(8_453, Address::ZERO, 0, Address::ZERO, chains::BASE_WETH, 0),
             Network::Sepolia => ChainConfig::sepolia(),
-            Network::Test(t) => ChainConfig::new(
-                31_337,
-                t.pool,
-                TEST_FEE_BPS,
-                t.relay_adapt,
-                t.weth,
-                t.deployment_block,
-                t.deployment_block,
-                "",
-                "",
-                std::iter::empty::<&str>(),
-                None,
-                None,
-            ),
+            Network::Test(t) => {
+                bare_chain_config(31_337, t.pool, TEST_FEE_BPS, t.relay_adapt, t.weth, t.deployment_block)
+            }
         }
     }
 
@@ -214,6 +190,30 @@ impl Network {
             _ => (format!("{wallet_id}-{}.state", self.chain_id()), None),
         }
     }
+}
+
+fn bare_chain_config(
+    chain_id: u64,
+    pool: Address,
+    fee_bps: u16,
+    relay_adapt: Address,
+    weth: Address,
+    deployment_block: u64,
+) -> ChainConfig {
+    ChainConfig::new(
+        chain_id,
+        pool,
+        fee_bps,
+        relay_adapt,
+        weth,
+        deployment_block,
+        deployment_block,
+        "",
+        "",
+        std::iter::empty::<&str>(),
+        None,
+        None,
+    )
 }
 
 fn parse_rpc_url(raw: &str, allow_http_loopback: bool) -> Result<Url, Failure> {
@@ -259,6 +259,16 @@ fn no_railgun_pool() -> Failure {
         "RAILGUN does not have a native pool on Base. Use the Privacy Pools tab on Base.",
         "railgun no_base_pool",
     )
+}
+
+macro_rules! wallet_op {
+    ($self:expr, |$w:ident| $call:expr, none => $none:expr) => {
+        match $self {
+            Railgun::Poi($w) => $call,
+            Railgun::Core($w) => $call,
+            Railgun::None { .. } => $none,
+        }
+    };
 }
 
 macro_rules! tx_op {
@@ -379,55 +389,29 @@ impl Railgun {
     }
 
     pub async fn balances(&mut self, address: RailgunAddress) -> Vec<BalanceEntry> {
-        match self {
-            Railgun::Poi(w) => w.balance(address).await,
-            Railgun::Core(w) => w.balance(address).await,
-            Railgun::None { .. } => Vec::new(),
-        }
+        wallet_op!(self, |w| w.balance(address).await, none => Vec::new())
     }
 
     pub async fn notes(&mut self, address: RailgunAddress) -> Vec<NoteEntry> {
-        match self {
-            Railgun::Poi(w) => w.notes(address).await,
-            Railgun::Core(w) => w.notes(address).await,
-            Railgun::None { .. } => Vec::new(),
-        }
+        wallet_op!(self, |w| w.notes(address).await, none => Vec::new())
     }
 
     pub fn spent_notes(&self, address: RailgunAddress) -> Vec<UtxoNote> {
-        match self {
-            Railgun::Poi(w) => w.account_state(address).map(|s| s.spent).unwrap_or_default(),
-            Railgun::Core(w) => w.account_state(address).map(|s| s.spent).unwrap_or_default(),
-            Railgun::None { .. } => Vec::new(),
-        }
+        wallet_op!(self, |w| w.account_state(address).map(|s| s.spent).unwrap_or_default(), none => Vec::new())
     }
 
     pub fn unspent_note_nullifiers(
         &self,
         address: RailgunAddress,
     ) -> std::collections::BTreeMap<(u32, u32), String> {
-        let notes = match self {
-            Railgun::Poi(w) => w.account_state(address).map(|s| s.notes).unwrap_or_default(),
-            Railgun::Core(w) => w.account_state(address).map(|s| s.notes).unwrap_or_default(),
-            Railgun::None { .. } => Vec::new(),
-        };
-        notes
+        wallet_op!(self, |w| w.account_state(address).map(|s| s.notes).unwrap_or_default(), none => Vec::new())
             .into_iter()
-            .map(|n| {
-                (
-                    (n.tree_number, n.leaf_index),
-                    format!("{:#x}", alloy::primitives::B256::from(n.nullifier)),
-                )
-            })
+            .map(|n| ((n.tree_number, n.leaf_index), format!("{:#x}", alloy::primitives::B256::from(n.nullifier))))
             .collect()
     }
 
     pub fn shield(&self) -> Result<ShieldBuilder, Failure> {
-        match self {
-            Railgun::Poi(w) => Ok(w.shield()),
-            Railgun::Core(w) => Ok(w.shield()),
-            Railgun::None { .. } => Err(no_railgun_pool()),
-        }
+        wallet_op!(self, |w| Ok(w.shield()), none => Err(no_railgun_pool()))
     }
 
     #[allow(clippy::too_many_arguments)]

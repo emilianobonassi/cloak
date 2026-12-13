@@ -9,29 +9,17 @@ public enum FirewallPreset: String, CaseIterable, Identifiable, Codable, Sendabl
     case standard, strict, paranoid
     public var id: Self { self }
 
-    public var title: String {
+    private var metadata: (title: String, symbol: String, summary: String) {
         switch self {
-        case .standard: "Standard"
-        case .strict: "Strict"
-        case .paranoid: "Paranoid"
+        case .standard: ("Standard", "shield.lefthalf.filled", "Blocks secrets, masks personal details and caps daily spend. Local and NEAR AI stay fast.")
+        case .strict: ("Strict", "shield.checkered", "Sends cloud requests through Tor, requires signed NEAR AI replies and rewrites prompts on this Mac.")
+        case .paranoid: ("Paranoid", "lock.shield.fill", "Allows only Local and Anon Inference, with Tor, cover traffic and Clipboard Guard on.")
         }
     }
 
-    public var symbol: String {
-        switch self {
-        case .standard: "shield.lefthalf.filled"
-        case .strict: "shield.checkered"
-        case .paranoid: "lock.shield.fill"
-        }
-    }
-
-    public var summary: String {
-        switch self {
-        case .standard: "Blocks secrets, masks personal details and caps daily spend. Local and NEAR AI stay fast."
-        case .strict: "Sends cloud requests through Tor, requires signed NEAR AI replies and rewrites prompts on this Mac."
-        case .paranoid: "Allows only Local and Anon Inference, with Tor, cover traffic and Clipboard Guard on."
-        }
-    }
+    public var title: String { metadata.title }
+    public var symbol: String { metadata.symbol }
+    public var summary: String { metadata.summary }
 
     public var bullets: [String] {
         switch self {

@@ -158,23 +158,13 @@ struct FeedbackBugReportSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            ViewThatFits(in: .horizontal) {
+            AdaptiveSplitRow(spacing: 6, verticalSpacing: 8, minSpacer: 4, trailingWrap: .flow) {
                 HStack(spacing: 6) {
                     attachButton
                     attachmentByteCounter
-                    Spacer(minLength: 4)
-                    feedbackPrimaryActions
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        attachButton
-                        attachmentByteCounter
-                        Spacer(minLength: 4)
-                    }
-                    TMFlowLayout(spacing: 6) {
-                        feedbackPrimaryActions
-                    }
-                }
+            } trailing: {
+                feedbackPrimaryActions
             }
             if exceedsDirectSendLimit {
                 InlineNoticeBanner("Direct Send supports up to 4 images / 10 MB — use Save Package… for larger sets.", tone: .attention)

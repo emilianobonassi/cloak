@@ -115,22 +115,13 @@ struct KnowledgeHistorySheet: View {
             let reason = displayReason(snap.reason)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(reason).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                                Text(snap.createdAt.formatted(date: .complete, time: .standard)).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                            }.frame(minWidth: 160, alignment: .leading)
-                            Spacer(minLength: 8)
-                            restoreButton(for: snap)
+                    AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 160) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(reason).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                            Text(snap.createdAt.formatted(date: .complete, time: .standard)).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                         }
-                        VStack(alignment: .leading, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(reason).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                                Text(snap.createdAt.formatted(date: .complete, time: .standard)).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                            }
-                            restoreButton(for: snap)
-                        }
+                    } trailing: {
+                        restoreButton(for: snap)
                     }
                     Text("Restoring saves a fresh checkpoint of your current state first, so you can undo any rollback.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -140,18 +131,20 @@ struct KnowledgeHistorySheet: View {
                             .font(.subheadline.weight(.semibold)).monospacedDigit()
                         if snap.profile.approvedItems().isEmpty { Text("No approved profile items in this snapshot.").font(.caption).foregroundStyle(.secondary) }
                         else {
+                            let rowLayout = dynamicTypeSize.isAccessibilitySize
+                                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                                : AnyLayout(HStackLayout(alignment: .top, spacing: 6))
                             ForEach(snap.profile.approvedItems().prefix(12)) { item in
-                                if dynamicTypeSize.isAccessibilitySize {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.category.title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                        Text(item.text).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    }
-                                } else {
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Text(item.category.title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                                            .frame(width: categoryWidth, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                                        Text(item.text).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    }
+                                rowLayout {
+                                    Text(item.category.title)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: dynamicTypeSize.isAccessibilitySize ? nil : categoryWidth, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(item.text)
+                                        .font(.caption)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             if snap.profile.approvedCount > 12 {
@@ -213,21 +206,16 @@ struct KnowledgeHistorySheet: View {
     @ViewBuilder private func memoryBlock(_ title: String, _ text: String) -> some View {
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let isLong = text.count > 600 || text.components(separatedBy: .newlines).count > 8
+            let content = Text(text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true).padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
             Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             if isLong {
-                ScrollView {
-                    Text(text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true).padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: 160)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+                ScrollView { content }
+                    .frame(height: 160)
+                    .cloakTextWell(cornerRadius: 6)
             } else {
-                Text(text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true).padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                content.background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             }
         }
     }

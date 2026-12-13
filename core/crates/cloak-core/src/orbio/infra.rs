@@ -15,20 +15,18 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    AMBIGUOUS_CHARGE_NOTICE, ORBIO_SCOPE_INFRA, OrbioError, OrbioInfraCallRequest,
-    OrbioInfraCallResult, OrbioInfraToolSpec, OrbioSpendSink, ReservationDropGuard,
-    authorize_orbio_spend, begin_orbio_journal, broker::OrbioNetworkBroker, extract_upstream_error,
-    format_micro_usd_credit, oauth::OrbioOAuthManager, parse_json_items,
-    parse_object_args_and_max_cost, post_orbio_tool_json, require_private_cloud,
-    resolve_orbio_max_cost, settle_tool_cost, transition_orbio_journal, validate_tool_name,
-    worker_get_bytes,
+    ORBIO_SCOPE_INFRA, OrbioError, OrbioInfraCallRequest, OrbioInfraCallResult, OrbioInfraToolSpec,
+    OrbioSpendSink, authorize_orbio_spend, begin_orbio_journal, broker::OrbioNetworkBroker,
+    execute_orbio_tool_post, format_micro_usd_credit, oauth::OrbioOAuthManager, parse_json_items,
+    parse_object_args_and_max_cost, require_private_cloud, resolve_orbio_max_cost,
+    validate_tool_name, worker_get_bytes,
 };
 use crate::{
     provider_registry::ProviderId,
     security_profile::SecurityProfile,
     spend_guard::{SpendLedger, SpendPolicy},
     state::sha256,
-    task_grant::{CostStatus, OperationJournal, OperationState},
+    task_grant::OperationJournal,
 };
 
 fn is_readonly_infra_tool(name: &str) -> bool {
@@ -63,19 +61,17 @@ fn is_readonly_infra_tool(name: &str) -> bool {
         || lower.ends_with(".spending")
 }
 
-fn item_requires_funded_mutation(name: &str, item: &Value) -> bool {
-    let schema = item
-        .get("inputSchema")
+fn item_input_schema(item: &Value) -> Option<&Value> {
+    item.get("inputSchema")
         .or_else(|| item.get("input_schema"))
-        .or_else(|| item.get("parameters"));
-    if let Some(req_arr) = schema.and_then(|s| s.get("required")).and_then(Value::as_array) {
-        let reqs_idem_or_cost = req_arr
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|k| k == "idempotency_key" || k == "max_cost");
-        if reqs_idem_or_cost {
-            return true;
-        }
+        .or_else(|| item.get("parameters"))
+}
+
+fn item_requires_funded_mutation(name: &str, item: &Value) -> bool {
+    if let Some(req_arr) = item_input_schema(item).and_then(|s| s.get("required")).and_then(Value::as_array)
+        && req_arr.iter().filter_map(Value::as_str).any(|k| k == "idempotency_key" || k == "max_cost")
+    {
+        return true;
     }
     if let Some(perm) = item.get("permission").and_then(Value::as_str)
         && perm.ends_with(".read")
@@ -98,11 +94,7 @@ pub fn parse_infra_tools(body: &[u8]) -> Result<Vec<OrbioInfraToolSpec>, OrbioEr
             description: item.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
             mutates_remote_state: mutates,
             requires_expiry_consent: mutates,
-            input_schema: item
-                .get("inputSchema")
-                .or_else(|| item.get("input_schema"))
-                .or_else(|| item.get("parameters"))
-                .cloned(),
+            input_schema: item_input_schema(&item).cloned(),
         });
     }
     Ok(out)
@@ -213,49 +205,12 @@ pub async fn call_infra_tool_with_sink(
         |e| OrbioError::BrokerBlocked(format!("operation journal persist failed: {e}")),
     )?;
 
-    let mut drop_guard = ReservationDropGuard::new(Some((journal, op_id)), spend_sink, reservation_id);
-    let token = oauth.access_token(profile, req.via_tor, now).await?;
-
-    // Mark Accepted before dispatching funded mutation so crash/disconnect leaves OutcomeUnknown.
-    transition_orbio_journal(journal, op_id, OperationState::Accepted, Some(CostStatus::CostPending));
-    drop_guard.mark_dispatched();
-
-    let (status, parsed) = match post_orbio_tool_json(
-        profile, broker, api_v1_base, &format!("/infra/tools/{tool_name}"), &payload, &idempotency_key, token.as_str(), req.via_tor,
+    let (parsed, cost_status) = execute_orbio_tool_post(
+        profile, oauth, broker, api_v1_base, &format!("/infra/tools/{tool_name}"), &payload,
+        &idempotency_key, req.via_tor, now, Some((journal, op_id)), spend_sink, reservation_id,
+        req.max_cost_micro_usd, "infra_error", "Orbio infra request failed", Some(tool_name),
     )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            drop_guard.disarm();
-            transition_orbio_journal(journal, op_id, OperationState::OutcomeUnknown, Some(CostStatus::CostPending));
-            if let Some(rid) = reservation_id { spend_sink.mark_ambiguous(rid, None); }
-            return Err(OrbioError::ChargeStatusPending {
-                notice: AMBIGUOUS_CHARGE_NOTICE.into(),
-                detail: format!("Orbio infra '{tool_name}' response lost ({e}). Reconcile via `operation.get` before retrying."),
-                operation_id: op_id,
-            });
-        }
-    };
-    drop_guard.disarm();
-
-    if !(200..300).contains(&status) {
-        let (st, cost) = if status < 500 {
-            (OperationState::Cancelled, None)
-        } else {
-            (OperationState::OutcomeUnknown, Some(CostStatus::CostPending))
-        };
-        transition_orbio_journal(journal, op_id, st, cost);
-        if let Some(rid) = reservation_id {
-            if status < 500 { spend_sink.release(rid, true); } else { spend_sink.mark_ambiguous(rid, None); }
-        }
-        return Err(extract_upstream_error(status, &parsed, "infra_error", "Orbio infra request failed"));
-    }
-
-    let cost_status = reservation_id
-        .map(|rid| settle_tool_cost(spend_sink, rid, &parsed, req.max_cost_micro_usd, None))
-        .unwrap_or(CostStatus::Settled);
-    transition_orbio_journal(journal, op_id, OperationState::Completed, Some(cost_status));
+    .await?;
 
     Ok(OrbioInfraCallResult {
         operation_id: op_id,

@@ -149,16 +149,10 @@ struct CodingAgentQuickstartSheet: View {
                         }
                     }
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        Text("Create a scoped key or connect with automatic config backup.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button { dismiss(); showConnectedApps() } label: { Label("Open Connected Apps", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Create a scoped key or connect with automatic config backup.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Button { dismiss(); showConnectedApps() } label: { Label("Open Connected Apps", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
-                    }
+                AdaptiveSplitRow(minSpacer: 4) {
+                    Text("Create a scoped key or connect with automatic config backup.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button { dismiss(); showConnectedApps() } label: { Label("Open Connected Apps", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
                 }
             }
             Divider()
@@ -188,23 +182,20 @@ struct CodingAgentQuickstartSheet: View {
             } content: {
                 if let report = demoReport {
                     let blocked = report.secretBlocked && report.bytesSentOnSecretAttempt == 0
+                    let statusPill = StatusPill(blocked ? "Blocked · 0 bytes sent" : "Not blocked", blocked ? .ready : .blocked)
+                    let enableButton = Button("Enable in Firewall Rules…") { dismiss(); AppDelegate.current?.showFirewallRules() }.controlSize(.mini).fixedSize()
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
-                            StatusPill(blocked ? "Blocked · 0 bytes sent" : "Not blocked", blocked ? .ready : .blocked).fixedSize()
+                            statusPill.fixedSize()
                             if let code = report.secretErrorCode { Text(code).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1) }
-                            if !report.policyBlockSecrets {
-                                Spacer(minLength: 4)
-                                Button("Enable in Firewall Rules…") { dismiss(); AppDelegate.current?.showFirewallRules() }.controlSize(.mini).fixedSize()
-                            }
+                            if !report.policyBlockSecrets { Spacer(minLength: 4); enableButton }
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             TMFlowLayout(spacing: 6) {
-                                StatusPill(blocked ? "Blocked · 0 bytes sent" : "Not blocked", blocked ? .ready : .blocked)
+                                statusPill
                                 if let code = report.secretErrorCode { Text(code).font(.caption.monospaced()).foregroundStyle(.secondary) }
                             }
-                            if !report.policyBlockSecrets {
-                                Button("Enable in Firewall Rules…") { dismiss(); AppDelegate.current?.showFirewallRules() }.controlSize(.mini).fixedSize()
-                            }
+                            if !report.policyBlockSecrets { enableButton }
                         }
                     }
                     KeyValueRow("Detected", value: report.detectedSecretKinds.isEmpty ? "None" : report.detectedSecretKinds.joined(separator: ", "))
@@ -230,16 +221,16 @@ struct CodingAgentQuickstartSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             stepHeading(3, "Inspect What Was Sent Onward", "Sensitive emails, local paths, private IPs, and private terms are replaced with reversible aliases before leaving your Mac.")
             if let report = demoReport {
+                let maskedCard = outboundPreviewCard(title: "Masked Outbound", badge: "\(report.maskedEntityCount.formatted()) masked", active: report.maskedEntityCount > 0, body: report.maskedOutboundPrompt, monospaced: true, caption: "Raw contact, path, and private project terms never appear on the wire.")
+                let restoredCard = outboundPreviewCard(title: "Restored on this Mac", badge: "\(report.restoredPlaceholderCount.formatted()) restored", active: report.restoredPlaceholderCount > 0, body: report.restoredLocalReply, monospaced: false, caption: "Restored only in replies you read; tool-call arguments stay masked.")
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 14) {
-                        outboundPreviewCard(title: "Masked Outbound", badge: "\(report.maskedEntityCount.formatted()) masked", active: report.maskedEntityCount > 0, body: report.maskedOutboundPrompt, monospaced: true, caption: "Raw contact, path, and private project terms never appear on the wire.")
-                            .frame(minWidth: 225, maxWidth: .infinity, alignment: .leading)
-                        outboundPreviewCard(title: "Restored on this Mac", badge: "\(report.restoredPlaceholderCount.formatted()) restored", active: report.restoredPlaceholderCount > 0, body: report.restoredLocalReply, monospaced: false, caption: "Restored only in replies you read; tool-call arguments stay masked.")
-                            .frame(minWidth: 225, maxWidth: .infinity, alignment: .leading)
+                        maskedCard.frame(minWidth: 225, maxWidth: .infinity, alignment: .leading)
+                        restoredCard.frame(minWidth: 225, maxWidth: .infinity, alignment: .leading)
                     }
                     VStack(alignment: .leading, spacing: 12) {
-                        outboundPreviewCard(title: "Masked Outbound", badge: "\(report.maskedEntityCount.formatted()) masked", active: report.maskedEntityCount > 0, body: report.maskedOutboundPrompt, monospaced: true, caption: "Raw contact, path, and private project terms never appear on the wire.")
-                        outboundPreviewCard(title: "Restored on this Mac", badge: "\(report.restoredPlaceholderCount.formatted()) restored", active: report.restoredPlaceholderCount > 0, body: report.restoredLocalReply, monospaced: false, caption: "Restored only in replies you read; tool-call arguments stay masked.")
+                        maskedCard
+                        restoredCard
                     }
                 }
             } else {
@@ -252,15 +243,10 @@ struct CodingAgentQuickstartSheet: View {
             SectionGroup("Inspect Live Traffic & Receipts", symbol: "waveform.path.ecg") {
                 Text("Open Live Traffic to see blocked secrets, masked entity counts, and immutable receipts for every connected agent.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        Button { dismiss(); showLiveTraffic() } label: { Label("Open Live Traffic", systemImage: "waveform.path.ecg") }.controlSize(.small).fixedSize()
-                        Button { dismiss(); showConnectedApps() } label: { Label("Connected Apps", systemImage: "app.connected.to.app.below.fill") }.controlSize(.small).fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Button { dismiss(); showLiveTraffic() } label: { Label("Open Live Traffic", systemImage: "waveform.path.ecg") }.controlSize(.small).fixedSize()
-                        Button { dismiss(); showConnectedApps() } label: { Label("Connected Apps", systemImage: "app.connected.to.app.below.fill") }.controlSize(.small).fixedSize()
-                    }
+                AdaptiveSplitRow(minSpacer: nil) {
+                    Button { dismiss(); showLiveTraffic() } label: { Label("Open Live Traffic", systemImage: "waveform.path.ecg") }.controlSize(.small).fixedSize()
+                } trailing: {
+                    Button { dismiss(); showConnectedApps() } label: { Label("Connected Apps", systemImage: "app.connected.to.app.below.fill") }.controlSize(.small).fixedSize()
                 }
             }
         }

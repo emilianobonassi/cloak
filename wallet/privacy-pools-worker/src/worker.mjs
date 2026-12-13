@@ -58,6 +58,17 @@ function wipeSessionKeys() {
   volatileSessionKeys = null;
 }
 
+const withBroker = (fn, extra) => (p) => fn({ ...p, ...(extra ? extra(p) : {}), brokerHttp });
+const withKeys = (fn, extra) => (p) =>
+  fn({ ...p, ...(extra ? extra(p) : {}), volatileKeys: volatileSessionKeys });
+const withKeysBroker = (fn, extra) => (p) =>
+  fn({ ...p, ...(extra ? extra(p) : {}), volatileKeys: volatileSessionKeys, brokerHttp });
+const withTransactArgs = (p) => ({
+  signedFeeCommitment: p.signedFeeCommitment ?? null,
+  minUnderlyingOut: p.minUnderlyingOut ?? null,
+});
+const withVerifyOnChain = (p) => ({ verifyOnChain: p.verifyOnChain ?? null });
+
 const OPS = {
   sdk_metadata: () => adapter.getSdkMetadata(),
   derivation_payload: (p) => adapter.buildReferenceSecretDerivationPayload(p.signerAddress),
@@ -88,71 +99,41 @@ const OPS = {
   }),
   broker_rpc_finalized_block: (p) =>
     new adapter.BrokerRpcInteractor(p.rpcUrl, brokerHttp, p.opId).getFinalizedBlockNumber(),
-  check_contract_codehash: (p) => adapter.checkContractCodehash({ ...p, brokerHttp }),
-  prove_deposit_local_cache: (p) =>
-    adapter.proveDepositFromLocalCache({ ...p, verifyOnChain: p.verifyOnChain ?? null, brokerHttp }),
-  prove_and_encode_deposit: (p) =>
-    adapter.proveAndEncodeDeposit({
-      ...p,
-      volatileKeys: volatileSessionKeys,
-      verifyOnChain: p.verifyOnChain ?? null,
-      brokerHttp,
-    }),
-  prove_and_encode_ragequit: (p) =>
-    adapter.proveAndEncodeRagequit({
-      ...p,
-      volatileKeys: volatileSessionKeys,
-      verifyOnChain: p.verifyOnChain ?? null,
-      brokerHttp,
-    }),
-  prove_and_encode_transact: (p) =>
-    adapter.proveAndEncodeTransact({
-      ...p,
-      volatileKeys: volatileSessionKeys,
-      signedFeeCommitment: p.signedFeeCommitment ?? null,
-      minUnderlyingOut: p.minUnderlyingOut ?? null,
-    }),
-  prove_and_encode_transact_1x1: (p) =>
-    adapter.proveAndEncodeTransact1x1({
-      ...p,
-      volatileKeys: volatileSessionKeys,
-      signedFeeCommitment: p.signedFeeCommitment ?? null,
-      minUnderlyingOut: p.minUnderlyingOut ?? null,
-    }),
-  fetch_live_relayer_quote: (p) =>
-    adapter.fetchLiveRelayerQuote({
-      ...p,
-      amount: p.amount ?? null,
-      recipient: p.recipient ?? null,
-      inputs: p.inputs ?? 1,
-      outputs: p.outputs ?? 1,
-      commit: p.commit ?? true,
-      extraGas: p.extraGas ?? false,
-      brokerHttp,
-    }),
-  inspect_base_pp_router: (p) => adapter.inspectBasePPRouterReadOnly({ ...p, brokerHttp }),
-  get_latest_asp_root: (p) => adapter.getLatestAspRoot({ ...p, brokerHttp }),
-  sync_bulk_asp: (p) =>
-    adapter.syncBulkAspAndVerifyOnChain({ ...p, trackedLabels: p.trackedLabels ?? [], brokerHttp }),
-  sync_merkle_trees: (p) => adapter.syncMerkleTrees({ ...p, brokerHttp }),
-  check_keystore_registration: (p) =>
-    adapter.checkKeystoreRegistration({ ...p, volatileKeys: volatileSessionKeys, brokerHttp }),
-  get_recipient_viewing_key: (p) => adapter.getRecipientViewingKey({ ...p, brokerHttp }),
-  get_commitment_timestamps: (p) => adapter.getCommitmentTimestamps({ ...p, brokerHttp }),
+  check_contract_codehash: withBroker(adapter.checkContractCodehash),
+  prove_deposit_local_cache: withBroker(adapter.proveDepositFromLocalCache, withVerifyOnChain),
+  prove_and_encode_deposit: withKeysBroker(adapter.proveAndEncodeDeposit, withVerifyOnChain),
+  prove_and_encode_ragequit: withKeysBroker(adapter.proveAndEncodeRagequit, withVerifyOnChain),
+  prove_and_encode_transact: withKeys(adapter.proveAndEncodeTransact, withTransactArgs),
+  prove_and_encode_transact_1x1: withKeys(adapter.proveAndEncodeTransact1x1, withTransactArgs),
+  fetch_live_relayer_quote: withBroker(adapter.fetchLiveRelayerQuote, (p) => ({
+    amount: p.amount ?? null,
+    recipient: p.recipient ?? null,
+    inputs: p.inputs ?? 1,
+    outputs: p.outputs ?? 1,
+    commit: p.commit ?? true,
+    extraGas: p.extraGas ?? false,
+  })),
+  inspect_base_pp_router: withBroker(adapter.inspectBasePPRouterReadOnly),
+  get_latest_asp_root: withBroker(adapter.getLatestAspRoot),
+  sync_bulk_asp: withBroker(adapter.syncBulkAspAndVerifyOnChain, (p) => ({
+    trackedLabels: p.trackedLabels ?? [],
+  })),
+  sync_merkle_trees: withBroker(adapter.syncMerkleTrees),
+  check_keystore_registration: withKeysBroker(adapter.checkKeystoreRegistration),
+  get_recipient_viewing_key: withBroker(adapter.getRecipientViewingKey),
+  get_commitment_timestamps: withBroker(adapter.getCommitmentTimestamps),
   compute_label_hashes: (p) => adapter.computeLabelHashes(p),
-  decrypt_note_data: (p) => adapter.decryptNoteData({ ...p, volatileKeys: volatileSessionKeys }),
-  scan_notes_for_account: (p) => adapter.scanNotesForAccount({ ...p, volatileKeys: volatileSessionKeys, brokerHttp }),
-  quote_yield_deposit: (p) => adapter.quoteYieldDeposit({ ...p, brokerHttp }),
-  quote_yield_withdraw: (p) => adapter.quoteYieldWithdraw({ ...p, brokerHttp }),
-  verify_relayer_details: (p) => adapter.verifyRelayerDetails({ ...p, brokerHttp }),
-  check_nullifiers_spent: (p) =>
-    adapter.checkNullifiersSpent({ ...p, nullifiers: p.nullifiers ?? [], brokerHttp }),
-  compute_note_commitment: (p) =>
-    adapter.computeNoteCommitmentAndNullifier({ ...p, volatileKeys: volatileSessionKeys }),
-  validate_1x2_compat_witness: (p) =>
-    adapter.validateAndBuild1x2CompatibilityWitness({ ...p, volatileKeys: volatileSessionKeys }),
-  recover_recipient_note: (p) =>
-    adapter.recoverRecipientNoteFromNoteData({ ...p, volatileKeys: volatileSessionKeys }),
+  decrypt_note_data: withKeys(adapter.decryptNoteData),
+  scan_notes_for_account: withKeysBroker(adapter.scanNotesForAccount),
+  quote_yield_deposit: withBroker(adapter.quoteYieldDeposit),
+  quote_yield_withdraw: withBroker(adapter.quoteYieldWithdraw),
+  verify_relayer_details: withBroker(adapter.verifyRelayerDetails),
+  check_nullifiers_spent: withBroker(adapter.checkNullifiersSpent, (p) => ({
+    nullifiers: p.nullifiers ?? [],
+  })),
+  compute_note_commitment: withKeys(adapter.computeNoteCommitmentAndNullifier),
+  validate_1x2_compat_witness: withKeys(adapter.validateAndBuild1x2CompatibilityWitness),
+  recover_recipient_note: withKeys(adapter.recoverRecipientNoteFromNoteData),
   probe_direct_network: (p) => adapter.probeDirectNetwork(p.host, p.port),
   probe_disk_write: (p) => adapter.probeDiskWrite(p.path),
 };

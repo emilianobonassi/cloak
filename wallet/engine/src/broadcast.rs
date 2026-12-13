@@ -113,13 +113,10 @@ pub struct ChainlinkReading {
 }
 
 pub fn validate_chainlink_freshness(updated_at: u64, block_timestamp: u64, max_age_secs: u64) -> Result<(), Failure> {
-    if updated_at == 0 || block_timestamp.saturating_sub(updated_at) > max_age_secs {
-        return Err(Failure::rejected("The on-chain price oracle data is stale.", "chainlink stale"));
-    }
-    if updated_at > block_timestamp.saturating_add(120) {
-        return Err(Failure::rejected("The on-chain price oracle timestamp is in the future.", "chainlink skew"));
-    }
-    Ok(())
+    Failure::reject_any(&[
+        (updated_at == 0 || block_timestamp.saturating_sub(updated_at) > max_age_secs, "The on-chain price oracle data is stale.", "chainlink stale"),
+        (updated_at > block_timestamp.saturating_add(120), "The on-chain price oracle timestamp is in the future.", "chainlink skew"),
+    ])
 }
 
 /// Reads a Chainlink `AggregatorV3Interface` price feed (across quorum RPCs when >= 2
@@ -138,12 +135,10 @@ pub async fn read_chainlink_round(
     let round = rpc
         .read_required(feed, AggregatorV3Interface::latestRoundDataCall {}, block)
         .await?;
-    if round.answer.is_negative() || round.answer.is_zero() {
-        return Err(Failure::rejected("The on-chain price oracle returned a non-positive price.", "chainlink answer"));
-    }
-    if round.answeredInRound < round.roundId {
-        return Err(Failure::rejected("The on-chain price oracle round is incomplete.", "chainlink round"));
-    }
+    Failure::reject_any(&[
+        (round.answer.is_negative() || round.answer.is_zero(), "The on-chain price oracle returned a non-positive price.", "chainlink answer"),
+        (round.answeredInRound < round.roundId, "The on-chain price oracle round is incomplete.", "chainlink round"),
+    ])?;
     let updated_at: u64 = round.updatedAt.try_into().unwrap_or(0);
     validate_chainlink_freshness(updated_at, block_timestamp, max_age_secs)?;
     Ok(ChainlinkReading {
@@ -202,9 +197,11 @@ pub async fn check_broadcaster_fee_sanity(
     if fee_amount == 0 {
         return Err(Failure::invalid_request("Broadcaster fee must be greater than zero.", "broadcaster fee"));
     }
-    if max_fee_cap == 0 || fee_amount > max_fee_cap {
-        return Err(Failure::rejected("The broadcaster's fee exceeds your maximum fee cap.", "broadcaster fee cap"));
-    }
+    Failure::reject_if(
+        max_fee_cap == 0 || fee_amount > max_fee_cap,
+        "The broadcaster's fee exceeds your maximum fee cap.",
+        "broadcaster fee cap",
+    )?;
 
     let (fair_fee_units, floor_units, source_label) = if fee_token == weth {
         (gas_ceiling_wei.try_into().unwrap_or(u128::MAX), MIN_WETH_FEE_FLOOR, "native-weth-1:1")
@@ -229,9 +226,11 @@ pub async fn check_broadcaster_fee_sanity(
         .saturating_mul(MAX_ORACLE_MARKUP_BPS)
         .div_ceil(10_000)
         .max(floor_units);
-    if fee_amount > oracle_max {
-        return Err(Failure::rejected("The broadcaster's fee is abusively high compared to on-chain gas prices.", "chainlink sanity"));
-    }
+    Failure::reject_if(
+        fee_amount > oracle_max,
+        "The broadcaster's fee is abusively high compared to on-chain gas prices.",
+        "chainlink sanity",
+    )?;
 
     Ok(OracleSanity {
         source: source_label.to_owned(),
@@ -273,13 +272,11 @@ pub async fn any_nullifier_spent_on_chain(
 /// broadcast's nullifiers so RAILGUN's on-chain nullifier set enforces mutual exclusion
 /// (at most ONE of the two proofs can ever be mined).
 pub fn require_shared_nullifier(previous: &[String], candidate: &[String]) -> Result<(), Failure> {
-    if !candidate.iter().any(|nf| previous.contains(nf)) {
-        return Err(Failure::rejected(
-            "Cannot retry through an alternate broadcaster without sharing an input note with the pending broadcast.",
-            "shared nullifier",
-        ));
-    }
-    Ok(())
+    Failure::reject_if(
+        !candidate.iter().any(|nf| previous.contains(nf)),
+        "Cannot retry through an alternate broadcaster without sharing an input note with the pending broadcast.",
+        "shared nullifier",
+    )
 }
 
 #[derive(Serialize)]
@@ -485,20 +482,18 @@ pub async fn assert_safe_eip7702_delegation_target(
     account: Address,
     expected_delegate: Address,
 ) -> Result<Eip7702DelegationState, Failure> {
-    if expected_delegate == Address::ZERO {
-        return Err(Failure::rejected(
-            "EIP-7702 delegate contract cannot be the zero address.",
-            "eip7702 zero_delegate",
-        ));
-    }
+    Failure::reject_if(
+        expected_delegate == Address::ZERO,
+        "EIP-7702 delegate contract cannot be the zero address.",
+        "eip7702 zero_delegate",
+    )?;
     let at = BlockId::latest();
     let delegate_code = rpc.code_at(expected_delegate, at).await?;
-    if delegate_code.is_empty() {
-        return Err(Failure::rejected(
-            "The configured EIP-7702 delegate contract has no deployed bytecode on-chain.",
-            "eip7702 empty_delegate_code",
-        ));
-    }
+    Failure::reject_if(
+        delegate_code.is_empty(),
+        "The configured EIP-7702 delegate contract has no deployed bytecode on-chain.",
+        "eip7702 empty_delegate_code",
+    )?;
     let account_code = rpc.code_at(account, at).await?;
     inspect_eip7702_code(&account_code, expected_delegate)
 }

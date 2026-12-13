@@ -62,28 +62,23 @@ extension AgentsView {
                 }
             }.padding(.vertical, 2)
 
-            LabeledContent {
-                Toggle("Private Data Mask", isOn: Binding(
+            SubtitledLabeledToggle(
+                "Private Data Mask",
+                subtitle: settings.doorBlockSecrets || settings.doorMaskEntities
+                    ? "On · Rewrites personal details into placeholders before upload and rehydrates them in replies; catches raw credentials pre-send."
+                    : "Off · Prompts go to cloud models without masking or credential checks.",
+                isOn: Binding(
                     get: { settings.doorBlockSecrets || settings.doorMaskEntities },
                     set: { on in settings.doorBlockSecrets = on; settings.doorMaskEntities = on }
-                )).toggleStyle(.switch).labelsHidden()
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 2) {
-                        Text("Private Data Mask")
-                        InfoButton("How Private Data Mask Works", hint: "Rewrites sensitive details before upload and rehydrates them in replies — easy to turn off anytime.") {
-                            BulletNote("Rewrite + Rehydration", bullets: [
-                                "Outbound Rewrite: Before sending to a cloud model, Cloak replaces personal/project details (emails, /Users/... paths, wallet addresses, ENS names, IPs, your Private words, and optional Smart Masking finds) with temporary in-memory placeholders like [PATH_1] or [PERSON_1].",
-                                "Inbound Rehydration: As the reply arrives, Cloak restores those placeholders back to your original text locally in the response you read — never inside model tool-call arguments.",
-                                "Raw Credentials: API keys, PEM keys, JWTs, wallet private keys, .env secrets, and seed phrases are caught before upload (Block, Scrub & Send, or Reroute Local) and are never rehydrated.",
-                                "Turn this switch off anytime to send prompts directly without masking or credential checks.",
-                            ])
-                        }
-                    }
-                    Text(settings.doorBlockSecrets || settings.doorMaskEntities
-                         ? "On · Rewrites personal details into placeholders before upload and rehydrates them in replies; catches raw credentials pre-send."
-                         : "Off · Prompts go to cloud models without masking or credential checks.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                )
+            ) {
+                InfoButton("How Private Data Mask Works", hint: "Rewrites sensitive details before upload and rehydrates them in replies — easy to turn off anytime.") {
+                    BulletNote("Rewrite + Rehydration", bullets: [
+                        "Outbound Rewrite: Before sending to a cloud model, Cloak replaces personal/project details (emails, /Users/... paths, wallet addresses, ENS names, IPs, your Private words, and optional Smart Masking finds) with temporary in-memory placeholders like [PATH_1] or [PERSON_1].",
+                        "Inbound Rehydration: As the reply arrives, Cloak restores those placeholders back to your original text locally in the response you read — never inside model tool-call arguments.",
+                        "Raw Credentials: API keys, PEM keys, JWTs, wallet private keys, .env secrets, and seed phrases are caught before upload (Block, Scrub & Send, or Reroute Local) and are never rehydrated.",
+                        "Turn this switch off anytime to send prompts directly without masking or credential checks.",
+                    ])
                 }
             }
 
@@ -213,17 +208,9 @@ extension AgentsView {
     }
 
     private func ruleToggle(_ title: String, subtitle: String, isOn: Binding<Bool>, disabled: Bool = false, info: (title: String, hint: String, bullets: [String])? = nil) -> some View {
-        LabeledContent {
-            Toggle(title, isOn: isOn).toggleStyle(.switch).labelsHidden().disabled(disabled)
-        } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 2) {
-                    Text(title)
-                    if let info {
-                        InfoButton("About \(info.title)", hint: info.hint) { BulletNote(info.title, bullets: info.bullets) }
-                    }
-                }
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        SubtitledLabeledToggle(title, subtitle: subtitle, isOn: isOn, disabled: disabled) {
+            if let info {
+                InfoButton("About \(info.title)", hint: info.hint) { BulletNote(info.title, bullets: info.bullets) }
             }
         }
     }

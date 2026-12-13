@@ -111,10 +111,7 @@ pub struct PreparedFramesPlan {
 
 impl PreparedFramesPlan {
     pub fn with_nonce_keys(mut self, nonce_keys: &[[u8; 32]]) -> Result<Self, Failure> {
-        self.nonce_keys = nonce_keys
-            .iter()
-            .map(|k| format!("0x{}", hex::encode(k)))
-            .collect();
+        self.nonce_keys = nonce_keys.iter().map(hex0x).collect();
         self.approved_intent_sha256 = compute_plan_intent_sha256(&self)?;
         Ok(self)
     }
@@ -261,58 +258,53 @@ impl FramesAccountAdapter {
         auth: &OwnerFramesAuthorization,
         require_daisugi: bool,
     ) -> Result<String, Failure> {
-        if require_daisugi
-            && (self.frames_profile != FramesProfile::DaisugiDemo
-                || plan.frames_profile != FramesProfile::DaisugiDemo)
-        {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                require_daisugi
+                    && (self.frames_profile != FramesProfile::DaisugiDemo
+                        || plan.frames_profile != FramesProfile::DaisugiDemo),
                 "Daisugi submission is only valid under FramesProfile::DaisugiDemo.",
                 "frames profile_chain_mismatch",
-            ));
-        }
-        if !auth.owner_authenticated {
-            return Err(Failure::rejected(
+            ),
+            (
+                !auth.owner_authenticated,
                 "Owner authentication (Touch ID / device unlock) is required before PQ Frames signing.",
                 "frames owner_auth_required",
-            ));
-        }
+            ),
+        ])?;
         AccountCapabilityRegistry::validate_frames_activation(
             plan.chain_id,
             plan.frames_profile,
             self.signer.scheme(),
         )?;
-        if plan.chain_id != self.chain_id || plan.frames_profile != self.frames_profile {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                plan.chain_id != self.chain_id || plan.frames_profile != self.frames_profile,
                 "Prepared plan chain_id or Frames profile does not match adapter configuration.",
                 "frames profile_chain_mismatch",
-            ));
-        }
-        if plan.protocol_version != PINNED_LEAN_VM_PROTOCOL_VERSION {
-            return Err(Failure::rejected(
+            ),
+            (
+                plan.protocol_version != PINNED_LEAN_VM_PROTOCOL_VERSION,
                 "Prepared plan PROTOCOL_VERSION does not match pinned leanVM build.",
                 "pq signer protocol_mismatch",
-            ));
-        }
+            ),
+        ])?;
         let recomputed_sig = format!("0x{}", hex::encode(plan.unsigned_tx.compute_sig_hash()?));
-        if plan.unsigned_tx.chain_id != self.chain_id
-            || plan.unsigned_tx.nonce != plan.nonce
-            || plan.unsigned_tx.sender != self.signer.routing_address()
-            || !recomputed_sig.eq_ignore_ascii_case(&plan.sig_hash_hex)
-        {
-            return Err(Failure::rejected(
-                "Prepared unsigned EIP-8141 transaction does not match the approved plan digest.",
-                "frames unsigned_tx_tampered",
-            ));
-        }
+        Failure::reject_if(
+            plan.unsigned_tx.chain_id != self.chain_id
+                || plan.unsigned_tx.nonce != plan.nonce
+                || plan.unsigned_tx.sender != self.signer.routing_address()
+                || !recomputed_sig.eq_ignore_ascii_case(&plan.sig_hash_hex),
+            "Prepared unsigned EIP-8141 transaction does not match the approved plan digest.",
+            "frames unsigned_tx_tampered",
+        )?;
         let recomputed_intent = compute_plan_intent_sha256(plan)?;
-        if recomputed_intent != plan.approved_intent_sha256
-            || auth.reviewed_intent_sha256 != plan.approved_intent_sha256
-        {
-            return Err(Failure::rejected(
-                "Prepared PQ Frames intent differs from owner-reviewed intent SHA-256; renewed review required.",
-                "pq journal intent_changed_review_required",
-            ));
-        }
+        Failure::reject_if(
+            recomputed_intent != plan.approved_intent_sha256
+                || auth.reviewed_intent_sha256 != plan.approved_intent_sha256,
+            "Prepared PQ Frames intent differs from owner-reviewed intent SHA-256; renewed review required.",
+            "pq journal intent_changed_review_required",
+        )?;
         Ok(recomputed_intent)
     }
 
@@ -339,6 +331,11 @@ impl FramesAccountAdapter {
         })
     }
 
+    fn abort_internal<T>(&mut self, op_id: &str, place: &'static str) -> Result<T, Failure> {
+        let _ = self.journal.abort_rejected(op_id);
+        Err(Failure::internal(place))
+    }
+
     fn sign_and_verify_or_abort(
         &mut self,
         op_id: &str,
@@ -347,13 +344,10 @@ impl FramesAccountAdapter {
         let expected_scheme = SignatureScheme::pinned_lean_sphincs();
         let tagged = self.abort_on_err(op_id, self.signer.sign_digest(digest, &expected_scheme))?;
         if tagged.signature_bytes.len() != LEAN_SPHINCS_SIGNATURE_LEN {
-            let _ = self.journal.abort_rejected(op_id);
-            return Err(Failure::internal("lean_sphincs sig_len"));
+            return self.abort_internal(op_id, "lean_sphincs sig_len");
         }
-        let verified = self.abort_on_err(op_id, self.signer.verify_digest(digest, &tagged))?;
-        if !verified {
-            let _ = self.journal.abort_rejected(op_id);
-            return Err(Failure::internal("lean_sphincs pre_broadcast_verify"));
+        if !self.abort_on_err(op_id, self.signer.verify_digest(digest, &tagged))? {
+            return self.abort_internal(op_id, "lean_sphincs pre_broadcast_verify");
         }
         Ok(tagged)
     }
@@ -433,12 +427,11 @@ impl FramesAccountAdapter {
         let recomputed_intent = self.validate_authorized_plan(plan, auth, false)?;
         let sig_hash = plan.unsigned_tx.compute_sig_hash()?;
         let sig_hash_hex = format!("{sig_hash:#x}");
-        if sig_hash_hex != plan.sig_hash_hex {
-            return Err(Failure::rejected(
-                "Unsigned EIP-8141 transaction sig_hash drifted from prepared plan.",
-                "pq journal intent_changed_review_required",
-            ));
-        }
+        Failure::reject_if(
+            sig_hash_hex != plan.sig_hash_hex,
+            "Unsigned EIP-8141 transaction sig_hash drifted from prepared plan.",
+            "pq journal intent_changed_review_required",
+        )?;
 
         self.reserve_plan_nonce(plan, auth)?;
         let tagged = self.sign_and_verify_or_abort(&plan.op_id, &sig_hash.0)?;
@@ -447,15 +440,12 @@ impl FramesAccountAdapter {
         if signed_tx.frames.first().is_none_or(|f| {
             f.mode != FrameMode::Proof || f.data.len() != 64 + LEAN_SPHINCS_SIGNATURE_LEN
         }) {
-            let _ = self.journal.abort_rejected(&plan.op_id);
-            return Err(Failure::internal("frames missing_proof_frame"));
+            return self.abort_internal(&plan.op_id, "frames missing_proof_frame");
         }
         signed_tx.frames[0].data[64..].copy_from_slice(&tagged.signature_bytes);
 
-        let post_embed = self.abort_on_err(&plan.op_id, signed_tx.compute_sig_hash())?;
-        if post_embed != sig_hash {
-            let _ = self.journal.abort_rejected(&plan.op_id);
-            return Err(Failure::internal("frames sig_hash_invariant"));
+        if self.abort_on_err(&plan.op_id, signed_tx.compute_sig_hash())? != sig_hash {
+            return self.abort_internal(&plan.op_id, "frames sig_hash_invariant");
         }
         let raw_bytes = self.abort_on_err(&plan.op_id, signed_tx.encode_eip2718())?;
         let canonical_tx_hash =
@@ -467,7 +457,7 @@ impl FramesAccountAdapter {
             &recomputed_intent,
             "submit",
             "eth_sendRawTransaction",
-            format!("0x{}", hex::encode(&raw_bytes)),
+            hex0x(&raw_bytes),
             canonical_tx_hash,
             Some(&raw_envelope_hash),
             sig_hash_hex,
@@ -568,10 +558,17 @@ impl FramesAccountAdapter {
         let sig_hash = daisugi_tx.compute_sig_hash();
         let tagged = self.sign_and_verify_or_abort(&plan.op_id, &sig_hash)?;
         daisugi_tx.signatures[0].signature = tagged.signature_bytes.clone();
-        if daisugi_tx.compute_sig_hash() != sig_hash { let _ = self.journal.abort_rejected(&plan.op_id); return Err(Failure::internal("frames sig_hash_invariant")); }
+        if daisugi_tx.compute_sig_hash() != sig_hash {
+            return self.abort_internal(&plan.op_id, "frames sig_hash_invariant");
+        }
         let raw_bytes = daisugi_tx.encode_eip2718(false);
         let raw_envelope_hash = format!("{:#x}", keccak256(&raw_bytes));
-        self.broadcast_and_record(plan, &recomputed_intent, "submit", "eth_sendRawTransaction", format!("0x{}", hex::encode(&raw_bytes)), format!("0x{}", hex::encode(daisugi_tx.tx_hash())), Some(&raw_envelope_hash), format!("0x{}", hex::encode(sig_hash)), tagged.signature_bytes.len()).await
+        self.broadcast_and_record(
+            plan, &recomputed_intent, "submit", "eth_sendRawTransaction",
+            hex0x(&raw_bytes), hex0x(daisugi_tx.tx_hash()),
+            Some(&raw_envelope_hash), hex0x(sig_hash), tagged.signature_bytes.len(),
+        )
+        .await
     }
 
     /// Unified Daisugi `devnet-0` (`Nethermind af50ed19`) EIP-8141 + EIP-8250 `nonce_keys` +
@@ -832,104 +829,67 @@ fn build_frames_plan(
 ) -> Result<PreparedFramesPlan, Failure> {
     let mut frames = Vec::with_capacity(calls.len() + 3);
     let mut summaries = Vec::with_capacity(calls.len() + 3);
-    let mut push_frame = |frame: Eip8141Frame, selector_hex: Option<String>, label: String| {
+    let mut push_frame = |mode: FrameMode,
+                          flags: u8,
+                          target: Address,
+                          execution: u64,
+                          state: u64,
+                          value: U256,
+                          data: Vec<u8>,
+                          selector_hex: Option<String>,
+                          label: String| {
         summaries.push(PreparedFrameSummary {
             index: frames.len(),
-            mode: frame.mode,
-            flags: frame.flags,
-            target: frame.target.to_checksum(None),
-            value_wei: frame.value.to_string(),
-            calldata_bytes: frame.data.len(),
+            mode,
+            flags,
+            target: target.to_checksum(None),
+            value_wei: value.to_string(),
+            calldata_bytes: data.len(),
             selector_hex,
             label,
         });
-        frames.push(frame);
+        frames.push(Eip8141Frame { mode, flags, target, limits: FrameGasLimits { execution, state }, value, data });
     };
 
     let mut proof_data = vec![0u8; 64 + LEAN_SPHINCS_SIGNATURE_LEN];
     proof_data[0..32].copy_from_slice(&pubkey.0);
     push_frame(
-        Eip8141Frame {
-            mode: FrameMode::Proof,
-            flags: 0,
-            target: verifier_address,
-            limits: FrameGasLimits { execution: PROOF_FRAME_EXEC_GAS, state: 0 },
-            value: U256::ZERO,
-            data: proof_data,
-        },
-        None,
-        "LeanSPHINCS PROOF frame (7,740B signature)".to_owned(),
+        FrameMode::Proof, 0, verifier_address, PROOF_FRAME_EXEC_GAS, 0, U256::ZERO, proof_data,
+        None, "LeanSPHINCS PROOF frame (7,740B signature)".to_owned(),
     );
 
     let includes_first_use_deployment = !account_deployed;
     if includes_first_use_deployment {
-        let salt = if frames_profile == FramesProfile::DaisugiDemo {
-            B256::ZERO
-        } else {
-            keccak256(pubkey.0)
-        };
+        let salt = if frames_profile == FramesProfile::DaisugiDemo { B256::ZERO } else { keccak256(pubkey.0) };
         push_frame(
-            Eip8141Frame {
-                mode: FrameMode::Default,
-                flags: 0,
-                target: factory_address,
-                limits: FrameGasLimits {
-                    execution: DEPLOY_FRAME_EXEC_GAS,
-                    state: DEPLOY_FRAME_STATE_GAS,
-                },
-                value: U256::ZERO,
-                data: encode_daisugi_deploy_calldata(pubkey, salt).to_vec(),
-            },
-            Some(format!("0x{}", hex::encode(DAISUGI_FACTORY_DEPLOY_SELECTOR))),
+            FrameMode::Default, 0, factory_address, DEPLOY_FRAME_EXEC_GAS, DEPLOY_FRAME_STATE_GAS,
+            U256::ZERO, encode_daisugi_deploy_calldata(pubkey, salt).to_vec(),
+            Some(hex0x(DAISUGI_FACTORY_DEPLOY_SELECTOR)),
             "First-use smart-account CREATE2 deployment".to_owned(),
         );
     }
 
     push_frame(
-        Eip8141Frame {
-            mode: FrameMode::Verify,
-            flags: VERIFY_APPROVAL_SCOPE_ALL,
-            target: routing_address,
-            limits: FrameGasLimits { execution: VERIFY_FRAME_EXEC_GAS, state: 0 },
-            value: U256::ZERO,
-            data: b"VERIFY_PQ_FRAMES_V5".to_vec(),
-        },
-        None,
+        FrameMode::Verify, VERIFY_APPROVAL_SCOPE_ALL, routing_address, VERIFY_FRAME_EXEC_GAS, 0,
+        U256::ZERO, b"VERIFY_PQ_FRAMES_V5".to_vec(), None,
         "Verify LeanSPHINCS approval & self-paid fees".to_owned(),
     );
 
     for (call_idx, call) in calls.iter().enumerate() {
-        let flags = if atomic_batch && call_idx + 1 < calls.len() {
-            EIP8141_ATOMIC_BATCH_FLAG
-        } else {
-            0
-        };
-        let selector_hex =
-            (call.data.len() >= 4).then(|| format!("0x{}", hex::encode(&call.data[0..4])));
+        let flags = if atomic_batch && call_idx + 1 < calls.len() { EIP8141_ATOMIC_BATCH_FLAG } else { 0 };
+        let selector_hex = (call.data.len() >= 4).then(|| hex0x(&call.data[0..4]));
         push_frame(
-            Eip8141Frame {
-                mode: FrameMode::Sender,
-                flags,
-                target: call.target,
-                limits: FrameGasLimits {
-                    execution: SENDER_FRAME_EXEC_GAS,
-                    state: SENDER_FRAME_STATE_GAS,
-                },
-                value: call.value_wei,
-                data: call.data.clone(),
-            },
-            selector_hex,
-            call.label.clone(),
+            FrameMode::Sender, flags, call.target, SENDER_FRAME_EXEC_GAS, SENDER_FRAME_STATE_GAS,
+            call.value_wei, call.data.clone(), selector_hex, call.label.clone(),
         );
     }
 
     let estimated_fee_ceiling_wei = total_frame_gas(&frames).saturating_mul(max_fee_per_gas);
-    if estimated_fee_ceiling_wei > max_fee_ceiling_wei {
-        return Err(Failure::rejected(
-            "Estimated PQ Frames fee ceiling exceeds caller maximum fee budget.",
-            "frames fee_exceeds_ceiling",
-        ));
-    }
+    Failure::reject_if(
+        estimated_fee_ceiling_wei > max_fee_ceiling_wei,
+        "Estimated PQ Frames fee ceiling exceeds caller maximum fee budget.",
+        "frames fee_exceeds_ceiling",
+    )?;
 
     let unsigned_tx = Eip8141FrameTx {
         chain_id,
@@ -1007,19 +967,12 @@ fn parse_frame_receipt_statuses(receipt: &Value) -> Result<Vec<FrameReceiptStatu
         })?;
     arr.iter()
         .map(|item| {
-            let code_u8 = if let Some(s) = item.get("status").and_then(Value::as_str) {
-                u8::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).map_err(|_| {
-                    Failure::invalid_request("Malformed hex frame status.", "frames receipt_status")
-                })?
-            } else if let Some(n) = item.get("status").and_then(Value::as_u64) {
-                u8::try_from(n).map_err(|_| {
-                    Failure::invalid_request("Out-of-range frame status.", "frames receipt_status")
-                })?
-            } else {
-                return Err(Failure::invalid_request(
-                    "Missing status field in EIP-8141 frame receipt.",
-                    "frames receipt_status",
-                ));
+            let code_u8 = match item.get("status") {
+                Some(Value::String(s)) => u8::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
+                    .map_err(|_| Failure::invalid_request("Malformed hex frame status.", "frames receipt_status"))?,
+                Some(Value::Number(n)) => n.as_u64().and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| Failure::invalid_request("Out-of-range frame status.", "frames receipt_status"))?,
+                _ => return Err(Failure::invalid_request("Missing status field in EIP-8141 frame receipt.", "frames receipt_status")),
             };
             FrameReceiptStatus::from_code(code_u8)
         })
@@ -1070,22 +1023,13 @@ fn parse_hex_u128(raw: &str, place: &'static str) -> Result<u128, Failure> {
 }
 
 fn verify_plan_nonce_keys(plan: &PreparedFramesPlan, nonce_keys: &[[u8; 32]]) -> Result<(), Failure> {
-    let submitted: Vec<String> = nonce_keys
-        .iter()
-        .map(|k| format!("0x{}", hex::encode(k)))
-        .collect();
-    let matches = submitted.len() == plan.nonce_keys.len()
-        && submitted
-            .iter()
-            .zip(&plan.nonce_keys)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b));
-    if !matches {
-        return Err(Failure::rejected(
-            "Submitted Daisugi nonce_keys differ from owner-approved plan nonce_keys; renewed review required.",
-            "pq journal intent_changed_review_required",
-        ));
-    }
-    Ok(())
+    let matches = nonce_keys.len() == plan.nonce_keys.len()
+        && nonce_keys.iter().zip(&plan.nonce_keys).all(|(k, b)| hex0x(k).eq_ignore_ascii_case(b));
+    Failure::reject_if(
+        !matches,
+        "Submitted Daisugi nonce_keys differ from owner-approved plan nonce_keys; renewed review required.",
+        "pq journal intent_changed_review_required",
+    )
 }
 
 fn decode_hex_32(raw: &str) -> Result<[u8; 32], Failure> {

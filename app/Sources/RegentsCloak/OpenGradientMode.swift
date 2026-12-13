@@ -52,25 +52,22 @@ final class OpenGradientMode: EVMWalletMode {
     func didProvisionWallet() async { refreshStatus(); refreshOpgWalletStatus() }
     func didFailProvisionWallet(_ error: RemoteStop) { errorMessage = error.localizedDescription }
 
-    private func runSync<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P, onSuccess: (@MainActor (R) -> Void)? = nil) {
-        errorMessage = nil
+    private func runFFI<P: Encodable & Sendable, R: Decodable & Sendable>(
+        _ op: String, params: P, busy: String? = nil, refreshAfter: Bool = false, recordError: Bool = true,
+        onSuccess: @escaping @MainActor (R) -> Void = { _ in }
+    ) {
+        if let busy { busyMessage = busy }
+        if recordError { errorMessage = nil }
         Task { [weak self] in
             guard let self else { return }
+            defer { if busy != nil { self.busyMessage = nil } }
             do {
                 let res: R = try await CloakFFI.invokeDetached(op, params: params)
-                onSuccess?(res)
-                self.refreshStatus()
+                onSuccess(res)
+                if refreshAfter { self.refreshStatus() }
             } catch {
-                self.errorMessage = error.localizedDescription
+                if recordError { self.errorMessage = error.localizedDescription }
             }
-        }
-    }
-    private func runDetached<P: Encodable & Sendable, R: Decodable & Sendable>(_ op: String, params: P, busy: String, onSuccess: @escaping @MainActor (R) -> Void) {
-        busyMessage = busy; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil }
-            do { onSuccess(try await CloakFFI.invokeDetached(op, params: params)) }
-            catch { self.errorMessage = error.localizedDescription }
         }
     }
 
@@ -78,36 +75,26 @@ final class OpenGradientMode: EVMWalletMode {
 
     func refreshStatus() {
         struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy, walletAddress: String? }
-        let req = Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress)
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                self.status = try await CloakFFI.invokeDetached("opengradient.status", params: req)
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        runFFI("opengradient.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress)) {
+            self.status = $0
         }
     }
 
     func loadModels() {
-        let params = CloakFFIDataDirParams(dataDir: dataDirPath)
-        Task { [weak self] in
-            guard let self else { return }
-            if let list: [OpenGradientModelInfoDTO] = try? await CloakFFI.invokeDetached("opengradient.list_models", params: params) {
-                self.models = list
-            }
+        runFFI("opengradient.list_models", params: CloakFFIDataDirParams(dataDir: dataDirPath), recordError: false) {
+            self.models = $0
         }
     }
 
     func saveApiKey(_ key: String) {
         struct Req: Encodable, Sendable { let dataDir, profile: String; let apiKey: String? }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        runSync("opengradient.set_api_key", params: Req(dataDir: dataDirPath, profile: profileRaw(), apiKey: trimmed.isEmpty ? nil : trimmed)) { (_: OpenGradientSuiteStatusDTO) in }
+        runFFI("opengradient.set_api_key", params: Req(dataDir: dataDirPath, profile: profileRaw(), apiKey: trimmed.isEmpty ? nil : trimmed), refreshAfter: true) { (_: OpenGradientSuiteStatusDTO) in }
     }
 
     func disconnectPrivate() {
         struct Res: Decodable, Sendable { let disconnected: Bool }
-        runSync("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { (_: Res) in }
+        runFFI("opengradient.disconnect", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: Res) in }
     }
 
     func openBrowserCliAuth() {
@@ -145,18 +132,18 @@ final class OpenGradientMode: EVMWalletMode {
         struct Req: Encodable, Sendable { let dataDir: String; let pcrHash: String? }
         struct Res: Decodable, Sendable { let expectedPcrHash: String? }
         let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
-        runSync("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed)) { (_: Res) in }
+        runFFI("opengradient.set_pcr_pin", params: Req(dataDir: dataDirPath, pcrHash: trimmed.isEmpty ? nil : trimmed), refreshAfter: true) { (_: Res) in }
     }
 
     func setSettlementMode(_ mode: String) {
         struct Req: Encodable, Sendable { let dataDir, settlementMode: String }
         struct Res: Decodable, Sendable { let settlementMode: String }
-        runSync("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode)) { (_: Res) in }
+        runFFI("opengradient.set_settlement_mode", params: Req(dataDir: dataDirPath, settlementMode: mode), refreshAfter: true) { (_: Res) in }
     }
 
     func clearPaymentGuard() {
         struct Res: Decodable, Sendable { let cleared: Bool }
-        runSync("opengradient.clear_payment_guard", params: CloakFFIDataDirParams(dataDir: dataDirPath)) { (_: Res) in
+        runFFI("opengradient.clear_payment_guard", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: Res) in
             self.doctorSummary = "Cleared pending Base $OPG payment guard after verification."
         }
     }
@@ -170,7 +157,7 @@ final class OpenGradientMode: EVMWalletMode {
     func refreshOpgWalletStatus() {
         guard let addr = walletAddress else { return }
         struct Req: Encodable, Sendable { let dataDir, profile, address: String; let torSocksProxy: String?; let viaTor: Bool }
-        runDetached("opengradient.opg_status", params: Req(dataDir: dataDirPath, profile: profileRaw(), address: addr, torSocksProxy: torProxyURL(), viaTor: AppSettings.standard.tokenTor), busy: "Checking Base $OPG balance & Permit2 allowance…") {
+        runFFI("opengradient.opg_status", params: Req(dataDir: dataDirPath, profile: profileRaw(), address: addr, torSocksProxy: torProxyURL(), viaTor: AppSettings.standard.tokenTor), busy: "Checking Base $OPG balance & Permit2 allowance…") {
             self.opgWallet = $0
         }
     }

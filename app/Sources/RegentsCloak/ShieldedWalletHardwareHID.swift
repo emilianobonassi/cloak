@@ -113,11 +113,14 @@ struct ShieldedWalletHardwareSheet: View {
     private var policyDecision: ShieldedHardwarePolicy.Decision {
         ShieldedHardwarePolicy.evaluate(vendor: vendor, model: model, transport: "usb_hid", firmwareVersion: firmwareVersion, appVersion: vendor == "ledger" ? appVersion : nil)
     }
+    private func isVerifiedUSBDevice(_ dev: HardwareDeviceInfo, vendor: String? = nil) -> Bool {
+        dev.versionAllowed && dev.transport == "usb_hid" && dev.firmwareVersion != "unverified"
+            && (vendor == nil || dev.vendor.caseInsensitiveCompare(vendor!) == .orderedSame)
+    }
     private var matchedVerifiedDevice: HardwareDeviceInfo? {
         let fw = firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines), app = appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         return usbDevices.first {
-            $0.versionAllowed && $0.transport == "usb_hid" && $0.firmwareVersion != "unverified"
-                && $0.vendor.caseInsensitiveCompare(vendor) == .orderedSame && $0.model.caseInsensitiveCompare(model) == .orderedSame
+            isVerifiedUSBDevice($0, vendor: vendor) && $0.model.caseInsensitiveCompare(model) == .orderedSame
                 && $0.firmwareVersion == fw && (vendor != "ledger" || $0.appVersion == app)
         }
     }
@@ -190,18 +193,8 @@ struct ShieldedWalletHardwareSheet: View {
                         Spacer(minLength: 6)
                         ShieldedCopyButton(text: challengeText, sensitive: false, label: "Copy").fixedSize()
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("USB device Ethereum address").font(.caption).foregroundStyle(.secondary)
-                        TextField("", text: $deviceAddress, prompt: Text("0x… (EIP-55)"))
-                            .labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder)
-                            .accessibilityLabel("USB device Ethereum address").disabled(isDeriving)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("USB personal_sign signature").font(.caption).foregroundStyle(.secondary)
-                        SecureField("", text: $signatureHex, prompt: Text("0x… (65-byte ECDSA)"))
-                            .labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder)
-                            .privacySensitive().accessibilityLabel("USB personal_sign signature").disabled(isDeriving)
-                    }
+                    hexInputField("USB device Ethereum address", prompt: "0x… (EIP-55)", text: $deviceAddress, maxLength: 42, secure: false)
+                    hexInputField("USB personal_sign signature", prompt: "0x… (65-byte ECDSA)", text: $signatureHex, maxLength: 132, secure: true)
                 } header: { Text("One-Time USB Signature Challenge") } footer: {
                     Text("Minimum versions enforced fail-closed: Ledger Eth App >= \(ShieldedHardwarePolicy.minLedgerEthereumApp.description), Nano X >= \(ShieldedHardwarePolicy.minLedgerNanoX.description), Trezor Safe 3/5 >= \(ShieldedHardwarePolicy.minTrezorSafe3.description).")
                 }
@@ -276,9 +269,31 @@ struct ShieldedWalletHardwareSheet: View {
         return nil
     }
 
+    private func hexInputField(_ title: String, prompt: String, text: Binding<String>, maxLength: Int, secure: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Group {
+                if secure {
+                    SecureField("", text: text, prompt: Text(prompt)).privacySensitive()
+                } else {
+                    TextField("", text: text, prompt: Text(prompt))
+                }
+            }
+            .labelsHidden().font(.callout.monospaced()).textFieldStyle(.roundedBorder)
+            .accessibilityLabel(title).disabled(isDeriving)
+            .onChange(of: text.wrappedValue) { _, next in
+                if next.count > maxLength { text.wrappedValue = String(next.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxLength)) }
+            }
+        }
+    }
+
+    private func applyDevice(_ dev: HardwareDeviceInfo) {
+        vendor = dev.vendor; model = dev.model; firmwareVersion = dev.firmwareVersion; appVersion = dev.appVersion ?? ""
+    }
+
     private func applyVendorSelection() {
-        if let v = usbDevices.first(where: { $0.versionAllowed && $0.transport == "usb_hid" && $0.firmwareVersion != "unverified" && $0.vendor.caseInsensitiveCompare(vendor) == .orderedSame }) {
-            model = v.model; firmwareVersion = v.firmwareVersion; appVersion = v.appVersion ?? ""
+        if let v = usbDevices.first(where: { isVerifiedUSBDevice($0, vendor: vendor) }) {
+            applyDevice(v)
         } else {
             model = vendor == "ledger" ? "nano_x" : "trezor_safe_3"; firmwareVersion = ""; appVersion = ""
         }
@@ -305,9 +320,7 @@ struct ShieldedWalletHardwareSheet: View {
             policyResponse = engineResp
             var seen: Set<String> = []
             usbDevices = (engineResp.devices + hostDevices).filter { seen.insert($0.deviceId).inserted }
-            if let verified = usbDevices.first(where: { $0.versionAllowed && $0.transport == "usb_hid" && $0.firmwareVersion != "unverified" }) {
-                vendor = verified.vendor; model = verified.model; firmwareVersion = verified.firmwareVersion; appVersion = verified.appVersion ?? ""
-            }
+            if let verified = usbDevices.first(where: { isVerifiedUSBDevice($0) }) { applyDevice(verified) }
         } catch {
             guard scanSeq == seq else { return }
             usbDevices = hostDevices

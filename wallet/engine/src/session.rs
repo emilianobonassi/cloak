@@ -110,6 +110,11 @@ impl Session {
                 let $r: $req = parse(line)?;
                 $expr
             }};
+            (wallet $req:ty, |$w:ident, $r:ident| $expr:expr) => {{
+                let $r: $req = parse(line)?;
+                let $w = self.wallet()?;
+                $expr
+            }};
         }
         match op {
             Op::Phrase => phrase(),
@@ -127,9 +132,9 @@ impl Session {
                 Ok(Reply::Opened(opened))
             }
             Op::Sync => self.wallet()?.sync(report).await.map(Reply::Snapshot),
-            Op::Prewarm => parse_do!(PrewarmRequest, |r| self.wallet()?.artifacts.prewarm(r.circuits.as_deref(), report).await.map(Reply::Artifacts)),
-            Op::Quote => parse_do!(QuoteRequest, |r| self.wallet()?.quote(&r.action, &r.broadcast).await.map(|q| Reply::Quote(Box::new(q)))),
-            Op::Send => parse_do!(SendRequest, |r| self.wallet()?.send(&r.quote, report).await.map(Reply::Sent)),
+            Op::Prewarm => parse_do!(wallet PrewarmRequest, |w, r| w.artifacts.prewarm(r.circuits.as_deref(), report).await.map(Reply::Artifacts)),
+            Op::Quote => parse_do!(wallet QuoteRequest, |w, r| w.quote(&r.action, &r.broadcast).await.map(|q| Reply::Quote(Box::new(q)))),
+            Op::Send => parse_do!(wallet SendRequest, |w, r| w.send(&r.quote, report).await.map(Reply::Sent)),
             Op::Faucet => self.wallet()?.faucet().await.map(Reply::Snapshot),
             Op::PoolStats => {
                 let req: PoolStatsRequest = parse(line).unwrap_or_default();
@@ -145,86 +150,37 @@ impl Session {
                 )))
             }
             Op::SupportedChains => Ok(Reply::SupportedChains(chains::supported_chains_response())),
-            Op::PrivateSwapQuote => parse_do!(PrivateSwapQuoteRequest, |r| {
-                self.wallet()?.private_swap_quote(&r).await.map(|q| Reply::PrivateSwapQuote(Box::new(q)))
-            }),
-            Op::PrivateSwapExecute => parse_do!(PrivateSwapExecuteRequest, |r| {
-                self.wallet()?.private_swap_execute(&r, report).await.map(Reply::PrivateSwapExecute)
-            }),
-            Op::PrivateAiFundQuote => parse_do!(PrivateAIFundingQuoteRequest, |r| {
-                self.wallet()?.private_ai_fund_quote(&r).await.map(|q| Reply::PrivateAIFundingQuote(Box::new(q)))
-            }),
-            Op::PrivateAiFundExecute => parse_do!(PrivateAIFundingExecuteRequest, |r| {
-                self.wallet()?.private_ai_fund_execute(&r, report).await.map(Reply::PrivateAIFundingExecute)
-            }),
+            Op::PrivateSwapQuote => parse_do!(wallet PrivateSwapQuoteRequest, |w, r| w.private_swap_quote(&r).await.map(|q| Reply::PrivateSwapQuote(Box::new(q)))),
+            Op::PrivateSwapExecute => parse_do!(wallet PrivateSwapExecuteRequest, |w, r| w.private_swap_execute(&r, report).await.map(Reply::PrivateSwapExecute)),
+            Op::PrivateAiFundQuote => parse_do!(wallet PrivateAIFundingQuoteRequest, |w, r| w.private_ai_fund_quote(&r).await.map(|q| Reply::PrivateAIFundingQuote(Box::new(q)))),
+            Op::PrivateAiFundExecute => parse_do!(wallet PrivateAIFundingExecuteRequest, |w, r| w.private_ai_fund_execute(&r, report).await.map(Reply::PrivateAIFundingExecute)),
             Op::EphemeralVaults => self.wallet()?.ephemeral_vaults().await.map(Reply::EphemeralVaults),
-            Op::SweepEphemeral => parse_do!(SweepEphemeralRequest, |r| {
-                self.wallet()?.sweep_ephemeral(r.address_index, report).await.map(Reply::SweepEphemeral)
-            }),
-            Op::AllocateEphemeralRecipient => parse_do!(crate::protocol::AllocateEphemeralRecipientRequest, |r| {
-                self.wallet()?.allocate_ephemeral_recipient(&r).map(Reply::AllocatedEphemeral)
-            }),
+            Op::SweepEphemeral => parse_do!(wallet SweepEphemeralRequest, |w, r| w.sweep_ephemeral(r.address_index, report).await.map(Reply::SweepEphemeral)),
+            Op::AllocateEphemeralRecipient => parse_do!(wallet crate::protocol::AllocateEphemeralRecipientRequest, |w, r| w.allocate_ephemeral_recipient(&r).map(Reply::AllocatedEphemeral)),
             Op::PrivacyAudit => self.wallet()?.privacy_audit().await.map(|r| Reply::PrivacyAudit(Box::new(r))),
-            Op::HardwareDevices => parse_do!(hardware::HardwareDevicesRequest, |r| {
-                Ok(Reply::HardwareDevices(hardware::hardware_devices(&r)))
-            }),
-            Op::HardwareDeriveWallet => parse_do!(hardware::HardwareDeriveWalletRequest, |r| {
-                hardware::hardware_derive_wallet(&r).map(Reply::HardwareDeriveWallet)
-            }),
+            Op::HardwareDevices => parse_do!(hardware::HardwareDevicesRequest, |r| Ok(Reply::HardwareDevices(hardware::hardware_devices(&r)))),
+            Op::HardwareDeriveWallet => parse_do!(hardware::HardwareDeriveWalletRequest, |r| hardware::hardware_derive_wallet(&r).map(Reply::HardwareDeriveWallet)),
             Op::PrivacyPoolsManifests => Ok(Reply::PrivacyPoolsManifests(pp_tx::manifests_reply())),
-            Op::PrivacyPoolsRoutes => parse_do!(pp_tx::PrivacyPoolsRoutesRequest, |r| {
-                pp_tx::routes_reply(r.chain_id).map(Reply::PrivacyPoolsRoutes)
-            }),
-            Op::PrivacyPoolsPhase2Plan => parse_do!(pp_p2::Phase2HandoffPlanRequest, |r| {
-                pp_p2::build_phase2_handoff_plan(&r).map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))
-            }),
+            Op::PrivacyPoolsRoutes => parse_do!(pp_tx::PrivacyPoolsRoutesRequest, |r| pp_tx::routes_reply(r.chain_id).map(Reply::PrivacyPoolsRoutes)),
+            Op::PrivacyPoolsPhase2Plan => parse_do!(pp_p2::Phase2HandoffPlanRequest, |r| pp_p2::build_phase2_handoff_plan(&r).map(|p| Reply::PrivacyPoolsPhase2Plan(Box::new(p)))),
             Op::PrivacyPoolsState => Ok(Reply::PrivacyPoolsLiveState(Box::new(self.wallet()?.privacy_pools_state()))),
-            Op::PrivacyPoolsPrewarm => parse_do!(pp_live::PrivacyPoolsPrewarmRequest, |r| {
-                self.wallet()?
-                    .pp_live_mut()?
-                    .prewarm(r.circuits.as_deref(), report)
-                    .await
-                    .map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
-            }),
+            Op::PrivacyPoolsPrewarm => parse_do!(wallet pp_live::PrivacyPoolsPrewarmRequest, |w, r| w.pp_live_mut()?.prewarm(r.circuits.as_deref(), report).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))),
             Op::PrivacyPoolsSync => self.wallet()?.privacy_pools_sync().await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s))),
-            Op::PrivacyPoolsPrepare => parse_do!(pp_live::PrivacyPoolsPrepareRequest, |r| {
-                let w = self.wallet()?;
+            Op::PrivacyPoolsPrepare => parse_do!(wallet pp_live::PrivacyPoolsPrepareRequest, |w, r| {
                 let (signer, rpc) = (w.sender()?, w.rpc.clone());
                 w.pp_live_mut()?.prepare(&r, &signer, &rpc).await.map(|p| Reply::PrivacyPoolsPreparedPlan(Box::new(p)))
             }),
-            Op::PrivacyPoolsExecute => parse_do!(pp_live::PrivacyPoolsExecuteRequest, |r| {
-                self.wallet()?
-                    .privacy_pools_execute(&r, report)
-                    .await
-                    .map(|res| Reply::PrivacyPoolsExecuted(Box::new(res)))
-            }),
-            Op::PrivacyPoolsReconcile => parse_do!(pp_live::PrivacyPoolsReconcileRequest, |r| {
-                let w = self.wallet()?;
+            Op::PrivacyPoolsExecute => parse_do!(wallet pp_live::PrivacyPoolsExecuteRequest, |w, r| w.privacy_pools_execute(&r, report).await.map(|res| Reply::PrivacyPoolsExecuted(Box::new(res)))),
+            Op::PrivacyPoolsReconcile => parse_do!(wallet pp_live::PrivacyPoolsReconcileRequest, |w, r| {
                 let signer = w.sender()?;
                 w.pp_live_mut()?.reconcile(r.op_id.as_deref(), &signer).await.map(|s| Reply::PrivacyPoolsLiveState(Box::new(s)))
             }),
-            Op::PqFramesCapabilities => parse_do!(frames_account::PqFramesCapabilitiesRequest, |r| {
-                Ok(Reply::PqFramesCapabilities(frames_account::capabilities_reply(r.chain_id)))
-            }),
-            Op::PqFramesPlanPreview => parse_do!(frames_account::PqFramesPlanPreviewRequest, |r| {
-                frames_account::build_dev_plan_preview(&r).map(|p| Reply::PqFramesPlanPreview(Box::new(p)))
-            }),
-            Op::LeanPcsStatus => parse_do!(lean_pcs::LeanPcsStatusRequest, |r| {
-                let w = self.wallet()?;
-                lean_pcs::handle_status(&w.keys, w.network.chain_id(), &r).map(Reply::LeanPcsStatus)
-            }),
-            Op::LeanPcsProvePrototypeMembership => parse_do!(lean_pcs::LeanPcsProveRequest, |r| {
-                let w = self.wallet()?;
-                lean_pcs::handle_prove_prototype(w.network.chain_id(), w.meta.recovery_complete, &r)
-                    .map(Reply::LeanPcsProvePrototypeMembership)
-            }),
-            Op::LeanPcsProveWhirClaim => parse_do!(lean_pcs::LeanPcsWhirRequest, |r| {
-                let w = self.wallet()?;
-                lean_pcs::handle_prove_whir(w.network.chain_id(), w.meta.recovery_complete, &r)
-                    .map(Reply::LeanPcsProveWhirClaim)
-            }),
-            Op::LeanPcsBuildEnvelope => parse_do!(lean_pcs::LeanPcsBuildEnvelopeRequest, |req| {
-                let w = self.wallet()?;
+            Op::PqFramesCapabilities => parse_do!(frames_account::PqFramesCapabilitiesRequest, |r| Ok(Reply::PqFramesCapabilities(frames_account::capabilities_reply(r.chain_id)))),
+            Op::PqFramesPlanPreview => parse_do!(frames_account::PqFramesPlanPreviewRequest, |r| frames_account::build_dev_plan_preview(&r).map(|p| Reply::PqFramesPlanPreview(Box::new(p)))),
+            Op::LeanPcsStatus => parse_do!(wallet lean_pcs::LeanPcsStatusRequest, |w, r| lean_pcs::handle_status(&w.keys, w.network.chain_id(), &r).map(Reply::LeanPcsStatus)),
+            Op::LeanPcsProvePrototypeMembership => parse_do!(wallet lean_pcs::LeanPcsProveRequest, |w, r| lean_pcs::handle_prove_prototype(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProvePrototypeMembership)),
+            Op::LeanPcsProveWhirClaim => parse_do!(wallet lean_pcs::LeanPcsWhirRequest, |w, r| lean_pcs::handle_prove_whir(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProveWhirClaim)),
+            Op::LeanPcsBuildEnvelope => parse_do!(wallet lean_pcs::LeanPcsBuildEnvelopeRequest, |w, req| {
                 let resp = lean_pcs::handle_build_envelope(&w.keys, w.network.chain_id(), w.meta.recovery_complete, &req).await?;
                 w.meta.lean_pcs_submissions.push(LeanPcsSubmissionRecord {
                     profile_id: resp.profile_id.clone(),
@@ -246,16 +202,10 @@ impl Session {
                 let w = self.wallet()?;
                 Ok(Reply::SyncCacheStatus(w.sync_cache.status(w.network.chain_id())))
             }
-            Op::InstallSyncCache => parse_do!(sync_cache::InstallSyncCacheRequest, |r| {
-                self.wallet()?.install_sync_cache(&r).await.map(Reply::SyncCacheStatus)
-            }),
+            Op::InstallSyncCache => parse_do!(wallet sync_cache::InstallSyncCacheRequest, |w, r| w.install_sync_cache(&r).await.map(Reply::SyncCacheStatus)),
             Op::StealthAddress => self.wallet()?.stealth_address().map(Reply::StealthAddress),
-            Op::ResolveEns => parse_do!(stealth::ResolveEnsRequest, |r| {
-                self.wallet()?.resolve_ens(&r).await.map(Reply::ResolvedEns)
-            }),
-            Op::PrepareTypedIntent => parse_do!(typed_intents::PrepareTypedIntentRequest, |r| {
-                self.wallet()?.prepare_typed_intent(&r).map(Reply::TypedIntentDryRun)
-            }),
+            Op::ResolveEns => parse_do!(wallet stealth::ResolveEnsRequest, |w, r| w.resolve_ens(&r).await.map(Reply::ResolvedEns)),
+            Op::PrepareTypedIntent => parse_do!(wallet typed_intents::PrepareTypedIntentRequest, |w, r| w.prepare_typed_intent(&r).map(Reply::TypedIntentDryRun)),
             Op::Bn254Advisory => Ok(Reply::Bn254Advisory(typed_intents::bn254_advisory())),
         }
     }
@@ -475,14 +425,11 @@ impl Wallet {
     }
 
     fn ensure_railgun_pool(&self) -> Result<(), Failure> {
-        if self.network.has_railgun_pool() {
-            Ok(())
-        } else {
-            Err(Failure::rejected(
-                "RAILGUN does not have a native pool on Base. Use the Privacy Pools tab on Base.",
-                "railgun no_base_pool",
-            ))
-        }
+        Failure::reject_if(
+            !self.network.has_railgun_pool(),
+            "RAILGUN does not have a native pool on Base. Use the Privacy Pools tab on Base.",
+            "railgun no_base_pool",
+        )
     }
 
     async fn quote(&mut self, action: &Action, options: &BroadcastOptions) -> Result<Quote, Failure> {
@@ -539,30 +486,17 @@ impl Wallet {
             .collect();
         let network_fee = ceiling(&gas);
 
-        let oracle_sanity = match options.mode {
-            BroadcastMode::SelfEoa => {
-                self.check_network_fee(&chosen, owner, network_fee).await?;
-                None
-            }
-            BroadcastMode::PublicBroadcaster => {
-                let spec = broadcaster_spec.as_ref().expect("validated broadcaster spec");
-                Some(self.verify_broadcaster_sanity(spec, network_fee).await?)
-            }
-            BroadcastMode::RelayAdapt7702 => {
-                let spec = relay7702_spec.as_ref().expect("validated 7702 spec");
-                let max_tip = digits::<u128>(&spec.max_coinbase_tip).expect("validated tip");
-                if U256::from(max_tip) < network_fee {
-                    return Err(Failure::rejected(
-                        "The EIP-7702 coinbase fee cap is lower than the estimated network fee.",
-                        "eip7702 fee cap",
-                    ));
-                }
-                None
-            }
-            BroadcastMode::LeanPcsBuilder | BroadcastMode::DaisugiProofWrapper => {
-                return Err(Failure::invalid_request(LEAN_PCS_MODE_ERR, "lean_pcs mode"));
-            }
-        };
+        let oracle_sanity = self
+            .check_mode_fee_policy(
+                options.mode,
+                &chosen,
+                owner,
+                network_fee,
+                broadcaster_spec.as_ref(),
+                relay7702_spec.as_ref(),
+                true,
+            )
+            .await?;
 
         let (protocol_fee, arrives) = self.protocol_fee_and_arrives(&chosen).await?;
         let quote = Quote {
@@ -697,17 +631,16 @@ impl Wallet {
             return Err(out_of_date());
         }
 
-        match quote.broadcast_mode {
-            BroadcastMode::SelfEoa => self.check_network_fee(&chosen, owner, ceiling(&gas)).await?,
-            BroadcastMode::PublicBroadcaster => {
-                let spec = broadcaster_spec.as_ref().expect("validated broadcaster spec");
-                self.verify_broadcaster_sanity(spec, ceiling(&gas)).await?;
-            }
-            BroadcastMode::RelayAdapt7702 => {}
-            BroadcastMode::LeanPcsBuilder | BroadcastMode::DaisugiProofWrapper => {
-                return Err(Failure::invalid_request(LEAN_PCS_MODE_ERR, "lean_pcs mode"));
-            }
-        }
+        self.check_mode_fee_policy(
+            quote.broadcast_mode,
+            &chosen,
+            owner,
+            ceiling(&gas),
+            broadcaster_spec.as_ref(),
+            relay7702_spec.as_ref(),
+            false,
+        )
+        .await?;
 
         let now_unix = unix_now();
         self.sweep_expired_pending_quote(now_unix);
@@ -747,29 +680,9 @@ impl Wallet {
                         (vec![proved.tx_data], proved.proved_operations, Some((tree, nfs)))
                     }
                 };
-                let (_, live_tip, live_base) = match chain::fees_with_base(self.rpc.primary()).await {
-                    Ok(f) => f,
-                    Err(e) => {
-                        self.railgun.discard(&operations).await;
-                        return Err(e);
-                    }
-                };
                 let replace = self.active_replacement_target(&quote.action, owner, matched_retry.as_deref()).await;
-                let mut priced = Vec::with_capacity(transactions.len());
-                let (mut final_max, mut final_tip) = (0u128, 0u128);
-                for (tx, g) in transactions.into_iter().zip(&gas) {
-                    let (mf, pf) = match chain::reprice_for_broadcast(g.max_fee, g.priority_fee, live_base, live_tip, replace.map(|(_, pm, pt)| (pm, pt))) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.railgun.discard(&operations).await;
-                            return Err(e);
-                        }
-                    };
-                    if final_max == 0 {
-                        (final_max, final_tip) = (mf, pf);
-                    }
-                    priced.push(tx.from(owner).gas_limit(g.limit).max_fee_per_gas(mf).max_priority_fee_per_gas(pf));
-                }
+                let price_res = self.price_self_eoa_txs(owner, transactions, &gas, replace).await;
+                let (priced, final_max, final_tip) = self.discard_on_err(&operations, price_res).await?;
                 let prior_row = matched_retry.as_deref().and_then(|k| self.meta.recovery_rows.get(k).cloned());
                 let recovery_key = if let Some((tree, nfs)) = spend_nfs {
                     let rk = self
@@ -840,14 +753,10 @@ impl Wallet {
 
             BroadcastMode::PublicBroadcaster => {
                 let spec = broadcaster_spec.as_ref().expect("validated broadcaster spec");
-                let Move::Spend { token, amount, to } = &chosen else {
-                    return Err(Failure::invalid_request("Deposits cannot use a broadcaster.", "broadcast mode"));
-                };
-                if gas.len() != 1 {
-                    return Err(out_of_date());
-                }
+                let (token, amount, to) =
+                    require_single_spend(&chosen, &gas, "Deposits cannot use a broadcaster.")?;
                 let (mut proved, tree, primary_nullifiers) = self
-                    .prove_spend_guarded(*token, *amount, to, fee_output.as_ref(), None, Some(matched_retry.as_deref()), &retry_req, report)
+                    .prove_spend_guarded(token, amount, to, fee_output.as_ref(), None, Some(matched_retry.as_deref()), &retry_req, report)
                     .await?;
                 let recovery_key = self
                     .commit_recovery_row(
@@ -866,12 +775,9 @@ impl Wallet {
                     return Err(err);
                 }
                 report(Progress::Step { step: Step::Sending });
-                let pool_addr = self.network.config().railgun_smart_wallet;
                 let mut used_url = spec.url.clone();
                 let mut failover_attempts = 0usize;
-                let mut attempt_res = broadcast::submit_to_broadcaster(
-                    spec, self.network.chain_id(), tx_target_or(&proved.tx_data, pool_addr), &proved.tx_data, &primary_nullifiers,
-                ).await;
+                let mut attempt_res = self.submit_broadcaster(spec, &proved.tx_data, &primary_nullifiers).await;
 
                 if let Err(ref primary_err) = attempt_res
                     && matches!(primary_err.code, Code::Network)
@@ -898,12 +804,10 @@ impl Wallet {
                             let mut shared: Vec<&[String]> = vec![primary_nullifiers.as_slice()];
                             shared.extend(retry_req.iter().copied());
                             let (fb_proved, _, fb_nfs) = self
-                                .prove_spend_guarded(*token, *amount, to, Some(&fb_fee), None, None, &shared, report)
+                                .prove_spend_guarded(token, amount, to, Some(&fb_fee), None, None, &shared, report)
                                 .await?;
-                            if let Err(err) = self.neutral_simulate(&fb_proved.tx_data).await {
-                                self.railgun.discard(&fb_proved.proved_operations).await;
-                                return Err(err);
-                            }
+                            let sim_res = self.neutral_simulate(&fb_proved.tx_data).await;
+                            self.discard_on_err(&fb_proved.proved_operations, sim_res).await?;
                             if let Some(existing) = self.meta.recovery_rows.get_mut(&recovery_key) {
                                 for nf in &fb_nfs {
                                     if !existing.nullifiers.contains(nf) {
@@ -920,9 +824,7 @@ impl Wallet {
                             fb_nfs
                         };
                         report(Progress::Step { step: Step::Sending });
-                        match broadcast::submit_to_broadcaster(
-                            &fb_spec, self.network.chain_id(), tx_target_or(&proved.tx_data, pool_addr), &proved.tx_data, &active_nfs,
-                        ).await {
+                        match self.submit_broadcaster(&fb_spec, &proved.tx_data, &active_nfs).await {
                             Ok(hash) => {
                                 used_url = fb.url.clone();
                                 attempt_res = Ok(hash);
@@ -965,12 +867,8 @@ impl Wallet {
 
             BroadcastMode::RelayAdapt7702 => {
                 let spec = relay7702_spec.as_ref().expect("validated 7702 spec");
-                let Move::Spend { token, amount, to } = &chosen else {
-                    return Err(Failure::invalid_request("Deposits cannot use RelayAdapt7702.", "broadcast mode"));
-                };
-                if gas.len() != 1 {
-                    return Err(out_of_date());
-                }
+                let (token, amount, to) =
+                    require_single_spend(&chosen, &gas, "Deposits cannot use RelayAdapt7702.")?;
                 let contract = hex_address(&spec.contract).expect("validated contract");
                 let max_tip = digits::<u128>(&spec.max_coinbase_tip).expect("validated tip");
                 let ephemeral = PrivateKeySigner::random();
@@ -979,7 +877,7 @@ impl Wallet {
                 broadcast::assert_safe_eip7702_delegation_target(&self.rpc, ephemeral.address(), contract).await?;
                 let adapt_params = broadcast::compute_7702_adapt_params(max_tip, gas[0].max_fee, ephemeral.address());
                 let (proved, tree, primary_nullifiers) = self
-                    .prove_spend_guarded(*token, *amount, to, None, Some((contract, adapt_params)), None, &retry_req, report)
+                    .prove_spend_guarded(token, amount, to, None, Some((contract, adapt_params)), None, &retry_req, report)
                     .await?;
                 let calldata = proved.tx_data.input.input().ok_or_else(|| Failure::internal("7702 calldata"))?;
                 let (expected_tx_hash, raw_tx) = broadcast::build_signed_eip7702_tx(
@@ -1062,38 +960,29 @@ impl Wallet {
         chosen: &Move,
         options: &BroadcastOptions,
     ) -> Result<ValidatedBroadcast, Failure> {
+        let invalid = |msg, place| Failure::invalid_request(msg, place);
         match options.mode {
             BroadcastMode::SelfEoa => Ok((None, None, None)),
             BroadcastMode::PublicBroadcaster => {
                 let spec = options.broadcaster.clone().ok_or_else(|| {
-                    Failure::invalid_request("Choose a broadcaster before requesting a gasless quote.", "broadcaster")
+                    invalid("Choose a broadcaster before requesting a gasless quote.", "broadcaster")
                 })?;
                 self.require_https_url(&spec.url, "The broadcaster URL must use HTTPS.", "broadcaster url")?;
                 let to = private_address(&spec.railgun_address, self.network.chain_id())?;
                 let fee_token = hex_address(&spec.fee_token)
-                    .ok_or_else(|| Failure::invalid_request("The broadcaster fee token is not valid.", "fee token"))?;
+                    .ok_or_else(|| invalid("The broadcaster fee token is not valid.", "fee token"))?;
                 let fee_amount = digits::<u128>(&spec.fee_amount)
-                    .ok_or_else(|| Failure::invalid_request("The broadcaster fee is not valid.", "fee amount"))?;
+                    .ok_or_else(|| invalid("The broadcaster fee is not valid.", "fee amount"))?;
                 let max_cap = digits::<u128>(&spec.max_fee_cap)
-                    .ok_or_else(|| Failure::invalid_request("The maximum fee cap is not valid.", "fee cap"))?;
+                    .ok_or_else(|| invalid("The maximum fee cap is not valid.", "fee cap"))?;
                 if fee_amount == 0 || fee_amount > max_cap {
-                    return Err(Failure::rejected(
-                        "The broadcaster's fee exceeds your maximum fee cap.",
-                        "broadcaster fee cap",
-                    ));
+                    return Err(Failure::rejected("The broadcaster's fee exceeds your maximum fee cap.", "broadcaster fee cap"));
                 }
                 if let Move::Spend { token, .. } = chosen && fee_token != *token {
-                    return Err(Failure::invalid_request(
-                        "The broadcaster fee must be paid in the token being sent.",
-                        "fee token match",
-                    ));
+                    return Err(invalid("The broadcaster fee must be paid in the token being sent.", "fee token match"));
                 }
                 for fb in &spec.fallback_broadcasters {
-                    self.require_https_url(
-                        &fb.url,
-                        "Every fallback broadcaster URL must use HTTPS.",
-                        "fallback broadcaster url",
-                    )?;
+                    self.require_https_url(&fb.url, "Every fallback broadcaster URL must use HTTPS.", "fallback broadcaster url")?;
                     private_address(&fb.railgun_address, self.network.chain_id())?;
                 }
                 Ok((Some(FeeOutput { to, token: fee_token, amount: fee_amount }), Some(spec), None))
@@ -1101,27 +990,88 @@ impl Wallet {
             BroadcastMode::RelayAdapt7702 => {
                 check_eip7702_live_allowed(self.network.is_test())?;
                 let spec = options.relay_adapt_7702.clone().ok_or_else(|| {
-                    Failure::invalid_request(
-                        "Configure a RelayAdapt7702 contract and block builder RPC first.",
-                        "eip7702 config",
-                    )
+                    invalid("Configure a RelayAdapt7702 contract and block builder RPC first.", "eip7702 config")
                 })?;
                 if hex_address(&spec.contract).is_none() {
-                    return Err(Failure::invalid_request(
-                        "The RelayAdapt7702 contract address is not valid.",
-                        "eip7702 contract",
-                    ));
+                    return Err(invalid("The RelayAdapt7702 contract address is not valid.", "eip7702 contract"));
                 }
                 self.require_https_url(&spec.builder_rpc, "The block builder RPC must use HTTPS.", "eip7702 builder")?;
                 let tip = digits::<u128>(&spec.max_coinbase_tip)
-                    .ok_or_else(|| Failure::invalid_request("The EIP-7702 fee cap is not valid.", "eip7702 tip"))?;
+                    .ok_or_else(|| invalid("The EIP-7702 fee cap is not valid.", "eip7702 tip"))?;
                 if tip == 0 {
-                    return Err(Failure::invalid_request(
-                        "The EIP-7702 fee cap must be greater than zero.",
-                        "eip7702 tip",
-                    ));
+                    return Err(invalid("The EIP-7702 fee cap must be greater than zero.", "eip7702 tip"));
                 }
                 Ok((None, None, Some(spec)))
+            }
+            BroadcastMode::LeanPcsBuilder | BroadcastMode::DaisugiProofWrapper => {
+                Err(invalid(LEAN_PCS_MODE_ERR, "lean_pcs mode"))
+            }
+        }
+    }
+
+    async fn price_self_eoa_txs(
+        &self,
+        owner: Address,
+        transactions: Vec<TransactionRequest>,
+        gas: &[GasFigures],
+        replace: Option<(u64, u128, u128)>,
+    ) -> Result<(Vec<TransactionRequest>, u128, u128), Failure> {
+        let (_, live_tip, live_base) = chain::fees_with_base(self.rpc.primary()).await?;
+        let mut priced = Vec::with_capacity(transactions.len());
+        let (mut final_max, mut final_tip) = (0u128, 0u128);
+        for (tx, g) in transactions.into_iter().zip(gas) {
+            let (mf, pf) = chain::reprice_for_broadcast(
+                g.max_fee, g.priority_fee, live_base, live_tip, replace.map(|(_, pm, pt)| (pm, pt)),
+            )?;
+            if final_max == 0 {
+                (final_max, final_tip) = (mf, pf);
+            }
+            priced.push(tx.from(owner).gas_limit(g.limit).max_fee_per_gas(mf).max_priority_fee_per_gas(pf));
+        }
+        Ok((priced, final_max, final_tip))
+    }
+
+    async fn submit_broadcaster(
+        &self,
+        spec: &BroadcasterSpec,
+        tx: &TransactionRequest,
+        nullifiers: &[String],
+    ) -> Result<B256, Failure> {
+        let target = tx_target_or(tx, self.network.config().railgun_smart_wallet);
+        broadcast::submit_to_broadcaster(spec, self.network.chain_id(), target, tx, nullifiers).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn check_mode_fee_policy(
+        &self,
+        mode: BroadcastMode,
+        chosen: &Move,
+        owner: Address,
+        network_fee: U256,
+        broadcaster_spec: Option<&BroadcasterSpec>,
+        relay7702_spec: Option<&crate::protocol::RelayAdapt7702Spec>,
+        check_7702_cap: bool,
+    ) -> Result<Option<OracleSanity>, Failure> {
+        match mode {
+            BroadcastMode::SelfEoa => {
+                self.check_network_fee(chosen, owner, network_fee).await?;
+                Ok(None)
+            }
+            BroadcastMode::PublicBroadcaster => {
+                let spec = broadcaster_spec.expect("validated broadcaster spec");
+                Ok(Some(self.verify_broadcaster_sanity(spec, network_fee).await?))
+            }
+            BroadcastMode::RelayAdapt7702 => {
+                if check_7702_cap {
+                    let spec = relay7702_spec.expect("validated 7702 spec");
+                    let max_tip = digits::<u128>(&spec.max_coinbase_tip).expect("validated tip");
+                    Failure::reject_if(
+                        U256::from(max_tip) < network_fee,
+                        "The EIP-7702 coinbase fee cap is lower than the estimated network fee.",
+                        "eip7702 fee cap",
+                    )?;
+                }
+                Ok(None)
             }
             BroadcastMode::LeanPcsBuilder | BroadcastMode::DaisugiProofWrapper => {
                 Err(Failure::invalid_request(LEAN_PCS_MODE_ERR, "lean_pcs mode"))
@@ -1209,6 +1159,13 @@ impl Wallet {
         else { if self.stuck_self_eoa.as_ref().is_some_and(|s| s.nonce == cand.0) { self.stuck_self_eoa = None; } None }
     }
 
+    async fn discard_on_err<T>(&mut self, ops: &[ProvedOperation], res: Result<T, Failure>) -> Result<T, Failure> {
+        if res.is_err() {
+            self.railgun.discard(ops).await;
+        }
+        res
+    }
+
     async fn abort_recovery_row(&mut self, key: &str, ops: &[ProvedOperation]) {
         self.meta.recovery_rows.remove(key);
         let _ = self.persist_metadata_if_saved();
@@ -1288,12 +1245,11 @@ impl Wallet {
         let row = self.meta.recovery_rows.get(key).ok_or_else(|| {
             Failure::invalid_request("No pending broadcast matches that recovery key.", "retry key")
         })?;
-        if self.any_nullifier_spent_hex(row.tree, &row.nullifiers).await? {
-            return Err(Failure::rejected(
-                "An earlier broadcast already confirmed on-chain. Sync to see your balance.",
-                "nullifier spent",
-            ));
-        }
+        Failure::reject_if(
+            self.any_nullifier_spent_hex(row.tree, &row.nullifiers).await?,
+            "An earlier broadcast already confirmed on-chain. Sync to see your balance.",
+            "nullifier spent",
+        )?;
         Ok(row.nullifiers.clone())
     }
 
@@ -1444,6 +1400,8 @@ impl Wallet {
         funding_tx_hash: String,
         destination_deposit_address: Option<String>,
         created_at_unix: i64,
+        status: &str,
+        activation_status: Option<&str>,
     ) -> usize {
         let idx = self.meta.ephemeral_vaults.len();
         self.meta.ephemeral_vaults.push(EphemeralVaultRecord {
@@ -1457,9 +1415,9 @@ impl Wallet {
             funding_tx_hash,
             destination_deposit_address,
             activation_tx_hash: None,
-            activation_status: Some("funded_ephemeral_only".to_owned()),
+            activation_status: activation_status.map(str::to_owned),
             created_at_unix,
-            status: "funded".to_owned(),
+            status: status.to_owned(),
             sweep_tx_hash: None,
         });
         idx
@@ -1646,8 +1604,10 @@ impl Wallet {
         self.meta.used_ephemeral_addresses.push(format!("{addr:#x}"));
         self.meta.next_ephemeral_index = self.meta.next_ephemeral_index.max(idx.saturating_add(1));
         let target_chain = req.chain_id.unwrap_or_else(|| self.network.chain_id());
-        let vault_idx = self.push_ephemeral_vault(idx, checksummed.clone(), label, target_chain, String::new(), "0".into(), String::new(), String::new(), None, now);
-        if let Some(v) = self.meta.ephemeral_vaults.get_mut(vault_idx) { v.status = "allocated_unfunded".to_owned(); v.activation_status = None; }
+        self.push_ephemeral_vault(
+            idx, checksummed.clone(), label, target_chain, String::new(), "0".into(),
+            String::new(), String::new(), None, now, "allocated_unfunded", None,
+        );
         self.persist_metadata_if_saved()?;
         Ok(crate::protocol::AllocatedEphemeralResponse { address_index: idx, address: checksummed, purpose })
     }
@@ -1747,12 +1707,10 @@ impl Wallet {
         slippage_place: &'static str,
         amount_place: &'static str,
     ) -> Result<u128, Failure> {
-        if !self.network.is_test() && source_chain_id != self.network.chain_id() {
-            return Err(Failure::rejected(chain_msg, chain_place));
-        }
-        if max_slippage_bps == 0 || max_slippage_bps > HARD_MAX_SLIPPAGE_BPS {
-            return Err(Failure::rejected("Requested slippage exceeds the 3.00% safety ceiling.", slippage_place));
-        }
+        Failure::reject_any(&[
+            (!self.network.is_test() && source_chain_id != self.network.chain_id(), chain_msg, chain_place),
+            (max_slippage_bps == 0 || max_slippage_bps > HARD_MAX_SLIPPAGE_BPS, "Requested slippage exceeds the 3.00% safety ceiling.", slippage_place),
+        ])?;
         let amount_e8 = parse_decimal_to_units(amount_decimal, 8)?;
         if amount_e8 == 0 {
             return Err(Failure::new(Code::InvalidAmount, "The amount must be more than zero.", amount_place));
@@ -1784,12 +1742,10 @@ impl Wallet {
         if self.network.is_test() {
             return Ok(());
         }
-        if !real_rails::execution_allowed_on_chain(self.network.chain_id()) {
-            return Err(Failure::rejected(mainnet_msg, mainnet_place));
-        }
-        if chain_mismatch {
-            return Err(Failure::rejected(mismatch_msg, mismatch_place));
-        }
+        Failure::reject_any(&[
+            (!real_rails::execution_allowed_on_chain(self.network.chain_id()), mainnet_msg, mainnet_place),
+            (chain_mismatch, mismatch_msg, mismatch_place),
+        ])?;
         Err(Failure::rejected(gasless_msg, gasless_place))
     }
 
@@ -1841,6 +1797,20 @@ impl Wallet {
         let oracle_expected_e8 = sell_e8.saturating_mul(rate_e8) / 100_000_000;
         let mut across_buy_addr: Option<Address> = None;
         let mut upstream_valid_until: Option<i64> = None;
+        let finish_live = |expected_units: u128, ext_fee: u128, railgun_fee: u128, sell_dec: u8, buy_dec: u8, router: Address| {
+            let expected_dec = format_units_decimal(expected_units, buy_dec);
+            let impact_bps = compute_swap_price_impact_bps(
+                parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
+                oracle_expected_e8,
+            );
+            (
+                expected_dec,
+                format_units_decimal(railgun_fee.saturating_add(ext_fee), sell_dec),
+                impact_bps,
+                router.to_checksum(None),
+                buy_dec,
+            )
+        };
         let (expected_buy_dec, fee_dec, price_impact_bps, router_addr, buy_precision_dec) =
             if let Some(swap_url) = self.network.test_chain().and_then(|t| t.swap_url.as_deref()) {
                 let ext = phase3_swap_ai::fetch_external_swap_quote(
@@ -1860,45 +1830,24 @@ impl Wallet {
                 (ext.expected_buy_amount_decimal, ext.fee_decimal, ext.price_impact_bps, ext.router_address, 8u8)
             } else if rail == "cow" && real_rails::cow_api_base(req.source_chain_id).is_some() {
                 let (sell_addr, sell_dec, railgun_fee, net_sell) = self.resolve_net_sell_units(
-                    &req.sell_token_symbol,
-                    req.sell_token_address.as_deref(),
-                    &req.sell_amount_decimal,
+                    &req.sell_token_symbol, req.sell_token_address.as_deref(), &req.sell_amount_decimal,
                 )?;
                 let (buy_addr, buy_dec) = self.resolve_token_by_symbol_or_addr(
-                    &req.buy_token_symbol,
-                    req.buy_token_address.as_deref(),
+                    &req.buy_token_symbol, req.buy_token_address.as_deref(),
                 )?;
                 // Throwaway preview address avoids revealing HD ephemeral address to CoW orderbook.
                 let preview = PrivateKeySigner::random().address();
                 let receiver = req.recipient_address.as_deref().and_then(hex_address).unwrap_or(preview);
                 let cow = real_rails::fetch_cow_quote(
-                    req.source_chain_id,
-                    http_scope,
-                    preview,
-                    receiver,
-                    sell_addr,
-                    buy_addr,
-                    net_sell,
+                    req.source_chain_id, http_scope, preview, receiver, sell_addr, buy_addr, net_sell,
                 )
                 .await?;
                 let buy_u128 = cow.quote.buy_amount.parse::<u128>()
                     .map_err(|_| Failure::network("cow quote buy_amount"))?;
                 let fee_u128 = cow.quote.fee_amount.parse::<u128>()
                     .map_err(|_| Failure::network("cow quote fee_amount"))?;
-                let expected_dec = format_units_decimal(buy_u128, buy_dec);
-                let total_fee = railgun_fee.saturating_add(fee_u128);
-                let impact_bps = compute_swap_price_impact_bps(
-                    parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
-                    oracle_expected_e8,
-                );
                 upstream_valid_until = (cow.quote.valid_to > 0).then_some(i64::from(cow.quote.valid_to));
-                (
-                    expected_dec,
-                    format_units_decimal(total_fee, sell_dec),
-                    impact_bps,
-                    real_rails::COW_VAULT_RELAYER.to_checksum(None),
-                    buy_dec,
-                )
+                finish_live(buy_u128, fee_u128, railgun_fee, sell_dec, buy_dec, real_rails::COW_VAULT_RELAYER)
             } else if rail == "across"
                 && let Some(spoke_pool) = real_rails::across_spoke_pool(req.source_chain_id)
             {
@@ -1911,40 +1860,20 @@ impl Wallet {
                     ));
                 }
                 let (sell_addr, sell_dec, railgun_fee, net_sell) = self.resolve_net_sell_units(
-                    &req.sell_token_symbol,
-                    req.sell_token_address.as_deref(),
-                    &req.sell_amount_decimal,
+                    &req.sell_token_symbol, req.sell_token_address.as_deref(), &req.sell_amount_decimal,
                 )?;
                 let (buy_addr, buy_dec) = resolve_destination_chain_token(
-                    req.destination_chain_id,
-                    &req.buy_token_symbol,
-                    req.buy_token_address.as_deref(),
+                    req.destination_chain_id, &req.buy_token_symbol, req.buy_token_address.as_deref(),
                 )?;
                 let across = real_rails::fetch_across_suggested_fees(
-                    http_scope,
-                    req.source_chain_id,
-                    req.destination_chain_id,
-                    sell_addr,
-                    buy_addr,
-                    net_sell,
+                    http_scope, req.source_chain_id, req.destination_chain_id, sell_addr, buy_addr, net_sell,
                 )
                 .await?;
                 let relay_fee = across.total_relay_fee.total.parse::<u128>()
                     .map_err(|_| Failure::network("across relay_fee"))?;
-                let expected_dec = format_units_decimal(net_sell.saturating_sub(relay_fee), buy_dec);
-                let impact_bps = compute_swap_price_impact_bps(
-                    parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
-                    oracle_expected_e8,
-                );
                 upstream_valid_until = across.fill_deadline.trim().parse::<i64>().ok().filter(|&v| v > 0);
                 across_buy_addr = Some(buy_addr);
-                (
-                    expected_dec,
-                    format_units_decimal(railgun_fee.saturating_add(relay_fee), sell_dec),
-                    impact_bps,
-                    spoke_pool.to_checksum(None),
-                    buy_dec,
-                )
+                finish_live(net_sell.saturating_sub(relay_fee), relay_fee, railgun_fee, sell_dec, buy_dec, spoke_pool)
             } else {
                 let fee_e8 = sell_e8.saturating_mul(30).div_ceil(10_000);
                 let expected_e8 = sell_e8.saturating_sub(fee_e8).saturating_mul(rate_e8) / 100_000_000;
@@ -2257,11 +2186,9 @@ impl Wallet {
             String::new(),
             quote.destination_deposit_address.clone(),
             now_unix,
+            "funding_in_flight",
+            Some("funding_in_flight"),
         );
-        self.update_vault(vault_idx, |v| {
-            v.status = "funding_in_flight".to_owned();
-            v.activation_status = Some("funding_in_flight".to_owned());
-        });
         self.persist_metadata_if_saved()?;
 
         let (tx_hash, mode) = self
@@ -2461,12 +2388,11 @@ impl Wallet {
             .derive_ephemeral_signer(address_index)
             .ok_or_else(|| Failure::internal("ephemeral sweep hd"))?;
         let ephemeral_addr = ephemeral_signer.address();
-        if ephemeral_addr == main_eoa {
-            return Err(Failure::rejected(
-                "Refused sweep: derived address collides with main public EOA.",
-                "sweep eoa collision",
-            ));
-        }
+        Failure::reject_if(
+            ephemeral_addr == main_eoa,
+            "Refused sweep: derived address collides with main public EOA.",
+            "sweep eoa collision",
+        )?;
 
         self.rpc.check_chain(self.network.chain_id()).await?;
         let (usdc, weth, at) = (self.network.usdc(), self.network.config().wrapped_base_token, BlockId::latest());
@@ -2608,12 +2534,11 @@ impl Wallet {
         &self,
         req: &crate::sync_cache::InstallSyncCacheRequest,
     ) -> Result<crate::sync_cache::SyncCacheStatusReply, Failure> {
-        if !self.network.is_test() && req.test_pinned_keys.is_some() {
-            return Err(Failure::rejected(
-                "Custom sync-cache signing keys are forbidden on live networks.",
-                "sync_cache live_custom_key_forbidden",
-            ));
-        }
+        Failure::reject_if(
+            !self.network.is_test() && req.test_pinned_keys.is_some(),
+            "Custom sync-cache signing keys are forbidden on live networks.",
+            "sync_cache live_custom_key_forbidden",
+        )?;
         let pinned = match &req.test_pinned_keys {
             Some(k) => k.decode()?,
             None => crate::sync_cache::live_pinned_snapshot_keys().ok_or_else(|| {
@@ -2761,14 +2686,11 @@ impl Wallet {
                 token,
                 amount: fee_units,
             };
-            report(Progress::Step { step: Step::Proving });
-            let spends = self.spends(token, amount_units, &dest, Some(&fee_output), None).await?;
-            let proved = self.railgun.prove(&spends, &mut rand::rng()).await?;
-            let (_, nullifiers) = extract_nullifiers(&proved.proved_operations);
-            if let Err(err) = self.neutral_simulate(&proved.tx_data).await {
-                self.railgun.discard(&proved.proved_operations).await;
-                return Err(err);
-            }
+            let (proved, _, nullifiers) = self
+                .prove_spend_guarded(token, amount_units, &dest, Some(&fee_output), None, None, &[], report)
+                .await?;
+            let sim_res = self.neutral_simulate(&proved.tx_data).await;
+            self.discard_on_err(&proved.proved_operations, sim_res).await?;
             report(Progress::Step { step: Step::Sending });
             let spec = BroadcasterSpec {
                 url: b_url,
@@ -2778,22 +2700,8 @@ impl Wallet {
                 max_fee_cap: "250000".to_owned(),
                 fallback_broadcasters: Vec::new(),
             };
-            let target = tx_target_or(&proved.tx_data, self.network.config().railgun_smart_wallet);
-            let tx_hash = match broadcast::submit_to_broadcaster(
-                &spec,
-                self.network.chain_id(),
-                target,
-                &proved.tx_data,
-                &nullifiers,
-            )
-            .await
-            {
-                Ok(h) => h,
-                Err(err) => {
-                    self.railgun.discard(&proved.proved_operations).await;
-                    return Err(err);
-                }
-            };
+            let submit_res = self.submit_broadcaster(&spec, &proved.tx_data, &nullifiers).await;
+            let tx_hash = self.discard_on_err(&proved.proved_operations, submit_res).await?;
             report(Progress::Step { step: Step::Confirming });
             let confirmed = match broadcast::confirm_by_hash(self.rpc.primary(), tx_hash).await {
                 Ok(h) => h,
@@ -2807,17 +2715,16 @@ impl Wallet {
             return Ok((confirmed.to_string(), BroadcastMode::PublicBroadcaster));
         }
 
-        if !self.network.is_test() {
-            return Err(Failure::rejected(
-                "Refusing to fall back to main public EOA broadcast on a live network.",
-                "live self-eoa blocked",
-            ));
-        }
+        Failure::reject_if(
+            !self.network.is_test(),
+            "Refusing to fall back to main public EOA broadcast on a live network.",
+            "live self-eoa blocked",
+        )?;
 
         let signer = self.sender()?;
-        report(Progress::Step { step: Step::Proving });
-        let spends = self.spends(token, amount_units, &dest, None, None).await?;
-        let proved = self.railgun.prove(&spends, &mut rand::rng()).await?;
+        let (proved, _, _) = self
+            .prove_spend_guarded(token, amount_units, &dest, None, None, None, &[], report)
+            .await?;
         let outcome = self.submit(&signer, vec![proved.tx_data.from(signer.address())], report).await;
         if let Err(ref err) = outcome && matches!(err.code, Code::Rejected | Code::Reverted) {
             self.railgun.discard(&proved.proved_operations).await;
@@ -3278,6 +3185,20 @@ fn quoted_terms(quote: &Quote) -> Result<(u128, u128), Failure> {
 
 fn short(message: impl Into<String>) -> Failure {
     Failure::new(Code::InsufficientFunds, message, "funds")
+}
+
+fn require_single_spend<'a>(
+    chosen: &'a Move,
+    gas: &[GasFigures],
+    deposit_err: &'static str,
+) -> Result<(Address, u128, &'a Destination), Failure> {
+    let Move::Spend { token, amount, to } = chosen else {
+        return Err(Failure::invalid_request(deposit_err, "broadcast mode"));
+    };
+    if gas.len() != 1 {
+        return Err(out_of_date());
+    }
+    Ok((*token, *amount, to))
 }
 
 fn out_of_date() -> Failure {

@@ -1,0 +1,199 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum AdaptiveWrapStyle {
+    case leading
+    case trailing
+    case flow
+}
+
+/// Horizontal split row that gracefully stacks when the proposed width is tight.
+struct AdaptiveSplitRow<Leading: View, Trailing: View>: View {
+    var alignment: VerticalAlignment = .center
+    var spacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 6
+    var minSpacer: CGFloat? = 8
+    var leadingMinWidth: CGFloat? = nil
+    var trailingWrap: AdaptiveWrapStyle = .leading
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: alignment, spacing: spacing) {
+                if let leadingMinWidth {
+                    leading().frame(minWidth: leadingMinWidth, alignment: .leading)
+                } else {
+                    leading()
+                }
+                if let minSpacer {
+                    Spacer(minLength: minSpacer)
+                }
+                trailing()
+            }
+            VStack(alignment: .leading, spacing: verticalSpacing) {
+                leading()
+                switch trailingWrap {
+                case .leading:
+                    trailing()
+                case .trailing:
+                    HStack(spacing: spacing) {
+                        Spacer(minLength: 0)
+                        trailing()
+                    }
+                case .flow:
+                    TMFlowLayout(spacing: spacing) {
+                        trailing()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// Segmented picker that automatically falls back to a menu picker on narrow widths.
+struct AdaptiveSegmentedPicker<SelectionValue: Hashable, Content: View>: View {
+    let title: String
+    @Binding var selection: SelectionValue
+    var labelsHidden = true
+    var fixedSegmented = true
+    @ViewBuilder var content: () -> Content
+
+    @ViewBuilder private var picker: some View {
+        if labelsHidden {
+            Picker(title, selection: $selection, content: content).labelsHidden()
+        } else {
+            Picker(title, selection: $selection, content: content)
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            picker.pickerStyle(.segmented).fixedSize(horizontal: fixedSegmented, vertical: fixedSegmented)
+            picker.pickerStyle(.menu)
+        }
+    }
+}
+
+/// Grouped-form switch row with a title, optional inline accessory (e.g. `InfoButton`), and caption subtitle.
+struct SubtitledLabeledToggle<TitleAccessory: View>: View {
+    let title: String
+    var toggleLabel: String? = nil
+    let subtitle: String
+    @Binding var isOn: Bool
+    var disabled = false
+    @ViewBuilder var titleAccessory: () -> TitleAccessory
+
+    init(_ title: String, toggleLabel: String? = nil, subtitle: String, isOn: Binding<Bool>, disabled: Bool = false, @ViewBuilder titleAccessory: @escaping () -> TitleAccessory) {
+        self.title = title
+        self.toggleLabel = toggleLabel
+        self.subtitle = subtitle
+        self._isOn = isOn
+        self.disabled = disabled
+        self.titleAccessory = titleAccessory
+    }
+
+    var body: some View {
+        LabeledContent {
+            Toggle(toggleLabel ?? title, isOn: $isOn)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .disabled(disabled)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 2) {
+                    Text(title)
+                    titleAccessory()
+                }
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+extension SubtitledLabeledToggle where TitleAccessory == EmptyView {
+    init(_ title: String, toggleLabel: String? = nil, subtitle: String, isOn: Binding<Bool>, disabled: Bool = false) {
+        self.init(title, toggleLabel: toggleLabel, subtitle: subtitle, isOn: isOn, disabled: disabled) { EmptyView() }
+    }
+}
+
+extension View {
+    func cloakSurfaceCard(cornerRadius: CGFloat = 10) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay(shape.strokeBorder(.separator))
+    }
+
+    func cloakTextWell(cornerRadius: CGFloat = 8) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return background(Color(nsColor: .textBackgroundColor), in: shape)
+            .overlay(shape.strokeBorder(.separator))
+    }
+
+    func cloakDropZone(
+        isTargeted: Bool,
+        cornerRadius: CGFloat = 12,
+        dashWhenIdle: Bool = true
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let dash: [CGFloat] = (dashWhenIdle || isTargeted) ? [6, 4] : []
+        return background(
+            isTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor),
+            in: shape
+        )
+        .overlay(
+            shape.strokeBorder(
+                isTargeted ? Color.accentColor : Color.secondary.opacity(0.25),
+                style: StrokeStyle(lineWidth: isTargeted ? 2 : 1, dash: dash)
+            )
+        )
+    }
+}
+
+/// Shared file-URL drag-and-drop extractor for SwiftUI `.onDrop(of: [.fileURL], ...)`.
+@MainActor
+enum FileDropHelper {
+    static func handleFileURLs(
+        _ providers: [NSItemProvider],
+        firstOnly: Bool = false,
+        onURLs: @escaping @MainActor ([URL]) -> Void
+    ) -> Bool {
+        let matching = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !matching.isEmpty else { return false }
+        let targets = firstOnly ? [matching[0]] : matching
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in targets {
+                if let url = await loadFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                onURLs(urls)
+            }
+        }
+        return true
+    }
+
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else if let nsURL = item as? NSURL, let url = nsURL as URL? {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+}

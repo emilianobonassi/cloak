@@ -228,7 +228,6 @@ impl Drop for ManagedSenderProcess {
 pub struct SenderSidecarClient { opener: SenderStreamOpener, auth_token: Option<Arc<zeroize::Zeroizing<String>>>, _managed: Mutex<Option<ManagedSenderProcess>> }
 impl SenderSidecarClient {
     pub fn with_opener(opener: SenderStreamOpener) -> Self { Self { opener, auth_token: None, _managed: Mutex::new(None) } }
-    pub fn with_auth_token(mut self, token: String) -> Self { self.auth_token = Some(Arc::new(zeroize::Zeroizing::new(token))); self }
     pub fn connect_tcp(addr: SocketAddr) -> Result<Self, DoorFailure> { if !addr.ip().is_loopback() { return Err(DoorFailure::invalid(HELPER_START_WORDS)
                 .with_detail(format!("refused a cloak-sender address off this device: {addr}"))); } Ok(Self::with_opener(tcp_opener(addr))) }
     pub fn spawn(sidecar_path: &Path, data_dir: &Path) -> Result<Self, DoorFailure> {

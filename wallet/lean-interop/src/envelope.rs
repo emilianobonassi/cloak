@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
 use crate::{
-    InteropError,
+    InteropError, hex0x, keccak_parts,
     spec_profile::{ProtocolDialect, SpecFingerprint},
 };
 
@@ -93,10 +93,7 @@ pub struct LeanPcsProofFrame {
 impl LeanPcsProofFrame {
     /// Computes the exact PR #15 `LEANPCS_VERIFIER` key precheck: `keccak256(piop || piop_key)`.
     pub fn expected_verifier_key(piop_address: &[u8; 20], piop_key: &[u8; 32]) -> [u8; 32] {
-        let mut h = Keccak256::new();
-        h.update(piop_address);
-        h.update(piop_key);
-        h.finalize().into()
+        keccak_parts(&[piop_address, piop_key])
     }
 
     /// Computes the canonical statement hash over the ordered PCS claims.
@@ -217,6 +214,23 @@ pub struct DependencyEnvelope {
     pub wrapper_proof_bytes: Vec<u8>,
 }
 
+pub(crate) fn canonicalize_unique_triples(
+    deps: &[DependencyTriple],
+    empty_msg: &str,
+    dup_msg: &str,
+) -> Result<Vec<DependencyTriple>, InteropError> {
+    if deps.is_empty() {
+        return Err(InteropError::InvalidEnvelope(empty_msg.to_string()));
+    }
+    let mut sorted = deps.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    if sorted.len() != deps.len() {
+        return Err(InteropError::InvalidEnvelope(dup_msg.to_string()));
+    }
+    Ok(sorted)
+}
+
 /// Exact PR #15 `get_deps_hash(deps)` encoding:
 /// sorts & deduplicates triples, then hashes `concat(31_zero_bytes || scheme || data_hash || vk_hash)`
 /// with Keccak-256 (matching Daisugi `DEPS_HASH = keccak256` and PR #15).
@@ -224,19 +238,11 @@ pub fn compute_deps_hash(
     dialect: ProtocolDialect,
     deps: &[DependencyTriple],
 ) -> Result<[u8; 32], InteropError> {
-    if deps.is_empty() {
-        return Err(InteropError::InvalidEnvelope(
-            "dependency envelope must declare at least one dependency".to_string(),
-        ));
-    }
-    let mut sorted = deps.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    if sorted.len() != deps.len() {
-        return Err(InteropError::InvalidEnvelope(
-            "duplicate dependency triples rejected".to_string(),
-        ));
-    }
+    let sorted = canonicalize_unique_triples(
+        deps,
+        "dependency envelope must declare at least one dependency",
+        "duplicate dependency triples rejected",
+    )?;
 
     match dialect {
         ProtocolDialect::DaisugiDevnet0 => {
@@ -368,12 +374,12 @@ impl DependencyEnvelope {
             serde_json::to_vec(self).map_err(|e| InteropError::InvalidEnvelope(e.to_string()))?;
         Ok(ProofWrapperRpcPayload {
             profile_id: self.spec.profile_id.clone(),
-            spec_digest_hex: format!("0x{}", hex::encode(self.spec.canonical_digest())),
+            spec_digest_hex: hex0x(self.spec.canonical_digest()),
             tx_type: format!("0x{:02x}", self.spec.frame_tx_type),
             wrapper_mode: self.wrapper_mode as u8,
-            deps_hash_hex: format!("0x{}", hex::encode(deps_hash)),
-            canonical_signing_hash_hex: format!("0x{}", hex::encode(self.canonical_signing_hash)),
-            encoded_envelope_hex: format!("0x{}", hex::encode(encoded)),
+            deps_hash_hex: hex0x(deps_hash),
+            canonical_signing_hash_hex: hex0x(self.canonical_signing_hash),
+            encoded_envelope_hex: hex0x(encoded),
         })
     }
 }

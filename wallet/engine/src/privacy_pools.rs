@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -543,12 +543,11 @@ impl BrokerPolicy {
         let url = Url::parse(&req.url).map_err(|_| {
             Failure::invalid_request("Malformed URL in Privacy Pools worker request.", "pp broker")
         })?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Failure::rejected(
-                "Privacy Pools broker refuses URLs containing embedded userinfo credentials.",
-                "pp broker userinfo",
-            ));
-        }
+        Failure::reject_if(
+            !url.username().is_empty() || url.password().is_some(),
+            "Privacy Pools broker refuses URLs containing embedded userinfo credentials.",
+            "pp broker userinfo",
+        )?;
         match url.scheme() {
             "https" => {}
             "http"
@@ -563,43 +562,34 @@ impl BrokerPolicy {
         }
 
         let authority = normalized_authority(&url)?;
-        if !self
-            .allowed_authorities
-            .get(&req.role)
-            .is_some_and(|set| set.contains(&authority))
-        {
-            return Err(Failure::rejected(
-                "Requested host is not allowlisted for this Privacy Pools service role.",
-                "pp broker allowlist",
-            ));
-        }
+        Failure::reject_if(
+            !self.allowed_authorities.get(&req.role).is_some_and(|set| set.contains(&authority)),
+            "Requested host is not allowlisted for this Privacy Pools service role.",
+            "pp broker allowlist",
+        )?;
 
         if req.role == BrokerRole::PpAsp {
-            let Some(normalized_path) = normalize_asp_path(url.path()) else {
-                return Err(Failure::rejected(
+            let normalized_path = normalize_asp_path(url.path()).ok_or_else(|| {
+                Failure::rejected(
                     "Malformed or over-encoded ASP path blocked by bulk-only firewall.",
                     "pp asp bulk-only",
-                ));
-            };
-            if normalized_path.contains("/labels")
-                || !is_allowed_bulk_asp_path(&normalized_path, self.allow_loopback_http_for_tests)
-            {
-                return Err(Failure::rejected(
-                    "Non-bulk or individual note ASP lookups are blocked to prevent deposit-to-caller linkage; use bulk association-set sync.",
-                    "pp asp bulk-only",
-                ));
-            }
+                )
+            })?;
+            Failure::reject_if(
+                normalized_path.contains("/labels")
+                    || !is_allowed_bulk_asp_path(&normalized_path, self.allow_loopback_http_for_tests),
+                "Non-bulk or individual note ASP lookups are blocked to prevent deposit-to-caller linkage; use bulk association-set sync.",
+                "pp asp bulk-only",
+            )?;
         }
 
-        if req.role == BrokerRole::PpArtifact
-            && !artifact_path_segment(&url)
-                .is_some_and(|seg| self.expected_artifact_sha256.contains_key(seg))
-        {
-            return Err(Failure::rejected(
-                "Unpinned Privacy Pools circuit artifact download blocked; pin an exact SHA-256 first.",
-                "artifact_unpinned",
-            ));
-        }
+        Failure::reject_if(
+            req.role == BrokerRole::PpArtifact
+                && !artifact_path_segment(&url)
+                    .is_some_and(|seg| self.expected_artifact_sha256.contains_key(seg)),
+            "Unpinned Privacy Pools circuit artifact download blocked; pin an exact SHA-256 first.",
+            "artifact_unpinned",
+        )?;
         Ok(url)
     }
 }
@@ -729,6 +719,37 @@ fn normalized_authority(url: &Url) -> Result<String, Failure> {
     Ok(format!("{host}:{port}"))
 }
 
+struct TraceMeta<'a> {
+    role: BrokerRole,
+    op_id: &'a str,
+    host: String,
+    path: String,
+}
+
+impl TraceMeta<'_> {
+    fn push(&self, trace: &mut Vec<BrokerTraceEntry>, scope: &str, outcome: impl Into<String>) {
+        trace.push(BrokerTraceEntry {
+            role: self.role,
+            op_id: self.op_id.to_owned(),
+            scope_tag: scope.to_owned(),
+            host: self.host.clone(),
+            path: self.path.clone(),
+            outcome: outcome.into(),
+        });
+    }
+
+    fn fail(
+        &self,
+        trace: &mut Vec<BrokerTraceEntry>,
+        scope: &str,
+        outcome: impl Into<String>,
+        err: Failure,
+    ) -> Failure {
+        self.push(trace, scope, outcome);
+        err
+    }
+}
+
 pub struct PrivacyPoolsBroker {
     policy: BrokerPolicy,
     trace: Vec<BrokerTraceEntry>,
@@ -736,10 +757,7 @@ pub struct PrivacyPoolsBroker {
 
 impl PrivacyPoolsBroker {
     pub fn new(policy: BrokerPolicy) -> Self {
-        Self {
-            policy,
-            trace: Vec::new(),
-        }
+        Self { policy, trace: Vec::new() }
     }
 
     pub fn trace(&self) -> &[BrokerTraceEntry] {
@@ -752,37 +770,6 @@ impl PrivacyPoolsBroker {
 
     pub fn policy_mut(&mut self) -> &mut BrokerPolicy {
         &mut self.policy
-    }
-
-    fn record_trace(
-        &mut self,
-        req: &BrokerHttpRequest,
-        scope_tag: String,
-        host: String,
-        path: String,
-        outcome: impl Into<String>,
-    ) {
-        self.trace.push(BrokerTraceEntry {
-            role: req.role,
-            op_id: req.op_id.clone(),
-            scope_tag,
-            host,
-            path,
-            outcome: outcome.into(),
-        });
-    }
-
-    fn trace_err(
-        &mut self,
-        req: &BrokerHttpRequest,
-        scope_tag: String,
-        host: String,
-        path: String,
-        outcome: impl Into<String>,
-        err: Failure,
-    ) -> Failure {
-        self.record_trace(req, scope_tag, host, path, outcome);
-        err
     }
 
     pub async fn fetch_verified_artifact_bytes(
@@ -834,6 +821,24 @@ impl PrivacyPoolsBroker {
         serde_json::from_slice(&bytes).map_err(|_| Failure::network(json_place))
     }
 
+    pub(crate) async fn rpc_call(
+        &mut self,
+        op_id: &str,
+        rpc_url: &str,
+        method: &str,
+        params: Value,
+        json_place: &'static str,
+        error_place: &'static str,
+    ) -> Result<Value, Failure> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let resp = self.post_json(BrokerRole::PpRpc, op_id, rpc_url, &body, json_place).await?;
+        if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+            let detail = err["message"].as_str().unwrap_or("RPC error");
+            return Err(Failure::new(Code::Network, format!("Privacy Pools RPC {method} error: {detail}"), error_place));
+        }
+        Ok(resp["result"].clone())
+    }
+
     async fn execute_raw(
         &mut self,
         req: &BrokerHttpRequest,
@@ -845,19 +850,24 @@ impl PrivacyPoolsBroker {
                 let (host, path) = Url::parse(&req.url)
                     .map(|u| (u.host_str().unwrap_or("<invalid>").to_owned(), u.path().to_owned()))
                     .unwrap_or_else(|_| ("<invalid>".to_owned(), "<invalid>".to_owned()));
-                self.record_trace(req, scope_tag, host, path, format!("blocked:{}", err.place));
+                TraceMeta { role: req.role, op_id: &req.op_id, host, path }
+                    .push(&mut self.trace, &scope_tag, format!("blocked:{}", err.place));
                 return Err(err);
             }
         };
 
-        let host = url.host_str().unwrap_or("").to_owned();
-        let path = url.path().to_owned();
+        let meta = TraceMeta {
+            role: req.role,
+            op_id: &req.op_id,
+            host: url.host_str().unwrap_or("").to_owned(),
+            path: url.path().to_owned(),
+        };
         let method = match req.method.to_ascii_uppercase().as_str() {
             "GET" => Method::GET,
             "POST" => Method::POST,
             _ => {
-                return Err(self.trace_err(
-                    req, scope_tag, host, path, "blocked:method",
+                return Err(meta.fail(
+                    &mut self.trace, &scope_tag, "blocked:method",
                     Failure::invalid_request("Privacy Pools broker only allows GET and POST.", "pp broker method"),
                 ));
             }
@@ -865,13 +875,13 @@ impl PrivacyPoolsBroker {
 
         if !self.policy.allow_loopback_http_for_tests {
             if !std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.trim().is_empty()) {
-                return Err(self.trace_err(
-                    req, scope_tag, host, path, "blocked:pp broker proxy_required",
+                return Err(meta.fail(
+                    &mut self.trace, &scope_tag, "blocked:pp broker proxy_required",
                     Failure::rejected("Privacy Pools broker requires HTTPS_PROXY to be configured (fail-closed).", "pp broker proxy_required"),
                 ));
             }
             if let Ok(bypass) = std::env::var("CLOAK_WALLET_NO_PROXY") {
-                let target_host_lower = host.to_ascii_lowercase();
+                let target_host_lower = meta.host.to_ascii_lowercase();
                 let invalid_bypass = bypass
                     .split(',')
                     .map(str::trim)
@@ -881,8 +891,8 @@ impl PrivacyPoolsBroker {
                         !is_loopback_host(eh) || eh.eq_ignore_ascii_case(&target_host_lower)
                     });
                 if invalid_bypass {
-                    return Err(self.trace_err(
-                        req, scope_tag, host, path, "blocked:pp broker no_proxy_bypass",
+                    return Err(meta.fail(
+                        &mut self.trace, &scope_tag, "blocked:pp broker no_proxy_bypass",
                         Failure::rejected("Privacy Pools broker refuses CLOAK_WALLET_NO_PROXY bypass.", "pp broker no_proxy_bypass"),
                     ));
                 }
@@ -919,35 +929,35 @@ impl PrivacyPoolsBroker {
 
             let Ok(mut resp) = builder.send().await else {
                 if method == Method::GET && attempt < 2 && attempt + 1 < max_attempts {
-                    self.record_trace(req, used_scope.clone(), host.clone(), path.clone(), "retry:tor_circuit_network");
+                    meta.push(&mut self.trace, &used_scope, "retry:tor_circuit_network");
                     continue;
                 }
-                return Err(self.trace_err(req, used_scope, host, path, "failed:network", Failure::network("pp broker send")));
+                return Err(meta.fail(&mut self.trace, &used_scope, "failed:network", Failure::network("pp broker send")));
             };
 
             status = resp.status().as_u16();
             if (300..400).contains(&status) {
-                return Err(self.trace_err(
-                    req, used_scope, host, path, format!("blocked:redirect_{status}"),
+                return Err(meta.fail(
+                    &mut self.trace, &used_scope, format!("blocked:redirect_{status}"),
                     Failure::rejected("Privacy Pools broker refuses HTTP redirects to prevent host-allowlist or Tor scope escape.", "pp broker redirect"),
                 ));
             }
             let too_large = || Failure::rejected("Privacy Pools broker response exceeded maximum allowed size.", "response_too_large");
             if resp.content_length().is_some_and(|len| len > max_response_bytes as u64) {
-                return Err(self.trace_err(req, used_scope, host, path, "blocked:response_too_large", too_large()));
+                return Err(meta.fail(&mut self.trace, &used_scope, "blocked:response_too_large", too_large()));
             }
 
             let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             bytes.clear();
             while let Some(chunk) = resp.chunk().await.map_err(|_| Failure::network("pp broker read"))? {
                 if bytes.len().saturating_add(chunk.len()) > max_response_bytes {
-                    return Err(self.trace_err(req, used_scope, host, path, "blocked:response_too_large", too_large()));
+                    return Err(meta.fail(&mut self.trace, &used_scope, "blocked:response_too_large", too_large()));
                 }
                 bytes.extend_from_slice(&chunk);
             }
 
             if attempt + 1 < max_attempts && looks_like_edge_tor_block(status, &content_type, &bytes) {
-                self.record_trace(req, used_scope.clone(), host.clone(), path.clone(), format!("retry:tor_exit_block_{status}"));
+                meta.push(&mut self.trace, &used_scope, format!("retry:tor_exit_block_{status}"));
                 continue;
             }
             break;
@@ -959,24 +969,24 @@ impl PrivacyPoolsBroker {
             let Some(expected_sha) = artifact_path_segment(&url)
                 .and_then(|seg| self.policy.expected_artifact_sha256.get(seg))
             else {
-                return Err(self.trace_err(
-                    req, scope_tag, host, path, "blocked:artifact_unpinned",
+                return Err(meta.fail(
+                    &mut self.trace, &scope_tag, "blocked:artifact_unpinned",
                     Failure::rejected("Unpinned Privacy Pools circuit artifact download blocked; pin an exact SHA-256 first.", "artifact_unpinned"),
                 ));
             };
             if !sha256_hex.eq_ignore_ascii_case(expected_sha) {
-                return Err(self.trace_err(
-                    req, scope_tag, host, path, "blocked:artifact_sha256_mismatch",
+                return Err(meta.fail(
+                    &mut self.trace, &scope_tag, "blocked:artifact_sha256_mismatch",
                     Failure::rejected("Downloaded Privacy Pools circuit artifact failed SHA-256 verification.", "pp artifact sha256"),
                 ));
             }
         }
 
         if status >= 400 {
-            return Err(self.trace_err(req, scope_tag, host, path, format!("failed:http_{status}"), Failure::network("pp broker http status")));
+            return Err(meta.fail(&mut self.trace, &scope_tag, format!("failed:http_{status}"), Failure::network("pp broker http status")));
         }
 
-        self.record_trace(req, scope_tag, host, path, format!("ok:http_{status}"));
+        meta.push(&mut self.trace, &scope_tag, format!("ok:http_{status}"));
         Ok((status, bytes, sha256_hex))
     }
 }
@@ -1105,6 +1115,28 @@ impl VerifiedArtifactCache {
         &self.root_dir
     }
 
+    fn to_verified_files(pin: CircuitArtifactPin, tier: CeremonyTier, [w, z, v]: [PathBuf; 3]) -> VerifiedCircuitFiles {
+        VerifiedCircuitFiles {
+            circuit: pin.circuit.to_owned(),
+            ceremony_tier: tier,
+            wasm_path: w,
+            wasm_sha256: pin.wasm_sha256.to_owned(),
+            proving_key_path: z,
+            proving_key_sha256: pin.proving_key_sha256.to_owned(),
+            verification_key_path: v,
+            verification_key_sha256: pin.verification_key_sha256.to_owned(),
+        }
+    }
+
+    pub(crate) fn verified_circuit_on_disk(&self, tier: CeremonyTier, circuit: &str) -> Option<VerifiedCircuitFiles> {
+        let pin = *pinned_circuit_artifacts(tier).iter().find(|p| p.circuit == circuit)?;
+        let dir = self.root_dir.join(tier.as_dir_name()).join(circuit);
+        let paths = [dir.join(format!("{circuit}.wasm")), dir.join(format!("{circuit}.zkey")), dir.join(format!("{circuit}.vkey.json"))];
+        let shas = [pin.wasm_sha256, pin.proving_key_sha256, pin.verification_key_sha256];
+        paths.iter().zip(shas).all(|(p, sha)| file_matches_sha256(p, sha))
+            .then(|| Self::to_verified_files(pin, tier, paths))
+    }
+
     pub async fn ensure_circuit(
         &self,
         tier: CeremonyTier,
@@ -1123,29 +1155,19 @@ impl VerifiedArtifactCache {
                 )
             })?;
 
-        let circuit_dir = self.root_dir.join(tier.as_dir_name()).join(circuit);
-        csw2::prepare_owner_dir(&circuit_dir, "pp artifact circuit dir")?;
+        let dir = self.root_dir.join(tier.as_dir_name()).join(circuit);
+        csw2::prepare_owner_dir(&dir, "pp artifact circuit dir")?;
 
-        let wasm_path = self
-            .ensure_single_file(&circuit_dir.join(format!("{circuit}.wasm")), pin.wasm_cid, pin.wasm_sha256, op_id, broker)
-            .await?;
-        let proving_key_path = self
-            .ensure_single_file(&circuit_dir.join(format!("{circuit}.zkey")), pin.proving_key_cid, pin.proving_key_sha256, op_id, broker)
-            .await?;
-        let verification_key_path = self
-            .ensure_single_file(&circuit_dir.join(format!("{circuit}.vkey.json")), pin.verification_key_cid, pin.verification_key_sha256, op_id, broker)
-            .await?;
-
-        Ok(VerifiedCircuitFiles {
-            circuit: circuit.to_owned(),
-            ceremony_tier: tier,
-            wasm_path,
-            wasm_sha256: pin.wasm_sha256.to_owned(),
-            proving_key_path,
-            proving_key_sha256: pin.proving_key_sha256.to_owned(),
-            verification_key_path,
-            verification_key_sha256: pin.verification_key_sha256.to_owned(),
-        })
+        let mut verified = Vec::with_capacity(3);
+        for (ext, cid, sha) in [
+            ("wasm", pin.wasm_cid, pin.wasm_sha256),
+            ("zkey", pin.proving_key_cid, pin.proving_key_sha256),
+            ("vkey.json", pin.verification_key_cid, pin.verification_key_sha256),
+        ] {
+            verified.push(self.ensure_single_file(&dir.join(format!("{circuit}.{ext}")), cid, sha, op_id, broker).await?);
+        }
+        let paths: [PathBuf; 3] = verified.try_into().map_err(|_| Failure::internal("pp artifact trio"))?;
+        Ok(Self::to_verified_files(pin, tier, paths))
     }
 
     async fn ensure_single_file(
@@ -1157,11 +1179,7 @@ impl VerifiedArtifactCache {
         broker: &mut PrivacyPoolsBroker,
     ) -> Result<PathBuf, Failure> {
         if dest.is_file() {
-            let existing = fs::read(dest).ok();
-            if existing
-                .as_deref()
-                .is_some_and(|b| hex::encode(Sha256::digest(b)).eq_ignore_ascii_case(expected_sha256))
-            {
+            if file_matches_sha256(dest, expected_sha256) {
                 return Ok(dest.to_path_buf());
             }
             #[cfg(unix)]
@@ -1202,6 +1220,67 @@ impl VerifiedArtifactCache {
         }
         Err(last_err)
     }
+}
+
+fn file_matches_sha256(path: &Path, expected_sha256: &str) -> bool {
+    matches!(crate::artifacts::verify_file_sha256_streaming(path, None, expected_sha256), Ok(true))
+}
+
+pub(crate) fn parse_hex_u64_strict(raw: Option<&str>) -> Option<u64> {
+    u64::from_str_radix(raw?.trim().strip_prefix("0x")?, 16).ok()
+}
+
+pub(crate) fn parse_string_array(val: &Value) -> Vec<String> {
+    val.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+pub(crate) fn unix_now_i64() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+pub(crate) fn is_receipt_success(receipt: &Value) -> bool {
+    receipt["status"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("0x1"))
+}
+
+pub(crate) fn codehash_params(rpc_url: &str, address: &str, expected: &str, op_id: &str) -> Value {
+    json!({ "rpcUrl": rpc_url, "address": address, "expectedCodehash": expected, "opId": op_id })
+}
+
+pub(crate) fn verify_relayer_details_params(
+    relayer_base_url: &str,
+    m: &PrivacyPoolsChainManifest,
+    op_id: &str,
+) -> Value {
+    json!({
+        "relayerBaseUrl": relayer_base_url, "chainId": m.chain_id,
+        "expectedEntrypoint": m.entrypoint, "expectedPoolVault": m.pool_vault,
+        "expectedRelay": m.privacy_pool_relay, "expectedRelayerAddress": m.relayer_signer_eoa,
+        "opId": op_id,
+    })
+}
+
+pub(crate) fn sync_bulk_asp_params(
+    asp_base_url: &str,
+    rpc_url: &str,
+    m: &PrivacyPoolsChainManifest,
+    tracked_labels: Vec<String>,
+    include_leaves: bool,
+    op_id: &str,
+) -> Value {
+    json!({
+        "aspBaseUrl": asp_base_url, "rpcUrl": rpc_url, "chainId": m.chain_id,
+        "entrypoint": m.entrypoint, "aspRegistry": m.asp_registry,
+        "trackedLabels": tracked_labels, "includeLeaves": include_leaves, "opId": op_id,
+    })
+}
+
+pub(crate) fn nullifiers_spent_params(
+    rpc_url: &str,
+    pool_vault: &str,
+    nullifiers: &[String],
+    op_id: &str,
+) -> Value {
+    json!({ "rpcUrl": rpc_url, "poolVault": pool_vault, "nullifiers": nullifiers, "opId": op_id })
 }
 
 // MARK: - Sandboxed Node Worker Process Harness (macOS `sandbox-exec (deny network*)`)

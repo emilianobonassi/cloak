@@ -99,10 +99,13 @@ pub const DEFAULT_PREWARM_CIRCUITS: &[&str] = &[
 ];
 
 pub fn find_pin(rel_path: &str) -> Option<PinnedArtifact> {
-    PINNED_ARTIFACTS
-        .iter()
-        .copied()
-        .find(|entry| entry.path == rel_path)
+    PINNED_ARTIFACTS.iter().copied().find(|entry| entry.path == rel_path)
+}
+
+fn pins_for_circuit(circuit: &str) -> impl Iterator<Item = PinnedArtifact> + '_ {
+    PINNED_ARTIFACTS.iter().copied().filter(move |e| {
+        e.path.strip_prefix(circuit).is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -144,6 +147,17 @@ impl ArtifactStore {
         // Only serve paths that exist verbatim in our pinned manifest (zero path traversal).
         let pin = find_pin(rel_path)?;
         Some(self.root.join(pin.path))
+    }
+
+    #[cfg(test)]
+    pub fn with_upstream(
+        state_directory: &Path,
+        upstream_base_url: String,
+        require_prewarmed: bool,
+    ) -> Result<Self, Failure> {
+        let mut store = Self::new(state_directory, require_prewarmed)?;
+        store.upstream_base_url = upstream_base_url.trim_end_matches('/').to_owned();
+        Ok(store)
     }
 
     /// Reads an artifact from disk and verifies its exact SHA-256 digest before returning.
@@ -236,34 +250,14 @@ impl ArtifactStore {
             Some(list) if !list.is_empty() => list.iter().map(String::as_str).collect(),
             _ => DEFAULT_PREWARM_CIRCUITS.to_vec(),
         };
-        let files: Vec<PinnedArtifact> = PINNED_ARTIFACTS
-            .iter()
-            .copied()
-            .filter(|entry| {
-                wanted
-                    .iter()
-                    .any(|circuit| entry.path.starts_with(&format!("{circuit}/")))
-            })
-            .collect();
+        let files: Vec<PinnedArtifact> = wanted.iter().flat_map(|c| pins_for_circuit(c)).collect();
         let total = files.len() as u64;
         for (idx, pin) in files.iter().enumerate() {
-            let circuit = pin
-                .path
-                .rsplit_once('/')
-                .map_or(pin.path, |(dir, _)| dir)
-                .to_owned();
-            report(Progress::Artifact {
-                circuit,
-                done: idx as u64,
-                total,
-            });
+            let circuit = pin.path.rsplit_once('/').map_or(pin.path, |(dir, _)| dir).to_owned();
+            report(Progress::Artifact { circuit, done: idx as u64, total });
             let _ = self.fetch_and_pin(pin.path).await?;
         }
-        report(Progress::Artifact {
-            circuit: "done".to_owned(),
-            done: total,
-            total,
-        });
+        report(Progress::Artifact { circuit: "done".to_owned(), done: total, total });
         Ok(self.status())
     }
 
@@ -272,14 +266,9 @@ impl ArtifactStore {
         let mut cached = Vec::new();
         let mut missing = Vec::new();
         for &circuit in DEFAULT_PREWARM_CIRCUITS {
-            let prefix = format!("{circuit}/");
-            let entries: Vec<PinnedArtifact> = PINNED_ARTIFACTS
-                .iter()
-                .copied()
-                .filter(|entry| entry.path.starts_with(&prefix))
-                .collect();
-            let all_ok = !entries.is_empty()
-                && entries.iter().all(|entry| {
+            let mut entries = pins_for_circuit(circuit).peekable();
+            let all_ok = entries.peek().is_some()
+                && entries.all(|entry| {
                     matches!(
                         verify_file_sha256_streaming(&self.root.join(entry.path), Some(entry.size as u64), entry.sha256),
                         Ok(true)
@@ -394,21 +383,15 @@ impl ArtifactServer {
         let base_url = format!("http://127.0.0.1:{port}");
         let token_bytes: [u8; 16] = rand::rng().random();
         let token = hex::encode(token_bytes);
-        let subsquid_endpoint = subsquid_endpoint
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let poi_endpoint = poi_endpoint
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let subsquid_relay_url = subsquid_endpoint
-            .as_ref()
-            .map(|_| format!("{base_url}/_cloak_relay/{token}/subsquid"));
-        let poi_relay_url = poi_endpoint
-            .as_ref()
-            .map(|_| format!("{base_url}/_cloak_relay/{token}/poi"));
-        let sync_cache_relay_url = sync_cache
-            .as_ref()
-            .map(|_| format!("{base_url}/_cloak_relay/{token}/sync-cache"));
+        let trim_nonempty = |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let subsquid_endpoint = trim_nonempty(subsquid_endpoint);
+        let poi_endpoint = trim_nonempty(poi_endpoint);
+        let relay_url = |present: bool, suffix: &str| {
+            present.then(|| format!("{base_url}/_cloak_relay/{token}/{suffix}"))
+        };
+        let subsquid_relay_url = relay_url(subsquid_endpoint.is_some(), "subsquid");
+        let poi_relay_url = relay_url(poi_endpoint.is_some(), "poi");
+        let sync_cache_relay_url = relay_url(sync_cache.is_some(), "sync-cache");
         let sync_cache = sync_cache.map(|(s, cid)| (Arc::new(s), cid));
 
         let relay = Arc::new(RelayConfig {
@@ -561,82 +544,68 @@ async fn handle_connection(
             break pos;
         }
         if raw.len() > MAX_HTTP_HEADER_BYTES {
-            return write_response(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                None,
-                b"",
-            )
-            .await;
+            return write_status(&mut stream, "431 Request Header Fields Too Large").await;
         }
     };
 
     let head = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = head.lines();
     let Some(first_line) = lines.next() else {
-        return write_response(&mut stream, "400 Bad Request", None, b"").await;
+        return write_status(&mut stream, "400 Bad Request").await;
     };
     let mut parts = first_line.split_whitespace();
     let (Some(method), Some(raw_path)) = (parts.next(), parts.next()) else {
-        return write_response(&mut stream, "400 Bad Request", None, b"").await;
+        return write_status(&mut stream, "400 Bad Request").await;
     };
+    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    let relay_prefix = format!("/_cloak_relay/{}/", relay.token);
 
     if method == "GET" {
-        let path_only = raw_path.split('?').next().unwrap_or(raw_path);
-        let sync_cache_prefix = format!("/_cloak_relay/{}/sync-cache/", relay.token);
-        if let Some(cache_rel) = path_only.strip_prefix(&sync_cache_prefix) {
+        if let Some(cache_rel) = path_only.strip_prefix(&relay_prefix).and_then(|p| p.strip_prefix("sync-cache/")) {
             let Some((ref cache_store, chain_id)) = relay.sync_cache else {
-                return write_response(&mut stream, "404 Not Found", None, b"").await;
+                return write_status(&mut stream, "404 Not Found").await;
             };
             return match cache_store.read_verified_by_path(chain_id, cache_rel) {
                 Ok(Some(bytes)) => {
-                    write_response(&mut stream, "200 OK", Some("application/octet-stream"), &bytes)
-                        .await
+                    write_response(&mut stream, "200 OK", Some("application/octet-stream"), &bytes).await
                 }
-                Ok(None) => write_response(&mut stream, "404 Not Found", None, b"").await,
-                Err(_) => {
-                    write_response(&mut stream, "500 Internal Server Error", None, b"").await
-                }
+                Ok(None) => write_status(&mut stream, "404 Not Found").await,
+                Err(_) => write_status(&mut stream, "500 Internal Server Error").await,
             };
         }
 
         let rel_path = path_only.trim_start_matches('/');
         if find_pin(rel_path).is_none() {
             // Strictly reject any unpinned or traversal path.
-            return write_response(&mut stream, "404 Not Found", None, b"").await;
+            return write_status(&mut stream, "404 Not Found").await;
         }
 
         return match store.read_verified(rel_path) {
             Ok(Some(bytes)) => write_response(&mut stream, "200 OK", None, &bytes).await,
             Ok(None) if !store.require_prewarmed => match store.fetch_and_pin(rel_path).await {
                 Ok(bytes) => write_response(&mut stream, "200 OK", None, &bytes).await,
-                Err(_) => write_response(&mut stream, "502 Bad Gateway", None, b"").await,
+                Err(_) => write_status(&mut stream, "502 Bad Gateway").await,
             },
-            Ok(None) => write_response(&mut stream, "404 Not Found", None, b"").await,
-            Err(_) => write_response(&mut stream, "500 Internal Server Error", None, b"").await,
+            Ok(None) => write_status(&mut stream, "404 Not Found").await,
+            Err(_) => write_status(&mut stream, "500 Internal Server Error").await,
         };
     }
 
     if method != "POST" {
-        return write_response(&mut stream, "405 Method Not Allowed", None, b"").await;
+        return write_status(&mut stream, "405 Method Not Allowed").await;
     }
 
     // Authenticated Kohaku loopback relay: POST /_cloak_relay/<token>/{subsquid,poi}
-    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
-    let subsquid_path = format!("/_cloak_relay/{}/subsquid", relay.token);
-    let poi_path = format!("/_cloak_relay/{}/poi", relay.token);
-    let (is_poi, upstream_url) = if path_only == subsquid_path {
-        let Some(ref url) = relay.subsquid_endpoint else {
-            return write_response(&mut stream, "404 Not Found", None, b"").await;
-        };
-        (false, url.clone())
-    } else if path_only == poi_path {
-        let Some(ref url) = relay.poi_endpoint else {
-            return write_response(&mut stream, "404 Not Found", None, b"").await;
-        };
-        (true, url.clone())
-    } else {
-        return write_response(&mut stream, "404 Not Found", None, b"").await;
+    let (is_poi, upstream_url) = match path_only.strip_prefix(&relay_prefix) {
+        Some("subsquid") => match &relay.subsquid_endpoint {
+            Some(url) => (false, url.clone()),
+            None => return write_status(&mut stream, "404 Not Found").await,
+        },
+        Some("poi") => match &relay.poi_endpoint {
+            Some(url) => (true, url.clone()),
+            None => return write_status(&mut stream, "404 Not Found").await,
+        },
+        _ => return write_status(&mut stream, "404 Not Found").await,
     };
 
     let mut content_length: Option<usize> = None;
@@ -665,20 +634,20 @@ async fn handle_connection(
         let Some(decoded) =
             read_chunked_body(&mut stream, &raw[body_start..], MAX_RELAY_REQUEST_BYTES).await?
         else {
-            return write_response(&mut stream, "400 Bad Request", None, b"").await;
+            return write_status(&mut stream, "400 Bad Request").await;
         };
         decoded
     } else {
         let len = content_length.unwrap_or(0);
         if len > MAX_RELAY_REQUEST_BYTES {
-            return write_response(&mut stream, "413 Payload Too Large", None, b"").await;
+            return write_status(&mut stream, "413 Payload Too Large").await;
         }
         let mut body = raw[body_start..].to_vec();
         while body.len() < len {
             let mut chunk = vec![0u8; (len - body.len()).min(16_384)];
             let n = read_with_timeout(&mut stream, &mut chunk).await?;
             if n == 0 {
-                return write_response(&mut stream, "400 Bad Request", None, b"").await;
+                return write_status(&mut stream, "400 Bad Request").await;
             }
             body.extend_from_slice(&chunk[..n]);
         }
@@ -686,13 +655,9 @@ async fn handle_connection(
         body
     };
 
-    let scope = if is_poi {
-        classify_poi_scope(&body)
-    } else {
-        "subsquid-sync"
-    };
+    let scope = if is_poi { classify_poi_scope(&body) } else { "subsquid-sync" };
     let Ok(client) = http::build_client(scope, Duration::from_secs(30)) else {
-        return write_response(&mut stream, "502 Bad Gateway", None, b"").await;
+        return write_status(&mut stream, "502 Bad Gateway").await;
     };
     let Ok(mut resp) = client
         .post(&upstream_url)
@@ -701,7 +666,7 @@ async fn handle_connection(
         .send()
         .await
     else {
-        return write_response(&mut stream, "502 Bad Gateway", None, b"").await;
+        return write_status(&mut stream, "502 Bad Gateway").await;
     };
 
     let status_code = resp.status();
@@ -720,12 +685,16 @@ async fn handle_connection(
     let mut resp_body = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
         if resp_body.len().saturating_add(chunk.len()) > MAX_RELAY_RESPONSE_BYTES {
-            return write_response(&mut stream, "502 Bad Gateway", None, b"").await;
+            return write_status(&mut stream, "502 Bad Gateway").await;
         }
         resp_body.extend_from_slice(&chunk);
     }
 
     write_response(&mut stream, &status_line, resp_ct.as_deref(), &resp_body).await
+}
+
+async fn write_status(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
+    write_response(stream, status, None, b"").await
 }
 
 async fn write_response(

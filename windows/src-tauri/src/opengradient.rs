@@ -1,7 +1,7 @@
 //! Tauri v2 IPC commands for dual-track OpenGradient (`opengradient_private` OHTTP & `opengradient_verified` `$OPG` x402).
 
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{AppError, CloakRuntime, funds, lock_state, sync_tray_and_emit};
+use crate::{AppError, CloakRuntime, funds, lock_state, platform_io, sync_tray_and_emit};
+
+static CLI_AUTH_LISTENER_TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
 fn map_og_err(e: OpenGradientError) -> AppError {
     match e {
@@ -32,14 +34,8 @@ fn map_og_err(e: OpenGradientError) -> AppError {
     }
 }
 
-fn cli_auth_listener_task() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> {
-    static T: OnceLock<Mutex<Option<tokio::task::JoinHandle<()>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(None))
-}
-
 pub(crate) fn opengradient_service(rt: &CloakRuntime) -> Arc<OpenGradientService> {
-    let tor = rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}"));
-    shared_opengradient_service(rt.data_dir.clone(), tor)
+    shared_opengradient_service(rt.data_dir.clone(), platform_io::tor_socks5h_proxy(rt))
 }
 
 pub(crate) fn opengradient_wallet(
@@ -75,11 +71,6 @@ fn validate_opg_cap(raw: &str) -> Result<&str, AppError> {
     }
     Ok(t)
 }
-
-fn og_val<T: serde::Serialize>(v: T) -> Result<Value, AppError> {
-    Ok(serde_json::to_value(v).unwrap_or_default())
-}
-
 #[tauri::command]
 pub async fn opengradient_action(
     action: String,
@@ -101,11 +92,15 @@ pub async fn opengradient_action(
         crate::require_clearnet_session(&cfg, "OpenGradient")?;
     }
     match action.as_str() {
-        "set_api_key" => {
-            svc.set_api_key(str_opt("apiKey").map(str::to_string)).map_err(map_og_err)?;
-            rt.door_state.invalidate_models_cache(Some(cloak_core::DoorRoute::OpenGradientPrivate));
+        "set_api_key" | "ingest_cli_auth" => {
+            if action == "set_api_key" {
+                svc.set_api_key(str_opt("apiKey").map(str::to_string)).map_err(map_og_err)?;
+                rt.door_state.invalidate_models_cache(Some(cloak_core::DoorRoute::OpenGradientPrivate));
+            } else {
+                svc.ingest_cli_auth_bundle(params.get("bundle").unwrap_or(&params)).map_err(map_og_err)?;
+            }
             sync_tray_and_emit(&app, &rt.snapshot());
-            og_val(svc.suite_status(profile, wallet_addr))
+            platform_io::to_json_value(svc.suite_status(profile, wallet_addr))
         }
         "disconnect" => {
             svc.disconnect().map_err(map_og_err)?;
@@ -117,7 +112,7 @@ pub async fn opengradient_action(
                 return Err(AppError::SecurityProfileBlocked(profile.refusal_message("OpenGradient")));
             }
             let port = parse_callback_port(&params)?;
-            let prev = cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()).take();
+            let prev = CLI_AUTH_LISTENER_TASK.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(prev) = prev {
                 prev.abort();
                 tokio::task::yield_now().await;
@@ -139,17 +134,12 @@ pub async fn opengradient_action(
                     sync_tray_and_emit(&app_bg, &rt_bg.snapshot());
                 }
             });
-            *cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            *CLI_AUTH_LISTENER_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             if let Err(err) = app.opener().open_url(&auth_url, None::<&str>) {
-                if let Some(h) = cli_auth_listener_task().lock().unwrap_or_else(|e| e.into_inner()).take() { h.abort(); }
+                if let Some(h) = CLI_AUTH_LISTENER_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() { h.abort(); }
                 return Err(AppError::Runtime(format!("Failed to open browser for OpenGradient sign-in: {err}")));
             }
             Ok(json!({ "authUrl": auth_url, "callbackPort": bound_port }))
-        }
-        "ingest_cli_auth" => {
-            svc.ingest_cli_auth_bundle(params.get("bundle").unwrap_or(&params)).map_err(map_og_err)?;
-            sync_tray_and_emit(&app, &rt.snapshot());
-            og_val(svc.suite_status(profile, wallet_addr))
         }
         "create_wallet" => {
             funds::ensure_wallet_terms(&cfg)?;

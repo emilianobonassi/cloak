@@ -42,23 +42,21 @@ extension Chat {
         let modelName = activeModelName(for: mode, conversation: conversation)
 
         let activePay = activePayProvider(for: conversation)
+        let tokenRoute = settings.tokenTor ? "Tor" : "Direct HTTPS"
         let transport: String = switch mode {
         case .near:
             (settings.nearTor ? "Tor" : "Direct HTTPS") + " · hardware-attested NEAR enclave · \(Near.encryptionLabel)"
         case .token:
-            if activePay == .venice {
-                settings.tokenTor ? "Tor · Venice AI" : "Direct HTTPS · Venice AI"
-            } else if activePay == .surplus {
-                (settings.tokenTor ? "Tor · Surplus Intelligence" : "Direct HTTPS · Surplus Intelligence")
-                    + (settings.surplusRequireZDR ? " · ZDR required"
-                        : (settings.surplusPrivacyLevel == .default ? " · Trusted sellers" : " · \(settings.surplusPrivacyLevel.shortName)"))
-            } else if activePay == .phala {
-                (settings.tokenTor ? "Tor" : "Direct HTTPS") + " · hardware-checked Phala gateway"
-            } else if activePay.isCompat {
-                ((activePay == .primeInference ? settings.primeTor : tokenUsesTor(for: conversation)) ? "Tor · " : "Direct HTTPS · ") + activePay.title
-            } else {
-                (settings.tokenTor ? "Tor · Boundless" : "Direct HTTPS · Boundless")
-                    + (settings.boundlessAttribution ? " · User-Agent: Cloak" : "")
+            switch activePay {
+            case .venice: "\(tokenRoute) · Venice AI"
+            case .surplus:
+                "\(tokenRoute) · Surplus Intelligence · "
+                    + (settings.surplusRequireZDR ? "ZDR required"
+                        : (settings.surplusPrivacyLevel == .default ? "Trusted sellers" : settings.surplusPrivacyLevel.shortName))
+            case .phala: "\(tokenRoute) · hardware-checked Phala gateway"
+            case .boundless: "\(tokenRoute) · Boundless\(settings.boundlessAttribution ? " · User-Agent: Cloak" : "")"
+            default:
+                "\((activePay == .primeInference ? settings.primeTor : tokenUsesTor(for: conversation)) ? "Tor" : "Direct HTTPS") · \(activePay.title)"
             }
         case .v: "Tor · fresh circuit · unlinkable zkAPI"
         case .llama: "On this Mac"
@@ -68,22 +66,20 @@ extension Chat {
         case .near:
             CloudSpendingSummary(method: "NEAR API key", detail: "Billed to your configured NEAR AI account.")
         case .token:
-            if activePay == .venice {
+            switch activePay {
+            case .venice:
                 switch conversation.venice?.pays ?? settings.venicePays {
                 case .key: CloudSpendingSummary(method: "Venice account — DIEM / credits", detail: "Uses available DIEM daily credits or account credits on your Venice API key.")
                 case .wallet: CloudSpendingSummary(method: "Base USDC wallet (Venice x402)", detail: "Paid per request from your local Base USDC prepaid credit.")
                 }
-            } else if activePay == .surplus {
+            case .surplus:
                 switch settings.surplusPays {
                 case .key: CloudSpendingSummary(method: "Surplus API key", detail: "Billed to your configured Surplus buyer account (marketplace-checked routing, not client-attested).")
                 case .wallet: CloudSpendingSummary(method: "Base USDC x402 wallet (Surplus)", detail: "Paid per request via gasless EIP-3009 Base USDC (capped at \(Money.dollars(microUSD: surplusMode.effectiveTurnCapMicroUSD()))/turn).")
                 }
-            } else if activePay == .phala {
-                CloudSpendingSummary(method: "Phala API key", detail: "Billed to your Phala account.")
-            } else if activePay.isCompat {
-                CloudSpendingSummary(method: activePay.title, detail: activePay.pickerSubtitle)
-            } else {
-                CloudSpendingSummary(method: "Tempo USDC.e wallet (Boundless)", detail: "Paid per request from your local Tempo deposit.")
+            case .phala: CloudSpendingSummary(method: "Phala API key", detail: "Billed to your Phala account.")
+            case .boundless: CloudSpendingSummary(method: "Tempo USDC.e wallet (Boundless)", detail: "Paid per request from your local Tempo deposit.")
+            default: CloudSpendingSummary(method: activePay.title, detail: activePay.pickerSubtitle)
             }
         case .v:
             CloudSpendingSummary(method: "Ethereum ETH deposit (zkAPI)", detail: "Fresh one-time ZK ticket per turn from your zkAPI deposit.")
@@ -128,60 +124,57 @@ extension Chat {
     }
 
     private func buildCostEstimate(for mode: Kind, conversation: Conversation, wireMessages: [CloudWireMessage]) -> CloudCostEstimate? {
+        func make(_ input: Decimal?, _ output: Decimal?, hold: UInt64? = nil, _ funding: SpendFundingKind, _ cap: (String?, Bool)) -> CloudCostEstimate {
+            CloudCostEstimate.estimate(
+                wireMessages: wireMessages, inputPerMillionUSD: input, outputPerMillionUSD: output,
+                protocolMaxHoldMicroUSD: hold, fundingKind: funding, availableCapacityNote: cap.0, isCapacityWarning: cap.1)
+        }
         switch mode {
         case .llama: return nil
         case .near:
             let modelID = resolvedNearModelID(for: conversation)
             let model = nearMode.models.first { $0.id == modelID } ?? NearModel.defaultCatalog.first { $0.id == modelID }
-            let capacity: (String?, Bool) = switch nearMode.keyVerification {
+            let cap: (String?, Bool) = switch nearMode.keyVerification {
             case .rejected: ("Saved NEAR API key was rejected — replace in Settings", true)
             case .verified: ("NEAR AI API key verified", false)
             case .unchecked: (nearMode.hasKey == false ? "No NEAR API key saved" : nil, nearMode.hasKey == false)
             }
-            return CloudCostEstimate.estimate(
-                wireMessages: wireMessages,
-                inputPerMillionUSD: model?.inputPricePerMillion.map { Decimal($0) },
-                outputPerMillionUSD: model?.outputPricePerMillion.map { Decimal($0) },
-                fundingKind: .accountCredit, availableCapacityNote: capacity.0, isCapacityWarning: capacity.1)
+            return make(model?.inputPricePerMillion.map { Decimal($0) }, model?.outputPricePerMillion.map { Decimal($0) }, .accountCredit, cap)
         case .token:
-            if usesVenice(for: conversation) {
+            let activePay = activePayProvider(for: conversation)
+            switch activePay {
+            case .venice:
                 let pays = conversation.venice?.pays ?? settings.venicePays
-                let modelID = conversation.venice?.model ?? veniceMode.effectiveChoice?.id
-                let model = modelID.flatMap { id in veniceMode.models?.first { $0.id == id } }
+                let model = (conversation.venice?.model ?? veniceMode.effectiveChoice?.id).flatMap { id in veniceMode.models?.first { $0.id == id } }
                 let now = Date.now
-                let capacity: (String?, Bool)
-                switch pays {
+                let cap: (String?, Bool) = switch pays {
                 case .key:
                     switch veniceMode.accountReadiness(at: now) {
                     case .ready(let account):
-                        var parts: [String] = []
-                        if let diem = account.diem { parts.append("\(VeniceAccountCreditSection.formatDIEM(diem)) DIEM available") }
-                        else if let usd = account.usd { parts.append("\(usd.formatted(.currency(code: "USD"))) credits available") }
-                        if let refresh = account.nextRefreshText(now: now) { parts.append("Refreshes \(refresh.lowercased())") }
-                        capacity = (parts.isEmpty ? "Venice API key ready" : parts.joined(separator: " · "), false)
+                        {
+                            let balance = account.diem.map { "\(VeniceAccountCreditSection.formatDIEM($0)) DIEM available" }
+                                ?? account.usd.map { "\($0.formatted(.currency(code: "USD"))) credits available" }
+                            let parts = [balance, account.nextRefreshText(now: now).map { "Refreshes \($0.lowercased())" }].compactMap { $0 }
+                            return (parts.isEmpty ? "Venice API key ready" : parts.joined(separator: " · "), false)
+                        }()
                     case .zeroCredit(let account):
-                        let suffix = account.nextRefreshText(now: now).map { " · Refreshes \($0.lowercased())" } ?? ""
-                        capacity = ("0 credits remaining on Venice key\(suffix)", true)
-                    case .expired: capacity = ("Venice API key expired — replace at venice.ai/settings/api", true)
-                    case .accessDenied: capacity = ("Venice API key access denied", true)
-                    case .noKey: capacity = ("No Venice API key saved", true)
-                    case .checkFailed: capacity = ("Couldn't verify Venice credit balance", true)
-                    case .uncheckedSaved, .keychainUnreadable: capacity = (nil, false)
+                        ("0 credits remaining on Venice key\(account.nextRefreshText(now: now).map { " · Refreshes \($0.lowercased())" } ?? "")", true)
+                    case .expired: ("Venice API key expired — replace at venice.ai/settings/api", true)
+                    case .accessDenied: ("Venice API key access denied", true)
+                    case .noKey: ("No Venice API key saved", true)
+                    case .checkFailed: ("Couldn't verify Venice credit balance", true)
+                    case .uncheckedSaved, .keychainUnreadable: (nil, false)
                     }
                 case .wallet:
-                    if let usd = veniceMode.credit?.usd { capacity = ("\(usd.formatted(.currency(code: "USD"))) Venice x402 credit left", usd <= 0) }
-                    else if let onChain = veniceMode.funds { capacity = ("\(onChain.text) USDC in Base wallet (top up x402 credit if needed)", false) }
-                    else { capacity = (nil, false) }
+                    if let usd = veniceMode.credit?.usd { ("\(usd.formatted(.currency(code: "USD"))) Venice x402 credit left", usd <= 0) }
+                    else if let onChain = veniceMode.funds { ("\(onChain.text) USDC in Base wallet (top up x402 credit if needed)", false) }
+                    else { (nil, false) }
                 }
-                return CloudCostEstimate.estimate(
-                    wireMessages: wireMessages, inputPerMillionUSD: model?.input, outputPerMillionUSD: model?.output,
-                    fundingKind: pays == .key ? .accountCredit : .walletPayment,
-                    availableCapacityNote: capacity.0, isCapacityWarning: capacity.1)
-            } else if usesSurplus(for: conversation) {
+                return make(model?.input, model?.output, pays == .key ? .accountCredit : .walletPayment, cap)
+            case .surplus:
                 let pays = settings.surplusPays
-                let modelID = surplusMode.effectiveChoice?.id
-                let model = modelID.flatMap { id in surplusMode.models?.first { $0.id == id } }
-                let capacity: (String?, Bool) = switch pays {
+                let model = surplusMode.effectiveChoice.flatMap { choice in surplusMode.models?.first { $0.id == choice.id } }
+                let cap: (String?, Bool) = switch pays {
                 case .key:
                     if let usd = surplusMode.keyAccount?.usd { ("\(usd.formatted(.currency(code: "USD"))) Surplus account balance", usd <= 0) }
                     else if surplusMode.hasKey == false { ("No Surplus API key saved", true) }
@@ -191,43 +184,28 @@ extension Chat {
                     else if surplusMode.presence == .absent { ("No Surplus Base USDC wallet created", true) }
                     else { (nil, false) }
                 }
-                return CloudCostEstimate.estimate(
-                    wireMessages: wireMessages,
-                    inputPerMillionUSD: model?.inputPerMillion, outputPerMillionUSD: model?.outputPerMillion,
-                    fundingKind: pays == .key ? .accountCredit : .walletPayment,
-                    availableCapacityNote: capacity.0, isCapacityWarning: capacity.1)
-            } else if activePayProvider(for: conversation) == .phala {
+                return make(model?.inputPerMillion, model?.outputPerMillion, pays == .key ? .accountCredit : .walletPayment, cap)
+            case .phala:
                 let model = phalaMode.selectedModel, keyed = phalaMode.hasKey == true
-                return CloudCostEstimate.estimate(
-                    wireMessages: wireMessages, inputPerMillionUSD: model.inputPerMillion, outputPerMillionUSD: model.outputPerMillion,
-                    fundingKind: .accountCredit, availableCapacityNote: keyed ? "Phala API key saved" : "No Phala API key saved", isCapacityWarning: !keyed)
-            } else if activePayProvider(for: conversation).isCompat {
-                let p = activePayProvider(for: conversation), mid = settings.compatModel(for: p)
-                let meta = compatModels[p]?.first { $0.id == mid }
-                return CloudCostEstimate.estimate(
-                    wireMessages: wireMessages, inputPerMillionUSD: meta?.inputPerMillion, outputPerMillionUSD: meta?.outputPerMillion,
-                    fundingKind: p == .openGradientVerified ? .walletPayment : .accountCredit,
-                    availableCapacityNote: compatIsReady(p) ? "\(p.shortTitle) ready" : "Configure \(p.shortTitle) in Cloud AI",
-                    isCapacityWarning: !compatIsReady(p))
-            } else {
+                return make(model.inputPerMillion, model.outputPerMillion, .accountCredit, (keyed ? "Phala API key saved" : "No Phala API key saved", !keyed))
+            case .boundless:
                 let model = wallet.look?.models.first { $0.id == wallet.model }
-                let capacity: (String?, Bool) = if let deposit = wallet.look?.deposit, deposit.gone != true {
+                let cap: (String?, Bool) = if let deposit = wallet.look?.deposit, deposit.gone != true {
                     ("\(deposit.left.text) Tempo deposit left", deposit.left.units == 0)
                 } else if let balance = wallet.look?.balance {
                     ("\(balance.text) Tempo USDC.e wallet balance", wallet.lacksFunds)
                 } else { (nil, false) }
-                return CloudCostEstimate.estimate(
-                    wireMessages: wireMessages,
-                    inputPerMillionUSD: model.map { Decimal($0.pricing.input) },
-                    outputPerMillionUSD: model.map { Decimal($0.pricing.output) },
-                    fundingKind: .walletPayment, availableCapacityNote: capacity.0, isCapacityWarning: capacity.1)
+                return make(model.map { Decimal($0.pricing.input) }, model.map { Decimal($0.pricing.output) }, .walletPayment, cap)
+            default:
+                let mid = settings.compatModel(for: activePay), meta = compatModels[activePay]?.first { $0.id == mid }, ready = compatIsReady(activePay)
+                return make(meta?.inputPerMillion, meta?.outputPerMillion, activePay == .openGradientVerified ? .walletPayment : .accountCredit,
+                            (ready ? "\(activePay.shortTitle) ready" : "Configure \(activePay.shortTitle) in Cloud AI", !ready))
             }
         case .v:
             let modelID = payer.model ?? settings.vModel
             let price = modelID.flatMap { payer.prices?[$0]?.perMillion }
             let cap = modelID.flatMap { id in payer.models?.first { $0.id == id }?.cap }
-            let now = Date.now
-            let gwei = payer.withdrawal?.privateBalance ?? payer.funding?.amount
+            let now = Date.now, gwei = payer.withdrawal?.privateBalance ?? payer.funding?.amount
             let capacity: (String?, Bool)
             if payer.closed {
                 capacity = ("zkAPI ETH deposit closed — fund a new deposit in Funds", true)
@@ -242,10 +220,7 @@ extension Chat {
             } else if let gwei, gwei > 0 {
                 capacity = ("\(UnifiedBalanceSummary.formatETH(gwei: gwei)) zkAPI deposit active", false)
             } else { capacity = (nil, false) }
-            return CloudCostEstimate.estimate(
-                wireMessages: wireMessages, inputPerMillionUSD: price?.input, outputPerMillionUSD: price?.output,
-                protocolMaxHoldMicroUSD: cap, fundingKind: .walletPayment,
-                availableCapacityNote: capacity.0, isCapacityWarning: capacity.1)
+            return make(price?.input, price?.output, hold: cap, .walletPayment, capacity)
         }
     }
 
@@ -345,9 +320,29 @@ extension Chat {
         }
     }
 
+    private func verifyReviewedFingerprint(
+        _ session: CloudReviewSession, turnID: UUID, in conversation: Conversation,
+        draftSnapshot: String? = nil, picksSnapshot: DetailPicks? = nil
+    ) -> Bool {
+        switch prepareCloudSend(turnID, in: conversation, allowDegradedNeural: session.allowDegradedNeural, commitMap: false) {
+        case .failure(let reason):
+            reviewingCloudRequest = nil
+            if session.fromComposerDraft { cloudComposerNotice = reason.detail } else { sendStops[turnID] = SendStop(reason: reason) }
+            return false
+        case .success(let fresh):
+            guard fresh.prepared.fingerprint == session.prepared.fingerprint else {
+                reviewingCloudRequest = CloudReviewSession(
+                    prepared: fresh.prepared, wire: fresh.wire, map: fresh.map, fromComposerDraft: session.fromComposerDraft,
+                    draftSnapshot: draftSnapshot, picksSnapshot: picksSnapshot, allowDegradedNeural: session.allowDegradedNeural)
+                cloudReviewStaleNotice = "The text, route, or context changed after preview. Review the updated request before sending."
+                return false
+            }
+            return true
+        }
+    }
+
     func sendReviewedCloudRequest() {
         guard let session = reviewingCloudRequest else { return }
-        let staleMessage = "The text, route, or context changed after preview. Review the updated request before sending."
         if session.fromComposerDraft {
             guard var conversation = conversations.first(where: { $0.id == session.prepared.conversationID }),
                   selection == conversation.id else { reviewingCloudRequest = nil; return }
@@ -359,18 +354,7 @@ extension Chat {
             var checkConversation = conversation
             mark(&checkConversation, as: kind(of: conversation))
             checkConversation.turns.append(checkTurn)
-            switch prepareCloudSend(checkTurn.id, in: checkConversation, allowDegradedNeural: session.allowDegradedNeural, commitMap: false) {
-            case .failure(let reason):
-                reviewingCloudRequest = nil; cloudComposerNotice = reason.detail; return
-            case .success(let fresh):
-                if fresh.prepared.fingerprint != session.prepared.fingerprint {
-                    reviewingCloudRequest = CloudReviewSession(
-                        prepared: fresh.prepared, wire: fresh.wire, map: fresh.map, fromComposerDraft: true,
-                        draftSnapshot: currentDraft, picksSnapshot: currentPicks, allowDegradedNeural: session.allowDegradedNeural)
-                    cloudReviewStaleNotice = staleMessage
-                    return
-                }
-            }
+            guard verifyReviewedFingerprint(session, turnID: checkTurn.id, in: checkConversation, draftSnapshot: currentDraft, picksSnapshot: currentPicks) else { return }
             reviewingCloudRequest = nil; cloudReviewStaleNotice = nil; cloudComposerNotice = nil
             draft = ""; keepDraft(in: conversation.id); picks = DetailPicks()
             mark(&conversation, as: kind(of: conversation))
@@ -387,18 +371,7 @@ extension Chat {
         if requiresLocalRewrite(for: kind(of: conversation)), targetTurn.reworded.map(Self.isBlank) ?? true {
             reviewingCloudRequest = nil; cloudReviewStaleNotice = nil; if canReword { reword(targetTurn, in: conversation.id, openReview: true) }; return
         }
-        switch prepareCloudSend(session.prepared.turnID, in: conversation, allowDegradedNeural: session.allowDegradedNeural, commitMap: false) {
-        case .failure(let reason):
-            reviewingCloudRequest = nil; sendStops[session.prepared.turnID] = SendStop(reason: reason); return
-        case .success(let fresh):
-            if fresh.prepared.fingerprint != session.prepared.fingerprint {
-                reviewingCloudRequest = CloudReviewSession(
-                    prepared: fresh.prepared, wire: fresh.wire, map: fresh.map, fromComposerDraft: false,
-                    draftSnapshot: nil, picksSnapshot: nil, allowDegradedNeural: session.allowDegradedNeural)
-                cloudReviewStaleNotice = staleMessage
-                return
-            }
-        }
+        guard verifyReviewedFingerprint(session, turnID: session.prepared.turnID, in: conversation) else { return }
         reviewingCloudRequest = nil; cloudReviewStaleNotice = nil
         send(session.prepared.turnID, in: session.prepared.conversationID, allowDegradedNeural: session.allowDegradedNeural,
              precomputed: (session.wire, session.map, session.prepared))

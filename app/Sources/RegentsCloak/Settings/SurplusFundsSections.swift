@@ -7,7 +7,7 @@ struct SurplusFundsSections: View {
     let surplus: SurplusMode; @Bindable var settings: AppSettings; let running: Bool
     @State private var keyInput = ""
     @FocusState private var keyFocused: Bool; @State private var editingKey = false; @State private var savingKey = false
-    @State private var keyError: String?; @State private var copiedMismatch = false
+    @State private var keyError: String?
     @State private var permit2CapMicroUSD: UInt64 = 25_000_000
     @State private var confirmingRemoveKey = false; @State private var balanceUpdatedAt: Date?; @State private var showExistingWallet = false
 
@@ -16,10 +16,9 @@ struct SurplusFundsSections: View {
 
     var body: some View {
         Section {
-            let payChoices = Group { Text("Base USDC wallet (x402)").tag(SurplusChat.Pays.wallet); Text("Surplus API key").tag(SurplusChat.Pays.key) }
-            ViewThatFits(in: .horizontal) {
-                Picker("Pay with", selection: $settings.surplusPays) { payChoices }.pickerStyle(.segmented)
-                Picker("Pay with", selection: $settings.surplusPays) { payChoices }.pickerStyle(.menu)
+            AdaptiveSegmentedPicker(title: "Pay with", selection: $settings.surplusPays, labelsHidden: false, fixedSegmented: false) {
+                Text("Base USDC wallet (x402)").tag(SurplusChat.Pays.wallet)
+                Text("Surplus API key").tag(SurplusChat.Pays.key)
             }
             if settings.surplusPays == .wallet {
                 if settings.walletTermsAccepted { walletSectionRows } else {
@@ -43,12 +42,11 @@ struct SurplusFundsSections: View {
                 }
             }
             Picker("Routing goal", selection: $settings.surplusRouteObjective) { ForEach(SurplusRouteObjective.allCases) { Text($0.name).tag($0) } }
-            Toggle(isOn: $settings.surplusTrustedOnly) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Trusted providers only")
-                    Text("Restricts order-book matches to Surplus's curated trusted upstream provider list.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            SubtitledSwitchRow(
+                title: "Trusted providers only",
+                subtitle: "Restricts order-book matches to Surplus's curated trusted upstream provider list.",
+                isOn: $settings.surplusTrustedOnly
+            )
             Picker("Upstream privacy", selection: $settings.surplusPrivacyLevel) { ForEach(SurplusPrivacyLevel.allCases) { Text($0.name).tag($0) } }
             Toggle(isOn: $settings.surplusRequireZDR) {
                 let textBlock = VStack(alignment: .leading, spacing: 2) {
@@ -94,10 +92,7 @@ struct SurplusFundsSections: View {
                         StatusPill(r.modelMatched ? "Model ID Matched" : "Model ID Mismatch", r.modelMatched ? .ready : .attention)
                         if let fam = r.receipt.providerFamily { StatusPill(fam, .ready) }
                         if let ms = r.receipt.routingDecisionMs { Text("\(ms.formatted()) ms").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
-                        Button(copiedMismatch ? "Copied" : "Copy Report") {
-                            Clipboard.copy(r.receipt.mismatchReportText()); copiedMismatch = true
-                            Task { try? await Task.sleep(for: .seconds(2)); copiedMismatch = false }
-                        }.controlSize(.mini).fixedSize()
+                        CopyActionButton("Copy Report", text: r.receipt.mismatchReportText()).controlSize(.mini).fixedSize()
                     }
                     if let buyer = r.receipt.buyerCostMicro {
                         let savings = r.receipt.savingsPercent.flatMap { $0 > 0 ? " (-\($0.formatted())% vs list)" : nil } ?? ""
@@ -215,15 +210,15 @@ struct SurplusFundsSections: View {
                     if ok { keyInput = ""; editingKey = false } else { keyError = "Could not save API key to macOS Keychain." }
                 }
             }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(savingKey || keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            ViewThatFits(in: .horizontal) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                Text("Surplus API Key").fixedSize().onTapGesture { keyFocused = true }
+            } trailing: {
                 HStack(spacing: 8) {
-                    HStack(spacing: 0) { Text("Surplus API Key").fixedSize(); Spacer(minLength: 8) }.contentShape(Rectangle()).onTapGesture { keyFocused = true }
-                    keyField.frame(minWidth: 120, maxWidth: 200); saveBtn
-                    if editingKey { Button("Cancel") { editingKey = false; keyInput = "" }.controlSize(.small).fixedSize() }
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Surplus API Key").onTapGesture { keyFocused = true }
-                    HStack(spacing: 8) { keyField; saveBtn; if editingKey { Button("Cancel") { editingKey = false; keyInput = "" }.controlSize(.small).fixedSize() } }
+                    keyField.frame(minWidth: 120, maxWidth: 200)
+                    saveBtn
+                    if editingKey {
+                        Button("Cancel") { editingKey = false; keyInput = "" }.controlSize(.small).fixedSize()
+                    }
                 }
             }
         }

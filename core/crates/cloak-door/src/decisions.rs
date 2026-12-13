@@ -92,11 +92,6 @@ impl DecisionEngine {
     pub fn new(local_url: Option<String>) -> Self {
         Self { local_url: Mutex::new(local_url.filter(|u| is_loopback_url(u))) }
     }
-    pub fn set_local_url(&self, url: Option<String>) -> bool {
-        if let Some(ref u) = url && !is_loopback_url(u) { return false; }
-        if let Ok(mut g) = self.local_url.lock() { *g = url; }
-        true
-    }
     pub fn local_url(&self) -> Option<String> { self.local_url.lock().ok().and_then(|g| g.clone()) }
 
     pub async fn evaluate(&self, req: &DecisionRequest) -> DecisionResponse {

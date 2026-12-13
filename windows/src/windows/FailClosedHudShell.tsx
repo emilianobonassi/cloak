@@ -8,10 +8,10 @@ const getPromptId = (p: { id?: string; promptId?: string }): string => p.id ?? p
 
 /** Shared state machine for fail-closed HUD windows (ID-deduped single-decision latch + Tauri handshake). */
 export function useHudPrompt<P extends { id?: string; promptId?: string }, D>({
-  initialPrompt, samplePrompt, subscribe, resolveIpc, failClosedDecision, windowLabel, onIncoming, onResolvedBrowserPreview,
+  initialPrompt, samplePrompt, subscribe, fetchActive, resolveIpc, failClosedDecision, windowLabel, onIncoming, onResolvedBrowserPreview,
 }: {
-  initialPrompt?: P; samplePrompt: P; subscribe: (cb: (p: P) => void) => Promise<() => void>; resolveIpc: (p: P, decision: D) => Promise<void>;
-  failClosedDecision: D; windowLabel?: string; onIncoming?: (p: P) => void; onResolvedBrowserPreview?: (decision: D) => void;
+  initialPrompt?: P; samplePrompt: P; subscribe: (cb: (p: P) => void) => Promise<() => void>; fetchActive?: () => Promise<P | null>;
+  resolveIpc: (p: P, decision: D) => Promise<void>; failClosedDecision: D; windowLabel?: string; onIncoming?: (p: P) => void; onResolvedBrowserPreview?: (decision: D) => void;
 }) {
   const initPrompt = initialPrompt ?? (isTauriRuntime() ? null : samplePrompt);
   const [prompt, setPrompt] = useState<P | null>(() => initPrompt);
@@ -49,6 +49,12 @@ export function useHudPrompt<P extends { id?: string; promptId?: string }, D>({
 
   const onListenerReady = useWindowReady(windowLabel, 1, cloakIpc.windowReady);
   useTauriEvent(subscribe, acceptPrompt, onListenerReady);
+  useEffect(() => {
+    if (!fetchActive || !isTauriRuntime()) return;
+    let active = true;
+    void fetchActive().then((cur) => { if (active && cur) acceptPrompt(cur); });
+    return () => { active = false; };
+  }, [fetchActive, acceptPrompt]);
   const failClosed = useCallback(() => { void decide(failClosedDecision); }, [decide, failClosedDecision]);
   return { prompt, acceptPrompt, decide, failClosed };
 }

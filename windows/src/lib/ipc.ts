@@ -145,7 +145,7 @@ export const cloakIpc = {
   }),
   ...bindSig({
     onAppsChanged: "cloak://apps-changed", onActivityChanged: "cloak://activity-changed", onTorChanged: "cloak://tor-changed", onCoverLogChanged: "cloak://cover-log-changed",
-    onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated",
+    onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated", onTaskmarketProposal: "taskmarket-proposal",
   }),
   startOpenRouterPkce: (callbackPort: number): Promise<T.OpenRouterPkceDto> => rpc("start_openrouter_pkce", { callbackPort }),
   probeConnectedApp: (appId?: string | null, toolId?: string | null): Promise<T.DoorConnectionCheck> => rpc("probe_connected_app", { appId: appId ?? null, toolId: toolId ?? null }),

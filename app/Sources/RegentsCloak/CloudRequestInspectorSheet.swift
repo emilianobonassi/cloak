@@ -146,16 +146,12 @@ struct SentCloudReceiptSheet: View {
                             if let tx = sr.paymentTxHash, !tx.isEmpty { CopyableAddressRow("Base x402 tx", value: tx, labelWidth: 86) }
                             Text("Surplus runs listing gates, spot checks, and tokenizer/divergence checks on sellers, but Cloak cannot cryptographically verify remote weights or enclaves.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) {
-                                    CopyActionButton("Copy mismatch report", copiedTitle: "Copied mismatch report") { Clipboard.copy(sr.mismatchReportText()) }.controlSize(.small).fixedSize()
-                                    Text("Omits prompt text, API keys, and wallet secrets.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                }
-                                VStack(alignment: .leading, spacing: 4) {
-                                    CopyActionButton("Copy mismatch report", copiedTitle: "Copied mismatch report") { Clipboard.copy(sr.mismatchReportText()) }.controlSize(.small).fixedSize()
-                                    Text("Omits prompt text, API keys, and wallet secrets.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }.padding(.top, 2)
+                            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: nil) {
+                                CopyActionButton("Copy mismatch report", copiedTitle: "Copied mismatch report") { Clipboard.copy(sr.mismatchReportText()) }.controlSize(.small).fixedSize()
+                            } trailing: {
+                                Text("Omits prompt text, API keys, and wallet secrets.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.top, 2)
                         }
                     }
 
@@ -309,29 +305,22 @@ struct CloudContinuationSheet: View {
                                 }.buttonStyle(.tactile(cornerRadius: 8, pressScale: 0.985, hoverOpacity: 0.07, suppressHover: selected)).accessibilityAddTraits(selected ? .isSelected : [])
                             }
                             if destinations.contains(.near) && destination == .near && chat.nearMode.hasKey == false {
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(alignment: .top, spacing: 8) {
+                                AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6, minSpacer: 4) {
+                                    HStack(alignment: .top, spacing: 6) {
                                         Image(systemName: "key.fill").foregroundStyle(.orange).padding(.top, 1).accessibilityHidden(true)
                                         Text("Add your NEAR API key in Settings before sending.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                        Spacer(minLength: 4)
-                                        Button("Add NEAR Key…") { onCancel(); showNearSettings() }.controlSize(.small).fixedSize()
                                     }
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack(alignment: .top, spacing: 6) {
-                                            Image(systemName: "key.fill").foregroundStyle(.orange).padding(.top, 1).accessibilityHidden(true)
-                                            Text("Add your NEAR API key in Settings before sending.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                        }
-                                        Button("Add NEAR Key…") { onCancel(); showNearSettings() }.controlSize(.small).fixedSize()
-                                    }
-                                }.padding(.top, 4)
+                                } trailing: {
+                                    Button("Add NEAR Key…") { onCancel(); showNearSettings() }.controlSize(.small).fixedSize()
+                                }
+                                .padding(.top, 4)
                             }
                         }
                     }
 
                     InspectorCard("Message", symbol: "text.alignleft") {
                         TextEditor(text: $questionText).font(.callout).frame(minHeight: 88, maxHeight: 140).padding(6)
-                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                            .cloakTextWell()
                         if let answer = pending.sourceTurn.answer, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Toggle("Include answer excerpt", isOn: $includeLocalAnswer).font(.caption)
                         }
@@ -384,24 +373,30 @@ private struct InspectorCard<Content: View>: View {
 
 private struct OutgoingMessageBox: View {
     let text: String
+    var compact = false
     @State private var expanded = false
+
     var body: some View {
         let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isLong = !isEmpty && exceedsMessageClamp(text)
-        VStack(alignment: .leading, spacing: 6) {
+        let box = VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             if isEmpty {
-                Text("(Empty message)").font(.callout).italic().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                Text("(Empty message)").font(compact ? .caption : .callout).italic().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text(text).font(.callout).lineLimit(isLong && !expanded ? 8 : nil)
+                Text(text).font(compact ? .caption : .callout).lineLimit(isLong && !expanded ? 8 : nil)
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             }
             if isLong {
-                Button(expanded ? "Show less" : "Show full message") { expanded.toggle() }.buttonStyle(.link).font(.caption).fixedSize()
+                Button(expanded ? "Show less" : "Show full message") { expanded.toggle() }
+                    .buttonStyle(.link).font(compact ? .caption2 : .caption).fixedSize()
             }
         }
-        .padding(10)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator))
+        .padding(compact ? 8 : 10)
+        if compact {
+            box.background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+        } else {
+            box.cloakTextWell()
+        }
     }
 }
 
@@ -472,23 +467,10 @@ private struct InspectorContextCard: View {
 
 private struct PriorWireMessageRow: View {
     let msg: CloudWireMessage
-    @State private var expanded = false
     var body: some View {
-        let isEmpty = msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let isLong = !isEmpty && exceedsMessageClamp(msg.content)
         VStack(alignment: .leading, spacing: 3) {
             Text(msg.role == "user" ? "Earlier message" : "Earlier reply").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 4) {
-                if isEmpty {
-                    Text("(Empty message)").font(.caption).italic().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text(msg.content).font(.caption).lineLimit(isLong && !expanded ? 8 : nil)
-                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if isLong {
-                    Button(expanded ? "Show less" : "Show full message") { expanded.toggle() }.buttonStyle(.link).font(.caption2).fixedSize()
-                }
-            }.padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+            OutgoingMessageBox(text: msg.content, compact: true)
         }
     }
 }

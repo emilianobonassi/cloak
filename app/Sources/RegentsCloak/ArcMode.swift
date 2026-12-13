@@ -54,16 +54,7 @@ final class ArcMode: EVMWalletMode {
         self.supervisor = supervisor; self.settings = settings
         self.journal = walletFolder.map { ArcBridgeJournal(file: $0.appending(path: "arc-bridge-journal.json")) }
         self.claimedBurnsJournal = walletFolder.map { ArcClaimedBurnsJournal(file: $0.appending(path: "arc-claimed-burns.json")) }
-        if let loadedClaims = claimedBurnsJournal?.loadChecked() {
-            claimedCCTPBurnHashes = loadedClaims.hashes
-            if let c = loadedClaims.corruption { journalCorruption = c }
-        }
-        if let loaded = journal?.loadChecked() {
-            if let c = loaded.corruption { journalCorruption = c }
-            queuedCCTPBurns = loaded.snapshot.pendingCCTPBurns.filter { !claimedCCTPBurnHashes.contains($0.burnTxHash.lowercased()) }
-            recentGatewayTransfers = loaded.snapshot.recentGatewayTransfers
-            syncPendingHead()
-        }
+        loadJournals(filterClaimed: true)
         Task { await findWallet() }
     }
 
@@ -77,20 +68,26 @@ final class ArcMode: EVMWalletMode {
     func dismissStop() { stop = nil }
     func clearSensitiveState() { refreshGeneration &+= 1; reading = false; status = nil; stop = nil; lastNotice = nil }
 
-    func acknowledgeAndResetCorruptJournal() {
-        _ = journal?.acknowledgeAndResetCorruptJournal()
-        _ = claimedBurnsJournal?.acknowledgeAndResetCorruptJournal()
-        journalCorruption = nil
+    private func loadJournals(filterClaimed: Bool) {
         if let loadedClaims = claimedBurnsJournal?.loadChecked() {
             claimedCCTPBurnHashes = loadedClaims.hashes
             if let c = loadedClaims.corruption { journalCorruption = c }
         }
-        if let reloaded = journal?.loadChecked() {
-            if let c = reloaded.corruption { journalCorruption = c }
-            queuedCCTPBurns = reloaded.snapshot.pendingCCTPBurns
-            recentGatewayTransfers = reloaded.snapshot.recentGatewayTransfers
+        if let loaded = journal?.loadChecked() {
+            if let c = loaded.corruption { journalCorruption = c }
+            let burns = loaded.snapshot.pendingCCTPBurns
+            queuedCCTPBurns = filterClaimed ? burns.filter { !claimedCCTPBurnHashes.contains($0.burnTxHash.lowercased()) } : burns
+            recentGatewayTransfers = loaded.snapshot.recentGatewayTransfers
         }
-        syncPendingHead(); stop = nil
+        syncPendingHead()
+    }
+
+    func acknowledgeAndResetCorruptJournal() {
+        _ = journal?.acknowledgeAndResetCorruptJournal()
+        _ = claimedBurnsJournal?.acknowledgeAndResetCorruptJournal()
+        journalCorruption = nil
+        loadJournals(filterClaimed: false)
+        stop = nil
         lastNotice = "Arc bridge journal reset. The quarantined backup remains on disk."
     }
 
@@ -100,20 +97,24 @@ final class ArcMode: EVMWalletMode {
                 recipient: $0.recipient, amount: $0.amount, attestation: attestationsByBurnHash[$0.burnTxHash.lowercased()])
         }
     }
-    private func persistJournal() {
-        guard let journal, journalCorruption == nil else { return }
-        do { try journal.saveChecked(ArcBridgeJournal.Snapshot(pendingCCTPBurns: queuedCCTPBurns, recentGatewayTransfers: recentGatewayTransfers)) }
+    private func persist(_ logLabel: String, errorLabel: String, _ write: () throws -> Void) {
+        guard journalCorruption == nil else { return }
+        do { try write() }
         catch {
-            logger.error("cannot persist Arc bridge journal: \(error.localizedDescription, privacy: .public)")
-            stop = RemoteStop(code: .failed, detail: "Couldn't save Arc bridge journal: \(error.localizedDescription)")
+            logger.error("cannot persist \(logLabel, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            stop = RemoteStop(code: .failed, detail: "Couldn't save \(errorLabel): \(error.localizedDescription)")
+        }
+    }
+    private func persistJournal() {
+        guard let journal else { return }
+        persist("Arc bridge journal", errorLabel: "Arc bridge journal") {
+            try journal.saveChecked(ArcBridgeJournal.Snapshot(pendingCCTPBurns: queuedCCTPBurns, recentGatewayTransfers: recentGatewayTransfers))
         }
     }
     private func persistClaimedBurns() {
-        guard let claimedBurnsJournal, journalCorruption == nil else { return }
-        do { try claimedBurnsJournal.save(claimedCCTPBurnHashes) }
-        catch {
-            logger.error("cannot persist Arc claimed burns journal: \(error.localizedDescription, privacy: .public)")
-            stop = RemoteStop(code: .failed, detail: "Couldn't save claimed CCTP burn record: \(error.localizedDescription)")
+        guard let claimedBurnsJournal else { return }
+        persist("Arc claimed burns journal", errorLabel: "claimed CCTP burn record") {
+            try claimedBurnsJournal.save(claimedCCTPBurnHashes)
         }
     }
     private func recordPendingCCTPBurn(_ burn: PendingCCTPBurn) {
@@ -141,12 +142,17 @@ final class ArcMode: EVMWalletMode {
     }
 
     @discardableResult
-    private func runAction<T>(_ kind: ActionKind, networks: [PaymentNetwork.ID] = [], requireAddress: Bool = false, requireCleanJournal: Bool = false, clearNotice: Bool = true, _ work: () async throws -> T) async -> T? {
+    private func runAction<T>(_ kind: ActionKind, networks: [PaymentNetwork.ID] = [], requireAddress: Bool = false, requireCleanJournal: Bool = false, clearNotice: Bool = true, authReason: String? = nil, _ work: () async throws -> T) async -> T? {
         guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
         if requireCleanJournal, journalCorruption != nil {
             stop = RemoteStop(code: .failed, detail: "Arc bridge journal is quarantined. Reset the corrupt journal before starting a new bridge."); return nil
         }
         guard networks.isEmpty || checkSpendNetworks(networks) else { return nil }
+        if let authReason {
+            do { try await OwnerAuth.authenticateForSigning(reason: authReason) }
+            catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return nil }
+            guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
+        }
         stop = nil; if clearNotice { lastNotice = nil }; activeAction = kind; defer { activeAction = nil }
         do { return try await work() }
         catch let e as RemoteStop { stop = e; return nil }
@@ -174,9 +180,7 @@ final class ArcMode: EVMWalletMode {
     }
 
     func transferUSDC(to recipient: String, amount: ArcUSDC) async {
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to transfer \(amount.formattedUSD) USDC on Arc.") }
-        catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
-        await runAction(.transferring, networks: [.arc], requireAddress: true) {
+        await runAction(.transferring, networks: [.arc], requireAddress: true, authReason: "Authenticate to transfer \(amount.formattedUSD) USDC on Arc.") {
             let receipt = try await ArcClient.transfer(to: recipient, amount: amount, key: { try ArcWalletKeychain.key() }, exchange: activeExchange)
             if deduplicator.recordIfNew(receipt.deduplicationKey) {
                 recentTransfers.insert(receipt, at: 0); if recentTransfers.count > 10 { recentTransfers.removeLast() }
@@ -187,9 +191,7 @@ final class ArcMode: EVMWalletMode {
     }
 
     func depositToGateway(amount: ArcUSDC) async {
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to deposit \(amount.formattedUSD) USDC into Circle Gateway.") }
-        catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
-        await runAction(.depositingGateway, networks: [.arc], requireAddress: true) {
+        await runAction(.depositingGateway, networks: [.arc], requireAddress: true, authReason: "Authenticate to deposit \(amount.formattedUSD) USDC into Circle Gateway.") {
             let receipt = try await ArcClient.gatewayDeposit(source: .arc, amount: amount, key: { try ArcWalletKeychain.key() }, exchange: activeExchange)
             lastNotice = "Deposited \(amount.formattedUSD) USDC into Circle Gateway (~0.5s Arc finality) · tx \(Self.shortHash(receipt.depositTxHash))"
             await refresh()
@@ -204,9 +206,7 @@ final class ArcMode: EVMWalletMode {
     }
 
     func bridgeArcToBaseViaGateway(recipient: String, amount: ArcUSDC, maxFee: ArcUSDC = ArcUSDC(microUnits: 250_000)) async {
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to bridge \(amount.formattedUSD) USDC from Arc to Base via Circle Gateway.") }
-        catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
-        await runAction(.bridgingGateway, networks: [.arc, .base], requireAddress: true, requireCleanJournal: true) {
+        await runAction(.bridgingGateway, networks: [.arc, .base], requireAddress: true, requireCleanJournal: true, authReason: "Authenticate to bridge \(amount.formattedUSD) USDC from Arc to Base via Circle Gateway.") {
             let r = try await ArcClient.gatewayTransfer(source: .arc, destination: .base, recipient: recipient, amount: amount, maxFee: maxFee, enableForwarder: true, executeMint: false, key: { try ArcWalletKeychain.key() }, exchange: activeExchange)
             if let tid = r.transferId, !tid.isEmpty {
                 let rec = ArcBridgeJournal.GatewayTransferRecord(transferId: tid, recipient: recipient, amountMicroUnits: amount.microUnits, feeUSDC: r.totalFeeUSDC, status: r.mintTxHash != nil ? "completed" : "forwarding", mintTxHash: r.mintTxHash)
@@ -234,9 +234,7 @@ final class ArcMode: EVMWalletMode {
     }
 
     func bridgeArcToBaseViaCCTP(recipient: String, amount: ArcUSDC) async {
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to bridge \(amount.formattedUSD) USDC from Arc to Base via CCTP V2.") }
-        catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
-        await runAction(.bridgingCCTP, networks: [.arc, .base], requireAddress: true, requireCleanJournal: true) {
+        await runAction(.bridgingCCTP, networks: [.arc, .base], requireAddress: true, requireCleanJournal: true, authReason: "Authenticate to bridge \(amount.formattedUSD) USDC from Arc to Base via CCTP V2.") {
             let maxFee = ArcClient.recommendedCCTPMaxFee(amount: amount, fastFeeBps: status?.cctpArcToBaseFastFeeBps, fastTransfer: true)
             let burn = try await ArcClient.cctpBurn(source: .arc, destination: .base, recipient: recipient, amount: amount, maxFee: maxFee, fastFeeBps: status?.cctpArcToBaseFastFeeBps, fastTransfer: true, key: { try ArcWalletKeychain.key() }, exchange: activeExchange)
             recordPendingCCTPBurn(PendingCCTPBurn(burnTxHash: burn.burnTxHash, sourceDomain: burn.sourceDomain, destinationDomain: burn.destinationDomain, recipient: burn.recipient, amount: amount))
@@ -280,9 +278,7 @@ final class ArcMode: EVMWalletMode {
               let att = attestationsByBurnHash[key], att.isReady, let message = att.message, let sig = att.attestation else { return }
         if claimedCCTPBurnHashes.contains(key) { removePendingCCTPBurn(txHash: record.burnTxHash); stop = RemoteStop(code: .failed, detail: "This CCTP burn has already been minted."); return }
         let dest = PaymentNetwork.network(circleDomain: record.destinationDomain) ?? .base
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to sign CCTP V2 mint on \(dest.name).") }
-        catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
-        await runAction(.mintingCCTP, networks: [dest.id], clearNotice: false) {
+        await runAction(.mintingCCTP, networks: [dest.id], clearNotice: false, authReason: "Authenticate to sign CCTP V2 mint on \(dest.name).") {
             let receipt = try await ArcClient.cctpMint(destination: dest, message: message, attestation: sig, key: { try gasWallet.loadKey() }, exchange: activeExchange)
             claimedCCTPBurnHashes.insert(key); persistClaimedBurns(); removePendingCCTPBurn(txHash: record.burnTxHash)
             let amt = record.amount.microUnits > 0 ? "\(record.amount.formattedUSD) " : ""

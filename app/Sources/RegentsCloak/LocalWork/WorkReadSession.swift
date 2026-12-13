@@ -24,6 +24,14 @@ enum WorkReadConnection: Equatable, Sendable {
         switch self { case .tor, .direct: true; case .hidden, .blocked, .needsTor: false }
     }
 
+    @MainActor var statusPill: StatusPill {
+        switch self {
+        case .tor: StatusPill("Tor", .working)
+        case .direct: StatusPill("Direct HTTPS", .working)
+        default: StatusPill("Reads paused", .attention)
+        }
+    }
+
     var blockMessage: String? {
         guard case .blocked(let offline, let disallowed, let service) = self else { return nil }
         let parts = [

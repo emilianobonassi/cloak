@@ -56,13 +56,10 @@ struct AntseedView: View {
             }
             if allowed {
                 Section {
-                    let views = Picker("View", selection: $navigation.tab) {
+                    AdaptiveSegmentedPicker(title: "View", selection: $navigation.tab, fixedSegmented: false) {
                         ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
-                    }.accessibilityIdentifier("antseed.tabs")
-                    ViewThatFits(in: .horizontal) {
-                        views.pickerStyle(.segmented).labelsHidden()
-                        views.pickerStyle(.menu)
                     }
+                    .accessibilityIdentifier("antseed.tabs")
                     if tab != .colony && tab != .market && ready {
                         AntseedWalletRows(mode: mode)
                     }
@@ -282,15 +279,13 @@ private struct AntseedHeader: View {
     var body: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                let title = Label("Antseed", systemImage: "leaf.fill")
-                    .font(.title2.weight(.semibold)).tint(.green)
-                let links = HStack(spacing: 6) {
-                    ExternalPillLink(title: "antseed.com", url: Antseed.site, tip: "Open antseed.com") { EmptyView() }
-                    ExternalPillLink(title: "GitHub", url: Antseed.sourcePage, tip: "Open Antseed on GitHub") { EmptyView() }
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { title; Spacer(); links }
-                    VStack(alignment: .leading, spacing: 8) { title; links }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8) {
+                    Label("Antseed", systemImage: "leaf.fill").font(.title2.weight(.semibold)).tint(.green)
+                } trailing: {
+                    HStack(spacing: 6) {
+                        ExternalPillLink(title: "antseed.com", url: Antseed.site, tip: "Open antseed.com") { EmptyView() }
+                        ExternalPillLink(title: "GitHub", url: Antseed.sourcePage, tip: "Open Antseed on GitHub") { EmptyView() }
+                    }
                 }
                 Text("Share a model with a Colony pool or use the peer marketplace.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.padding(.vertical, 2)

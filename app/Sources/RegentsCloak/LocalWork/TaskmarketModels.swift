@@ -395,9 +395,7 @@ enum TaskmarketHelpers {
     static func formatExpiry(_ secs: Int64) -> String { guard secs > 0 else { return "Expired" }; let h = secs / 3600, m = (secs % 3600) / 60; return h >= 24 ? "\(formatCount(UInt64(h / 24)))d \(h % 24)h left" : (h > 0 ? "\(h)h \(m)m left" : "\(max(1, m))m left") }
     static func formatIsoShort(_ iso: String?) -> String {
         guard let raw = iso?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "Never" }
-        let frac = ISO8601DateFormatter(); frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter(); plain.formatOptions = [.withInternetDateTime]
-        guard let date = frac.date(from: raw) ?? plain.date(from: raw) else { return raw }
+        guard let date = CloakISO8601.parse(raw) else { return raw }
         return date.formatted(.dateTime.month(.abbreviated).day().year().hour().minute().locale(Locale(identifier: "en_US")))
     }
     static func formatReviewWindow(_ secs: UInt64) -> String {

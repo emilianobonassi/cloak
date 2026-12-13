@@ -69,6 +69,7 @@ struct ExactAcc {
     by_tree: BTreeMap<u32, i64>,
 }
 
+#[derive(Default)]
 struct TokenAcc {
     symbol: String,
     decimals: u8,
@@ -91,16 +92,7 @@ impl TokenAcc {
             symbol: symbol.to_owned(),
             decimals,
             pool_balance_decimal,
-            deposits_24h: 0,
-            deposits_30d: 0,
-            exits_24h: 0,
-            exits_30d: 0,
-            total_deposits: 0,
-            total_exits: 0,
-            tree_deposits: BTreeMap::new(),
-            tree_max_leaf: BTreeMap::new(),
-            ranges: BTreeMap::new(),
-            exact: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -264,6 +256,25 @@ fn finish_pool_stats(
     }
 }
 
+fn block_chunks(start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut chunks = Vec::new();
+    let mut cursor = start;
+    while cursor <= end {
+        let to = end.min(cursor.saturating_add(LOG_CHUNK_BLOCKS - 1));
+        chunks.push((cursor, to));
+        if to == end {
+            break;
+        }
+        cursor = to.saturating_add(1);
+    }
+    chunks
+}
+
+fn log_age_windows(head_block: u64, log_block: Option<u64>, day_blocks: u64) -> (bool, bool) {
+    let age = head_block.saturating_sub(log_block.unwrap_or(head_block));
+    (age <= day_blocks, age <= day_blocks.saturating_mul(30))
+}
+
 async fn read_erc20_u128(
     provider: &DynProvider,
     token: Address,
@@ -310,14 +321,10 @@ pub async fn scan_onchain_pool_stats(
     ];
     let mut scan_succeeded = false;
     let mut set = tokio::task::JoinSet::new();
-    let mut cursor = start_block;
-    while cursor <= head_block {
-        let to_block = head_block.min(cursor.saturating_add(LOG_CHUNK_BLOCKS.saturating_sub(1)));
-        let filter = Filter::new().address(pool).event_signature(event_sigs.clone()).from_block(cursor).to_block(to_block);
+    for (from_block, to_block) in block_chunks(start_block, head_block) {
+        let filter = Filter::new().address(pool).event_signature(event_sigs.clone()).from_block(from_block).to_block(to_block);
         let p = provider.clone();
-        set.spawn(async move { (cursor, p.get_logs(&filter).await) });
-        if to_block == head_block { break; }
-        cursor = to_block.saturating_add(1);
+        set.spawn(async move { (from_block, p.get_logs(&filter).await) });
     }
     let mut chunks = Vec::new();
     while let Some(Ok((from, res))) = set.join_next().await {
@@ -326,10 +333,7 @@ pub async fn scan_onchain_pool_stats(
     chunks.sort_by_key(|(from, _)| *from);
     for (_, logs) in chunks {
         for log in logs {
-            let blk = log.block_number.unwrap_or(head_block);
-            let age_blks = head_block.saturating_sub(blk);
-            let is_24h = age_blks <= day_blocks;
-            let is_30d = age_blks <= day_blocks.saturating_mul(30);
+            let (is_24h, is_30d) = log_age_windows(head_block, log.block_number, day_blocks);
             let mut record_flow = |addr: Address, gross: u128, tree: Option<u32>, leaf_end: Option<u64>, is_dep: bool| {
                 tally_erc20(&mut buckets, addr, usdc, weth, gross, is_dep);
                 if addr == weth {
@@ -424,19 +428,16 @@ pub async fn scan_privacy_pools_v2_stats(
     let _ = local_notes;
 
     let mut set = tokio::task::JoinSet::new();
+    let chunks = block_chunks(start_block, head_block);
     for (sym, (_, addrs)) in &token_accs {
         if addrs.is_empty() { continue; }
-        let mut cursor = start_block;
-        while cursor <= head_block {
-            let to_block = head_block.min(cursor.saturating_add(LOG_CHUNK_BLOCKS.saturating_sub(1)));
+        for &(from_block, to_block) in &chunks {
             for is_deposit in [true, false] {
-                let mut filter = Filter::new().address(addrs.clone()).event_signature(ERC20_TRANSFER_TOPIC).from_block(cursor).to_block(to_block);
+                let mut filter = Filter::new().address(addrs.clone()).event_signature(ERC20_TRANSFER_TOPIC).from_block(from_block).to_block(to_block);
                 filter = if is_deposit { filter.topic2(vault_topic) } else { filter.topic1(vault_topic) };
                 let (p, sym_owned) = (provider.clone(), sym.clone());
                 set.spawn(async move { (sym_owned, is_deposit, p.get_logs(&filter).await) });
             }
-            if to_block == head_block { break; }
-            cursor = to_block.saturating_add(1);
         }
     }
     while let Some(Ok((sym, is_deposit, Ok(logs)))) = set.join_next().await {
@@ -542,6 +543,17 @@ pub fn build_notes_snapshot(
 ) -> NotesSnapshot {
     let as_of_unix = clamp_unix_timestamp(as_of_unix);
     let mut notes = Vec::new();
+    let mut push_note = |id: String, token_symbol: String, amount_decimal: String, lock_reason: NoteLockReason, received_at_unix: i64, commitment_prefix: String| {
+        notes.push(NoteRecord {
+            id,
+            token_symbol,
+            amount_decimal,
+            chain_id,
+            lock_reason,
+            received_at_unix,
+            commitment_prefix,
+        });
+    };
     let mut in_flight_units_by_symbol: BTreeMap<String, u128> = BTreeMap::new();
 
     // 1. Encrypted in-flight broadcasts first so locked inputs cannot be mistaken as spendable.
@@ -564,17 +576,14 @@ pub fn build_notes_snapshot(
             .first()
             .map(|nf| nf.chars().take(14).collect::<String>())
             .unwrap_or_else(|| format!("0x{}", &recovery_key[..recovery_key.len().min(12)]));
-        notes.push(NoteRecord {
-            id: format!("inflight-{recovery_key}"),
+        push_note(
+            format!("inflight-{recovery_key}"),
             token_symbol,
             amount_decimal,
-            chain_id,
-            lock_reason: NoteLockReason::InFlightBroadcast {
-                tx_ref: recovery_key.clone(),
-            },
-            received_at_unix: clamp_unix_timestamp(row.created_at_unix as i64),
-            commitment_prefix: prefix,
-        });
+            NoteLockReason::InFlightBroadcast { tx_ref: recovery_key.clone() },
+            clamp_unix_timestamp(row.created_at_unix as i64),
+            prefix,
+        );
     }
 
     let token_sym_dec = |addr: Address| {
@@ -602,15 +611,14 @@ pub fn build_notes_snapshot(
                 None | Some(PoiStatus::Valid) => NoteLockReason::Spendable,
                 Some(_) => poi_standby(),
             };
-            notes.push(NoteRecord {
-                id: format!("utxo-t{}-l{}", entry.tree_number, entry.leaf_index),
-                token_symbol: symbol,
-                amount_decimal: format_units_decimal(entry.amount, decimals),
-                chain_id,
+            push_note(
+                format!("utxo-t{}-l{}", entry.tree_number, entry.leaf_index),
+                symbol,
+                format_units_decimal(entry.amount, decimals),
                 lock_reason,
-                received_at_unix: as_of_unix,
-                commitment_prefix: entry.blinded_commitment.chars().take(14).collect(),
-            });
+                as_of_unix,
+                entry.blinded_commitment.chars().take(14).collect(),
+            );
         }
     } else if let Some(snap) = fallback_snapshot {
         for row in &snap.private {
@@ -623,21 +631,16 @@ pub fn build_notes_snapshot(
                 ("poi", "poi-standby", &row.pending, poi_standby()),
             ] {
                 let raw_units = raw.parse::<u128>().unwrap_or(0);
-                let units = if kind == "avail" {
-                    raw_units.saturating_sub(locked_raw)
-                } else {
-                    raw_units
-                };
+                let units = if kind == "avail" { raw_units.saturating_sub(locked_raw) } else { raw_units };
                 if units > 0 {
-                    notes.push(NoteRecord {
-                        id: format!("{id_prefix}-{}-{as_of_block}", row.symbol.to_lowercase()),
-                        token_symbol: row.symbol.clone(),
-                        amount_decimal: format_units_decimal(units, row.decimals),
-                        chain_id,
+                    push_note(
+                        format!("{id_prefix}-{}-{as_of_block}", row.symbol.to_lowercase()),
+                        row.symbol.clone(),
+                        format_units_decimal(units, row.decimals),
                         lock_reason,
-                        received_at_unix: as_of_unix,
-                        commitment_prefix: short_commitment_tag(chain_id, &row.token, kind, as_of_block),
-                    });
+                        as_of_unix,
+                        short_commitment_tag(chain_id, &row.token, kind, as_of_block),
+                    );
                 }
             }
         }
@@ -649,15 +652,14 @@ pub fn build_notes_snapshot(
         if spent_note.value() == 0 { continue; }
         let (symbol, decimals) = token_sym_dec(token_addr);
         let full_commitment = format!("0x{:064x}", spent_note.blinded_commitment);
-        notes.push(NoteRecord {
-            id: format!("spent-t{}-l{}", spent_note.tree_number, spent_note.leaf_index),
-            token_symbol: symbol,
-            amount_decimal: format_units_decimal(spent_note.value(), decimals),
-            chain_id,
-            lock_reason: NoteLockReason::Spent,
-            received_at_unix: as_of_unix,
-            commitment_prefix: full_commitment.chars().take(14).collect(),
-        });
+        push_note(
+            format!("spent-t{}-l{}", spent_note.tree_number, spent_note.leaf_index),
+            symbol,
+            format_units_decimal(spent_note.value(), decimals),
+            NoteLockReason::Spent,
+            as_of_unix,
+            full_commitment.chars().take(14).collect(),
+        );
     }
 
     NotesSnapshot {

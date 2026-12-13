@@ -98,8 +98,7 @@ struct VoiceNotesView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                         }
                         .frame(minHeight: 56, maxHeight: 140).padding(8)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                        .cloakTextWell()
                     }
                 }
                 if isImportingAudio {
@@ -140,8 +139,7 @@ struct VoiceNotesView: View {
                     }
                 }
                 .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                .cloakTextWell()
             }
             if filteredNotes.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -198,8 +196,7 @@ struct VoiceNotesView: View {
                 if isExpanded {
                     Text(note.transcript).font(.caption).foregroundStyle(.primary).textSelection(.enabled)
                         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                        .cloakTextWell()
                 }
             }
         }.padding(.vertical, 4)

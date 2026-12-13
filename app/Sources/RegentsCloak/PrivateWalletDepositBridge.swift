@@ -46,27 +46,33 @@ struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
         }
         return out
     }
+    private static func discoverLocalSources(priority: TaskPriority) async -> [(CloakFundedSourceWallet.SourceKind, String, String, String)] {
+        let dataDir = Launch.layout.support.path
+        let tmAddr: String? = await Task.detached(priority: priority) {
+            struct R: Encodable { let dataDir: String }
+            let s: TMSnapshot? = try? CloakFFI.invoke("taskmarket.snapshot", params: R(dataDir: dataDir))
+            return s?.walletStatus?.walletAddress ?? s?.config.wallet.walletAddress
+        }.value
+        var found: [(CloakFundedSourceWallet.SourceKind, String, String, String)] = []
+        if let tmAddr, !tmAddr.isEmpty { found.append((.taskmarket, "Work", "Taskmarket · Base", tmAddr)) }
+        if let v = try? await VeniceWalletKeychain.address(), !v.isEmpty { found.append((.venice, "Cloud", "Venice · Base", v)) }
+        if let s = try? await SurplusWalletKeychain.address(), !s.isEmpty { found.append((.surplus, "Cloud", "Surplus · Base", s)) }
+        if let og = try? await OpenGradientWalletKeychain.address(), !og.isEmpty { found.append((.openGradient, "Cloud", "OpenGradient · Base", og)) }
+        return found
+    }
+
     func ensureLocalPersonaAddressesLoaded() async {
         guard localPersonas.isEmpty else { return }
-        let dataDir = Launch.layout.support.path
-        let tmAddr: String? = await Task.detached(priority: .utility) { struct R: Encodable { let dataDir: String }; let s: TMSnapshot? = try? CloakFFI.invoke("taskmarket.snapshot", params: R(dataDir: dataDir)); return s?.walletStatus?.walletAddress ?? s?.config.wallet.walletAddress }.value
-        var found: [KnownPersonaAddress] = []
-        if let tmAddr, !tmAddr.isEmpty { found.append(.init(label: "Taskmarket · Base", address: tmAddr)) }
-        if let v = try? await VeniceWalletKeychain.address(), !v.isEmpty { found.append(.init(label: "Venice · Base", address: v)) }
-        if let s = try? await SurplusWalletKeychain.address(), !s.isEmpty { found.append(.init(label: "Surplus · Base", address: s)) }
-        if let og = try? await OpenGradientWalletKeychain.address(), !og.isEmpty { found.append(.init(label: "OpenGradient · Base", address: og)) }
-        localPersonas = found
+        localPersonas = await Self.discoverLocalSources(priority: .utility).map {
+            KnownPersonaAddress(label: $0.2, address: $0.3)
+        }
     }
+
     func refresh(settings: AppSettings = .standard, supervisor: Supervisor = Launch.supervisor) async {
         guard !isScanning else { return }; isScanning = true; defer { isScanning = false }
         let torSocket = supervisor.torSocket, profileRaw = settings.securityProfile.rawValue, dataDir = Launch.layout.support.path
         let canQueryOverTor = settings.securityProfile != .localOnly && settings.tokenTor && supervisor.phase == .running && torSocket != nil
-        let tmAddr: String? = await Task.detached(priority: .userInitiated) { struct R: Encodable { let dataDir: String }; let s: TMSnapshot? = try? CloakFFI.invoke("taskmarket.snapshot", params: R(dataDir: dataDir)); return s?.walletStatus?.walletAddress ?? s?.config.wallet.walletAddress }.value
-        var candidates: [(CloakFundedSourceWallet.SourceKind, String, String, String)] = []
-        if let tmAddr, !tmAddr.isEmpty { candidates.append((.taskmarket, "Work", "Taskmarket · Base", tmAddr)) }
-        if let v = try? await VeniceWalletKeychain.address(), !v.isEmpty { candidates.append((.venice, "Cloud", "Venice · Base", v)) }
-        if let s = try? await SurplusWalletKeychain.address(), !s.isEmpty { candidates.append((.surplus, "Cloud", "Surplus · Base", s)) }
-        if let og = try? await OpenGradientWalletKeychain.address(), !og.isEmpty { candidates.append((.openGradient, "Cloud", "OpenGradient · Base", og)) }
+        let candidates = await Self.discoverLocalSources(priority: .userInitiated)
         let prevByID = Dictionary(uniqueKeysWithValues: allSources.map { ($0.id, $0) })
         var results: [CloakFundedSourceWallet] = []
         var anyRpcSucceeded = false
@@ -173,9 +179,9 @@ struct SendToPrivateWalletSheet: View {
                         LabeledContent("Available") { Text(src.balanceSummary).font(.callout.weight(.semibold)).monospacedDigit().multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
                         if rail == .privacyPoolsV2 {
                             LabeledContent("Asset") {
-                                ViewThatFits(in: .horizontal) {
-                                    Picker("Asset", selection: $asset) { Text("Base USDC").tag("USDC"); Text("Base ETH").tag("ETH") }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                                    Picker("Asset", selection: $asset) { Text("Base USDC").tag("USDC"); Text("Base ETH").tag("ETH") }.pickerStyle(.menu).labelsHidden().fixedSize()
+                                AdaptiveSegmentedPicker(title: "Asset", selection: $asset) {
+                                    Text("Base USDC").tag("USDC")
+                                    Text("Base ETH").tag("ETH")
                                 }
                             }
                         }
@@ -313,28 +319,18 @@ struct SendToPrivateWalletSheet: View {
                                 Text(blocked).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                             } else { Text("Awaiting payout").font(.caption2).foregroundStyle(.tertiary).fixedSize() }
                         }
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text("Vault #\(v.addressIndex.formatted())").font(.caption.weight(.semibold)).monospacedDigit().fixedSize()
-                                        ShieldedWalletAddress(address: v.ephemeralAddress, sensitive: false).fixedSize()
-                                    }
-                                    Text(balancesText).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("Vault #\(v.addressIndex.formatted())").font(.caption.weight(.semibold)).monospacedDigit().fixedSize()
+                                    ShieldedWalletAddress(address: v.ephemeralAddress, sensitive: false)
                                 }
-                                Spacer(minLength: 8); vaultAction
+                                Text(balancesText).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
-                            VStack(alignment: .leading, spacing: 6) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text("Vault #\(v.addressIndex.formatted())").font(.caption.weight(.semibold)).monospacedDigit().fixedSize()
-                                        ShieldedWalletAddress(address: v.ephemeralAddress, sensitive: false)
-                                    }
-                                    Text(balancesText).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                }
-                                HStack { Spacer(minLength: 0); vaultAction }
-                            }
-                        }.padding(8).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        } trailing: {
+                            vaultAction
+                        }
+                        .padding(8).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                 }
                 PagedListFooter(total: darkbloomVaults.count, visible: $vaultsLimit, step: 10, suffix: "left", style: .link)

@@ -138,16 +138,7 @@ private struct LocalOnboardingCard: View {
                     }
                 }
             }
-            if download.total > 0 && (download.isUnderWay || (download.hasPartials || download.done > 0) && download.state != .installed) {
-                ProgressView(value: Double(download.done), total: Double(max(download.total, 1)))
-                    .accessibilityLabel("Downloading \(download.model.label)").accessibilityValue(DownloadSection.progress(download)).transition(.opacity)
-            }
-            if download.state != .installed { ModelSources(download: download) }
-            if let note = DownloadSection.note(download) {
-                Label(note, systemImage: "exclamationmark.circle.fill").symbolRenderingMode(.multicolor).font(.callout).foregroundStyle(.secondary)
-            } else if !download.isUnderWay, download.state != .installed, let block = download.blocked {
-                Text(DownloadSection.text(block)).font(.callout).foregroundStyle(.secondary)
-            }
+            ModelDownloadStatusFooter(download: download, showPartialProgress: true)
             HStack(spacing: 10) {
                 if download.isUnderWay {
                     Button("Pause") { download.pause() }; Button("Cancel") { confirmingCancel = true }; Spacer(minLength: 0)
@@ -245,16 +236,7 @@ private struct BetterModelCard: View {
                 else { Button(download.resumeTitle) { download.start() }.disabled(download.blocked != nil) }
                 CloseXButton { chat.settings.betterModelOfferClosed = true }
             }
-            if download.isUnderWay {
-                ProgressView(value: Double(download.done), total: Double(max(download.total, 1)))
-                    .accessibilityLabel("Downloading \(download.model.label)").accessibilityValue(DownloadSection.progress(download)).transition(.opacity)
-            }
-            if !installed { ModelSources(download: download) }
-            if let note = DownloadSection.note(download) {
-                Label(note, systemImage: "exclamationmark.circle.fill").symbolRenderingMode(.multicolor).font(.callout).foregroundStyle(.secondary)
-            } else if !installed, !download.isUnderWay, let block = download.blocked {
-                Text(DownloadSection.text(block)).font(.callout).foregroundStyle(.secondary)
-            }
+            ModelDownloadStatusFooter(download: download, showPartialProgress: false)
         }
         .animation(reduceMotion ? nil : Motion.settle, value: download.isUnderWay).animation(reduceMotion ? nil : Motion.settle, value: installed)
     }
@@ -286,6 +268,25 @@ private struct ReleaseNotesCard: View {
         Card {
             HStack(spacing: 6) { Text("Version \(notes.version)").font(.headline); StatusPill("Updated", .ready); Spacer(minLength: 8); CloseXButton(action: close) }
             ReleaseNotesLines(notes: notes).font(.callout)
+        }
+    }
+}
+
+private struct ModelDownloadStatusFooter: View {
+    let download: ModelDownload
+    let showPartialProgress: Bool
+
+    var body: some View {
+        let installed = download.state == .installed
+        if showPartialProgress ? (download.total > 0 && (download.isUnderWay || (download.hasPartials || download.done > 0) && !installed)) : download.isUnderWay {
+            ProgressView(value: Double(download.done), total: Double(max(download.total, 1)))
+                .accessibilityLabel("Downloading \(download.model.label)").accessibilityValue(DownloadSection.progress(download)).transition(.opacity)
+        }
+        if !installed { ModelSources(download: download) }
+        if let note = DownloadSection.note(download) {
+            Label(note, systemImage: "exclamationmark.circle.fill").symbolRenderingMode(.multicolor).font(.callout).foregroundStyle(.secondary)
+        } else if !installed, !download.isUnderWay, let block = download.blocked {
+            Text(DownloadSection.text(block)).font(.callout).foregroundStyle(.secondary)
         }
     }
 }

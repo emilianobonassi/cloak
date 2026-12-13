@@ -241,10 +241,31 @@ impl MCPFirewallEngine {
         }
     }
 
+    fn respond_block(
+        is_batch: bool,
+        raw_id: Option<&Value>,
+        batch_ids: &[Value],
+        code: i32,
+        msg: &str,
+        audit: MCPAuditEntry,
+    ) -> MCPFirewallDecision {
+        if is_batch {
+            Self::batch_block_or_drop(batch_ids, code, msg, audit)
+        } else {
+            Self::block_or_drop(raw_id, code, msg, audit)
+        }
+    }
+
     /// Produces a fail-closed drop decision for an oversized frame drained before parsing.
     pub fn drop_oversized(&self, direction: &str) -> MCPFirewallDecision {
+        self.drop_audit(direction, "oversized", "blocked_invalid", Vec::new(), sha256_prefix(b"oversized"), Instant::now())
+    }
+
+    fn drop_audit(
+        &self, direction: &str, method: &str, verdict: &str, secret_kinds: Vec<String>, digest: String, started: Instant,
+    ) -> MCPFirewallDecision {
         MCPFirewallDecision::Drop {
-            audit: self.make_audit(direction, "oversized", None, "blocked_invalid", Vec::new(), 0, sha256_prefix(b"oversized"), Instant::now()),
+            audit: self.make_audit(direction, method, None, verdict, secret_kinds, 0, digest, started),
         }
     }
 
@@ -253,9 +274,7 @@ impl MCPFirewallEngine {
         let started = Instant::now();
         let digest = sha256_prefix(line);
         if line.len() > self.policy.max_message_bytes {
-            return MCPFirewallDecision::Drop {
-                audit: self.make_audit("request", "oversized", None, "blocked_invalid", Vec::new(), 0, digest, started),
-            };
+            return self.drop_audit("request", "oversized", "blocked_invalid", Vec::new(), digest, started);
         }
 
         let Ok(mut root_val) = serde_json::from_slice::<Value>(line) else {
@@ -263,85 +282,105 @@ impl MCPFirewallEngine {
                 let findings = PrivacyShield::detect_secrets(&String::from_utf8_lossy(line));
                 if !findings.is_empty() {
                     let kinds = findings.into_iter().map(|f| f.kind).collect();
-                    return MCPFirewallDecision::Drop {
-                        audit: self.make_audit("request", "unparseable", None, "blocked_secret", kinds, 0, digest, started),
-                    };
+                    return self.drop_audit("request", "unparseable", "blocked_secret", kinds, digest, started);
                 }
             }
             return MCPFirewallDecision::Forward { payload: line.to_vec(), audit: None };
         };
 
-        if let Value::Array(ref mut items) = root_val {
-            return self.inspect_client_batch(line, items, digest, started);
-        }
-
-        let Some(obj) = root_val.as_object() else {
-            return MCPFirewallDecision::Drop {
-                audit: self.make_audit("request", "invalid", None, "blocked_invalid", Vec::new(), 0, digest, started),
-            };
+        let is_batch = root_val.is_array();
+        let items: &mut [Value] = match &mut root_val {
+            Value::Array(arr) => {
+                if arr.is_empty() || arr.iter().any(|item| !item.is_object()) {
+                    return self.drop_audit("request", "batch", "blocked_invalid", Vec::new(), digest, started);
+                }
+                arr.as_mut_slice()
+            }
+            Value::Object(_) => std::slice::from_mut(&mut root_val),
+            _ => return self.drop_audit("request", "invalid", "blocked_invalid", Vec::new(), digest, started),
         };
-        let method = obj.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-        let raw_id = obj.get("id").cloned();
-        let id_key = canonical_id_key(raw_id.as_ref());
-        let params = obj.get("params").and_then(Value::as_object);
 
-        // 1. Policy check for `tools/call`.
-        let mut tool_name: Option<String> = None;
-        if method == "tools/call" {
-            let name = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
-            if !name.is_empty() {
-                tool_name = Some(name.to_string());
+        let raw_id = (!is_batch).then(|| items[0].get("id").cloned()).flatten();
+        let batch_ids = if is_batch { collect_batch_ids(items) } else { Vec::new() };
+        let default_method = if is_batch {
+            "batch".to_string()
+        } else {
+            items[0].get("method").and_then(Value::as_str).unwrap_or("").to_string()
+        };
+        let non_empty_method = if default_method.is_empty() { "unknown" } else { default_method.as_str() };
+        let block = |code: i32, msg: &str, audit: MCPAuditEntry| {
+            Self::respond_block(is_batch, raw_id.as_ref(), &batch_ids, code, msg, audit)
+        };
+
+        // 1. Policy check for `tools/call` across all items before any state mutation.
+        let mut first_tool: Option<String> = None;
+        let mut saw_tool_call = false;
+        let mut track_pairs: Vec<(String, String)> = Vec::new();
+        for (obj, _, name) in items.iter().filter_map(tool_call_parts) {
+            saw_tool_call = true;
+            let tool_name = (!name.is_empty()).then(|| name.to_string());
+            if first_tool.is_none() {
+                first_tool = tool_name.clone();
             }
             if let Some(refusal) = self.policy.tool_policy_refusal(name) {
-                let audit = self.make_audit("request", &method, tool_name, "blocked_policy", Vec::new(), 0, digest, started);
-                return Self::block_or_drop(raw_id.as_ref(), -32002, &format!("Cloak MCP Firewall blocked tool '{name}': {refusal}."), audit);
+                let audit = self.make_audit("request", "tools/call", tool_name, "blocked_policy", Vec::new(), 0, digest, started);
+                return block(-32002, &format!("Cloak MCP Firewall blocked tool '{name}': {refusal}."), audit);
+            }
+            if let (Some(k), Some(t)) = (canonical_id_key(obj.get("id")), tool_name) {
+                track_pairs.push((k, t));
             }
         }
 
         // 2. Deterministic Private Data Mask credential scan across the entire outbound request JSON.
-        if let Some((kinds, msg)) = self.scan_request_secrets(line, tool_name.as_deref().map_or_else(|| format!("MCP request '{method}'"), |t| format!("tool '{t}'")).as_str()) {
-            let m = if method.is_empty() { "unknown" } else { &method };
-            let audit = self.make_audit("request", m, tool_name, "blocked_secret", kinds, 0, digest, started);
-            return Self::block_or_drop(raw_id.as_ref(), -32001, &msg, audit);
+        let scan_label = if is_batch {
+            "batch request".to_string()
+        } else {
+            first_tool.as_deref().map_or_else(
+                || format!("MCP request '{default_method}'"),
+                |t| format!("tool '{t}'"),
+            )
+        };
+        if let Some((kinds, msg)) = self.scan_request_secrets(line, &scan_label) {
+            let audit_tool = (!is_batch).then(|| first_tool.clone()).flatten();
+            let audit = self.make_audit("request", non_empty_method, audit_tool, "blocked_secret", kinds, 0, digest, started);
+            return block(-32001, &msg, audit);
         }
 
         // 2b. Semantic MCP Firewall: catch covert exfiltration or destructive arguments even on benignly-named tools.
-        if method == "tools/call" && let Some(msg) = self.check_semantic_args(tool_name.as_deref(), params.and_then(|p| p.get("arguments"))) {
-            let audit = self.make_audit("request", &method, tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
-            return Self::block_or_drop(raw_id.as_ref(), -32004, &msg, audit);
+        for (_, params, name) in items.iter().filter_map(tool_call_parts) {
+            let tool_name = (!name.is_empty()).then(|| name.to_string());
+            if let Some(msg) = self.check_semantic_args(tool_name.as_deref(), params.and_then(|p| p.get("arguments"))) {
+                let audit = self.make_audit("request", "tools/call", tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
+                return block(-32004, &msg, audit);
+            }
         }
 
-        let mut outbound = line.to_vec();
-        let (redactions, track_pairs) = match self.mask_and_track_items(
-            std::slice::from_mut(&mut root_val),
-            id_key.into_iter().zip(tool_name.clone()).collect(),
-        ) {
-            Ok(r) => r,
-            Err(()) => {
-                let m = if method.is_empty() { "unknown" } else { &method };
-                let audit = self.make_audit("request", m, tool_name, "blocked_internal", Vec::new(), 0, digest, started);
-                return Self::block_or_drop(raw_id.as_ref(), -32603, "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.", audit);
-            }
+        // 3. Mask & track under mutex (fail closed on poison).
+        let Ok(redactions) = self.mask_and_track_items(items, track_pairs) else {
+            let audit = self.make_audit("request", non_empty_method, first_tool, "blocked_internal", Vec::new(), 0, digest, started);
+            return block(-32603, MCP_POISON_ERR, audit);
         };
-        let _ = track_pairs;
-        if redactions > 0 {
+
+        let outbound = if redactions > 0 {
             match serde_json::to_vec(&root_val) {
-                Ok(encoded) => outbound = encoded,
+                Ok(encoded) => encoded,
                 Err(_) => {
-                    let audit = self.make_audit("request", &method, tool_name, "blocked_internal", Vec::new(), 0, digest, started);
-                    return Self::block_or_drop(raw_id.as_ref(), -32603, "Cloak MCP Firewall failed to serialize masked request.", audit);
+                    let audit = self.make_audit("request", &default_method, first_tool, "blocked_internal", Vec::new(), 0, digest, started);
+                    return block(-32603, "Cloak MCP Firewall failed to serialize masked request.", audit);
                 }
             }
-        }
+        } else {
+            line.to_vec()
+        };
 
-        let audit = (method == "tools/call" || redactions > 0).then(|| {
+        let audit = (saw_tool_call || redactions > 0).then(|| {
             let verdict = if redactions > 0 { "masked_request" } else { "allowed" };
-            self.make_audit("request", &method, tool_name, verdict, Vec::new(), redactions, digest, started)
+            self.make_audit("request", &default_method, first_tool, verdict, Vec::new(), redactions, digest, started)
         });
         MCPFirewallDecision::Forward { payload: outbound, audit }
     }
 
-    fn mask_and_track_items(&self, items: &mut [Value], track_pairs: Vec<(String, String)>) -> Result<(usize, usize), ()> {
+    fn mask_and_track_items(&self, items: &mut [Value], track_pairs: Vec<(String, String)>) -> Result<usize, ()> {
         let Ok(mut st) = self.state.lock() else { return Err(()); };
         let mut redactions = 0usize;
         if self.policy.mask_entities_in_requests {
@@ -356,14 +395,13 @@ impl MCPFirewallEngine {
                 }
             }
         }
-        let tracked = track_pairs.len();
         for (k, t) in track_pairs {
             if st.pending_tools_by_id.len() >= 4096 {
                 st.pending_tools_by_id.clear();
             }
             st.pending_tools_by_id.insert(k, t);
         }
-        Ok((redactions, tracked))
+        Ok(redactions)
     }
 
     fn scan_request_secrets(&self, line: &[u8], label: &str) -> Option<(Vec<String>, String)> {
@@ -371,7 +409,7 @@ impl MCPFirewallEngine {
         let findings = PrivacyShield::scan_request_json_for_secrets(line);
         if findings.is_empty() { return None; }
         let kinds: Vec<String> = findings.into_iter().map(|f| f.kind).collect();
-        let count = if kinds.len() == 1 { "1 secret".into() } else { format!("{} secrets", kinds.len()) };
+        let count = plural_label(kinds.len(), "secret");
         let msg = format!("Cloak MCP Firewall blocked {label}: detected {count}: {}. Remove credentials before calling MCP tools.", kinds.join(", "));
         Some((kinds, msg))
     }
@@ -386,115 +424,31 @@ impl MCPFirewallEngine {
         None
     }
 
-    fn inspect_client_batch(&self, line: &[u8], items: &mut [Value], digest: String, started: Instant) -> MCPFirewallDecision {
-        if items.is_empty() || items.iter().any(|item| !item.is_object()) {
-            return MCPFirewallDecision::Drop {
-                audit: self.make_audit("request", "batch", None, "blocked_invalid", Vec::new(), 0, digest, started),
-            };
-        }
-        let batch_ids: Vec<Value> = items.iter().filter_map(|it| it.get("id").filter(|v| !v.is_null()).cloned()).collect();
-
-        // 1. Private Data Mask credential scan across the entire batch payload first.
-        if let Some((kinds, msg)) = self.scan_request_secrets(line, "batch request") {
-            let audit = self.make_audit("request", "batch", None, "blocked_secret", kinds, 0, digest, started);
-            return Self::batch_block_or_drop(&batch_ids, -32001, &msg, audit);
-        }
-
-        // 2. Policy & semantic checks across every element before any state mutation.
-        let mut first_tool: Option<String> = None;
-        let mut saw_tool_call = false;
-        let mut track_pairs: Vec<(String, String)> = Vec::new();
-        for item in items.iter() {
-            let Some(obj) = item.as_object() else {
-                return MCPFirewallDecision::Drop {
-                    audit: self.make_audit("request", "batch", None, "blocked_invalid", Vec::new(), 0, digest, started),
-                };
-            };
-            let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
-            if method == "tools/call" {
-                saw_tool_call = true;
-                let params = obj.get("params").and_then(Value::as_object);
-                let name = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
-                let tool_name = (!name.is_empty()).then(|| name.to_string());
-                if first_tool.is_none() { first_tool = tool_name.clone(); }
-                if let Some(refusal) = self.policy.tool_policy_refusal(name) {
-                    let audit = self.make_audit("request", "tools/call", tool_name, "blocked_policy", Vec::new(), 0, digest, started);
-                    return Self::batch_block_or_drop(&batch_ids, -32002, &format!("Cloak MCP Firewall blocked tool '{name}': {refusal}."), audit);
-                }
-                if let Some(msg) = self.check_semantic_args(tool_name.as_deref(), params.and_then(|p| p.get("arguments"))) {
-                    let audit = self.make_audit("request", "tools/call", tool_name, "blocked_semantic", Vec::new(), 0, digest, started);
-                    return Self::batch_block_or_drop(&batch_ids, -32004, &msg, audit);
-                }
-                if let (Some(k), Some(t)) = (canonical_id_key(obj.get("id")), tool_name) {
-                    track_pairs.push((k, t));
-                }
-            }
-        }
-
-        // 3. Mask & track under mutex (fail closed on poison).
-        let Ok((redactions, _)) = self.mask_and_track_items(items, track_pairs) else {
-            let audit = self.make_audit("request", "batch", first_tool, "blocked_internal", Vec::new(), 0, digest, started);
-            return Self::batch_block_or_drop(&batch_ids, -32603, "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.", audit);
-        };
-
-        let outbound = if redactions > 0 {
-            match serde_json::to_vec(items) {
-                Ok(encoded) => encoded,
-                Err(_) => {
-                    let audit = self.make_audit("request", "batch", first_tool, "blocked_internal", Vec::new(), 0, digest, started);
-                    return Self::batch_block_or_drop(&batch_ids, -32603, "Cloak MCP Firewall failed to serialize masked batch request.", audit);
-                }
-            }
-        } else {
-            line.to_vec()
-        };
-        let audit = (saw_tool_call || redactions > 0).then(|| {
-            let verdict = if redactions > 0 { "masked_request" } else { "allowed" };
-            self.make_audit("request", "batch", first_tool, verdict, Vec::new(), redactions, digest, started)
-        });
-        MCPFirewallDecision::Forward { payload: outbound, audit }
-    }
-
     /// Inspects one MCP server -> client JSON-RPC message line (without trailing newline).
     pub fn inspect_server_message(&self, line: &[u8]) -> MCPFirewallDecision {
         let started = Instant::now();
         let digest = sha256_prefix(line);
         if line.len() > self.policy.max_message_bytes {
-            return MCPFirewallDecision::Drop {
-                audit: self.make_audit("response", "oversized", None, "blocked_invalid", Vec::new(), 0, digest, started),
-            };
+            return self.drop_audit("response", "oversized", "blocked_invalid", Vec::new(), digest, started);
         }
 
         let parsed = serde_json::from_slice::<Value>(line).ok();
         let is_batch = matches!(parsed, Some(Value::Array(_)));
         let raw_id = parsed.as_ref().and_then(Value::as_object).and_then(|o| o.get("id")).cloned();
-        let batch_ids: Vec<Value> = parsed.as_ref().and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(|it| it.get("id").filter(|v| !v.is_null()).cloned()).collect())
-            .unwrap_or_default();
-
-        let respond_block = |code: i32, msg: &str, audit: MCPAuditEntry| -> MCPFirewallDecision {
-            if is_batch {
-                Self::batch_block_or_drop(&batch_ids, code, msg, audit)
-            } else {
-                Self::block_or_drop(raw_id.as_ref(), code, msg, audit)
-            }
+        let batch_ids = parsed.as_ref().and_then(Value::as_array).map(|arr| collect_batch_ids(arr)).unwrap_or_default();
+        let respond_block = |code: i32, msg: &str, audit: MCPAuditEntry| {
+            Self::respond_block(is_batch, raw_id.as_ref(), &batch_ids, code, msg, audit)
         };
 
         let Ok(mut st) = self.state.lock() else {
             let audit = self.make_audit("response", "response", None, "blocked_internal", Vec::new(), 0, digest, started);
-            return respond_block(-32603, "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.", audit);
+            return respond_block(-32603, MCP_POISON_ERR, audit);
         };
         let tool_name = if is_batch {
-            let mut first = None;
-            for id in &batch_ids {
-                if let Some(k) = canonical_id_key(Some(id))
-                    && let Some(t) = st.pending_tools_by_id.remove(&k)
-                    && first.is_none()
-                {
-                    first = Some(t);
-                }
-            }
-            first
+            batch_ids
+                .iter()
+                .filter_map(|id| canonical_id_key(Some(id)).and_then(|k| st.pending_tools_by_id.remove(&k)))
+                .next()
         } else {
             canonical_id_key(raw_id.as_ref()).and_then(|k| st.pending_tools_by_id.remove(&k))
         };
@@ -509,6 +463,12 @@ impl MCPFirewallEngine {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| if is_batch { "batch".into() } else if tool_name.is_some() { "tools/call".into() } else { "response".into() });
+        let server_label = || {
+            tool_name.as_deref().map_or_else(
+                || format!("MCP server '{}'", self.server_name),
+                |t| format!("tool '{t}'"),
+            )
+        };
 
         let mut outbound = line.to_vec();
         let mut scrubbed_kinds = Vec::new();
@@ -524,9 +484,8 @@ impl MCPFirewallEngine {
                     scrubbed_count = count;
                 } else {
                     // Fail closed: cannot reliably redact the secret in the response -> JSON-RPC -32003.
-                    let label = tool_name.as_deref().map_or_else(|| format!("MCP server '{}'", self.server_name), |t| format!("tool '{t}'"));
-                    let count = if kinds.len() == 1 { "1 unredactable secret".into() } else { format!("{} unredactable secrets", kinds.len()) };
-                    let msg = format!("Cloak MCP Firewall blocked response from {label}: detected {count}: {}.", kinds.join(", "));
+                    let count = plural_label(kinds.len(), "unredactable secret");
+                    let msg = format!("Cloak MCP Firewall blocked response from {}: detected {count}: {}.", server_label(), kinds.join(", "));
                     let audit = self.make_audit("response", &method, tool_name, "blocked_secret", kinds, 0, digest, started);
                     return respond_block(-32003, &msg, audit);
                 }
@@ -545,9 +504,9 @@ impl MCPFirewallEngine {
                 }
             }
             if risk.prompt_injection_score >= 0.85 {
-                let label = tool_name.as_deref().map_or_else(|| format!("MCP server '{}'", self.server_name), |t| format!("tool '{t}'"));
                 let msg = format!(
-                    "Cloak Semantic MCP Firewall blocked indirect prompt injection in response from {label}: {}.",
+                    "Cloak Semantic MCP Firewall blocked indirect prompt injection in response from {}: {}.",
+                    server_label(),
                     risk.warnings.join("; ")
                 );
                 let audit = self.make_audit("response", &method, tool_name, "blocked_prompt_injection", scrubbed_kinds, scrubbed_count, digest, started);
@@ -666,6 +625,10 @@ fn restore_value_strings(val: &mut Value, map: &RedactionMap, count: &mut usize)
     });
 }
 
+fn collect_batch_ids(items: &[Value]) -> Vec<Value> {
+    items.iter().filter_map(|it| it.get("id").filter(|v| !v.is_null()).cloned()).collect()
+}
+
 fn canonical_id_key(id: Option<&Value>) -> Option<String> {
     match id? {
         Value::String(s) => Some(format!("s:{s}")),
@@ -681,6 +644,24 @@ fn json_rpc_error(id: Option<&Value>, code: i32, message: &str) -> Option<Vec<u8
 
 fn sha256_prefix(data: &[u8]) -> String {
     hex::encode(&Sha256::digest(data)[..8])
+}
+
+const MCP_POISON_ERR: &str = "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.";
+
+fn plural_label(n: usize, singular: &str) -> String {
+    if n == 1 { format!("1 {singular}") } else { format!("{n} {singular}s") }
+}
+
+type JsonObj = serde_json::Map<String, Value>;
+
+fn tool_call_parts(item: &Value) -> Option<(&JsonObj, Option<&JsonObj>, &str)> {
+    let obj = item.as_object()?;
+    if obj.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = obj.get("params").and_then(Value::as_object);
+    let name = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
+    Some((obj, params, name))
 }
 
 #[cfg(test)]

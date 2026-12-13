@@ -5,7 +5,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -22,7 +21,9 @@ use crate::{
         PrepareOperationRequest, PreparedOperationPlan, PrivacyPoolsBackend, PrivacyPoolsBroker,
         PrivacyPoolsChainManifest, PrivacyPoolsOpKind, ReconciliationState,
         SandboxedPrivacyPoolsWorker, SubmittedOperation, VaultBackupRequest, VaultBackupResult,
-        VerifiedArtifactCache, VerifiedCircuitFiles, base64_decode, base64_encode,
+        VerifiedArtifactCache, VerifiedCircuitFiles, base64_decode, base64_encode, codehash_params,
+        nullifiers_spent_params, parse_hex_u64_strict, parse_string_array, sync_bulk_asp_params,
+        unix_now_i64, verify_relayer_details_params,
     },
     protocol::{Code, Failure},
     state::csw2,
@@ -115,6 +116,14 @@ impl PrivacyPoolsVaultState {
             self.notes.push(note);
         }
     }
+
+    pub(crate) fn pending_asp_labels(&self) -> Vec<String> {
+        self.notes
+            .iter()
+            .filter(|n| n.status == PrivacyPoolsNoteStatus::AspScreeningPending)
+            .map(|n| n.label.clone())
+            .collect()
+    }
 }
 
 /// Owner-only (`0o700` dir, `0o600` file) encrypted `CSW2` AEAD+AAD vault store.
@@ -190,7 +199,6 @@ pub struct SandboxedPrivacyPoolsBackend {
     manifest: PrivacyPoolsChainManifest,
     worker: Option<SandboxedPrivacyPoolsWorker>,
     worker_idled: bool,
-    worker_unlocked: bool,
     last_worker_activity: Option<std::time::Instant>,
     broker: PrivacyPoolsBroker,
     artifact_cache: VerifiedArtifactCache,
@@ -209,11 +217,7 @@ impl SandboxedPrivacyPoolsBackend {
         vault_store: PrivacyPoolsVaultStore,
     ) -> Result<Self, Failure> {
         let manifest = PrivacyPoolsChainManifest::by_chain_id(config.chain_id, "pp backend chain")?;
-        let worker = SandboxedPrivacyPoolsWorker::spawn(
-            &config.node_bin,
-            &config.worker_script,
-            config.stderr_log.clone(),
-        )?;
+        let worker = Self::spawn_worker(&config)?;
         let mut state = vault_store.load()?.unwrap_or_default();
         if state.chain_id == 0 {
             state.chain_id = config.chain_id;
@@ -223,7 +227,6 @@ impl SandboxedPrivacyPoolsBackend {
             manifest,
             worker: Some(worker),
             worker_idled: false,
-            worker_unlocked: false,
             last_worker_activity: Some(std::time::Instant::now()),
             broker,
             artifact_cache,
@@ -275,10 +278,13 @@ impl SandboxedPrivacyPoolsBackend {
         Ok(())
     }
 
+    fn spawn_worker(cfg: &SandboxedBackendConfig) -> Result<SandboxedPrivacyPoolsWorker, Failure> {
+        SandboxedPrivacyPoolsWorker::spawn(&cfg.node_bin, &cfg.worker_script, cfg.stderr_log.clone())
+    }
+
     pub fn simulate_worker_crash(&mut self) {
         self.worker = None;
         self.worker_idled = false;
-        self.worker_unlocked = false;
     }
 
     /// Reaps the sandboxed Node.js worker intentionally to reclaim V8 + snarkjs RAM (~200–350 MB)
@@ -289,44 +295,25 @@ impl SandboxedPrivacyPoolsBackend {
         }
         self.worker = None;
         self.worker_idled = true;
-        self.worker_unlocked = false;
         true
     }
 
     /// Reaps the sandboxed Node.js worker if no operation has used it for at least `max_idle`.
     pub fn evict_worker_if_idle(&mut self, max_idle: std::time::Duration) -> bool {
-        if self.worker.is_none() {
-            return false;
-        }
-        if self
-            .last_worker_activity
-            .map(|t| t.elapsed() >= max_idle)
-            .unwrap_or(true)
-        {
-            return self.evict_worker_for_idle();
-        }
-        false
+    self.worker.is_some()
+        && self.last_worker_activity.is_none_or(|t| t.elapsed() >= max_idle)
+        && self.evict_worker_for_idle()
     }
 
     pub fn respawn_worker(&mut self) -> Result<(), Failure> {
-        let worker = SandboxedPrivacyPoolsWorker::spawn(
-            &self.config.node_bin,
-            &self.config.worker_script,
-            self.config.stderr_log.clone(),
-        )?;
-        self.worker = Some(worker);
+        self.worker = Some(Self::spawn_worker(&self.config)?);
         self.worker_idled = false;
-        self.worker_unlocked = false;
         self.last_worker_activity = Some(std::time::Instant::now());
         Ok(())
     }
 
     fn now_unix(&self) -> i64 {
-        self.clock_override_unix.unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64)
-        })
+        self.clock_override_unix.unwrap_or_else(unix_now_i64)
     }
 
     async fn call_worker(&mut self, op: &str, params: Value) -> Result<Value, Failure> {
@@ -341,23 +328,10 @@ impl SandboxedPrivacyPoolsBackend {
             )
         })?;
         let res = worker.call(op, params, &mut self.broker).await;
-        match &res {
-            Ok(_) => {
-                if op == "derive_account" {
-                    self.worker_unlocked = true;
-                } else if op == "lock_session" {
-                    self.worker_unlocked = false;
-                }
-                self.last_worker_activity = Some(std::time::Instant::now());
-            }
-            Err(f) if f.place.starts_with("pp worker ") || f.place.starts_with("pp ipc") => {
-                self.worker = None;
-                self.worker_idled = false;
-                self.worker_unlocked = false;
-            }
-            Err(_) => {
-                self.last_worker_activity = Some(std::time::Instant::now());
-            }
+        if let Err(ref f) = res && (f.place.starts_with("pp worker ") || f.place.starts_with("pp ipc")) {
+            self.simulate_worker_crash();
+        } else {
+            self.last_worker_activity = Some(std::time::Instant::now());
         }
         res
     }
@@ -367,19 +341,10 @@ impl SandboxedPrivacyPoolsBackend {
         op_id: &str,
         tracked_labels: Vec<String>,
     ) -> Result<Value, Failure> {
-        self.call_worker(
-            "sync_bulk_asp",
-            json!({
-                "aspBaseUrl": self.config.asp_base_url,
-                "rpcUrl": self.config.rpc_url,
-                "chainId": self.config.chain_id,
-                "entrypoint": self.manifest.entrypoint,
-                "aspRegistry": self.manifest.asp_registry,
-                "trackedLabels": tracked_labels,
-                "opId": op_id,
-            }),
-        )
-        .await
+        let params = sync_bulk_asp_params(
+            &self.config.asp_base_url, &self.config.rpc_url, &self.manifest, tracked_labels, false, op_id,
+        );
+        self.call_worker("sync_bulk_asp", params).await
     }
 
     async fn derive_note(
@@ -537,6 +502,14 @@ impl SandboxedPrivacyPoolsBackend {
         ))
     }
 
+    fn set_notes_status(&mut self, commitments: &[String], status: PrivacyPoolsNoteStatus) {
+        for note in &mut self.state.notes {
+            if commitments.contains(&note.commitment) {
+                note.status = status;
+            }
+        }
+    }
+
     fn compute_plan_sha256(
         req: &PrepareOperationRequest,
         processor_address: &str,
@@ -545,30 +518,22 @@ impl SandboxedPrivacyPoolsBackend {
         quote_expires_at_unix: i64,
         input_nullifiers: &[String],
     ) -> String {
+        let chain_bytes = req.chain_id.to_be_bytes();
+        let kind_str = format!("{:?}", req.kind);
+        let proc_lower = processor_address.to_ascii_lowercase();
+        let sym_upper = req.asset_symbol.to_ascii_uppercase();
+        let exp_bytes = quote_expires_at_unix.to_be_bytes();
+        let parts: [&[u8]; 10] = [
+            req.op_id.as_bytes(), &chain_bytes, kind_str.as_bytes(), proc_lower.as_bytes(),
+            sym_upper.as_bytes(), req.amount_decimal.as_bytes(),
+            req.recipient.as_deref().unwrap_or("").as_bytes(),
+            asp_root.as_bytes(), quoted_fee_raw.as_bytes(), &exp_bytes,
+        ];
         let mut h = Sha256::new();
-        h.update(b"cloak.ppv2.plan.v1\x1f");
-        h.update(req.op_id.as_bytes());
-        h.update(b"\x1f");
-        h.update(req.chain_id.to_be_bytes());
-        h.update(b"\x1f");
-        h.update(format!("{:?}", req.kind).as_bytes());
-        h.update(b"\x1f");
-        h.update(processor_address.to_ascii_lowercase().as_bytes());
-        h.update(b"\x1f");
-        h.update(req.asset_symbol.to_ascii_uppercase().as_bytes());
-        h.update(b"\x1f");
-        h.update(req.amount_decimal.as_bytes());
-        h.update(b"\x1f");
-        h.update(req.recipient.as_deref().unwrap_or("").as_bytes());
-        h.update(b"\x1f");
-        h.update(asp_root.as_bytes());
-        h.update(b"\x1f");
-        h.update(quoted_fee_raw.as_bytes());
-        h.update(b"\x1f");
-        h.update(quote_expires_at_unix.to_be_bytes());
-        for nf in input_nullifiers {
+        h.update(b"cloak.ppv2.plan.v1");
+        for part in parts.into_iter().chain(input_nullifiers.iter().map(String::as_bytes)) {
             h.update(b"\x1f");
-            h.update(nf.as_bytes());
+            h.update(part);
         }
         hex::encode(h.finalize())
     }
@@ -590,12 +555,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         let codehash_check = self
             .call_worker(
                 "check_contract_codehash",
-                json!({
-                    "rpcUrl": self.config.rpc_url,
-                    "address": self.manifest.deposit_verifier,
-                    "expectedCodehash": self.manifest.deposit_verifier_codehash,
-                    "opId": req.op_id,
-                }),
+                codehash_params(&self.config.rpc_url, self.manifest.deposit_verifier, self.manifest.deposit_verifier_codehash, &req.op_id),
             )
             .await?;
         if codehash_check["matches"] != Value::Bool(true) {
@@ -608,17 +568,10 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         self.state.verifier_codehash_verified = true;
 
         let finalized = self
-            .call_worker(
-                "broker_rpc_finalized_block",
-                json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }),
-            )
+            .call_worker("broker_rpc_finalized_block", json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }))
             .await?;
-        let parse_block = |v: &Value| {
-            u64::from_str_radix(v["blockNumber"].as_str().unwrap_or("0x0").trim_start_matches("0x"), 16)
-                .unwrap_or(0)
-        };
         let synced_block = if finalized["status"] == "finalized" {
-            parse_block(&finalized)
+            parse_hex_u64_strict(finalized["blockNumber"].as_str()).unwrap_or(0)
         } else if self.config.require_finalized_block {
             return Err(Failure::rejected(
                 "RPC finality tag is unavailable; refusing unsafe unfinalized Privacy Pools sync.",
@@ -626,26 +579,15 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
             ));
         } else {
             let latest = self
-                .call_worker(
-                    "broker_rpc_block_number",
-                    json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }),
-                )
+                .call_worker("broker_rpc_block_number", json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }))
                 .await?;
-            parse_block(&latest)
+            parse_hex_u64_strict(latest["blockNumber"].as_str()).unwrap_or(0)
         };
 
         let relayer_check = self
             .call_worker(
                 "verify_relayer_details",
-                json!({
-                    "relayerBaseUrl": self.config.relayer_base_url,
-                    "chainId": self.config.chain_id,
-                    "expectedEntrypoint": self.manifest.entrypoint,
-                    "expectedPoolVault": self.manifest.pool_vault,
-                    "expectedRelay": self.manifest.privacy_pool_relay,
-                    "expectedRelayerAddress": self.manifest.relayer_signer_eoa,
-                    "opId": req.op_id,
-                }),
+                verify_relayer_details_params(&self.config.relayer_base_url, &self.manifest, &req.op_id),
             )
             .await?;
         if relayer_check["processorValid"] != Value::Bool(true) {
@@ -657,20 +599,12 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         }
         self.state.relayer_processor_verified = true;
 
-        let tracked_labels: Vec<String> = self
-            .state
-            .notes
-            .iter()
-            .filter(|n| n.status == PrivacyPoolsNoteStatus::AspScreeningPending)
-            .map(|n| n.label.clone())
-            .collect();
-        let asp_sync = self.sync_bulk_asp(&req.op_id, tracked_labels).await?;
-        if asp_sync["rootMatchesOnChain"] != Value::Bool(true) {
-            return Err(Failure::rejected(
-                "ASP association-set leaves failed Poseidon LeanIMT verification against on-chain ASPRegistry.latestASPRoot().",
-                "pp asp root_mismatch",
-            ));
-        }
+        let asp_sync = self.sync_bulk_asp(&req.op_id, self.state.pending_asp_labels()).await?;
+        Failure::reject_if(
+            asp_sync["rootMatchesOnChain"] != Value::Bool(true),
+            "ASP association-set leaves failed Poseidon LeanIMT verification against on-chain ASPRegistry.latestASPRoot().",
+            "pp asp root_mismatch",
+        )?;
 
         let on_chain_asp_root = asp_sync["onChainRoot"]
             .as_str()
@@ -678,10 +612,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Failure::rejected("ASP sync returned an empty or missing on-chain root.", "pp asp missing_root"))?
             .to_owned();
-        let approved_set: BTreeSet<String> = asp_sync["approvedLabels"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
+        let approved_set: BTreeSet<String> = parse_string_array(&asp_sync["approvedLabels"]).into_iter().collect();
         for note in &mut self.state.notes {
             if note.status == PrivacyPoolsNoteStatus::AspScreeningPending
                 && approved_set.contains(&note.label)
@@ -714,18 +645,18 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 "pp prepare chain",
             ));
         }
-        if !req.artifacts_prewarmed || !req.state_synced {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                !req.artifacts_prewarmed || !req.state_synced,
                 "Artifacts must be pre-warmed and pool/ASP state synced before requesting a quote.",
                 "pp prepare prewarm_required",
-            ));
-        }
-        if !self.state.verifier_codehash_verified || self.state.last_verified_asp_root.is_empty() {
-            return Err(Failure::rejected(
+            ),
+            (
+                !self.state.verifier_codehash_verified || self.state.last_verified_asp_root.is_empty(),
                 "Run capabilities_and_sync to verify on-chain verifier codehash and ASP root before preparing.",
                 "pp prepare sync_required",
-            ));
-        }
+            ),
+        ])?;
 
         let (asset_route, pool_asset_addr, decimals) = self.resolve_asset_route(&req.asset_symbol)?;
         let amount_raw = parse_decimal_to_units(&req.amount_decimal, decimals)
@@ -762,24 +693,24 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 privacy_impact_summary = "Shielding enters ASP Screening Pending until bulk ASP approval; funds are not spendable privately until approved.".to_owned();
             }
             PrivacyPoolsOpKind::PrivateTransfer | PrivacyPoolsOpKind::RelayedWithdraw => {
-                if !self.state.relayer_processor_verified {
-                    return Err(Failure::rejected(
-                        "Relayer processor must be verified via /v1/details before preparing relayed ops.",
-                        "pp relayer unverified",
-                    ));
-                }
+                Failure::reject_if(
+                    !self.state.relayer_processor_verified,
+                    "Relayer processor must be verified via /v1/details before preparing relayed ops.",
+                    "pp relayer unverified",
+                )?;
                 let (total_approved, total_pending) = self.balances_for_asset(&req.asset_symbol);
                 if total_approved < amount_raw {
-                    if total_pending > 0 {
-                        return Err(Failure::rejected(
+                    return Err(if total_pending > 0 {
+                        Failure::rejected(
                             "Deposit is still in ASP Screening Pending and cannot be spent yet; wait for ASP approval or initiate an explicit public Ragequit.",
                             "pp note asp_pending",
-                        ));
-                    }
-                    return Err(Failure::rejected(
-                        "Insufficient ASP-approved shielded balance for this operation.",
-                        "pp insufficient_balance",
-                    ));
+                        )
+                    } else {
+                        Failure::rejected(
+                            "Insufficient ASP-approved shielded balance for this operation.",
+                            "pp insufficient_balance",
+                        )
+                    });
                 }
 
                 let quote_url = format!("{}/v1/quote", self.config.relayer_base_url.trim_end_matches('/'));
@@ -809,10 +740,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     .ok_or_else(|| Failure::rejected("Relayer quote omitted feeRaw.", "pp quote missing_fee"))?
                     .to_owned();
                 quoted_fee_u128 = quoted_fee_raw.parse::<u128>().map_err(|_| {
-                    Failure::rejected(
-                        "Relayer quote returned an invalid fee amount.",
-                        "pp quote invalid_fee",
-                    )
+                    Failure::rejected("Relayer quote returned an invalid fee amount.", "pp quote invalid_fee")
                 })?;
                 processor_address = quote_json["processor"]
                     .as_str()
@@ -820,12 +748,11 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Failure::rejected("Relayer quote omitted processor address.", "pp relayer processor_mismatch"))?
                     .to_owned();
-                if !processor_address.eq_ignore_ascii_case(self.manifest.privacy_pool_relay) {
-                    return Err(Failure::rejected(
-                        "Relayer quote returned an unexpected processor address.",
-                        "pp relayer processor_mismatch",
-                    ));
-                }
+                Failure::reject_if(
+                    !processor_address.eq_ignore_ascii_case(self.manifest.privacy_pool_relay),
+                    "Relayer quote returned an unexpected processor address.",
+                    "pp relayer processor_mismatch",
+                )?;
 
                 let total_required = amount_raw.checked_add(quoted_fee_u128).ok_or_else(|| {
                     Failure::invalid_request("Amount plus relayer fee overflow.", "pp prepare fee")
@@ -843,12 +770,11 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                         }
                     }
                 }
-                if selected_sum < total_required {
-                    return Err(Failure::rejected(
-                        "Insufficient ASP-approved shielded balance to cover amount plus relayer fee.",
-                        "pp insufficient_balance",
-                    ));
-                }
+                Failure::reject_if(
+                    selected_sum < total_required,
+                    "Insufficient ASP-approved shielded balance to cover amount plus relayer fee.",
+                    "pp insufficient_balance",
+                )?;
                 privacy_impact_summary = match req.kind {
                     PrivacyPoolsOpKind::PrivateTransfer => {
                         "Private shielded transfer routed through isolated Tor relayer; no public EOA broadcast."
@@ -928,101 +854,86 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         plan: &PreparedOperationPlan,
         authorization: &HostAuthorization,
     ) -> Result<AuthorizedOperation, Failure> {
-        if authorization.custody_model
-            != CustodyAuthorizationModel::HostEnforcedPerOpWithVolatileWorkerKeys
-        {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                authorization.custody_model != CustodyAuthorizationModel::HostEnforcedPerOpWithVolatileWorkerKeys,
                 "Unsupported Privacy Pools custody authorization model.",
                 "pp auth model",
-            ));
-        }
-        if !authorization.owner_authenticated {
-            return Err(Failure::rejected(
+            ),
+            (
+                !authorization.owner_authenticated,
                 "Owner device authentication is required for every Privacy Pools operation.",
                 "pp auth owner_required",
-            ));
-        }
-        if authorization.op_id != plan.op_id || authorization.approved_plan_sha256 != plan.plan_sha256 {
-            return Err(Failure::rejected(
+            ),
+            (
+                authorization.op_id != plan.op_id || authorization.approved_plan_sha256 != plan.plan_sha256,
                 "Host authorization does not match the prepared operation plan SHA-256.",
                 "pp auth plan_mismatch",
-            ));
-        }
-        if self.state.consumed_plan_hashes.contains(&plan.plan_sha256) {
-            return Err(Failure::rejected(
+            ),
+            (
+                self.state.consumed_plan_hashes.contains(&plan.plan_sha256),
                 "Prepared operation plan has already been consumed (replay blocked).",
                 "pp plan replay",
-            ));
-        }
-        if self.now_unix() >= plan.quote_expires_at_unix {
-            return Err(Failure::rejected(
+            ),
+            (
+                self.now_unix() >= plan.quote_expires_at_unix,
                 "Prepared quote expired before authorization; refresh quote safely.",
                 "pp quote expired",
-            ));
-        }
-        Ok(AuthorizedOperation {
-            plan: plan.clone(),
-            authorization: authorization.clone(),
-        })
+            ),
+        ])?;
+        Ok(AuthorizedOperation { plan: plan.clone(), authorization: authorization.clone() })
     }
 
     async fn prove_and_submit(
         &mut self,
         auth: &AuthorizedOperation,
     ) -> Result<SubmittedOperation, Failure> {
-        if !auth.authorization.owner_authenticated
-            || auth.authorization.approved_plan_sha256 != auth.plan.plan_sha256
-        {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                !auth.authorization.owner_authenticated
+                    || auth.authorization.approved_plan_sha256 != auth.plan.plan_sha256,
                 "Invalid or unauthenticated operation authorization.",
                 "pp submit unauthorized",
-            ));
-        }
-        if self.state.consumed_plan_hashes.contains(&auth.plan.plan_sha256) {
-            return Err(Failure::rejected(
+            ),
+            (
+                self.state.consumed_plan_hashes.contains(&auth.plan.plan_sha256),
                 "Operation plan was already submitted (single-use plan guard).",
                 "pp plan replay",
-            ));
-        }
+            ),
+        ])?;
         let ctx = self.prepared_ops.get(&auth.plan.op_id).cloned().ok_or_else(|| {
-            Failure::rejected(
-                "No prepared context found for this operation ID.",
-                "pp submit unprepared",
-            )
+            Failure::rejected("No prepared context found for this operation ID.", "pp submit unprepared")
         })?;
-        if ctx.plan.plan_sha256 != auth.plan.plan_sha256 {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                ctx.plan.plan_sha256 != auth.plan.plan_sha256,
                 "Prepared context SHA-256 mismatch.",
                 "pp submit plan_mismatch",
-            ));
-        }
-        if self.now_unix() >= auth.plan.quote_expires_at_unix {
-            return Err(Failure::rejected(
+            ),
+            (
+                self.now_unix() >= auth.plan.quote_expires_at_unix,
                 "Quote expired before proving; refresh quote while preserving intent.",
                 "pp quote expired_during_proving",
-            ));
-        }
+            ),
+        ])?;
 
         if matches!(
             auth.plan.kind,
             PrivacyPoolsOpKind::PrivateTransfer | PrivacyPoolsOpKind::RelayedWithdraw
         ) {
             let live_asp = self.sync_bulk_asp(&auth.plan.op_id, Vec::new()).await?;
-            if live_asp["rootMatchesOnChain"] != Value::Bool(true)
-                || live_asp["onChainRoot"].as_str().unwrap_or("") != ctx.asp_root_at_prepare
-            {
-                return Err(Failure::rejected(
-                    "On-chain ASP root changed mid-preparation; re-sync and re-prepare before submitting.",
-                    "pp asp root_changed_mid_prep",
-                ));
-            }
+            Failure::reject_if(
+                live_asp["rootMatchesOnChain"] != Value::Bool(true)
+                    || live_asp["onChainRoot"].as_str().unwrap_or("") != ctx.asp_root_at_prepare,
+                "On-chain ASP root changed mid-preparation; re-sync and re-prepare before submitting.",
+                "pp asp root_changed_mid_prep",
+            )?;
         }
-        if self.now_unix() >= auth.plan.quote_expires_at_unix {
-            return Err(Failure::rejected(
-                "Quote expired during proving; aborting submission without broadcast so quote can be refreshed.",
-                "pp quote expired_during_proving",
-            ));
-        }
+        Failure::reject_if(
+            self.now_unix() >= auth.plan.quote_expires_at_unix,
+            "Quote expired during proving; aborting submission without broadcast so quote can be refreshed.",
+            "pp quote expired_during_proving",
+        )?;
 
         let raw_tx_to_broadcast: Option<String> = match auth.plan.kind {
             PrivacyPoolsOpKind::Deposit | PrivacyPoolsOpKind::RagequitPublicExit => {
@@ -1107,11 +1018,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
             },
         );
         self.state.consumed_plan_hashes.insert(auth.plan.plan_sha256.clone());
-        for note in &mut self.state.notes {
-            if ctx.selected_note_commitments.contains(&note.commitment) {
-                note.status = PrivacyPoolsNoteStatus::InFlight;
-            }
-        }
+        self.set_notes_status(&ctx.selected_note_commitments, PrivacyPoolsNoteStatus::InFlight);
         self.vault_store.save(&self.state)?;
 
         let tx_hash = match auth.plan.kind {
@@ -1141,30 +1048,28 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 parse_nonzero_tx_hash(body_json["txHash"].as_str(), "pp relay tx_hash")?
             }
             PrivacyPoolsOpKind::Deposit | PrivacyPoolsOpKind::RagequitPublicExit => {
-                let rpc_payload = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "eth_sendRawTransaction",
-                    "params": [raw_tx_to_broadcast.expect("validated raw tx")],
-                });
-                let body_json = self
+                let res = self
                     .broker
-                    .post_json(BrokerRole::PpRpc, &auth.plan.op_id, self.config.rpc_url.clone(), &rpc_payload, "pp rpc tx json")
+                    .rpc_call(
+                        &auth.plan.op_id,
+                        &self.config.rpc_url,
+                        "eth_sendRawTransaction",
+                        json!([raw_tx_to_broadcast.expect("validated raw tx")]),
+                        "pp rpc tx json",
+                        "pp rpc broadcast error",
+                    )
                     .await?;
-                if body_json.get("error").is_some_and(|e| !e.is_null()) {
-                    return Err(Failure::network("pp rpc broadcast error"));
-                }
-                parse_nonzero_tx_hash(body_json["result"].as_str(), "pp rpc tx_hash")?
+                parse_nonzero_tx_hash(res.as_str(), "pp rpc tx_hash")?
             }
         };
 
+        let (row_status, reply_status) = match auth.plan.kind {
+            PrivacyPoolsOpKind::Deposit => ("deposit_asp_screening_pending", "asp_screening_pending"),
+            PrivacyPoolsOpKind::RagequitPublicExit => ("ragequit_submitted", "ragequit_public_exit_submitted"),
+            _ => ("submitted", "submitted"),
+        };
         if let Some(row) = self.state.recovery_rows.get_mut(&row_key) {
-            row.status = match auth.plan.kind {
-                PrivacyPoolsOpKind::Deposit => "deposit_asp_screening_pending",
-                PrivacyPoolsOpKind::RagequitPublicExit => "ragequit_submitted",
-                _ => "submitted",
-            }
-            .to_owned();
+            row.status = row_status.to_owned();
             row.tx_hash = Some(tx_hash.clone());
             row.pending_output_note = None;
         }
@@ -1178,40 +1083,25 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                 }
             }
             PrivacyPoolsOpKind::PrivateTransfer | PrivacyPoolsOpKind::RelayedWithdraw => {
-                for note in &mut self.state.notes {
-                    if ctx.selected_note_commitments.contains(&note.commitment) {
-                        note.status = PrivacyPoolsNoteStatus::Spent;
-                    }
-                }
+                self.set_notes_status(&ctx.selected_note_commitments, PrivacyPoolsNoteStatus::Spent);
                 if let Some(mut change_note) = pending_output_note.take() {
                     change_note.deposit_tx_hash = Some(tx_hash.clone());
                     self.state.push_note_unique(change_note);
                 }
             }
             PrivacyPoolsOpKind::RagequitPublicExit => {
-                for note in &mut self.state.notes {
-                    if ctx.selected_note_commitments.contains(&note.commitment) {
-                        note.status = PrivacyPoolsNoteStatus::RagequitExited;
-                    }
-                }
+                self.set_notes_status(&ctx.selected_note_commitments, PrivacyPoolsNoteStatus::RagequitExited);
             }
         }
         self.vault_store.save(&self.state)?;
         self.prepared_ops.remove(&auth.plan.op_id);
-
-        let status = match auth.plan.kind {
-            PrivacyPoolsOpKind::Deposit => "asp_screening_pending",
-            PrivacyPoolsOpKind::RagequitPublicExit => "ragequit_public_exit_submitted",
-            _ => "submitted",
-        }
-        .to_owned();
 
         Ok(SubmittedOperation {
             op_id: auth.plan.op_id.clone(),
             tx_hash: Some(tx_hash),
             nullifiers: ctx.selected_input_nullifiers,
             persisted_recovery_row: true,
-            status,
+            status: reply_status.to_owned(),
         })
     }
 
@@ -1241,65 +1131,48 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         let check = self
             .call_worker(
                 "check_nullifiers_spent",
-                json!({
-                    "rpcUrl": self.config.rpc_url,
-                    "poolVault": self.manifest.pool_vault,
-                    "nullifiers": row.input_nullifiers,
-                    "opId": format!("reconcile-{op_id}"),
-                }),
+                nullifiers_spent_params(&self.config.rpc_url, self.manifest.pool_vault, &row.input_nullifiers, &format!("reconcile-{op_id}")),
             )
             .await?;
         let any_spent = check["anySpent"] == Value::Bool(true);
         let is_ragequit = row.kind == PrivacyPoolsOpKind::RagequitPublicExit;
-
-        if any_spent {
-            let recovered_output = self.state.recovery_rows.get_mut(&row_key).and_then(|e| {
-                e.status = "confirmed_on_chain".to_owned();
-                e.pending_output_note.take()
-            });
-            let target_status = if is_ragequit {
-                PrivacyPoolsNoteStatus::RagequitExited
-            } else {
-                PrivacyPoolsNoteStatus::Spent
-            };
-            for note in &mut self.state.notes {
-                if row.input_nullifiers.contains(&note.nullifier) {
-                    note.status = target_status;
-                }
+        let status = if any_spent { "confirmed_on_chain" } else { "not_spent_on_chain" };
+        let recovered_output = self.state.recovery_rows.get_mut(&row_key).and_then(|e| {
+            e.status = status.to_owned();
+            any_spent.then(|| e.pending_output_note.take()).flatten()
+        });
+        let target_status = match (any_spent, is_ragequit) {
+            (true, true) => PrivacyPoolsNoteStatus::RagequitExited,
+            (true, false) => PrivacyPoolsNoteStatus::Spent,
+            (false, true) => PrivacyPoolsNoteStatus::AspScreeningPending,
+            (false, false) => PrivacyPoolsNoteStatus::AspApprovedSpendable,
+        };
+        for note in &mut self.state.notes {
+            if !row.input_nullifiers.contains(&note.nullifier) {
+                continue;
             }
-            if let Some(mut out_note) = recovered_output {
-                if out_note.deposit_tx_hash.is_none() {
-                    out_note.deposit_tx_hash = row.tx_hash.clone();
-                }
-                self.state.push_note_unique(out_note);
+            if any_spent {
+                note.status = target_status;
+            } else if note.status == PrivacyPoolsNoteStatus::InFlight {
+                note.status = row
+                    .pre_flight_note_statuses
+                    .get(&note.nullifier)
+                    .copied()
+                    .unwrap_or(target_status);
             }
-        } else {
-            if let Some(entry) = self.state.recovery_rows.get_mut(&row_key) {
-                entry.status = "not_spent_on_chain".to_owned();
+        }
+        if let Some(mut out_note) = recovered_output {
+            if out_note.deposit_tx_hash.is_none() {
+                out_note.deposit_tx_hash = row.tx_hash.clone();
             }
-            let fallback_status = if is_ragequit {
-                PrivacyPoolsNoteStatus::AspScreeningPending
-            } else {
-                PrivacyPoolsNoteStatus::AspApprovedSpendable
-            };
-            for note in &mut self.state.notes {
-                if row.input_nullifiers.contains(&note.nullifier)
-                    && note.status == PrivacyPoolsNoteStatus::InFlight
-                {
-                    note.status = row
-                        .pre_flight_note_statuses
-                        .get(&note.nullifier)
-                        .copied()
-                        .unwrap_or(fallback_status);
-                }
-            }
+            self.state.push_note_unique(out_note);
         }
         self.vault_store.save(&self.state)?;
         Ok(ReconciliationState {
             op_id: op_id.to_owned(),
             on_chain_nullifier_spent: any_spent,
             safe_to_retry: !any_spent,
-            status: if any_spent { "confirmed_on_chain" } else { "not_spent_on_chain" }.to_owned(),
+            status: status.to_owned(),
         })
     }
 

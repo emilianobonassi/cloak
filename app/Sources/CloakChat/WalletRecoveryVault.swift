@@ -16,23 +16,19 @@ public enum WalletRecoveryVault {
     public enum WalletKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case venice, surplus, tempo, arc, opengradient, taskmarket
         public var id: String { rawValue }
-        public var title: String {
+        private var metadata: (title: String, networkLabel: String, chainID: UInt64) {
             switch self {
-            case .venice: "Venice Base Wallet"
-            case .surplus: "Surplus Base Wallet"
-            case .tempo: "Boundless Tempo Wallet"
-            case .arc: "Arc Mainnet Wallet"
-            case .opengradient: "OpenGradient Base Wallet"
-            case .taskmarket: "Taskmarket Wallet"
+            case .venice: ("Venice Base Wallet", "Base (chainID 8453 · USDC)", PaymentNetwork.base.chainID)
+            case .surplus: ("Surplus Base Wallet", "Base (chainID 8453 · USDC · Surplus)", PaymentNetwork.base.chainID)
+            case .tempo: ("Boundless Tempo Wallet", "Tempo (chainID 4217 · USDC.e)", PaymentNetwork.tempo.chainID)
+            case .arc: ("Arc Mainnet Wallet", "Arc Mainnet (chainID 5042 · USDC)", PaymentNetwork.arc.chainID)
+            case .opengradient: ("OpenGradient Base Wallet", "Base (chainID 8453 · $OPG · Isolated)", PaymentNetwork.base.chainID)
+            case .taskmarket: ("Taskmarket Wallet", "Base / Tempo (USDC / OUSD)", PaymentNetwork.base.chainID)
             }
         }
-        public var chainID: UInt64 {
-            switch self {
-            case .venice, .surplus, .opengradient, .taskmarket: PaymentNetwork.base.chainID
-            case .tempo: PaymentNetwork.tempo.chainID
-            case .arc: PaymentNetwork.arc.chainID
-            }
-        }
+        public var title: String { metadata.title }
+        public var networkLabel: String { metadata.networkLabel }
+        public var chainID: UInt64 { metadata.chainID }
     }
     public struct Entry: Codable, Equatable, Identifiable, Sendable {
         public let kind: WalletKind

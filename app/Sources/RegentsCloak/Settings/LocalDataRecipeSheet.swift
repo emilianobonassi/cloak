@@ -51,15 +51,10 @@ struct LocalDataRecipeSheet: View {
                 let effBadge = ov?.badge ?? agentImportBadge
                 let effReport = ov?.report ?? report
                 Section("Dataset Format & Sources") {
-                    ViewThatFits(in: .horizontal) {
-                        LabeledContent("Format") {
-                            Picker("Format", selection: $format) {
-                                ForEach(FormatOption.allCases) { Text($0.rawValue).tag($0) }
-                            }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                        }
-                        Picker("Format", selection: $format) {
+                    LabeledContent("Format") {
+                        AdaptiveSegmentedPicker(title: "Format", selection: $format) {
                             ForEach(FormatOption.allCases) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.menu)
+                        }
                     }
                     if effConvCount > 0 {
                         LabeledContent("Conversations") {

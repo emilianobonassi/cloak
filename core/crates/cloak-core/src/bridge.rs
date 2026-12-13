@@ -51,7 +51,8 @@ impl BridgeAsset { pub const ALL: [Self; 4] = [Self::ArcUsdc, Self::BaseUsdc, Se
 impl RelayBridgeQuote {
     pub fn destination_asset(&self) -> Option<BridgeAsset> { BridgeAsset::from_chain_id(self.destination_chain_id) }
     pub fn total_fee_usd(&self) -> f64 { parse_non_negative_f64(&self.relayer_fee_usd) + parse_non_negative_f64(&self.gas_fee_usd) }
-    pub fn input_usd(&self) -> f64 { parse_non_negative_f64(&self.amount_in_usd) } }
+    pub fn input_usd(&self) -> f64 { parse_non_negative_f64(&self.amount_in_usd) }
+}
 fn split_decimal_input(input: &str, allow_dollar: bool) -> Option<(String, String)> { let mut s = input.trim().to_string(); if s.starts_with('$') {
         if !allow_dollar { return None; } s.remove(0); } s = s.replace(',', ""); if s.is_empty() || s.starts_with(['-', '+']) { return None; } let mut parts = s.split('.');
     let whole = match parts.next()? { "" => "0", w => w }; let frac = parts.next().unwrap_or("");

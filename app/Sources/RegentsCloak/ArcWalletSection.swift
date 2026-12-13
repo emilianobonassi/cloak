@@ -159,10 +159,8 @@ struct ArcFundsSections: View {
 
     private var bridgeSection: some View {
         Section {
-            let railChoices = ForEach(BridgeRail.allCases) { Text($0.title).tag($0) }
-            ViewThatFits(in: .horizontal) {
-                Picker("Protocol", selection: $bridgeProtocol) { railChoices }.pickerStyle(.segmented)
-                Picker("Protocol", selection: $bridgeProtocol) { railChoices }.pickerStyle(.menu)
+            AdaptiveSegmentedPicker(title: "Protocol", selection: $bridgeProtocol, labelsHidden: false, fixedSegmented: false) {
+                ForEach(BridgeRail.allCases) { Text($0.title).tag($0) }
             }
             if bridgeProtocol == .gateway {
                 let depDisabledTip = arcDisabledTip(
@@ -170,26 +168,20 @@ struct ArcFundsSections: View {
                     availableMicros: arc.status?.erc20USDC.microUnits,
                     reserveMicros: BridgeAsset.nativeGasReserveMicros,
                     overTip: "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas).")
-                let depositControls = HStack(spacing: 6) {
-                    Text("$").foregroundStyle(.secondary)
-                    TextField("Gateway deposit amount", text: $gatewayDepositText, prompt: Text("5")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
-                    Button(arc.activeAction == .depositingGateway ? "Depositing…" : "Deposit") {
-                        if let p = ArcUSDC.parseUSD(gatewayDepositText), p.microUnits > 0 { confirmingAction = .depositGateway(p) }
-                    }.controlSize(.small).fixedSize().disabled(depDisabledTip != nil).tip(depDisabledTip ?? "Deposit Arc USDC into Circle Gateway.")
-                }
-                adaptiveLabeledRow("Deposit to Gateway") { depositControls }
-            }
-            let recipientField = TextField("Base recipient address", text: $bridgeRecipient, prompt: Text("0x… Base address")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced())
-            let useVeniceBtn = Group {
-                if let veniceAddress, bridgeRecipient.lowercased() != veniceAddress.lowercased() {
-                    Button("Use Venice Wallet") { bridgeRecipient = veniceAddress }.controlSize(.small).fixedSize()
+                usdAmountRow("Deposit to Gateway", fieldLabel: "Gateway deposit amount", text: $gatewayDepositText, prompt: "5",
+                    buttonTitle: arc.activeAction == .depositingGateway ? "Depositing…" : "Deposit",
+                    disabledTip: depDisabledTip, helpTip: "Deposit Arc USDC into Circle Gateway.") {
+                    if let p = ArcUSDC.parseUSD(gatewayDepositText), p.microUnits > 0 { confirmingAction = .depositGateway(p) }
                 }
             }
-            ViewThatFits(in: .horizontal) {
-                LabeledContent("Base Recipient") { HStack(spacing: 6) { recipientField.frame(minWidth: 140, maxWidth: 230); useVeniceBtn } }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Base Recipient")
-                    HStack(spacing: 6) { recipientField; useVeniceBtn }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                Text("Base Recipient").fixedSize()
+            } trailing: {
+                HStack(spacing: 6) {
+                    TextField("Base recipient address", text: $bridgeRecipient, prompt: Text("0x… Base address")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced()).frame(minWidth: 140, maxWidth: 230)
+                    if let veniceAddress, bridgeRecipient.lowercased() != veniceAddress.lowercased() {
+                        Button("Use Venice Wallet") { bridgeRecipient = veniceAddress }.controlSize(.small).fixedSize()
+                    }
                 }
             }
             let label = arc.activeAction == .estimatingGateway ? "Quoting Fee…" : ((arc.activeAction == .bridgingGateway || arc.activeAction == .bridgingCCTP) ? "Signing…" : (bridgeProtocol == .gateway ? "Bridge (Gateway)" : "Burn (CCTP V2)"))
@@ -198,19 +190,15 @@ struct ArcFundsSections: View {
                 amountText: bridgeAmountText, availableMicros: bridgeAvail, reserveMicros: BridgeAsset.nativeGasReserveMicros,
                 recipient: bridgeRecipient, invalidRecipientTip: "Enter a valid 0x Base recipient address.",
                 overTip: bridgeProtocol == .gateway ? "Amount exceeds your Circle Gateway Arc balance (leave ~$0.01+ for Gateway fee)." : "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas).")
-            let bridgeControls = HStack(spacing: 6) {
-                Text("$").foregroundStyle(.secondary)
-                TextField("Bridge amount", text: $bridgeAmountText, prompt: Text("5")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
-                Button(label) {
-                    guard let p = ArcUSDC.parseUSD(bridgeAmountText), p.microUnits > 0 else { return }
-                    let dest = bridgeRecipient.trimmingCharacters(in: .whitespacesAndNewlines); guard ArcClient.isValidEVMAddress(dest) else { return }
-                    if bridgeProtocol == .gateway {
-                        Task { let q = await arc.estimateGatewayBridge(recipient: dest, amount: p); if arc.stop == nil { confirmingAction = .bridgeGateway(recipient: dest, amount: p, estimate: q) } }
-                    } else { confirmingAction = .bridgeCCTP(recipient: dest, amount: p) }
-                }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(bridgeDisabledTip != nil)
-                    .tip(bridgeDisabledTip ?? "Bridge USDC from Arc Mainnet to Base.")
+            usdAmountRow("Bridge Arc → Base", fieldLabel: "Bridge amount", text: $bridgeAmountText, prompt: "5",
+                buttonTitle: label, prominent: true, disabledTip: bridgeDisabledTip, helpTip: "Bridge USDC from Arc Mainnet to Base.") {
+                guard let p = ArcUSDC.parseUSD(bridgeAmountText), p.microUnits > 0 else { return }
+                let dest = bridgeRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard ArcClient.isValidEVMAddress(dest) else { return }
+                if bridgeProtocol == .gateway {
+                    Task { let q = await arc.estimateGatewayBridge(recipient: dest, amount: p); if arc.stop == nil { confirmingAction = .bridgeGateway(recipient: dest, amount: p, estimate: q) } }
+                } else { confirmingAction = .bridgeCCTP(recipient: dest, amount: p) }
             }
-            adaptiveLabeledRow("Bridge Arc → Base") { bridgeControls }
             if let c = arc.journalCorruption {
                 VStack(alignment: .leading, spacing: 8) {
                     InlineNoticeBanner("Cloak couldn't read your saved Arc bridge journal (\(c.reason)). " + (c.quarantinedFile.map { "The unreadable file was kept as \($0.lastPathComponent). " } ?? "") + "New CCTP burns stay blocked until you reset the journal.", title: "Arc Bridge Journal Quarantined", tone: .attention)
@@ -288,10 +276,22 @@ struct ArcFundsSections: View {
         }
     }
 
-    @ViewBuilder private func adaptiveLabeledRow<Controls: View>(_ title: String, @ViewBuilder controls: () -> Controls) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { Text(title).fixedSize(); Spacer(minLength: 8); controls() }
-            VStack(alignment: .leading, spacing: 6) { Text(title); HStack { Spacer(minLength: 0); controls() } }
+    private func usdAmountRow(
+        _ title: String, fieldLabel: String, text: Binding<String>, prompt: String,
+        buttonTitle: String, prominent: Bool = false, disabledTip: String?, helpTip: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+            Text(title).fixedSize()
+        } trailing: {
+            HStack(spacing: 6) {
+                Text("$").foregroundStyle(.secondary)
+                TextField(fieldLabel, text: text, prompt: Text(prompt)).labelsHidden().textFieldStyle(.roundedBorder)
+                    .font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
+                Button(buttonTitle, action: action)
+                    .buttonStyle(prominent ? .cloakProminent : .cloakPush)
+                    .controlSize(.small).fixedSize().disabled(disabledTip != nil).tip(disabledTip ?? helpTip)
+            }
         }
     }
 
@@ -321,17 +321,14 @@ struct ArcFundsSections: View {
                 recipient: sendRecipient,
                 invalidRecipientTip: "Enter a valid 0x Arc recipient address.",
                 overTip: "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas).")
-            let sendControls = HStack(spacing: 6) {
-                Text("$").foregroundStyle(.secondary)
-                TextField("Send amount", text: $sendAmountText, prompt: Text("1")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 80, maxWidth: 120)
-                Button(arc.activeAction == .transferring ? "Sending…" : "Send") {
-                    guard let p = ArcUSDC.parseUSD(sendAmountText), p.microUnits > 0 else { return }
-                    let dest = sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines); guard ArcClient.isValidEVMAddress(dest) else { return }
-                    confirmingAction = .sendArc(recipient: dest, amount: p)
-                }.controlSize(.small).fixedSize().disabled(sendDisabledTip != nil)
-                    .tip(sendDisabledTip ?? "Send ERC-20 USDC on Arc Mainnet.")
+            usdAmountRow("Send Arc USDC", fieldLabel: "Send amount", text: $sendAmountText, prompt: "1",
+                buttonTitle: arc.activeAction == .transferring ? "Sending…" : "Send",
+                disabledTip: sendDisabledTip, helpTip: "Send ERC-20 USDC on Arc Mainnet.") {
+                guard let p = ArcUSDC.parseUSD(sendAmountText), p.microUnits > 0 else { return }
+                let dest = sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard ArcClient.isValidEVMAddress(dest) else { return }
+                confirmingAction = .sendArc(recipient: dest, amount: p)
             }
-            adaptiveLabeledRow("Send Arc USDC") { sendControls }
         }
     }
 }

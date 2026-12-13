@@ -5,7 +5,10 @@
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use crate::asked::{ParsedOpenAiCompletion, parse_bridge_request_object, push_sse_event};
+use crate::asked::{
+    ParsedOpenAiCompletion, build_openai_function_tool, flatten_single_text_part,
+    parse_bridge_request_object, push_sse_event,
+};
 use crate::error::DoorFailure;
 
 #[derive(Debug, Clone)]
@@ -107,16 +110,20 @@ impl ResponsesBridge {
             return Ok(("application/json", serde_json::to_vec(&full_response).map_err(|_| DoorFailure::invalid_upstream())?));
         }
         let mut sse = Vec::new();
+        let mut emit = |event: &str, mut body: Value| -> Result<(), DoorFailure> {
+            body["type"] = json!(event);
+            push_sse_event(&mut sse, event, body)
+        };
         let in_progress = json!({
             "id": resp_id, "object": "response", "created_at": created_at,
             "status": "in_progress", "model": requested_model, "output": []
         });
-        push_sse_event(&mut sse, "response.created", json!({"type": "response.created", "response": in_progress}))?;
-        push_sse_event(&mut sse, "response.in_progress", json!({"type": "response.in_progress", "response": in_progress}))?;
+        emit("response.created", json!({"response": in_progress}))?;
+        emit("response.in_progress", json!({"response": in_progress}))?;
         let mut out_idx = 0usize;
         if include_msg {
-            push_sse_event(&mut sse, "response.output_item.added", json!({
-                "type": "response.output_item.added", "output_index": out_idx,
+            emit("response.output_item.added", json!({
+                "output_index": out_idx,
                 "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}
             }))?;
             let (field, delta_event, done_event, value) = match refusal {
@@ -125,49 +132,29 @@ impl ResponsesBridge {
             };
             let mut initial = part.clone();
             initial[field] = json!("");
-            push_sse_event(&mut sse, "response.content_part.added", json!({
-                "type": "response.content_part.added", "item_id": msg_id, "output_index": out_idx,
-                "content_index": 0, "part": initial
-            }))?;
+            emit("response.content_part.added", json!({"item_id": msg_id, "output_index": out_idx, "content_index": 0, "part": initial}))?;
             if !value.is_empty() {
-                push_sse_event(&mut sse, delta_event, json!({
-                    "type": delta_event, "item_id": msg_id, "output_index": out_idx,
-                    "content_index": 0, "delta": value
-                }))?;
+                emit(delta_event, json!({"item_id": msg_id, "output_index": out_idx, "content_index": 0, "delta": value}))?;
             }
-            push_sse_event(&mut sse, done_event, json!({
-                "type": done_event, "item_id": msg_id, "output_index": out_idx,
-                "content_index": 0, (field): value
-            }))?;
-            push_sse_event(&mut sse, "response.content_part.done", json!({
-                "type": "response.content_part.done", "item_id": msg_id, "output_index": out_idx,
-                "content_index": 0, "part": part
-            }))?;
-            push_sse_event(&mut sse, "response.output_item.done", json!({
-                "type": "response.output_item.done", "output_index": out_idx, "item": output_items[out_idx]
-            }))?;
+            emit(done_event, json!({"item_id": msg_id, "output_index": out_idx, "content_index": 0, (field): value}))?;
+            emit("response.content_part.done", json!({"item_id": msg_id, "output_index": out_idx, "content_index": 0, "part": part}))?;
+            emit("response.output_item.done", json!({"output_index": out_idx, "item": output_items[out_idx]}))?;
             out_idx += 1;
         }
         for (item_id, call_id, name, args) in &tool_calls_out {
-            push_sse_event(&mut sse, "response.output_item.added", json!({
-                "type": "response.output_item.added", "output_index": out_idx,
+            emit("response.output_item.added", json!({
+                "output_index": out_idx,
                 "item": {"id": item_id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": ""}
             }))?;
             if !args.is_empty() {
-                push_sse_event(&mut sse, "response.function_call_arguments.delta", json!({
-                    "type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": out_idx, "delta": args
-                }))?;
+                emit("response.function_call_arguments.delta", json!({"item_id": item_id, "output_index": out_idx, "delta": args}))?;
             }
-            push_sse_event(&mut sse, "response.function_call_arguments.done", json!({
-                "type": "response.function_call_arguments.done", "item_id": item_id, "output_index": out_idx, "arguments": args
-            }))?;
-            push_sse_event(&mut sse, "response.output_item.done", json!({
-                "type": "response.output_item.done", "output_index": out_idx, "item": output_items[out_idx]
-            }))?;
+            emit("response.function_call_arguments.done", json!({"item_id": item_id, "output_index": out_idx, "arguments": args}))?;
+            emit("response.output_item.done", json!({"output_index": out_idx, "item": output_items[out_idx]}))?;
             out_idx += 1;
         }
         let terminal = if incomplete.is_some() { "response.incomplete" } else { "response.completed" };
-        push_sse_event(&mut sse, terminal, json!({"type": terminal, "response": full_response}))?;
+        emit(terminal, json!({"response": full_response}))?;
         Ok(("text/event-stream", sse))
     }
 }
@@ -255,33 +242,23 @@ fn translate_content(raw: Option<&Value>) -> Result<Value, DoorFailure> {
             }
         }
     }
-    if out_parts.len() == 1
-        && out_parts[0].get("type").and_then(Value::as_str) == Some("text")
-        && let Some(t) = out_parts[0].get("text").and_then(Value::as_str)
-    { return Ok(Value::String(t.to_string())); }
-    Ok(Value::Array(out_parts))
+    Ok(flatten_single_text_part(out_parts))
 }
 
 fn translate_tools(raw_tools: &[Value]) -> Vec<Value> {
-    raw_tools.iter()
+    raw_tools
+        .iter()
         .filter_map(|tool| {
             let obj = tool.as_object()?;
-            if obj.get("type").and_then(Value::as_str) != Some("function") { return None; }
-            if obj.get("function").is_some_and(Value::is_object) { return Some(tool.clone()); }
-            let name = obj.get("name")?.as_str().filter(|s| !s.is_empty())?;
-            let mut func = Map::from_iter([
-                ("name".into(), Value::String(name.into())),
-                (
-                    "parameters".into(),
-                    obj.get("parameters").cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                ),
-            ]);
-            if let Some(desc) = obj.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                func.insert("description".into(), Value::String(desc.into()));
+            if obj.get("type").and_then(Value::as_str) != Some("function") {
+                return None;
             }
-            Some(json!({"type": "function", "function": Value::Object(func)}))
-        }).collect()
+            if obj.get("function").is_some_and(Value::is_object) {
+                return Some(tool.clone());
+            }
+            build_openai_function_tool(obj, "parameters")
+        })
+        .collect()
 }
 
 fn translate_tool_choice(raw: &Value) -> Option<Value> {

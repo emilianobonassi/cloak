@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, CheckCircle2, Copy, ExternalLink, RefreshCw } from "lucide-react";
+import { ArrowRight, CheckCircle2, ExternalLink, RefreshCw } from "lucide-react";
 import { cloakIpc } from "../lib/ipc";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { errText } from "../lib/format";
+import { useKeyedAsync } from "../lib/hooks";
 import { snapToCleanBucket } from "../lib/shieldedWallet";
 import { formatMicroUsd, parseUsdToMicro, type CloakBaseWalletDto, type SecurityProfile } from "../types/cloak";
 import type { EphemeralVaultStatusDto } from "../types/shieldedWallet";
 import { Modal } from "./Controls";
-import { AlertBanner, ShowMoreFooter } from "./primitives";
+import { AlertBanner, CopyButton, ShowMoreFooter } from "./primitives";
 
 const RAIL_KEY = "cloak.privateDepositRail.v1";
 const hasGas = (wei: string) => { try { return BigInt(wei || "0") >= 100_000_000_000_000n; } catch { return false; } };
@@ -26,47 +27,43 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
 }) {
   const [rail, setRail] = useState<"ppv2" | "railgun">(savedRail), [wallets, setWallets] = useState<CloakBaseWalletDto[]>([]), [srcKind, setSrcKind] = useState<string>(initialSourceKind);
   const [dest, setDest] = useState(initialDest ?? ""), [amount, setAmount] = useState("10.00"), [useGaslessEth, setUseGaslessEth] = useState(false);
-  const [freshDbDest, setFreshDbDest] = useState<string | null>(null), [allocDb, setAllocDb] = useState(false);
-  const [dbVaults, setDbVaults] = useState<EphemeralVaultStatusDto[]>([]), [own0zk, setOwn0zk] = useState<string | null>(null), [sweepingIdx, setSweepingIdx] = useState<number | null>(null), [vaultsLimit, setVaultsLimit] = useState(4);
-  const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
+  const [freshDbDest, setFreshDbDest] = useState<string | null>(null);
+  const [dbVaults, setDbVaults] = useState<EphemeralVaultStatusDto[]>([]), [own0zk, setOwn0zk] = useState<string | null>(null), [vaultsLimit, setVaultsLimit] = useState(4);
   const [step1Receipt, setStep1Receipt] = useState<{ ref: string; detail: string; next: { rail: "ppv2" | "railgun"; network: "base" | "ethereum"; amount: string } } | null>(null);
   const [directShieldReceipt, setDirectShieldReceipt] = useState<{ txHash: string; detail: string; tone: "ok" | "warn" | "err" } | null>(null);
+  const op = useKeyedAsync(), loading = op.isBusy("load"), allocDb = op.isBusy("alloc"), busy = op.isBusy("submit"), sweeping = op.hasBusyPrefix("sweep:");
 
   const loadDbVaults = async () => { const r = await shieldedWalletIpc.ephemeralVaults().catch(() => null); if (r?.vaults) setDbVaults(r.vaults.filter((v) => v.target.toLowerCase().includes("darkbloom") && v.status !== "swept")); };
-  const loadSources = async () => {
-    setLoading(true);
-    try {
-      const [wRes, shRes] = await Promise.all([cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).catch(() => ({ wallets: [] })), shieldedWalletIpc.status().catch(() => null)]);
-      const list = wRes.wallets ?? []; setWallets(list);
-      if (shRes?.opened?.publicAddress && !initialDest) setDest(shRes.opened.publicAddress); else if (initialDest) setDest(initialDest);
-      if (shRes?.opened?.privateAddress) setOwn0zk(shRes.opened.privateAddress);
-      if (initialSourceKind === "darkbloom") setSrcKind("darkbloom"); else { const m = list.find((w) => w.kind === initialSourceKind) ?? list[0]; if (m) setSrcKind(m.kind); }
-      await loadDbVaults();
-    } finally { setLoading(false); }
-  };
-  useEffect(() => { if (!open) return; setError(null); setStep1Receipt(null); setDirectShieldReceipt(null); setFreshDbDest(null); setVaultsLimit(4); setSrcKind(initialSourceKind); if (initialDest) setDest(initialDest); void loadSources(); }, [open, initialSourceKind, initialDest]);
+  const loadSources = () => op.run("load", async () => {
+    const [wRes, shRes] = await Promise.all([cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).catch(() => ({ wallets: [] })), shieldedWalletIpc.status().catch(() => null)]);
+    const list = wRes.wallets ?? []; setWallets(list);
+    if (shRes?.opened?.publicAddress && !initialDest) setDest(shRes.opened.publicAddress); else if (initialDest) setDest(initialDest);
+    if (shRes?.opened?.privateAddress) setOwn0zk(shRes.opened.privateAddress);
+    if (initialSourceKind === "darkbloom") setSrcKind("darkbloom"); else { const m = list.find((w) => w.kind === initialSourceKind) ?? list[0]; if (m) setSrcKind(m.kind); }
+    await loadDbVaults();
+  });
+  useEffect(() => { if (!open) return; op.clearError(); setStep1Receipt(null); setDirectShieldReceipt(null); setFreshDbDest(null); setVaultsLimit(4); setSrcKind(initialSourceKind); if (initialDest) setDest(initialDest); void loadSources(); }, [open, initialSourceKind, initialDest]);
 
   const isDarkbloom = srcKind === "darkbloom", active = isDarkbloom ? null : (wallets.find((w) => w.kind === srcKind) ?? wallets[0] ?? null);
   const needsGasless = Boolean(!isDarkbloom && rail === "ppv2" && active && !hasGas(active.nativeWei)), useRelay = !isDarkbloom && (rail === "railgun" || (needsGasless && useGaslessEth));
   useEffect(() => { if (needsGasless) setUseGaslessEth(true); }, [needsGasless]);
   const bucketHint = snapToCleanBucket(Number(amount.trim().replace(/[$,]/g, "")), "USDC"), gateOk = torRunning && securityProfile !== "localOnly";
   const pickRail = (r: "ppv2" | "railgun") => {
-    setRail(r); setError(null); setDirectShieldReceipt(null);
+    setRail(r); op.clearError(); setDirectShieldReceipt(null);
     if (typeof localStorage !== "undefined") localStorage.setItem(RAIL_KEY, r);
     if (srcKind === "darkbloom" && gateOk) {
-      void shieldedWalletIpc.setNetwork(r === "ppv2" ? "base" : "ethereum").then(() => loadDbVaults(), (e) => setError(errText(e)));
+      void shieldedWalletIpc.setNetwork(r === "ppv2" ? "base" : "ethereum").then(() => loadDbVaults(), (e) => op.setError(errText(e)));
     }
   };
 
-  const deriveDarkbloomAddr = async () => {
-    setAllocDb(true); setError(null);
-    try { const r = await shieldedWalletIpc.allocateEphemeralRecipient("darkbloom_payout", "Darkbloom Payout", rail === "ppv2" ? 8453 : 1); setFreshDbDest(r.address); onAnnounce("Derived fresh one-time Darkbloom staging address"); await loadDbVaults(); }
-    catch (e) { setError(errText(e)); } finally { setAllocDb(false); }
-  };
-  const shieldDbVault = async (v: EphemeralVaultStatusDto) => {
-    if (!gateOk || sweepingIdx !== null) return;
-    setSweepingIdx(v.addressIndex); setError(null); setDirectShieldReceipt(null);
-    try {
+  const deriveDarkbloomAddr = () => op.run("alloc", async () => {
+    const r = await shieldedWalletIpc.allocateEphemeralRecipient("darkbloom_payout", "Darkbloom Payout", rail === "ppv2" ? 8453 : 1);
+    setFreshDbDest(r.address); onAnnounce("Derived fresh one-time Darkbloom staging address"); await loadDbVaults();
+  });
+  const shieldDbVault = (v: EphemeralVaultStatusDto) => {
+    if (!gateOk || sweeping) return;
+    setDirectShieldReceipt(null);
+    return op.run(`sweep:${v.addressIndex}`, async () => {
       await shieldedWalletIpc.setNetwork(rail === "ppv2" ? "base" : "ethereum");
       const r = await shieldedWalletIpc.sweepEphemeral({ addressIndex: v.addressIndex, destinationPrivateAddress: own0zk ?? undefined });
       const proto = r.destinationProtocol === "privacy_pools_v2" ? "Privacy Pools v2" : "RAILGUN 0zk";
@@ -79,15 +76,14 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
         setDirectShieldReceipt({ txHash: r.txHash, tone: "ok", detail: `Step 2 complete: shielded ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} from Vault #${v.addressIndex} directly into ${proto} over Tor.` });
       }
       onAnnounce(`Step 2 ${st || "submitted"}: ${r.sweptAmountDecimal} ${r.sweptTokenSymbol} → ${proto}`); await loadDbVaults();
-    } catch (e) { setError(errText(e)); } finally { setSweepingIdx(null); }
+    });
   };
-  const submit = async () => {
+  const submit = () => {
     const micros = parseUsdToMicro(amount);
-    if (!gateOk) return setError("Tor must be running and Local Only must be off before depositing into Private Funds.");
-    if (!micros || micros <= 0) return setError("Enter a positive Base USDC amount.");
-    if (!/^0x[0-9a-fA-F]{40}$/.test(dest.trim())) return setError("Open & unlock Private Funds first (or enter a valid 0x staging address).");
-    setBusy(true); setError(null);
-    try {
+    if (!gateOk) return op.setError("Tor must be running and Local Only must be off before depositing into Private Funds.");
+    if (!micros || micros <= 0) return op.setError("Enter a positive Base USDC amount.");
+    if (!/^0x[0-9a-fA-F]{40}$/.test(dest.trim())) return op.setError("Open & unlock Private Funds first (or enter a valid 0x staging address).");
+    return op.run("submit", async () => {
       if (useRelay) {
         const r = await cloakIpc.taskmarketAction<{ requestId: string; amountOutFormatted: string }>("relay_base_permit_tor", { sourceKind: active?.kind ?? srcKind, to: dest.trim(), destinationAsset: "ETH", amountMicroUsd: micros });
         const cleanEth = snapToCleanBucket(Number(r.amountOutFormatted), "ETH")?.suggested ?? r.amountOutFormatted;
@@ -98,7 +94,7 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
         setStep1Receipt({ ref: r.txHash, detail: `Step 1 complete — NOT private yet. Transferred $${formatMicroFloor(micros)} Base USDC publicly over Tor to your staging address. Complete Step 2 below to shield into clean bucket ${cleanUsdc} USDC.`, next: { rail: "ppv2", network: "base", amount: cleanUsdc } });
       }
       onAnnounce("Step 1 complete — open Private Funds to shield into the pool"); void loadSources();
-    } catch (e) { setError(errText(e)); } finally { setBusy(false); }
+    });
   };
 
   const step2Done = directShieldReceipt?.tone === "ok";
@@ -126,14 +122,14 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
           <div className="space-y-2 rounded-[8px] border border-hairline bg-subtle p-3 text-[12px]">
             <p className="text-sec"><strong>Step 1 (Public):</strong> Derive a fresh one-time staging 0x address below (so Darkbloom payouts never cluster with Taskmarket or personal deposits) and withdraw a round bucket from <code>console.darkbloom.dev</code>. <strong>Step 2 (Private):</strong> Shield directly below into {rail === "ppv2" ? "Privacy Pools v2 (Base)" : "RAILGUN 0zk (Ethereum)"} over Tor.</p>
             <p className="text-[11px] text-sec">{rail === "ppv2" ? "Gas tip (Base): ETH shields directly. For Base USDC, include ~0.0002 Base ETH on that same fresh staging address (never from your main wallet) so Step 2 can approve & shield." : "Gas tip (Ethereum): ETH shields directly into RAILGUN 0zk. ERC-20 USDC requires ETH gas on that same fresh staging address (never from your main wallet)."}</p>
-            {freshDbDest && <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-hairline bg-card px-2.5 py-1.5"><code className="font-mono-cloak text-[11.5px] break-all">{freshDbDest}</code><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 py-0.5 text-[11px]" onClick={() => { void navigator.clipboard?.writeText(freshDbDest); onAnnounce("Copied Darkbloom staging address"); }}><Copy className="h-3 w-3" />Copy</button></div>}
+            {freshDbDest && <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-hairline bg-card px-2.5 py-1.5"><code className="font-mono-cloak text-[11.5px] break-all">{freshDbDest}</code><CopyButton value={freshDbDest} label="Copy" onAnnounce={onAnnounce} announceMsg="Copied Darkbloom staging address" className="cloak-btn-secondary py-0.5 text-[11px]" /></div>}
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="cloak-btn-secondary py-1 text-[11.5px]" disabled={!gateOk || allocDb} onClick={() => void deriveDarkbloomAddr()}>{allocDb ? "Deriving…" : freshDbDest ? "New Staging Address" : "Step 1: Fresh Staging Address"}</button>
               <a href="https://console.darkbloom.dev/" target="_blank" rel="noreferrer" className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11.5px]">Open Darkbloom Payouts <ExternalLink className="h-3 w-3" /></a>
               <button type="button" className="cloak-btn-secondary py-1 text-[11.5px]" disabled={!gateOk || loading} onClick={() => void loadDbVaults()}>Refresh Balances</button>
               {onCompleted && <button type="button" className="cloak-btn-secondary py-1 text-[11.5px]" disabled={!gateOk} onClick={() => { onCompleted({ rail, network: rail === "ppv2" ? "base" : "ethereum", amount: "" }); onClose(); }}>Open Private Funds…</button>}
             </div>
-            {dbVaults.length > 0 && <div className="space-y-1.5 border-t border-hairline pt-2"><p className="text-[11px] font-medium text-sec">Darkbloom Staging Addresses (Step 2 Direct Shield)</p>{dbVaults.slice(0, vaultsLimit).map((v) => { const fallbackCan = !v.balanceReadFailed && (Number(v.liveUsdcDecimal || "0") > 0 || Number(v.liveEthDecimal || "0") > (rail === "ppv2" ? 0.0002 : 0.003)); const canShield = v.canSweepOnActiveNetwork ?? fallbackCan; const balLine = v.balanceReadFailed ? "Balance read failed over RPC — refresh" : `${v.liveUsdcDecimal} USDC · ${v.liveEthDecimal} ETH${v.liveWethDecimal ? ` · ${v.liveWethDecimal} WETH` : ""}${v.polledChainId ? ` (${v.polledChainId === 8453 ? "Base" : v.polledChainId === 1 ? "Ethereum" : `Chain ${v.polledChainId}`})` : ""}`; return <div key={v.addressIndex} className="flex flex-wrap items-center justify-between gap-2 rounded border border-hairline bg-card px-2.5 py-1.5 text-[11.5px]"><div className="min-w-0"><span className="font-semibold">Vault #{v.addressIndex}</span> <code className="font-mono-cloak text-sec">{v.ephemeralAddress.slice(0, 8)}…{v.ephemeralAddress.slice(-6)}</code><p className="tabular-nums text-[11px] text-sec">{balLine}</p>{!canShield && v.sweepBlockedReason && <p className="text-[10.5px] text-warn">{v.sweepBlockedReason}</p>}</div>{canShield ? <button type="button" className="cloak-btn-primary py-1 text-[11px]" disabled={!gateOk || sweepingIdx !== null} onClick={() => void shieldDbVault(v)}>{sweepingIdx === v.addressIndex ? "Shielding…" : `Step 2: Shield into ${rail === "ppv2" ? "PPv2" : "0zk"}`}</button> : <span className="text-[11px] text-sec">{v.sweepBlockedReason ? "Blocked" : "Awaiting payout"}</span>}</div>; })}<ShowMoreFooter shown={vaultsLimit} total={dbVaults.length} step={10} onMore={() => setVaultsLimit((n) => n + 10)} className="pt-1" /></div>}
+            {dbVaults.length > 0 && <div className="space-y-1.5 border-t border-hairline pt-2"><p className="text-[11px] font-medium text-sec">Darkbloom Staging Addresses (Step 2 Direct Shield)</p>{dbVaults.slice(0, vaultsLimit).map((v) => { const fallbackCan = !v.balanceReadFailed && (Number(v.liveUsdcDecimal || "0") > 0 || Number(v.liveEthDecimal || "0") > (rail === "ppv2" ? 0.0002 : 0.003)); const canShield = v.canSweepOnActiveNetwork ?? fallbackCan; const balLine = v.balanceReadFailed ? "Balance read failed over RPC — refresh" : `${v.liveUsdcDecimal} USDC · ${v.liveEthDecimal} ETH${v.liveWethDecimal ? ` · ${v.liveWethDecimal} WETH` : ""}${v.polledChainId ? ` (${v.polledChainId === 8453 ? "Base" : v.polledChainId === 1 ? "Ethereum" : `Chain ${v.polledChainId}`})` : ""}`; return <div key={v.addressIndex} className="flex flex-wrap items-center justify-between gap-2 rounded border border-hairline bg-card px-2.5 py-1.5 text-[11.5px]"><div className="min-w-0"><span className="font-semibold">Vault #{v.addressIndex}</span> <code className="font-mono-cloak text-sec">{v.ephemeralAddress.slice(0, 8)}…{v.ephemeralAddress.slice(-6)}</code><p className="tabular-nums text-[11px] text-sec">{balLine}</p>{!canShield && v.sweepBlockedReason && <p className="text-[10.5px] text-warn">{v.sweepBlockedReason}</p>}</div>{canShield ? <button type="button" className="cloak-btn-primary py-1 text-[11px]" disabled={!gateOk || sweeping} onClick={() => void shieldDbVault(v)}>{op.isBusy(`sweep:${v.addressIndex}`) ? "Shielding…" : `Step 2: Shield into ${rail === "ppv2" ? "PPv2" : "0zk"}`}</button> : <span className="text-[11px] text-sec">{v.sweepBlockedReason ? "Blocked" : "Awaiting payout"}</span>}</div>; })}<ShowMoreFooter shown={vaultsLimit} total={dbVaults.length} step={10} onMore={() => setVaultsLimit((n) => n + 10)} className="pt-1" /></div>}
           </div>
         ) : <>
           {needsGasless && <label className="flex items-start gap-2 rounded-[7px] border border-hairline bg-subtle p-2.5 text-[12px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={useGaslessEth} onChange={(e) => setUseGaslessEth(e.target.checked)} /><span><strong>Gasless Tor Permit ($0 Base ETH needed):</strong> Cross-wallet gas sponsoring is disabled to prevent linking Work and Cloud addresses. Bridge Base USDC → Ethereum ETH via EIP-3009 over Tor instead.</span></label>}
@@ -144,7 +140,7 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
           </div>
           {bucketHint && <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-[11.5px]"><span className="text-warn">Odd amount reduces pool anonymity set.</span><button type="button" className="cloak-btn-secondary py-0.5 text-[11px]" onClick={() => setAmount(bucketHint.suggested)}>Snap to {bucketHint.suggested} USDC{bucketHint.rem ? ` (leave ${bucketHint.rem})` : ""}</button></div>}
         </>}
-        {error && <AlertBanner tone="err" title="Deposit step error"><p>{error}</p></AlertBanner>}
+        {op.error && <AlertBanner tone="err" title="Deposit step error"><p>{op.error}</p></AlertBanner>}
         {directShieldReceipt && <AlertBanner tone={directShieldReceipt.tone} title={directShieldReceipt.tone === "ok" ? "Step 2 complete — shielded into pool" : directShieldReceipt.tone === "err" ? "Step 2 reverted on-chain" : "Step 2 submitted — awaiting settlement"}><p>{directShieldReceipt.detail}</p><p className="mt-1 font-mono-cloak text-[11px] break-all">{directShieldReceipt.txHash}</p></AlertBanner>}
         {step1Receipt && <AlertBanner tone="warn" title="Step 1 complete — NOT private yet" actions={onCompleted ? <button type="button" className="cloak-btn-primary py-1 text-[11.5px]" onClick={() => { onCompleted(step1Receipt.next); onClose(); }}>Step 2: Shield into Pool Now</button> : undefined}><p>{step1Receipt.detail}</p><p className="mt-1 font-mono-cloak text-[11px] break-all">{step1Receipt.ref}</p></AlertBanner>}
         <div className="flex justify-end gap-2 pt-1">

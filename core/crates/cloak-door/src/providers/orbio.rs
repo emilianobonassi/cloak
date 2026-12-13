@@ -1,7 +1,5 @@
 //! Orbio Gateway (`https://api.orbio.so/api/v1`) and Orbio Incognito Door adapters.
 
-use std::collections::BTreeMap;
-
 use axum::http::StatusCode;
 use cloak_core::orbio::{
     DEFAULT_ORBIO_PHALA_MODEL, ORBIO_API_V1_BASE, OrbioServingProvider,
@@ -18,8 +16,6 @@ pub struct OrbioGatewayHooks;
 impl OpenAiCompatHooks for OrbioGatewayHooks {
     fn provider_id(&self) -> &'static str { "orbio_gateway" }
     fn base_url(&self) -> String { ORBIO_API_V1_BASE.into() }
-    fn extra_headers(&self) -> BTreeMap<String, String> { BTreeMap::new() }
-    fn prepare_chat_body(&self, _body: &mut Value) -> Result<(), DoorFailure> { Ok(()) }
 }
 
 /// Fail-closed Cloak Incognito capability check for `orbio_incognito`: rejects streaming,

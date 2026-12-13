@@ -264,6 +264,22 @@ private struct TurnCard: View {
         }
     }
 
+    private func stopNotice(
+        _ text: String,
+        title: String,
+        tone: Tone = .attention,
+        symbol: String? = nil,
+        dismiss: @escaping () -> Void,
+        action: (title: String, run: () -> Void)? = nil
+    ) -> some View {
+        InlineNoticeBanner(text: text, title: title, tone: tone, symbol: symbol) {
+            HStack(spacing: 6) {
+                if let action { Button(action.title, action: action.run).controlSize(.small) }
+                Button("Dismiss", action: dismiss).controlSize(.small)
+            }
+        }
+    }
+
     private func sendStopBanner(_ sendStop: Chat.SendStop) -> some View {
         let dismiss: () -> Void = { chat.sendStops[turn.id]?.dismissed = true }
         return Group {
@@ -271,46 +287,25 @@ private struct TurnCard: View {
             case .tempo(let stop): StopRow(stop: stop, viaTor: chat.settings.tokenTor, showWallet: { chat.showingWallet = true }, dismiss: dismiss)
             case .venice(let stop): VeniceStopRow(stop: stop, showFunds: { chat.showingWallet = true }, dismiss: dismiss)
             case .surplus(let stop):
-                InlineNoticeBanner(text: stop.message, title: stop.title, tone: .attention) {
-                    HStack(spacing: 6) {
-                        if [.noFunds, .badKey, .exceedsTurnSpendCap, .zdrUnavailable, .privacyLevelUnavailable].contains(stop.kind) {
-                            Button("Funds…") { chat.showingWallet = true }.controlSize(.small)
-                        }
-                        Button("Dismiss", action: dismiss).controlSize(.small)
-                    }
-                }
+                let showFunds = [.noFunds, .badKey, .exceedsTurnSpendCap, .zdrUnavailable, .privacyLevelUnavailable].contains(stop.kind)
+                stopNotice(stop.message, title: stop.title, dismiss: dismiss, action: showFunds ? ("Funds…", { chat.showingWallet = true }) : nil)
             case .zkapi(let stop): PayStopRow(stop: stop, showWallet: { chat.showingWallet = true }, dismiss: dismiss)
             case .near(let stop):
                 let row = NearStopRow(stop: stop, viaTor: chat.settings.nearTor, showSettings: showNearSettings, dismiss: dismiss)
                 if let failure = stop.signatureFailure { NearReplyVerification(rejected: failure) { row } } else { row }
             case .phala(let stop):
-                InlineNoticeBanner(text: PhalaMode.words(for: stop, viaTor: chat.settings.tokenTor), title: "Phala", tone: .attention) {
-                    HStack(spacing: 6) {
-                        Button("Configure…") { AppDelegate.current?.showPrivateCloudSettings(.phala) }.controlSize(.small)
-                        Button("Dismiss", action: dismiss).controlSize(.small)
-                    }
-                }
+                stopNotice(PhalaMode.words(for: stop, viaTor: chat.settings.tokenTor), title: "Phala", dismiss: dismiss,
+                           action: ("Configure…", { AppDelegate.current?.showPrivateCloudSettings(.phala) }))
             case .compat(let provider, let message, _):
-                InlineNoticeBanner(text: message, title: "\(provider) · Request Failed", tone: .attention) {
-                    HStack(spacing: 6) {
-                        Button("Configure…") {
-                            let tab = PayProvider.allCases.first { $0.shortTitle == provider }?.cloudTab ?? .wallets
-                            AppDelegate.current?.showPrivateCloudSettings(tab)
-                        }.controlSize(.small)
-                        Button("Dismiss", action: dismiss).controlSize(.small)
-                    }
-                }
+                stopNotice(message, title: "\(provider) · Request Failed", dismiss: dismiss, action: ("Configure…", {
+                    let tab = PayProvider.allCases.first { $0.shortTitle == provider }?.cloudTab ?? .wallets
+                    AppDelegate.current?.showPrivateCloudSettings(tab)
+                }))
             case .secretBlocked(let detail):
-                InlineNoticeBanner(text: detail, title: "Firewall · Blocked", tone: .blocked, symbol: "exclamationmark.shield.fill") {
-                    Button("Dismiss", action: dismiss).controlSize(.small)
-                }
+                stopNotice(detail, title: "Firewall · Blocked", tone: .blocked, symbol: "exclamationmark.shield.fill", dismiss: dismiss)
             case .neuralPIIBlocked(let detail):
-                InlineNoticeBanner(text: detail, title: "Firewall · Unavailable", tone: .attention, symbol: "exclamationmark.shield.fill") {
-                    HStack(spacing: 6) {
-                        Button("Send Anyway") { chat.send(turn.id, in: conversation, allowDegradedNeural: true) }.controlSize(.small)
-                        Button("Dismiss", action: dismiss).controlSize(.small)
-                    }
-                }
+                stopNotice(detail, title: "Firewall · Unavailable", symbol: "exclamationmark.shield.fill", dismiss: dismiss,
+                           action: ("Send Anyway", { chat.send(turn.id, in: conversation, allowDegradedNeural: true) }))
             }
         }.padding(12).background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
     }

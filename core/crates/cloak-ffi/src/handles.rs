@@ -17,6 +17,10 @@ use uuid::Uuid;
 
 use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_timestamp, val};
 
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const MAX_PENDING_BROKER_CALLBACKS: usize = 64;
 
 struct BrokerCallback {
@@ -166,10 +170,7 @@ pub(crate) fn shared_spend_ledger(path: PathBuf, max_stored_receipts: usize) -> 
         .and_then(|p| std::fs::canonicalize(p).ok())
         .and_then(|p| path.file_name().map(|f| p.join(f)))
         .unwrap_or_else(|| path.clone());
-    let mut g = SHARED_SPEND_LEDGERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut g = lock_unpoison(SHARED_SPEND_LEDGERS.get_or_init(|| Mutex::new(HashMap::new())));
     if let Some(existing) = g.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
@@ -199,12 +200,9 @@ pub fn open(kind: &str, config: Value) -> FfiResult<u64> {
         }
         "spend_ledger" => {
             let c = ffi_params!(default config; in_memory: Option<bool>, path: Option<PathBuf>, max_stored_receipts: Option<usize>);
-            let cap = c.max_stored_receipts.unwrap_or(if c.in_memory.unwrap_or(false) { 200 } else { 10_000 });
-            let ledger = match (c.in_memory.unwrap_or(false), c.path) {
-                (false, Some(path)) => SpendLedger::open(Some(path), cap),
-                _ => SpendLedger::open(None, cap),
-            };
-            HandleInner::SpendLedger(Arc::new(Mutex::new(ledger)))
+            let in_mem = c.in_memory.unwrap_or(false);
+            let cap = c.max_stored_receipts.unwrap_or(if in_mem { 200 } else { 10_000 });
+            HandleInner::SpendLedger(Arc::new(Mutex::new(SpendLedger::open((!in_mem).then_some(c.path).flatten(), cap))))
         }
         "mcp_firewall" => {
             let c = ffi_params!(config; policy: MCPFirewallPolicy, server_name: String);
@@ -258,20 +256,8 @@ pub fn open(kind: &str, config: Value) -> FfiResult<u64> {
             }
             let (origin, wall_ov, mono_ov) = (Instant::now(), Arc::clone(&clock_override), Arc::clone(&clock_override));
             broker = broker.with_clocks(
-                Arc::new(move || {
-                    if let Some((w, _)) = *wall_ov.lock().unwrap_or_else(|e| e.into_inner()) {
-                        w
-                    } else {
-                        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
-                    }
-                }),
-                Arc::new(move || {
-                    if let Some((_, m)) = *mono_ov.lock().unwrap_or_else(|e| e.into_inner()) {
-                        m
-                    } else {
-                        origin.elapsed().as_secs_f64()
-                    }
-                }),
+                Arc::new(move || lock_unpoison(&wall_ov).map_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(), |(w, _)| w)),
+                Arc::new(move || lock_unpoison(&mono_ov).map_or_else(|| origin.elapsed().as_secs_f64(), |(_, m)| m)),
             );
             HandleInner::SecretsBroker(Arc::new(SecretsBrokerHandle {
                 broker: Arc::new(broker),

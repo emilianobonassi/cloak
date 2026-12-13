@@ -50,39 +50,34 @@ const RAILGUN_POI_URL: &str = "https://ppoi.fdi.network/";
 const RAILGUN_LIST_KEYS: &[&str] =
     &["efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88"];
 
+fn railgun_chain_config(
+    chain_id: u64,
+    pool: Address,
+    relay_adapt: Address,
+    wrapped: Address,
+    deploy_block: u64,
+    poi_block: u64,
+    subsquid_url: &'static str,
+) -> ChainConfig {
+    ChainConfig::new(
+        chain_id, pool, 25, relay_adapt, wrapped, deploy_block, poi_block,
+        subsquid_url, RAILGUN_POI_URL, RAILGUN_LIST_KEYS, None, None,
+    )
+}
+
 /// RAILGUN v2 ChainConfig for Arbitrum One (chain ID 42161).
 pub fn arbitrum_railgun_config() -> ChainConfig {
-    ChainConfig::new(
-        42_161,
-        ARBITRUM_RAILGUN_POOL,
-        25,
-        ARBITRUM_RELAY_ADAPT,
-        ARBITRUM_WETH,
-        56_109_834,
-        152_832_527,
+    railgun_chain_config(
+        42_161, ARBITRUM_RAILGUN_POOL, ARBITRUM_RELAY_ADAPT, ARBITRUM_WETH, 56_109_834, 152_832_527,
         "https://rail-squid.squids.live/squid-railgun-arbitrum-v2/v/v1/graphql",
-        RAILGUN_POI_URL,
-        RAILGUN_LIST_KEYS,
-        None,
-        None,
     )
 }
 
 /// RAILGUN v2 ChainConfig for Polygon PoS (chain ID 137).
 pub fn polygon_railgun_config() -> ChainConfig {
-    ChainConfig::new(
-        137,
-        POLYGON_RAILGUN_POOL,
-        25,
-        POLYGON_RELAY_ADAPT,
-        POLYGON_WPOL,
-        28_083_766,
-        50_000_000,
+    railgun_chain_config(
+        137, POLYGON_RAILGUN_POOL, POLYGON_RELAY_ADAPT, POLYGON_WPOL, 28_083_766, 50_000_000,
         "https://rail-squid.squids.live/squid-railgun-polygon-v2/v/v1/graphql",
-        RAILGUN_POI_URL,
-        RAILGUN_LIST_KEYS,
-        None,
-        None,
     )
 }
 

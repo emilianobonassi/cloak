@@ -97,10 +97,23 @@ pub struct AggregationLifecycle {
     last_evidence: Option<VerificationEvidence>,
 }
 
+fn reject_transition(cond: bool, msg: impl Into<String>) -> Result<(), InteropError> {
+    if cond {
+        return Err(InteropError::LifecycleTransitionInvalid(msg.into()));
+    }
+    Ok(())
+}
+
 impl AggregationLifecycle {
     pub const fn verified_properties(&self) -> VerifiedProperties { self.verified_properties }
     pub const fn satisfies(&self, required: EvidenceLevel) -> bool { self.verified_properties.has(required) }
     pub fn last_evidence(&self) -> Option<&VerificationEvidence> { self.last_evidence.as_ref() }
+
+    fn record_stage(&mut self, stage: AggregationStage, level: EvidenceLevel) {
+        self.stage = stage;
+        self.evidence_level = level;
+        self.verified_properties = self.verified_properties.union(VerifiedProperties::only(level));
+    }
 
     /// Step 1: requires `LocalVerifier::verify_envelope_with_evidence` to achieve `SignatureVerified`.
     pub fn start_verified(
@@ -142,54 +155,53 @@ impl AggregationLifecycle {
         endpoint: &str,
         ack: &AggregatorAck,
     ) -> Result<(), InteropError> {
-        if !matches!(
-            self.stage,
-            AggregationStage::LocalAuthAndProofVerified { .. }
-        ) {
-            return Err(InteropError::LifecycleTransitionInvalid(
-                "can only submit from LocalAuthAndProofVerified stage".to_string(),
-            ));
-        }
+        reject_transition(
+            !matches!(self.stage, AggregationStage::LocalAuthAndProofVerified { .. }),
+            "can only submit from LocalAuthAndProofVerified stage",
+        )?;
         let outcome = verifier.verify_aggregator_response_with_evidence(expected_deps_hash, ack)?;
-        let deps_hash_hex = format!("0x{}", hex::encode(expected_deps_hash));
-        match outcome {
+        let deps_hash_hex = hex0x(expected_deps_hash);
+        let receipt_id = ack.receipt_id.clone();
+        let (required, stage, evidence) = match outcome {
             AggregateVerificationOutcome::AckOnly { .. } => {
                 self.stage = AggregationStage::SubmittedToAggregator {
-                    receipt_id: ack.receipt_id.clone(),
+                    receipt_id,
                     endpoint: endpoint.to_string(),
                     deps_hash_hex,
                 };
                 self.evidence_level = EvidenceLevel::SignatureVerified;
+                return Ok(());
             }
             AggregateVerificationOutcome::MetadataBoundOpeningVerified {
                 opening_digest,
                 evidence,
-            } => {
-                evidence.require(EvidenceLevel::PcsOpeningVerified)?;
-                self.stage = AggregationStage::ReturnedMetadataOpeningVerified {
-                    receipt_id: ack.receipt_id.clone(),
-                    opening_digest_hex: format!("0x{}", hex::encode(opening_digest)),
+            } => (
+                EvidenceLevel::PcsOpeningVerified,
+                AggregationStage::ReturnedMetadataOpeningVerified {
+                    receipt_id,
+                    opening_digest_hex: hex0x(opening_digest),
                     deps_hash_hex,
-                };
-                self.evidence_level = EvidenceLevel::PcsOpeningVerified;
-                self.verified_properties = self.verified_properties.union(evidence.properties());
-                self.last_evidence = Some(evidence);
-            }
+                },
+                evidence,
+            ),
             AggregateVerificationOutcome::Verified {
                 aggregate_digest,
                 evidence,
-            } => {
-                evidence.require(EvidenceLevel::AggregateVerified)?;
-                self.stage = AggregationStage::ReturnedAggregateVerified {
-                    receipt_id: ack.receipt_id.clone(),
-                    aggregate_digest_hex: format!("0x{}", hex::encode(aggregate_digest)),
+            } => (
+                EvidenceLevel::AggregateVerified,
+                AggregationStage::ReturnedAggregateVerified {
+                    receipt_id,
+                    aggregate_digest_hex: hex0x(aggregate_digest),
                     deps_hash_hex,
-                };
-                self.evidence_level = EvidenceLevel::AggregateVerified;
-                self.verified_properties = self.verified_properties.union(evidence.properties());
-                self.last_evidence = Some(evidence);
-            }
-        }
+                },
+                evidence,
+            ),
+        };
+        evidence.require(required)?;
+        self.stage = stage;
+        self.evidence_level = required;
+        self.verified_properties = self.verified_properties.union(evidence.properties());
+        self.last_evidence = Some(evidence);
         Ok(())
     }
 
@@ -200,16 +212,8 @@ impl AggregationLifecycle {
         block_number: u64,
         tx_hash_hex: String,
     ) -> Result<(), InteropError> {
-        if block_number == 0 {
-            return Err(InteropError::LifecycleTransitionInvalid(
-                "block_number must be > 0 to mark inclusion".to_string(),
-            ));
-        }
-        if tx_hash_hex.trim().is_empty() {
-            return Err(InteropError::LifecycleTransitionInvalid(
-                "tx_hash_hex must be non-empty to mark inclusion".to_string(),
-            ));
-        }
+        reject_transition(block_number == 0, "block_number must be > 0 to mark inclusion")?;
+        reject_transition(tx_hash_hex.trim().is_empty(), "tx_hash_hex must be non-empty to mark inclusion")?;
         let deps_hash_hex = match &self.stage {
             AggregationStage::SubmittedToAggregator { deps_hash_hex, .. }
             | AggregationStage::ReturnedMetadataOpeningVerified { deps_hash_hex, .. }
@@ -222,13 +226,10 @@ impl AggregationLifecycle {
                 ));
             }
         };
-        self.stage = AggregationStage::IncludedInBlock {
-            block_number,
-            tx_hash_hex,
-            deps_hash_hex,
-        };
-        self.evidence_level = EvidenceLevel::Included;
-        self.verified_properties = self.verified_properties.union(VerifiedProperties::only(EvidenceLevel::Included));
+        self.record_stage(
+            AggregationStage::IncludedInBlock { block_number, tx_hash_hex, deps_hash_hex },
+            EvidenceLevel::Included,
+        );
         Ok(())
     }
 
@@ -238,35 +239,21 @@ impl AggregationLifecycle {
         confirmations: u64,
         required: u64,
     ) -> Result<(), InteropError> {
-        if required == 0 {
-            return Err(InteropError::LifecycleTransitionInvalid(
-                "required confirmations must be >= 1".to_string(),
-            ));
-        }
-        if confirmations < required {
-            return Err(InteropError::LifecycleTransitionInvalid(format!(
-                "confirmations {confirmations} < required {required}"
-            )));
-        }
+        reject_transition(required == 0, "required confirmations must be >= 1")?;
+        reject_transition(
+            confirmations < required,
+            format!("confirmations {confirmations} < required {required}"),
+        )?;
         let (block_number, tx_hash_hex) = match &self.stage {
-            AggregationStage::IncludedInBlock {
-                block_number,
-                tx_hash_hex,
-                ..
-            } => (*block_number, tx_hash_hex.clone()),
-            _ => {
-                return Err(InteropError::LifecycleTransitionInvalid(
-                    "cannot finalize before block inclusion".to_string(),
-                ));
+            AggregationStage::IncludedInBlock { block_number, tx_hash_hex, .. } => {
+                (*block_number, tx_hash_hex.clone())
             }
+            _ => return Err(InteropError::LifecycleTransitionInvalid("cannot finalize before block inclusion".into())),
         };
-        self.stage = AggregationStage::FinalizedUnderChainPolicy {
-            block_number,
-            confirmations,
-            tx_hash_hex,
-        };
-        self.evidence_level = EvidenceLevel::Finalized;
-        self.verified_properties = self.verified_properties.union(VerifiedProperties::only(EvidenceLevel::Finalized));
+        self.record_stage(
+            AggregationStage::FinalizedUnderChainPolicy { block_number, confirmations, tx_hash_hex },
+            EvidenceLevel::Finalized,
+        );
         Ok(())
     }
 }
@@ -292,7 +279,7 @@ pub fn build_mock_aggregate_proof_hex(
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&header);
     out.extend_from_slice(&body);
-    format!("0x{}", hex::encode(out))
+    hex0x(out)
 }
 
 /// Builds a REAL upstream `leanPCS` WHIR `LWHIR1` aggregate opening proof (`n = 15`) bound to
@@ -320,12 +307,12 @@ pub fn build_whir_aggregate_proof_hex(spec: &SpecFingerprint, covered_deps_hashe
         verifier::MerkleOpenings::Raw(_) => Vec::new(),
     };
     let payload = WhirAggregateWirePayload {
-        version: 1, spec_digest_hex: format!("0x{}", hex::encode(spec_digest)), covered_deps_hashes_hex: sorted,
-        claims: vec![WhirClaimOpeningWire { claim_bytes_hex: format!("0x{}", hex::encode(claim_bytes)), stream_limbs: wire.stream.into_iter().map(|e| [e.c0, e.c1, e.c2]).collect(), pruned_batches }],
+        version: 1, spec_digest_hex: hex0x(spec_digest), covered_deps_hashes_hex: sorted,
+        claims: vec![WhirClaimOpeningWire { claim_bytes_hex: hex0x(claim_bytes), stream_limbs: wire.stream.into_iter().map(|e| [e.c0, e.c1, e.c2]).collect(), pruned_batches }],
     };
     let mut framed = Vec::from(WHIR_AGGREGATE_WIRE_MAGIC.as_slice());
     framed.extend_from_slice(&serde_json::to_vec(&payload).expect("serialize LWHIR1 payload"));
-    format!("0x{}", hex::encode(framed))
+    hex0x(framed)
 }
 
 /// Async JSON-RPC builder/Daisugi aggregator client over an caller-injected `reqwest::Client`

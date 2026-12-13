@@ -76,16 +76,7 @@ final class OrbioMode {
 
     func refreshStatus() {
         struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy: String? }
-        let req = Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL())
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let next: OrbioSuiteStatusDTO = try await CloakFFI.invokeDetached("orbio.status", params: req)
-                self.status = next
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
-        }
+        runOrbio("orbio.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL())) { self.status = $0 }
     }
 
     func refreshStatusAsync() {
@@ -152,15 +143,19 @@ final class OrbioMode {
     private struct ScopedReq<Inner: Encodable & Sendable>: Encodable, Sendable { let dataDir, profile: String; let request: Inner; let spendPolicy: SpendPolicy; let torSocksProxy: String? }
 
     private func runOrbio<P: Encodable & Sendable, Res: Decodable & Sendable>(
-        _ op: String, params: P, busy: String, refreshAfter: Bool = false,
-        onError: (@MainActor () -> Void)? = nil, onSuccess: @escaping @MainActor (Res) -> Void
+        _ op: String, params: P, busy: String? = nil, refreshAfter: Bool = false,
+        onFinally: (@MainActor () -> Void)? = nil, onSuccess: @escaping @MainActor (Res) -> Void
     ) {
-        guard busyMessage == nil else { return }
-        busyMessage = busy; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil }
+        if busy != nil { guard busyMessage == nil else { return }; busyMessage = busy }
+        errorMessage = nil
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if busy != nil { self.busyMessage = nil }
+                onFinally?()
+            }
             do { let res: Res = try await CloakFFI.invokeDetached(op, params: params); onSuccess(res) }
-            catch { onError?(); self.errorMessage = error.localizedDescription }
+            catch { self.errorMessage = error.localizedDescription }
             if refreshAfter { self.refreshStatusAsync() }
         }
     }
@@ -179,18 +174,9 @@ final class OrbioMode {
 
     func refreshBalance() { runOrbio("orbio.refresh_key_info", busy: "Refreshing Orbio balance…") { (_: OrbioAccountKeyInfoDTO) in self.refreshStatus() } }
     func disconnectLocal() {
-        errorMessage = nil
         struct Res: Decodable, Sendable { let disconnected: Bool }
-        let params = CloakFFIDataDirParams(dataDir: dataDirPath)
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let _: Res = try await CloakFFI.invokeDetached("orbio.disconnect_local", params: params)
-                self.lastPrivateResult = nil
-                self.refreshStatus()
-            } catch {
-                self.errorMessage = error.localizedDescription
-            }
+        runOrbio("orbio.disconnect_local", params: CloakFFIDataDirParams(dataDir: dataDirPath), refreshAfter: true) { (_: Res) in
+            self.lastPrivateResult = nil
         }
     }
     func revokeUpstream() {
@@ -217,15 +203,14 @@ final class OrbioMode {
     func runPrivateText(provider: String, model: String, prompt: String, maxTokens: UInt32?) {
         guard busyMessage == nil else { return }
         struct InnerReq: Encodable, Sendable { let provider, model, prompt: String; let maxTokens: UInt32?; let viaTor: Bool; let operationId: String }
-        let opId = UUID().uuidString.lowercased(); activeOperationId = opId
+        let opId = UUID().uuidString.lowercased()
+        activeOperationId = opId
         let req = scopedReq(InnerReq(provider: provider, model: model, prompt: prompt, maxTokens: maxTokens, viaTor: wantsTor(), operationId: opId))
-        busyMessage = "Checking evidence → Encrypting → Enclave → Verifying…"; errorMessage = nil
-        Task {
-            defer { self.busyMessage = nil; if self.activeOperationId == opId { self.activeOperationId = nil } }
-            do { self.lastPrivateResult = try await CloakFFI.invokeDetached("orbio.run_private_text", params: req) }
-            catch { self.errorMessage = error.localizedDescription }
-            self.refreshStatusAsync()
-        }
+        runOrbio(
+            "orbio.run_private_text", params: req,
+            busy: "Checking evidence → Encrypting → Enclave → Verifying…", refreshAfter: true,
+            onFinally: { if self.activeOperationId == opId { self.activeOperationId = nil } }
+        ) { self.lastPrivateResult = $0 }
     }
 
     func refreshTools() { runOrbio("orbio.list_tools", busy: "Fetching Orbio Hosted Tools…") { self.tools = $0 } }

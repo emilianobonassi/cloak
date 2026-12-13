@@ -219,33 +219,13 @@ final class ModalOutsideClickMonitor: NSObject {
     @objc private func onWindowDidEndSheet(_ note: Notification) {
         if let ended = note.userInfo?["NSWindow"] as? NSWindow { state.clearSheet(ended.windowNumber); activeNudges.removeValue(forKey: ended.windowNumber)?.task.cancel() }
     }
-    @objc private func onControlBeginEditing(_ note: Notification) {
-        if let control = note.object as? NSControl, let win = control.window { recordControlBaseline(control, in: win) }
-    }
-    @objc private func onControlTextDidChange(_ note: Notification) {
-        if let control = note.object as? NSControl, let win = control.window {
-            recordControlChange(control, fieldEditor: note.userInfo?["NSFieldEditor"] as? NSTextView, in: win)
-        }
-    }
-    @objc private func onControlEndEditing(_ note: Notification) {
-        if let control = note.object as? NSControl, let win = control.window, win.sheetParent != nil {
-            state.setIMEActive(sheetID: win.windowNumber, active: false)
-        }
-    }
-    @objc private func onTextBeginEditing(_ note: Notification) {
-        if let tv = note.object as? NSTextView, !tv.isFieldEditor, tv.isEditable, let win = tv.window {
-            recordTextViewBaseline(tv, in: win)
-        }
-    }
-    @objc private func onTextDidChange(_ note: Notification) {
-        if let tv = note.object as? NSTextView, !tv.isFieldEditor, tv.isEditable, let win = tv.window {
-            recordTextViewChange(tv, in: win)
-        }
-    }
+    @objc private func onControlBeginEditing(_ note: Notification) { recordEditable(note, baseline: true) }
+    @objc private func onControlTextDidChange(_ note: Notification) { recordEditable(note, baseline: false) }
+    @objc private func onControlEndEditing(_ note: Notification) { clearIME(for: (note.object as? NSControl)?.window) }
+    @objc private func onTextBeginEditing(_ note: Notification) { recordEditable(note, baseline: true) }
+    @objc private func onTextDidChange(_ note: Notification) { recordEditable(note, baseline: false) }
     @objc private func onTextEndEditing(_ note: Notification) {
-        if let tv = note.object as? NSTextView, !tv.isFieldEditor, let win = tv.window, win.sheetParent != nil {
-            state.setIMEActive(sheetID: win.windowNumber, active: false)
-        }
+        if let tv = note.object as? NSTextView, !tv.isFieldEditor { clearIME(for: tv.window) }
     }
 
     func setExplicitGuard(sheetWindow: NSWindow, token: UUID, isEditing: Bool) {
@@ -339,27 +319,29 @@ final class ModalOutsideClickMonitor: NSObject {
         for sub in view.subviews { walkEditableControls(in: sub, sheetID: sheetID) }
     }
 
-    private func recordControlBaseline(_ control: NSControl, in window: NSWindow) {
-        guard window.sheetParent != nil, let tf = control as? NSTextField, tf.isEditable else { return }
-        state.recordBaselineIfNeeded(sheetID: window.windowNumber, controlID: Self.controlID(tf), value: tf.stringValue)
+    private func clearIME(for window: NSWindow?) {
+        if let win = window, win.sheetParent != nil {
+            state.setIMEActive(sheetID: win.windowNumber, active: false)
+        }
     }
 
-    private func recordControlChange(_ control: NSControl, fieldEditor: NSTextView?, in window: NSWindow) {
-        guard window.sheetParent != nil, let tf = control as? NSTextField, tf.isEditable else { return }
-        let current = fieldEditor?.string ?? tf.stringValue
-        state.updateTextValue(sheetID: window.windowNumber, controlID: Self.controlID(tf), value: current)
-        state.setIMEActive(sheetID: window.windowNumber, active: fieldEditor?.hasMarkedText() ?? false)
-    }
-
-    private func recordTextViewBaseline(_ tv: NSTextView, in window: NSWindow) {
-        guard window.sheetParent != nil else { return }
-        state.recordBaselineIfNeeded(sheetID: window.windowNumber, controlID: Self.controlID(tv), value: tv.string)
-    }
-
-    private func recordTextViewChange(_ tv: NSTextView, in window: NSWindow) {
-        guard window.sheetParent != nil else { return }
-        state.updateTextValue(sheetID: window.windowNumber, controlID: Self.controlID(tv), value: tv.string)
-        state.setIMEActive(sheetID: window.windowNumber, active: tv.hasMarkedText())
+    private func recordEditable(_ note: Notification, baseline: Bool) {
+        let target: (window: NSWindow, id: UInt, value: String, ime: Bool)?
+        if let tf = note.object as? NSTextField, tf.isEditable, let win = tf.window {
+            let editor = note.userInfo?["NSFieldEditor"] as? NSTextView
+            target = (win, Self.controlID(tf), baseline ? tf.stringValue : (editor?.string ?? tf.stringValue), editor?.hasMarkedText() ?? false)
+        } else if let tv = note.object as? NSTextView, !tv.isFieldEditor, tv.isEditable, let win = tv.window {
+            target = (win, Self.controlID(tv), tv.string, tv.hasMarkedText())
+        } else {
+            return
+        }
+        guard let target, target.window.sheetParent != nil else { return }
+        if baseline {
+            state.recordBaselineIfNeeded(sheetID: target.window.windowNumber, controlID: target.id, value: target.value)
+        } else {
+            state.updateTextValue(sheetID: target.window.windowNumber, controlID: target.id, value: target.value)
+            state.setIMEActive(sheetID: target.window.windowNumber, active: target.ime)
+        }
     }
 
     private static func controlID(_ obj: AnyObject) -> UInt { UInt(bitPattern: ObjectIdentifier(obj)) }

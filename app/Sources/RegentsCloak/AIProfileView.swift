@@ -375,9 +375,10 @@ struct ConversationImportSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
-        .background(dropTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(dropTargeted ? Color.accentColor : Color.secondary.opacity(0.25), style: StrokeStyle(lineWidth: dropTargeted ? 2 : 1, dash: [6, 4])))
-        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { handleDroppedExport($0) }
+        .cloakDropZone(isTargeted: dropTargeted)
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) {
+            FileDropHelper.handleFileURLs($0, firstOnly: true) { loadExport(from: $0[0]) }
+        }
     }
 
     private func loadedExportView(_ result: ConversationExportLoadResult) -> some View {
@@ -410,8 +411,7 @@ struct ConversationImportSheet: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).padding(16)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+                .cloakTextWell(cornerRadius: 6)
             } else {
                 List(filteredConversations) { conv in
                     HStack(alignment: .top, spacing: 8) {
@@ -443,15 +443,6 @@ struct ConversationImportSheet: View {
                 }
             }
         }
-    }
-
-    private func handleDroppedExport(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return false }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            guard let url = (item as? Data).flatMap({ URL(dataRepresentation: $0, relativeTo: nil) }) ?? (item as? URL) else { return }
-            Task { @MainActor in loadExport(from: url) }
-        }
-        return true
     }
 
     private func loadExport(from url: URL) {

@@ -125,8 +125,7 @@ struct PrivateInboxView: View {
                         Text("Incoming captures stay on this Mac and never enter shared agent context until you promote them.")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+                        .cloakSurfaceCard()
                 } else {
                     VStack(spacing: 10) { ForEach(filteredItems) { itemCard($0) } }
                 }
@@ -145,8 +144,7 @@ struct PrivateInboxView: View {
             }
             TextField("Title (optional)", text: $draftTitle).textFieldStyle(.roundedBorder)
             TextEditor(text: $draftBody).font(.body).frame(minHeight: 74, maxHeight: 130).padding(6)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator)).accessibilityLabel("Inbox note text")
+                .cloakTextWell().accessibilityLabel("Inbox note text")
             HStack(spacing: 8) {
                 Text("Drop a PDF, screenshot, Markdown note, or text file here for local OCR and extraction.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -155,9 +153,10 @@ struct PrivateInboxView: View {
             }
         }
         .padding(12)
-        .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.25), style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: isDropTargeted ? [6, 4] : [])))
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { handleDroppedProviders($0); return true }
+        .cloakDropZone(isTargeted: isDropTargeted, cornerRadius: 10, dashWhenIdle: false)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) {
+            FileDropHelper.handleFileURLs($0) { ingestURLs($0) }
+        }
     }
 
     private func itemCard(_ item: PrivateInboxItem) -> some View {
@@ -217,8 +216,7 @@ struct PrivateInboxView: View {
                 Button(role: .destructive) { deletingItem = item } label: { Label("Delete item", systemImage: "trash").labelStyle(.iconOnly) }
                     .buttonStyle(.borderless).help("Delete")
             }
-        }.padding(12).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+        }.padding(12).cloakSurfaceCard()
     }
 
     // MARK: - Actions
@@ -251,15 +249,6 @@ struct PrivateInboxView: View {
         panel.message = "Choose text files, Markdown notes, PDFs, screenshots, or recordings to extract on this Mac."
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         ingestURLs(panel.urls)
-    }
-
-    private func handleDroppedProviders(_ providers: [NSItemProvider]) {
-        for provider in providers {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                Task { @MainActor in ingestURLs([url]) }
-            }
-        }
     }
 
     private func ingestURLs(_ urls: [URL]) {
@@ -362,6 +351,14 @@ struct PrivateInboxView: View {
     }
 }
 
+private func singleLine(_ text: String) -> String {
+    text
+        .replacingOccurrences(of: "\r\n", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 private struct StageInboxToProfileSheet: View {
     let item: PrivateInboxItem; let onStage: (AIProfileCategory, String) throws -> Void
     @Environment(\.dismiss) private var dismiss
@@ -372,12 +369,7 @@ private struct StageInboxToProfileSheet: View {
 
     init(item: PrivateInboxItem, onStage: @escaping (AIProfileCategory, String) throws -> Void) {
         self.item = item; self.onStage = onStage
-        let clean = item.body
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let seed = String(clean.prefix(240))
+        let seed = String(singleLine(item.body).prefix(240))
         self.initialText = seed
         _text = State(initialValue: seed)
     }
@@ -391,8 +383,7 @@ private struct StageInboxToProfileSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Picker("Category", selection: $category) { ForEach(AIProfileCategory.allCases) { Text($0.title).tag($0) } }
                     TextEditor(text: $text).font(.body).frame(minHeight: 110, maxHeight: 220).padding(6)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                        .cloakTextWell()
                         .accessibilityLabel("Profile item text")
                     HStack(alignment: .top, spacing: 8) {
                         if overLimit {
@@ -435,18 +426,12 @@ private struct AppendInboxToMemorySheet: View {
     init(item: PrivateInboxItem, syncHermes: Bool, onAppend: @escaping (String) throws -> Void) {
         self.item = item; self.syncHermes = syncHermes; self.onAppend = onAppend
         let raw = item.title.isEmpty ? String(item.body.prefix(160)) : item.title
-        let clean = raw
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = singleLine(raw)
         self.initialLine = clean
         _line = State(initialValue: clean)
     }
 
-    private var cleanLine: String {
-        line.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    private var cleanLine: String { singleLine(line) }
     private var bulletOverhead: Int { existingMemoryLength == 0 ? 2 : 3 }
     private var projectedTotal: Int { cleanLine.isEmpty ? existingMemoryLength : existingMemoryLength + bulletOverhead + cleanLine.count }
     private var remainingBudget: Int { LocalMemoryStore.memoryLimit - projectedTotal }

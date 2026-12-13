@@ -65,11 +65,7 @@ struct IMDWorkspaceView: View {
         let policy = HStack {
             Text("IMD").font(.headline)
             StatusPill("Public · Read only", .off, symbol: "globe")
-            switch connection {
-            case .tor: StatusPill("Tor", .working)
-            case .direct: StatusPill("Direct HTTPS", .working)
-            default: StatusPill("Reads paused", .attention)
-            }
+            connection.statusPill
         }.fixedSize()
         let refresh = HStack {
             if let snapshot = store.snapshot {

@@ -80,18 +80,6 @@ impl DerivationProfile {
         }
     }
 
-    /// Standard ERC-8499 FIPS 205 `SLH-DSA-SHA2-128s` profile (also used for root fingerprint).
-    pub fn erc8499_slh_dsa_sha2_128s() -> Self {
-        Self {
-            derivation_profile_id: "erc8499-bip39-hash-v1".to_string(),
-            key_type: "SLH-DSA-SHA2-128s".to_string(),
-            seed_length_bytes: 48,
-            algorithm_param_set: "FIPS-205/SLH-DSA-SHA2-128s".to_string(),
-            requires_stateful_reservation: false,
-            migration_policy: "Normative ERC-8499 core key type.".to_string(),
-        }
-    }
-
     /// Experimental stateful/few-time test profile (e.g., JARDÍN / XMSS lifecycle testing).
     /// MUST use ERC-8499 purpose `0x02` and atomic pre-sign reservation.
     pub fn erc8499_stateful_few_time_test() -> Self {
@@ -183,11 +171,7 @@ impl Erc8499Root {
         len: u16,
     ) -> Result<Zeroizing<Vec<u8>>, InteropError> {
         validate_ascii_name(label)?;
-        if !(MIN_DERIVED_LEN..=MAX_DERIVED_LEN).contains(&len) {
-            return Err(InteropError::DerivationPolicyViolation(format!(
-                "length {len} outside ERC-8499 range 32..=16320"
-            )));
-        }
+        validate_derived_len(len)?;
         let info = build_info(PURPOSE_APP_SECRET, account, len, label, None)?;
         hkdf_expand_sha512(&self.prk, &info, len)
     }
@@ -319,13 +303,18 @@ fn validate_ascii_name(name: &str) -> Result<(), InteropError> {
     Ok(())
 }
 
-fn validate_key_type(key_type: &str, is_stateful: bool, len: u16) -> Result<(), InteropError> {
-    validate_ascii_name(key_type)?;
+fn validate_derived_len(len: u16) -> Result<(), InteropError> {
     if !(MIN_DERIVED_LEN..=MAX_DERIVED_LEN).contains(&len) {
         return Err(InteropError::DerivationPolicyViolation(format!(
-            "derived length {len} outside 32..=16320"
+            "derived length {len} outside ERC-8499 range {MIN_DERIVED_LEN}..={MAX_DERIVED_LEN}"
         )));
     }
+    Ok(())
+}
+
+fn validate_key_type(key_type: &str, is_stateful: bool, len: u16) -> Result<(), InteropError> {
+    validate_ascii_name(key_type)?;
+    validate_derived_len(len)?;
     if let Some((_, expected_len)) = ERC8499_SLH_DSA_KEY_TYPES
         .iter()
         .find(|(name, _)| *name == key_type)

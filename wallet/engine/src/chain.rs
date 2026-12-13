@@ -168,9 +168,6 @@ impl QuorumRpc {
     }
 
     pub async fn eth_balance(&self, owner: Address, block: BlockId) -> Result<U256, Failure> {
-        if !self.quorum_active() {
-            return eth_balance(self.primary(), owner, block).await;
-        }
         self.quorum_exact("eth_getBalance", "eth_getBalance quorum", |p| async move {
             p.get_balance(owner).block_id(block).await.ok()
         }).await

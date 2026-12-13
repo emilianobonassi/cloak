@@ -72,6 +72,18 @@ pub fn env_override_binary(env_var: &str) -> Option<PathBuf> {
     }
 }
 
+fn find_in_rel_dirs(base: &Path, rel_dirs: &[&str], bin_names: &[&str], name_outer: bool) -> Option<PathBuf> {
+    let check = |rel: &str, name: &str| {
+        let c = if rel.is_empty() { base.join(name) } else { base.join(rel).join(name) };
+        c.is_file().then_some(c)
+    };
+    if name_outer {
+        bin_names.iter().find_map(|name| rel_dirs.iter().find_map(|rel| check(rel, name)))
+    } else {
+        rel_dirs.iter().find_map(|rel| bin_names.iter().find_map(|name| check(rel, name)))
+    }
+}
+
 /// Resolves a sidecar binary path with explicit `release_mode` control (enabling unit tests
 /// to exercise release-mode restriction even when `cargo test` runs with `debug_assertions`).
 #[allow(clippy::too_many_arguments)]
@@ -95,19 +107,10 @@ pub fn resolve_sidecar_path(
     }
 
     // 2. Signed install directories strictly adjacent to current_exe().
-    if let Some(parent) = exe_path.and_then(Path::parent) {
-        for name in bin_names {
-            for rel in install_rel_dirs {
-                let candidate = if rel.is_empty() {
-                    parent.join(name)
-                } else {
-                    parent.join(rel).join(name)
-                };
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
+    if let Some(parent) = exe_path.and_then(Path::parent)
+        && let Some(found) = find_in_rel_dirs(parent, install_rel_dirs, bin_names, true)
+    {
+        return Some(found);
     }
 
     // In release builds, NEVER walk CWD, parent dirs, or PATH.
@@ -117,26 +120,10 @@ pub fn resolve_sidecar_path(
 
     // 3. Debug-only CWD / exe parent tree walk (up to 6 levels).
     if !dev_cwd_rel_dirs.is_empty() {
-        let mut roots = Vec::new();
-        if let Some(c) = cwd {
-            roots.push(c.to_path_buf());
-        }
-        if let Some(p) = exe_path.and_then(Path::parent) {
-            roots.push(p.to_path_buf());
-        }
-        for mut dir in roots {
+        for mut dir in cwd.into_iter().chain(exe_path.and_then(Path::parent)).map(Path::to_path_buf) {
             for _ in 0..6 {
-                for rel in dev_cwd_rel_dirs {
-                    for name in bin_names {
-                        let candidate = if rel.is_empty() {
-                            dir.join(name)
-                        } else {
-                            dir.join(rel).join(name)
-                        };
-                        if candidate.is_file() {
-                            return Some(candidate);
-                        }
-                    }
+                if let Some(found) = find_in_rel_dirs(&dir, dev_cwd_rel_dirs, bin_names, false) {
+                    return Some(found);
                 }
                 if !dir.pop() {
                     break;
@@ -149,17 +136,65 @@ pub fn resolve_sidecar_path(
     if allow_path_lookup
         && let Some(pv) = path_var
     {
-        for dir in std::env::split_paths(pv) {
-            for name in bin_names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
+        return std::env::split_paths(pv)
+            .find_map(|dir| bin_names.iter().map(|n| dir.join(n)).find(|c| c.is_file()));
     }
 
     None
+}
+
+/// Resolves an installed sidecar adjacent to `current_exe()` (and in debug builds, via
+/// `env_var`, `dev_cwd_rel_dirs`, or `PATH`), automatically expanding Linux `/usr/lib` install dirs.
+pub fn locate_installed_sidecar(
+    env_var: &str,
+    bin_names: &[&str],
+    install_rel_dirs: &[&str],
+    linux_lib_subdirs: &[&str],
+    dev_cwd_rel_dirs: &[&str],
+    allow_path_lookup: bool,
+) -> Option<PathBuf> {
+    let env_override = env_override_binary(env_var);
+    let exe = std::env::current_exe().ok();
+    #[cfg(debug_assertions)]
+    let cwd = std::env::current_dir().ok();
+    #[cfg(not(debug_assertions))]
+    let cwd: Option<PathBuf> = None;
+    #[cfg(debug_assertions)]
+    let path_var = allow_path_lookup.then(|| std::env::var_os("PATH")).flatten();
+    #[cfg(not(debug_assertions))]
+    let path_var: Option<std::ffi::OsString> = None;
+
+    #[cfg(target_os = "linux")]
+    let expanded_owned: Vec<String> = install_rel_dirs
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain(["../lib/Regents Cloak", "../lib/regents-cloak"].into_iter().flat_map(|base| {
+            linux_lib_subdirs.iter().map(move |sub| {
+                if sub.is_empty() { base.to_string() } else { format!("{base}/{sub}") }
+            })
+        }))
+        .collect();
+    #[cfg(target_os = "linux")]
+    let effective_refs: Vec<&str> = expanded_owned.iter().map(String::as_str).collect();
+    #[cfg(target_os = "linux")]
+    let effective_install_rels: &[&str] = &effective_refs;
+    #[cfg(not(target_os = "linux"))]
+    let effective_install_rels: &[&str] = {
+        let _ = linux_lib_subdirs;
+        install_rel_dirs
+    };
+
+    resolve_sidecar_path(
+        exe.as_deref(),
+        env_override.as_deref(),
+        cwd.as_deref(),
+        path_var.as_deref(),
+        bin_names,
+        effective_install_rels,
+        dev_cwd_rel_dirs,
+        allow_path_lookup,
+        !cfg!(debug_assertions),
+    )
 }
 
 /// Locates a bundled `manifest.json` adjacent to `exe_path`.
@@ -197,74 +232,48 @@ fn normalize_rel_path(raw: &str) -> String {
 }
 
 fn extract_manifest_pins(root: &Value) -> Result<Vec<(String, String)>, SidecarIntegrityError> {
-    let obj = root
-        .as_object()
-        .ok_or_else(|| SidecarIntegrityError::ManifestTampered("manifest root is not a JSON object".into()))?;
+    let tampered = |msg: String| SidecarIntegrityError::ManifestTampered(msg);
+    let obj = root.as_object().ok_or_else(|| tampered("manifest root is not a JSON object".into()))?;
     let mut entries = Vec::new();
     let mut found_section = false;
+    let mut push_pin = |path: &str, sha: &str, label: String| -> Result<(), SidecarIntegrityError> {
+        if !is_valid_sha256_hex(sha) {
+            return Err(tampered(format!("{label} has invalid sha256 digest")));
+        }
+        entries.push((normalize_rel_path(path), sha.to_ascii_lowercase()));
+        Ok(())
+    };
 
     if let Some(pins_val) = obj.get("pins") {
         found_section = true;
-        let arr = pins_val
-            .as_array()
-            .ok_or_else(|| SidecarIntegrityError::ManifestTampered("'pins' must be an array".into()))?;
+        let arr = pins_val.as_array().ok_or_else(|| tampered("'pins' must be an array".into()))?;
         for item in arr {
-            let path = item
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| SidecarIntegrityError::ManifestTampered("pin entry missing string 'path'".into()))?;
-            let sha = item
-                .get("sha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .ok_or_else(|| SidecarIntegrityError::ManifestTampered("pin entry missing string 'sha256'".into()))?;
-            if !is_valid_sha256_hex(sha) {
-                return Err(SidecarIntegrityError::ManifestTampered(format!(
-                    "pin entry '{path}' has invalid sha256 digest"
-                )));
-            }
-            entries.push((normalize_rel_path(path), sha.to_ascii_lowercase()));
+            let path = item.get("path").and_then(Value::as_str)
+                .ok_or_else(|| tampered("pin entry missing string 'path'".into()))?;
+            let sha = item.get("sha256").and_then(Value::as_str).map(str::trim)
+                .ok_or_else(|| tampered("pin entry missing string 'sha256'".into()))?;
+            push_pin(path, sha, format!("pin entry '{path}'"))?;
         }
     }
 
     for section in ["sidecars", "binaries", "files"] {
         if let Some(map_val) = obj.get(section) {
             found_section = true;
-            let map = map_val.as_object().ok_or_else(|| {
-                SidecarIntegrityError::ManifestTampered(format!("'{section}' must be a JSON object"))
-            })?;
+            let map = map_val.as_object().ok_or_else(|| tampered(format!("'{section}' must be a JSON object")))?;
             for (k, v) in map {
                 let sha = match v {
                     Value::String(s) => s.trim(),
-                    Value::Object(o) => o
-                        .get("sha256")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .ok_or_else(|| {
-                            SidecarIntegrityError::ManifestTampered(format!(
-                                "entry '{k}' in '{section}' missing 'sha256'"
-                            ))
-                        })?,
-                    _ => {
-                        return Err(SidecarIntegrityError::ManifestTampered(format!(
-                            "entry '{k}' in '{section}' has unsupported type"
-                        )));
-                    }
+                    Value::Object(o) => o.get("sha256").and_then(Value::as_str).map(str::trim)
+                        .ok_or_else(|| tampered(format!("entry '{k}' in '{section}' missing 'sha256'")))?,
+                    _ => return Err(tampered(format!("entry '{k}' in '{section}' has unsupported type"))),
                 };
-                if !is_valid_sha256_hex(sha) {
-                    return Err(SidecarIntegrityError::ManifestTampered(format!(
-                        "entry '{k}' in '{section}' has invalid sha256 digest"
-                    )));
-                }
-                entries.push((normalize_rel_path(k), sha.to_ascii_lowercase()));
+                push_pin(k, sha, format!("entry '{k}' in '{section}'"))?;
             }
         }
     }
 
     if !found_section {
-        return Err(SidecarIntegrityError::ManifestTampered(
-            "manifest.json contains no pins/sidecars/binaries/files section".into(),
-        ));
+        return Err(tampered("manifest.json contains no pins/sidecars/binaries/files section".into()));
     }
 
     Ok(entries)

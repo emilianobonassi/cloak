@@ -18,7 +18,6 @@ export function createKeyedBusyTracker() {
     snapshot,
   };
 }
-export type KeyedBusyTracker = ReturnType<typeof createKeyedBusyTracker>;
 
 export function createInFlightCounter() {
   let n = 0;
@@ -29,7 +28,6 @@ export function createInFlightCounter() {
     count: () => n,
   };
 }
-export type InFlightCounter = ReturnType<typeof createInFlightCounter>;
 
 /** Deduplicates retried/duplicate HUD deliveries and prevents Prompt 1 completion from clearing Prompt 2. */
 export function createHudPromptTracker(initialId: string | null = null, maxResolved = 64) {
@@ -71,7 +69,6 @@ export function createHudPromptTracker(initialId: string | null = null, maxResol
     },
   };
 }
-export type HudPromptTracker = ReturnType<typeof createHudPromptTracker>;
 
 export function shouldAutoOpenShieldedWallet(
   status: { hasWallet: boolean; locked?: boolean; isOpen: boolean; sidecarVerified: boolean },

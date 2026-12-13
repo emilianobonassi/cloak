@@ -212,15 +212,13 @@ struct RecipesWorkspaceView: View {
                     TextField("Recipe title", text: $draftTitle, prompt: Text("e.g. Lease Notice Check")).textFieldStyle(.roundedBorder)
                     Text("Search phrases (1–12 phrases, one per line or separated by commas):").font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $draftPhrasesText).font(.system(.callout, design: .monospaced)).frame(minHeight: 90, maxHeight: 150)
-                        .padding(4).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+                        .padding(4).cloakTextWell(cornerRadius: 6)
                     HStack(spacing: 8) {
                         Button(editingRecipeID == nil ? "Save Recipe" : "Update Recipe", action: saveEditedDraft)
                             .buttonStyle(.cloakProminent).disabled(draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || parsedDraftPhrases.isEmpty)
                         Button("Clear") { editingRecipeID = nil; draftTitle = ""; draftPhrasesText = ""; showingDraftEditor = false }
                     }
-                }.padding(12).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+                }.padding(12).cloakSurfaceCard()
             }
         }
     }
@@ -278,8 +276,7 @@ struct RecipesWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack { Text("French").font(.subheadline.weight(.semibold)); Spacer(); CopyActionButton("Copy", text: french).controlSize(.small) }
                     Text(french).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                }.padding(10).cloakSurfaceCard(cornerRadius: 8)
             }
         }
     }

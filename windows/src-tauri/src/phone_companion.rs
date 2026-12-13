@@ -223,7 +223,9 @@ impl PhoneCompanionRuntime {
                     self.spawn_long_companion_callback(Arc::clone(runtime), req).await;
                 } else {
                     let (code, body, replied) = handle_companion_callback(runtime, &req).await;
-                    if !replied { self.send_companion_reply(&req.ticket, code, body).await; }
+                    if !replied && self.is_helper_running() {
+                        self.send_companion_reply(&req.ticket, code, body).await;
+                    }
                 }
             }
             if !self.is_helper_running() { hit_cap = false; break; }
@@ -304,7 +306,7 @@ impl PhoneCompanionRuntime {
                 preview: t.messages.last().map(|m| m.text.chars().take(160).collect()).unwrap_or_default(),
             }).collect(),
         };
-        let running = self.helper.lock().ok().is_some_and(|s| s.is_some());
+        let running = self.is_helper_running();
         if !avail || (!start_if_unpaired && !running && !self.has_persisted_pairing()) {
             return build(GoStatus::default(), avail, (!avail).then(|| "iPhone companion helper (`cloak-handoff`) is not bundled in this build.".into()));
         }
@@ -356,7 +358,7 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
         },
         "control-earn" => match req.control_earn.as_ref() {
             Some(b) if b.provider == "taskmarket" && matches!(b.action.as_str(), "start" | "stop") => {
-                handle_control_taskmarket(runtime, Some(b.action.as_str()), None).await
+                run_taskmarket_control(runtime, "Could not update Taskmarket state.", |dir, p, tp, tu, m| companion_taskmarket_control(dir, p, tp, tu, Some(b.action.as_str()), None, m, false)).await
             }
             Some(b) if matches!(b.action.as_str(), "start" | "stop") => {
                 let msg = if b.provider == "antseed" { "Antseed P2P serving is not enabled in this Cloak Desktop version yet." } else { "Idle compute earning is currently available on macOS 27+ Apple silicon." };
@@ -365,11 +367,11 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
             _ => (400, None),
         },
         "control-taskmarket" => match req.control_taskmarket.as_ref() {
-            Some(b) => handle_control_taskmarket(runtime, b.action.as_deref(), b.auto_accept).await,
+            Some(b) => run_taskmarket_control(runtime, "Could not update Taskmarket state.", |dir, p, tp, tu, m| companion_taskmarket_control(dir, p, tp, tu, b.action.as_deref(), b.auto_accept, m, false)).await,
             None => (400, None),
         },
         "control-taskmarket-task-action" => match req.control_taskmarket_task_action.as_ref() {
-            Some(b) => handle_control_taskmarket_task_action(runtime, &b.task_id, &b.action).await,
+            Some(b) => run_taskmarket_control(runtime, "Could not process Taskmarket task action.", |dir, p, tp, tu, m| companion_taskmarket_task_action(dir, p, tp, tu, &b.task_id, &b.action, m, false)).await,
             None => (400, None),
         },
         "control-taskmarket-tasks" => match req.control_taskmarket_tasks.as_ref() {
@@ -427,7 +429,13 @@ fn taskmarket_runtime_inputs(runtime: &Arc<CloakRuntime>) -> (SecurityProfile, O
     let model = runtime.managed_llama.status().model_name.or_else(|| cfg.chat_models.get(&CoreDoorRoute::Local).cloned()).map(|m| sanitize_model_label(&m));
     (cfg.security_profile(), tor_port, tor.unix_socks_path, model)
 }
-async fn finish_taskmarket_control(runtime: &Arc<CloakRuntime>, out: Result<cloak_core::CompanionTaskmarketActionOutcome, cloak_core::TaskmarketError>, err_msg: &str) -> (u16, Option<Vec<u8>>) {
+async fn run_taskmarket_control(
+    runtime: &Arc<CloakRuntime>,
+    err_msg: &str,
+    op: impl FnOnce(&Path, SecurityProfile, Option<u16>, Option<String>, Option<&str>) -> Result<cloak_core::CompanionTaskmarketActionOutcome, cloak_core::TaskmarketError>,
+) -> (u16, Option<Vec<u8>>) {
+    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
+    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; op(&runtime.data_dir, profile, tor_port, tor_unix, model.as_deref()) };
     match out {
         Ok(res) if res.status_code == 200 => {
             if let Some(draft) = res.enqueue_approval { let _ = runtime.phone_companion.run_if_running(json!({ "command": "approval-create", "approval": draft })).await; }
@@ -437,16 +445,6 @@ async fn finish_taskmarket_control(runtime: &Arc<CloakRuntime>, out: Result<cloa
         Ok(res) => json_resp(res.status_code, &json!({ "error": res.error.unwrap_or_else(|| "taskmarket_error".into()), "message": res.message.clone().unwrap_or_default(), "detail": res.detail.or(res.message).unwrap_or_default() })),
         Err(_) => err_resp(500, err_msg),
     }
-}
-async fn handle_control_taskmarket(runtime: &Arc<CloakRuntime>, action: Option<&str>, auto_accept: Option<bool>) -> (u16, Option<Vec<u8>>) {
-    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
-    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; companion_taskmarket_control(&runtime.data_dir, profile, tor_port, tor_unix, action, auto_accept, model.as_deref(), false) };
-    finish_taskmarket_control(runtime, out, "Could not update Taskmarket state.").await
-}
-async fn handle_control_taskmarket_task_action(runtime: &Arc<CloakRuntime>, task_id: &str, action: &str) -> (u16, Option<Vec<u8>>) {
-    let (profile, tor_port, tor_unix, model) = taskmarket_runtime_inputs(runtime);
-    let out = { let _tm_lock = runtime.taskmarket_gate.lock().await; companion_taskmarket_task_action(&runtime.data_dir, profile, tor_port, tor_unix, task_id, action, model.as_deref(), false) };
-    finish_taskmarket_control(runtime, out, "Could not process Taskmarket task action.").await
 }
 async fn build_control_status_json(runtime: &Arc<CloakRuntime>) -> Value {
     let cfg = runtime.door_state.config();

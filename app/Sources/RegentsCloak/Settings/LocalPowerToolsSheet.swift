@@ -95,11 +95,8 @@ struct LocalPowerToolsSheet: View {
             onDismissRequest: { if !isCloseBlocked { onClose() } }
         ) {
             VStack(spacing: 0) {
-                ViewThatFits(in: .horizontal) {
-                    Picker("Tool", selection: $tab) { ForEach(Tab.allCases) { Text($0.rawValue).tag($0) } }
-                        .pickerStyle(.segmented).labelsHidden().fixedSize()
-                    Picker("Tool", selection: $tab) { ForEach(Tab.allCases) { Text($0.rawValue).tag($0) } }
-                        .pickerStyle(.menu)
+                AdaptiveSegmentedPicker(title: "Tool", selection: $tab) {
+                    ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 18).padding(.vertical, 8)
@@ -116,23 +113,16 @@ struct LocalPowerToolsSheet: View {
                 }.formStyle(.grouped)
             }
         } footer: {
-            let doneBtn = Button("Done") { if !isCloseBlocked { onClose() } }
+            ViewThatFits(in: .horizontal) {
+                Text("Agent-drivable via Cloak Context MCP").fixedSize()
+                Text("Cloak Context MCP").lineLimit(1)
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+            .tip("Hermes, Claude Code, Codex, and Pi can invoke these tools via POST /v1/context/mcp.")
+            Spacer(minLength: 4)
+            Button("Done") { if !isCloseBlocked { onClose() } }
                 .keyboardShortcut(.cancelAction).disabled(isCloseBlocked).fixedSize()
                 .help(loraRunning ? (trainer.stopping ? "Waiting for LoRA to stop." : "Stop the active LoRA run before closing.") : "Close Local AI Tools")
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    Text("Agent-drivable via Cloak Context MCP").font(.caption2).foregroundStyle(.tertiary).fixedSize()
-                        .tip("Hermes, Claude Code, Codex, and Pi can invoke these tools via POST /v1/context/mcp.")
-                    Spacer(minLength: 8)
-                    doneBtn
-                }
-                HStack(spacing: 8) {
-                    Text("Cloak Context MCP").font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
-                        .tip("Hermes, Claude Code, Codex, and Pi can invoke these tools via POST /v1/context/mcp.")
-                    Spacer(minLength: 4)
-                    doneBtn
-                }
-            }
         }
         .modalEditingGuard(isCloseBlocked || hasRoutineDraft)
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -349,15 +339,24 @@ struct LocalPowerToolsSheet: View {
         }
     }
 
+    private func fetchAdoptables() async -> [AdoptableWeightCandidateDTO] {
+        let h = homeDir, d = dataDir, r = ramBytes
+        return await Task.detached(priority: .userInitiated) {
+            (try? CloakFFI.scanAdoptableWeights(homeDir: h, dataDir: d, hostRamBytes: r)) ?? []
+        }.value
+    }
     private func scanAdoptables() {
-        busy = true; errorText = nil; let h = homeDir, d = dataDir, r = ramBytes
-        Task.detached(priority: .userInitiated) { let list = (try? CloakFFI.scanAdoptableWeights(homeDir: h, dataDir: d, hostRamBytes: r)) ?? []; await MainActor.run { adoptables = list; busy = false } }
+        runBusy { adoptables = await fetchAdoptables() }
     }
     private func adopt(_ item: AdoptableWeightCandidateDTO) {
-        busy = true; errorText = nil; let d = dataDir, r = ramBytes, fd = freeDiskBytes
-        Task.detached(priority: .userInitiated) {
-            do { let art = try CloakFFI.adoptWeightZeroCopy(sourcePath: item.path, dataDir: d, hostRamBytes: r, freeDiskBytes: fd); await MainActor.run { statusText = "Adopted \(art.displayName) (0 bytes duplicated)."; busy = false; onAdopted(); scanAdoptables() } }
-            catch { await MainActor.run { errorText = error.localizedDescription; busy = false } }
+        let d = dataDir, r = ramBytes, fd = freeDiskBytes
+        runBusy {
+            let art = try await Task.detached(priority: .userInitiated) {
+                try CloakFFI.adoptWeightZeroCopy(sourcePath: item.path, dataDir: d, hostRamBytes: r, freeDiskBytes: fd)
+            }.value
+            statusText = "Adopted \(art.displayName) (0 bytes duplicated)."
+            onAdopted()
+            adoptables = await fetchAdoptables()
         }
     }
     private func validatedLoraInputs() -> (base: String, dataPath: String)? {
@@ -421,30 +420,23 @@ struct LocalPowerToolsSheet: View {
             }
         }
     }
-    private func runBusy(clearStatus: Bool = false, _ work: @escaping @MainActor () async -> Void) {
+    private func runBusy(clearStatus: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
         busy = true
         errorText = nil
-        if clearStatus {
-            statusText = nil
-        }
+        if clearStatus { statusText = nil }
         Task { @MainActor in
             defer { busy = false }
-            await work()
+            do { try await work() }
+            catch { errorText = error.localizedDescription }
         }
     }
 
     private func runSpecQualify(_ target: DiscoveredLocalModel) {
-        let base = target.baseURL.absoluteString
-        let model = target.modelID
-        let draft = draftModelID
+        let base = target.baseURL.absoluteString, model = target.modelID, draft = draftModelID
         runBusy {
-            do {
-                specReport = try await Task.detached(priority: .userInitiated) {
-                    try CloakFFI.qualifySpeculativeLoopback(baseURL: base, targetModel: model, draftModel: draft)
-                }.value
-            } catch {
-                errorText = error.localizedDescription
-            }
+            specReport = try await Task.detached(priority: .userInitiated) {
+                try CloakFFI.qualifySpeculativeLoopback(baseURL: base, targetModel: model, draftModel: draft)
+            }.value
         }
     }
 
@@ -513,23 +505,15 @@ struct LocalPowerToolsSheet: View {
 
     private func removeRoutine(_ id: String) {
         runBusy {
-            do {
-                _ = try await dispatchRoutinesMCP(["action": "remove", "id": id]).get()
-                await refreshRoutines()
-            } catch {
-                errorText = error.localizedDescription
-            }
+            _ = try await dispatchRoutinesMCP(["action": "remove", "id": id]).get()
+            await refreshRoutines()
         }
     }
 
     private func previewRoutine(_ id: String) {
         runBusy {
-            do {
-                let data = try await dispatchRoutinesMCP(["action": "plan", "id": id]).get()
-                lastPlan = try JSONDecoder().decode(RoutineExecutionPlanDTO.self, from: data)
-            } catch {
-                errorText = error.localizedDescription
-            }
+            let data = try await dispatchRoutinesMCP(["action": "plan", "id": id]).get()
+            lastPlan = try JSONDecoder().decode(RoutineExecutionPlanDTO.self, from: data)
         }
     }
 

@@ -50,6 +50,10 @@ pub enum NeuralPiiStatus {
 }
 
 impl NeuralPiiStatus {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Downloading | Self::Loading)
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::NotDownloaded => "model not downloaded".into(),
@@ -141,8 +145,8 @@ impl Drop for StatusResetGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             let idle = self.mgr.disk_idle_status();
-            let mut g = self.mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.status, NeuralPiiStatus::Downloading | NeuralPiiStatus::Loading) {
+            let mut g = self.mgr.lock_inner();
+            if g.status.is_busy() {
                 g.clear(idle);
             }
         }
@@ -185,14 +189,17 @@ impl NeuralPiiManager {
     pub fn formatted_size(&self) -> String {
         format!("{:.1} MB", self.total_bytes() as f64 / 1_000_000.0)
     }
-    pub fn status(&self) -> NeuralPiiStatus { self.inner.lock().unwrap_or_else(|e| e.into_inner()).status.clone() }
-    pub fn is_loaded(&self) -> bool { self.inner.lock().unwrap_or_else(|e| e.into_inner()).redactor.is_some() }
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, ManagerInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn status(&self) -> NeuralPiiStatus { self.lock_inner().status.clone() }
+    pub fn is_loaded(&self) -> bool { self.lock_inner().redactor.is_some() }
     pub fn is_installed_on_disk(&self) -> bool { Self::files_present_on_disk_at(&self.directory, self.size, self.variant) }
     fn disk_idle_status(&self) -> NeuralPiiStatus {
         if self.is_installed_on_disk() { NeuralPiiStatus::Installed } else { NeuralPiiStatus::NotDownloaded }
     }
     pub fn snapshot(&self) -> NeuralPiiStatusSnapshot {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner();
         NeuralPiiStatusSnapshot {
             status: guard.status.clone(),
             total_bytes: self.total_bytes(),
@@ -206,13 +213,9 @@ impl NeuralPiiManager {
     /// Checks disk locally (zero network calls) and loads the neural model into RAM if requested.
     pub fn refresh_install_state(&self, load_if_present: bool) -> NeuralPiiStatus {
         {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.status, NeuralPiiStatus::Downloading | NeuralPiiStatus::Loading) {
-                return g.status.clone();
-            }
-            if !self.is_installed_on_disk() {
-                return g.clear(NeuralPiiStatus::NotDownloaded);
-            }
+            let mut g = self.lock_inner();
+            if g.status.is_busy() { return g.status.clone(); }
+            if !self.is_installed_on_disk() { return g.clear(NeuralPiiStatus::NotDownloaded); }
             if g.redactor.is_some() { g.status = NeuralPiiStatus::Ready; return g.status.clone(); }
             if !load_if_present { g.status = NeuralPiiStatus::Installed; return g.status.clone(); }
             g.status = NeuralPiiStatus::Loading;
@@ -224,13 +227,13 @@ impl NeuralPiiManager {
         status
     }
     pub fn unload_model(&self) -> NeuralPiiStatus {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(g.status, NeuralPiiStatus::Downloading | NeuralPiiStatus::Loading) { return g.status.clone(); }
+        let mut g = self.lock_inner();
+        if g.status.is_busy() { return g.status.clone(); }
         g.clear(self.disk_idle_status())
     }
     pub fn unload_if_idle(&self, max_idle: Duration) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.redactor.is_none() || matches!(g.status, NeuralPiiStatus::Downloading | NeuralPiiStatus::Loading) { return false; }
+        let mut g = self.lock_inner();
+        if g.redactor.is_none() || g.status.is_busy() { return false; }
         match g.last_used {
             Some(t) if t.elapsed() < max_idle => return false,
             None => { g.last_used = Some(Instant::now()); return false; }
@@ -243,47 +246,42 @@ impl NeuralPiiManager {
         if let Ok(mut g) = self.inner.lock() { g.last_used = Some(Instant::now()); }
     }
     pub fn remove_model(&self) -> NeuralPiiStatus {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(g.status, NeuralPiiStatus::Downloading | NeuralPiiStatus::Loading) {
-            return g.status.clone();
-        }
+        let mut g = self.lock_inner();
+        if g.status.is_busy() { return g.status.clone(); }
         let _ = fs::remove_dir_all(self.model_directory());
         g.clear(NeuralPiiStatus::NotDownloaded)
     }
     pub async fn download_and_load(&self) -> Result<NeuralPiiStatusSnapshot, String> { self.download_and_load_from_base(None).await }
     pub async fn download_and_load_from_base(&self, override_base_url: Option<&str>) -> Result<NeuralPiiStatusSnapshot, String> {
         {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.lock_inner();
             if g.status == NeuralPiiStatus::Downloading { return Err("Smart masking model is already downloading.".into()); }
             if g.status == NeuralPiiStatus::Loading { return Err("Smart masking model is already loading.".into()); }
             g.status = NeuralPiiStatus::Downloading;
         }
         let mut reset_guard = StatusResetGuard::new(self);
+        let fail = |msg: String, guard: &mut StatusResetGuard<'_>| -> String {
+            self.lock_inner().clear(NeuralPiiStatus::Failed { message: msg.clone() });
+            guard.disarm();
+            msg
+        };
         let files = self.pinned_files();
         let model_dir = self.model_directory();
         if let Err(err) = download_pinned_files(&model_dir, &files, override_base_url).await {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear(NeuralPiiStatus::Failed { message: err.clone() });
-            reset_guard.disarm();
-            return Err(err);
+            return Err(fail(err, &mut reset_guard));
         }
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).status = NeuralPiiStatus::Loading;
+        self.lock_inner().status = NeuralPiiStatus::Loading;
         let (size, variant) = (self.size, self.variant);
-        let loaded = match tokio::task::spawn_blocking(move || build_redactor(&model_dir, size, variant)).await {
-            Ok(res) => res,
-            Err(e) => {
-                let msg = format!("Failed to join model loader task: {e}");
-                self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear(NeuralPiiStatus::Failed { message: msg.clone() });
-                reset_guard.disarm();
-                return Err(msg);
-            }
-        };
+        let loaded = tokio::task::spawn_blocking(move || build_redactor(&model_dir, size, variant))
+            .await
+            .map_err(|e| fail(format!("Failed to join model loader task: {e}"), &mut reset_guard))?;
         let committed = self.commit_loaded(loaded);
         reset_guard.disarm();
         committed?;
         Ok(self.snapshot())
     }
     fn commit_loaded(&self, result: Result<Redactor, newmean_pii::Error>) -> Result<NeuralPiiStatus, String> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock_inner();
         match result {
             Ok(redactor) => {
                 g.build_info = Some(redactor.info().build);
@@ -308,7 +306,7 @@ impl NeuralPiiManager {
 
 impl NeuralSpanDetector for NeuralPiiManager {
     fn check_ready(&self) -> Result<(), NeuralDetectionError> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.lock_inner();
         if g.redactor.is_some() {
             Ok(())
         } else {
@@ -317,7 +315,7 @@ impl NeuralSpanDetector for NeuralPiiManager {
     }
     fn detect_spans(&self, text: &str) -> Result<Vec<NeuralSpan>, NeuralDetectionError> {
         let redactor = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.lock_inner();
             let r = g.redactor.as_ref().map(Arc::clone)
                 .ok_or_else(|| NeuralDetectionError::ModelNotLoaded { status: g.status.summary() })?;
             g.last_used = Some(Instant::now());

@@ -32,20 +32,13 @@
 
 extern char ** environ;
 
-struct mtmd_context_deleter {
-    void operator()(mtmd_context * p) const { mtmd_free(p); }
+template <typename T, void (*FreeFn)(T *)>
+struct c_deleter {
+    void operator()(T * p) const { FreeFn(p); }
 };
-using mtmd_context_ptr = std::unique_ptr<mtmd_context, mtmd_context_deleter>;
-
-struct mtmd_bitmap_deleter {
-    void operator()(mtmd_bitmap * p) const { mtmd_bitmap_free(p); }
-};
-using mtmd_bitmap_ptr = std::unique_ptr<mtmd_bitmap, mtmd_bitmap_deleter>;
-
-struct mtmd_input_chunks_deleter {
-    void operator()(mtmd_input_chunks * p) const { mtmd_input_chunks_free(p); }
-};
-using mtmd_input_chunks_ptr = std::unique_ptr<mtmd_input_chunks, mtmd_input_chunks_deleter>;
+using mtmd_context_ptr      = std::unique_ptr<mtmd_context, c_deleter<mtmd_context, mtmd_free>>;
+using mtmd_bitmap_ptr       = std::unique_ptr<mtmd_bitmap, c_deleter<mtmd_bitmap, mtmd_bitmap_free>>;
+using mtmd_input_chunks_ptr = std::unique_ptr<mtmd_input_chunks, c_deleter<mtmd_input_chunks, mtmd_input_chunks_free>>;
 
 struct cloak_engine {
     llama_model_ptr           model;
@@ -224,10 +217,12 @@ bool is_valid_reasoning_effort(const char * effort) {
     if (!effort || effort[0] == '\0') {
         return false;
     }
-    return std::strcmp(effort, "none") == 0 || std::strcmp(effort, "minimal") == 0
-        || std::strcmp(effort, "low") == 0 || std::strcmp(effort, "medium") == 0
-        || std::strcmp(effort, "high") == 0 || std::strcmp(effort, "xhigh") == 0
-        || std::strcmp(effort, "max") == 0;
+    for (const char * allowed : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        if (std::strcmp(effort, allowed) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 common_chat_msg message(const char * role, const char * content) {
@@ -329,22 +324,27 @@ cloak_result failed(cloak_result result, const char * step, int32_t code) {
     return result;
 }
 
+cloak_result cancelled(cloak_result result) {
+    result.finish = CLOAK_FINISH_CANCELLED;
+    return result;
+}
+
+cloak_result fail_or_cancel(const cloak_engine & engine, cloak_result result, const char * step, int32_t code) {
+    return engine.cancelled ? cancelled(result) : failed(result, step, code);
+}
+
 // Reads `tokens[from..to)` in chunks, checking cancel before each chunk and
 // treating an abort_callback interruption cleanly as CLOAK_FINISH_CANCELLED.
 bool read_range(const cloak_engine & engine, reader & model, const std::vector<llama_token> & tokens,
                 size_t from, size_t to, cloak_result & result) {
     for (size_t at = from; at < to; at += prompt_chunk) {
         if (engine.cancelled) {
-            result.finish = CLOAK_FINISH_CANCELLED;
+            result = cancelled(result);
             return false;
         }
         const auto n = static_cast<int32_t>(std::min<size_t>(prompt_chunk, to - at));
         if (const int32_t code = model.read(tokens.data() + at, n)) {
-            if (engine.cancelled) {
-                result.finish = CLOAK_FINISH_CANCELLED;
-                return false;
-            }
-            result = failed(result, "prompt", code);
+            result = fail_or_cancel(engine, result, "prompt", code);
             return false;
         }
     }
@@ -372,19 +372,13 @@ std::vector<llama_token> system_prefix_tokens(const cloak_engine & engine, const
     return std::vector<llama_token>(a.begin(), a.begin() + static_cast<ptrdiff_t>(common));
 }
 
-void set_text(cloak_result & result, const std::string & text) {
-    result.text        = static_cast<char *>(malloc(std::max<size_t>(text.size(), 1)));
-    result.text_length = text.size();
-    std::memcpy(result.text, text.data(), text.size());
-}
-
-void set_reasoning(cloak_result & result, const std::string & reasoning) {
-    if (reasoning.empty()) {
+void copy_result_str(const std::string & src, char *& dst, size_t & dst_len, bool alloc_empty) {
+    if (src.empty() && !alloc_empty) {
         return;
     }
-    result.reasoning        = static_cast<char *>(malloc(reasoning.size()));
-    result.reasoning_length = reasoning.size();
-    std::memcpy(result.reasoning, reasoning.data(), reasoning.size());
+    dst     = static_cast<char *>(malloc(std::max<size_t>(src.size(), 1)));
+    dst_len = src.size();
+    std::memcpy(dst, src.data(), src.size());
 }
 
 double seconds_since(std::chrono::steady_clock::time_point start) {
@@ -407,13 +401,18 @@ extern "C" cloak_engine * cloak_engine_load(const char * model_path, const char 
     llama_log_set(on_log, nullptr);
     mtmd_helper_log_set(on_log, nullptr);
     llama_backend_init();
-    loading = true;
+    struct loading_guard {
+        loading_guard() { loading = true; }
+        ~loading_guard() { loading = false; }
+    } load_scope;
+    auto fail = [&](const std::string & msg) -> cloak_engine * {
+        copy_error(error, error_size, msg);
+        return nullptr;
+    };
 
     ggml_backend_dev_t devices[] = {metal_device(), nullptr};
     if (!devices[0]) {
-        loading = false;
-        copy_error(error, error_size, "no Metal device");
-        return nullptr;
+        return fail("no Metal device");
     }
     bool want_mtp = false;
     for (size_t i = 0; i < setting_count; ++i) {
@@ -430,16 +429,12 @@ extern "C" cloak_engine * cloak_engine_load(const char * model_path, const char 
         engine->model.reset(llama_model_load_from_file(model_path, model_params(devices, false)));
     }
     if (!engine->model) {
-        loading = false;
-        copy_error(error, error_size, "llama.cpp could not load the model file");
-        return nullptr;
+        return fail("llama.cpp could not load the model file");
     }
     if (lora_path && lora_path[0] != '\0') {
         engine->lora = llama_adapter_lora_init(engine->model.get(), lora_path);
         if (!engine->lora) {
-            loading = false;
-            copy_error(error, error_size, "llama.cpp could not load the LoRA adapter");
-            return nullptr;
+            return fail("llama.cpp could not load the LoRA adapter");
         }
     }
     if (mmproj_path && mmproj_path[0] != '\0') {
@@ -447,9 +442,7 @@ extern "C" cloak_engine * cloak_engine_load(const char * model_path, const char 
         // freeing text-only local turns from paying vision Metal memory overhead.
         FILE * probe = std::fopen(mmproj_path, "rb");
         if (!probe) {
-            loading = false;
-            copy_error(error, error_size, "llama.cpp could not open the vision projector (mmproj)");
-            return nullptr;
+            return fail("llama.cpp could not open the vision projector (mmproj)");
         }
         std::fclose(probe);
         engine->mmproj_path  = mmproj_path;
@@ -464,9 +457,7 @@ extern "C" cloak_engine * cloak_engine_load(const char * model_path, const char 
         engine->template_settings[setting_names[i]] = value;
         if (std::strcmp(setting_names[i], "enable_thinking") == 0) {
             if (value != "true" && value != "false") {
-                loading = false;
-                copy_error(error, error_size, "enable_thinking is pinned as " + value + ", not true or false");
-                return nullptr;
+                return fail("enable_thinking is pinned as " + value + ", not true or false");
             }
             engine->enable_thinking = value == "true";
         }
@@ -476,11 +467,8 @@ extern "C" cloak_engine * cloak_engine_load(const char * model_path, const char 
         // A template llama.cpp cannot apply fails here, not at every request.
         prompt_tokens(*engine, {message("system", "system"), message("user", "user")});
     } catch (const std::exception & e) {
-        loading = false;
-        copy_error(error, error_size, std::string("the chat template does not apply: ") + e.what());
-        return nullptr;
+        return fail(std::string("the chat template does not apply: ") + e.what());
     }
-    loading = false;
     return engine.release();
 }
 
@@ -566,7 +554,7 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
     reader model(context.get(), static_cast<llama_pos>(start_pos));
     if (matches_prefix && start_pos == 0) {
         // First rewrite for this system prompt: prefill the invariant prefix,
-        // snapshot its KV/recurrent state (capped at 128 MiB), then prefill
+        // snapshot its KV/recurrent state (capped at 64 MiB), then prefill
         // the user suffix.
         if (!read_range(*engine, model, prompt, 0, prefix_len, result)) {
             return result;
@@ -579,13 +567,10 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
                 engine->cached_prefix_state = std::move(snapshot);
             }
         }
-        if (!read_range(*engine, model, prompt, prefix_len, prompt.size(), result)) {
-            return result;
-        }
-    } else {
-        if (!read_range(*engine, model, prompt, start_pos, prompt.size(), result)) {
-            return result;
-        }
+        start_pos = prefix_len;
+    }
+    if (!read_range(*engine, model, prompt, start_pos, prompt.size(), result)) {
+        return result;
     }
     result.prompt_seconds = seconds_since(started);
 
@@ -593,8 +578,7 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
     std::vector<llama_token> output;
     while (true) {
         if (engine->cancelled) {
-            result.finish = CLOAK_FINISH_CANCELLED;
-            return result;
+            return cancelled(result);
         }
         llama_token token = allowed(constraint.get(), greedy.get(), context.get(), engine->vocab,
                                     llama_sampler_sample(greedy.get(), context.get(), -1));
@@ -612,11 +596,7 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
             break;
         }
         if (const int32_t code = model.read(&token, 1)) {
-            if (engine->cancelled) {
-                result.finish = CLOAK_FINISH_CANCELLED;
-                return result;
-            }
-            return failed(result, "generation", code);
+            return fail_or_cancel(*engine, result, "generation", code);
         }
     }
     result.generate_seconds      = seconds_since(started);
@@ -625,7 +605,7 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
 
     // The tokens as text, special tokens written out, so the reply holds
     // exactly what the model generated.
-    set_text(result, common_detokenize(engine->vocab, output, /* special */ true));
+    copy_result_str(common_detokenize(engine->vocab, output, /* special */ true), result.text, result.text_length, true);
     return result;
 }
 
@@ -657,6 +637,7 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
         }
     } vision_guard{total_images > 0 ? engine : nullptr};
 
+    std::vector<mtmd_bitmap_ptr> bitmaps;
     if (total_images > 0) {
         if (engine->mmproj_path.empty()) {
             return failed(result, "vision", 2);
@@ -676,10 +657,6 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
         if (!engine->mtmd || !mtmd_support_vision(engine->mtmd.get())) {
             return failed(result, "vision", 2);
         }
-    }
-
-    std::vector<mtmd_bitmap_ptr> bitmaps;
-    if (total_images > 0) {
         if (!images) {
             return failed(result, "vision", 3);
         }
@@ -836,8 +813,7 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
         const size_t n_chunks = mtmd_input_chunks_size(chunks.get());
         for (size_t i = 0; i < n_chunks; ++i) {
             if (engine->cancelled) {
-                result.finish = CLOAK_FINISH_CANCELLED;
-                return result;
+                return cancelled(result);
             }
             const bool logits_last         = (i + 1 == n_chunks);
             const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks.get(), i);
@@ -845,11 +821,7 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
                 engine->mtmd.get(), context.get(), chunk, start_gen_pos, /* seq_id */ 0,
                 static_cast<int32_t>(eval_batch), logits_last, &start_gen_pos);
             if (eval_rc != 0) {
-                if (engine->cancelled) {
-                    result.finish = CLOAK_FINISH_CANCELLED;
-                    return result;
-                }
-                return failed(result, "prompt", eval_rc);
+                return fail_or_cancel(*engine, result, "prompt", eval_rc);
             }
         }
         chunks.reset();
@@ -879,8 +851,7 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
 
     while (true) {
         if (engine->cancelled) {
-            result.finish = CLOAK_FINISH_CANCELLED;
-            return result;
+            return cancelled(result);
         }
         const llama_token token = common_sampler_sample(sampler.get(), context.get(), -1);
         common_sampler_accept(sampler.get(), token, /* is_generated */ true);
@@ -921,22 +892,15 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
             }
         } else {
             ++thinking_tokens;
-            if (effective_thinking_cap > 0 && thinking_tokens >= effective_thinking_cap) {
-                thinking_exhausted = true;
-                break;
-            }
-            if (generated >= static_cast<int32_t>(total_gen_budget)) {
+            if ((effective_thinking_cap > 0 && thinking_tokens >= effective_thinking_cap)
+                || generated >= static_cast<int32_t>(total_gen_budget)) {
                 thinking_exhausted = true;
                 break;
             }
         }
 
         if (const int32_t code = model.read(&token, 1)) {
-            if (engine->cancelled) {
-                result.finish = CLOAK_FINISH_CANCELLED;
-                return result;
-            }
-            return failed(result, "generation", code);
+            return fail_or_cancel(*engine, result, "generation", code);
         }
     }
     result.generate_seconds      = seconds_since(started);
@@ -962,8 +926,8 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
     if (on_partial && answer != last_emitted) {
         on_partial(answer.data(), answer.size(), user_data);
     }
-    set_text(result, answer);
-    set_reasoning(result, reasoning);
+    copy_result_str(answer, result.text, result.text_length, true);
+    copy_result_str(reasoning, result.reasoning, result.reasoning_length, false);
     return result;
 }
 

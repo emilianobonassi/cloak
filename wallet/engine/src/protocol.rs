@@ -997,6 +997,26 @@ impl Failure {
         Self::new(Code::Rejected, message, place)
     }
 
+    pub(crate) fn reject_if(
+        cond: bool,
+        message: impl Into<String>,
+        place: &'static str,
+    ) -> Result<(), Self> {
+        if cond {
+            return Err(Self::rejected(message, place));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reject_any(checks: &[(bool, &str, &'static str)]) -> Result<(), Self> {
+        for &(bad, message, place) in checks {
+            if bad {
+                return Err(Self::rejected(message, place));
+            }
+        }
+        Ok(())
+    }
+
     pub fn network(place: &'static str) -> Self {
         Self::new(
             Code::Network,

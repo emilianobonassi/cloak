@@ -128,34 +128,26 @@ struct FirewallTestSheet: View {
         ActionSheetChrome(title: "Firewall Test", subtitle: "Runs locally in memory on this Mac — 0 bytes ever leave the network.", symbol: "shield.lefthalf.filled", symbolTint: .accentColor, width: 560, minHeight: 400, height: 540, maxHeight: 640, onDismissRequest: onClose) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    let statusPills = Group {
+                        StatusPill(settings.firewallLevel.title, .off).fixedSize()
+                        StatusPill(settings.doorBlockSecrets ? "Block secrets: On" : "Block secrets: Off", settings.doorBlockSecrets ? .ready : .blocked).fixedSize()
+                        StatusPill(settings.doorMaskEntities ? "Mask details: On" : "Mask details: Off", settings.doorMaskEntities ? .ready : .attention).fixedSize()
+                    }
+                    let settingsBtn = Button("Firewall Settings…", action: onOpenFirewallSettings).controlSize(.small).fixedSize()
+                        .tip("Change secret blocking, masking, and private words in Settings → Connected Apps.")
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) {
-                            StatusPill(settings.firewallLevel.title, .off).fixedSize()
-                            StatusPill(settings.doorBlockSecrets ? "Block secrets: On" : "Block secrets: Off", settings.doorBlockSecrets ? .ready : .blocked).fixedSize()
-                            StatusPill(settings.doorMaskEntities ? "Mask details: On" : "Mask details: Off", settings.doorMaskEntities ? .ready : .attention).fixedSize()
-                            Spacer(minLength: 4)
-                            Button("Firewall Settings…", action: onOpenFirewallSettings).controlSize(.small).fixedSize().tip("Change secret blocking, masking, and private words in Settings → Connected Apps.")
-                        }
+                        HStack(spacing: 8) { statusPills; Spacer(minLength: 4); settingsBtn }
                         VStack(alignment: .leading, spacing: 8) {
-                            TMFlowLayout(spacing: 6) {
-                                StatusPill(settings.firewallLevel.title, .off)
-                                StatusPill(settings.doorBlockSecrets ? "Block secrets: On" : "Block secrets: Off", settings.doorBlockSecrets ? .ready : .blocked)
-                                StatusPill(settings.doorMaskEntities ? "Mask details: On" : "Mask details: Off", settings.doorMaskEntities ? .ready : .attention)
-                            }
-                            Button("Firewall Settings…", action: onOpenFirewallSettings).controlSize(.small).fixedSize().tip("Change secret blocking, masking, and private words in Settings → Connected Apps.")
+                            TMFlowLayout(spacing: 6) { statusPills }
+                            settingsBtn
                         }
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) {
-                                Text("Test payload").font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize(); Spacer(minLength: 4)
-                                ForEach(SecretFirewallDemo.SamplePreset.allCases) { p in Button(p.rawValue) { inputText = p.text; runTest() }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize() }
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Test payload").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                TMFlowLayout(spacing: 6) {
-                                    ForEach(SecretFirewallDemo.SamplePreset.allCases) { p in Button(p.rawValue) { inputText = p.text; runTest() }.buttonStyle(.cloakPush).controlSize(.mini) }
-                                }
+                        AdaptiveSplitRow(spacing: 6, verticalSpacing: 6, minSpacer: 4, trailingWrap: .flow) {
+                            Text("Test payload").font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
+                        } trailing: {
+                            ForEach(SecretFirewallDemo.SamplePreset.allCases) { p in
+                                Button(p.rawValue) { inputText = p.text; runTest() }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                             }
                         }
                         TextEditor(text: Binding(get: { inputText }, set: { text in

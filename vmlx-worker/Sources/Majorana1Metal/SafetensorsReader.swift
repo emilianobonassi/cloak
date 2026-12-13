@@ -29,7 +29,6 @@ public final class SafetensorsFile: Sendable {
         public let byteStart: Int
         public let byteEnd: Int
         public var byteCount: Int { byteEnd - byteStart }
-        public var elementCount: Int { shape.reduce(1, *) }
     }
 
     public let url: URL
@@ -119,10 +118,6 @@ public final class SafetensorsFile: Sendable {
     }
 
     public func readUInt16s(_ key: String) throws -> [UInt16] {
-        readTyped(try info(for: key))
-    }
-
-    public func readInt32s(_ key: String) throws -> [Int32] {
         readTyped(try info(for: key))
     }
 

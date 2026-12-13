@@ -103,16 +103,14 @@ extension Chat {
                     }
                     conversation.venice = chatConfig
                 }
-                stampTokenProvider(.venice, on: &conversation)
-                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
+                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: .venice, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 dispatchVeniceSend(turn, in: id, wire: shielded.wire, restoreMap: shielded.map)
                 return
 
             case .surplus:
                 let chatConfig = conversation.surplus ?? surplusMode.newChat
                 if conversation.surplus == nil { conversation.surplus = chatConfig }
-                stampTokenProvider(.surplus, on: &conversation)
-                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
+                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: .surplus, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 let identity = identity(of: id)
                 runSendTask(turn) {
                     do throws(SurplusStop) {
@@ -135,8 +133,7 @@ extension Chat {
 
             case .boundless:
                 guard let deposits = wallet.deposits else { return }
-                stampTokenProvider(.boundless, on: &conversation)
-                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
+                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: .boundless, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 let identity = identity(of: id), (model, exchange) = (wallet.model, wallet.exchange), attributeCloak = settings.boundlessAttribution
                 runSendTask(turn) {
                     do throws(RemoteStop) {
@@ -160,8 +157,7 @@ extension Chat {
 
             case .phala:
                 let modelID = settings.compatModel(for: .phala), route = phalaMode.route
-                stampTokenProvider(.phala, on: &conversation)
-                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
+                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: .phala, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 runSendTask(turn) {
                     do {
                         if let blk = self.phalaMode.sendBlock { throw NearStop(kind: .request, sent: false, text: blk) }
@@ -186,8 +182,7 @@ extension Chat {
             default:
                 let provider = settings.payProvider, modelID = settings.compatModel(for: provider)
                 let fk: SpendFundingKind = provider == .openGradientVerified ? .walletPayment : .accountCredit
-                stampTokenProvider(provider, on: &conversation)
-                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
+                guard let shielded = prepareAndProtect(turn, at: index, in: &conversation, tokenProvider: provider, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else { return }
                 runSendTask(turn) {
                     do {
                         let reqData = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: false)
@@ -276,9 +271,11 @@ extension Chat {
 
     private func prepareAndProtect(
         _ turn: UUID, at index: Int, in conversation: inout Conversation,
+        tokenProvider: PayProvider? = nil,
         allowDegradedNeural: Bool,
         precomputed: (wire: Conversation, map: RedactionMap, prepared: PreparedCloudRequest)?
     ) -> (wire: Conversation, map: RedactionMap, prepared: PreparedCloudRequest)? {
+        if let tokenProvider { stampTokenProvider(tokenProvider, on: &conversation) }
         press(turn, at: index, in: &conversation)
         guard let shielded = protectCloudSend(turn, in: conversation, allowDegradedNeural: allowDegradedNeural, precomputed: precomputed) else {
             sending[turn] = nil
@@ -345,7 +342,7 @@ extension Chat {
         }
     }
 
-    private static func parseCompatCompletion(_ data: Data) -> (String, Tokens?) {
+    static func parseCompatCompletion(_ data: Data) -> (String, Tokens?) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ("", nil) }
         var text = ""
         if let choices = root["choices"] as? [[String: Any]], let first = choices.first {

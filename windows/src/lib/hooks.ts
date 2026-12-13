@@ -15,7 +15,7 @@ export function useAsyncAction<TArgs extends unknown[], TRes>(fn: (...args: TArg
     catch (err) { const msg = errText(err); if (mountedRef.current) setError(msg); onErrorRef.current?.(msg); return undefined; }
     finally { const stillBusy = inFlightRef.current.leave(); if (mountedRef.current) setBusy(stillBusy); }
   }, []);
-  return { busy, error, setError, clearError: useCallback(() => setError(null), []), run };
+  return { busy, error, setError, clearError: useCallback(() => setError(null), []), inFlight: useCallback(() => inFlightRef.current.busy(), []), run };
 }
 
 export function useTauriEvent<TArgs extends unknown[]>(
@@ -157,13 +157,13 @@ export function useFilteredPage<T>(items: readonly T[], match: (item: T, q: stri
   return { query, setQuery, shown, showMore, resetPage, filtered };
 }
 
-export function useDismissOnOutsideOrEscape(open: boolean, ref: RefObject<HTMLElement | null>, onClose: () => void) {
+export function useDismissOnOutsideOrEscape(open: boolean, ref: RefObject<HTMLElement | null>, onClose: (via: "outside" | "escape") => void) {
   const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return;
     const ac = new AbortController();
-    document.addEventListener("pointerdown", (e) => { if (ref.current && !ref.current.contains(e.target as Node)) onCloseRef.current(); }, { signal: ac.signal });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") onCloseRef.current(); }, { signal: ac.signal });
+    document.addEventListener("pointerdown", (e) => { if (ref.current && !ref.current.contains(e.target as Node)) onCloseRef.current("outside"); }, { signal: ac.signal });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); onCloseRef.current("escape"); } }, { signal: ac.signal });
     return () => ac.abort();
   }, [open, ref]);
 }

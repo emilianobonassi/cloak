@@ -102,24 +102,8 @@ func carry(_ guest: Int32, to path: String) {
 }
 
 func pump(from src: Int32, to dst: Int32) {
-    var buf = [UInt8](repeating: 0, count: 1 << 16)
-    while true {
-        let n = buf.withUnsafeMutableBytes { Darwin.read(src, $0.baseAddress!, $0.count) }
-        if n < 0, errno == EINTR { continue }
-        guard n > 0, send(Data(buf.prefix(n)), to: dst) else { break }
-    }
+    Relay.copy(from: src, to: dst)
     Darwin.shutdown(src, SHUT_RDWR); Darwin.shutdown(dst, SHUT_RDWR)
-}
-
-func send(_ data: Data, to socket: Int32) -> Bool {
-    var done = 0
-    while done < data.count {
-        let n = data.withUnsafeBytes { Darwin.write(socket, $0.baseAddress! + done, data.count - done) }
-        if n < 0, errno == EINTR { continue }
-        guard n > 0 else { return false }
-        done += n
-    }
-    return true
 }
 
 func line(_ object: [String: Any]) -> Data { ((try? JSONSerialization.data(withJSONObject: object)) ?? Data()) + Data("\n".utf8) }
@@ -147,7 +131,7 @@ func runCancellableClient(_ client: Int32, work: @escaping @Sendable (Data) asyn
     let done = DispatchSemaphore(value: 0), watched = DispatchSemaphore(value: 0)
     let task = Task {
         defer { done.signal() }
-        do { try await work(req) } catch { _ = send(line(["failed": "\(error)"]), to: client) }
+        do { try await work(req) } catch { Relay.write(client, line(["failed": "\(error)"])) }
     }
     Thread {
         var b: UInt8 = 0
@@ -160,7 +144,7 @@ func runCancellableClient(_ client: Int32, work: @escaping @Sendable (Data) asyn
 func runTask(_ client: Int32, on guest: Guest) {
     runCancellableClient(client) { raw in
         guard let req = try? JSONDecoder().decode(Runner.Request.self, from: raw) else {
-            _ = send(line(["failed": "the request did not read"]), to: client); return
+            Relay.write(client, line(["failed": "the request did not read"])); return
         }
         let sock = try await guest.connect(to: Runner.port)
         for try await event in Runner.run(sock, req) {
@@ -169,7 +153,7 @@ func runTask(_ client: Int32, on guest: Guest) {
             case .error(let d): ["error": String(decoding: d, as: UTF8.self)]
             case .exited(let e): ["exited": ["status": e.status, "signalled": e.signalled]]
             }
-            _ = send(line(obj), to: client)
+            Relay.write(client, line(obj))
         }
     }
 }
@@ -180,13 +164,13 @@ func exchange(_ client: Int32, on guest: Guest) {
               let letter = obj["frame"] as? String, letter.utf8.count == 1, let ask = Pay.Ask(rawValue: letter.utf8.first!),
               let fields = obj["payload"], JSONSerialization.isValidJSONObject(fields),
               let payload = try? JSONSerialization.data(withJSONObject: fields) else {
-            _ = send(line(["failed": "the request did not read"]), to: client); return
+            Relay.write(client, line(["failed": "the request did not read"])); return
         }
         let sock = try await guest.connect(to: Pay.port)
         for try await event in Pay.exchange(sock, ask, payload) {
             switch event {
-            case .held(let d): _ = send(d + Data("\n".utf8), to: client)
-            case .answer(let d): _ = send(Data(#"{"answer":"#.utf8) + d + Data("}\n".utf8), to: client)
+            case .held(let d): Relay.write(client, d + Data("\n".utf8))
+            case .answer(let d): Relay.write(client, Data(#"{"answer":"#.utf8) + d + Data("}\n".utf8))
             }
         }
     }

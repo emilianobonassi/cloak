@@ -273,10 +273,7 @@ impl CloakMeshClient {
         for (k, v) in self.auth_headers("POST", path, body) { req = req.header(k, v); }
         let resp = req.body(body.to_vec()).send().await.map_err(|e| LocalServerError::Unreachable(e.to_string()))?;
         if !resp.status().is_success() { return Err(LocalServerError::InvalidStatus(resp.status().as_u16())); }
-        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| LocalServerError::Unreachable(e.to_string())) }
-    /// Enforces non-transitive `ApprovedDeviceScope` at the transport boundary before sending.
-    pub async fn post_json_scoped(&self, scope: &ApprovedDeviceScope, profile: SecurityProfile, path: &str, body: &[u8]) -> Result<Vec<u8>, LocalServerError> {
-        scope.authorize_destination(&self.peer.id, PeerAuthority::InferenceOnly, profile)?; self.post_json(path, body).await } }
+        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| LocalServerError::Unreachable(e.to_string())) } }
 #[derive(Debug, Error)] pub enum LocalServerError { #[error("Refused non-loopback local server address '{0}'. External local servers must listen on 127.0.0.1 only.")]
     NonLoopbackRejected(String), #[error("Invalid Cloak Mesh peer configuration: {0}")] MeshConfigInvalid(String), #[error("Peer request denied by approved device scope: {0}")]
     ScopeDenied(String), #[error("Local server unreachable: {0}")] Unreachable(String), #[error("Local server returned HTTP {0}.")] InvalidStatus(u16), #[error("{message}")]

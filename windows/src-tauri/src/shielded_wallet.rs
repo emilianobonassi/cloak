@@ -139,7 +139,7 @@ pub fn locate_wallet_sidecar() -> Option<PathBuf> {
     locate_bundled_sidecar("CLOAK_WALLET_BIN", &names, bin)
 }
 
-fn valid_sha256(raw: &str) -> Option<String> { let s = raw.trim(); (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase()) }
+pub(crate) fn valid_sha256(raw: &str) -> Option<String> { let s = raw.trim(); (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase()) }
 fn parse_checksum_manifest(contents: &str, file_name: &str) -> Option<String> {
     contents.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).find_map(|line| {
         let mut parts = line.split_whitespace();
@@ -723,7 +723,7 @@ impl ShieldedWalletManager {
     pub fn dev_toggle_available(&self) -> bool { false }
     pub fn is_dev_enabled(&self) -> (bool, String) { (true, "public-beta".into()) }
     pub fn current_network(&self) -> ShieldedWalletNetwork { self.network.lock().map(|g| *g).unwrap_or(ShieldedChainId::Ethereum) }
-    pub async fn switch_network(&self, next: ShieldedWalletNetwork) {
+    async fn teardown_session(&self, after: impl FnOnce()) {
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.terminate_active_handles();
         let mut guard = self.session.lock().await;
@@ -731,8 +731,13 @@ impl ShieldedWalletManager {
         self.terminate_active_handles();
         self.phase3_ledger.clear_pending();
         self.clear_clipboard_if_owned();
-        if let Ok(mut g) = self.network.lock() { *g = next; }
-        let _ = write_owner_only_atomically(&self.data_dir.join("Shielded Wallet").join("network.txt"), next.network_name().as_bytes());
+        after();
+    }
+    pub async fn switch_network(&self, next: ShieldedWalletNetwork) {
+        self.teardown_session(|| {
+            if let Ok(mut g) = self.network.lock() { *g = next; }
+            let _ = write_owner_only_atomically(&self.data_dir.join("Shielded Wallet").join("network.txt"), next.network_name().as_bytes());
+        }).await;
     }
     fn probe_sidecar() -> (bool, Result<VerifiedSidecar, String>) {
         let Some(path) = locate_wallet_sidecar() else { return (false, Err(format!("{} sidecar binary is not installed in this build.", if cfg!(windows) { "cloak-wallet.exe" } else { "cloak-wallet" }))); };
@@ -765,12 +770,7 @@ impl ShieldedWalletManager {
         let lock_reason = self.lock_reason();
         Ok(ShieldedWalletStatusDto { dev_enabled, has_wallet: self.vault.exists().unwrap_or(false), network: self.current_network(), transport_mode, tor_socks_addr: tor.map(|a| a.to_string()), is_open, opened, snapshot, saved_at, sidecar_present, sidecar_verified, sidecar_message, locked: lock_reason.is_some(), lock_reason, secret_backing: Some(self.vault.secret_backing_status().into()) })
     }
-    pub async fn stop_session(&self) {
-        self.session_generation.fetch_add(1, Ordering::SeqCst);
-        self.terminate_active_handles();
-        if let Some(mut live) = self.session.lock().await.take() { live.client.stop(); }
-        self.terminate_active_handles(); self.phase3_ledger.clear_pending(); self.clear_clipboard_if_owned();
-    }
+    pub async fn stop_session(&self) { self.teardown_session(|| {}).await; }
     pub fn stop_session_blocking(&self) {
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.terminate_active_handles();
@@ -910,7 +910,7 @@ fn enforce_device_policy(mut d: HardwareDeviceDto) -> HardwareDeviceDto {
     d
 }
 fn parse_payload<T: DeserializeOwned>(payload: Option<Value>) -> Result<T, AppError> { serde_json::from_value(payload.unwrap_or(Value::Null)).map_err(|e| AppError::InvalidInput(format!("Invalid Shielded Wallet request: {e}"))) }
-fn to_val<T: Serialize>(v: T) -> Result<Value, AppError> { serde_json::to_value(v).map_err(|e| AppError::Runtime(e.to_string())) }
+use crate::platform_io::to_json_value as to_val;
 fn check_phase3_ok(ok: bool, prefix: &str, reasons: &[Phase3RejectionItemDto]) -> Result<(), AppError> {
     if ok { Ok(()) } else { Err(AppError::SecurityProfileBlocked(format!("{prefix}: {}", reasons.iter().map(|r| r.message.as_str()).collect::<Vec<_>>().join(" ")))) }
 }
@@ -972,8 +972,7 @@ async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app
             let body = to_val(PrivateAiFundExecuteRequestDto { quote_id: cq.quote_id.clone(), exact_quote_sha256: hash.clone(), fresh_ephemeral_address: cq.fresh_ephemeral_address.clone(), isolated_tor_circuit_id: cq.isolated_tor_circuit_id.clone() })?;
             (cq.quote_id, hash, Some(eph), &["privateAiFundExecute", "private_ai_fund_execute", "fundPrivateAiExecute", "fund_private_ai_execute"], "The wallet returned an unreadable Private AI funding receipt.", "This cloak-wallet build does not expose private_ai_fund_execute yet.", body)
         }
-        (false, _) => return Err(AppError::InvalidInput("This swap quote is missing, unverified, or already used. Request a fresh quote.".into())),
-        (true, _) => return Err(AppError::InvalidInput("This Private AI funding quote is missing, unverified, or already used. Request a fresh quote.".into())),
+        (is_ai, _) => return Err(AppError::InvalidInput(format!("This {} quote is missing, unverified, or already used. Request a fresh quote.", if is_ai { "Private AI funding" } else { "swap" }))),
     };
     w.phase3_ledger.try_mark_consumed(&quote_id, &hash, ephemeral.as_deref()).map_err(AppError::Storage)?;
     let receipt = w.with_live_session(label, move |l| l.client.call_method(ops, &body, None, err)?.ok_or_else(|| AppError::Runtime(unavail.into()))).await?;

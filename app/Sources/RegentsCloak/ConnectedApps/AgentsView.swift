@@ -46,6 +46,20 @@ struct AgentsView: View {
     @State var hermesNote: String?; @State var hermesError: String?
     @ScaledMetric(relativeTo: .callout) private var toolSymbolWidth: CGFloat = 18
 
+    private var effectiveApps: [AgentApp] {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let apps = BreakUIStore.shared.sampleApps { return apps }
+        #endif
+        return door.apps
+    }
+
+    private var effectiveRequests: [AgentRequest] {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let reqs = BreakUIStore.shared.sampleRequests { return reqs }
+        #endif
+        return door.requests
+    }
+
     private var anyAppUsesNoVMRail: Bool {
         let isNoVM: (Door.MacRoute) -> Bool = { route in
             guard AppSettings.doorRouteRefusal(for: route, in: .standard) == nil else { return false }
@@ -87,23 +101,11 @@ struct AgentsView: View {
             case .firewallTest:
                 FirewallTestSheet(settings: settings, onOpenFirewallSettings: { activeSheet = nil; showCustomFirewallRules = true; ArrivalCueStore.shared.pulse(.firewallRules) }, onClose: { activeSheet = nil })
             case .configureApp(let id):
-                let resolvedApp: AgentApp? = {
-                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                    if let apps = BreakUIStore.shared.sampleApps, let hit = apps.first(where: { $0.id == id }) { return hit }
-                    #endif
-                    return door.apps.first(where: { $0.id == id })
-                }()
-                if let app = resolvedApp { AppPolicySheet(app: app, door: door, settings: settings, spendSummary: door.spendSnapshot.spendSummary(for: app.id), onClose: { activeSheet = nil }) }
+                if let app = effectiveApps.first(where: { $0.id == id }) { AppPolicySheet(app: app, door: door, settings: settings, spendSummary: door.spendSnapshot.spendSummary(for: app.id), onClose: { activeSheet = nil }) }
                 else { Color.clear.frame(width: 1, height: 1).onAppear { activeSheet = nil } }
             case .inspectReceipt(let receipt): SentCloudReceiptSheet(receipt: receipt, onClose: { activeSheet = nil })
             case .requestTexts(let id):
-                let resolvedReq: AgentRequest? = {
-                    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                    if let reqs = BreakUIStore.shared.sampleRequests, let hit = reqs.first(where: { $0.id == id }) { return hit }
-                    #endif
-                    return door.requests.first(where: { $0.id == id })
-                }()
-                if let req = resolvedReq { RequestTexts(request: req, sender: door.sender(of: req)) }
+                if let req = effectiveRequests.first(where: { $0.id == id }) { RequestTexts(request: req, sender: door.sender(of: req)) }
                 else { Color.clear.frame(width: 1, height: 1).onAppear { activeSheet = nil } }
             }
         }
@@ -119,12 +121,7 @@ struct AgentsView: View {
     }
 
     @ViewBuilder private func appsSection(line: DoorLine, snapshot: SpendSnapshot, dailyLimit: UInt64?) -> some View {
-        let effApps: [AgentApp] = {
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            if let apps = BreakUIStore.shared.sampleApps { return apps }
-            #endif
-            return door.apps
-        }()
+        let effApps = effectiveApps
         let firewallOn = settings.doorMaskEntities || settings.doorBlockSecrets
         let matchedToolIDs = Set(effApps.compactMap { matchedTool(for: $0)?.id })
         let orphanWiredTools = detectedTools.filter { wiredTools[$0.id] != nil && !matchedToolIDs.contains($0.id) }
@@ -192,9 +189,10 @@ struct AgentsView: View {
                 Button { activeSheet = .addApp } label: { Label("Connect App…", systemImage: "plus").font(.caption.weight(.medium)) }
                     .buttonStyle(.borderless).padding(.horizontal, 6).padding(.vertical, 3).arrivalPulse(.connectedAppsPrimary, cornerRadius: 6)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { Text("Apps"); StatusPill(state.text, state.tone); Spacer(minLength: 8); actions.fixedSize(horizontal: true, vertical: false) }
-                VStack(alignment: .leading, spacing: 6) { HStack(spacing: 8) { Text("Apps"); StatusPill(state.text, state.tone) }; actions }
+            AdaptiveSplitRow {
+                HStack(spacing: 8) { Text("Apps"); StatusPill(state.text, state.tone) }
+            } trailing: {
+                actions.fixedSize(horizontal: true, vertical: false)
             }
         } footer: { Text("Connect gives each app its own key and backs up its settings, so Disconnect puts them back.") }
     }
@@ -224,7 +222,7 @@ struct AgentsView: View {
             if let testResult {
                 HStack(spacing: 6) {
                     Image(systemName: testResult.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").font(.caption).foregroundStyle(testResult.ok ? .green : .orange).accessibilityHidden(true)
-                    Text(toolTestLine(testResult, firewallOn: firewallOn)).font(.caption.monospacedDigit()).foregroundStyle(testResult.ok ? Color.secondary : .orange)
+                    Text(AppRow.healthLine(testResult, firewallOn: firewallOn)).font(.caption.monospacedDigit()).foregroundStyle(testResult.ok ? Color.secondary : .orange)
                 }.padding(.leading, 36)
             }
         }.padding(.horizontal, 12).padding(.vertical, 10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -310,10 +308,22 @@ struct AgentsView: View {
         }
     }
 
-    private func connectTool(_ tool: DetectedCodingTool) {
-        guard !wiringToolIDs.contains(tool.id) else { return }; wiringToolIDs.insert(tool.id); wireError = nil
+    private func runToolAction(toolID: String, isMCP: Bool = false, errorPrefix: String, _ body: @escaping @MainActor () async throws -> Void) {
+        if isMCP {
+            guard wiringMCPToolIDs.insert(toolID).inserted else { return }
+        } else {
+            guard wiringToolIDs.insert(toolID).inserted else { return }
+        }
+        wireError = nil
         Task { @MainActor in
-            defer { wiringToolIDs.remove(tool.id) }
+            defer { if isMCP { wiringMCPToolIDs.remove(toolID) } else { wiringToolIDs.remove(toolID) } }
+            do { try await body() }
+            catch { wireError = "\(errorPrefix): \(error.localizedDescription)" }
+        }
+    }
+
+    private func connectTool(_ tool: DetectedCodingTool) {
+        runToolAction(toolID: tool.id, errorPrefix: "Couldn't configure \(tool.name)") {
             if let existing = door.apps.first(where: { $0.name == tool.name }) { door.remove(existing.id) }
             guard let pass = await door.add(tool.name) else { wireError = door.problem ?? "Couldn't issue a Cloak API key for \(tool.name)."; return }
             let createdID = door.apps.first { $0.matches(apiKey: pass) }?.id
@@ -322,44 +332,32 @@ struct AgentsView: View {
                 lastWireOutcome = try AgentAutoWirer.wire(tool: tool, baseURL: door.baseURL, openAIBaseURL: door.address, apiKey: pass, primeModel: primeModel)
                 wiredTools[tool.id] = WiredTool(registeredID: createdID)
                 if let createdID, let app = door.apps.first(where: { $0.id == createdID }) { probeSingleApp(app, tool: tool) }
-            } catch { if let createdID { door.remove(createdID) }; wireError = "Couldn't configure \(tool.name): \(error.localizedDescription)" }
+            } catch {
+                if let createdID { door.remove(createdID) }
+                throw error
+            }
         }
     }
 
     private func disconnectTool(_ tool: DetectedCodingTool, linkedAppID: UUID?) {
-        guard !wiringToolIDs.contains(tool.id) else { return }; wiringToolIDs.insert(tool.id); wireError = nil
-        Task { @MainActor in
-            defer { wiringToolIDs.remove(tool.id) }
-            do {
-                _ = try AgentAutoWirer.unwire(toolID: tool.id)
-                if let linkedAppID { door.remove(linkedAppID); appHealthChecks.removeValue(forKey: linkedAppID) }
-                else if let existing = door.apps.first(where: { $0.name == tool.name }) { door.remove(existing.id); appHealthChecks.removeValue(forKey: existing.id) }
-                wiredTools[tool.id] = nil; wiredContextMCP.remove(tool.id); toolTestResults.removeValue(forKey: tool.id)
-                if lastWireOutcome?.toolID == tool.id { lastWireOutcome = nil }; if lastMCPOutcome?.toolID == tool.id { lastMCPOutcome = nil }
-            } catch { wireError = "Couldn't restore \(tool.name) config: \(error.localizedDescription)" }
+        runToolAction(toolID: tool.id, errorPrefix: "Couldn't restore \(tool.name) config") {
+            _ = try AgentAutoWirer.unwire(toolID: tool.id)
+            if let linkedAppID { door.remove(linkedAppID); appHealthChecks.removeValue(forKey: linkedAppID) }
+            else if let existing = door.apps.first(where: { $0.name == tool.name }) { door.remove(existing.id); appHealthChecks.removeValue(forKey: existing.id) }
+            wiredTools[tool.id] = nil; wiredContextMCP.remove(tool.id); toolTestResults.removeValue(forKey: tool.id)
+            if lastWireOutcome?.toolID == tool.id { lastWireOutcome = nil }; if lastMCPOutcome?.toolID == tool.id { lastMCPOutcome = nil }
         }
     }
 
     private func toggleContextMCP(for tool: DetectedCodingTool, currentlyWired: Bool) {
-        guard !wiringMCPToolIDs.contains(tool.id) else { return }; wiringMCPToolIDs.insert(tool.id); wireError = nil
-        Task { @MainActor in
-            defer { wiringMCPToolIDs.remove(tool.id) }
-            do {
-                if currentlyWired {
-                    _ = try AgentAutoWirer.unwireContextMCP(toolID: tool.id); wiredContextMCP.remove(tool.id); if lastMCPOutcome?.toolID == tool.id { lastMCPOutcome = nil }
-                } else {
-                    guard let apiKey = AgentAutoWirer.wiredAPIKey(toolID: tool.id) else { wireError = "Reconnect \(tool.name) first so Cloak can wire its API key for Context MCP."; return }
-                    lastMCPOutcome = try AgentAutoWirer.wireContextMCP(toolID: tool.id, toolName: tool.name, contextMCPURL: door.contextMCPURL, apiKey: apiKey); wiredContextMCP.insert(tool.id)
-                }
-            } catch { wireError = "Couldn't update Context MCP for \(tool.name): \(error.localizedDescription)" }
+        runToolAction(toolID: tool.id, isMCP: true, errorPrefix: "Couldn't update Context MCP for \(tool.name)") {
+            if currentlyWired {
+                _ = try AgentAutoWirer.unwireContextMCP(toolID: tool.id); wiredContextMCP.remove(tool.id); if lastMCPOutcome?.toolID == tool.id { lastMCPOutcome = nil }
+            } else {
+                guard let apiKey = AgentAutoWirer.wiredAPIKey(toolID: tool.id) else { wireError = "Reconnect \(tool.name) first so Cloak can wire its API key for Context MCP."; return }
+                lastMCPOutcome = try AgentAutoWirer.wireContextMCP(toolID: tool.id, toolName: tool.name, contextMCPURL: door.contextMCPURL, apiKey: apiKey); wiredContextMCP.insert(tool.id)
+            }
         }
-    }
-
-    private func toolTestLine(_ check: Door.ConnectionCheck, firewallOn: Bool) -> String {
-        guard check.ok else { return check.summary }
-        var parts = ["Working"]; if let ms = check.latencyMs { parts.append("\(ms)ms") }
-        if check.modelCount > 0 { parts.append("\(check.modelCount) \(check.modelCount == 1 ? "model" : "models")") }
-        parts.append(firewallOn ? "Firewall on" : "Firewall off"); return parts.joined(separator: " · ")
     }
 
     private func handleFirewallArrival(proxy: ScrollViewProxy) {
@@ -385,23 +383,17 @@ struct AgentsView: View {
                 TextField("Default model", text: $settings.doorModel, prompt: Text("Auto")).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospaced()).frame(maxWidth: 220)
             } label: { HStack(spacing: 2) { Text("Default model"); InfoButton("About Default Model", note: "The model apps use when they don't name one. Leave blank for Auto.") } }
             if settings.securityProfile == .privateCloud {
-                LabeledContent { Toggle("Backup provider", isOn: $settings.smartAutoFailover).toggleStyle(.switch).labelsHidden() } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Backup provider")
-                        Text("If a cloud provider is busy, offline or out of funds, Cloak tries the next. Local stays on this Mac; caps still apply.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                SubtitledLabeledToggle(
+                    "Backup provider",
+                    subtitle: "If a cloud provider is busy, offline or out of funds, Cloak tries the next. Local stays on this Mac; caps still apply.",
+                    isOn: $settings.smartAutoFailover
+                )
             }
         }
     }
 
     @ViewBuilder private var activitySection: some View {
-        let effReqs: [AgentRequest] = {
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            if let reqs = BreakUIStore.shared.sampleRequests { return reqs }
-            #endif
-            return door.requests
-        }()
+        let effReqs = effectiveRequests
         Section {
             if effReqs.isEmpty { Text("Nothing sent yet.").foregroundStyle(.secondary) }
             else {

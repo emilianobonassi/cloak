@@ -20,60 +20,24 @@ const PHALA_RECEIPT_WORDS: &str = "Phala's signed receipt for this reply was mis
 const SEALED_VM_WORDS: &str = "zkAPI Anon Inference needs the Sealed VM. Start it in Private Cloud, then try again.";
 const SIGNATURE_INVALID_STOP: &str = "the reply was refused: response signature failed verification:";
 const SIGNATURE_REQUIRED_STOP: &str = "the reply was refused: required response signature unavailable:";
-fn locate_sidecar(env_var: &str, stem: &str, guest_subdir: &str) -> Option<PathBuf> {
+fn locate_sidecar(env_var: &str, stem: &str, guest_subdir: &str, extra_dev_rel: Option<&str>) -> Option<PathBuf> {
     let bin = if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() };
-    #[cfg(target_os = "linux")]
-    let install_rels: &[&str] = &[
-        "binaries", "../binaries", "",
-        "../lib/Regents Cloak/binaries", "../lib/regents-cloak/binaries",
-        "../lib/Regents Cloak", "../lib/regents-cloak",
-    ];
-    #[cfg(not(target_os = "linux"))]
-    let install_rels: &[&str] = &["binaries", "../binaries", ""];
-    let env_override = cloak_core::env_override_binary(env_var);
-    let exe = std::env::current_exe().ok();
-    #[cfg(debug_assertions)]
-    let cwd = std::env::current_dir().ok();
-    #[cfg(not(debug_assertions))]
-    let cwd: Option<PathBuf> = None;
     let guest_rel = format!("guest/{guest_subdir}/target/release");
     let guest_dbg = format!("guest/{guest_subdir}/target/debug");
-    let dev_rels = [
-        "windows/src-tauri/target/cloud-binaries",
-        guest_rel.as_str(),
-        guest_dbg.as_str(),
-    ];
-    cloak_core::resolve_sidecar_path(
-        exe.as_deref(),
-        env_override.as_deref(),
-        cwd.as_deref(),
-        None,
+    let mut dev_rels = vec!["windows/src-tauri/target/cloud-binaries", guest_rel.as_str(), guest_dbg.as_str()];
+    if let Some(extra) = extra_dev_rel { dev_rels.push(extra); }
+    cloak_core::sidecar_integrity::locate_installed_sidecar(
+        env_var,
         &[bin.as_str()],
-        install_rels,
+        &["binaries", "../binaries", ""],
+        &["binaries", ""],
         &dev_rels,
         false,
-        !cfg!(debug_assertions),
     )
 }
-pub fn locate_near_sidecar() -> Option<PathBuf> { locate_sidecar("CLOAK_NEAR_BIN", "cloak-near", "near") }
-pub fn locate_sender_sidecar() -> Option<PathBuf> { locate_sidecar("CLOAK_SENDER_BIN", "cloak-sender", "sender") }
-pub fn locate_handoff_sidecar() -> Option<PathBuf> {
-    if let Some(found) = locate_sidecar("CLOAK_HANDOFF_BIN", "cloak-handoff", "handoff") {
-        return Some(found);
-    }
-    #[cfg(debug_assertions)]
-    {
-        let bin = format!("cloak-handoff{}", std::env::consts::EXE_SUFFIX);
-        if let Ok(mut dir) = std::env::current_dir() {
-            for _ in 0..6 {
-                let c = dir.join("handoff").join(&bin);
-                if c.is_file() { return Some(c); }
-                if !dir.pop() { break; }
-            }
-        }
-    }
-    None
-}
+pub fn locate_near_sidecar() -> Option<PathBuf> { locate_sidecar("CLOAK_NEAR_BIN", "cloak-near", "near", None) }
+pub fn locate_sender_sidecar() -> Option<PathBuf> { locate_sidecar("CLOAK_SENDER_BIN", "cloak-sender", "sender", None) }
+pub fn locate_handoff_sidecar() -> Option<PathBuf> { locate_sidecar("CLOAK_HANDOFF_BIN", "cloak-handoff", "handoff", Some("handoff")) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum NearRoute { Direct, Tor(SocketAddr) }
 impl NearRoute {
     pub fn pick(near_tor: bool, cloak_tor: Option<SocketAddr>) -> Option<Self> { if near_tor { cloak_tor.map(Self::Tor) } else { Some(Self::Direct) } }

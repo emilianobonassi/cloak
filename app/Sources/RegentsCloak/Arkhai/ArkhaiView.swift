@@ -2,6 +2,12 @@ import CloakChat
 import CloakControl
 import SwiftUI
 
+#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+private typealias ArkhaiDebugOverride = BreakUIArkhaiOverride
+#else
+private typealias ArkhaiDebugOverride = Never
+#endif
+
 struct ArkhaiView: View {
     let settings: AppSettings
     let chatAvailable: Bool
@@ -19,6 +25,11 @@ struct ArkhaiView: View {
         let key = Self.scope(settings)
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         let overrideData = breakUIOverride ?? BreakUIStore.shared.arkhaiOverride
+        let viewID = "\(key)-\(BreakUIStore.shared.mode.rawValue)"
+        #else
+        let overrideData: ArkhaiDebugOverride? = nil
+        let viewID = key
+        #endif
         ArkhaiPlanner(
             settings: settings,
             key: key,
@@ -27,17 +38,7 @@ struct ArkhaiView: View {
             breakUIOverride: overrideData,
             openChat: openChat
         )
-        .id("\(key)-\(BreakUIStore.shared.mode.rawValue)")
-        #else
-        ArkhaiPlanner(
-            settings: settings,
-            key: key,
-            chatAvailable: chatAvailable,
-            isVisible: isVisible,
-            openChat: openChat
-        )
-        .id(key)
-        #endif
+        .id(viewID)
     }
 }
 
@@ -52,9 +53,7 @@ private struct ArkhaiPlanner: View {
     let key: String
     let chatAvailable: Bool
     let isVisible: Bool
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-    let breakUIOverride: BreakUIArkhaiOverride?
-    #endif
+    let breakUIOverride: ArkhaiDebugOverride?
     let openChat: (String, @escaping () -> Void) -> Void
 
     @AppStorage private var saved: Data?
@@ -67,13 +66,12 @@ private struct ArkhaiPlanner: View {
     @State private var clockEpoch = 0
     @State private var briefCopiedAt: Date?
 
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     init(
         settings: AppSettings,
         key: String,
         chatAvailable: Bool,
         isVisible: Bool,
-        breakUIOverride: BreakUIArkhaiOverride? = nil,
+        breakUIOverride: ArkhaiDebugOverride? = nil,
         openChat: @escaping (String, @escaping () -> Void) -> Void
     ) {
         self.settings = settings
@@ -83,29 +81,15 @@ private struct ArkhaiPlanner: View {
         self.breakUIOverride = breakUIOverride
         self.openChat = openChat
         _saved = AppStorage(key)
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if let overrideData = breakUIOverride {
             _pasteRejected = State(initialValue: overrideData.pasteRejected)
             if case .loaded(let loadedDraft) = overrideData.storage {
                 _browsedTab = State(initialValue: loadedDraft.tab)
             }
         }
+        #endif
     }
-    #else
-    init(
-        settings: AppSettings,
-        key: String,
-        chatAvailable: Bool,
-        isVisible: Bool,
-        openChat: @escaping (String, @escaping () -> Void) -> Void
-    ) {
-        self.settings = settings
-        self.key = key
-        self.chatAvailable = chatAvailable
-        self.isVisible = isVisible
-        self.openChat = openChat
-        _saved = AppStorage(key)
-    }
-    #endif
 
     private var storage: ArkhaiDraft.StorageState {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -219,48 +203,38 @@ private struct ArkhaiPlanner: View {
         }
     }
 
-    private func header(_ value: ArkhaiDraft) -> some View {
-        let titleGroup = HStack(spacing: 8) {
-            Text(verbatim: "Arkhai SCM").font(.headline).fixedSize()
-            StatusPill("Local draft", .off, symbol: "doc.text")
-        }
-        let settingsButton = Button {
-            notice = nil
-            pasteRejected = false
-            confirmingClear = false
-            showSettings.toggle()
-        } label: {
-            Label(showSettings ? "Done" : "Settings", systemImage: showSettings ? "checkmark" : "gearshape")
-        }
-        .buttonStyle(.cloakPush)
-        .fixedSize()
+    private func setShowSettings(_ visible: Bool) {
+        notice = nil
+        pasteRejected = false
+        confirmingClear = false
+        showSettings = visible
+    }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
+    private func header(_ value: ArkhaiDraft) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4) {
                 HStack(spacing: 8) {
-                    titleGroup
-                    Spacer(minLength: 4)
-                    settingsButton
+                    Text(verbatim: "Arkhai SCM").font(.headline).fixedSize()
+                    StatusPill("Local draft", .off, symbol: "doc.text")
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    titleGroup
-                    settingsButton
+            } trailing: {
+                Button {
+                    setShowSettings(!showSettings)
+                } label: {
+                    Label(showSettings ? "Done" : "Settings", systemImage: showSettings ? "checkmark" : "gearshape")
                 }
+                .buttonStyle(.cloakPush)
+                .fixedSize()
             }
             Text(verbatim: "\(settings.securityProfile.title)\(settings.offlineSessionEnforced ? " · Offline" : "") · No registry")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if !showSettings && draft != nil {
-                let tabs = Picker("Arkhai SCM section", selection: fields.tab) {
+                AdaptiveSegmentedPicker(title: "Arkhai SCM section", selection: fields.tab) {
                     ForEach(ArkhaiDraft.Tab.allCases, id: \.self) { tab in
                         Text(verbatim: tab.rawValue).tag(tab)
                     }
-                }
-                .labelsHidden()
-                ViewThatFits(in: .horizontal) {
-                    tabs.pickerStyle(.segmented).fixedSize()
-                    tabs.pickerStyle(.menu)
                 }
             }
         }
@@ -277,13 +251,8 @@ private struct ArkhaiPlanner: View {
                     "Cloak couldn’t read this draft. Clear it in Settings to start again.",
                     tone: .blocked
                 )
-                Button("Open Settings") {
-                    notice = nil
-                    pasteRejected = false
-                    confirmingClear = false
-                    showSettings = true
-                }
-                .buttonStyle(.cloakPush)
+                Button("Open Settings") { setShowSettings(true) }
+                    .buttonStyle(.cloakPush)
             }
         }
     }
@@ -355,8 +324,7 @@ private struct ArkhaiPlanner: View {
                 .padding(6)
                 .frame(minHeight: 88, maxHeight: 168)
                 .autocorrectionDisabled()
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(.separator))
+                .cloakTextWell(cornerRadius: 6)
                 .environment(\.layoutDirection, .leftToRight)
                 .accessibilityLabel("Public VM quotes")
             Text(verbatim: "\(ArkhaiDraft.grouped(bytes)) / \(ArkhaiDraft.grouped(ArkhaiDraft.maxBytes)) B")

@@ -54,6 +54,18 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), AppError> 
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| AppError::Storage(e.to_string()))?;
     write_owner_only_atomically(path, &bytes).map_err(|e| AppError::Storage(e.to_string()))
 }
+pub fn to_json_value<T: Serialize>(value: T) -> Result<serde_json::Value, AppError> {
+    serde_json::to_value(value).map_err(|e| AppError::Runtime(e.to_string()))
+}
+pub fn json_str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+pub fn tor_socks5h_proxy(rt: &crate::CloakRuntime) -> Option<String> {
+    rt.tor_manager.socks_addr().map(|addr| format!("socks5h://{addr}"))
+}
 pub fn load_or_create_secret_key(data_dir: &Path, file: &str, domain: &[u8], allow_create: bool) -> Result<Zeroizing<[u8; 32]>, String> {
     let (store, key_path) = (SecretStore::new(data_dir), data_dir.join(file));
     match fs::read(&key_path) {

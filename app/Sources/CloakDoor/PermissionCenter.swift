@@ -186,47 +186,38 @@ public final class PermissionCenter {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601; return try? dec.decode(type, from: d)
     }
     @discardableResult private func reloadGrantsIfChanged() -> Bool {
-        let s = FileStamp.read(grantsURL); guard s != grantsStamp else { return false }
-        guard let s else { grants = []; grantsStamp = nil; return true }
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        do {
-            let d = try Data(contentsOf: grantsURL)
-            do {
-                grants = try dec.decode([PermissionGrant].self, from: d)
-                grantsStamp = s
-            } catch {
-                let backup = CorruptFileQuarantine.save(d, beside: grantsURL)
-                logger.error("corrupt permission grants quarantined at \(backup?.lastPathComponent ?? "none", privacy: .public): \(error.localizedDescription, privacy: .public)")
-                lastPersistenceError = "Corrupt permission grants file was quarantined."
-                grants = []
-                grantsStamp = s
-            }
-        } catch {
-            logger.error("unreadable permission grants file: \(error.localizedDescription, privacy: .public)")
-            lastPersistenceError = error.localizedDescription
-            grants = []
-        }
-        return true
+        reloadFile(at: grantsURL, stamp: &grantsStamp, label: "permission grants", clearOnFailure: true, recordError: true) { grants = $0 }
     }
     @discardableResult private func reloadAuditIfChanged() -> Bool {
-        let s = FileStamp.read(auditURL); guard s != auditStamp else { return false }
-        guard let s else { auditLog = []; auditStamp = nil; return true }
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        reloadFile(at: auditURL, stamp: &auditStamp, label: "permission audit log", clearOnFailure: false, recordError: false) { auditLog = $0 }
+    }
+    private func reloadFile<T: Decodable>(
+        at url: URL, stamp: inout FileStamp?, label: String, clearOnFailure: Bool, recordError: Bool, assign: ([T]) -> Void
+    ) -> Bool {
+        let s = FileStamp.read(url)
+        guard s != stamp else { return false }
+        guard let s else { assign([]); stamp = nil; return true }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
         do {
-            let d = try Data(contentsOf: auditURL)
+            let d = try Data(contentsOf: url)
             do {
-                auditLog = try dec.decode([PermissionAuditEvent].self, from: d)
-                auditStamp = s
+                assign(try dec.decode([T].self, from: d))
+                stamp = s
                 return true
             } catch {
-                let backup = CorruptFileQuarantine.save(d, beside: auditURL)
-                logger.error("corrupt permission audit log quarantined at \(backup?.lastPathComponent ?? "none", privacy: .public): \(error.localizedDescription, privacy: .public)")
-                auditStamp = s
-                return false
+                let backup = CorruptFileQuarantine.save(d, beside: url)
+                logger.error("corrupt \(label, privacy: .public) quarantined at \(backup?.lastPathComponent ?? "none", privacy: .public): \(error.localizedDescription, privacy: .public)")
+                if recordError { lastPersistenceError = "Corrupt \(label) file was quarantined." }
+                if clearOnFailure { assign([]) }
+                stamp = s
+                return clearOnFailure
             }
         } catch {
-            logger.error("unreadable permission audit log: \(error.localizedDescription, privacy: .public)")
-            return false
+            logger.error("unreadable \(label, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            if recordError { lastPersistenceError = error.localizedDescription }
+            if clearOnFailure { assign([]) }
+            return clearOnFailure
         }
     }
     private func currentGrantsWithoutMutating() -> [PermissionGrant] {

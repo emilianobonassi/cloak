@@ -9,13 +9,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alloy::network::{EthereumWallet, ReceiptResponse};
+use alloy::network::ReceiptResponse;
 use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256};
 use alloy::providers::{Provider, ProviderBuilder, RootProvider};
 use alloy::rpc::client::ClientBuilder;
 use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
-use alloy::signers::{Signer, SignerSync};
+use alloy::signers::SignerSync;
 use alloy::sol_types::{Eip712Domain, SolEvent, SolStruct};
 use mpp::client::channel_ops::{
     encode_precompile_request_close_call, encode_precompile_withdraw_call,
@@ -103,20 +103,10 @@ pub fn parse_session_auth_token(raw: &str) -> Result<[u8; 32], &'static str> {
 
 /// Verifies a candidate auth frame payload against the expected SHA-256 token digest in constant time.
 pub fn verify_auth_token_ct(expected_sha256: &[u8; 32], candidate: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(candidate) else {
+    let Ok(cand_digest) = std::str::from_utf8(candidate).map_err(|_| "").and_then(parse_session_auth_token) else {
         return false;
     };
-    let trimmed = text.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    let lower = Zeroizing::new(trimmed.to_ascii_lowercase());
-    let cand_digest: [u8; 32] = Sha256::digest(lower.as_bytes()).into();
-    let mut diff = 0u8;
-    for (a, b) in expected_sha256.iter().zip(cand_digest.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    expected_sha256.iter().zip(cand_digest.iter()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
 }
 
 const CLOSE_GRACE: u64 = 900;
@@ -982,36 +972,17 @@ async fn surplus_permit2_approve(network: &Network, key: &SecretKey, amount: Amo
     if amount.0 > SURPLUS_PERMIT2_MAX_APPROVAL_MICROS {
         return Err(Stop::failed("Permit2 approval amount exceeds safety ceiling ($1,000,000 USDC)"));
     }
-    let pk_signer = signer(key)?.with_chain_id(Some(BASE_CHAIN));
-    let owner = pk_signer.address();
-    let wallet = EthereumWallet::from(pk_signer);
-    let mut last_err = None;
-    for raw_url in base_rpc_urls(network) {
-        let url = raw_url.parse().map_err(|e| Stop::failed(format!("Base RPC address: {e}")))?;
-        let provider = ProviderBuilder::new().wallet(wallet.clone())
-            .connect_client(ClientBuilder::default().http_with_client(network.client(&fresh())?, url));
-        let chain_id = match provider.get_chain_id().await {
-            Ok(id) => id,
-            Err(e) => { last_err = Some(Stop::failed(format!("Base RPC chainId: {e}"))); continue; }
-        };
-        if chain_id != BASE_CHAIN {
-            return Err(Stop::failed(format!("Base RPC reported wrong chainId {chain_id} (expected {BASE_CHAIN})")));
-        }
-        let eth_wei = match provider.get_balance(owner).await {
-            Ok(b) => b,
-            Err(e) => { last_err = Some(Stop::failed(format!("Base ETH balance check: {e}"))); continue; }
-        };
-        if eth_wei < U256::from(BASE_PERMIT2_MIN_GAS_WEI) {
-            return Err(Stop::failed("Add at least 0.00001 ETH on Base to this wallet to pay one-time Permit2 approval gas"));
-        }
-        let pending = IERC20::new(BASE_USDC, &provider).approve(PERMIT2_ADDRESS, U256::from(amount.0))
-            .send().await.map_err(|e| Stop::failed(format!("Base USDC Permit2 approve send: {e}")))?;
-        let tx_hash = *pending.tx_hash();
-        let receipt = pending.get_receipt().await.map_err(|e| Stop::failed(format!("Base USDC Permit2 approve receipt: {e}")))?;
-        arc::require_success_receipt(receipt, "Base USDC Permit2 approve")?;
-        return Ok(json!({ "txHash": format!("{tx_hash:#x}"), "approvedAmount": amount }));
+    let (_, _, owner, provider) = arc::connect_domain_signer(network, key, arc::BASE_DOMAIN).await?;
+    let eth_wei = provider.get_balance(owner).await.map_err(|e| Stop::failed(format!("Base ETH balance check: {e}")))?;
+    if eth_wei < U256::from(BASE_PERMIT2_MIN_GAS_WEI) {
+        return Err(Stop::failed("Add at least 0.00001 ETH on Base to this wallet to pay one-time Permit2 approval gas"));
     }
-    Err(last_err.unwrap_or_else(|| Stop::failed("Base RPC unavailable")))
+    let pending = IERC20::new(BASE_USDC, &provider).approve(PERMIT2_ADDRESS, U256::from(amount.0))
+        .send().await.map_err(|e| Stop::failed(format!("Base USDC Permit2 approve send: {e}")))?;
+    let tx_hash = *pending.tx_hash();
+    let receipt = pending.get_receipt().await.map_err(|e| Stop::failed(format!("Base USDC Permit2 approve receipt: {e}")))?;
+    arc::require_success_receipt(receipt, "Base USDC Permit2 approve")?;
+    Ok(json!({ "txHash": format!("{tx_hash:#x}"), "approvedAmount": amount }))
 }
 
 async fn funds(network: &Network, address: Address) -> Result<Value, Stop> {
@@ -1137,6 +1108,36 @@ where
     }
 }
 
+pub(crate) async fn connect_verified_tempo_rpc(network: &Network) -> Result<RootProvider<TempoNetwork>, Stop> {
+    let mut urls = vec![network.rpc.as_str()];
+    if network.rpc == TEMPO_RPC_URL { urls.push(TEMPO_RPC_FALLBACK); }
+    let mut last_err = None;
+    for raw_url in urls {
+        let net = Network { rpc: raw_url.into(), ..network.clone() };
+        match net.client(&fresh()).and_then(|c| net.rpc(&c)) {
+            Ok(cand) => match cand.get_chain_id().await {
+                Ok(CHAIN_ID) => return Ok(cand),
+                Ok(other) => last_err = Some(Stop::failed(format!("Tempo RPC chain ID mismatch: expected {CHAIN_ID}, got {other}"))),
+                Err(e) => last_err = Some(Stop::from(e)),
+            },
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Stop::failed("Tempo RPC unavailable")))
+}
+
+async fn ensure_root_key_active(rpc: &RootProvider<TempoNetwork>, addr: Address, prefix: Option<&str>) -> Result<(), Stop> {
+    let commitment = config_commitment(rpc, addr).await;
+    if !commitment.is_zero() {
+        let p = prefix.map(|l| format!("{l}: ")).unwrap_or_default();
+        return Err(Stop::new(
+            Code::RootKeyRetired,
+            format!("{p}Tempo address {addr:#x} was upgraded to a T14 configurable account ({commitment:#x}); original single key is retired"),
+        ));
+    }
+    Ok(())
+}
+
 async fn balance_live(network: &Network, rpc: &RootProvider<TempoNetwork>, owner: Address) -> Result<u128, Stop> {
     with_tempo_fallback(network, rpc, |r| { let r = r.clone(); async move { balance(&r, owner).await } }).await
 }
@@ -1169,21 +1170,22 @@ async fn resolve_verified_config_event(
             .to_block(to);
         if let Ok(logs) = rpc.get_logs(&filter).await {
             for log in logs.into_iter().rev() {
-                if let Ok(ev) = log.log_decode::<IConfigurableAccount::ConfigurableAccountConfigUpdated>() {
+                let decoded = if let Ok(ev) = log.log_decode::<IConfigurableAccount::ConfigurableAccountConfigUpdated>() {
                     let d = ev.inner.data;
-                    let pairs: Vec<(Address, u8)> = d.owners.iter().map(|o| (o.owner, o.weight)).collect();
-                    if compute_tempo_config_commitment(d.salt, d.version, d.threshold, &pairs) == live_commitment {
-                        let owners = pairs.into_iter().map(|(owner, weight)| TempoAccountOwnerSnapshot { owner, weight }).collect();
-                        return Some((d.version, d.threshold, owners));
-                    }
+                    Some((d.salt, d.version, d.threshold, live_commitment, d.owners))
                 } else if let Ok(ev) = log.log_decode::<IConfigurableAccount::AccountUpgraded>() {
                     let d = ev.inner.data;
-                    let pairs: Vec<(Address, u8)> = d.owners.iter().map(|o| (o.owner, o.weight)).collect();
-                    if d.commitment == live_commitment
-                        && compute_tempo_config_commitment(d.salt, 1, d.threshold, &pairs) == live_commitment
+                    Some((d.salt, 1, d.threshold, d.commitment, d.owners))
+                } else {
+                    None
+                };
+                if let Some((salt, version, threshold, ev_commitment, raw_owners)) = decoded {
+                    let pairs: Vec<(Address, u8)> = raw_owners.iter().map(|o| (o.owner, o.weight)).collect();
+                    if ev_commitment == live_commitment
+                        && compute_tempo_config_commitment(salt, version, threshold, &pairs) == live_commitment
                     {
                         let owners = pairs.into_iter().map(|(owner, weight)| TempoAccountOwnerSnapshot { owner, weight }).collect();
-                        return Some((1, d.threshold, owners));
+                        return Some((version, threshold, owners));
                     }
                 }
             }
@@ -1213,16 +1215,10 @@ pub async fn inspect_tempo_account_config(network: &Network, account: Address) -
 }
 
 async fn account_config_live(network: &Network, rpc: &RootProvider<TempoNetwork>, account: Address) -> Option<TempoAccountConfigSnapshot> {
-    if let Some(cfg) = account_config_on(rpc, account).await { return Some(cfg); }
-    if network.rpc == TEMPO_RPC_URL {
-        let fb = Network { rpc: TEMPO_RPC_FALLBACK.into(), ..network.clone() };
-        if let Ok(client) = fb.rpc_client(&fresh()) {
-            if let Ok(retry_rpc) = fb.rpc(&client) {
-                return account_config_on(&retry_rpc, account).await;
-            }
-        }
-    }
-    None
+    with_tempo_fallback(network, rpc, |r| {
+        let r = r.clone();
+        async move { account_config_on(&r, account).await.ok_or_else(|| Stop::failed("")) }
+    }).await.ok()
 }
 
 async fn channel_state_live(network: &Network, rpc: &RootProvider<TempoNetwork>, channel_id: B256) -> Result<OnChainChannelState, Stop> {
@@ -1307,13 +1303,7 @@ impl Send {
                 if balance(&tempo_rpc, pk.address()).await? < DEPOSIT {
                     return Err(Stop::new(Code::NoFunds, "the balance is below one deposit"));
                 }
-                let commitment = config_commitment(&tempo_rpc, pk.address()).await;
-                if !commitment.is_zero() {
-                    return Err(Stop::new(
-                        Code::RootKeyRetired,
-                        format!("Tempo address {:#x} was upgraded to a T14 configurable account ({commitment:#x}); original single key is retired", pk.address()),
-                    ));
-                }
+                ensure_root_key_active(&tempo_rpc, pk.address(), None).await?;
             }
         }
         let client = network.boundless_client(&self.identity, self.attribute_cloak)?;
@@ -1433,13 +1423,7 @@ pub(crate) async fn submit_tempo_call(
     rpc: &RootProvider<TempoNetwork>, pk: &PrivateKeySigner, target: Address, input: Bytes, label: &str,
 ) -> Result<B256, Stop> {
     let from = pk.address();
-    let commitment = config_commitment(rpc, from).await;
-    if !commitment.is_zero() {
-        return Err(Stop::new(
-            Code::RootKeyRetired,
-            format!("{label}: Tempo address {from:#x} was upgraded to a T14 configurable account ({commitment:#x}); original single key is retired"),
-        ));
-    }
+    ensure_root_key_active(rpc, from, Some(label)).await?;
     let calls = vec![Call { to: TxKind::Call(target), value: U256::ZERO, input }];
     let nonce = rpc.get_transaction_count(from).pending().await?;
     let price = rpc.get_gas_price().await?;

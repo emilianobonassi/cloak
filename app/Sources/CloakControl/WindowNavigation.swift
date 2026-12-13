@@ -12,56 +12,28 @@ public enum CloakSphere: String, CaseIterable, Identifiable, Sendable {
 
     public var id: Self { self }
 
-    /// Short label designed for the compact 64pt left rail.
-    public var railLabel: String {
+    private var metadata: (rail: String, title: String, symbol: String, digit: Int) {
         switch self {
-        case .chat: "Chat"
-        case .local: "Local"
-        case .cloudAndCredits: "Cloud"
-        case .connectedApps: "Apps"
-        case .privateFunds: "Private"
-        case .localWork: "Work"
-        case .regents: "Regents"
+        case .chat: ("Chat", "Chat", "bubble.left.and.bubble.right", 1)
+        case .local: ("Local", "Local", "laptopcomputer", 2)
+        case .cloudAndCredits: ("Cloud", "Cloud AI", "cloud", 3)
+        case .connectedApps: ("Apps", "Connected Apps", "cable.connector", 4)
+        case .privateFunds: ("Private", "Private Funds Wallet", "lock.shield", 5)
+        case .localWork: ("Work", "Local Work", "briefcase", 6)
+        case .regents: ("Regents", "Regents", "crown", 7)
         }
     }
+
+    /// Short label designed for the compact 64pt left rail.
+    public var railLabel: String { metadata.rail }
 
     /// Full descriptive title for window titles, menus, tooltips, and VoiceOver.
-    public var fullTitle: String {
-        switch self {
-        case .chat: "Chat"
-        case .local: "Local"
-        case .cloudAndCredits: "Cloud AI"
-        case .connectedApps: "Connected Apps"
-        case .privateFunds: "Private Funds Wallet"
-        case .localWork: "Local Work"
-        case .regents: "Regents"
-        }
-    }
+    public var fullTitle: String { metadata.title }
 
-    public var symbol: String {
-        switch self {
-        case .chat: "bubble.left.and.bubble.right"
-        case .local: "laptopcomputer"
-        case .cloudAndCredits: "cloud"
-        case .connectedApps: "cable.connector"
-        case .privateFunds: "lock.shield"
-        case .localWork: "briefcase"
-        case .regents: "crown"
-        }
-    }
+    public var symbol: String { metadata.symbol }
 
     /// 1-based index for ⌘⌥1…⌘⌥7 navigation shortcuts.
-    public var shortcutDigit: Int {
-        switch self {
-        case .chat: 1
-        case .local: 2
-        case .cloudAndCredits: 3
-        case .connectedApps: 4
-        case .privateFunds: 5
-        case .localWork: 6
-        case .regents: 7
-        }
-    }
+    public var shortcutDigit: Int { metadata.digit }
 }
 
 /// Canonical minimum sizes preventing sidebars and content from ever squishing off-screen.
@@ -171,10 +143,7 @@ public struct CloakNavigationState: Equatable, Sendable {
     @discardableResult
     public mutating func followReturnLink() -> CloakReturnLink? {
         guard let link = returnLink else { return nil }
-        let enteringChat = link.sphere == .chat && sphere != .chat
-        returnLink = nil
-        sphere = link.sphere
-        if enteringChat { chatDrawerOpen = true }
+        navigate(to: link.sphere)
         return link
     }
 
@@ -186,9 +155,7 @@ public struct CloakNavigationState: Equatable, Sendable {
     public mutating func dockConversation() -> UUID? {
         let existing = poppedOutConversationID
         poppedOutConversationID = nil
-        sphere = .chat
-        returnLink = nil
-        chatDrawerOpen = true
+        openChat()
         return existing
     }
 

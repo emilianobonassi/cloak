@@ -78,20 +78,13 @@ struct ShieldedPrivacyAuditSheet: View {
                     Section("WHIR Lab (Non-ZK Prototype)") {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) { ShieldedWalletPill(words: "Non-ZK prototype · synthetic data only", color: .orange, flexible: true); Spacer(minLength: 0) }
-                            ViewThatFits(in: .horizontal) {
+                            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 6) {
                                 HStack(spacing: 10) {
                                     Text("Variables").font(.callout).foregroundStyle(.secondary).fixedSize()
                                     whirVariablesPicker
-                                    Spacer(minLength: 6)
-                                    whirRunButton
                                 }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack(spacing: 10) {
-                                        Text("Variables").font(.callout).foregroundStyle(.secondary).fixedSize()
-                                        whirVariablesPicker
-                                    }
-                                    whirRunButton
-                                }
+                            } trailing: {
+                                whirRunButton
                             }
                             Text("Runs a local WHIR commit, open, and verify check on synthetic data. Real wallet notes are blocked.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if let whirError { ShieldedWalletProblemText(message: whirError) }
@@ -111,18 +104,14 @@ struct ShieldedPrivacyAuditSheet: View {
                             }
                         }.padding(.vertical, 2)
                     }
-                } else if isRunning {
-                    Section {
-                        HStack(alignment: .top, spacing: 10) {
-                            ProgressView().controlSize(.small).padding(.top, 1)
-                            Text("Re-hashing artifacts, inspecting .state2 permissions, and querying live Chainlink feeds…").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }.padding(.vertical, 8)
-                    }
                 } else if errorMessage == nil {
                     Section {
                         HStack(alignment: .top, spacing: 10) {
                             ProgressView().controlSize(.small).padding(.top, 1)
-                            Text("Preparing privacy audit…").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(isRunning ? "Re-hashing artifacts, inspecting .state2 permissions, and querying live Chainlink feeds…" : "Preparing privacy audit…")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 8)
                     }
                 }
@@ -345,16 +334,14 @@ private struct EphemeralVaultRow: View {
                     }
                 }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    Text(liveBalancesText).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
-                    Spacer(minLength: 8)
-                    sweepControl
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(liveBalancesText).font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    sweepControl
-                }
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6, minSpacer: 8) {
+                Text(liveBalancesText)
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                sweepControl
             }
         }.padding(.vertical, 10)
     }

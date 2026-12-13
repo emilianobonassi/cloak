@@ -197,7 +197,7 @@ struct Compose: View {
         .contentShape(RoundedRectangle(cornerRadius: 14)).onTapGesture { chat.composerFocus += 1 }
         .arrivalPulse(llama ? .localChatComposer : .cloudChatComposer, cornerRadius: 14)
         .onDrop(of: [.fileURL], isTargeted: $isDroppingLocalFiles) { providers in
-            if llama { return handleLocalFileDrop(providers) }
+            if llama { return FileDropHelper.handleFileURLs(providers) { chat.attachLocalFiles($0) } }
             chat.cloudComposerNotice = Self.attachmentsStayHere; return false
         }
     }
@@ -268,28 +268,6 @@ struct Compose: View {
     private var localAskTip: String? {
         if chat.waitingQuestion != nil, chat.downloadToWaitFor != nil { return "A question is already waiting for the download." }
         return chat.downloadToWaitFor == nil ? nil : "Asks once the download finishes."
-    }
-
-    private func handleLocalFileDrop(_ providers: [NSItemProvider]) -> Bool {
-        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-        guard !matching.isEmpty else { return false }
-        Task {
-            var urls: [URL] = []
-            for p in matching { if let u = await Self.loadFileURL(from: p) { urls.append(u) } }
-            if !urls.isEmpty { chat.attachLocalFiles(urls) }
-        }
-        return true
-    }
-
-    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
-        await withCheckedContinuation { cont in
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data, let u = URL(dataRepresentation: data, relativeTo: nil) { cont.resume(returning: u) }
-                else if let u = item as? URL { cont.resume(returning: u) }
-                else if let ns = item as? NSURL, let u = ns as URL? { cont.resume(returning: u) }
-                else { cont.resume(returning: nil) }
-            }
-        }
     }
 
     private var activeAtMentionQuery: String? {

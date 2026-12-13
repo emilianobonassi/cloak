@@ -5,9 +5,8 @@
 //! code never hard-codes draft protocol assumptions.
 
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Keccak256};
 
-use crate::InteropError;
+use crate::{InteropError, keccak_parts};
 
 /// Distinct Daisugi `devnet-0` contract roles (never conflated):
 /// - `EIP8141_EXPIRY_VERIFIER`: EIP-8141 expiry predeploy (`verifier_id_hex`).
@@ -264,10 +263,7 @@ impl SpecFingerprint {
     pub fn canonical_digest(&self) -> [u8; 32] {
         let encoded =
             serde_json::to_vec(self).expect("SpecFingerprint serialization is infallible");
-        let mut hasher = Keccak256::new();
-        hasher.update(b"cloak-spec-fingerprint-v1:");
-        hasher.update(&encoded);
-        hasher.finalize().into()
+        keccak_parts(&[b"cloak-spec-fingerprint-v1:", &encoded])
     }
 
     /// Fail-closed equality check between wallet profile and peer/aggregator profile.

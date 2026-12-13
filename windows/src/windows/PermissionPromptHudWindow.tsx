@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { Check, Clock, ShieldBan, ShieldCheck } from "lucide-react";
 import { AI_PROFILE_CATEGORIES, type AiProfileCategory, type ContextPermissionDecision, type ContextPermissionPrompt } from "../types/cloak";
-import { cloakIpc, isTauriRuntime } from "../lib/ipc";
+import { cloakIpc } from "../lib/ipc";
 import { FailClosedHudShell, useHudPrompt } from "./FailClosedHudShell";
 
 const SAMPLE_PROMPT: ContextPermissionPrompt = { promptId: "preview-perm-1", appId: "app-claude-code", appName: "Claude Code", scope: "read_ai_profile", scopeTitle: "Read Portable AI Profile", detail: "Preview: requesting approved Portable AI Profile categories via MCP", timeoutSeconds: 25 };
@@ -12,14 +12,7 @@ const respondPermission = (p: ContextPermissionPrompt, d: ContextPermissionDecis
 export function PermissionPromptHudWindow({ initialPrompt, onResolvedBrowserPreview }: { initialPrompt?: ContextPermissionPrompt; onResolvedBrowserPreview?: (decision: ContextPermissionDecision) => void }) {
   const [selected, setSelected] = useState<AiProfileCategory[]>(ALL_CATEGORIES);
   const reset = useCallback(() => setSelected(ALL_CATEGORIES), []);
-  const { prompt, acceptPrompt, decide, failClosed } = useHudPrompt({ initialPrompt, samplePrompt: SAMPLE_PROMPT, subscribe: cloakIpc.onPermissionPrompt, resolveIpc: respondPermission, failClosedDecision: DENY_DECISION, windowLabel: "permission", onIncoming: reset, onResolvedBrowserPreview });
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let active = true;
-    void cloakIpc.getActivePermissionPrompt().then((cur) => { if (active && cur) acceptPrompt(cur); });
-    return () => { active = false; };
-  }, [acceptPrompt]);
+  const { prompt, decide, failClosed } = useHudPrompt({ initialPrompt, samplePrompt: SAMPLE_PROMPT, subscribe: cloakIpc.onPermissionPrompt, fetchActive: cloakIpc.getActivePermissionPrompt, resolveIpc: respondPermission, failClosedDecision: DENY_DECISION, windowLabel: "permission", onIncoming: reset, onResolvedBrowserPreview });
 
   if (!prompt) return null;
   const isProfile = prompt.scope === "read_ai_profile", allowDisabled = isProfile && selected.length === 0;

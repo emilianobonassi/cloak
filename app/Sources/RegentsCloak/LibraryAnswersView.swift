@@ -82,9 +82,10 @@ struct LibraryAnswersView: View {
                 .arrivalPulse(.libraryAddOrSearch, cornerRadius: 8)
         }
         .padding(28).frame(maxWidth: .infinity, minHeight: 240)
-        .background(dropTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(dropTargeted ? Color.accentColor : Color.secondary.opacity(0.24), style: StrokeStyle(lineWidth: dropTargeted ? 2 : 1, dash: [6, 4])))
-        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { handleDroppedFolders($0) }
+        .cloakDropZone(isTargeted: dropTargeted)
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) {
+            FileDropHelper.handleFileURLs($0) { addFolderURLs($0) }
+        }
     }
 
     @ViewBuilder private var foldersSection: some View {
@@ -103,9 +104,10 @@ struct LibraryAnswersView: View {
                 }
                 VStack(spacing: 4) { ForEach(folders, id: \.self) { folderRow($0) } }
                     .padding(8)
-                    .background(dropTargeted ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(dropTargeted ? Color.accentColor : Color.secondary.opacity(0.24), lineWidth: dropTargeted ? 2 : 1))
-                    .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { handleDroppedFolders($0) }
+                    .cloakDropZone(isTargeted: dropTargeted, cornerRadius: 8, dashWhenIdle: false)
+                    .onDrop(of: [.fileURL], isTargeted: $dropTargeted) {
+                        FileDropHelper.handleFileURLs($0) { addFolderURLs($0) }
+                    }
                 if let report = indexReport {
                     if report.hasAccessIssues { accessIssuesBanner(report) }
                     else if !indexing && report.stats.fileCount == 0 {
@@ -164,8 +166,7 @@ struct LibraryAnswersView: View {
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+            .cloakTextWell()
             .arrivalPulse(.libraryAddOrSearch, cornerRadius: 8)
             Button("Find Passages", action: search).disabled(!canSearch)
                 .tip(trimmedQuery.isEmpty ? "Enter a search phrase first." : "Search indexed passages in approved folders.")
@@ -215,8 +216,7 @@ struct LibraryAnswersView: View {
                         Text(hit.snippet).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(10)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                    .cloakSurfaceCard(cornerRadius: 8)
                 }
             }
         } else if hasSearchedCurrentQuery && !searching && !asking && message.isEmpty {
@@ -236,18 +236,6 @@ struct LibraryAnswersView: View {
     }
 
     private func cancelWork() { work?.cancel(); work = nil; searching = false; asking = false; answerStage = nil }
-
-    private func handleDroppedFolders(_ providers: [NSItemProvider]) -> Bool {
-        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-        guard !matching.isEmpty else { return false }
-        for provider in matching {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let url = (item as? Data).flatMap({ URL(dataRepresentation: $0, relativeTo: nil) }) ?? (item as? URL) else { return }
-                Task { @MainActor in addFolderURLs([url]) }
-            }
-        }
-        return true
-    }
 
     private func handlePickedFolders(_ picked: Result<[URL], Error>) {
         do { addFolderURLs(try picked.get()) } catch { message = error.localizedDescription; messageTone = .blocked }
@@ -481,19 +469,10 @@ struct LibrarySourceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    headerPath.frame(minWidth: 140, alignment: .leading)
-                    Spacer(minLength: 8)
-                    headerActions
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    headerPath
-                    HStack(spacing: 8) {
-                        Spacer(minLength: 0)
-                        headerActions
-                    }
-                }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 140, trailingWrap: .trailing) {
+                headerPath
+            } trailing: {
+                headerActions
             }
             if loaded == nil {
                 ProgressView("Loading source…")

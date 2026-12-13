@@ -62,19 +62,19 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
         "\(input.formatted(usdPerMillionFormat)) / \(output.formatted(usdPerMillionFormat)) per 1M"
     }
 
+    private static func surplusEntry(_ m: SurplusModel, selected: String?, isActive: Bool) -> ModelEntry {
+        let disc = m.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
+        return ModelEntry(id: m.id, name: m.name, detail: "\(disc)\(m.provider) · \(priceText(m.inputPerMillion, m.outputPerMillion))", selected: isActive && m.id == selected)
+    }
+
     @MainActor
     func filteredModelEntries(chat: Chat, conversation: Conversation?, isActive: Bool, query q: String, limit: Int) -> (total: Int, items: [ModelEntry]) {
         if self == .surplus {
-            let all = chat.surplusMode.offered
-            let sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
+            let all = chat.surplusMode.offered, sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
             let matched = q.isEmpty ? all : all.filter {
                 $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.provider.lowercased().contains(q)
             }
-            let items = matched.prefix(limit).map { m in
-                let disc = m.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
-                return ModelEntry(id: m.id, name: m.name, detail: "\(disc)\(m.provider) · \(Self.priceText(m.inputPerMillion, m.outputPerMillion))", selected: isActive && m.id == sel)
-            }
-            return (all.count, items)
+            return (all.count, matched.prefix(limit).map { Self.surplusEntry($0, selected: sel, isActive: isActive) })
         }
         let entries = modelEntries(chat: chat, conversation: conversation, isActive: isActive)
         let matched = q.isEmpty ? entries : entries.filter {
@@ -109,10 +109,7 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
             }
         case .surplus:
             let sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
-            return chat.surplusMode.offered.map {
-                let disc = $0.bestDiscountPct.map { $0 >= 1 ? "-\(Int($0.rounded()))% · " : "" } ?? ""
-                return ModelEntry(id: $0.id, name: $0.name, detail: "\(disc)\($0.provider) · \(Self.priceText($0.inputPerMillion, $0.outputPerMillion))", selected: isActive && $0.id == sel)
-            }
+            return chat.surplusMode.offered.map { Self.surplusEntry($0, selected: sel, isActive: isActive) }
         case .boundless:
             return (chat.wallet.look?.models ?? []).sorted { $0.pricing.output < $1.pricing.output }.map {
                 ModelEntry(id: $0.id, name: Chat.shortModelName($0.id), detail: Self.priceText(Decimal($0.pricing.input), Decimal($0.pricing.output)), selected: isActive && $0.id == chat.wallet.model)
@@ -273,7 +270,7 @@ struct TitlebarModePill: View {
                 modelFilter = ""
                 chat.refreshCompatKeyStatuses()
                 if showCredits { await refreshCloudCreditsIfNeeded() }
-                if let p = activeCloudProvider { await loadModels(for: p) }
+                if let p = activeCloudProvider { await p.loadModels(chat: chat) }
                 localServerModels = nil
                 let models = await LocalServerDiscovery.discover()
                 if !Task.isCancelled { localServerModels = models }
@@ -395,8 +392,8 @@ struct TitlebarModePill: View {
             showCredits: showCredits,
             isActive: isActive,
             isInspected: isInspected,
-            onSelect: { modelFilter = ""; inspectedCloud = p; Task { await loadModels(for: p) } },
-            onInspect: { if inspectedCloud != p { modelFilter = ""; inspectedCloud = p; Task { await loadModels(for: p) } } },
+            onSelect: { modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } },
+            onInspect: { if inspectedCloud != p { modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } } },
             onConfigure: { openConfigure(for: p) }
         )
     }
@@ -445,7 +442,7 @@ struct TitlebarModePill: View {
 
     @ViewBuilder private func cloudModelSublist(for p: CloudPickerProvider) -> some View {
         let q = modelFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let (totalCount, filtered) = filteredModelEntries(for: p, query: q, limit: 80)
+        let (totalCount, filtered) = p.filteredModelEntries(chat: chat, conversation: target, isActive: activeCloudProvider == p, query: q, limit: 80)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 CloudProviderLogo(provider: p.logo, size: 16).frame(width: 22, height: 22)
@@ -495,24 +492,14 @@ struct TitlebarModePill: View {
         }.padding(12)
     }
 
-    private func filteredModelEntries(for p: CloudPickerProvider, query q: String, limit: Int) -> (total: Int, items: [CloudPickerProvider.ModelEntry]) {
-        p.filteredModelEntries(chat: chat, conversation: target, isActive: activeCloudProvider == p, query: q, limit: limit)
-    }
-
     private func selectModel(_ modelID: String, displayName: String, on p: CloudPickerProvider) {
-        chat.agentOn = false
         p.applyModelChoice(id: modelID, displayName: displayName, chat: chat)
-        chat.selectMode(p.chatKind, inPopout: isPopout)
-        if let pay = p.payProvider { chat.selectPayProvider(pay) }
-        chat.showingModelPicker = false
-    }
-
-    private func loadModels(for p: CloudPickerProvider, force: Bool = false) async {
-        await p.loadModels(chat: chat, force: force)
+        pickCloud(p.chatKind, provider: p.payProvider)
     }
 
     private func pickCloud(_ mode: Chat.Kind, provider: PayProvider? = nil) {
-        chat.agentOn = false; chat.selectMode(mode, inPopout: isPopout)
+        chat.agentOn = false
+        chat.selectMode(mode, inPopout: isPopout)
         if let provider { chat.selectPayProvider(provider) }
         chat.showingModelPicker = false
     }
@@ -533,166 +520,137 @@ struct TitlebarModePill: View {
         switch p {
         case .boundless:
             if let d = chat.wallet.look?.deposit, d.gone != true, d.left.units > 0 {
-                if chat.wallet.rootKeyRetired {
-                    return .init(isReady: false, actionLabel: "Configure", creditsText: d.left.text, detail: "Boundless root key retired — reconfigure in Cloud AI")
-                }
-                return .init(isReady: true, actionLabel: "Configure", creditsText: d.left.text, detail: "Ready · \(d.left.text) active deposit")
+                return chat.wallet.rootKeyRetired
+                    ? .setup("Configure", d.left.text, "Boundless root key retired — reconfigure in Cloud AI")
+                    : .ready(d.left.text, detail: "Ready · \(d.left.text) active deposit")
             }
             if chat.wallet.rootKeyRetired {
-                return .init(isReady: false, actionLabel: "Configure", creditsText: chat.wallet.look?.balance.text ?? "$0.00", detail: "Boundless root key retired")
+                return .setup("Configure", chat.wallet.look?.balance.text ?? "$0.00", "Boundless root key retired")
             }
             if chat.wallet.readStop != nil && chat.wallet.look == nil {
-                return .init(isReady: false, actionLabel: "Configure", creditsText: "Check failed", detail: "Could not read Boundless balance")
+                return .setup("Configure", "Check failed", "Could not read Boundless balance")
             }
             if let b = chat.wallet.look?.balance, b.units > 0 {
-                let funded = !chat.wallet.lacksFunds
-                return .init(isReady: funded, actionLabel: funded ? "Configure" : "Fund", creditsText: b.text, detail: funded ? "Ready · \(b.text) Tempo" : "Low Tempo balance (\(b.text))")
+                return chat.wallet.lacksFunds
+                    ? .setup("Fund", b.text, "Low Tempo balance (\(b.text))")
+                    : .ready(b.text, detail: "Ready · \(b.text) Tempo")
             }
-            if chat.wallet.presence == .absent {
-                return .init(isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create a Tempo wallet in Cloud AI")
-            }
-            return .init(isReady: false, actionLabel: "Fund", creditsText: chat.wallet.look?.balance.text ?? "$0.00", detail: "Add Tempo USDC.e to use Boundless")
+            if chat.wallet.presence == .absent { return .noWallet("Create a Tempo wallet in Cloud AI") }
+            return .setup("Fund", chat.wallet.look?.balance.text ?? "$0.00", "Add Tempo USDC.e to use Boundless")
         case .near:
-            if chat.nearMode.hasKey == true {
-                switch chat.nearMode.keyVerification {
-                case .rejected: return .init(isReady: false, actionLabel: "Fix key", creditsText: "Key rejected", detail: "NEAR API key was rejected")
-                case .verified: return .init(isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "NEAR API key verified")
-                case .unchecked: return .init(isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "NEAR API key saved")
-                }
+            guard chat.nearMode.hasKey == true else { return .apiKey(saved: false, title: "NEAR AI") }
+            return switch chat.nearMode.keyVerification {
+            case .rejected: .setup("Fix key", "Key rejected", "NEAR API key was rejected")
+            case .verified: .ready("API key", detail: "NEAR API key verified")
+            case .unchecked: .ready("API key", detail: "NEAR API key saved")
             }
-            return .init(isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a NEAR AI API key in Cloud AI")
-        case .phala:
-            return chat.phalaMode.hasKey == true
-                ? .init(isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "Phala API key saved")
-                : .init(isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a Phala API key in Cloud AI")
         case .surplus:
             switch chat.settings.surplusPays {
             case .key:
-                if chat.surplusMode.hasKey != true {
-                    return .init(isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a Surplus API key in Cloud AI")
-                }
-                if chat.surplusMode.keyAccountStop != nil {
-                    return .init(isReady: false, actionLabel: "Fix key", creditsText: "Key error", detail: "Surplus API key check failed")
-                }
+                guard chat.surplusMode.hasKey == true else { return .apiKey(saved: false, title: "Surplus") }
+                if chat.surplusMode.keyAccountStop != nil { return .setup("Fix key", "Key error", "Surplus API key check failed") }
                 if let usd = chat.surplusMode.keyAccount?.usd {
                     let text = usd.formatted(.currency(code: "USD"))
                     let ready = usd > 0 && chat.surplusMode.keyAccount?.canSpend != false
-                    return .init(isReady: ready, actionLabel: ready ? "Configure" : "Fund", creditsText: text, detail: ready ? "Ready · \(text) Surplus balance" : "Surplus balance is empty")
+                    return ready ? .ready(text, detail: "Ready · \(text) Surplus balance") : .setup("Fund", text, "Surplus balance is empty")
                 }
-                return .init(isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "Surplus API key saved")
+                return .apiKey(saved: true, title: "Surplus")
             case .wallet:
-                if let f = chat.surplusMode.funds, f.units > 0 {
-                    return .init(isReady: true, actionLabel: "Configure", creditsText: f.usdcText, detail: "Ready · \(f.usdcText) Base")
-                }
-                if chat.surplusMode.presence == .absent {
-                    return .init(isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create a Surplus Base wallet in Cloud AI")
-                }
-                return .init(isReady: false, actionLabel: "Fund", creditsText: chat.surplusMode.funds?.usdcText ?? "$0.00", detail: "Fund Base USDC to use Surplus")
+                if let f = chat.surplusMode.funds, f.units > 0 { return .ready(f.usdcText, detail: "Ready · \(f.usdcText) Base") }
+                if chat.surplusMode.presence == .absent { return .noWallet("Create a Surplus Base wallet in Cloud AI") }
+                return .setup("Fund", chat.surplusMode.funds?.usdcText ?? "$0.00", "Fund Base USDC to use Surplus")
             }
         case .venice:
             switch chat.settings.venicePays {
             case .key:
                 switch chat.veniceMode.accountReadiness(at: .now) {
                 case .ready(let a):
-                    let credits: String = {
-                        if let d = a.diem, d > 0 {
-                            let diem = "\(VeniceAccountCreditSection.formatDIEM(d)) DIEM"
-                            if let u = a.usd, u > 0 { return "\(diem) · \(u.formatted(.currency(code: "USD")))" }
-                            return diem
-                        }
-                        if let u = a.usd, u > 0 { return u.formatted(.currency(code: "USD")) }
-                        if let b = a.bundledCredits, b > 0 { return b.formatted(.currency(code: "USD")) }
-                        return "API key"
-                    }()
-                    return .init(isReady: true, actionLabel: "Configure", creditsText: credits, detail: "Ready · \(credits)")
-                case .zeroCredit: return .init(isReady: false, actionLabel: "Top up", creditsText: "$0.00", detail: "Venice account has 0 credits")
-                case .expired: return .init(isReady: false, actionLabel: "Fix key", creditsText: "Expired", detail: "Venice API key expired")
-                case .accessDenied: return .init(isReady: false, actionLabel: "Fix key", creditsText: "Denied", detail: "Venice API key access denied")
-                case .checkFailed: return .init(isReady: false, actionLabel: "Configure", creditsText: "Check failed", detail: "Could not verify Venice credits")
-                case .uncheckedSaved: return .init(isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "Venice API key saved")
-                case .noKey: return .init(isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a Venice API key in Cloud AI")
-                case .keychainUnreadable: return .init(isReady: false, actionLabel: "Configure", creditsText: "Locked", detail: "Keychain unavailable for Venice key")
+                    let diem = a.diem.flatMap { $0 > 0 ? "\(VeniceAccountCreditSection.formatDIEM($0)) DIEM" : nil }
+                    let usd = a.usd.flatMap { $0 > 0 ? $0.formatted(.currency(code: "USD")) : nil }
+                    let parts = [diem, usd].compactMap { $0 }
+                    let credits = parts.isEmpty ? (a.bundledCredits.flatMap { $0 > 0 ? $0.formatted(.currency(code: "USD")) : nil } ?? "API key") : parts.joined(separator: " · ")
+                    return .ready(credits)
+                case .zeroCredit: return .setup("Top up", "$0.00", "Venice account has 0 credits")
+                case .expired: return .setup("Fix key", "Expired", "Venice API key expired")
+                case .accessDenied: return .setup("Fix key", "Denied", "Venice API key access denied")
+                case .checkFailed: return .setup("Configure", "Check failed", "Could not verify Venice credits")
+                case .uncheckedSaved: return .apiKey(saved: true, title: "Venice")
+                case .noKey: return .apiKey(saved: false, title: "Venice")
+                case .keychainUnreadable: return .setup("Configure", "Locked", "Keychain unavailable for Venice key")
                 }
             case .wallet:
                 if let u = chat.veniceMode.credit?.usd, u > 0 {
                     let text = u.formatted(.currency(code: "USD"))
-                    return .init(isReady: true, actionLabel: "Configure", creditsText: text, detail: "Ready · \(text) Venice credit")
+                    return .ready(text, detail: "Ready · \(text) Venice credit")
                 }
-                if let f = chat.veniceMode.funds, f.units > 0 {
-                    return .init(isReady: true, actionLabel: "Top up", creditsText: "\(f.usdcText) Base", detail: "\(f.usdcText) Base USDC ready")
-                }
-                if chat.veniceMode.presence == .absent {
-                    return .init(isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create a Venice Base wallet in Cloud AI")
-                }
-                return .init(isReady: false, actionLabel: "Fund", creditsText: "$0.00", detail: "Add Venice credit or Base USDC")
+                if let f = chat.veniceMode.funds, f.units > 0 { return .ready("\(f.usdcText) Base", action: "Top up", detail: "\(f.usdcText) Base USDC ready") }
+                if chat.veniceMode.presence == .absent { return .noWallet("Create a Venice Base wallet in Cloud AI") }
+                return .setup("Fund", "$0.00", "Add Venice credit or Base USDC")
             }
         case .zkapi:
-            let now = Date.now
-            let privGwei = chat.payer.withdrawal?.privateBalance ?? 0
+            let now = Date.now, privGwei = chat.payer.withdrawal?.privateBalance ?? 0
             let fundGwei = UnifiedBalanceSummary.gwei(fromWeiString: chat.payer.funding?.ethBalance)
             let ethText = privGwei > 0 ? UnifiedBalanceSummary.formatETH(gwei: privGwei) : (fundGwei > 0 ? "\(UnifiedBalanceSummary.formatETH(gwei: fundGwei)) wallet" : "0 ETH")
-            if chat.payer.closed { return .init(isReady: false, actionLabel: "Configure", creditsText: "Closed", detail: "zkAPI deposit is closed") }
+            if chat.payer.closed { return .setup("Configure", "Closed", "zkAPI deposit is closed") }
             if let band = chat.payer.band(at: now) {
-                if band == .due { return .init(isReady: false, actionLabel: "Renew", creditsText: "Expired", detail: "zkAPI deposit expired") }
+                if band == .due { return .setup("Renew", "Expired", "zkAPI deposit expired") }
                 if band == .near {
                     let exp = chat.payer.expiryCountdownText(now: now) ?? "Expiring"
-                    return .init(isReady: false, actionLabel: "Renew", creditsText: privGwei > 0 ? UnifiedBalanceSummary.formatETH(gwei: privGwei) : exp, detail: "zkAPI deposit expiring soon (\(exp))")
+                    return .setup("Renew", privGwei > 0 ? UnifiedBalanceSummary.formatETH(gwei: privGwei) : exp, "zkAPI deposit expiring soon (\(exp))")
                 }
             }
-            if privGwei > 0 {
-                return .init(isReady: true, actionLabel: "Configure", creditsText: UnifiedBalanceSummary.formatETH(gwei: privGwei), detail: "Ready · \(UnifiedBalanceSummary.formatETH(gwei: privGwei)) deposit")
-            }
-            if chat.payer.readStop != nil {
-                return .init(isReady: false, actionLabel: "Configure", creditsText: "Check failed", detail: "Could not read zkAPI deposit")
-            }
-            return .init(isReady: false, actionLabel: "Deposit", creditsText: ethText, detail: "Deposit ETH in Cloud AI to use Anon Inference")
+            if privGwei > 0 { return .ready(ethText, detail: "Ready · \(ethText) deposit") }
+            if chat.payer.readStop != nil { return .setup("Configure", "Check failed", "Could not read zkAPI deposit") }
+            return .setup("Deposit", ethText, "Deposit ETH in Cloud AI to use Anon Inference")
         case .orbioIncognito, .orbioGateway:
-            let orbio = AppDelegate.current?.madeOrbioMode
-            let conn = orbio?.status?.connection
-            let bal = conn?.keyInfo?.balanceUsd
+            let orbio = AppDelegate.current?.madeOrbioMode, bal = orbio?.status?.connection.keyInfo?.balanceUsd
             if orbio?.isConnected == true {
-                let credits = (bal != nil && bal!.isFinite) ? bal!.formatted(.currency(code: "USD")) : "Connected"
-                let funded = bal.map { $0.isFinite && $0 > 0 } ?? true
-                let workerReady = (p == .orbioGateway) || (orbio?.status?.incognitoWorkerReady != false)
-                if !funded { return .init(isReady: false, actionLabel: "Fund", creditsText: credits, detail: "Orbio balance is $0.00") }
-                if !workerReady { return .init(isReady: false, actionLabel: "Configure", creditsText: credits, detail: orbio?.status?.incognitoWorkerDetail ?? "Orbio Incognito worker not ready") }
-                return .init(isReady: true, actionLabel: "Configure", creditsText: credits, detail: "Ready · \(credits) Orbio")
+                let credits = bal.flatMap { $0.isFinite ? $0.formatted(.currency(code: "USD")) : nil } ?? "Connected"
+                if bal.map({ !$0.isFinite || $0 <= 0 }) == true { return .setup("Fund", credits, "Orbio balance is $0.00") }
+                if p == .orbioIncognito && orbio?.status?.incognitoWorkerReady == false {
+                    return .setup("Configure", credits, orbio?.status?.incognitoWorkerDetail ?? "Orbio Incognito worker not ready")
+                }
+                return .ready(credits, detail: "Ready · \(credits) Orbio")
             }
-            if orbio?.isRefreshUncertain == true {
-                return .init(isReady: false, actionLabel: "Reconnect", creditsText: "Reconnect", detail: "Orbio session needs reconnection")
-            }
-            return .init(isReady: false, actionLabel: "Sign in", creditsText: "Not signed in", detail: "Sign in to Orbio in Cloud AI")
+            return orbio?.isRefreshUncertain == true
+                ? .setup("Reconnect", "Reconnect", "Orbio session needs reconnection")
+                : .setup("Sign in", "Not signed in", "Sign in to Orbio in Cloud AI")
         case .openGradientPrivate:
             let og = AppDelegate.current?.madeOpenGradientMode
-            if og?.isPrivateConfigured == true {
-                let kindLabel = og?.status?.authKind == "chatSession" ? "Signed in" : "API key"
-                return .init(isReady: true, actionLabel: "Configure", creditsText: kindLabel, detail: "OpenGradient Private ready (\(kindLabel))")
-            }
-            return .init(isReady: false, actionLabel: "Sign in", creditsText: "Not signed in", detail: "Sign in or add an OpenGradient key in Cloud AI")
+            guard og?.isPrivateConfigured == true else { return .setup("Sign in", "Not signed in", "Sign in or add an OpenGradient key in Cloud AI") }
+            let kindLabel = og?.status?.authKind == "chatSession" ? "Signed in" : "API key"
+            return .ready(kindLabel, detail: "OpenGradient Private ready (\(kindLabel))")
         case .openGradientVerified:
             let og = AppDelegate.current?.madeOpenGradientMode
-            guard og?.walletAddress != nil else {
-                return .init(isReady: false, actionLabel: "Add wallet", creditsText: "No wallet", detail: "Create an OpenGradient Base $OPG wallet in Cloud AI")
-            }
+            guard og?.walletAddress != nil else { return .noWallet("Create an OpenGradient Base $OPG wallet in Cloud AI") }
             if og?.status?.paymentUncertainPending == true {
-                return .init(isReady: false, actionLabel: "Configure", creditsText: og?.opgWallet?.opgBalanceDisplay ?? "Pending", detail: "Pending $OPG payment needs verification")
+                return .setup("Configure", og?.opgWallet?.opgBalanceDisplay ?? "Pending", "Pending $OPG payment needs verification")
             }
             if let w = og?.opgWallet {
                 let funded = !w.opgBalanceWei.isEmpty && w.opgBalanceWei != "0"
                 let disp = w.opgBalanceDisplay.isEmpty ? "0 OPG" : w.opgBalanceDisplay
-                if funded && w.hasMinimumGas {
-                    return .init(isReady: true, actionLabel: "Configure", creditsText: disp, detail: "Ready · \(disp)")
-                }
-                return .init(isReady: false, actionLabel: "Fund", creditsText: disp, detail: funded ? "Needs Base ETH for Permit2 gas" : "Fund Base $OPG wallet in Cloud AI")
+                if funded && w.hasMinimumGas { return .ready(disp) }
+                return .setup("Fund", disp, funded ? "Needs Base ETH for Permit2 gas" : "Fund Base $OPG wallet in Cloud AI")
             }
-            return .init(isReady: false, actionLabel: "Configure", creditsText: "Wallet ready", detail: "Check $OPG balance in Cloud AI")
+            return .setup("Configure", "Wallet ready", "Check $OPG balance in Cloud AI")
         default:
-            let hasKey = p.payProvider.map { chat.compatKeyPresent[$0] == true } ?? false
-            return hasKey
-                ? .init(isReady: true, actionLabel: "Configure", creditsText: "API key", detail: "\(p.title) API key saved")
-                : .init(isReady: false, actionLabel: "Add key", creditsText: "No key", detail: "Add a \(p.title) API key in Cloud AI")
+            let hasKey = p == .phala ? (chat.phalaMode.hasKey == true) : (p.payProvider.map { chat.compatKeyPresent[$0] == true } ?? false)
+            return .apiKey(saved: hasKey, title: p.title)
         }
     }
+}
+
+private extension CloudProviderPickerState {
+    static func ready(_ credits: String, action: String = "Configure", detail: String? = nil) -> Self {
+        .init(isReady: true, actionLabel: action, creditsText: credits, detail: detail ?? "Ready · \(credits)")
+    }
+    static func setup(_ action: String, _ credits: String, _ detail: String) -> Self {
+        .init(isReady: false, actionLabel: action, creditsText: credits, detail: detail)
+    }
+    static func apiKey(saved: Bool, title: String) -> Self {
+        saved ? .ready("API key", detail: "\(title) API key saved") : .setup("Add key", "No key", "Add a \(title) API key in Cloud AI")
+    }
+    static func noWallet(_ detail: String) -> Self { .setup("Add wallet", "No wallet", detail) }
 }
 
 private struct CloudProviderPickerRow: View {

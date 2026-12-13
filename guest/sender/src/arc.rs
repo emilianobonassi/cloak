@@ -266,6 +266,16 @@ async fn ensure_allowance<P: Provider>(token: Address, owner: Address, spender: 
     Ok(())
 }
 
+async fn prepare_erc20_domain_tx(
+    network: &Network, key: &crate::SecretKey, domain: u32, spender: Address, amount: Amount, action: &str,
+) -> Result<(Address, U256, impl Provider), Stop> {
+    let (_, token, owner, provider) = connect_domain_signer(network, key, domain).await?;
+    let value = U256::from(amount.0);
+    check_balance_with_arc_gas(IERC20::new(token, &provider).balanceOf(owner).call().await?, value, domain == ARC_DOMAIN, action)?;
+    ensure_allowance(token, owner, spender, value, &provider).await?;
+    Ok((token, value, provider))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn circle_cctp_burn(
     network: &Network, key: &crate::SecretKey, source_domain: u32, destination_domain: u32,
@@ -275,10 +285,7 @@ pub async fn circle_cctp_burn(
     if recipient.is_zero() { return Err(Stop::failed("recipient address cannot be zero")); }
     if max_fee.0 >= amount.0 { return Err(Stop::failed("CCTP maxFee must be strictly less than burn amount")); }
     if source_domain == destination_domain { return Err(Stop::failed("source and destination domains must differ")); }
-    let (_, token, owner, provider) = connect_domain_signer(network, key, source_domain).await?;
-    let value = U256::from(amount.0);
-    check_balance_with_arc_gas(IERC20::new(token, &provider).balanceOf(owner).call().await?, value, source_domain == ARC_DOMAIN, "CCTP burn")?;
-    ensure_allowance(token, owner, TOKEN_MESSENGER_V2, value, &provider).await?;
+    let (token, value, provider) = prepare_erc20_domain_tx(network, key, source_domain, TOKEN_MESSENGER_V2, amount, "CCTP burn").await?;
     let pending = ITokenMessengerV2::new(TOKEN_MESSENGER_V2, &provider)
         .depositForBurn(value, destination_domain, address_to_bytes32(recipient), token, FixedBytes::ZERO, U256::from(max_fee.0), min_finality_threshold)
         .send().await?;
@@ -349,10 +356,7 @@ pub async fn circle_cctp_mint(network: &Network, key: &crate::SecretKey, destina
 
 pub async fn circle_gateway_deposit(network: &Network, key: &crate::SecretKey, source_domain: u32, amount: Amount) -> Result<Value, Stop> {
     if amount.0 == 0 { return Err(Stop::failed("deposit amount must be greater than zero")); }
-    let (_, token, owner, provider) = connect_domain_signer(network, key, source_domain).await?;
-    let value = U256::from(amount.0);
-    check_balance_with_arc_gas(IERC20::new(token, &provider).balanceOf(owner).call().await?, value, source_domain == ARC_DOMAIN, "Gateway deposit")?;
-    ensure_allowance(token, owner, GATEWAY_WALLET, value, &provider).await?;
+    let (token, value, provider) = prepare_erc20_domain_tx(network, key, source_domain, GATEWAY_WALLET, amount, "Gateway deposit").await?;
     let pending = IGatewayWallet::new(GATEWAY_WALLET, &provider).deposit(token, value).send().await?;
     let deposit_tx_hash = *pending.tx_hash();
     let (confirmed, receipt_error) = match pending.get_receipt().await {
@@ -421,24 +425,21 @@ fn gateway_endpoint(path: &str, forwarder: bool) -> String {
     if forwarder { format!("{CIRCLE_GATEWAY_API}{path}?enableForwarder=true") } else { format!("{CIRCLE_GATEWAY_API}{path}") }
 }
 
+fn parse_gateway_hex_field(field: Option<&str>, label: &str) -> Result<Bytes, (Option<String>, String)> {
+    field
+        .ok_or_else(|| (None, format!("Circle Gateway response omitted {label} for manual mint")))?
+        .parse()
+        .map_err(|e| (None, format!("invalid {label} hex: {e}")))
+}
+
 async fn execute_gateway_mint_after_attestation(
     network: &Network,
     key: &crate::SecretKey,
     destination_domain: u32,
     attested: &GatewayTransferAPIResponse,
 ) -> Result<String, (Option<String>, String)> {
-    let att: Bytes = attested
-        .attestation
-        .as_deref()
-        .ok_or_else(|| (None, "Circle Gateway response omitted attestation for manual mint".to_owned()))?
-        .parse()
-        .map_err(|e| (None, format!("invalid attestation hex: {e}")))?;
-    let sig: Bytes = attested
-        .signature
-        .as_deref()
-        .ok_or_else(|| (None, "Circle Gateway response omitted operator signature for manual mint".to_owned()))?
-        .parse()
-        .map_err(|e| (None, format!("invalid operator signature hex: {e}")))?;
+    let att = parse_gateway_hex_field(attested.attestation.as_deref(), "attestation")?;
+    let sig = parse_gateway_hex_field(attested.signature.as_deref(), "operator signature")?;
     let (_, _, _, provider) = connect_domain_signer(network, key, destination_domain)
         .await
         .map_err(|e| (None, e.detail))?;
@@ -493,6 +494,30 @@ fn build_gateway_transfer_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn prepare_gateway_intent(
+    network: &Network, client: &reqwest::Client, source_domain: u32, destination_domain: u32,
+    depositor: Address, recipient: Address, amount: Amount, max_fee: Amount,
+) -> Result<BurnIntent, Stop> {
+    if source_domain == destination_domain { return Err(Stop::failed("source and destination domains must differ")); }
+    let (_, src_tok, _) = domain_config(network, source_domain)?;
+    let (_, dst_tok, _) = domain_config(network, destination_domain)?;
+    let max_h = fetch_gateway_max_block_height(client, source_domain).await?;
+    Ok(build_burn_intent(source_domain, destination_domain, src_tok, dst_tok, depositor, recipient, U256::from(amount.0), max_h, U256::from(max_fee.0), B256::random()))
+}
+
+async fn gateway_json_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response, label: &str, detect_no_funds: bool) -> Result<T, Stop> {
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if detect_no_funds && text.to_ascii_lowercase().contains("insufficient balance") {
+            return Err(Stop::new(Code::NoFunds, format!("Circle Gateway balance too low: {text}")));
+        }
+        return Err(Stop::failed(format!("Circle Gateway {label} HTTP {status}: {text}")));
+    }
+    resp.json().await.map_err(|e| Stop::failed(format!("Circle Gateway {label} JSON: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn circle_gateway_transfer(
     network: &Network, key: &crate::SecretKey, source_domain: u32, destination_domain: u32,
     recipient: Address, amount: Amount, max_fee: Amount, enable_forwarder: bool, execute_mint: bool,
@@ -500,24 +525,12 @@ pub async fn circle_gateway_transfer(
     if amount.0 == 0 { return Err(Stop::failed("transfer amount must be greater than zero")); }
     if recipient.is_zero() { return Err(Stop::failed("recipient address cannot be zero")); }
     if max_fee.0 > GATEWAY_MAX_FEE_CEILING_MICROS { return Err(Stop::failed("Gateway maxFee exceeds safety ceiling ($50 USDC)")); }
-    if source_domain == destination_domain { return Err(Stop::failed("source and destination domains must differ")); }
-    let (_, source_token, _) = domain_config(network, source_domain)?;
-    let (_, dest_token, _) = domain_config(network, destination_domain)?;
     let pk = signer(key)?;
     let client = network.client(&fresh())?;
-    let max_h = fetch_gateway_max_block_height(&client, source_domain).await?;
-    let intent = build_burn_intent(source_domain, destination_domain, source_token, dest_token, pk.address(), recipient, U256::from(amount.0), max_h, U256::from(max_fee.0), B256::random());
+    let intent = prepare_gateway_intent(network, &client, source_domain, destination_domain, pk.address(), recipient, amount, max_fee).await?;
     let payload = json!([{ "burnIntent": burn_intent_json(&intent), "signature": sign_burn_intent(&pk, &intent)? }]);
     let resp = client.post(gateway_endpoint("/v1/transfer", enable_forwarder)).json(&payload).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if text.to_ascii_lowercase().contains("insufficient balance") {
-            return Err(Stop::new(Code::NoFunds, format!("Circle Gateway balance too low: {text}")));
-        }
-        return Err(Stop::failed(format!("Circle Gateway transfer HTTP {status}: {text}")));
-    }
-    let attested: GatewayTransferAPIResponse = resp.json().await.map_err(|e| Stop::failed(format!("Circle Gateway transfer response JSON: {e}")))?;
+    let attested: GatewayTransferAPIResponse = gateway_json_response(resp, "transfer", true).await?;
     // Never discard the burn attestation/signature once Circle /v1/transfer has accepted it:
     // return them alongside `mintError` so the caller can persist and retry `gatewayMint`.
     let mint_result = if execute_mint && !enable_forwarder {
@@ -552,19 +565,10 @@ pub async fn circle_gateway_estimate(
 ) -> Result<Value, Stop> {
     if amount.0 == 0 { return Err(Stop::failed("estimate amount must be greater than zero")); }
     if depositor.is_zero() || recipient.is_zero() { return Err(Stop::failed("depositor and recipient addresses cannot be zero")); }
-    if source_domain == destination_domain { return Err(Stop::failed("source and destination domains must differ")); }
-    let (_, src_tok, _) = domain_config(network, source_domain)?;
-    let (_, dst_tok, _) = domain_config(network, destination_domain)?;
     let client = network.rpc_client(&fresh())?;
-    let max_h = fetch_gateway_max_block_height(&client, source_domain).await?;
-    let intent = build_burn_intent(source_domain, destination_domain, src_tok, dst_tok, depositor, recipient, U256::from(amount.0), max_h, U256::from(max_fee.0), B256::random());
+    let intent = prepare_gateway_intent(network, &client, source_domain, destination_domain, depositor, recipient, amount, max_fee).await?;
     let resp = client.post(gateway_endpoint("/v1/estimate", enable_forwarder)).json(&json!([burn_intent_json(&intent)])).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Stop::failed(format!("Circle Gateway estimate HTTP {status}: {text}")));
-    }
-    let raw: Value = resp.json().await.map_err(|e| Stop::failed(format!("Circle Gateway estimate response JSON: {e}")))?;
+    let raw: Value = gateway_json_response(resp, "estimate", false).await?;
     parse_gateway_estimate_value(raw, intent.maxBlockHeight.to_string())
 }
 
@@ -572,12 +576,7 @@ pub async fn circle_gateway_status(network: &Network, transfer_id: &str) -> Resu
     let id = transfer_id.trim();
     if !is_valid_transfer_id(id) { return Err(Stop::failed("invalid Circle Gateway transferId")); }
     let resp = network.rpc_client(&fresh())?.get(format!("{CIRCLE_GATEWAY_API}/v1/transfer/{id}")).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Stop::failed(format!("Circle Gateway status HTTP {status}: {text}")));
-    }
-    let raw: Value = resp.json().await.map_err(|e| Stop::failed(format!("Circle Gateway status JSON: {e}")))?;
+    let raw: Value = gateway_json_response(resp, "status", false).await?;
     let state = raw.get("status").and_then(Value::as_str).or_else(|| raw.pointer("/forwarding/status").and_then(Value::as_str)).unwrap_or("unknown");
     let mint_tx = ["/mintTxHash", "/forwarding/txHash", "/forwarding/transactionHash"]
         .into_iter().find_map(|p| raw.pointer(p).and_then(Value::as_str)).map(String::from);

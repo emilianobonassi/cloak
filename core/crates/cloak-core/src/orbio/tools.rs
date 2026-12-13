@@ -12,11 +12,10 @@ use uuid::Uuid;
 
 use super::{
     ORBIO_SCOPE_SOCIAL, ORBIO_SCOPE_TOOLS, OrbioError, OrbioSpendSink, OrbioToolCallRequest,
-    OrbioToolCallResult, OrbioToolSpec, ReservationDropGuard, authorize_orbio_spend,
-    broker::OrbioNetworkBroker, extract_upstream_error, format_micro_usd_credit,
-    oauth::OrbioOAuthManager, parse_credit_to_micro_usd, parse_json_items,
-    parse_object_args_and_max_cost, post_orbio_tool_json, require_private_cloud,
-    resolve_orbio_max_cost, settle_tool_cost, validate_tool_name, worker_get_bytes,
+    OrbioToolCallResult, OrbioToolSpec, authorize_orbio_spend, broker::OrbioNetworkBroker,
+    execute_orbio_tool_post, format_micro_usd_credit, oauth::OrbioOAuthManager,
+    parse_credit_to_micro_usd, parse_json_items, parse_object_args_and_max_cost,
+    require_private_cloud, resolve_orbio_max_cost, validate_tool_name, worker_get_bytes,
 };
 use crate::{
     security_profile::SecurityProfile,
@@ -159,40 +158,18 @@ pub async fn call_tool_with_sink(
         now,
     )?;
 
-    let mut res_guard = ReservationDropGuard::new(None, spend_sink, Some(reservation_id));
-
-    let token = oauth.access_token(profile, req.via_tor, now).await?;
-
     // Unconditionally stamp the SpendLedger-authorized ceiling so body `max_cost` can never exceed it.
     if let Some(obj) = body_val.as_object_mut() {
         obj.insert("max_cost".into(), Value::String(format_micro_usd_credit(max_micro_usd)));
     }
     let payload = serde_json::to_vec(&body_val).map_err(|e| OrbioError::BrokerBlocked(e.to_string()))?;
 
-    res_guard.mark_dispatched();
-    let (status, parsed) = match post_orbio_tool_json(
-        profile, broker, api_v1_base, &format!("/tools/{tool_name}"), &payload, &idem, token.as_str(), req.via_tor,
+    let (parsed, cost_status) = execute_orbio_tool_post(
+        profile, oauth, broker, api_v1_base, &format!("/tools/{tool_name}"), &payload, &idem,
+        req.via_tor, now, None, spend_sink, Some(reservation_id), req.max_cost_micro_usd,
+        "tool_error", "Orbio tool call failed", None,
     )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            res_guard.disarm();
-            spend_sink.mark_ambiguous(reservation_id, None);
-            return Err(e);
-        }
-    };
-    res_guard.disarm();
-    if !(200..300).contains(&status) {
-        if status < 500 {
-            spend_sink.release(reservation_id, true);
-        } else {
-            spend_sink.mark_ambiguous(reservation_id, None);
-        }
-        return Err(extract_upstream_error(status, &parsed, "tool_error", "Orbio tool call failed"));
-    }
-
-    let cost_status = settle_tool_cost(spend_sink, reservation_id, &parsed, req.max_cost_micro_usd, None);
+    .await?;
     Ok(OrbioToolCallResult {
         operation_id,
         tool_name: tool_name.to_string(),

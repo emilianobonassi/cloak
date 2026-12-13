@@ -191,6 +191,15 @@ fn visible_text(content: &Value) -> String {
     }
 }
 
+fn is_empty_json(v: Option<&Value>, allow_str: bool, allow_arr: bool) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) if allow_str => s.is_empty(),
+        Some(Value::Array(a)) if allow_arr => a.is_empty(),
+        Some(_) => false,
+    }
+}
+
 fn is_inert_post_finish_choice(choice: &Value, prev_finish: &str) -> bool {
     if choice.get("delta").is_some_and(|v| !v.is_object() && !v.is_null()) {
         return false;
@@ -200,28 +209,12 @@ fn is_inert_post_finish_choice(choice: &Value, prev_finish: &str) -> bool {
         Some(Value::String(r)) => r == prev_finish,
         Some(_) => false,
     };
-    if !finish_ok { return false; }
-    let empty_str = |v: Option<&Value>| match v {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty(),
-        Some(_) => false,
-    };
-    let content_ok = match choice.pointer("/delta/content") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty(),
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(_) => false,
-    };
-    let tools_ok = match choice.pointer("/delta/tool_calls") {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(_) => false,
-    };
-    content_ok
-        && empty_str(choice.pointer("/delta/reasoning_content"))
-        && empty_str(choice.pointer("/delta/reasoning"))
-        && empty_str(choice.pointer("/delta/refusal"))
-        && tools_ok
+    finish_ok
+        && is_empty_json(choice.pointer("/delta/content"), true, true)
+        && is_empty_json(choice.pointer("/delta/reasoning_content"), true, false)
+        && is_empty_json(choice.pointer("/delta/reasoning"), true, false)
+        && is_empty_json(choice.pointer("/delta/refusal"), true, false)
+        && is_empty_json(choice.pointer("/delta/tool_calls"), false, true)
         && choice.pointer("/delta/function_call").is_none_or(Value::is_null)
 }
 
@@ -416,25 +409,23 @@ impl ChatStream {
                             &mut self.tool_calls[i]
                         }
                     };
-                    if let Some(raw_id) = tc.get("id").filter(|v| !v.is_null()) {
-                        let id = raw_id.as_str().ok_or(ChatStreamError::Unreadable)?;
-                        if !id.is_empty() {
-                            match slot.id.as_deref() {
-                                None => slot.id = Some(id.to_owned()),
-                                Some(existing) if existing == id => {}
-                                Some(_) => return Err(ChatStreamError::Unreadable),
-                            }
+                    fn opt_str(v: Option<&Value>) -> Result<Option<&str>, ChatStreamError> {
+                        match v {
+                            None | Some(Value::Null) => Ok(None),
+                            Some(Value::String(s)) => Ok(Some(s.as_str())),
+                            Some(_) => Err(ChatStreamError::Unreadable),
                         }
                     }
-                    if let Some(kind) = tc.get("type").filter(|v| !v.is_null()) {
-                        slot.kind = kind.as_str().ok_or(ChatStreamError::Unreadable)?.to_owned();
+                    if let Some(id) = opt_str(tc.get("id"))? && !id.is_empty() {
+                        match slot.id.as_deref() {
+                            None => slot.id = Some(id.to_owned()),
+                            Some(existing) if existing == id => {}
+                            Some(_) => return Err(ChatStreamError::Unreadable),
+                        }
                     }
-                    if let Some(name) = tc.pointer("/function/name").filter(|v| !v.is_null()) {
-                        slot.name.push_str(name.as_str().ok_or(ChatStreamError::Unreadable)?);
-                    }
-                    if let Some(args) = tc.pointer("/function/arguments").filter(|v| !v.is_null()) {
-                        slot.arguments.push_str(args.as_str().ok_or(ChatStreamError::Unreadable)?);
-                    }
+                    if let Some(kind) = opt_str(tc.get("type"))? { slot.kind = kind.to_owned(); }
+                    if let Some(name) = opt_str(tc.pointer("/function/name"))? { slot.name.push_str(name); }
+                    if let Some(args) = opt_str(tc.pointer("/function/arguments"))? { slot.arguments.push_str(args); }
                 }
             }
             if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) { self.finish = Some(r.to_string()); }

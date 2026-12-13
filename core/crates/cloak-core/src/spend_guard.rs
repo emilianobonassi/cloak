@@ -181,7 +181,6 @@ impl SpendLedger { const MAX_TRACKED_DAYS: usize = 14; const MAX_TRACKED_MONTHS:
             let fut: Vec<_> = map.iter().filter(|(k, _)| k.split('|').next().is_some_and(|p| p > cutoff)).map(|(k, &v)| (k.clone(), v)).collect();
             for (k, v) in fut { map.remove(&k); if let Some((_, app)) = k.split_once('|') { add_micro(map, format!("{cutoff}|{app}"), v); } changed = true; } }
         if self.high_water_timestamp.is_some_and(|h| h > now) { self.high_water_timestamp = Some(now); changed = true; } changed }
-    pub fn acknowledge_clock_rollback(&mut self, now: DateTime<Utc>) -> bool { self.with_locked_disk(|s| { let ch = s.fold_future_clock_poison(now); if ch { s.last_persistence_error = s.persist().err(); } ch }) }
     pub fn is_corrupted(&self) -> bool { self.corrupt_state.is_some() }
     pub fn quarantined_file_path(&self) -> Option<&Path> { self.quarantined_path.as_deref() }
     pub fn last_persistence_error(&self) -> Option<&str> { self.last_persistence_error.as_deref() }

@@ -474,10 +474,7 @@ public final class MajoranaExpertBank {
     public let n: Int
     public let rotIn: Int
     public let rotOut: Int
-    public let trellisBytes: Int
     public let isColdFlashSplit: Bool
-    public let v4ExpertCount: Int
-    public let v1ExpertCount: Int
 
     private let trellisSlab: MLXArray?
     private let desc: MLXArray?        // [numExperts * 4] uint32 (resident mode)
@@ -507,8 +504,6 @@ public final class MajoranaExpertBank {
         var waveAll: [Float16] = []
         var slabChunks: [[UInt16]] = []
         var totalSlabU16: UInt64 = 0
-        var v4Count = 0
-        var v1Count = 0
 
         for (projIdx, proj) in projections.enumerated() {
             let slotBase = projIdx * 128
@@ -534,7 +529,6 @@ public final class MajoranaExpertBank {
                 let tbits: UInt32 = isV4 ? MajoranaCodebooks.v4TBits[code]! : MajoranaCodebooks.v1TBits[code]!
                 let lutIdx: UInt32 = isV4 ? UInt32(MajoranaCodebooks.v4Order.firstIndex(of: code)!) : (tbits - 1)
                 let pcfg: UInt32 = kind | (tbits << 4) | (lutIdx << 12)
-                if isV4 { v4Count += eids.count } else { v1Count += eids.count }
 
                 let perExpU16 = UInt64(trInfo.shape[1] * wpt)
                 for (i, rawE) in eids.enumerated() {
@@ -586,9 +580,6 @@ public final class MajoranaExpertBank {
             }
         }
 
-        self.trellisBytes = Int(totalSlabU16) * 2
-        self.v4ExpertCount = v4Count
-        self.v1ExpertCount = v1Count
         self.waveGamma = MLXArray(waveAll, [totalSlots, waveStrideLocal])
         self.waveStride = waveStrideLocal
         self.su = MLXArray(suAll, [totalSlots, n])
@@ -981,22 +972,12 @@ public final class MajoranaLayer {
         return (acc.reshaped(B, T, C) + xf) * invS
     }
 
-    public final class StepProfile {
-        public var attnSec: Double = 0
-        public var moeSec: Double = 0
-        public var headSec: Double = 0
-        public var embedSec: Double = 0
-        public init() {}
-    }
-
     func callAsFunction(
         _ h: MLXArray, blockStates: [MLXArray], posIds: MLXArray,
-        cache: MajoranaCache, slot: Int, codebooks: MajoranaCodebooks, msgs: [MLXArray]? = nil,
-        profile: StepProfile? = nil
+        cache: MajoranaCache, slot: Int, codebooks: MajoranaCodebooks, msgs: [MLXArray]? = nil
     ) -> MLXArray {
         let B = h.dim(0), T = h.dim(1), H = h.dim(2)
         let resIn = h
-        let tA0 = profile != nil ? CFAbsoluteTimeGetCurrent() : 0
 
         let applyGate: (MLXArray, MLXArray, (MLXArray, MLXArray, MLXArray)) -> MLXArray = { x, m, c in
             MajoranaOps.messageGate(x, msg: m, downWT: c.0, forgetWT: c.1, gainWT: c.2)
@@ -1098,12 +1079,7 @@ public final class MajoranaLayer {
         var attnOut = matmul(probs, vg).reshaped(B, nQ, T, D).transposed(0, 2, 1, 3).reshaped(B, T, nQ * D)
         attnOut = oLin(attnOut * sigmoid(gateRaw), codebooks: codebooks)
         attnOut = shortConv(attnOut, w: postAttnConvW, cache: cache, slot: slot, idx: 2)
-        if let profile {
-            eval(attnOut)
-            profile.attnSec += CFAbsoluteTimeGetCurrent() - tA0
-        }
 
-        let tM0 = profile != nil ? CFAbsoluteTimeGetCurrent() : 0
         let localBlocks = isBoundary ? (blockStates + [resIn.asType(.float32)]) : blockStates
         let residual = isBoundary ? attnOut : (resIn.asType(.float32) + attnOut)
         var hMlp = MajoranaOps.blockAttnRes(query: mlpInQ, blockStates: localBlocks, partial: residual)[0]
@@ -1141,24 +1117,11 @@ public final class MajoranaLayer {
         let yd = downExperts.matvec(x: act, expertIds: eids, codebooks: codebooks)
         var mlpOut = sum(yd.reshaped(N, kTop, H) * wNorm.expandedDimensions(axis: -1), axis: 1).reshaped(B, T, H)
         mlpOut = shortConv(mlpOut, w: postMlpConvW, cache: cache, slot: slot, idx: 3)
-        let out = residual + mlpOut
-        if let profile {
-            eval(out)
-            profile.moeSec += CFAbsoluteTimeGetCurrent() - tM0
-        }
-        return out
+        return residual + mlpOut
     }
 }
 
 public final class MajoranaModel {
-    public struct LayerMemoryStats: Sendable {
-        public let layerIndex: Int
-        public let isLoopCore: Bool
-        public let trellisBytes: Int
-        public let v4Count: Int
-        public let v1Count: Int
-    }
-
     public let cfg: MajoranaTextConfig
     public let mode: MajoranaAttentionMode
     public let memoryMode: MajoranaMemoryMode
@@ -1267,10 +1230,8 @@ public final class MajoranaModel {
         MajoranaCache(totalVisits: cfg.totalVisits, slidingWindow: cfg.slidingWindowSize)
     }
 
-    public func forwardLastLogits(_ tokenIds: [Int], cache: MajoranaCache, profile: MajoranaLayer.StepProfile? = nil) -> MLXArray {
-        let tE0 = profile != nil ? CFAbsoluteTimeGetCurrent() : 0
+    public func forwardLastLogits(_ tokenIds: [Int], cache: MajoranaCache) -> MLXArray {
         var h = embed(tokenIds) // [1, T, 2304]
-        if let profile { eval(h); profile.embedSec += CFAbsoluteTimeGetCurrent() - tE0 }
         let T = h.dim(1)
         let posIds = MLXArray(Int32(cache.seqLen) ..< Int32(cache.seqLen + T)).reshaped(1, T)
         var blockStates: [MLXArray] = []
@@ -1281,7 +1242,7 @@ public final class MajoranaModel {
             let L = layers[i]
             let nextH = L(
                 h, blockStates: blockStates, posIds: posIds,
-                cache: cache, slot: slot, codebooks: codebooks, msgs: msgs, profile: profile
+                cache: cache, slot: slot, codebooks: codebooks, msgs: msgs
             )
             if L.isBoundary { blockStates.append(h.asType(.float32)) }
             h = nextH
@@ -1319,21 +1280,6 @@ public final class MajoranaModel {
         h = MajoranaOps.blockAttnRes(query: finalInQ, blockStates: blockStates, partial: h)[0]
         h = MajoranaOps.rmsNorm(h, weight: finalNormW, eps: cfg.rmsNormEps)
         cache.seqLen += T
-        let tH0 = profile != nil ? CFAbsoluteTimeGetCurrent() : 0
-        let logits = lmHead(h[0, T - 1, 0...], codebooks: codebooks)
-        if let profile { eval(logits); profile.headSec += CFAbsoluteTimeGetCurrent() - tH0 }
-        return logits
-    }
-
-    public func layerMemoryBreakdown() -> [LayerMemoryStats] {
-        layers.map { L in
-            LayerMemoryStats(
-                layerIndex: L.layerIndex,
-                isLoopCore: L.isLoop,
-                trellisBytes: L.gateUpExperts.trellisBytes + L.downExperts.trellisBytes,
-                v4Count: L.gateUpExperts.v4ExpertCount + L.downExperts.v4ExpertCount,
-                v1Count: L.gateUpExperts.v1ExpertCount + L.downExperts.v1ExpertCount
-            )
-        }
+        return lmHead(h[0, T - 1, 0...], codebooks: codebooks)
     }
 }

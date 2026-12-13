@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Briefcase, CheckCircle2, Copy, Cpu, Download, ExternalLink, FileCheck2, MessageSquare, RefreshCw, Scale, ShieldAlert, ShieldCheck, Sparkles, Wallet, XCircle } from "lucide-react";
 import { cloakIpc, pickLocalFile, plural } from "../lib/ipc";
-import { onSignal } from "../lib/rpc";
 import { errText, formatBytes, formatCountdown, formatDateTime, shortMiddle } from "../lib/format";
-import { useAsyncAction, useCopyText, useSeqGuard } from "../lib/hooks";
+import { useAsyncAction, useCopyText, useKeyedAsync, usePolling, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
 import { moveTabFocus, type LocalWorkTab } from "../lib/navigation";
@@ -47,6 +46,8 @@ const INIT_FORM = {
   postDesc: "", escrowUsd: "0.25", feeCeilUsd: "0.05", postHours: "24", postTags: "data-cleaning, csv-normalization", reviewTask: "",
   artTaskId: "", artPath: "", artMime: "text/csv", confirmText: "", disclosureRule: "",
   pbTask: "", pbCat: "coding", pbModel: "inkling-mini-ora-2.6bpw", pbAdapter: "", pbReward: "2.00", pbBonus: "0.00", pbCloud: "0.00", pbFees: "0.05", pbRating: "90", pbSecs: "300", pbNotes: "",
+  proCat: "", proBase: "", proAdp: "", proBasePass: "70", proAdpPass: "88", proBaseTps: "25", proAdpTps: "24",
+  deScope: "", deTitle: "", deApproach: "", deSymptom: "", deRule: "", deTags: "",
 };
 type FormKey = keyof typeof INIT_FORM;
 type LabeledFieldSpec = readonly [FormKey, string, string, string?, string?];
@@ -58,6 +59,12 @@ const PB_GRID: readonly LabeledFieldSpec[] = [
   ["pbReward", "Net reward ($)", "2.00"], ["pbBonus", "Bonus ($)", "0.00"], ["pbCloud", "Cloud spend ($)", "0.00"], ["pbFees", "Fees ($)", "0.05"],
 ];
 const PB_ROW: readonly LabeledFieldSpec[] = [["pbRating", "Rating (0-100)", "90", undefined, "w-24"], ["pbSecs", "Compute (s)", "300", undefined, "w-24"], ["pbNotes", "Winning / post-mortem notes", "Auto-scrubbed of secrets", undefined, "min-w-[180px] flex-1"]];
+const PRO_FIELDS: readonly LabeledFieldSpec[] = [
+  ["proCat", "Category", "solidity-audit"], ["proBase", "Base Model ID", "qwen3-14b"], ["proAdp", "Adapter ID", "solidity-lora-v1"],
+  ["proBasePass", "Base Pass %", "70"], ["proAdpPass", "LoRA Pass %", "88"], ["proBaseTps", "Base tok/s", "25"], ["proAdpTps", "LoRA tok/s", "24"],
+];
+const DE_TOP_FIELDS: readonly LabeledFieldSpec[] = [["deScope", "Scope / Category", "solidity-audit"], ["deTitle", "Title", "Avoid unchecked abi.decode"], ["deTags", "Tags", "evm, calldata"]];
+const DE_MID_FIELDS: readonly LabeledFieldSpec[] = [["deApproach", "Attempted approach", "Optional"], ["deSymptom", "Failure symptom", "Optional"]];
 
 const isTempoChain = (chainId: number | undefined) => chainId === 4217 || chainId === 42431;
 const toolChoiceKey = (d: DetectedCodingTool) => `${d.id}::${d.wsl ? "wsl" : "host"}`;
@@ -112,6 +119,11 @@ const fmtIsoShort = (iso: string | null | undefined) => {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
 };
 const extractRecoveryCode = (resp: unknown): string | null => { if (!resp || typeof resp !== "object") return null; const r = resp as Record<string, unknown>, c = r.accountRecoveryCode ?? r.recoveryCode; return typeof c === "string" && c.trim().length > 0 ? c.trim() : null; };
+const parseCreateTaskDesc = (op: TaskmarketOperationDto): string | null => {
+  if (op.kind !== "createTask" || !op.requestBodyJson) return null;
+  try { const j = JSON.parse(op.requestBodyJson) as { description?: string }; return typeof j.description === "string" && j.description.trim() ? j.description : null; }
+  catch { return null; }
+};
 const isOsManagedBacking = (ws: TaskmarketSnapshotDto["walletStatus"]): boolean => {
   if (!ws) return false;
   if (typeof ws.secretBackingOsManaged === "boolean") return ws.secretBackingOsManaged;
@@ -175,17 +187,12 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       if (err) setAntscanErr(err);
     } catch (e) { setAntscanErr(errText(e)); } finally { setAntscanBusy(false); }
   }, []);
-  useEffect(() => {
-    if (tab !== "antseed") return;
-    if (!antscan && !antscanBusy && antscanAllowed) void loadAntscan();
-    const id = window.setInterval(() => setAntscanTick(Date.now()), 60_000);
-    return () => window.clearInterval(id);
-  }, [tab, antscan, antscanBusy, antscanAllowed, loadAntscan]);
+  useEffect(() => { if (tab === "antseed" && !antscan && !antscanBusy && antscanAllowed) void loadAntscan(); }, [tab, antscan, antscanBusy, antscanAllowed, loadAntscan]);
+  usePolling(tab === "antseed", 60_000, () => setAntscanTick(Date.now()));
   const [showImport, setShowImport] = useState(false), [pinStatus, setPinStatus] = useState<string | null>(null), [pbAccepted, setPbAccepted] = useState(true);
   const [artChecks, setArtChecks] = useState<Record<string, boolean>>({ nonEmptyText: true, csvNormalized: true, jsonValid: false, fileSizeBounds: true });
   const [scrubMetadata, setScrubMetadata] = useState(true);
   const [advisoryReview, setAdvisoryReview] = useState<TaskmarketAdvisoryReviewDto | null>(null);
-  const [advisoryBusy, setAdvisoryBusy] = useState(false);
   const [balance, setBalance] = useState<TaskmarketWalletBalanceDto | null>(null), [balLoading, setBalLoading] = useState(false);
   const [filter, setFilter] = useState<{ mode: string; q: string } | null>(null);
   const [earnRefresh, setEarnRefresh] = useState(0);
@@ -198,8 +205,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [subs, setSubs] = useState<{ taskId: string; escrowMicro: number | null; list: TaskmarketSubmissionListDto | null; manifest: TaskmarketSubmissionManifestDto | null; quarantined?: TaskmarketQuarantinedReportDto | null; deabstract?: TaskmarketCleanRoomDeabstractResultDto | null; reintegration?: TaskmarketStagedApplyOutcomeDto | null; projectRoot?: string; note: string } | null>(null);
   const [showCleanRoom, setShowCleanRoom] = useState(false), [crAliasText, setCrAliasText] = useState(""), [crStripComments, setCrStripComments] = useState(true), [crOriginalBackup, setCrOriginalBackup] = useState<string | null>(null), [crResult, setCrResult] = useState<TaskmarketCleanRoomAbstractResultDto | null>(null);
   const [loraPrep, setLoraPrep] = useState<TaskmarketLoraFlywheelPrepDto | null>(null), [showPromoteLora, setShowPromoteLora] = useState(false), [showAddDeadEnd, setShowAddDeadEnd] = useState(false);
-  const [proCat, setProCat] = useState(""), [proBase, setProBase] = useState(""), [proAdp, setProAdp] = useState(""), [proBasePass, setProBasePass] = useState("70"), [proAdpPass, setProAdpPass] = useState("88"), [proBaseTps, setProBaseTps] = useState("25"), [proAdpTps, setProAdpTps] = useState("24"), [proNote, setProNote] = useState<string | null>(null);
-  const [deScope, setDeScope] = useState(""), [deTitle, setDeTitle] = useState(""), [deApproach, setDeApproach] = useState(""), [deSymptom, setDeSymptom] = useState(""), [deRule, setDeRule] = useState(""), [deTags, setDeTags] = useState("");
+  const [proNote, setProNote] = useState<string | null>(null);
   const [showHoldouts, setShowHoldouts] = useState(false), [holdoutThreshold, setHoldoutThreshold] = useState("100");
   const [holdoutKind, setHoldoutKind] = useState<"jsonPointerEquals" | "jsonNumericRange" | "csvCellEquals" | "regexMatch" | "containsText" | "exactSha256">("jsonPointerEquals");
   const [holdoutLabel, setHoldoutLabel] = useState(""), [holdoutTarget, setHoldoutTarget] = useState("/metrics/score"), [holdoutExpected, setHoldoutExpected] = useState(""), [holdoutMax, setHoldoutMax] = useState(""), [holdoutGlob, setHoldoutGlob] = useState("");
@@ -207,7 +213,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const [reviewOp, setReviewOp] = useState<TaskmarketOperationDto | null>(null), [ownerVerified, setOwnerVerified] = useState(false), [overlapAck, setOverlapAck] = useState(false);
   const [legalModalOpen, setLegalModalOpen] = useState(false), [legalStatus, setLegalStatus] = useState<TaskmarketLegalStatusDto | null>(null), [legalDoc, setLegalDoc] = useState<TaskmarketCombinedLegalDocDto | null>(null), [legalSec, setLegalSec] = useState("__all__"), [legalHumanChecked, setLegalHumanChecked] = useState(false);
   const [cloakWallets, setCloakWallets] = useState<CloakBaseWalletDto[]>([]), [tourOpen, setTourOpen] = useState(false), [tourStep, setTourStep] = useState(0);
-  const [sendPrivSource, setSendPrivSource] = useState<"taskmarket" | "darkbloom" | null>(null), [wiringAgent, setWiringAgent] = useState<string | null>(null), [wiredAgents, setWiredAgents] = useState<Record<string, string>>({});
+  const [sendPrivSource, setSendPrivSource] = useState<"taskmarket" | "darkbloom" | null>(null), [wiredAgents, setWiredAgents] = useState<Record<string, string>>({});
   const [detectedTools, setDetectedTools] = useState<DetectedCodingTool[]>([]);
   const [recoveryCodeModal, setRecoveryCodeModal] = useState<{ chainId: number; code: string; address: string } | null>(null), [recoverySavedAck, setRecoverySavedAck] = useState(false);
   const [actionQueue, setActionQueue] = useState<TaskmarketActionQueueDto | null>(null), [lastExport, setLastExport] = useState<{ outputPath: string; exportedCount: number } | null>(null);
@@ -220,6 +226,9 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   const clearDirty = (...keys: Array<FormKey | "grantPreset" | "maxCommit">) => keys.forEach((k) => dirtyRef.current.delete(k));
   const inp = (k: FormKey, ph: string, id?: string, cls = "", type = "text", ariaLabel?: string) => (
     <input key={k} type={type} data-testid={id} aria-label={ariaLabel ?? ph} className={`cloak-input ${cls}`} placeholder={ph} value={form[k]} onChange={(e) => setF({ [k]: e.target.value })} />
+  );
+  const fieldGrid = (specs: readonly LabeledFieldSpec[], cols: string, testId?: string) => (
+    <div data-testid={testId} className={`grid grid-cols-1 gap-2 ${cols}`}>{specs.map(([k, lbl, ph, id]) => <LabeledInput key={k} label={lbl} placeholder={ph} testId={id} value={form[k]} onChange={(v) => setF({ [k]: v })} />)}</div>
   );
 
   const syncSnap = useCallback((s: TaskmarketSnapshotDto) => {
@@ -279,11 +288,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   useEffect(() => { setActionQueue(null); setPinStatus(null); }, [chainId, state.securityProfile, walletAddr]);
   useEffect(() => { const addr = snap?.walletStatus?.walletAddress ?? snap?.config.wallet.walletAddress; if (tab === "taskmarket" && snap?.networkGate.allowed && addr) void refreshBalance(addr, snap.config.chainId); }, [tab, snap?.networkGate.allowed, snap?.walletStatus?.walletAddress, snap?.config.wallet.walletAddress, snap?.config.chainId, refreshBalance]);
   useEffect(() => { setOwnerVerified(false); setOverlapAck(false); setAdvisoryReview(null); setForm((p) => ({ ...p, confirmText: "" })); }, [reviewOp?.opId]);
-  useEffect(() => {
-    let active = true; let unlisten: (() => void) | null = null;
-    void onSignal("taskmarket-proposal", () => { if (!active) return; void refresh(); onAnnounce("Agent proposed a Taskmarket action awaiting your approval"); }).then((u) => { if (active) unlisten = u; else u(); });
-    return () => { active = false; unlisten?.(); };
-  }, [refresh, onAnnounce]);
+  useTauriEvent(cloakIpc.onTaskmarketProposal, () => { void refresh(); onAnnounce("Agent proposed a Taskmarket action awaiting your approval"); });
   useEffect(() => {
     const onPresetReset = () => {
       subsSeq.invalidate(); dirtyRef.current.clear();
@@ -411,28 +416,21 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
     const checks: unknown[] = [...(artChecks.nonEmptyText ? [{ kind: "nonEmptyText" }] : []), ...(artChecks.csvNormalized ? [{ kind: "csvNormalized", expectedHeaders: [], minRows: 1, maxRows: null }] : []), ...(artChecks.jsonValid ? [{ kind: "jsonValid" }] : []), ...(artChecks.fileSizeBounds ? [{ kind: "fileSizeBounds", minBytes: 1, maxBytes: 10_485_760 }] : [])];
     return act("stage_and_check_artifact", { taskId: form.artTaskId.trim(), sourcePath: form.artPath.trim(), fileName: form.artPath.split(/[\\/]/).pop() || "artifact.txt", mimeType: form.artMime, role: artRole, checks, scrubMetadata }, "Artifact staged and checked locally");
   };
-  const handleRunAdvisoryReview = async (op: TaskmarketOperationDto) => {
-    let draftText = op.exactEffect;
-    if (op.kind === "createTask" && op.requestBodyJson) {
-      try { const j = JSON.parse(op.requestBodyJson) as { description?: string }; if (typeof j.description === "string" && j.description.trim()) draftText = j.description; } catch { /* ignore */ }
-    }
-    setAdvisoryBusy(true); setError(null);
-    try {
-      const res = await cloakIpc.taskmarketAction<TaskmarketAdvisoryReviewDto>("run_local_disclosure_review", { draftText, userRule: form.disclosureRule.trim() || undefined });
-      setAdvisoryReview(res);
-    } catch (e) { setError(errText(e)); } finally { setAdvisoryBusy(false); }
-  };
+  const advisoryAct = useAsyncAction(async (op: TaskmarketOperationDto) => {
+    setError(null);
+    const draftText = parseCreateTaskDesc(op) ?? op.exactEffect;
+    setAdvisoryReview(await cloakIpc.taskmarketAction<TaskmarketAdvisoryReviewDto>("run_local_disclosure_review", { draftText, userRule: form.disclosureRule.trim() || undefined }));
+  }, setError);
   const handleImportWallet = async () => { const raw = form.importKey.trim(); if (!raw) return setError("Enter a private key hex string to import into the vault."); setF({ importKey: "" }); setShowImport(false); await act("import_wallet", { privateKeyHex: raw }, "Dedicated wallet imported & sealed in vault"); };
   const openLegalReview = async () => { setError(null); setLegalStatus(null); setLegalDoc(null); setLegalSec("__all__"); setLegalHumanChecked(false); setLegalModalOpen(true); const [st, doc] = await Promise.all([act<TaskmarketLegalStatusDto>("legal_status", {}), cloakIpc.taskmarketAction<TaskmarketCombinedLegalDocDto>("legal_documents", {}).catch(() => null)]); if (st) setLegalStatus(st); if (doc) setLegalDoc(doc); };
   const handleAcceptLegal = async () => { if (legalStatus?.acceptanceAvailable === false && legalStatus?.enforcementEnabled === false) { setLegalModalOpen(false); return; } if (!legalHumanChecked) return; const res = await act<TaskmarketLegalStatusDto>("legal_accept", { confirmedByHuman: true }, "Accepted Taskmarket legal terms & sealed receipt"); if (res) { setLegalStatus(res); setLegalModalOpen(false); } };
   const finishTour = () => { if (typeof localStorage !== "undefined") localStorage.setItem(TOUR_KEY, "1"); setTourOpen(false); };
-  const handleWireAgentMcp = async (toolId: string, label: string) => {
-    setWiringAgent(toolId); setError(null);
-    try {
-      const r = await cloakIpc.taskmarketAction<{ configPath: string }>("wire_agent_mcp", { toolId });
-      setWiredAgents((p) => ({ ...p, [toolId]: r.configPath })); onAnnounce(`Connected ${label} to Taskmarket MCP (${r.configPath})`);
-    } catch (e) { setError(errText(e)); } finally { setWiringAgent(null); }
-  };
+  const wireAct = useKeyedAsync(setError);
+  const handleWireAgentMcp = (toolId: string, label: string) => wireAct.run(toolId, async () => {
+    setError(null);
+    const r = await cloakIpc.taskmarketAction<{ configPath: string }>("wire_agent_mcp", { toolId });
+    setWiredAgents((p) => ({ ...p, [toolId]: r.configPath })); onAnnounce(`Connected ${label} to Taskmarket MCP (${r.configPath})`);
+  });
   // Provider changes can leave Work mounted, including its review drawer.
   useEffect(() => {
     subsSeq.invalidate();
@@ -593,30 +591,30 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
   };
   const handlePrepareLoraFlywheel = async (category: string, baseModelId?: string) => {
     const res = await act<TaskmarketLoraFlywheelPrepDto>("prepare_lora_flywheel", { category, baseModelId: baseModelId || null }, `Prepared scrubbed LoRA dataset & RAM plan for ${category}`);
-    if (res) { setLoraPrep(res); setProCat(res.category); setProBase(res.baseModelId); if (!proAdp) setProAdp(`${res.category}-lora-v1`); }
+    if (res) { setLoraPrep(res); setF({ proCat: res.category, proBase: res.baseModelId, ...(form.proAdp ? {} : { proAdp: `${res.category}-lora-v1` }) }); }
   };
   const handlePromoteAdapter = async () => {
-    if (!proCat.trim() || !proBase.trim() || !proAdp.trim()) return setError("Category, base model ID, and LoRA adapter ID are required.");
+    if (!form.proCat.trim() || !form.proBase.trim() || !form.proAdp.trim()) return setError("Category, base model ID, and LoRA adapter ID are required.");
     const parseMetric = (raw: string) => { const t = raw.trim(); return t === "" ? Number.NaN : Number(t); };
-    const bp = parseMetric(proBasePass), ap = parseMetric(proAdpPass), bt = parseMetric(proBaseTps), at = parseMetric(proAdpTps);
+    const bp = parseMetric(form.proBasePass), ap = parseMetric(form.proAdpPass), bt = parseMetric(form.proBaseTps), at = parseMetric(form.proAdpTps);
     if (!Number.isFinite(bp) || bp < 0 || bp > 100 || !Number.isFinite(ap) || ap < 0 || ap > 100 || !Number.isFinite(bt) || bt <= 0 || !Number.isFinite(at) || at <= 0) {
       return setError("Enter valid finite metrics: pass rates between 0 and 100%, and throughput > 0 tok/s.");
     }
     const res = await act<{ decision: { promoteRecommended: boolean; qualityDeltaPct: number; summary: string } }>("promote_specialist_adapter", {
-      category: proCat.trim(), baseModelId: proBase.trim(), adapterId: proAdp.trim(),
-      datasetSha256: loraPrep?.category === proCat.trim() ? loraPrep.dataset.datasetSha256 : null,
+      category: form.proCat.trim(), baseModelId: form.proBase.trim(), adapterId: form.proAdp.trim(),
+      datasetSha256: loraPrep?.category === form.proCat.trim() ? loraPrep.dataset.datasetSha256 : null,
       basePassPct: bp, adapterPassPct: ap, baseTps: bt, adapterTps: at,
     });
     if (res) {
       setProNote(res.decision.summary);
-      onAnnounce(res.decision.promoteRecommended ? `Promoted specialist LoRA ${proAdp.trim()} (+${res.decision.qualityDeltaPct.toFixed(1)}%)` : `Promotion blocked: ${res.decision.summary}`);
+      onAnnounce(res.decision.promoteRecommended ? `Promoted specialist LoRA ${form.proAdp.trim()} (+${res.decision.qualityDeltaPct.toFixed(1)}%)` : `Promotion blocked: ${res.decision.summary}`);
     }
   };
   const handleRecordDeadEnd = async () => {
-    if (!deScope.trim() || !deTitle.trim() || !deRule.trim()) return setError("Scope, title, and avoidance rule are required to record a dead-end.");
-    const tags = deTags.split(",").map((s) => s.trim()).filter(Boolean);
-    const res = await act("record_dead_end", { scope: deScope.trim(), title: deTitle.trim(), attemptedApproach: deApproach.trim(), failureSymptom: deSymptom.trim(), avoidanceRule: deRule.trim(), tags }, "Recorded cross-harness dead-end (secrets scrubbed)");
-    if (res) { setDeTitle(""); setDeApproach(""); setDeSymptom(""); setDeRule(""); setDeTags(""); }
+    if (!form.deScope.trim() || !form.deTitle.trim() || !form.deRule.trim()) return setError("Scope, title, and avoidance rule are required to record a dead-end.");
+    const tags = form.deTags.split(",").map((s) => s.trim()).filter(Boolean);
+    const res = await act("record_dead_end", { scope: form.deScope.trim(), title: form.deTitle.trim(), attemptedApproach: form.deApproach.trim(), failureSymptom: form.deSymptom.trim(), avoidanceRule: form.deRule.trim(), tags }, "Recorded cross-harness dead-end (secrets scrubbed)");
+    if (res) setF({ deTitle: "", deApproach: "", deSymptom: "", deRule: "", deTags: "" });
   };
   const handleSaveGrant = () => {
     const feeMicro = parseUsdToMicro(form.feeCapUsd);
@@ -1000,7 +998,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
               <SectionCard title="Post a Task (Requester)" subtitle="Create a public unstaked task with exact reward, deadline, and settlement preset. Nothing signs until you approve." badge={<StatusPill tone="neutral">{postMode} · {postTermsPreset}</StatusPill>}>
                 <div data-testid="cloak-tm-post-task" className="space-y-2.5">
                   <label className="flex min-w-0 flex-col gap-1 text-[11.5px]"><span className="font-medium text-sec">Description &amp; acceptance criteria</span><textarea data-testid="cloak-tm-create-desc" rows={3} className="cloak-input w-full text-[12px] resize-y" placeholder="Describe required deliverable format, checks, and acceptance criteria…" value={form.postDesc} onChange={(e) => setF({ postDesc: e.target.value })} /></label>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">{POST_FIELDS.map(([k, lbl, ph, id]) => <LabeledInput key={k} label={lbl} placeholder={ph} testId={id} value={form[k]} onChange={(v) => setF({ [k]: v })} />)}</div>
+                  {fieldGrid(POST_FIELDS, "sm:grid-cols-3")}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label className="flex min-w-0 flex-col gap-1 text-[11.5px]"><span className="font-medium text-sec">Mode</span><select data-testid="cloak-tm-post-mode" className="cloak-input w-full text-[12px]" value={postMode} onChange={(e) => setPostMode(e.target.value as "claim" | "bounty")}><option value="claim">Claim (exclusive slot)</option><option value="bounty">Bounty (multi-entry)</option></select></label>
                     <label className="flex min-w-0 flex-col gap-1 text-[11.5px]"><span className="font-medium text-sec">Terms preset</span><select data-testid="cloak-tm-post-terms" className="cloak-input w-full text-[12px]" value={postTermsPreset} onChange={(e) => setPostTermsPreset(e.target.value as (typeof TERMS_PRESETS)[number])}>{TERMS_PRESETS.map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
@@ -1080,7 +1078,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 border-t border-hairline pt-2 text-[11.5px]">
                     <span className="font-medium text-sec">1-Click Connect (mints real Cloak Incognito key):</span>
-                    {MCP_AGENTS.map(([id, lbl]) => <Btn key={id} id={`cloak-tm-wire-${id}`} sm disabled={wiringAgent !== null} onClick={() => void handleWireAgentMcp(id, lbl)}>{wiringAgent === id ? "Connecting…" : wiredAgents[id] ? `${lbl} ✓` : `Connect ${lbl}`}</Btn>)}
+                    {MCP_AGENTS.map(([id, lbl]) => <Btn key={id} id={`cloak-tm-wire-${id}`} sm disabled={wireAct.busy} onClick={() => void handleWireAgentMcp(id, lbl)}>{wireAct.isBusy(id) ? "Connecting…" : wiredAgents[id] ? `${lbl} ✓` : `Connect ${lbl}`}</Btn>)}
                   </div>
                   <p dir="auto" className="text-[11.5px] text-sec [overflow-wrap:anywhere]">Tools: <bdi dir="ltr" className="font-mono-cloak">cloak_tm_status, list_tasks, get_task, list_submissions, abstract_task, draft_task_request, register_holdout_suite, inspect_submission, deabstract_submission, stage_and_check, propose_action, list_ops, get_op, action_queue, poll_events, reconcile_op, search_playbooks, record_dead_end, notify_match</bdi>. Set model <bdi dir="ltr" className="font-mono-cloak">cloak-auto-economy</bdi> (or <bdi dir="ltr" className="font-mono-cloak">X-Cloak-Route: economy</bdi>) for $0 Local-First auto-escalation within your Margin Guard cap.</p>
                 </SubtlePanel>
@@ -1134,7 +1132,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 </EmptyOr>
                 {showRecordOutcome && (
                   <SubtlePanel className="space-y-2.5">
-                    <div data-testid="cloak-tm-record-outcome-form" className="grid grid-cols-1 gap-2 sm:grid-cols-4">{PB_GRID.map(([k, lbl, ph, id]) => <LabeledInput key={k} label={lbl} placeholder={ph} testId={id} value={form[k]} onChange={(v) => setF({ [k]: v })} />)}</div>
+                    {fieldGrid(PB_GRID, "sm:grid-cols-4", "cloak-tm-record-outcome-form")}
                     <div className="flex flex-wrap items-end gap-2">{PB_ROW.map(([k, lbl, ph, id, cls]) => <LabeledInput key={k} label={lbl} placeholder={ph} testId={id} cls={cls} value={form[k]} onChange={(v) => setF({ [k]: v })} />)}<label className="inline-flex h-[32px] items-center gap-1.5 text-[12px] cursor-pointer"><input type="checkbox" checked={pbAccepted} onChange={(e) => setPbAccepted(e.target.checked)} />Accepted</label><Btn id="cloak-tm-record-outcome" primary disabled={busy} onClick={() => void handleRecordOutcome()}>Record Outcome</Btn></div>
                   </SubtlePanel>
                 )}
@@ -1166,15 +1164,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                     )}
                     {showPromoteLora && (
                       <SubtlePanel className="space-y-2">
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-                          <LabeledInput label="Category" placeholder="solidity-audit" value={proCat} onChange={setProCat} />
-                          <LabeledInput label="Base Model ID" placeholder="qwen3-14b" value={proBase} onChange={setProBase} />
-                          <LabeledInput label="Adapter ID" placeholder="solidity-lora-v1" value={proAdp} onChange={setProAdp} />
-                          <LabeledInput label="Base Pass %" placeholder="70" value={proBasePass} onChange={setProBasePass} />
-                          <LabeledInput label="LoRA Pass %" placeholder="88" value={proAdpPass} onChange={setProAdpPass} />
-                          <LabeledInput label="Base tok/s" placeholder="25" value={proBaseTps} onChange={setProBaseTps} />
-                          <LabeledInput label="LoRA tok/s" placeholder="24" value={proAdpTps} onChange={setProAdpTps} />
-                        </div>
+                        {fieldGrid(PRO_FIELDS, "sm:grid-cols-4")}
                         <Row><span className="text-[11px] text-sec">{proNote ?? "Fail-closed: blocks promotion if quality regresses or speed drops >25%."}</span><Btn primary sm disabled={busy} onClick={() => void handlePromoteAdapter()}>Evaluate &amp; Promote</Btn></Row>
                       </SubtlePanel>
                     )}
@@ -1192,17 +1182,10 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                   </EmptyOr>
                   {showAddDeadEnd && (
                     <SubtlePanel className="space-y-2">
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        <LabeledInput label="Scope / Category" placeholder="solidity-audit" value={deScope} onChange={setDeScope} />
-                        <LabeledInput label="Title" placeholder="Avoid unchecked abi.decode" value={deTitle} onChange={setDeTitle} />
-                        <LabeledInput label="Tags" placeholder="evm, calldata" value={deTags} onChange={setDeTags} />
-                      </div>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        <LabeledInput label="Attempted approach" placeholder="Optional" value={deApproach} onChange={setDeApproach} />
-                        <LabeledInput label="Failure symptom" placeholder="Optional" value={deSymptom} onChange={setDeSymptom} />
-                      </div>
+                      {fieldGrid(DE_TOP_FIELDS, "sm:grid-cols-3")}
+                      {fieldGrid(DE_MID_FIELDS, "sm:grid-cols-2")}
                       <div className="flex flex-wrap items-end gap-2">
-                        <LabeledInput label="Avoidance rule (required; secrets scrubbed)" placeholder="Validate calldata length before decoding" cls="min-w-[200px] flex-1" value={deRule} onChange={setDeRule} />
+                        <LabeledInput label="Avoidance rule (required; secrets scrubbed)" placeholder="Validate calldata length before decoding" cls="min-w-[200px] flex-1" value={form.deRule} onChange={(v) => setF({ deRule: v })} />
                         <Btn primary sm disabled={busy} onClick={() => void handleRecordDeadEnd()}>Record Dead-End</Btn>
                       </div>
                     </SubtlePanel>
@@ -1503,7 +1486,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
         {liveReviewOp && (
           <div className="space-y-3 text-[12.5px]">
             {error && <AlertBanner tone="err" title="Execution error"><p dir="auto">{error}</p></AlertBanner>}
-            {liveReviewOp.kind === "createTask" && (() => { let desc: string | null = null; try { const j = liveReviewOp.requestBodyJson ? JSON.parse(liveReviewOp.requestBodyJson) as { description?: string } : null; desc = typeof j?.description === "string" ? j.description : null; } catch { desc = null; } return (
+            {liveReviewOp.kind === "createTask" && (() => { const desc = parseCreateTaskDesc(liveReviewOp); return (
               <AlertBanner tone="warn" title="PUBLIC TASK — Visible to anyone on Taskmarket">
                 <p dir="auto">Review the exact task text below before signing. Cloak checks for secrets, PII, private words, and verbatim overlap with private docs, but cannot automatically judge high-level trade secrets or strategy.</p>
                 {desc && <pre dir="auto" className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded border border-hairline bg-card/80 p-2 font-sans text-[11.5px]">{desc}</pre>}
@@ -1535,7 +1518,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
             {(liveReviewOp.kind === "createTask" || Boolean(reviewArt)) && (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Btn sm disabled={advisoryBusy} onClick={() => void handleRunAdvisoryReview(liveReviewOp)}>{advisoryBusy ? "Running Local Review…" : "Run Local Disclosure Review ($0)"}</Btn>
+                  <Btn sm disabled={advisoryAct.busy} onClick={() => void advisoryAct.run(liveReviewOp)}>{advisoryAct.busy ? "Running Local Review…" : "Run Local Disclosure Review ($0)"}</Btn>
                   <span className="text-[11px] text-sec">Loopback local model only · never cloud</span>
                 </div>
                 {advisoryReview && (

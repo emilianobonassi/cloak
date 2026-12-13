@@ -24,53 +24,51 @@ export interface ChatDraft { route?: DoorRoute; text: string; files: ChatAttachm
 export const EMPTY_DRAFT: ChatDraft = { text: "", files: [], notice: null };
 export const hasDraftContent = (d: ChatDraft) => d.text.trim().length > 0 || d.files.length > 0 || d.notice !== null;
 
-function createStreamMap() {
-  let texts: Readonly<Record<string, string>> = {};
+function createObservableMap<V>() {
+  let map: Readonly<Record<string, V>> = {};
   const listeners = new Set<() => void>();
   const emit = () => listeners.forEach((fn) => fn());
   return {
-    get: (turnId: string | undefined) => (turnId ? texts[turnId] ?? "" : ""),
+    read: () => map,
     subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
-    append(turnId: string, piece: string) {
-      if (!piece) return;
-      texts = { ...texts, [turnId]: (texts[turnId] ?? "") + piece };
+    set(key: string, value: V) {
+      map = { ...map, [key]: value };
       emit();
     },
-    clear(turnId: string) {
-      if (!(turnId in texts)) return;
-      const copy = { ...texts };
-      delete copy[turnId];
-      texts = copy;
+    clear(key: string) {
+      if (!(key in map)) return;
+      const copy = { ...map };
+      delete copy[key];
+      map = copy;
       emit();
     },
   };
 }
 
-function createDraftMap() {
-  let drafts: Readonly<Record<string, ChatDraft>> = {};
-  const listeners = new Set<() => void>();
-  const emit = () => listeners.forEach((fn) => fn());
+function createStreamMap() {
+  const store = createObservableMap<string>();
   return {
-    read: () => drafts,
-    get: (id: string) => drafts[id] ?? EMPTY_DRAFT,
-    subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    get: (turnId: string | undefined) => (turnId ? store.read()[turnId] ?? "" : ""),
+    subscribe: store.subscribe,
+    append(turnId: string, piece: string) { if (piece) store.set(turnId, (store.read()[turnId] ?? "") + piece); },
+    clear: store.clear,
+  };
+}
+
+function createDraftMap() {
+  const store = createObservableMap<ChatDraft>();
+  return {
+    read: store.read,
+    get: (id: string) => store.read()[id] ?? EMPTY_DRAFT,
+    subscribe: store.subscribe,
     update(id: string, change: (d: ChatDraft) => ChatDraft) {
-      const prev = drafts[id] ?? EMPTY_DRAFT, next = change(prev);
+      const prev = store.read()[id] ?? EMPTY_DRAFT;
+      const next = change(prev);
       const keep = hasDraftContent(next) || next.route !== undefined;
-      if (!keep && !(id in drafts)) return;
-      if (keep && prev === next) return;
-      const copy = { ...drafts };
-      if (keep) copy[id] = next; else delete copy[id];
-      drafts = copy;
-      emit();
+      if (!keep) return store.clear(id);
+      if (prev !== next) store.set(id, next);
     },
-    clear(id: string) {
-      if (!(id in drafts)) return;
-      const copy = { ...drafts };
-      delete copy[id];
-      drafts = copy;
-      emit();
-    },
+    clear: store.clear,
   };
 }
 export interface Chat { source?: "taskmarket"; draftNumber?: number; id: string; created: number; messages: ChatMessage[]; continuedFrom: ChatLink | null; unreadable: boolean; stored: boolean; memoryOnly: boolean; pending: PendingTurn | null; rewording: { id: string; route: DoorRoute; original: string; started: number; again: boolean } | null; unsent: UnsentTurn | null; stop: RewordStop | null; }
@@ -183,12 +181,16 @@ export function useChatHistory() {
     };
   }
 
-  async function remove(id: string): Promise<boolean> {
-    const chat = find(id);
-    if (!chat || latest.current.busy) return false;
+  const stopChatWork = (chat: Chat) => {
     if (chat.pending) void cloakIpc.stopChatTurn(chat.pending.turnId).catch(() => {});
     if (chat.pending?.steps) void cloakIpc.stopAgentTask(chat.id).catch(() => {});
     if (chat.rewording) void cloakIpc.cancelReword(chat.rewording.id).catch(() => {});
+  };
+
+  async function remove(id: string): Promise<boolean> {
+    const chat = find(id);
+    if (!chat || latest.current.busy) return false;
+    stopChatWork(chat);
     const prevOpenId = latest.current.openId, turnIds = receiptTurnIds(chat);
     commit((s) => without(s, drafts.get, id));
     try { await write(() => cloakIpc.deleteChat(id, turnIds)); forgetAttachments([chat]); drafts.clear(id); return true; }
@@ -205,11 +207,7 @@ export function useChatHistory() {
   async function change(saving: boolean): Promise<boolean> {
     commit((s) => ({ ...s, busy: true }));
     const stored = saving ? [] : latest.current.list.filter((c) => c.stored), turnIds = stored.flatMap(receiptTurnIds);
-    stored.forEach((c) => {
-      if (c.pending) void cloakIpc.stopChatTurn(c.pending.turnId).catch(() => {});
-      if (c.pending?.steps) void cloakIpc.stopAgentTask(c.id).catch(() => {});
-      if (c.rewording) void cloakIpc.cancelReword(c.rewording.id).catch(() => {});
-    });
+    stored.forEach(stopChatWork);
     try {
       await write(() => cloakIpc.setChatSaving(saving, turnIds));
       if (!saving) { forgetAttachments(stored); stored.forEach((c) => drafts.clear(c.id)); }

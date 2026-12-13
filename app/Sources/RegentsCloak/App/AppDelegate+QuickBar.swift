@@ -31,16 +31,6 @@ extension AppDelegate {
         return order.first(where: \.1)?.0
     }
 
-    private static func extractOpenAIReply(from data: Data) -> String? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let message = ((root["choices"] as? [[String: Any]])?.first)?["message"] as? [String: Any] else { return nil }
-        if let content = message["content"] as? String { return content.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if let parts = message["content"] as? [[String: Any]] {
-            return parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return nil
-    }
-
     private func quickBarExchange(useTor: Bool) -> Exchange { supervisor.tokenExchange(useTor: useTor) }
 
     func makeQuickPrompt() -> QuickPrompt {
@@ -79,7 +69,8 @@ extension AppDelegate {
                         let reqPayload: [String: Any] = ["model": ext.modelID, "messages": [["role": "user", "content": text]], "stream": false]
                         let reqBody = try JSONSerialization.data(withJSONObject: reqPayload, options: [.withoutEscapingSlashes])
                         let responseData = try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: reqBody)
-                        guard let reply = Self.extractOpenAIReply(from: responseData), !reply.isEmpty else {
+                        let reply = Chat.parseCompatCompletion(responseData).0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !reply.isEmpty else {
                             throw LocalServerDiscovery.DiscoveryError.unreachable("\(ext.serverName) returned an empty reply.")
                         }
                         return QuickBarAnswer(text: reply, route: .local, providerLabel: ext.serverName, scrubbedSecretCount: 0)
@@ -143,7 +134,8 @@ extension AppDelegate {
                     } else { await spendLedger.markAmbiguous(reservationID: reservationID) }
                     await self.door.refreshSpendSnapshot()
                     let restoredData = redactionMap.isEmpty ? responseData : PrivacyShield.restoreCompletionJSON(responseData, map: redactionMap).data
-                    guard let reply = Self.extractOpenAIReply(from: restoredData), !reply.isEmpty else {
+                    let reply = Chat.parseCompatCompletion(restoredData).0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !reply.isEmpty else {
                         throw LocalServerDiscovery.DiscoveryError.unreachable("\(provider) returned an empty reply.")
                     }
                     return QuickBarAnswer(text: reply, route: .privateCloud, providerLabel: provider, scrubbedSecretCount: 0, usage: usageReceipt)

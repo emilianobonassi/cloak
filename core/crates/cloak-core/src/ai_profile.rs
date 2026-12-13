@@ -68,7 +68,6 @@ impl AiProfileStore {
     pub fn is_corrupted(&self) -> bool { self.store.is_corrupted() }
     pub fn corrupt_reason(&self) -> Option<&str> { self.store.corrupt_reason() }
     pub fn quarantined_path(&self) -> Option<&Path> { self.store.quarantined_path() }
-    pub fn acknowledge_corrupt_reset(&mut self) -> Result<(), AiProfileError> { Ok(self.store.reset_corrupt()?) }
     fn mutate<R>(&mut self, f: impl FnOnce(&mut AiProfileData) -> Result<R, AiProfileError>) -> Result<R, AiProfileError> {
         self.store.mutate_locked(AiProfileError::Corrupted, f)
     }
@@ -90,11 +89,6 @@ impl AiProfileStore {
     }
     pub fn approve_entry(&mut self, id: Uuid) -> Result<AiProfileEntry, AiProfileError> {
         self.mutate(|d| { let e = d.entries.iter_mut().find(|e| e.id == id).ok_or(AiProfileError::NotFound)?; e.status = AiProfileEntryStatus::Approved; e.updated_at = Utc::now(); Ok(e.clone()) })
-    }
-    pub fn update_entry(&mut self, id: Uuid, category: AiProfileCategory, text: String) -> Result<AiProfileEntry, AiProfileError> {
-        let trimmed: String = text.trim().chars().take(MAX_ENTRY_CHARS).collect();
-        if trimmed.is_empty() { return Err(AiProfileError::EmptyContent); }
-        self.mutate(|d| { let e = d.entries.iter_mut().find(|e| e.id == id).ok_or(AiProfileError::NotFound)?; e.category = category; e.text = trimmed; e.updated_at = Utc::now(); Ok(e.clone()) })
     }
     pub fn delete_entry(&mut self, id: Uuid) -> Result<(), AiProfileError> {
         self.mutate(|d| { let before = d.entries.len(); d.entries.retain(|e| e.id != id); if d.entries.len() == before { Err(AiProfileError::NotFound) } else { Ok(()) } })

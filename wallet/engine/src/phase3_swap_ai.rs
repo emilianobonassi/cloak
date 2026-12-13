@@ -265,19 +265,12 @@ pub fn verify_oracle_reference(
     now_unix: i64,
 ) -> Result<(), Failure> {
     require_eip55_address(&oracle.feed_address, "chainlink feed")?;
-    if oracle.updated_at_unix <= 0 || oracle.heartbeat_seconds <= 0 || oracle.heartbeat_seconds > MAX_ORACLE_HEARTBEAT_SECS {
-        return Err(Failure::rejected("The Chainlink oracle returned an invalid timestamp or heartbeat.", "chainlink meta"));
-    }
-    if oracle.updated_at_unix.saturating_sub(now_unix) > MAX_ORACLE_FUTURE_SKEW_SECS {
-        return Err(Failure::rejected("The Chainlink oracle timestamp is too far in the future.", "chainlink skew"));
-    }
-    if now_unix.saturating_sub(oracle.updated_at_unix) > oracle.heartbeat_seconds {
-        return Err(Failure::rejected("The Chainlink oracle price is stale.", "chainlink stale"));
-    }
-    if parse_decimal_to_units(&oracle.reference_rate_decimal, 8)? == 0 {
-        return Err(Failure::rejected("The Chainlink oracle rate must be positive.", "chainlink zero"));
-    }
-    Ok(())
+    Failure::reject_any(&[
+        (oracle.updated_at_unix <= 0 || oracle.heartbeat_seconds <= 0 || oracle.heartbeat_seconds > MAX_ORACLE_HEARTBEAT_SECS, "The Chainlink oracle returned an invalid timestamp or heartbeat.", "chainlink meta"),
+        (oracle.updated_at_unix.saturating_sub(now_unix) > MAX_ORACLE_FUTURE_SKEW_SECS, "The Chainlink oracle timestamp is too far in the future.", "chainlink skew"),
+        (now_unix.saturating_sub(oracle.updated_at_unix) > oracle.heartbeat_seconds, "The Chainlink oracle price is stale.", "chainlink stale"),
+    ])?;
+    Failure::reject_if(parse_decimal_to_units(&oracle.reference_rate_decimal, 8)? == 0, "The Chainlink oracle rate must be positive.", "chainlink zero")
 }
 
 fn verify_quote_window_and_oracle(
@@ -290,16 +283,25 @@ fn verify_quote_window_and_oracle(
     places: (&'static str, &'static str, &'static str),
 ) -> Result<(), Failure> {
     let (lower, title) = kind;
-    if expires_at_unix <= now_unix {
-        return Err(Failure::rejected(format!("This {lower} quote has expired. Request a fresh quote."), places.0));
-    }
-    if expires_at_unix.saturating_sub(now_unix) > MAX_QUOTE_LIFETIME_SECS {
-        return Err(Failure::rejected(format!("{title} quote lifetime exceeds the maximum 30-minute safety ceiling."), places.1));
-    }
-    if consumed_hashes.iter().any(|h| h.eq_ignore_ascii_case(canonical_sha)) {
-        return Err(Failure::rejected(format!("This {lower} quote was already executed. Request a fresh quote."), places.2));
-    }
+    Failure::reject_if(expires_at_unix <= now_unix, format!("This {lower} quote has expired. Request a fresh quote."), places.0)?;
+    Failure::reject_if(expires_at_unix.saturating_sub(now_unix) > MAX_QUOTE_LIFETIME_SECS, format!("{title} quote lifetime exceeds the maximum 30-minute safety ceiling."), places.1)?;
+    Failure::reject_if(consumed_hashes.iter().any(|h| h.eq_ignore_ascii_case(canonical_sha)), format!("This {lower} quote was already executed. Request a fresh quote."), places.2)?;
     verify_oracle_reference(oracle, now_unix)
+}
+
+fn verify_execute_binding(
+    req_id: &str,
+    quote_id: &str,
+    req_sha: &str,
+    canonical_sha: &str,
+    id_msg: &str,
+    sha_msg: &str,
+    places: (&'static str, &'static str),
+) -> Result<(), Failure> {
+    Failure::reject_any(&[
+        (req_id != quote_id, id_msg, places.0),
+        (!req_sha.eq_ignore_ascii_case(canonical_sha), sha_msg, places.1),
+    ])
 }
 
 /// Fail-closed verification of a `PrivateSwapQuote` against request terms, Chainlink
@@ -310,20 +312,12 @@ pub fn verify_swap_quote(
     now_unix: i64,
     consumed_hashes: &[String],
 ) -> Result<(), Failure> {
-    if quote.source_chain_id != req.source_chain_id || quote.destination_chain_id != req.destination_chain_id {
-        return Err(Failure::rejected("Swap quote chains do not match your request.", "swap chain"));
-    }
-    if !quote.sell_token_symbol.eq_ignore_ascii_case(&req.sell_token_symbol)
-        || !quote.buy_token_symbol.eq_ignore_ascii_case(&req.buy_token_symbol)
-    {
-        return Err(Failure::rejected("Swap quote tokens do not match your request.", "swap tokens"));
-    }
-    if quote.slippage_bps > HARD_MAX_SLIPPAGE_BPS || quote.slippage_bps > req.max_slippage_bps {
-        return Err(Failure::rejected("Swap slippage exceeds the allowed safety ceiling.", "swap slippage"));
-    }
-    if quote.price_impact_bps > HARD_MAX_PRICE_IMPACT_BPS {
-        return Err(Failure::rejected("Swap price impact exceeds the allowed safety ceiling.", "swap impact"));
-    }
+    Failure::reject_any(&[
+        (quote.source_chain_id != req.source_chain_id || quote.destination_chain_id != req.destination_chain_id, "Swap quote chains do not match your request.", "swap chain"),
+        (!quote.sell_token_symbol.eq_ignore_ascii_case(&req.sell_token_symbol) || !quote.buy_token_symbol.eq_ignore_ascii_case(&req.buy_token_symbol), "Swap quote tokens do not match your request.", "swap tokens"),
+        (quote.slippage_bps > HARD_MAX_SLIPPAGE_BPS || quote.slippage_bps > req.max_slippage_bps, "Swap slippage exceeds the allowed safety ceiling.", "swap slippage"),
+        (quote.price_impact_bps > HARD_MAX_PRICE_IMPACT_BPS, "Swap price impact exceeds the allowed safety ceiling.", "swap impact"),
+    ])?;
     if let Some(router) = &quote.router_address {
         require_eip55_address(router, "swap router")?;
     }
@@ -331,9 +325,7 @@ pub fn verify_swap_quote(
         require_eip55_address(recipient, "swap recipient")?;
     }
     let expected_sha = compute_swap_quote_sha256(quote);
-    if !quote.exact_quote_sha256.eq_ignore_ascii_case(&expected_sha) {
-        return Err(Failure::rejected("Swap quote digest does not match the quoted terms.", "swap sha256"));
-    }
+    Failure::reject_if(!quote.exact_quote_sha256.eq_ignore_ascii_case(&expected_sha), "Swap quote digest does not match the quoted terms.", "swap sha256")?;
     verify_quote_window_and_oracle(
         quote.expires_at_unix, now_unix, &expected_sha, consumed_hashes,
         &quote.chainlink_oracle, ("swap", "Swap"),
@@ -374,13 +366,13 @@ pub fn verify_swap_execute(
     now_unix: i64,
     consumed_hashes: &[String],
 ) -> Result<(), Failure> {
-    if req.quote_id != quote.quote_id {
-        return Err(Failure::rejected("Swap execute quoteId does not match the reviewed quote.", "swap execute id"));
-    }
     let canonical = compute_swap_quote_sha256(quote);
-    if !req.exact_quote_sha256.eq_ignore_ascii_case(&canonical) {
-        return Err(Failure::rejected("Swap execute digest does not match the reviewed quote.", "swap execute sha256"));
-    }
+    verify_execute_binding(
+        &req.quote_id, &quote.quote_id, &req.exact_quote_sha256, &canonical,
+        "Swap execute quoteId does not match the reviewed quote.",
+        "Swap execute digest does not match the reviewed quote.",
+        ("swap execute id", "swap execute sha256"),
+    )?;
     verify_quote_window_and_oracle(
         quote.expires_at_unix, now_unix, &canonical, consumed_hashes,
         &quote.chainlink_oracle, ("swap", "Swap"),
@@ -397,27 +389,25 @@ pub fn verify_ai_fund_execute(
     consumed_hashes: &[String],
     now_unix: i64,
 ) -> Result<Address, Failure> {
-    if req.quote_id != quote.quote_id {
-        return Err(Failure::rejected("Private AI funding quoteId does not match the reviewed quote.", "ai execute id"));
-    }
     let canonical = compute_ai_fund_quote_sha256(quote);
-    if !req.exact_quote_sha256.eq_ignore_ascii_case(&canonical) {
-        return Err(Failure::rejected("Private AI funding quote digest does not match the reviewed quote.", "ai execute sha256"));
-    }
-    if req.isolated_tor_circuit_id.trim().is_empty() || req.isolated_tor_circuit_id != quote.isolated_tor_circuit_id {
-        return Err(Failure::rejected("An isolated Tor circuit matching the reviewed quote is required.", "ai execute tor"));
-    }
+    verify_execute_binding(
+        &req.quote_id, &quote.quote_id, &req.exact_quote_sha256, &canonical,
+        "Private AI funding quoteId does not match the reviewed quote.",
+        "Private AI funding quote digest does not match the reviewed quote.",
+        ("ai execute id", "ai execute sha256"),
+    )?;
+    Failure::reject_if(
+        req.isolated_tor_circuit_id.trim().is_empty() || req.isolated_tor_circuit_id != quote.isolated_tor_circuit_id,
+        "An isolated Tor circuit matching the reviewed quote is required.",
+        "ai execute tor",
+    )?;
     let ephemeral = require_eip55_address(&req.fresh_ephemeral_address, "ai ephemeral")?;
-    if !req.fresh_ephemeral_address.eq_ignore_ascii_case(&quote.fresh_ephemeral_address) {
-        return Err(Failure::rejected("Ephemeral funding address does not match the reviewed quote.", "ai execute addr"));
-    }
-    if main_eoa == Some(ephemeral) {
-        return Err(Failure::rejected("Ephemeral funding address cannot equal your main public wallet address.", "ai execute eoa link"));
-    }
     let lower_ephemeral = format!("{ephemeral:#x}");
-    if used_ephemerals.iter().any(|u| u.eq_ignore_ascii_case(&lower_ephemeral)) {
-        return Err(Failure::rejected("That ephemeral funding address was already used. Request a fresh quote.", "ai execute addr reuse"));
-    }
+    Failure::reject_any(&[
+        (!req.fresh_ephemeral_address.eq_ignore_ascii_case(&quote.fresh_ephemeral_address), "Ephemeral funding address does not match the reviewed quote.", "ai execute addr"),
+        (main_eoa == Some(ephemeral), "Ephemeral funding address cannot equal your main public wallet address.", "ai execute eoa link"),
+        (used_ephemerals.iter().any(|u| u.eq_ignore_ascii_case(&lower_ephemeral)), "That ephemeral funding address was already used. Request a fresh quote.", "ai execute addr reuse"),
+    ])?;
     verify_quote_window_and_oracle(
         quote.expires_at_unix, now_unix, &canonical, consumed_hashes,
         &quote.chainlink_oracle, ("Private AI funding", "Private AI funding"),
@@ -425,12 +415,10 @@ pub fn verify_ai_fund_execute(
     )?;
     if let Some(dest_raw) = quote.destination_deposit_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let dest = require_eip55_address(dest_raw, "ai destination")?;
-        if main_eoa == Some(dest) {
-            return Err(Failure::rejected("Destination deposit address cannot equal your main public wallet address.", "ai dest eoa link"));
-        }
-        if dest == ephemeral {
-            return Err(Failure::rejected("Destination deposit address must be distinct from the ephemeral hop address.", "ai dest eq eph"));
-        }
+        Failure::reject_any(&[
+            (main_eoa == Some(dest), "Destination deposit address cannot equal your main public wallet address.", "ai dest eoa link"),
+            (dest == ephemeral, "Destination deposit address must be distinct from the ephemeral hop address.", "ai dest eq eph"),
+        ])?;
     }
     Ok(ephemeral)
 }

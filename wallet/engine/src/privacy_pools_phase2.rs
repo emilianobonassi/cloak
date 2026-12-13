@@ -104,36 +104,33 @@ pub struct Phase2HandoffPlan {
 pub fn build_phase2_handoff_plan(
     req: &Phase2HandoffPlanRequest,
 ) -> Result<Phase2HandoffPlan, Failure> {
-    if !req.base_production_ceremony_verified {
-        return Err(Failure::rejected(
+    Failure::reject_any(&[
+        (
+            !req.base_production_ceremony_verified,
             "Base 1.1.0 production Groth16 ceremony codehash must be verified before Phase 2 handoff.",
             "pp_p2_ceremony_unverified",
-        ));
-    }
-    if req.has_unsettled_x402_guard {
-        return Err(Failure::rejected(
+        ),
+        (
+            req.has_unsettled_x402_guard,
             "An earlier x402 authorization for this ephemeral wallet is still unsettled; reconcile before signing another.",
             "pp_p2_double_sign_blocked",
-        ));
-    }
-    if req.max_slippage_bps == 0 || req.max_slippage_bps > HARD_MAX_SLIPPAGE_BPS {
-        return Err(Failure::rejected(
+        ),
+        (
+            req.max_slippage_bps == 0 || req.max_slippage_bps > HARD_MAX_SLIPPAGE_BPS,
             "Requested ppUSDC unwrap slippage exceeds the 3.00% hard ceiling.",
             "pp_p2_slippage_exceeded",
-        ));
-    }
-    if req.x402_amount_micro_usdc == 0 || req.x402_amount_micro_usdc > req.max_turn_cap_micro_usdc {
-        return Err(Failure::rejected(
+        ),
+        (
+            req.x402_amount_micro_usdc == 0 || req.x402_amount_micro_usdc > req.max_turn_cap_micro_usdc,
             "Requested x402 USDC payment is zero or exceeds the per-turn spend cap.",
             "pp_p2_spend_cap_exceeded",
-        ));
-    }
-    if !(MIN_X402_TIMEOUT_SECS..=MAX_X402_TIMEOUT_SECS).contains(&req.timeout_seconds) {
-        return Err(Failure::rejected(
+        ),
+        (
+            !(MIN_X402_TIMEOUT_SECS..=MAX_X402_TIMEOUT_SECS).contains(&req.timeout_seconds),
             "x402 authorization timeout must be within 30..=600 seconds.",
             "pp_p2_invalid_timeout",
-        ));
-    }
+        ),
+    ])?;
 
     let parse_addr = |raw: &str, msg: &str| {
         raw.parse::<Address>()
@@ -148,18 +145,18 @@ pub fn build_phase2_handoff_plan(
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
-    if ephemeral == main_eoa || used_lower.contains(&format!("{ephemeral:#x}").to_ascii_lowercase()) {
-        return Err(Failure::rejected(
+    Failure::reject_any(&[
+        (
+            ephemeral == main_eoa || used_lower.contains(&format!("{ephemeral:#x}").to_ascii_lowercase()),
             "Phase 2 exit MUST target a fresh, never-reused ephemeral address disjoint from the main EOA.",
             "pp_p2_ephemeral_reuse_or_eoa_collision",
-        ));
-    }
-    if pay_to == Address::ZERO || pay_to == ephemeral || pay_to == main_eoa {
-        return Err(Failure::rejected(
+        ),
+        (
+            pay_to == Address::ZERO || pay_to == ephemeral || pay_to == main_eoa,
             "Invalid x402 payTo settlement destination.",
             "pp_p2_invalid_pay_to",
-        ));
-    }
+        ),
+    ])?;
 
     let facilitator_checked = match req.scheme {
         X402PaymentScheme::UptoPermit2 => {
@@ -170,12 +167,11 @@ pub fn build_phase2_handoff_plan(
                 )
             })?;
             let fac = parse_addr(fac_str, "Invalid Permit2 facilitator address.")?;
-            if fac == Address::ZERO {
-                return Err(Failure::rejected(
-                    "Permit2 facilitator cannot be the zero address.",
-                    "pp_p2_missing_facilitator",
-                ));
-            }
+            Failure::reject_if(
+                fac == Address::ZERO,
+                "Permit2 facilitator cannot be the zero address.",
+                "pp_p2_missing_facilitator",
+            )?;
             Some(fac.to_checksum(None))
         }
         X402PaymentScheme::ExactEip3009 => None,
@@ -196,12 +192,11 @@ pub fn build_phase2_handoff_plan(
     })?;
     let min_underlying =
         expected_underlying.saturating_mul(10_000 - u64::from(req.max_slippage_bps)) / 10_000;
-    if min_underlying < req.x402_amount_micro_usdc {
-        return Err(Failure::rejected(
-            "Minimum unwrapped USDC after slippage is insufficient to cover the x402 payment.",
-            "pp_p2_insufficient_unwrapped_usdc",
-        ));
-    }
+    Failure::reject_if(
+        min_underlying < req.x402_amount_micro_usdc,
+        "Minimum unwrapped USDC after slippage is insufficient to cover the x402 payment.",
+        "pp_p2_insufficient_unwrapped_usdc",
+    )?;
 
     let ephemeral_cs = ephemeral.to_checksum(None);
     let pay_to_cs = pay_to.to_checksum(None);
@@ -262,11 +257,11 @@ fn word_u64(v: u64) -> [u8; 32] {
     U256::from(v).to_be_bytes::<32>()
 }
 
-fn hash_words(words: &[[u8; 32]]) -> B256 {
+pub(crate) fn hash_words(words: &[[u8; 32]]) -> B256 {
     keccak256(words.as_flattened())
 }
 
-fn eip712_digest(domain_sep: B256, struct_hash: B256) -> B256 {
+pub(crate) fn eip712_digest(domain_sep: B256, struct_hash: B256) -> B256 {
     let mut preimage = [0u8; 66];
     preimage[0] = 0x19;
     preimage[1] = 0x01;
@@ -343,31 +338,24 @@ pub fn sign_base_usdc_eip3009(
     }
     let from = ephemeral_signer.address();
     let value = U256::from(value_micro_usdc);
-    let struct_hash = hash_words(&[
-        keccak256(b"TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)").0,
+    let fields = [
         word_addr(from),
         word_addr(to),
         value.to_be_bytes::<32>(),
         word_u64(valid_after),
         word_u64(valid_before),
         nonce.0,
-    ]);
-    let digest = eip712_digest(base_usdc_domain_separator(), struct_hash);
+    ];
+    let mut struct_words = [[0u8; 32]; 7];
+    struct_words[0] = keccak256(b"TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)").0;
+    struct_words[1..].copy_from_slice(&fields);
+    let digest = eip712_digest(base_usdc_domain_separator(), hash_words(&struct_words));
     let (v, r, s, sig65) = sign_eip712_65(ephemeral_signer, digest, "pp_p2_eip3009_sign")?;
 
     let mut transfer_calldata = Vec::with_capacity(4 + 9 * 32);
     transfer_calldata.extend_from_slice(&SELECTOR_USDC_TRANSFER_WITH_AUTH);
-    for w in [
-        word_addr(from),
-        word_addr(to),
-        value.to_be_bytes::<32>(),
-        word_u64(valid_after),
-        word_u64(valid_before),
-        nonce.0,
-        word_u64(u64::from(v)),
-        r.0,
-        s.0,
-    ] {
+    transfer_calldata.extend_from_slice(fields.as_flattened());
+    for w in [word_u64(u64::from(v)), r.0, s.0] {
         transfer_calldata.extend_from_slice(&w);
     }
 
@@ -468,19 +456,18 @@ pub fn validate_stage_e_pq_to_pool_bridge(
     attempts_pq_keystore_derivation: bool,
     claims_pq_pool_privacy: bool,
 ) -> Result<&'static str, Failure> {
-    if attempts_pq_keystore_derivation && !matches!(layer1_scheme, SignatureScheme::Secp256k1Ecdsa)
-    {
-        return Err(Failure::rejected(
+    Failure::reject_any(&[
+        (
+            attempts_pq_keystore_derivation && !matches!(layer1_scheme, SignatureScheme::Secp256k1Ecdsa),
             "Privacy Pools v2 KeystoreManager.fromSignature strictly requires 65-byte ECDSA EIP-712; LeanSPHINCS cannot derive pool keys directly.",
             "stage_e_pq_keystore_forbidden",
-        ));
-    }
-    if claims_pq_pool_privacy {
-        return Err(Failure::rejected(
+        ),
+        (
+            claims_pq_pool_privacy,
             "Refusing false PQ privacy claim: Privacy Pools v2 Groth16 BN254 proofs and X25519 notes remain classical.",
             "stage_e_false_pq_pool_claim",
-        ));
-    }
+        ),
+    ])?;
     Ok(PQ_HONEST_SECURITY_LABEL)
 }
 

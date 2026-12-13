@@ -163,12 +163,11 @@ impl AccountSigner for EcdsaAccountSigner {
         digest: &[u8; 32],
         expected_scheme: &SignatureScheme,
     ) -> Result<TaggedSignature, Failure> {
-        if *expected_scheme != SignatureScheme::Secp256k1Ecdsa {
-            return Err(Failure::rejected(
-                "Requested signature scheme does not match ECDSA signer.",
-                "pq signer protocol_mismatch",
-            ));
-        }
+        Failure::reject_if(
+            *expected_scheme != SignatureScheme::Secp256k1Ecdsa,
+            "Requested signature scheme does not match ECDSA signer.",
+            "pq signer protocol_mismatch",
+        )?;
         let sig = self
             .signer
             .sign_hash_sync(&B256::from_slice(digest))
@@ -181,12 +180,11 @@ impl AccountSigner for EcdsaAccountSigner {
     }
 
     fn verify_digest(&self, digest: &[u8; 32], tagged: &TaggedSignature) -> Result<bool, Failure> {
-        if tagged.scheme != SignatureScheme::Secp256k1Ecdsa || tagged.signature_bytes.len() != 65 {
-            return Err(Failure::rejected(
-                "Invalid scheme or length for ECDSA signature verification.",
-                "pq signer protocol_mismatch",
-            ));
-        }
+        Failure::reject_if(
+            tagged.scheme != SignatureScheme::Secp256k1Ecdsa || tagged.signature_bytes.len() != 65,
+            "Invalid scheme or length for ECDSA signature verification.",
+            "pq signer protocol_mismatch",
+        )?;
         let sig = alloy::primitives::Signature::try_from(tagged.signature_bytes.as_slice())
             .map_err(|_| Failure::invalid_request("Malformed ECDSA signature.", "ecdsa verify"))?;
         let recovered = sig
@@ -283,12 +281,8 @@ pub fn encode_daisugi_verify_calldata(
     out.extend_from_slice(&DAISUGI_VERIFIER_VERIFY_SELECTOR);
     out.extend_from_slice(&pubkey.0);
     out.extend_from_slice(sig_hash);
-    let mut word = [0u8; 32];
-    word[31] = 0x60;
-    out.extend_from_slice(&word);
-    word = [0u8; 32];
-    word[24..32].copy_from_slice(&(LEAN_SPHINCS_SIGNATURE_LEN as u64).to_be_bytes());
-    out.extend_from_slice(&word);
+    out.extend_from_slice(&U256::from(0x60u64).to_be_bytes::<32>());
+    out.extend_from_slice(&U256::from(LEAN_SPHINCS_SIGNATURE_LEN).to_be_bytes::<32>());
     out.extend_from_slice(signature);
     out
 }
@@ -298,18 +292,18 @@ pub fn verify_lean_sphincs_tagged(
     digest: &[u8; 32],
     tagged: &TaggedSignature,
 ) -> Result<bool, Failure> {
-    if tagged.scheme != SignatureScheme::pinned_lean_sphincs() {
-        return Err(Failure::rejected(
+    Failure::reject_any(&[
+        (
+            tagged.scheme != SignatureScheme::pinned_lean_sphincs(),
             "LeanSPHINCS signature scheme or PROTOCOL_VERSION does not match pinned leanVM build.",
             "pq signer protocol_mismatch",
-        ));
-    }
-    if tagged.public_key_bytes.len() != PUB_KEY_SIZE || tagged.signature_bytes.len() != SIG_SIZE {
-        return Err(Failure::rejected(
+        ),
+        (
+            tagged.public_key_bytes.len() != PUB_KEY_SIZE || tagged.signature_bytes.len() != SIG_SIZE,
             "Malformed LeanSPHINCS public key or signature length (expected 32B pubkey and 7740B sig).",
             "pq signer invalid_length",
-        ));
-    }
+        ),
+    ])?;
     let pk_arr: [u8; PUB_KEY_SIZE] = tagged.public_key_bytes.as_slice().try_into().expect("32B pk");
     let sig_arr: [u8; SIG_SIZE] = tagged.signature_bytes.as_slice().try_into().expect("7740B sig");
     Ok(lean_sphincs::verify(
@@ -361,14 +355,12 @@ impl LeanSphincsAccountSigner {
     }
 
     pub fn from_sealed_record(record: &SealedLeanSphincsRecord) -> Result<Self, Failure> {
-        if record.protocol_version != PINNED_LEAN_VM_PROTOCOL_VERSION
-            || record.param_profile != LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10
-        {
-            return Err(Failure::rejected(
-                "Sealed LeanSPHINCS record PROTOCOL_VERSION or parameter profile mismatch.",
-                "pq signer protocol_mismatch",
-            ));
-        }
+        Failure::reject_if(
+            record.protocol_version != PINNED_LEAN_VM_PROTOCOL_VERSION
+                || record.param_profile != LeanSphincsParamProfile::KeccakN16W2V64T128H8810F24A10,
+            "Sealed LeanSPHINCS record PROTOCOL_VERSION or parameter profile mismatch.",
+            "pq signer protocol_mismatch",
+        )?;
         let derived_pk = PqPublicKey32(lean_sphincs::key_gen(&record.sk_seed).to_bytes());
         if derived_pk != record.authorized_pq_pubkey {
             return Err(Failure::new(
@@ -427,12 +419,11 @@ impl AccountSigner for LeanSphincsAccountSigner {
         digest: &[u8; 32],
         expected_scheme: &SignatureScheme,
     ) -> Result<TaggedSignature, Failure> {
-        if *expected_scheme != self.scheme {
-            return Err(Failure::rejected(
-                "Requested signature scheme or PROTOCOL_VERSION does not match LeanSPHINCS signer.",
-                "pq signer protocol_mismatch",
-            ));
-        }
+        Failure::reject_if(
+            *expected_scheme != self.scheme,
+            "Requested signature scheme or PROTOCOL_VERSION does not match LeanSPHINCS signer.",
+            "pq signer protocol_mismatch",
+        )?;
         let sig = lean_sphincs::sign(&self.sk_seed, digest);
         let pk = LeanSphincsPublicKey::from_bytes(&self.public_key.0);
         if !lean_sphincs::verify(&pk, digest, &sig) {
@@ -446,12 +437,11 @@ impl AccountSigner for LeanSphincsAccountSigner {
     }
 
     fn verify_digest(&self, digest: &[u8; 32], tagged: &TaggedSignature) -> Result<bool, Failure> {
-        if tagged.scheme != self.scheme {
-            return Err(Failure::rejected(
-                "Invalid scheme or PROTOCOL_VERSION for LeanSPHINCS signature verification.",
-                "pq signer protocol_mismatch",
-            ));
-        }
+        Failure::reject_if(
+            tagged.scheme != self.scheme,
+            "Invalid scheme or PROTOCOL_VERSION for LeanSPHINCS signature verification.",
+            "pq signer protocol_mismatch",
+        )?;
         if tagged.public_key_bytes.as_slice() != self.public_key.0.as_slice() {
             return Ok(false);
         }
@@ -618,34 +608,25 @@ impl AccountCapabilityRegistry {
         profile: FramesProfile,
         scheme: SignatureScheme,
     ) -> Result<(), Failure> {
-        if matches!(
-            profile,
-            FramesProfile::DaisugiDemo | FramesProfile::Eip8141ProofFrame
-        ) && matches!(chain_id, 1 | 8_453 | 11_155_111)
-        {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                matches!(profile, FramesProfile::DaisugiDemo | FramesProfile::Eip8141ProofFrame)
+                    && matches!(chain_id, 1 | 8_453 | 11_155_111),
                 "Native EIP-8141 Frames is disabled on Ethereum Mainnet, Base, and Sepolia until verified network activation.",
                 "frames profile_not_activated",
-            ));
-        }
-        if let SignatureScheme::LeanSphincs { .. } = scheme
-            && scheme != SignatureScheme::pinned_lean_sphincs()
-        {
-            return Err(Failure::rejected(
+            ),
+            (
+                matches!(scheme, SignatureScheme::LeanSphincs { .. })
+                    && scheme != SignatureScheme::pinned_lean_sphincs(),
                 "LeanSPHINCS PROTOCOL_VERSION or parameter profile does not match pinned leanVM build.",
                 "pq signer protocol_mismatch",
-            ));
-        }
-        if !Self::capabilities(chain_id, scheme)
-            .allowed_frames_profiles
-            .contains(&profile)
-        {
-            return Err(Failure::rejected(
+            ),
+            (
+                !Self::capabilities(chain_id, scheme).allowed_frames_profiles.contains(&profile),
                 "Requested Frames profile is not enabled for this (chain_id, signature_scheme) pair.",
                 "frames profile_chain_mismatch",
-            ));
-        }
-        Ok(())
+            ),
+        ])
     }
 }
 
@@ -690,87 +671,34 @@ pub struct Eip8141FrameTx {
     pub blob_versioned_hashes: Vec<[u8; 32]>,
 }
 
-fn reject_if(bad: bool, msg: &'static str, place: &'static str) -> Result<(), Failure> {
-    if bad {
-        return Err(Failure::rejected(msg, place));
-    }
-    Ok(())
-}
-
 impl Eip8141FrameTx {
     pub fn validate_static(&self) -> Result<(), Failure> {
-        reject_if(
-            self.frames.is_empty(),
-            "EIP-8141 frame transaction must contain at least one frame.",
-            "frames empty",
-        )?;
-        reject_if(
-            self.max_fee_per_gas < self.max_priority_fee_per_gas,
-            "EIP-8141 max_fee_per_gas must be >= max_priority_fee_per_gas.",
-            "frames invalid_fees",
-        )?;
+        Failure::reject_any(&[
+            (self.frames.is_empty(), "EIP-8141 frame transaction must contain at least one frame.", "frames empty"),
+            (self.max_fee_per_gas < self.max_priority_fee_per_gas, "EIP-8141 max_fee_per_gas must be >= max_priority_fee_per_gas.", "frames invalid_fees"),
+        ])?;
 
         for (i, frame) in self.frames.iter().enumerate() {
             let atomic_batch = (frame.flags & EIP8141_ATOMIC_BATCH_FLAG) != 0;
             let proof_commit = (frame.flags & EIP8141_PROOF_COMMIT_FLAG) != 0;
-            reject_if(
-                frame.flags & EIP8141_RESERVED_FLAG_MASK != 0,
-                "Reserved EIP-8141 frame flag bits (4..) must be zero.",
-                "frames reserved_flags",
-            )?;
-            reject_if(
-                frame.mode != FrameMode::Sender && !frame.value.is_zero(),
-                "Only SENDER frames may carry non-zero ETH value.",
-                "frames invalid_value",
-            )?;
-            if atomic_batch {
-                reject_if(
-                    !matches!(frame.mode, FrameMode::Default | FrameMode::Sender),
-                    "ATOMIC_BATCH_FLAG is only valid on DEFAULT or SENDER frames.",
-                    "frames invalid_batch_flag",
-                )?;
-                reject_if(
-                    self.frames.get(i + 1).is_some_and(|n| n.mode == FrameMode::Verify),
-                    "Atomic frame batches must never contain VERIFY frames.",
-                    "frames batch_contains_verify",
-                )?;
-            }
-            reject_if(
-                proof_commit && frame.mode != FrameMode::Proof,
-                "PROOF_COMMIT_FLAG is only valid on PROOF frames.",
-                "frames invalid_proof_commit_flag",
-            )?;
+            Failure::reject_any(&[
+                (frame.flags & EIP8141_RESERVED_FLAG_MASK != 0, "Reserved EIP-8141 frame flag bits (4..) must be zero.", "frames reserved_flags"),
+                (frame.mode != FrameMode::Sender && !frame.value.is_zero(), "Only SENDER frames may carry non-zero ETH value.", "frames invalid_value"),
+                (atomic_batch && !matches!(frame.mode, FrameMode::Default | FrameMode::Sender), "ATOMIC_BATCH_FLAG is only valid on DEFAULT or SENDER frames.", "frames invalid_batch_flag"),
+                (atomic_batch && self.frames.get(i + 1).is_some_and(|n| n.mode == FrameMode::Verify), "Atomic frame batches must never contain VERIFY frames.", "frames batch_contains_verify"),
+                (proof_commit && frame.mode != FrameMode::Proof, "PROOF_COMMIT_FLAG is only valid on PROOF frames.", "frames invalid_proof_commit_flag"),
+            ])?;
             if frame.mode == FrameMode::Proof {
-                reject_if(
-                    frame.flags & 0x03 != 0,
-                    "Approval scope flags are invalid on PROOF frames.",
-                    "frames proof_approval_scope",
-                )?;
-                reject_if(
-                    i > 0 && self.frames[i - 1].mode != FrameMode::Proof,
-                    "All EIP-8141 PROOF frames must be leading frames.",
-                    "frames proof_not_leading",
-                )?;
-                reject_if(
-                    frame.limits.state != 0,
-                    "EIP-8141 PROOF frames must have zero state gas limit.",
-                    "frames proof_state_limit",
-                )?;
-                reject_if(
-                    frame.data.len() < 64,
-                    "EIP-8141 PROOF frame data must carry 32-byte key || 32-byte msg || proof.",
-                    "frames proof_data_short",
-                )?;
-                reject_if(
-                    frame.data[0..32].iter().all(|&b| b == 0),
-                    "EIP-8141 PROOF frame key must be non-zero.",
-                    "frames proof_zero_key",
-                )?;
-                reject_if(
-                    proof_commit && frame.data[32..64].iter().all(|&b| b == 0),
-                    "PROOF_COMMIT_FLAG requires an explicit non-zero 32-byte msg.",
-                    "frames proof_commit_zero_msg",
-                )?;
+                Failure::reject_any(&[
+                    (frame.flags & 0x03 != 0, "Approval scope flags are invalid on PROOF frames.", "frames proof_approval_scope"),
+                    (i > 0 && self.frames[i - 1].mode != FrameMode::Proof, "All EIP-8141 PROOF frames must be leading frames.", "frames proof_not_leading"),
+                    (frame.limits.state != 0, "EIP-8141 PROOF frames must have zero state gas limit.", "frames proof_state_limit"),
+                    (frame.data.len() < 64, "EIP-8141 PROOF frame data must carry 32-byte key || 32-byte msg || proof.", "frames proof_data_short"),
+                ])?;
+                Failure::reject_any(&[
+                    (frame.data[0..32].iter().all(|&b| b == 0), "EIP-8141 PROOF frame key must be non-zero.", "frames proof_zero_key"),
+                    (proof_commit && frame.data[32..64].iter().all(|&b| b == 0), "PROOF_COMMIT_FLAG requires an explicit non-zero 32-byte msg.", "frames proof_commit_zero_msg"),
+                ])?;
             }
         }
         Ok(())
@@ -1004,21 +932,19 @@ impl PqTxJournal {
                     PqJournalEntryStatus::Reserved | PqJournalEntryStatus::Submitted
                 )
         });
-        if collision {
-            return Err(Failure::rejected(
+        let key = self.entry_key(op_id);
+        Failure::reject_any(&[
+            (
+                collision,
                 "An active PQ transaction already reserves this (account, nonce); reconcile before submitting another.",
                 "pq journal nonce_reserved",
-            ));
-        }
-        let key = self.entry_key(op_id);
-        if let Some(existing) = self.state.entries.get(&key)
-            && existing.status != PqJournalEntryStatus::Aborted
-        {
-            return Err(Failure::rejected(
+            ),
+            (
+                self.state.entries.get(&key).is_some_and(|e| e.status != PqJournalEntryStatus::Aborted),
                 "A PQ journal entry with this operation ID already exists.",
                 "pq journal duplicate_op_id",
-            ));
-        }
+            ),
+        ])?;
         self.state.entries.insert(
             key,
             PqJournalEntry {
@@ -1045,21 +971,18 @@ impl PqTxJournal {
         tx_hash: &str,
     ) -> Result<(), Failure> {
         let entry = self.get_mut_or_err(op_id, "No reserved PQ journal entry for this operation ID.")?;
-        if !matches!(
-            entry.status,
-            PqJournalEntryStatus::Reserved | PqJournalEntryStatus::Submitted
-        ) {
-            return Err(Failure::rejected(
+        Failure::reject_any(&[
+            (
+                !matches!(entry.status, PqJournalEntryStatus::Reserved | PqJournalEntryStatus::Submitted),
                 "Cannot record a submission attempt on a finalized or aborted PQ journal entry.",
                 "pq journal invalid_transition",
-            ));
-        }
-        if entry.approved_intent_sha256 != rebuilt_intent_sha256 {
-            return Err(Failure::rejected(
+            ),
+            (
+                entry.approved_intent_sha256 != rebuilt_intent_sha256,
                 "Rebuilt PQ Frames intent differs from owner-approved intent SHA-256; renewed review required.",
                 "pq journal intent_changed_review_required",
-            ));
-        }
+            ),
+        ])?;
         entry.attempts = entry.attempts.saturating_add(1);
         entry.tx_hash = Some(tx_hash.to_owned());
         entry.status = PqJournalEntryStatus::Submitted;
@@ -1089,12 +1012,11 @@ impl PqTxJournal {
         outcome: &FramesExecutionOutcome,
     ) -> Result<PqJournalEntryStatus, Failure> {
         let entry = self.get_mut_or_err(op_id, "No PQ journal entry found to reconcile.")?;
-        if entry.status != PqJournalEntryStatus::Submitted {
-            return Err(Failure::rejected(
-                "Only a Submitted PQ journal entry can be reconciled to a confirmed outcome.",
-                "pq journal invalid_transition",
-            ));
-        }
+        Failure::reject_if(
+            entry.status != PqJournalEntryStatus::Submitted,
+            "Only a Submitted PQ journal entry can be reconciled to a confirmed outcome.",
+            "pq journal invalid_transition",
+        )?;
         entry.status = match outcome {
             FramesExecutionOutcome::AllSucceeded { .. } => PqJournalEntryStatus::ConfirmedAllSucceeded,
             FramesExecutionOutcome::PartialRevert { .. } => PqJournalEntryStatus::ConfirmedPartialRevert,

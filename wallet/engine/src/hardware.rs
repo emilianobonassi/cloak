@@ -51,7 +51,6 @@ pub const MIN_TREZOR_SAFE_5_FW: SemVer = SemVer::new(2, 7, 0);
 
 /// Ledger APDU constants (Ethereum app).
 pub const LEDGER_CLA_ETH: u8 = 0xE0;
-pub const LEDGER_INS_GET_PUBLIC_KEY: u8 = 0x02;
 pub const LEDGER_INS_GET_APP_CONFIG: u8 = 0x06;
 pub const LEDGER_INS_SIGN_PERSONAL_MESSAGE: u8 = 0x08;
 pub const LEDGER_HID_CHANNEL: u16 = 0x0101;
@@ -60,9 +59,6 @@ pub const HID_PACKET_SIZE: usize = 64;
 
 /// Trezor USB wire framing constants.
 pub const TREZOR_MSG_INITIALIZE: u16 = 0;
-pub const TREZOR_MSG_FEATURES: u16 = 17;
-pub const TREZOR_MSG_ETH_GET_ADDRESS: u16 = 56;
-pub const TREZOR_MSG_ETH_SIGN_MESSAGE: u16 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
@@ -73,11 +69,7 @@ pub struct SemVer {
 
 impl SemVer {
     pub const fn new(major: u16, minor: u16, patch: u16) -> Self {
-        Self {
-            major,
-            minor,
-            patch,
-        }
+        Self { major, minor, patch }
     }
 
     /// Strict `major.minor.patch` parser (rejects pre-release suffixes, leading `v`
@@ -88,17 +80,10 @@ impl SemVer {
         let major = parse_numeric_part(parts.next()?)?;
         let minor = parse_numeric_part(parts.next()?)?;
         let patch = parse_numeric_part(parts.next()?)?;
-        if parts.next().is_some() {
+        if parts.next().is_some() || (major == 0 && minor == 0 && patch == 0) {
             return None;
         }
-        if major == 0 && minor == 0 && patch == 0 {
-            return None;
-        }
-        Some(Self {
-            major,
-            minor,
-            patch,
-        })
+        Some(Self { major, minor, patch })
     }
 }
 
@@ -329,33 +314,28 @@ pub fn inspect_device_status(
     firmware_version: String,
     app_version: Option<String>,
 ) -> HardwareDeviceInfo {
-    match validate_device_policy(
-        &vendor,
-        &model,
-        &transport,
-        &firmware_version,
-        app_version.as_deref(),
-    ) {
-        Ok((v, m, fw, app)) => HardwareDeviceInfo {
-            device_id,
-            vendor: v,
-            model: m,
-            transport: "usb_hid".to_owned(),
-            firmware_version: fw.to_string(),
-            app_version: app.map(|a| a.to_string()),
-            version_allowed: true,
-            block_reason: None,
-        },
-        Err(err) => HardwareDeviceInfo {
-            device_id,
-            vendor,
-            model,
-            transport,
-            firmware_version,
-            app_version,
-            version_allowed: false,
-            block_reason: Some(err.message),
-        },
+    let (vendor, model, transport, firmware_version, app_version, version_allowed, block_reason) =
+        match validate_device_policy(&vendor, &model, &transport, &firmware_version, app_version.as_deref()) {
+            Ok((v, m, fw, app)) => (
+                v,
+                m,
+                "usb_hid".to_owned(),
+                fw.to_string(),
+                app.map(|a| a.to_string()),
+                true,
+                None,
+            ),
+            Err(err) => (vendor, model, transport, firmware_version, app_version, false, Some(err.message)),
+        };
+    HardwareDeviceInfo {
+        device_id,
+        vendor,
+        model,
+        transport,
+        firmware_version,
+        app_version,
+        version_allowed,
+        block_reason,
     }
 }
 
@@ -549,27 +529,17 @@ pub fn ledger_build_sign_personal_message_apdus(account_index: u32, message: &st
     payload.extend_from_slice(&(msg_bytes.len() as u32).to_be_bytes());
     payload.extend_from_slice(msg_bytes);
 
-    let mut apdus = Vec::new();
-    let mut offset = 0usize;
-    let mut chunk_idx = 0usize;
-    while offset < payload.len() {
-        let end = (offset + 255).min(payload.len());
-        let chunk = &payload[offset..end];
-        let p1 = if chunk_idx == 0 { 0x00 } else { 0x80 };
-        let mut apdu = Vec::with_capacity(5 + chunk.len());
-        apdu.extend_from_slice(&[
-            LEDGER_CLA_ETH,
-            LEDGER_INS_SIGN_PERSONAL_MESSAGE,
-            p1,
-            0x00,
-            chunk.len() as u8,
-        ]);
-        apdu.extend_from_slice(chunk);
-        apdus.push(apdu);
-        offset = end;
-        chunk_idx += 1;
-    }
-    apdus
+    payload
+        .chunks(255)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let p1 = if chunk_idx == 0 { 0x00 } else { 0x80 };
+            let mut apdu = Vec::with_capacity(5 + chunk.len());
+            apdu.extend_from_slice(&[LEDGER_CLA_ETH, LEDGER_INS_SIGN_PERSONAL_MESSAGE, p1, 0x00, chunk.len() as u8]);
+            apdu.extend_from_slice(chunk);
+            apdu
+        })
+        .collect()
 }
 
 /// Frames a raw Ledger APDU into canonical 64-byte USB HID packets (`0x0101`, tag `0x05`).
@@ -638,17 +608,14 @@ pub fn trezor_frame_wire_message(msg_type: u16, payload: &[u8]) -> Vec<[u8; HID_
     wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     wire.extend_from_slice(payload);
 
-    let mut packets = Vec::new();
-    let mut offset = 0usize;
-    while offset < wire.len() {
-        let mut pkt = [0u8; HID_PACKET_SIZE];
-        pkt[0] = b'?';
-        let take = (HID_PACKET_SIZE - 1).min(wire.len() - offset);
-        pkt[1..1 + take].copy_from_slice(&wire[offset..offset + take]);
-        packets.push(pkt);
-        offset += take;
-    }
-    packets
+    wire.chunks(HID_PACKET_SIZE - 1)
+        .map(|chunk| {
+            let mut pkt = [0u8; HID_PACKET_SIZE];
+            pkt[0] = b'?';
+            pkt[1..1 + chunk.len()].copy_from_slice(chunk);
+            pkt
+        })
+        .collect()
 }
 
 #[cfg(test)]

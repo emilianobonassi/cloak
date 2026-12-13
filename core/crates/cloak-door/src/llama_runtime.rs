@@ -34,30 +34,13 @@ pub enum LlamaRuntimeError {
 /// Locates the `llama-server` the installer carries (and in debug builds, dev overrides or PATH).
 pub fn locate_llama_server() -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) { &["llama-server.exe"] } else { &["llama-server", "cloak-rewriter-llama"] };
-    #[cfg(target_os = "linux")]
-    let install_rels: &[&str] = &[
-        "llama-runtime", "", "binaries",
-        "../lib/Regents Cloak/llama-runtime", "../lib/Regents Cloak",
-        "../lib/regents-cloak/llama-runtime", "../lib/regents-cloak",
-    ];
-    #[cfg(not(target_os = "linux"))]
-    let install_rels: &[&str] = &["llama-runtime", "", "binaries"];
-    let env_override = cloak_core::env_override_binary("CLOAK_LLAMA_SERVER_BIN");
-    let exe = std::env::current_exe().ok();
-    #[cfg(debug_assertions)]
-    let path_var = std::env::var_os("PATH");
-    #[cfg(not(debug_assertions))]
-    let path_var: Option<OsString> = None;
-    cloak_core::resolve_sidecar_path(
-        exe.as_deref(),
-        env_override.as_deref(),
-        None,
-        path_var.as_deref(),
+    cloak_core::sidecar_integrity::locate_installed_sidecar(
+        "CLOAK_LLAMA_SERVER_BIN",
         names,
-        install_rels,
+        &["llama-runtime", "", "binaries"],
+        &["llama-runtime", ""],
         &[],
         true,
-        !cfg!(debug_assertions),
     )
 }
 
@@ -321,13 +304,16 @@ impl ManagedLlamaRuntime {
             }),
         }
     }
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, ActiveLlamaInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub async fn start(&self, cfg: ManagedLlamaConfig) -> Result<ManagedLlamaStatus, LlamaRuntimeError> {
         if !cfg.weights_path.is_file() { return Err(LlamaRuntimeError::MissingWeights(cfg.weights_path)); }
         if let Some(m) = &cfg.mmproj_path && !m.is_file() { return Err(LlamaRuntimeError::MissingMmproj(m.clone())); }
         let binary = cfg.binary_override.clone().filter(|p| p.is_file())
             .or_else(locate_llama_server).ok_or(LlamaRuntimeError::BinaryNotFound)?;
         let generation = {
-            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.lock_inner();
             s.generation = s.generation.wrapping_add(1);
             s.clear();
             s.generation
@@ -361,7 +347,7 @@ impl ManagedLlamaRuntime {
             .no_proxy().connect_timeout(Duration::from_millis(500)).timeout(Duration::from_secs(2))
             .build().map_err(|e| LlamaRuntimeError::SpawnFailed(e.to_string()))?;
         {
-            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.lock_inner();
             if s.generation != generation { return Err(LlamaRuntimeError::Cancelled); }
             let mut cmd = engine_command(binary, plugin, false);
             cmd.args(build_llama_server_args(cfg, port, backend));
@@ -402,50 +388,45 @@ impl ManagedLlamaRuntime {
         let deadline = Instant::now() + cfg.startup_timeout;
         loop {
             let healthy = client.get(&health_url).send().await.is_ok_and(|r| r.status().is_success());
-            {
-                let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = {
+                let mut s = self.lock_inner();
                 if s.generation != generation {
-                    launch_guard.armed = false;
-                    return Err(LlamaRuntimeError::Cancelled);
-                }
-                match s.child.as_mut() {
-                    Some(c) => {
-                        if let Ok(Some(exit)) = c.try_wait() {
-                            s.clear();
-                            launch_guard.armed = false;
-                            return Err(LlamaRuntimeError::ExitedEarly(exit.to_string()));
-                        }
+                    Some(Err(LlamaRuntimeError::Cancelled))
+                } else if let Some(c) = s.child.as_mut() {
+                    if let Ok(Some(exit)) = c.try_wait() {
+                        s.clear();
+                        Some(Err(LlamaRuntimeError::ExitedEarly(exit.to_string())))
+                    } else if healthy {
+                        s.ready = true;
+                        Some(Ok(s.status()))
+                    } else if Instant::now() >= deadline {
+                        s.clear();
+                        Some(Err(LlamaRuntimeError::HealthTimeout(cfg.startup_timeout.as_secs())))
+                    } else {
+                        None
                     }
-                    None => {
-                        launch_guard.armed = false;
-                        return Err(LlamaRuntimeError::ExitedEarly("process stopped".into()));
-                    }
+                } else {
+                    Some(Err(LlamaRuntimeError::ExitedEarly("process stopped".into())))
                 }
-                if healthy {
-                    s.ready = true;
-                    launch_guard.armed = false;
-                    return Ok(s.status());
-                }
-                if Instant::now() >= deadline {
-                    s.clear();
-                    launch_guard.armed = false;
-                    return Err(LlamaRuntimeError::HealthTimeout(cfg.startup_timeout.as_secs()));
-                }
+            };
+            if let Some(res) = outcome {
+                launch_guard.armed = false;
+                return res;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
     pub fn stop(&self) -> ManagedLlamaStatus {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.lock_inner();
         s.generation = s.generation.wrapping_add(1);
         s.clear();
         s.status()
     }
-    pub fn command(&self) -> Option<Vec<String>> { self.inner.lock().unwrap_or_else(|e| e.into_inner()).command.clone() }
-    pub fn pid(&self) -> Option<u32> { self.inner.lock().unwrap_or_else(|e| e.into_inner()).child.as_ref().map(Child::id) }
+    pub fn command(&self) -> Option<Vec<String>> { self.lock_inner().command.clone() }
+    pub fn pid(&self) -> Option<u32> { self.lock_inner().child.as_ref().map(Child::id) }
     pub fn base_url(&self) -> Option<String> { let st = self.status(); st.running.then_some(st.base_url).flatten() }
     pub fn status(&self) -> ManagedLlamaStatus {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock_inner();
         if g.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) { g.clear(); }
         g.status()
     }

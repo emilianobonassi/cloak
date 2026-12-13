@@ -21,24 +21,14 @@ pub struct CryptoPostureDto {
 }
 
 impl CryptoPostureDto {
-    fn new(a: &str, b: &str, c: &str, d: &str, e: &str) -> Self {
-        Self {
-            account_authorization: a.into(),
-            application_proof_and_wrapper: b.into(),
-            privacy_rail_spend_auth: c.into(),
-            note_encryption: d.into(),
-            recovery_and_upgrade_authority: e.into(),
-        }
-    }
-
     pub fn railgun_classical_baseline() -> Self {
-        Self::new(
-            "ecdsa-secp256k1 (or zero-ETH gasless broadcaster; experimental Daisugi LeanSPHINCS software devnet-only)",
-            "railgun-groth16-bn254 + privacy-pools-v2-sdk@1.1.0-groth16-bn254 (classical; leanPCS WHIR synthetic non-ZK lab only)",
-            "railgun-babyjubjub-eddsa / privacy-pools-v2-poseidon-asp (classical)",
-            "railgun-x25519-chacha20 / privacy-pools-v2-x25519 (classical)",
-            "bip39-babyjubjub + eip712-secret-derivation + usb-hardware-derived-eip191 (no hardware PQ)",
-        )
+        Self {
+            account_authorization: "ecdsa-secp256k1 (or zero-ETH gasless broadcaster; experimental Daisugi LeanSPHINCS software devnet-only)".into(),
+            application_proof_and_wrapper: "railgun-groth16-bn254 + privacy-pools-v2-sdk@1.1.0-groth16-bn254 (classical; leanPCS WHIR synthetic non-ZK lab only)".into(),
+            privacy_rail_spend_auth: "railgun-babyjubjub-eddsa / privacy-pools-v2-poseidon-asp (classical)".into(),
+            note_encryption: "railgun-x25519-chacha20 / privacy-pools-v2-x25519 (classical)".into(),
+            recovery_and_upgrade_authority: "bip39-babyjubjub + eip712-secret-derivation + usb-hardware-derived-eip191 (no hardware PQ)".into(),
+        }
     }
 }
 

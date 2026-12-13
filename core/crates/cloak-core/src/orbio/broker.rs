@@ -135,6 +135,10 @@ fn has_path_traversal(raw: &str) -> bool {
         || lower.contains('\\')
 }
 
+fn path_matches(path: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| path == *p || path.starts_with(p))
+}
+
 /// Classifies an outbound URL against Cloak's compiled Orbio allowlists.
 pub fn classify_url(
     raw_url: &str,
@@ -152,15 +156,10 @@ pub fn classify_url(
     let path = url.path();
     let origin = url.origin().ascii_serialization();
 
-    if let Some(test_api) = test_api_origin
-        && origin == test_api
-        && ORBIO_API_PATHS.iter().any(|p| path == *p || path.starts_with(p))
-    {
+    if let Some(test_api) = test_api_origin && origin == test_api && path_matches(path, ORBIO_API_PATHS) {
         return Ok((url, OrbioBrokerClass::OrbioApi));
     }
-    if let Some(test_col) = test_collateral_origin
-        && origin == test_col
-    {
+    if let Some(test_col) = test_collateral_origin && origin == test_col {
         return Ok((url, OrbioBrokerClass::AttestationCollateral));
     }
 
@@ -174,14 +173,14 @@ pub fn classify_url(
         return Err(OrbioError::BrokerBlocked("non-standard HTTPS port rejected".into()));
     }
 
-    if host == "api.orbio.so" && ORBIO_API_PATHS.iter().any(|p| path == *p || path.starts_with(p)) {
+    if host == "api.orbio.so" && path_matches(path, ORBIO_API_PATHS) {
         return Ok((url, OrbioBrokerClass::OrbioApi));
     }
-    if host == "www.orbio.so" && ORBIO_OAUTH_PATHS.iter().any(|p| path == *p || path.starts_with(p)) {
+    if host == "www.orbio.so" && path_matches(path, ORBIO_OAUTH_PATHS) {
         return Ok((url, OrbioBrokerClass::OrbioOAuth));
     }
     for (allowed_host, prefixes) in COLLATERAL_ALLOWLIST {
-        if host == *allowed_host && prefixes.iter().any(|p| path == *p || path.starts_with(p)) {
+        if host == *allowed_host && path_matches(path, prefixes) {
             return Ok((url, OrbioBrokerClass::AttestationCollateral));
         }
     }
@@ -312,16 +311,14 @@ impl OrbioNetworkBroker {
             }
         }
 
-        let auth_injected = if class == OrbioBrokerClass::OrbioApi {
-            if let Some(tok) = access_token.filter(|t| !t.trim().is_empty()) {
-                builder = builder.header("authorization", format!("Bearer {tok}"));
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let mut auth_injected = false;
+        if class == OrbioBrokerClass::OrbioApi
+            && let Some(tok) = access_token.filter(|t| !t.trim().is_empty())
+        {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+            auth_injected = true;
+        }
+        let trace = |outcome: String| self.record_trace(Some(class), &host, &path, auth_injected, via_tor, outcome);
 
         if let Some(ref b64) = req.body_base64 {
             let bytes = BASE64
@@ -331,32 +328,20 @@ impl OrbioNetworkBroker {
         }
 
         let mut resp = builder.send().await.map_err(|e| {
-            self.record_trace(Some(class), &host, &path, auth_injected, via_tor, "failed:network");
-            OrbioError::UpstreamError {
-                status: 502,
-                code: "network_error".into(),
-                message: e.to_string(),
-                retryable: false,
-            }
+            trace("failed:network".into());
+            OrbioError::UpstreamError { status: 502, code: "network_error".into(), message: e.to_string(), retryable: false }
         })?;
 
         let status = resp.status().as_u16();
         if (300..400).contains(&status) {
-            self.record_trace(
-                Some(class),
-                &host,
-                &path,
-                auth_injected,
-                via_tor,
-                format!("blocked:redirect_{status}"),
-            );
+            trace(format!("blocked:redirect_{status}"));
             return Err(OrbioError::BrokerBlocked(format!(
                 "HTTP redirect {status} blocked to prevent host allowlist escape"
             )));
         }
 
         if resp.content_length().is_some_and(|n| n > MAX_BROKER_RESPONSE_BYTES as u64) {
-            self.record_trace(Some(class), &host, &path, auth_injected, via_tor, "blocked:too_large");
+            trace("blocked:too_large".into());
             return Err(OrbioError::BrokerBlocked("response exceeded 4 MiB safety limit".into()));
         }
 
@@ -369,19 +354,16 @@ impl OrbioNetworkBroker {
 
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| OrbioError::UpstreamError {
-            status: 502,
-            code: "stream_read_error".into(),
-            message: e.to_string(),
-            retryable: false,
+            status: 502, code: "stream_read_error".into(), message: e.to_string(), retryable: false,
         })? {
             if body.len().saturating_add(chunk.len()) > MAX_BROKER_RESPONSE_BYTES {
-                self.record_trace(Some(class), &host, &path, auth_injected, via_tor, "blocked:too_large");
+                trace("blocked:too_large".into());
                 return Err(OrbioError::BrokerBlocked("response body exceeded 4 MiB limit".into()));
             }
             body.extend_from_slice(&chunk);
         }
 
-        self.record_trace(Some(class), &host, &path, auth_injected, via_tor, format!("ok:http_{status}"));
+        trace(format!("ok:http_{status}"));
         Ok(WorkerHttpResponse {
             status,
             headers,
