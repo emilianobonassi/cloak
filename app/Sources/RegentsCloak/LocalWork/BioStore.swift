@@ -63,24 +63,50 @@ final class BioStore {
     var researchQuestion = "" { didSet { if oldValue != researchQuestion { researchPreview = nil } } }
     var researchQueryKind = "papers" { didSet { if oldValue != researchQueryKind { researchPreview = nil } } }
     var researchPreview: BioResearchPreviewResponseDTO?
+    var stagedPayload: StagedSciencePayloadDTO?
+    var customPrivateTerms = ""
+    var inlineDraftName = "assay-note.md"
+    var inlineDraftText = ""
+    var stageVisibility = "localConfidential"
+    var envChecks: [(name: String, ready: Bool, detail: String)] = []
     var errorText: String?
     var noticeText: String?
 
     init(settings: AppSettings, supervisor: Supervisor) {
         self.settings = settings
         self.supervisor = supervisor
+        refreshLocalEnvChecks()
     }
 
     var dataDir: String { Launch.layout.support.path }
 
-    var localScienceEnvSummary: String {
+    func refreshLocalEnvChecks() {
         let fm = FileManager.default
         let has = { (paths: [String]) in paths.contains { fm.isExecutableFile(atPath: $0) } }
-        let pack = Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path
-        let uv = has(["/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"])
-        let marimo = has([pack, "/opt/homebrew/bin/marimo", "/usr/local/bin/marimo"])
-        let py = has(["/opt/homebrew/bin/python3", "/usr/bin/python3"])
-        return "Local env · uv: \(uv ? "ready" : "not found") · marimo: \(marimo ? "ready" : "install pack/CLI") · python3: \(py ? "ready" : "missing")"
+        let packDir = Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook")
+        let pyOK = has([packDir.appendingPathComponent("bin/python3").path, "/opt/homebrew/bin/python3", "/usr/bin/python3"])
+        let uvOK = has([packDir.appendingPathComponent("bin/uv").path, "/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"])
+        let marimoOK = has([packDir.appendingPathComponent("bin/marimo").path, "/opt/homebrew/bin/marimo", "/usr/local/bin/marimo"])
+        let packOK = fm.isExecutableFile(atPath: packDir.appendingPathComponent("bin/marimo").path)
+        let siteCandidates = [
+            packDir.appendingPathComponent("lib/python3.12/site-packages"),
+            URL(fileURLWithPath: "/opt/homebrew/lib/python3.12/site-packages"),
+            URL(fileURLWithPath: "/opt/homebrew/lib/python3.13/site-packages"),
+        ]
+        let hasPkg = { (pkg: String) in
+            siteCandidates.contains { fm.fileExists(atPath: $0.appendingPathComponent(pkg).path) }
+        }
+        envChecks = [
+            ("Python 3", pyOK, pyOK ? "Executable found" : "Install via Runtime Pack"),
+            ("uv", uvOK, uvOK ? "PEP 723 ready" : "Optional fast resolver"),
+            ("marimo", marimoOK, packOK ? "Bundled pack ready" : (marimoOK ? "System CLI ready" : "Install pack or CLI")),
+            ("MLX", hasPkg("mlx"), hasPkg("mlx") ? "Apple Silicon array ops" : "Auto-resolved via uv"),
+            ("BioEmu2", hasPkg("bioemu"), hasPkg("bioemu") ? "Local sampler ready" : "Install via setup snippet"),
+        ]
+    }
+
+    var localScienceEnvSummary: String {
+        envChecks.map { "\($0.name): \($0.ready ? "ready" : "setup")" }.joined(separator: " · ")
     }
 
     private func gateParams() -> [String: Any] {
@@ -145,23 +171,90 @@ final class BioStore {
         }
     }
 
+    private func parsedPrivateTerms() -> [String] {
+        customPrivateTerms
+            .split(whereSeparator: { $0 == "," || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     func pickAndStageLabFile() async {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.prompt = "Stage & Scan"
+        panel.prompt = "Stage & X-Ray Scan"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let args: [String: Any] = [
+        await stageLabFile(at: url)
+    }
+
+    func stageLabFile(at url: URL) async {
+        let ext = url.pathExtension.lowercased()
+        let mime = switch ext {
+        case "md": "text/markdown"
+        case "csv": "text/csv"
+        case "pdf": "application/pdf"
+        case "png": "image/png"
+        case "jpg", "jpeg": "image/jpeg"
+        case "pdb", "fasta", "fa", "a3m", "py", "txt": "text/plain"
+        default: "application/octet-stream"
+        }
+        var args: [String: Any] = [
             "dataDir": dataDir, "labId": selectedLabID,
-            "fileName": url.lastPathComponent, "mimeType": "application/octet-stream", "sourcePath": url.path,
+            "fileName": url.lastPathComponent, "mimeType": mime, "sourcePath": url.path,
         ]
+        let terms = parsedPrivateTerms()
+        if !terms.isEmpty { args["privateTerms"] = terms }
         if let staged: StagedSciencePayloadDTO = await tracked({
             try await ScienceFFI.call("molecule.stage_upload", args)
         }) {
+            stagedPayload = staged
             let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
             noticeText = staged.readyForReview
-                ? "Staged \(staged.fileName) (\(size) · sha256 \(staged.frozenSha256.prefix(16))…) — ready for human review."
-                : "Blocked \(staged.fileName): PrivacyShield detected secrets."
+                ? "X-Ray passed: \(staged.fileName) (\(size) · sha256 \(staged.frozenSha256.prefix(12))…) frozen for review."
+                : "X-Ray blocked \(staged.fileName): secrets or private terms detected."
+        }
+    }
+
+    func stageInlineDraft() async {
+        let text = inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let name = ScienceUI.nonEmpty(inlineDraftName, "assay-note.md")
+        var args: [String: Any] = [
+            "dataDir": dataDir, "labId": selectedLabID,
+            "fileName": name, "mimeType": "text/markdown", "inlineContent": text,
+        ]
+        let terms = parsedPrivateTerms()
+        if !terms.isEmpty { args["privateTerms"] = terms }
+        if let staged: StagedSciencePayloadDTO = await tracked({
+            try await ScienceFFI.call("molecule.stage_upload", args)
+        }) {
+            stagedPayload = staged
+            noticeText = staged.readyForReview
+                ? "X-Ray passed for draft \(staged.fileName) — ready to queue for lab approval."
+                : "X-Ray blocked draft \(staged.fileName): inspect highlighted findings below."
+        }
+    }
+
+    func proposeStagedUpload() async {
+        guard let staged = stagedPayload else { return }
+        let args: [String: Any] = [
+            "dataDir": dataDir, "labId": selectedLabID,
+            "stageId": staged.stageId, "visibility": stageVisibility,
+        ]
+        if let op: ScienceOperationDTO = await tracked({
+            try await ScienceFFI.call("molecule.propose_upload", args)
+        }) {
+            noticeText = "Queued '\(op.summary)' (phase: \(op.phase)) — requires explicit human approval."
+            await syncAndLoad()
+        }
+    }
+
+    func cancelOperation(opID: String) async {
+        if let op: ScienceOperationDTO = await tracked({
+            try await ScienceFFI.call("science.cancel_op", ["dataDir": dataDir, "opId": opID])
+        }) {
+            noticeText = "Cancelled operation '\(op.summary)' cleanly."
+            await syncAndLoad()
         }
     }
 

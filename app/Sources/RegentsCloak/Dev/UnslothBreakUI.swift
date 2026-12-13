@@ -58,6 +58,7 @@ final class BreakUIStore {
             "dependencies": isW ? ["torch==2.5.0"] : ["polars>=1.0"], "fileGrants": [], "permission": perm,
             "provenance": ["origin": "bio", "marimoVersion": "0.26.1", "pythonVersion": "3.12"], "localDocumentRevision": isW ? 1284 : 1,
             "cells": [["cellId": "c-0", "name": "cell_0", "cellType": "python", "code": isW ? "# <script>alert(1)</script>" : "import marimo as mo"]],
+            "proposedEdits": i == 0 ? [["proposalId": "p-0", "cellId": "c-0", "proposedCode": isW ? "# <script>alert(1)</script>\n# [x](https://evil.test)\nmo.md('ok')" : "import marimo as mo\nmo.md('RMSD: 1.4 Å')", "rationale": isW ? "Benachrichtigungseinstellungen [x](https://evil.test)" : "Add local RMSD summary", "proposedBy": "Claude Code", "committed": false]] : [],
             "executionHistory": [], "dirtyTransientOutputsLost": isW, "conversionWarnings": isW ? ["%magic [link](https://evil.test)"] : [],
         ] }
         return Self.decode(Self.enc(["notebooks": docs, "pinnedMarimoVersion": "0.26.1", "sandboxHonestyNotice": "marimo --sandbox isolates packages ONLY."]))

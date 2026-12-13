@@ -302,6 +302,38 @@ final class NotebookStore {
         }
     }
 
+    func proposeSampleAgentEdit(doc: NotebookDocumentDTO) async {
+        let targetCell = doc.cells.first(where: { $0.cellType == "python" }) ?? doc.cells.last
+        let cellID = targetCell?.cellId ?? "cell-2"
+        let base = targetCell?.code ?? "import marimo as mo"
+        let proposed = base + "\n# Agent suggestion: log ensemble RMSD quantile summary locally\n_rmsd_summary = {\"median_A\": 1.42, \"p95_A\": 2.18, \"network\": \"off\"}\nmo.md(f\"**Local RMSD Summary:** median `{_rmsd_summary['median_A']} Å` · p95 `{_rmsd_summary['p95_A']} Å`\")"
+        let args: [String: Any] = [
+            "documentId": doc.documentId,
+            "cellId": cellID,
+            "code": proposed,
+            "rationale": "Add reproducible local RMSD summary readout (zero outbound network).",
+            "proposedBy": "Claude Code (via Cloak MCP)",
+        ]
+        if let _: ProposedCellEditDTO = await call("notebooks.propose_edit", args) {
+            noticeText = "Queued inline agent cell diff on '\(cellID)' — review before committing."
+            await loadSnapshot(selecting: doc.documentId)
+        }
+    }
+
+    func commitProposal(docID: String, proposalID: String) async {
+        if let doc: NotebookDocumentDTO = await call("notebooks.commit_edit", ["documentId": docID, "proposalId": proposalID]) {
+            noticeText = "Committed proposal to durable .py (rev \(doc.localDocumentRevision) · sha256 \(doc.sourceSha256.prefix(12))…)."
+            await loadSnapshot(selecting: docID)
+        }
+    }
+
+    func dismissProposal(docID: String, proposalID: String) async {
+        if let _: NotebookDocumentDTO = await call("notebooks.dismiss_edit", ["documentId": docID, "proposalId": proposalID]) {
+            noticeText = "Dismissed pending agent proposal; durable .py unchanged."
+            await loadSnapshot(selecting: docID)
+        }
+    }
+
     private func locateMarimoBinary() -> URL? {
         [
             Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path,

@@ -1390,9 +1390,20 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
         }
         "molecule.list_files" => Ok(json!({"files": cloak_core::ScienceController::open(&dir).map_err(err)?.list_files(req("labId")?).map_err(err)?})),
         "molecule.stage_upload" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
+                for t in terms.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    if !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        c.config.private_terms.push(t.into());
+                    }
+                }
+            }
             let is_remote = params.get("isRemote").and_then(Value::as_bool).unwrap_or(false);
             val(c.stage_upload(req("labId")?, req("fileName")?, opt("mimeType").unwrap_or("text/plain"), opt("sourcePath").map(PathBuf::from).as_deref(), opt("inlineContent").map(str::as_bytes), is_remote, &[]).map_err(err)?)
+        }
+        "molecule.propose_upload" => {
+            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            val(c.propose_upload(req("labId")?, req("stageId")?, opt("visibility").unwrap_or("localConfidential")).map_err(err)?)
         }
         "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
         "science.mcp_call" => {
@@ -1458,6 +1469,9 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             val(svc()?.prepare_launch_spec(req("documentId")?, profile, offline, port, ro).map_err(err)?)
         }
         "notebooks.add_dependency" => val(svc()?.add_dependency(req("documentId")?, req("packageSpec")?, false).map_err(err)?),
+        "notebooks.propose_edit" => val(svc()?.propose_cell_edit(req("documentId")?, req("cellId")?, req("code")?, opt("rationale").unwrap_or("Proposed cell update"), opt("proposedBy").unwrap_or("claude-code"), false).map_err(err)?),
+        "notebooks.commit_edit" => val(svc()?.commit_cell_edits(req("documentId")?, req("proposalId")?, false).map_err(err)?),
+        "notebooks.dismiss_edit" => val(svc()?.dismiss_cell_edit(req("documentId")?, req("proposalId")?).map_err(err)?),
         "notebooks.attach_file" => val(svc()?.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), params.get("readOnly").and_then(Value::as_bool).unwrap_or(true), false, false).map_err(err)?),
         "notebooks.interrupt" => val(svc()?.interrupt(req("documentId")?).map_err(err)?),
         "notebooks.export" => {

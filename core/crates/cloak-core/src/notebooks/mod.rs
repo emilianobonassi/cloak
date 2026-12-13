@@ -662,6 +662,18 @@ impl NotebookService {
         Ok(cloned)
     }
 
+    pub fn dismiss_cell_edit(&mut self, doc_id: &str, proposal_id: &str) -> Result<NotebookDocument, ScienceError> {
+        let doc = self.get_mut(doc_id)?;
+        let before = doc.proposed_edits.len();
+        doc.proposed_edits.retain(|p| p.proposal_id != proposal_id || p.committed);
+        if doc.proposed_edits.len() == before {
+            return Err(ScienceError::InvalidState(format!("pending proposal '{proposal_id}' not found")));
+        }
+        let cloned = doc.clone();
+        self.persist()?;
+        Ok(cloned)
+    }
+
     pub fn add_dependency(&mut self, doc_id: &str, package_spec: &str, enforce_agent_perm: bool) -> Result<NotebookDocument, ScienceError> {
         let pkg = validate_dependency_spec(package_spec)?;
         let doc = self.get_mut(doc_id)?;
