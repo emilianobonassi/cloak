@@ -65,7 +65,7 @@ extension Chat {
         }
         let promptText = conversation.turns[index].original
         let threadUserPrompts = conversation.turns[...index].map(\.original)
-        let isolated = conversation.taskmarketTitle != nil
+        let isolated = conversation.isContextIsolated
         let contextOptions = isolated ? LocalContextOptions() : settings.localContextOptions
         let projectNotesBlock = isolated ? nil : settings.activeProjectProfile?.localContextBlock
         let modelName = activeModelName(for: .llama, conversation: conversation)

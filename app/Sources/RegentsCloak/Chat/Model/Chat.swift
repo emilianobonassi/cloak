@@ -96,7 +96,7 @@ final class Chat {
             Speed.untilDrawn("chat switch")
             if let oldValue {
                 if let previous = conversations.first(where: { $0.id == oldValue }),
-                   !localAttachments.isEmpty || (!previous.isLocalTask && previous.turns.isEmpty && !Self.isBlank(draft)) {
+                   !localAttachments.isEmpty || (!previous.isIsolatedLocal && previous.turns.isEmpty && !Self.isBlank(draft)) {
                     suspendedDrafts[oldValue] = (kind(of: previous), agentOn, localAttachments)
                 }
                 keepDraft(in: oldValue, async: true)
@@ -106,7 +106,7 @@ final class Chat {
             voice.stopAll(); pendingProviderSwitch = nil; picks = DetailPicks()
             resetLocalAttachments()
             if let selected, let saved = suspendedDrafts.removeValue(forKey: selected.id) {
-                if selected.turns.isEmpty && !selected.isLocalTask {
+                if selected.turns.isEmpty && !selected.isIsolatedLocal {
                     kind = saved.mode
                     agentOn = saved.agent
                 }

@@ -82,7 +82,8 @@ struct PoidhBounty: Identifiable, Sendable {
         let key = try PoidhID(link: row.url)
         guard row.chainId == key.network.rawValue, row.id == key.number, row.onChainId == key.contractID,
               expected == nil || key == expected else { throw PoidhError.mismatch }
-        guard !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let cleanTitle = row.title.trimmingCharacters(in: .whitespacesAndNewlines).replacing(/\s+/, with: " ")
+        guard !cleanTitle.isEmpty,
               row.issuer.wholeMatch(of: /0x[0-9A-Fa-f]{40}/) != nil,
               row.amount.utf8.count <= 78, let eth = Ether.exact(wei: row.amount) else { throw PoidhError.invalid }
 
@@ -101,7 +102,11 @@ struct PoidhBounty: Identifiable, Sendable {
             else if !row.inProgress { stage = accepted ? .accepted : .completed }
             else { stage = voting ? .voting : .open }
             claimCount = claims.count
-            issuerNotes = comments.filter { $0.authorAddress.lowercased() == row.issuer.lowercased() }.map(\.body)
+            issuerNotes = comments.compactMap { comment in
+                guard comment.authorAddress.lowercased() == row.issuer.lowercased() else { return nil }
+                let trimmed = comment.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         } else {
             guard row.inProgress, !row.isVoting, !row.isCanceled, row.ban?.isEmpty != false,
                   row.acceptingClaims != false, row.votingInProgress != true else { throw PoidhError.invalid }
@@ -110,14 +115,27 @@ struct PoidhBounty: Identifiable, Sendable {
             issuerNotes = []
         }
 
-        voteDeadline = row.deadline.flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
+        voteDeadline = row.deadline.flatMap { $0 > 1_577_836_800 && $0 < 4_102_444_800 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
         id = key
-        title = row.title
+        title = cleanTitle
         requirements = row.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        reward = "\(eth) ETH"
+        reward = "\(Self.groupedETH(eth)) ETH"
         multiplayer = row.isMultiplayer
         contributors = row.hasParticipants
         hasClaims = row.hasClaims
+    }
+
+    static func groupedETH(_ exact: String) -> String {
+        let parts = exact.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let whole = Array(parts[0])
+        guard whole.count > 3 else { return exact }
+        var grouped = ""
+        grouped.reserveCapacity(whole.count + whole.count / 3)
+        for (i, ch) in whole.enumerated() {
+            if i > 0 && (whole.count - i) % 3 == 0 { grouped.append(",") }
+            grouped.append(ch)
+        }
+        return parts.count == 2 ? "\(grouped).\(parts[1])" : grouped
     }
 
     var kind: String { multiplayer ? "Open funding" : "Solo" }

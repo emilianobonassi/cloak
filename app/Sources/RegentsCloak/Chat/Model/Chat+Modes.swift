@@ -264,7 +264,7 @@ extension Chat {
     }
 
     func separatesModes(for conversation: Conversation) -> Bool {
-        !conversation.turns.isEmpty || conversation.isLocalTask
+        !conversation.turns.isEmpty || conversation.isIsolatedLocal
     }
 
     func selectMode(_ mode: Kind, inPopout: Bool = false) {
@@ -273,7 +273,7 @@ extension Chat {
         let app = AppDelegate.current, popped = app?.mainSelection.poppedOutConversationID
         let followPopout = inPopout || (popped != nil && app?.popoutChat.isVisible == true && app?.mainWindow.isVisibleAndKey != true && (selection == popped || app?.popoutChat.isVisibleAndKey == true))
         if followPopout, let popped, selection != popped { selection = popped }
-        if let selected, selected.taskmarketTitle != nil, separatesModes(for: selected) {
+        if let selected, selected.isContextIsolated, separatesModes(for: selected) {
             if mode != kind(of: selected) { newConversation() }
         } else if selected?.turns.isEmpty != true {
             let typed = draft; draft = ""

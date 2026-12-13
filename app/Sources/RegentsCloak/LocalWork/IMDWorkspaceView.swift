@@ -23,13 +23,9 @@ struct IMDWorkspaceView: View {
             header(at: now)
             Divider()
             Form {
-                if case .blocked(let reason) = connection {
+                if case .blocked(let offline, let disallowed, _) = connection, let reason = connection.blockMessage {
                     Section {
-                        HStack(spacing: 8) {
-                            Label(reason, systemImage: "network.slash")
-                            Spacer(minLength: 8)
-                            Button("Open Settings…") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small)
-                        }
+                        WorkBlockedBanner(offline: offline, disallowed: disallowed, message: reason)
                     }
                 } else if connection == .needsTor {
                     Section { InlineStartTorBanner(message: "Start Tor to read public IMD data.") }

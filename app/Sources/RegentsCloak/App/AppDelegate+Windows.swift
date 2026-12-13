@@ -66,13 +66,19 @@ extension AppDelegate {
     func openLocalChatWithDraft(_ draft: String, onFailure: (() -> Void)? = nil) {
         let chat = conversations
         if chat.isOpen {
+            pendingDraftTask = nil
             chat.pendingIsolatedDraft = nil
             chat.composeIsolated(draft)
             showMain(sphere: .chat)
         } else {
             chat.pendingIsolatedDraft = (draft, onFailure)
             showMain(sphere: .chat)
-            Task { @MainActor in await chat.open() }
+            if pendingDraftTask == nil {
+                pendingDraftTask = Task { @MainActor [weak self] in
+                    defer { self?.pendingDraftTask = nil }
+                    await chat.open()
+                }
+            }
         }
     }
     func openTaskmarketDraft(_ conversation: Conversation) {

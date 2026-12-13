@@ -29,7 +29,7 @@ enum PoidhRead: Hashable, Sendable {
         let isDetail: Bool = if case .detail = self { true } else { false }
         let data: Data
         do {
-            let (raw, _) = try await session.cloakBoundedData(for: request, maxBytes: 1_999_999) { http in
+            let (raw, _) = try await session.cloakBoundedData(for: request, maxBytes: 2_000_000) { http in
                 if isDetail && http.statusCode == 404 { throw PoidhError.missing }
                 guard http.statusCode == 200 else { throw PoidhError.unavailable }
                 guard http.mimeType == "application/json" else { throw PoidhError.invalid }
@@ -57,9 +57,9 @@ struct PoidhPage: Decodable, Sendable {
     let received: Date
     private var historical = 0, unsupported = 0, invalid = 0
     var exclusions: String {
-        [historical > 0 ? "\(historical) Degen or v2" : nil,
-         unsupported > 0 ? "\(unsupported) on other networks" : nil,
-         invalid > 0 ? "\(invalid) inconsistent or incomplete" : nil]
+        [historical > 0 ? "\(historical.formatted()) Degen or v2" : nil,
+         unsupported > 0 ? "\(unsupported.formatted()) on other networks" : nil,
+         invalid > 0 ? "\(invalid.formatted()) inconsistent or incomplete" : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -89,32 +89,50 @@ struct PoidhPage: Decodable, Sendable {
     }
 }
 
+struct PoidhPendingRead: Hashable, Sendable {
+    let id = UUID()
+    let read: PoidhRead
+}
+
 @MainActor @Observable
 final class PoidhStore {
     private(set) var page: PoidhPage?
     var failure: (read: PoidhRead, reason: PoidhError)?
-    var request: PoidhRead?
-    var query = "" { didSet { if query != oldValue { failure = nil } } }
+    private(set) var pending: PoidhPendingRead?
+    var request: PoidhRead? { pending?.read }
+    var query = "" {
+        didSet {
+            if query.count > 512 { query = String(query.prefix(512)) }
+            if query != oldValue { failure = nil }
+        }
+    }
     var network: PoidhID.Network? { didSet { if network != oldValue { failure = nil } } }
     // A cached feed omits issuer corrections and can lag behind a cancellation.
     // Only an explicit detail read replaces an individual snapshot.
     private var details: [PoidhID: Result<PoidhBounty, PoidhError>] = [:]
-    private var connection: IMDConnection = .hidden
+    private var connection: WorkReadConnection = .hidden
     private var activeSession: URLSession?
     private(set) var removedPin: PoidhID?
     var pin: PoidhID? { didSet { removedPin = nil } }
-    var focus: PoidhID?
+    var focus: PoidhID? { didSet { if focus != nil { removedPin = nil } } }
 
-    func connect(_ next: IMDConnection) {
+    func start(_ read: PoidhRead) {
+        removedPin = nil
+        pending = PoidhPendingRead(read: read)
+    }
+
+    func cancel() { pending = nil }
+
+    func connect(_ next: WorkReadConnection) {
         guard connection != next else { return }
         connection = next
+        pending = nil
         activeSession?.invalidateAndCancel()
         activeSession = next.session(.ephemeral)
-        if activeSession == nil { request = nil }
     }
 
     var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var isLink: Bool { search.contains("://") }
+    var isLink: Bool { search.contains("://") || search.lowercased().hasPrefix("poidh.xyz/") }
     var lookup: Result<PoidhID, PoidhError> {
         do { return .success(try PoidhID(link: search)) }
         catch { return .failure(error) }
@@ -124,18 +142,23 @@ final class PoidhStore {
         return page?.rows.filter { (network == nil || $0.id.network == network) && $0.matches(text) } ?? []
     }
     var pinned: PoidhBounty? { page?.rows.first { $0.id == pin } }
+    var pinHiddenByFilter: Bool {
+        guard let pin, pinned != nil else { return false }
+        return !results.contains { $0.id == pin }
+    }
     var review: [PoidhBounty] {
         guard let current = page?.rows.first(where: { $0.id == focus }) else { return [] }
         if let pinned, pinned.id != current.id { return [pinned, current] }
         return [current]
     }
 
-    func load(_ read: PoidhRead, using session: URLSession? = nil) async {
-        guard !Task.isCancelled, request == read else { return }
-        guard let resolved = session ?? activeSession else { request = nil; return }
+    func load(_ item: PoidhPendingRead, using session: URLSession? = nil) async {
+        let read = item.read
+        guard !Task.isCancelled, pending == item else { return }
+        guard let resolved = session ?? activeSession else { pending = nil; return }
         do {
             let response = try await read.fetch(using: resolved)
-            guard !Task.isCancelled, request == read else { return }
+            guard !Task.isCancelled, pending == item else { return }
             failure = nil
             removedPin = nil
             switch response {
@@ -149,7 +172,7 @@ final class PoidhStore {
                     }
                 }
                 page = recent
-                focus = nil
+                if let current = focus, !recent.rows.contains(where: { $0.id == current }) { focus = nil }
             case .detail(let bounty):
                 details[bounty.id] = .success(bounty)
                 if page == nil { page = PoidhPage() }
@@ -168,23 +191,26 @@ final class PoidhStore {
                 removedPin = previous
             }
         } catch {
-            guard !Task.isCancelled, request == read else { return }
+            guard !(error is CancellationError), !Task.isCancelled, pending == item else { return }
             let reason = (error as? PoidhError) ?? (error is DecodingError ? .invalid : .unavailable)
             failure = (read, reason)
             if case .detail(let id) = read {
                 if reason == .unavailable, let index = page?.rows.firstIndex(where: { $0.id == id }) {
                     page?.rows[index].detailUnavailable = true
+                    if case .success(var cached) = details[id] {
+                        cached.detailUnavailable = true
+                        details[id] = .success(cached)
+                    } else {
+                        details[id] = .failure(.unavailable)
+                    }
                 } else {
                     details[id] = .failure(reason)
                     page?.rows.removeAll { $0.id == id }
                     if pin == id { pin = nil }
                     focus = nil
                 }
-            } else {
-                page = nil
-                focus = nil
             }
         }
-        request = nil
+        if pending == item { pending = nil }
     }
 }

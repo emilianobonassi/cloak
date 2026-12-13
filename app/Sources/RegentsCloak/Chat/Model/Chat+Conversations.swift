@@ -123,7 +123,7 @@ extension Chat {
     }
 
     func isReusable(_ conversation: Conversation) -> Bool {
-        conversation.turns.isEmpty && conversation.taskmarketTitle == nil && !hasUnsentDraft(conversation) &&
+        conversation.turns.isEmpty && !conversation.isContextIsolated && !hasUnsentDraft(conversation) &&
             conversation.id != rewording?.conversation && conversation.id != autoStarting?.conversation &&
             conversation.id != waitingQuestion?.conversation
     }
@@ -160,10 +160,10 @@ extension Chat {
             localAttachments = []
         }
         var conv = Conversation()
+        conv.omitLocalContext = true
         conv.llama = true
         conversations.insert(conv, at: 0)
         selection = conv.id
-        kind = .llama
         agentOn = false
         draft = text
         localAttachments = []
@@ -281,6 +281,7 @@ extension Chat {
         branched.llama = true
         branched.handoffTitle = "Branch · \(source.title)"
         if source.taskmarketTitle != nil { branched.taskmarketTitle = branched.handoffTitle }
+        if source.omitLocalContext == true { branched.omitLocalContext = true }
         conversations.insert(branched, at: 0)
         if !ephemeralSession && settings.savedChats && !unsaved.contains(source.id) {
             try? store.save(branched)

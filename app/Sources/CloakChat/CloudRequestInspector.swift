@@ -271,6 +271,7 @@ public enum CloudRequestInspector {
         let omitted = [!(sourceTurn.attachments ?? []).isEmpty ? "local attachments" : nil, sourceConversation.turns.count > 1 ? "earlier local turns" : nil, "USER.md, MEMORY.md, and approved folders"].compactMap { $0 }
         var linked = Conversation(continuedFromLocalID: sourceConversation.id, continuedFromTitle: sourceConversation.title)
         linked.taskmarketTitle = sourceConversation.taskmarketTitle.map { $0.hasPrefix("Linked · ") ? $0 : "Linked · \($0)" }
+        if sourceConversation.omitLocalContext == true { linked.omitLocalContext = true }
         return (linked, draft,
                 CloudIncludedContext(priorTurnCount: 0, projectName: nil, privateTermsCount: 0, localContextExcludedNote: "Continued from local chat “\(sourceConversation.title)”. Not copied: \(omitted.joined(separator: ", "))."))
     }

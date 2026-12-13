@@ -55,8 +55,8 @@ struct Compose: View {
                 }.padding(.horizontal, 12).padding(.vertical, 6).glassEffect(.regular, in: .capsule).transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             if llama, (!chat.localAttachments.isEmpty || chat.attachingLocalFiles || chat.localAttachmentError != nil) { attachmentsSection }
-            if conversation?.taskmarketTitle != nil {
-                Text("Taskmarket · Project notes, memory, skills and folder search are off for this chat.")
+            if conversation?.isContextIsolated == true {
+                Text("\(conversation?.taskmarketTitle != nil ? "Taskmarket" : "Isolated chat") · Project notes, memory, skills and folder search are off for this chat.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if llama { localSkillAndGroundingBar(conversation: conversation) }
             voiceBanner
@@ -217,7 +217,7 @@ struct Compose: View {
                 if llama {
                     TMFlowLayout(spacing: 6) {
                         LocalComposeControls(
-                            activeCount: conversation?.taskmarketTitle == nil ? chat.settings.activeLocalContextSummary.count : 0,
+                            activeCount: conversation?.isContextIsolated == true ? 0 : chat.settings.activeLocalContextSummary.count,
                             supportsReasoningEffort: chat.localModelCapabilities.reasoningEffort,
                             effort: Binding(get: { chat.settings.localReasoningEffort }, set: { chat.settings.localReasoningEffort = $0 }),
                             onAttachFiles: { pickLocalFiles(for: chat) }, onOpenLocalAccess: showLocalAccessSettings)

@@ -12,6 +12,7 @@ import SwiftUI
 struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor; @Bindable var selection: MainWindowSelection
     @State private var imd = IMDStore()
+    @State private var poidh = PoidhStore()
     @State private var antseedNavigation = AntseedView.Navigation()
     @State private var taskmarket: TaskmarketStore
     let antseed: @MainActor () -> AntseedMode
@@ -72,12 +73,12 @@ struct LocalWorkWorkspaceView: View {
                 case .poidh:
                     let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
                         allowed: settings.securityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
-                    PoidhWorkspaceView(connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
+                    PoidhWorkspaceView(store: poidh, connection: poidhRoute, chatAvailable: chatAvailable) { id, brief in
                         let label = "POIDH \(id.label)"
                         if let brief, selection.sphere == .localWork {
-                            openDraft(brief, from: label)
+                            openDraft(brief, from: label, tab: .poidh)
                         } else {
-                            selection.openChat(returnTo: .init(sphere: .localWork, label: label))
+                            selection.openChat(returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label))
                         }
                     }
                 case .imd:

@@ -12,7 +12,7 @@ extension Chat {
         commitMap: Bool
     ) -> Result<(wire: Conversation, map: RedactionMap, prepared: PreparedCloudRequest), SendStop.Reason> {
         let mode = kind(of: conversation)
-        let isolated = conversation.taskmarketTitle != nil
+        let isolated = conversation.isContextIsolated
         var policy = settings.doorPrivacyPolicy(includeActiveProject: !isolated)
         if allowDegradedNeural { policy.neuralPIIFailurePolicy = .allowDegradedRegexOnly }
 

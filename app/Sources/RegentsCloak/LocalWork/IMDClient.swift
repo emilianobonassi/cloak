@@ -1,34 +1,4 @@
 import Foundation
-import Network
-
-enum IMDConnection: Equatable {
-    case hidden, blocked(String), needsTor, tor(String), direct
-
-    static func route(visible: Bool, offline: Bool, allowed: Bool, requireTor: Bool, socket: String?, service: String = "IMD") -> Self {
-        if !visible { return .hidden }
-        if offline { return .blocked("Offline Session is on. \(service) reads are paused.") }
-        if !allowed { return .blocked("Public \(service) reads require All modes in Settings → General → Connections.") }
-        if !requireTor { return .direct }
-        if let socket, !socket.isEmpty { return .tor(socket) }
-        return .needsTor
-    }
-
-    func session(_ configuration: URLSessionConfiguration) -> URLSession? {
-        switch self {
-        case .hidden, .blocked, .needsTor: return nil
-        case .tor(let socket):
-            var proxy = ProxyConfiguration(socksv5Proxy: .unix(path: socket))
-            proxy.allowFailover = false
-            proxy.applyCredential(username: UUID().uuidString, password: "cloak")
-            configuration.proxyConfigurations = [proxy]
-        case .direct: configuration.proxyConfigurations = []
-        }
-        configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 25
-        return publicWorkSession(configuration)
-    }
-}
 
 enum IMDReadError: Error {
     case changed, unreachable, missing, unsupported(Int), http(Int), limited(Date)

@@ -7,6 +7,7 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
     public var handoffThreadID: UUID?
     public var handoffTitle: String?
     public var taskmarketTitle: String?
+    public var omitLocalContext: Bool?
     public var token: Bool?
     public var venice: VeniceChat?
     public var surplus: SurplusChat?
@@ -41,6 +42,7 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
         handoffThreadID = try c.decodeIfPresent(UUID.self, forKey: .handoffThreadID)
         handoffTitle = try c.decodeIfPresent(String.self, forKey: .handoffTitle)
         taskmarketTitle = try c.decodeIfPresent(String.self, forKey: .taskmarketTitle)
+        omitLocalContext = try c.decodeIfPresent(Bool.self, forKey: .omitLocalContext) == true ? true : nil
         let decodedToken = try c.decodeIfPresent(Bool.self, forKey: .token)
         let decodedNear = try c.decodeIfPresent(Bool.self, forKey: .near)
         let decodedLlama = try c.decodeIfPresent(Bool.self, forKey: .llama)
@@ -94,7 +96,9 @@ public struct Conversation: Codable, Identifiable, Sendable, Equatable {
     public var isSurplus: Bool { surplus != nil }
     public var isNear: Bool { near == true }
     public var isLlama: Bool { llama == true }
+    public var isContextIsolated: Bool { taskmarketTitle != nil || omitLocalContext == true }
     public var isLocalTask: Bool { taskmarketTitle != nil && isLlama }
+    public var isIsolatedLocal: Bool { isContextIsolated && isLlama }
 
     public var lastTokenProvider: String? {
         guard isToken, !isAgent, turns.contains(where: { $0.answer != nil }) else { return nil }

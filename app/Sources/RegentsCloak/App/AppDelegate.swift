@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var phalaMode = PhalaMode(near: near, supervisor: supervisor, settings: .standard)
     let menuBarIndicator = MenuBarIndicator()
     var madeChat: Chat?
+    var pendingDraftTask: Task<Void, Never>?
     var chatSentCloudReceipts: [SentCloudReceipt] { madeChat.map { Array($0.sentCloudReceipts.values) } ?? [] }
 
     var conversations: Chat {
