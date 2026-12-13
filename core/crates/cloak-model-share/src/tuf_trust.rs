@@ -157,8 +157,8 @@ pub trait MetadataVerifier {
 fn decode_ed25519_pubkey(key: &TufKey) -> Result<[u8; 32], TufError> {
     let bytes = hex::decode(key.pubkey_ed25519_hex.trim()).map_err(|_| TufError::InvalidKey(key.key_id.clone()))?;
     let arr: [u8; 32] = bytes.try_into().map_err(|_| TufError::InvalidKey(key.key_id.clone()))?;
-    if !is_production_accepted_pubkey(&arr) {
-        return Err(TufError::InvalidKey(format!("retired or all-zero pubkey '{}'", key.key_id)));
+    if !is_production_accepted_pubkey(&arr) || !crate::openface::is_canonical_ed25519_point(&arr) {
+        return Err(TufError::InvalidKey(format!("retired, non-canonical, or small-order pubkey '{}'", key.key_id)));
     }
     Ok(arr)
 }
@@ -184,7 +184,10 @@ fn verify_threshold<T: Serialize>(
         let Some(key) = root.keys.get(&sig.key_id) else { continue };
         let pk = decode_ed25519_pubkey(key)?;
         let Ok(raw_sig) = B64.decode(sig.sig_b64.trim()) else { continue };
-        if raw_sig.len() == 64 && UnparsedPublicKey::new(&ED25519, &pk).verify(&domain_msg, &raw_sig).is_ok() {
+        if raw_sig.len() == 64
+            && crate::openface::is_canonical_ed25519_point(&raw_sig[..32])
+            && UnparsedPublicKey::new(&ED25519, &pk).verify(&domain_msg, &raw_sig).is_ok()
+        {
             // valid unique key signature
         } else {
             counted.remove(&sig.key_id);
@@ -229,8 +232,12 @@ impl TufMetadataStore {
                 return Err(TufError::Malformed("retired trust generation rejected".into()));
             }
             verify_threshold("root", &persisted.root, &persisted.root.signed)?;
-            if persisted.root.signed.version < persisted.root_floor {
-                return Err(TufError::Rollback { role: "root", incoming: persisted.root.signed.version, min_version: persisted.root_floor });
+            let min_root = persisted.root_floor.max(trusted_root.signed.version);
+            if persisted.root.signed.version < min_root {
+                return Err(TufError::Rollback { role: "root", incoming: persisted.root.signed.version, min_version: min_root });
+            }
+            if persisted.root.signed.version == trusted_root.signed.version && persisted.root.signed != trusted_root.signed {
+                return Err(TufError::Malformed("persisted root disagrees with bundled trusted root".into()));
             }
             if let Some(ts) = &persisted.timestamp {
                 verify_threshold("timestamp", ts, &persisted.root.signed)?;
@@ -269,6 +276,8 @@ impl TufMetadataStore {
         write_owner_only_atomically(&self.state_path, &bytes).map_err(|e| TufError::Storage(e.to_string()))
     }
 
+    pub fn root(&self) -> &TufSignedEnvelope<TufRootMetadata> { &self.state.root }
+
     /// Rotates Root `v(N) -> v(N+1)` requiring threshold signatures from BOTH old root AND new root (`TR-01`, `TR-02`).
     pub fn rotate_root(&mut self, next_root: TufSignedEnvelope<TufRootMetadata>, now: DateTime<Utc>) -> Result<(), TufError> {
         let expected = self.state.root.signed.version + 1;
@@ -278,9 +287,49 @@ impl TufMetadataStore {
         verify_threshold("root", &next_root, &self.state.root.signed)?;
         verify_threshold("root", &next_root, &next_root.signed)?;
         check_expires("root", &next_root.signed.expires, now)?;
+        let ops_changed = ["timestamp", "snapshot", "targets"].iter().any(|r| {
+            self.state.root.signed.roles.get(*r) != next_root.signed.roles.get(*r)
+                || self.state.root.signed.roles.get(*r).is_some_and(|spec| {
+                    spec.key_ids.iter().any(|kid| self.state.root.signed.keys.get(kid) != next_root.signed.keys.get(kid))
+                })
+        });
         self.state.root = next_root;
         self.state.root_floor = expected;
+        if ops_changed {
+            self.state.timestamp = None;
+            self.state.snapshot = None;
+            self.state.targets = None;
+        }
         self.commit_atomic()
+    }
+
+    /// Parses and verifies raw JSON bytes for `(timestamp, snapshot, targets)` enforcing any
+    /// `TufMetaVersionRef` `sha256`/`length` digests against exact raw wire bytes BEFORE accepting.
+    pub fn update_metadata_raw(
+        &mut self,
+        timestamp_raw: &[u8],
+        snapshot_raw: &[u8],
+        targets_raw: &[u8],
+        revocations_bytes: Option<&[u8]>,
+        now: DateTime<Utc>,
+    ) -> Result<(), TufError> {
+        let timestamp: TufSignedEnvelope<TufTimestampMetadata> = serde_json::from_slice(timestamp_raw).map_err(|e| TufError::Malformed(e.to_string()))?;
+        let snapshot: TufSignedEnvelope<TufSnapshotMetadata> = serde_json::from_slice(snapshot_raw).map_err(|e| TufError::Malformed(e.to_string()))?;
+        let targets: TufSignedEnvelope<TufTargetsMetadata> = serde_json::from_slice(targets_raw).map_err(|e| TufError::Malformed(e.to_string()))?;
+        let check_ref = |name: &str, mref: &TufMetaVersionRef, raw: &[u8]| -> Result<(), TufError> {
+            if let Some(len) = mref.length && raw.len() as u64 != len {
+                return Err(TufError::InconsistentSnapshot(format!("{name} byte length mismatch")));
+            }
+            if let Some(sha) = &mref.sha256 && !hex::encode(Sha256::digest(raw)).eq_ignore_ascii_case(sha.trim()) {
+                return Err(TufError::InconsistentSnapshot(format!("{name} sha256 mismatch")));
+            }
+            Ok(())
+        };
+        check_ref("snapshot.json", &timestamp.signed.snapshot, snapshot_raw)?;
+        if let Some(tref) = snapshot.signed.meta.get("targets.json") {
+            check_ref("targets.json", tref, targets_raw)?;
+        }
+        self.update_metadata(timestamp, snapshot, targets, revocations_bytes, now)
     }
 
     /// Atomically verifies and commits a consistent `(timestamp, snapshot, targets)` update plus optional revocations (`TR-04`, `TR-05`).
@@ -347,16 +396,20 @@ impl TufMetadataStore {
 
 impl MetadataVerifier for TufMetadataStore {
     fn verify_target_bytes(&self, target_path: &str, raw: &[u8], now: DateTime<Utc>) -> Result<TufVerifiedTarget, TufError> {
+        check_expires("root", &self.state.root.signed.expires, now)?;
+        let ts = self.state.timestamp.as_ref().ok_or_else(|| TufError::TargetNotFound(target_path.into()))?;
+        check_expires("timestamp", &ts.signed.expires, now)?;
+        let sn = self.state.snapshot.as_ref().ok_or_else(|| TufError::TargetNotFound(target_path.into()))?;
+        check_expires("snapshot", &sn.signed.expires, now)?;
         let targets = self.state.targets.as_ref().ok_or_else(|| TufError::TargetNotFound(target_path.into()))?;
-        let fresh = check_expires("targets", &targets.signed.expires, now).is_ok();
-        if !fresh { return Err(TufError::Expired { role: "targets", expires: targets.signed.expires.clone() }); }
+        check_expires("targets", &targets.signed.expires, now)?;
         let entry = targets.signed.targets.get(target_path).ok_or_else(|| TufError::TargetNotFound(target_path.into()))?;
         let exp_len = parse_uint64_decimal(&entry.length_decimal).map_err(|e| TufError::Malformed(e.to_string()))?;
         let actual_sha = hex::encode(Sha256::digest(raw));
         if actual_sha != entry.sha256 || raw.len() as u64 != exp_len {
             return Err(TufError::TargetIntegrityMismatch(target_path.into()));
         }
-        Ok(TufVerifiedTarget { path: target_path.into(), sha256: actual_sha, length: exp_len, targets_version: targets.signed.version, fresh })
+        Ok(TufVerifiedTarget { path: target_path.into(), sha256: actual_sha, length: exp_len, targets_version: targets.signed.version, fresh: true })
     }
     fn current_revocations(&self) -> Option<&RevocationPolicyV1> { self.state.revocations.as_ref() }
 }

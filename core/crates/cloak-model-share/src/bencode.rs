@@ -379,7 +379,9 @@ fn validate_hybrid_file_tree(
         for (key, val, _) in entries {
             let BVal::Dict(sub) = val else { return Err(BencodeError::Malformed("file tree entry is not a dict".into())); };
             if key.is_empty() {
-                if prefix.is_empty() { return Err(BencodeError::Malformed("file leaf at file tree root".into())); }
+                if prefix.is_empty() || entries.len() != 1 {
+                    return Err(BencodeError::Malformed("invalid file leaf in file tree".into()));
+                }
                 let len = as_u64(dict_get(sub, b"length").ok_or(BencodeError::MissingField("file tree.length"))?.0)?;
                 let root_opt = dict_get(sub, b"pieces root").map(|(v, _)| v);
                 if len == 0 {
@@ -418,12 +420,12 @@ fn validate_hybrid_file_tree(
     Ok(())
 }
 
-fn enc_bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn enc_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b.len().to_string().as_bytes());
     out.push(b':');
     out.extend_from_slice(b);
 }
-fn enc_int(out: &mut Vec<u8>, n: u64) {
+pub(crate) fn enc_int(out: &mut Vec<u8>, n: u64) {
     out.push(b'i');
     out.extend_from_slice(n.to_string().as_bytes());
     out.push(b'e');

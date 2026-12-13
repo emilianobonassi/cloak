@@ -532,6 +532,7 @@ export interface ModelShareStatusDto {
   liveTransfers?: LiveModelShareTransferDto[];
   workerBinaryAvailable?: boolean;
   seedBlocks?: Record<string, string>;
+  fsProbe?: { probed: boolean; supportsSparseFiles: boolean; supportsHardLinks: boolean; warning?: string | null } | null;
 }
 export interface OpenFaceAuditedItemDto {
   selection: OpenFaceSelectionDto; downloadIssue: string | null;
@@ -540,6 +541,7 @@ export interface OpenFaceAuditedItemDto {
   totalSizeBytes: number; fileCount: number; formats: string[]; infohashV1: string; infohashV2: string; magnetUri: string;
   seederCount: number; trackerSeeders: number; trackerLeechers: number; health: string; hasTorrentBlob: boolean;
   locallyVerifiedWitnesses: number; validSignatureCount: number; trustBadge: string; pickleWarningFiles: string[];
+  hasPythonCode?: boolean; pythonWarningFiles?: string[]; verifiedWitnessLabels?: string[];
   seedingEligible: boolean; seedingDenialReason: string | null; summary: string; torrentUrl: string;
 }
 export interface OpenFaceBrowseResponseDto {

@@ -1482,6 +1482,11 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
     runtime.save_config_and_sync(&updated)?;
     let tor_changed = updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor;
     if tor_changed { runtime.invalidate_sender_client().await; }
+    if updated.security_profile() != prev.security_profile() {
+        let _ = cloak_model_share::runtime::global_share_runtime()
+            .sync_policy(&runtime.data_dir, updated.security_profile(), updated.offline_session_enforced)
+            .await;
+    }
     if updated.security_profile() != prev.security_profile() || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
         stop_all_wallet_sessions(&app).await;
         runtime.trust_state.clear_checks();
