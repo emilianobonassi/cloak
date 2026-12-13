@@ -156,6 +156,8 @@ pub enum ChatStreamError {
     ContentFiltered,
     #[error("the provider returned an empty reply")]
     EmptyReply,
+    #[error("the model reached its limit before returning text")]
+    ThinkingLimit,
     #[error("the reply broke off before it finished")]
     Unfinished,
     #[error("the reply came from a different model")]
@@ -240,7 +242,7 @@ pub fn local_completion_text(bytes: &[u8], model: &str, text_only: bool) -> Resu
         if text_only || !calls.is_empty() { return Err(ChatStreamError::ContentFiltered); }
     } else if text_only && text.trim().is_empty() {
         return Err(if finish == "length" {
-            ChatStreamError::Failed("the model reached its limit before returning text".into())
+            ChatStreamError::ThinkingLimit
         } else {
             ChatStreamError::EmptyReply
         });
@@ -286,7 +288,7 @@ pub(crate) async fn read_reply(
     if !stream.done { return Err(ChatStreamError::Unfinished); }
     if text_only && stream.text.trim().is_empty() {
         return Err(if stream.finish.as_deref() == Some("length") {
-            ChatStreamError::Failed("the model reached its limit before returning text".into())
+            ChatStreamError::ThinkingLimit
         } else { ChatStreamError::EmptyReply });
     }
     Ok(StreamedReply {

@@ -123,6 +123,10 @@ extension Chat {
                     } else { result = .failure(.failed(.workerUnavailable)) }
                 } catch is CancellationError {
                     result = .failure(.stopped)
+                } catch let ffi as CloakFFIError where ffi.code == "local_thinking_limit" {
+                    result = .failure(.thinkingLimit)
+                } catch let ffi as CloakFFIError where ffi.code == "local_empty_reply" {
+                    result = .failure(.emptyAnswer)
                 } catch {
                     self.logger.error("external local server failed: \(String(describing: error), privacy: .public)")
                     result = .failure(.failed(.workerUnavailable))
@@ -177,6 +181,10 @@ extension Chat {
                     result = txt.isEmpty ? .failure(.emptyAnswer) : .success(LocalAnswer(text: txt, thinking: active.partial))
                 } catch is CancellationError {
                     result = .failure(.stopped)
+                } catch let ffi as CloakFFIError where ffi.code == "local_thinking_limit" {
+                    result = .failure(.thinkingLimit)
+                } catch let ffi as CloakFFIError where ffi.code == "local_empty_reply" {
+                    result = .failure(.emptyAnswer)
                 } catch {
                     self.logger.error("external local server failed during cut-thinking: \(String(describing: error), privacy: .public)")
                     result = .failure(.failed(.workerUnavailable))

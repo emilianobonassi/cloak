@@ -518,8 +518,8 @@ private final class LoopbackStreamDelegate: NSObject, URLSessionDataDelegate, Se
         }
         if let partial = action.partial { onPartial?(partial) }
         if let outcome = action.outcome {
-            dataTask.cancel()
             finish(outcome)
+            dataTask.cancel()
         }
     }
 

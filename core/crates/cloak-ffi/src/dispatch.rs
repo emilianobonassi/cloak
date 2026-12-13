@@ -982,7 +982,11 @@ fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
         "local_server.validate_completion" => {
             let p = ffi_params!(params; completion_base64: String, model: String, text_only: bool);
             cloak_door::chat_stream::local_completion_text(&b64_decode(&p.completion_base64)?, &p.model, p.text_only)
-                .map_err(|e| FfiError::failed("invalid_local_reply", e))?;
+                .map_err(|e| FfiError::failed(match &e {
+                    cloak_door::ChatStreamError::ThinkingLimit => "local_thinking_limit",
+                    cloak_door::ChatStreamError::EmptyReply => "local_empty_reply",
+                    _ => "invalid_local_reply",
+                }, e))?;
             Ok(Value::Null)
         }
         "local_server.is_loopback_url" => Ok(json!({ "loopback": is_loopback_url(&ffi_params!(params; url: String).url) })),

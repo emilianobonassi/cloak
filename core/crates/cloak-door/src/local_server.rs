@@ -424,10 +424,10 @@ fn cuda_basalt(props: &Value) -> bool {
 
 // Both Basalt projects advertise owned_by=basalt. CUDA also emulates llama.cpp /props.
 async fn identify_server(http: &Client, base: &str, hint: &'static str, models: &Value) -> (&'static str, Option<Value>) {
-    let Some(rows) = models["data"].as_array().filter(|r| !r.is_empty()) else { return (GENERIC_SERVER, None); };
+    let Some(rows) = models["data"].as_array().filter(|r| !r.is_empty()) else { return (hint, None); };
     let owner = rows[0]["owned_by"].as_str().unwrap_or_default().to_ascii_lowercase();
     if rows.iter().any(|row| !row["owned_by"].as_str().unwrap_or_default().eq_ignore_ascii_case(&owner)) {
-        return (GENERIC_SERVER, None);
+        return (hint, None);
     }
     match owner.as_str() {
         "basalt" => {

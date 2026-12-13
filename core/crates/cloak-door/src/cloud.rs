@@ -357,7 +357,7 @@ impl VeniceClient {
             ChatStreamError::Unreadable => VeniceStop::new(VeniceStopKind::Failed, true, "a chunk did not read"),
             ChatStreamError::Failed(_) => VeniceStop::new(VeniceStopKind::Failed, true, "error in the stream"),
             ChatStreamError::Unfinished => VeniceStop::new(VeniceStopKind::Failed, true, "the answer ended before [DONE]"),
-            ChatStreamError::ContentFiltered | ChatStreamError::EmptyReply => VeniceStop::new(VeniceStopKind::Failed, true, err.to_string()), }) }
+            ChatStreamError::ContentFiltered | ChatStreamError::EmptyReply | ChatStreamError::ThinkingLimit => VeniceStop::new(VeniceStopKind::Failed, true, err.to_string()), }) }
     pub async fn wallet_chat_completions(&self, sign_in: &str, openai_body: &[u8]) -> Result<Vec<u8>, VeniceStop> { let ans = self.ask_with_wallet(sign_in, openai_body).await?;
         let st = ans.status; let body = ans.whole().await?; if st != 200 { return Err(VeniceStop::answered(st, &body, true)); } Ok(body) }
     async fn ask_with_wallet(&self, sign_in: &str, openai_body: &[u8]) -> Result<VeniceAnswer, VeniceStop> {

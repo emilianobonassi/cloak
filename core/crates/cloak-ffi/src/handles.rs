@@ -121,7 +121,14 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
                     StreamEvent::Completed { finish_reason, tool_calls, .. } if tool_calls.is_empty() => {
                         finish = Some(finish_reason);
                     }
-                    StreamEvent::Failed { message, .. } => return Err(FfiError::new("invalid_local_reply", message)),
+                    StreamEvent::Failed { code, message } => {
+                        let ffi_code = match code.as_str() {
+                            "thinking_limit" => "local_thinking_limit",
+                            "empty_reply" => "local_empty_reply",
+                            _ => "invalid_local_reply",
+                        };
+                        return Err(FfiError::new(ffi_code, message));
+                    }
                     // This native Chat path offers no tools. Never execute unsolicited calls.
                     _ => return Err(FfiError::new("invalid_local_reply", "The local answer did not finish.")),
                 }

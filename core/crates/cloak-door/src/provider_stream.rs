@@ -124,7 +124,7 @@ impl IncrementalSseTranslator {
 }
 
 pub fn stream_error_event(err: &ChatStreamError) -> StreamEvent {
-    let code = match err { ChatStreamError::EmptyReply => "empty_reply", ChatStreamError::ContentFiltered => "content_filter", ChatStreamError::OtherModel => "other_model", ChatStreamError::Unfinished => "stream_unfinished", ChatStreamError::Unreadable => "stream_unreadable", ChatStreamError::Failed(_) => "provider_stream_error" };
+    let code = match err { ChatStreamError::EmptyReply => "empty_reply", ChatStreamError::ThinkingLimit => "thinking_limit", ChatStreamError::ContentFiltered => "content_filter", ChatStreamError::OtherModel => "other_model", ChatStreamError::Unfinished => "stream_unfinished", ChatStreamError::Unreadable => "stream_unreadable", ChatStreamError::Failed(_) => "provider_stream_error" };
     StreamEvent::Failed { code: code.into(), message: err.to_string() }
 }
 pub(crate) fn encode_gateway_frame(model: &str, event: &StreamEvent) -> Option<String> {
