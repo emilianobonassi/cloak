@@ -71,7 +71,7 @@ struct ShieldedWallet6IntTests {
                     tokenSymbol: "WETH",
                     amountDecimal: "0.000001",
                     chainId: 1,
-                    lockReason: .poiStandby(remainingSeconds: 1800),
+                    lockReason: .poiStandby(remainingSeconds: 1800, standbyEndsAtUnix: now + 1800),
                     receivedAtUnix: 0,
                     commitmentPrefix: "0x11112222333344445555666677778888"
                 ),
@@ -81,24 +81,29 @@ struct ShieldedWallet6IntTests {
         #expect(notes.lockedNotes.count == 1)
         #expect(notes.spendableNotes[0].formattedAmount.contains("12,345,678.90"))
 
-        let entries = (0..<1_000).map { i in
-            ShieldedActivityEntry(
+        let entries: [ShieldedActivityEntry] = (0..<1_000).map { i in
+            let kind: ShieldedActionKind = i == 0 ? .unshield : .shield
+            let amount = i == 0 ? "12345678.90" : "\(i + 1)"
+            let status: ShieldedActivityStatus = i == 0 ? .poiStandby : .confirmed
+            let ts: Int64 = i == 0 ? 1 : now - Int64(i * 3600)
+            let counterparty = i == 0
+                ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى عبد الرحمن · [evil](https://example.com) · <script>alert(1)</script>"
+                : "Pool #\(i)"
+            return ShieldedActivityEntry(
                 id: "act-\(i)",
-                kind: i == 0 ? .unshield : .shield,
+                kind: kind,
                 tokenSymbol: "USDC",
-                amountDecimal: i == 0 ? "12345678.90" : "\(i + 1)",
+                amountDecimal: amount,
                 feeDecimal: "0.42",
-                status: i == 0 ? .poiStandby : .confirmed,
-                timestampUnix: i == 0 ? 1 : now - Int64(i * 3600),
+                status: status,
+                timestampUnix: ts,
                 txHash: String(format: "0x%064x", i),
-                counterpartyLabel: i == 0
-                    ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى عبد الرحمن · [evil](https://example.com) · <script>alert(1)</script>"
-                    : "Pool #\(i)",
+                counterpartyLabel: counterparty,
                 broadcastMode: .publicBroadcaster
             )
         }
         let activity = ShieldedActivitySnapshot(chainId: 1, asOfUnix: now, entries: entries)
         #expect(activity.entries.count == 1_000)
-        #expect(activity.entries[0].formattedSignedAmount.contains("12,345,678.90"))
+        #expect(activity.entries[0].formattedSignedAmount == "−12,345,678.9 USDC")
     }
 }
