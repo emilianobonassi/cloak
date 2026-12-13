@@ -53,11 +53,11 @@ final class OpenGradientMode: EVMWalletMode {
     func didFailProvisionWallet(_ error: RemoteStop) { errorMessage = error.localizedDescription }
 
     private func runFFI<P: Encodable & Sendable, R: Decodable & Sendable>(
-        _ op: String, params: P, busy: String? = nil, refreshAfter: Bool = false, recordError: Bool = true,
+        _ op: String, params: P, busy: String? = nil, refreshAfter: Bool = false, recordError: Bool = true, clearError: Bool = true,
         onSuccess: @escaping @MainActor (R) -> Void = { _ in }
     ) {
         if let busy { busyMessage = busy }
-        if recordError { errorMessage = nil }
+        if recordError && clearError { errorMessage = nil }
         Task { [weak self] in
             guard let self else { return }
             defer { if busy != nil { self.busyMessage = nil } }
@@ -75,7 +75,7 @@ final class OpenGradientMode: EVMWalletMode {
 
     func refreshStatus() {
         struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy, walletAddress: String? }
-        runFFI("opengradient.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress)) {
+        runFFI("opengradient.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL(), walletAddress: walletAddress), clearError: false) {
             self.status = $0
         }
     }

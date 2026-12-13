@@ -284,7 +284,8 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                         Ok(())
                     }).await?;
                 }
-                _ => { w.stop_session().await; ZcashWalletVault::new(&w.data_dir, w.current_network()).forget_all().map_err(zcash_vault_err)?; }
+                "forget" => { w.stop_session().await; ZcashWalletVault::new(&w.data_dir, w.current_network()).forget_all().map_err(zcash_vault_err)?; }
+                _ => unreachable!(),
             }
             to_json_value(w.status(rt).await?)
         }

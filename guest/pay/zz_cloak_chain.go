@@ -126,6 +126,12 @@ func chainNote(encoded string) (*ChainNote, error) {
 	return &ChainNote{Status: chainNoteStatuses[status.Int64()], ExpiryTs: expiry.Uint64()}, nil
 }
 
+// isClosedNoteOnChain checks notes(noteId) at "latest" without acquiring h.mu.
+func (h *FundingHandler) isClosedNoteOnChain(ctx context.Context, config fundingConfig, noteID uint32) bool {
+	note, err := h.readChainNote(ctx, config, noteID, "latest")
+	return err == nil && note != nil && note.Status == "closed"
+}
+
 // EstimateWithdrawalFee reads live Ethereum fees and pending ETH balance without mutating state.
 func (h *FundingHandler) EstimateWithdrawalFee(ctx context.Context) (WithdrawalFeeEstimate, error) {
 	config, address, err := h.prepareChainRead(ctx)

@@ -445,10 +445,10 @@ impl MCPFirewallEngine {
             return respond_block(-32603, MCP_POISON_ERR, audit);
         };
         let tool_name = if is_batch {
-            batch_ids
-                .iter()
-                .filter_map(|id| canonical_id_key(Some(id)).and_then(|k| st.pending_tools_by_id.remove(&k)))
-                .next()
+            batch_ids.iter().fold(None, |first, id| {
+                let removed = canonical_id_key(Some(id)).and_then(|k| st.pending_tools_by_id.remove(&k));
+                first.or(removed)
+            })
         } else {
             canonical_id_key(raw_id.as_ref()).and_then(|k| st.pending_tools_by_id.remove(&k))
         };
@@ -911,5 +911,23 @@ mod tests {
         assert!(matches!(poisoned.inspect_client_message(&req), MCPFirewallDecision::BlockWithResponse { audit, .. } if audit.verdict == "blocked_internal"));
         let resp = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":12,"result":{"ok":true}})).unwrap();
         assert!(matches!(poisoned.inspect_server_message(&resp), MCPFirewallDecision::BlockWithResponse { audit, .. } if audit.verdict == "blocked_internal"));
+    }
+
+    #[test]
+    fn batch_server_response_drains_all_pending_tool_ids() {
+        let engine = MCPFirewallEngine::new(MCPFirewallPolicy::default(), "batch-mcp");
+        let batch_req = serde_json::to_vec(&json!([
+            {"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a.txt"}}},
+            {"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"list_dir","arguments":{"path":"."}}}
+        ])).unwrap();
+        assert!(matches!(engine.inspect_client_message(&batch_req), MCPFirewallDecision::Forward { .. }));
+        assert_eq!(engine.state.lock().unwrap().pending_tools_by_id.len(), 2);
+
+        let batch_resp = serde_json::to_vec(&json!([
+            {"jsonrpc":"2.0","id":101,"result":{"content":[{"type":"text","text":"ok-a"}]}},
+            {"jsonrpc":"2.0","id":102,"result":{"content":[{"type":"text","text":"ok-b"}]}}
+        ])).unwrap();
+        assert!(matches!(engine.inspect_server_message(&batch_resp), MCPFirewallDecision::Forward { .. }));
+        assert!(engine.state.lock().unwrap().pending_tools_by_id.is_empty());
     }
 }

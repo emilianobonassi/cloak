@@ -76,7 +76,7 @@ final class OrbioMode {
 
     func refreshStatus() {
         struct Req: Encodable, Sendable { let dataDir, profile: String; let torSocksProxy: String? }
-        runOrbio("orbio.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL())) { self.status = $0 }
+        runOrbio("orbio.status", params: Req(dataDir: dataDirPath, profile: profileRaw(), torSocksProxy: torProxyURL()), clearError: false) { self.status = $0 }
     }
 
     func refreshStatusAsync() {
@@ -143,11 +143,11 @@ final class OrbioMode {
     private struct ScopedReq<Inner: Encodable & Sendable>: Encodable, Sendable { let dataDir, profile: String; let request: Inner; let spendPolicy: SpendPolicy; let torSocksProxy: String? }
 
     private func runOrbio<P: Encodable & Sendable, Res: Decodable & Sendable>(
-        _ op: String, params: P, busy: String? = nil, refreshAfter: Bool = false,
+        _ op: String, params: P, busy: String? = nil, refreshAfter: Bool = false, clearError: Bool = true,
         onFinally: (@MainActor () -> Void)? = nil, onSuccess: @escaping @MainActor (Res) -> Void
     ) {
         if busy != nil { guard busyMessage == nil else { return }; busyMessage = busy }
-        errorMessage = nil
+        if clearError { errorMessage = nil }
         Task { [weak self] in
             guard let self else { return }
             defer {
