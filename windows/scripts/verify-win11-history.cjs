@@ -526,7 +526,7 @@ async function verifyHistory({ getPage, restart, proofDir, ensureLocalModel }) {
     ];
     for (const [attachments, history] of [[[wide], []], [[], earlier]]) {
       const cloud = await askChat("near", attachments, history);
-      assert.match(String(cloud.refused), /Attached files stay on this PC/,
+      assert.match(String(cloud.refused), /Attachments require a Local AI chat\./,
         "A cloud turn carrying an attached file was not refused: " + JSON.stringify(cloud));
     }
     // A cloud request can be reviewed before it goes, and one that no longer matches its review is refused before sending.
