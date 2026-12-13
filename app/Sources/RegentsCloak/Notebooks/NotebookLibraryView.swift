@@ -8,6 +8,7 @@ struct NotebookLibraryView: View {
     @Bindable var selection: LocalWorkspaceView.Selection
     @State private var store: NotebookStore
     @State private var showAllWarnings = false
+    @State private var confirmExternalURL: NotebookExternalURL?
 
     init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
         self.settings = settings
@@ -41,6 +42,13 @@ struct NotebookLibraryView: View {
         .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
         .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
         .onDisappear { store.stopActiveSession() }
+        .sheet(item: $confirmExternalURL) { item in
+            ExternalBrowserConfirmSheet(
+                url: item.url,
+                onConfirm: { NSWorkspace.shared.open(item.url) },
+                onClose: { confirmExternalURL = nil }
+            )
+        }
     }
 
     private var sidebarPane: some View {
@@ -101,7 +109,9 @@ struct NotebookLibraryView: View {
                 }
                 if !doc.conversionWarnings.isEmpty { warningsBox(doc.conversionWarnings) }
                 if let url = store.activeEditorURL, let spec = store.activeLaunchSpec, spec.documentId == doc.documentId {
-                    MarimoWebView(url: url, allowedPort: spec.port).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    MarimoWebView(url: url, allowedPort: spec.port) { target in
+                        confirmExternalURL = NotebookExternalURL(url: target)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     sourcePreviewPane(doc)
                 }
@@ -305,4 +315,9 @@ struct NotebookLibraryView: View {
         default: "Source Only"
         }
     }
+}
+
+private struct NotebookExternalURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
 }

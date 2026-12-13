@@ -10,9 +10,10 @@ import WebKit
 struct MarimoWebView: NSViewRepresentable {
     let url: URL
     let allowedPort: UInt16
+    let onExternalURL: @MainActor (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(allowedPort: allowedPort)
+        Coordinator(allowedPort: allowedPort, onExternalURL: onExternalURL)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -29,6 +30,7 @@ struct MarimoWebView: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.allowedPort = allowedPort
+        context.coordinator.onExternalURL = onExternalURL
         if context.coordinator.lastLoadedURL != url {
             context.coordinator.lastLoadedURL = url
             webView.load(URLRequest(url: url))
@@ -38,8 +40,12 @@ struct MarimoWebView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var allowedPort: UInt16
+        var onExternalURL: @MainActor (URL) -> Void
         var lastLoadedURL: URL?
-        init(allowedPort: UInt16) { self.allowedPort = allowedPort }
+        init(allowedPort: UInt16, onExternalURL: @escaping @MainActor (URL) -> Void) {
+            self.allowedPort = allowedPort
+            self.onExternalURL = onExternalURL
+        }
 
         func webView(
             _ webView: WKWebView,
@@ -58,7 +64,7 @@ struct MarimoWebView: NSViewRepresentable {
                 return
             }
             if navigationAction.navigationType == .linkActivated, target.scheme == "https" {
-                NSWorkspace.shared.open(target)
+                onExternalURL(target)
             }
             decisionHandler(.cancel)
         }

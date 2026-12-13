@@ -38,6 +38,16 @@ fn release_bar_01_02_03_04_local_first_source_only_isolation_and_loopback_token(
         svc.set_trust_and_runtime(&doc.document_id, NotebookTrustLevel::LocalTrusted, NotebookRuntimeKind::LocalPython, NotebookNetworkPolicy::UserApproved, SecurityProfile::LocalOnly, false),
         Err(ScienceError::NetworkGateBlocked(_))
     ));
+    // Tor-only / AnonCloud must also fail closed for clearnet notebook networking while permitting Network: Off.
+    assert!(matches!(
+        svc.set_trust_and_runtime(&doc.document_id, NotebookTrustLevel::LocalTrusted, NotebookRuntimeKind::LocalPython, NotebookNetworkPolicy::UserApproved, SecurityProfile::AnonCloud, false),
+        Err(ScienceError::NetworkGateBlocked(_))
+    ));
+    assert!(matches!(
+        svc.set_trust_and_runtime(&doc.document_id, NotebookTrustLevel::LocalTrusted, NotebookRuntimeKind::LocalPython, NotebookNetworkPolicy::ApprovedDomains(vec!["openlabs.bio".into()]), SecurityProfile::AnonCloud, false),
+        Err(ScienceError::NetworkGateBlocked(_))
+    ));
+    assert!(svc.set_trust_and_runtime(&doc.document_id, NotebookTrustLevel::LocalTrusted, NotebookRuntimeKind::LocalPython, NotebookNetworkPolicy::Off, SecurityProfile::AnonCloud, false).is_ok());
 }
 
 #[test]

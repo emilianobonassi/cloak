@@ -64,11 +64,11 @@ final class NotebookStore {
 
     func handlePolicyChange() {
         guard let spec = activeLaunchSpec,
-              settings.offlineSessionEnforced || settings.securityProfile == .localOnly else { return }
+              settings.offlineSessionEnforced || settings.securityProfile != .privateCloud else { return }
         let activeDoc = snapshot?.notebooks.first { $0.documentId == spec.documentId }
         if let activeDoc, activeDoc.networkPolicy != .off {
             stopActiveSession()
-            noticeText = "Stopped local marimo session because offline / Local Only policy was enabled."
+            noticeText = "Stopped local marimo session because offline / Local Only / Anon-only policy was enabled."
         }
     }
     var dataDir: String { Launch.layout.support.path }

@@ -56,9 +56,9 @@ impl NotebookNetworkPolicy {
     }
 
     pub fn validate_for_profile(&self, profile: SecurityProfile, offline_enforced: bool) -> Result<(), ScienceError> {
-        if *self != Self::Off && (offline_enforced || profile == SecurityProfile::LocalOnly) {
+        if *self != Self::Off && (offline_enforced || profile != SecurityProfile::PrivateCloud) {
             return Err(ScienceError::NetworkGateBlocked(
-                "Notebook runtime networking is blocked under Local-only / Offline Session.".into(),
+                "Notebook runtime networking is blocked under Local-only, Anon-only (Tor-only), and Offline Session profiles; only Network: Off is permitted.".into(),
             ));
         }
         Ok(())
