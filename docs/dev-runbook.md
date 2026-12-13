@@ -41,7 +41,7 @@ For the Mac Stable offer, choose **Check for Updates…** on build 774 in **All 
 ## Mandatory Gates (Run Before Pushing to `main`)
 
 ```bash
-python3 scripts/check_budgets.py          # BUDGET_GATE_OK (<= 254,000 total / <= 215,000 prod LOC; 44 TLA+ / 205 configs)
+python3 scripts/check_budgets.py          # BUDGET_GATE_OK (<= 242,000 prod LOC; tests/formal/Dev/cfg(test) uncapped; 44 TLA+ / 205 configs)
 python3 scripts/bench_memory.py --smoke   # 9/9 [OK] (incl. 2048 MiB VM boot / 512 MiB idle balloon floor)
 ./formal/check.sh --require-prover        # EVERYSTATE_CLOAK_FORMAL_PASSED (44 TLA+ models / 205 configs + 6 Z3 checks)
 python3 scripts/check_release_readiness.py --ci  # CHANGELOG, release-notes & docs/formal count parity

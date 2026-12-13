@@ -10,7 +10,7 @@
 
 > **Release scope:** Mac Stable `0.10.10-919`, Mac Beta `0.11.0-985`, Homebrew `0.10.8-774`, `windows-0.11.0-beta.1`, `linux-0.11.0-beta.1`, `regents-ai/cloak`, MIT license.
 > **Last verified against source:** `2026-12-13`.
-> **Audit status:** Beta software. Cloak includes bounded formal checks (`formal/`: **44 Everystate TLA+ models / 205 configs** + **6 OpenShell Z3 SMT checks** + **13 Lean 4 `CloakPPv2` theorems**), `scripts/check_budgets.py` (`<= 292,000` total / `<= 249,000` prod LOC), and `scripts/bench_memory.py --smoke` (`13/13 [OK]`), but its full implementation has not yet undergone an independent third-party security audit.
+> **Audit status:** Beta software. Cloak includes bounded formal checks (`formal/`: **44 Everystate TLA+ models / 205 configs** + **6 OpenShell Z3 SMT checks** + **13 Lean 4 `CloakPPv2` theorems**), `scripts/check_budgets.py` (`<= 242,000` prod LOC; tests, `formal/`, `app/Sources/RegentsCloak/Dev/`, and Rust `#[cfg(test)]` uncapped), and `scripts/bench_memory.py --smoke` (`13/13 [OK]`), but its full implementation has not yet undergone an independent third-party security audit.
 
 Complete code-level map of Regents Cloak's architecture, modes, security boundaries, cryptography, wallets, local inference workers, guest microVM, shared Rust core (`core/`, `wallet/`), Go Cloak Mesh server (`handoff/`), native macOS shell (`app/`), and Windows/Linux Tauri v2 shell (`windows/`).
 

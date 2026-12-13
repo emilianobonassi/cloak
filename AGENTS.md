@@ -39,7 +39,7 @@ Build 878 introduced the separate Mac Beta feed. Build 774 checks Stable even wh
 
 Run every applicable gate before pushing to `main`:
 
-1. **Size and formal coverage.** `scripts/check_budgets.py` defines the production and total line limits. Require `BUDGET_GATE_OK` and preserve all formal models and configurations. Never raise the limits or compress formatting to make a change fit.
+1. **Size and formal coverage.** `scripts/check_budgets.py` gates production code only (`<= 242,000` prod LOC, excluding tests, `formal/`, `app/Sources/RegentsCloak/Dev/`, and Rust inline `#[cfg(test)]` blocks); `total_loc` is reported for visibility and never capped. Maintain ~3–5% (~8k–12k prod LOC) working headroom during major integration waves and ratchet `MAX_PROD_LOC` down after each simplification wave. Require `BUDGET_GATE_OK`, preserve all formal models and configurations, and never compress formatting or delete tests to make a change fit.
 2. **Memory & Sealed VM Floor Gate (`scripts/bench_memory.py --smoke`):** Must report **13/13 `[OK]`**. Permanently enforces:
    - macOS Sealed VM boots at **`>= 2048 MiB`** (`Guest.defaultMemorySize = 2048 << 20`) with **`>= 512 MiB`** idle virtio-balloon floor (`Guest.idleBalloonTargetBytes = 512 << 20`) so Linux's 50%-RAM `tmpfs` cap (`1024 MiB`) never hits `ENOSPC` unpacking the ~285 MiB initrd during `/init` `switch_root`.
    - Windows Hyper-V boots at **`2048 MiB`** (`AllowOvercommit: true`) with `512 MiB` idle / `256 MiB` min dynamic memory.

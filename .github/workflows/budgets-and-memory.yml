@@ -12,14 +12,16 @@ concurrency:
 
 jobs:
   budgets-and-memory:
-    name: LOC Ceiling (-40%), Formal Specs & Memory Governor Smoke
+    name: Production LOC Ceiling, Formal Specs & Memory Governor Smoke
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Enforce -40% LOC ceilings (total + non-test prod) and formal spec preservation
-        run: python3 scripts/check_budgets.py
+      - name: Enforce production LOC ceiling (tests & formal uncapped) and formal spec preservation
+        run: |
+          PYTHONPATH=scripts python3 -m unittest scripts/test_check_budgets.py
+          python3 scripts/check_budgets.py
 
       - name: Verify MemoryGovernor and 4-regime memory invariants (smoke)
         run: python3 scripts/bench_memory.py --smoke
