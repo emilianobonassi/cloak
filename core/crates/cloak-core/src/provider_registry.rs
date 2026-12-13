@@ -376,6 +376,7 @@ impl ProviderRegistry {
         items.push(entry("poidh", IntegrationSphere::Work, "Markets & Bounties", "POIDH", "Pics or it didn't happen on-chain bounties with isolated chat drafting.", Some("https://poidh.xyz"), true, true, MACOS_ONLY, &["bounty", "bounties", "proof", "poidh"]));
         items.push(entry("arkhai", IntegrationSphere::Work, "Markets & Bounties", "Arkhai SCM", "Escrowed software and task verification contracts with local review.", Some("https://arkhai.io"), true, false, ALL_PLATFORMS, &["escrow", "contracts", "scm", "arkhai"]));
         items.push(entry("bio_molecule", IntegrationSphere::Work, "Science & Bio", "Bio & Molecule", "Literature-only Bio Protocol, honest non-ZK Molecule Labs data rooms, and local BioEmu2-MLX.", Some("https://bio.xyz"), false, true, MACOS_ONLY, &["bio", "molecule", "openlabs", "bioemu2", "mlx", "protein", "science", "marimo"]));
+        items.push(entry("yukon", IntegrationSphere::Work, "Markets & Bounties", "Yukon", "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards.", Some("https://www.yukon.org"), true, true, MACOS_ONLY, &["yukon", "benchmarks", "challenges", "labinius", "mlx", "leaderboard", "research"]));
         items.push(entry("imd", IntegrationSphere::Work, "Monitoring & Quotes", "IMD", "Live decentralized inference market quotes, routing, and latency monitor.", None, true, true, MACOS_ONLY, &["quotes", "market", "routing", "imd"]));
 
         match sphere_filter {

@@ -40,7 +40,7 @@ fn integration_catalog_covers_all_four_spheres_with_unique_ids() {
 
     let work_catalog = reg.integration_catalog(Some(IntegrationSphere::Work));
     let work_ids: BTreeSet<&str> = work_catalog.iter().map(|d| d.id.as_str()).collect();
-    for required in ["darkbloom", "antseed", "taskmarket", "poidh", "imd", "arkhai"] {
+    for required in ["darkbloom", "antseed", "taskmarket", "poidh", "imd", "arkhai", "yukon"] {
         assert!(work_ids.contains(required), "missing Work descriptor: {required}");
     }
 }

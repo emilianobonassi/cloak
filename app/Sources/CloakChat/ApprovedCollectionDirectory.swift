@@ -45,6 +45,10 @@ final class ApprovedCollectionDirectory {
     }
 
     func read(_ source: URL, limit: Int) throws -> Data {
+        try readEntry(source, limit: limit, requireSingleLink: false).data
+    }
+
+    func readEntry(_ source: URL, limit: Int, requireSingleLink: Bool = true) throws -> (data: Data, executable: Bool) {
         try check()
         let parts = try relativePath(of: source).split(separator: "/")
         var fd = dup(descriptor.fileDescriptor)
@@ -58,11 +62,12 @@ final class ApprovedCollectionDirectory {
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
         let expected = Self.physicalPath(source.standardizedFileURL.path); var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0, info.st_size <= limit,
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              (!requireSingleLink || info.st_nlink == 1), info.st_size >= 0, info.st_size <= limit,
               Self.path(of: fd) == expected else { throw CocoaError(.fileReadNoPermission) }
         let data = try file.read(upToCount: Int(info.st_size) + 1) ?? Data()
         guard data.count == info.st_size, Self.path(of: fd) == expected else { throw CocoaError(.fileReadCorruptFile) }
         try check()
-        return data
+        return (data, (info.st_mode & 0o111) != 0)
     }
 }

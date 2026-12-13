@@ -175,7 +175,6 @@ public enum YukonRunner {
         guard let text = String(data: data, encoding: .utf8) else { throw YukonSkillError.downloadFailed("Invalid UTF-8") }
         return try writeSkill(text, home: home)
     }
-
     private static func shQuote(_ s: String) -> String { "'\(s.replacingOccurrences(of: "'", with: "'\"'\"'"))'" }
 
     public static func launchCommand(config: YukonRunnerConfig, doorPort: UInt16 = 8742, apiKey: String = "<cloak-app-key>", bundleID: String = "sh.regents.cloak") -> String {

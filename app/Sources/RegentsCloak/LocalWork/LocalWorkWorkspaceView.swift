@@ -5,14 +5,16 @@ import CloakControl
 #if DARKBLOOM
 import CloakDarkbloom
 #endif
+import CloakDoor
 import CloakFFI
 import CloakSupervisor
 import SwiftUI
 /// Top-level Work sphere: collapsible enabled-integrations sidebar + Catalog Gallery overview.
 struct LocalWorkWorkspaceView: View {
-    let settings: AppSettings, supervisor: Supervisor; @Bindable var selection: MainWindowSelection
+    let settings: AppSettings, supervisor: Supervisor, door: Door; @Bindable var selection: MainWindowSelection
     @State private var imd = IMDStore()
     @State private var poidh = PoidhStore()
+    @State private var yukon = YukonStore()
     @State private var antseedNavByProject: [UUID?: AntseedView.Navigation] = [:]
     @State private var taskmarket: TaskmarketStore
     @State private var sidebarOpen = true
@@ -24,6 +26,7 @@ struct LocalWorkWorkspaceView: View {
     init(
         settings: AppSettings,
         supervisor: Supervisor,
+        door: Door,
         selection: MainWindowSelection,
         antseed: @escaping @MainActor () -> AntseedMode,
         darkbloom: @escaping @MainActor () -> DarkbloomMode,
@@ -31,6 +34,7 @@ struct LocalWorkWorkspaceView: View {
     ) {
         self.settings = settings
         self.supervisor = supervisor
+        self.door = door
         self.selection = selection
         self.antseed = antseed
         self.darkbloom = darkbloom
@@ -41,12 +45,14 @@ struct LocalWorkWorkspaceView: View {
     init(
         settings: AppSettings,
         supervisor: Supervisor,
+        door: Door,
         selection: MainWindowSelection,
         antseed: @escaping @MainActor () -> AntseedMode,
         openNotebook: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.settings = settings
         self.supervisor = supervisor
+        self.door = door
         self.selection = selection
         self.antseed = antseed
         self.openNotebook = openNotebook
@@ -187,6 +193,10 @@ struct LocalWorkWorkspaceView: View {
             }
         case .bio:
             BioWorkspaceView(settings: settings, supervisor: supervisor, openNotebook: openNotebook, onExternalURL: { confirmExternalURL = $0 })
+        case .yukon:
+            YukonView(store: yukon, settings: settings, supervisor: supervisor, door: door, visible: isVisible, chatAvailable: chatAvailable) { brief in
+                openDraft(brief, from: LocalWorkTab.yukon.rawValue, tab: .yukon)
+            }
         }
     }
 
