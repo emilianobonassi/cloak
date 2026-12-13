@@ -778,3 +778,320 @@ fn stage2_local_only_two_agent_handoff_demo_and_adversarial_checks() {
         .unwrap_err();
     assert_eq!(drift_err.code(), "policy_epoch_drift");
 }
+
+#[test]
+fn watchdog_regressions_nondefault_policy_mcp_stale_caller_title_binding_and_output_intersection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let approved_dir = tmp.path().join("approved");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&approved_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    let now = Utc::now();
+
+    // (a) Non-default live policy (tor_running = true, serving_enabled = true) MUST survive
+    //     cloak_pack_get + cloak_pack_rehearse_handoff -> commit_handoff without epoch bump or drift!
+    let mut epoch_store = PolicyEpochStore::open(&data_dir);
+    let non_default_dims = PolicyDimensions {
+        security_profile: SecurityProfile::AnonCloud,
+        tor_running: true,
+        serving_enabled: true,
+        spend_daily_remaining_micro_usd: Some(2_500_000),
+        ..Default::default()
+    };
+    let live_policy = epoch_store.observe(non_default_dims.clone(), now).unwrap();
+    assert_eq!(live_policy.policy_epoch, 1);
+
+    let mut pack_store = ProjectContextPackStore::open(&data_dir).unwrap();
+    let project_id = Uuid::new_v4();
+
+    // (d1) upsert_pack MUST ignore caller-injected handoff_artifacts (prevents /etc/hosts injection!).
+    let injected = cloak_core::HandoffArtifactRecord {
+        artifact_id: Uuid::new_v4(),
+        file_name: "/etc/hosts".into(),
+        relative_path: "/etc/hosts".into(),
+        sha256: "00".repeat(32),
+        title: "Injected".into(),
+        created_by_principal: "Attacker".into(),
+        created_by_harness: None,
+        created_at: now,
+        bytes: 10,
+        receipt_id: Uuid::new_v4(),
+    };
+    let pack = pack_store
+        .upsert_pack(
+            ProjectContextPack {
+                project_id,
+                name: "Watchdog Regressions".into(),
+                pack_version: 1,
+                pack_sha256: String::new(),
+                approved_folders: vec![approved_dir.to_string_lossy().into_owned()],
+                output_folder: None,
+                private_terms: vec![],
+                local_notes: "Non-default posture test".into(),
+                allowed_providers: vec![],
+                max_task_cost_micro_usd: None,
+                handoff_artifacts: vec![injected],
+                updated_at: now,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(pack.handoff_artifacts.is_empty(), "upsert_pack must strip caller-injected handoff_artifacts");
+
+    // (d2) Symlink pointing to a refused secret path (.env) MUST fail closed after canonicalization!
+    #[cfg(unix)]
+    {
+        let secret_env = tmp.path().join(".env");
+        fs::write(&secret_env, "SECRET=1").unwrap();
+        let innocent_link = tmp.path().join("innocent-docs");
+        std::os::unix::fs::symlink(&secret_env, &innocent_link).unwrap();
+        let sym_pack = ProjectContextPack {
+            project_id: Uuid::new_v4(),
+            name: "Symlink Secret".into(),
+            pack_version: 1,
+            pack_sha256: String::new(),
+            approved_folders: vec![innocent_link.to_string_lossy().into_owned()],
+            output_folder: None,
+            private_terms: vec![],
+            local_notes: String::new(),
+            allowed_providers: vec![],
+            max_task_cost_micro_usd: None,
+            handoff_artifacts: vec![],
+            updated_at: now,
+        };
+        assert_eq!(pack_store.upsert_pack(sym_pack, now).unwrap_err().code(), "secret_file_refused");
+    }
+
+    let claude = app_principal("Claude Code", "claude-code");
+    let mcp_ctx = AgentHomeMcpContext {
+        principal_id: Some(claude.principal_id),
+        caller_label: claude.label.clone(),
+        harness_id: claude.harness_id.clone(),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::AnonCloud),
+        offline_session_enforced: false,
+    };
+    let got = dispatch_agent_home_mcp_tool(&data_dir, "cloak_pack_get", &json!({"projectId": project_id}), &mcp_ctx).unwrap();
+    assert_eq!(got["policyEpoch"], json!(1));
+    let rehearsed = dispatch_agent_home_mcp_tool(
+        &data_dir,
+        "cloak_pack_rehearse_handoff",
+        &json!({"projectId": project_id, "title": "Approved Title", "content": "Verified body."}),
+        &mcp_ctx,
+    )
+    .unwrap();
+    let prop: cloak_core::Proposal = serde_json::from_value(rehearsed["proposal"].clone()).unwrap();
+    assert_eq!(prop.policy_epoch, 1);
+    assert_eq!(prop.posture_hash, live_policy.posture_hash);
+
+    // (c) Altered title on commit MUST fail with proposal_hash_mismatch!
+    let owner = owner_principal();
+    assert_eq!(
+        pack_store
+            .commit_handoff_from_approved_proposal(
+                prop.proposal_id,
+                &prop.proposal_hash,
+                &owner,
+                &claude,
+                &live_policy,
+                "Different Malicious Title",
+                "Verified body.",
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "proposal_hash_mismatch"
+    );
+
+    // Committing with exact title + content + non-default live_policy succeeds cleanly AND replay fails!
+    let committed = pack_store
+        .commit_handoff_from_approved_proposal(
+            prop.proposal_id,
+            &prop.proposal_hash,
+            &owner,
+            &claude,
+            &live_policy,
+            "Approved Title",
+            "Verified body.",
+            now,
+        )
+        .unwrap();
+    assert!(committed.receipt.verify());
+    assert_eq!(
+        pack_store
+            .commit_handoff_from_approved_proposal(
+                prop.proposal_id,
+                &prop.proposal_hash,
+                &owner,
+                &claude,
+                &live_policy,
+                "Approved Title",
+                "Verified body.",
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "proposal_not_pending"
+    );
+
+    // (b) Stale caller passing old live_policy AFTER persisted PolicyEpochStore advanced MUST fail closed!
+    let prop2 = pack_store
+        .rehearse_handoff(&claude, &live_policy, project_id, "Stale Policy Test", "Clean text", now)
+        .unwrap();
+    let mut bumped_dims = non_default_dims;
+    bumped_dims.serving_enabled = false;
+    let new_live = epoch_store.observe(bumped_dims, now).unwrap();
+    assert_eq!(new_live.policy_epoch, 2);
+    assert_eq!(
+        pack_store
+            .commit_handoff_from_approved_proposal(
+                prop2.proposal_id,
+                &prop2.proposal_hash,
+                &owner,
+                &claude,
+                &live_policy, // stale snapshot whose self-hash is still valid!
+                "Stale Policy Test",
+                "Clean text",
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "policy_epoch_drift"
+    );
+    // Re-opening pack store verifies Stale was atomically persisted to disk (not dropped on Err!).
+    let mut reopened_after_drift = ProjectContextPackStore::open(&data_dir).unwrap();
+    assert_eq!(
+        reopened_after_drift
+            .commit_handoff_from_approved_proposal(
+                prop2.proposal_id,
+                &prop2.proposal_hash,
+                &owner,
+                &claude,
+                &new_live,
+                "Stale Policy Test",
+                "Clean text",
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "proposal_not_pending"
+    );
+    // Replaying an already-Approved proposal with a stale caller policy MUST return proposal_not_pending
+    // and MUST NOT overwrite historical Approved status to Stale on disk!
+    assert_eq!(
+        reopened_after_drift
+            .commit_handoff_from_approved_proposal(
+                prop.proposal_id,
+                &prop.proposal_hash,
+                &owner,
+                &claude,
+                &live_policy,
+                "Approved Title",
+                "Verified body.",
+                now,
+            )
+            .unwrap_err()
+            .code(),
+        "proposal_not_pending"
+    );
+    let persisted_packs_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(data_dir.join("agent-home").join("packs.json")).unwrap()).unwrap();
+    let prop_status = persisted_packs_json["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["proposalId"].as_str() == Some(&prop.proposal_id.to_string()))
+        .and_then(|p| p["status"].as_str());
+    assert_eq!(prop_status, Some("approved"));
+
+    // (e) Disjoint grant.allowed_output_folder vs project_pack MUST be denied, AND grant.require_tor
+    //     allows LoopbackOnly when !tor_running while rejecting ExternalAllowed!
+    let grant_out = Grant {
+        grant_id: Uuid::new_v4(),
+        parent_grant_id: None,
+        principal_id: claude.principal_id,
+        project_id: Some(project_id),
+        scopes: BTreeSet::from([CapabilityScope::WriteDrafts]),
+        allowed_operations: vec![],
+        allowed_folders: vec![approved_dir.to_string_lossy().into_owned()],
+        allowed_output_folder: Some(outside_dir.to_string_lossy().into_owned()), // disjoint from pack!
+        allowed_recipients: vec![],
+        require_tor: true,
+        budget_micro_usd: None,
+        spent_micro_usd: 0,
+        max_steps: 4,
+        used_steps: 0,
+        max_concurrency: 2,
+        expires_at: Some(now + Duration::hours(1)),
+        revoked_at: None,
+        remaining_uses: None,
+    };
+    let disjoint_out = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: claude.clone(),
+            policy: live_policy.clone(),
+            descriptor: base_descriptor("draft.write", CapabilityScope::WriteDrafts, NetworkRequirement::LoopbackOnly),
+            grant: Some(grant_out.clone()),
+            project_pack: Some(pack.clone()),
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(disjoint_out, AuthorityDecision::Denied { ref code, .. } if code == "output_folder_not_approved"));
+
+    // P2: require_tor grant permits LoopbackOnly even when tor_running == false, and denies ExternalAllowed even in PrivateCloud.
+    let no_tor_private = PolicySnapshot::build(
+        3,
+        PolicyDimensions {
+            security_profile: SecurityProfile::PrivateCloud,
+            tor_running: false,
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let mut tor_grant = grant_out;
+    tor_grant.allowed_output_folder = None;
+    let loopback_ok = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: claude.clone(),
+            policy: no_tor_private.clone(),
+            descriptor: base_descriptor("local.call", CapabilityScope::WriteDrafts, NetworkRequirement::LoopbackOnly),
+            grant: Some(tor_grant.clone()),
+            project_pack: Some(pack.clone()),
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(loopback_ok, AuthorityDecision::Allowed { .. }));
+
+    let clearnet_denied = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: claude,
+            policy: no_tor_private,
+            descriptor: base_descriptor("cloud.clearnet", CapabilityScope::WriteDrafts, NetworkRequirement::ExternalAllowed),
+            grant: Some(tor_grant),
+            project_pack: Some(pack),
+            remote_lease_tools: vec![],
+            requested_folders: vec![],
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(clearnet_denied, AuthorityDecision::Denied { ref code, .. } if code == "tor_required"));
+}

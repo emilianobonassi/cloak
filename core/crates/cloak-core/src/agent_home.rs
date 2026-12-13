@@ -327,6 +327,7 @@ impl PolicySnapshot {
 struct PersistedPolicyEpoch {
     policy_epoch: u64,
     last_posture_hash: String,
+    last_dimensions: Option<PolicyDimensions>,
     updated_at: Option<DateTime<Utc>>,
 }
 
@@ -341,13 +342,38 @@ impl PolicyEpochStore {
         Self { store: SyncedJsonStore::open(path, "PolicyEpochStore", "policy-epoch") }
     }
 
+    pub fn current(&self, now: DateTime<Utc>) -> Result<Option<PolicySnapshot>, AgentHomeError> {
+        let (state, corrupt) = self.store.snapshot();
+        if let Some(reason) = corrupt {
+            return Err(AgentHomeError::Storage(reason));
+        }
+        if state.policy_epoch == 0 {
+            return Ok(None);
+        }
+        let dimensions = state
+            .last_dimensions
+            .ok_or_else(|| AgentHomeError::integrity("corrupt_policy_epoch", "Persisted PolicyEpochStore is missing PolicyDimensions."))?;
+        let snapshot = PolicySnapshot {
+            policy_epoch: state.policy_epoch,
+            posture_hash: state.last_posture_hash,
+            dimensions,
+            hard_blocked_scopes: default_hard_blocked_scopes(),
+            captured_at: state.updated_at.unwrap_or(now),
+        };
+        ensure(snapshot.verify_hash(), || AgentHomeError::integrity("corrupt_policy_epoch", "Persisted PolicyEpochStore failed postureHash verification."))?;
+        Ok(Some(snapshot))
+    }
+
     pub fn observe(&mut self, dimensions: PolicyDimensions, now: DateTime<Utc>) -> Result<PolicySnapshot, AgentHomeError> {
         let posture_hash = dimensions.canonical_hash()?;
         let epoch = self.store.mutate_locked(AgentHomeError::Storage, |state| {
             if state.policy_epoch == 0 || state.last_posture_hash != posture_hash {
                 state.policy_epoch = state.policy_epoch.saturating_add(1);
                 state.last_posture_hash = posture_hash.clone();
+                state.last_dimensions = Some(dimensions.clone());
                 state.updated_at = Some(now);
+            } else if state.last_dimensions.is_none() {
+                state.last_dimensions = Some(dimensions.clone());
             }
             Ok(state.policy_epoch)
         })?;
@@ -754,7 +780,17 @@ fn evaluate_authority_inner(req: &AuthorityCheckRequest, now: DateTime<Utc>) -> 
     ensure(grant.principal_id == req.principal.principal_id, || AgentHomeError::denied("principal_mismatch", "Grant belongs to a different principal."))?;
     ensure(req.descriptor.required_scopes.iter().all(|s| grant.scopes.contains(s)), || AgentHomeError::denied("scope_not_granted", "Grant does not cover all required capability scopes."))?;
     ensure(grant.allowed_operations.is_empty() || grant.allowed_operations.contains(&req.descriptor.op_id), || AgentHomeError::denied("operation_not_allowed", "Operation is outside grant allowlist."))?;
-    ensure(!grant.require_tor || req.descriptor.network_requirement == NetworkRequirement::None || req.policy.dimensions.tor_running, || AgentHomeError::denied("tor_required", "Grant requires Tor transport."))?;
+    if grant.require_tor {
+        match req.descriptor.network_requirement {
+            NetworkRequirement::None | NetworkRequirement::LoopbackOnly => {}
+            NetworkRequirement::TorRequired => {
+                ensure(req.policy.dimensions.tor_running, || AgentHomeError::denied("tor_required", "Grant requires active Tor transport."))?;
+            }
+            NetworkRequirement::ExternalAllowed => {
+                return Err(AgentHomeError::denied("tor_required", "Grant requires Tor transport and prohibits clearnet operations."));
+            }
+        }
+    }
     ensure(grant.used_steps < grant.max_steps, || AgentHomeError::denied("max_steps_exceeded", "Grant step ceiling reached."))?;
     ensure(req.active_concurrency < grant.max_concurrency, || AgentHomeError::denied("max_concurrency_exceeded", "Grant concurrency ceiling reached."))?;
     if let Some(ref pack) = req.project_pack {
@@ -773,6 +809,13 @@ fn evaluate_authority_inner(req: &AuthorityCheckRequest, now: DateTime<Utc>) -> 
         (None, Some(grant_out)) => Some(grant_out.clone()),
         (None, None) => req.project_pack.as_ref().and_then(|p| p.output_folder.clone()),
     };
+    if let (Some(out), Some(pack)) = (&effective_output_folder, &req.project_pack) {
+        let pack_allows = match &pack.output_folder {
+            Some(pack_out) => out == pack_out,
+            None => pack.approved_folders.contains(out),
+        };
+        ensure(pack_allows, || AgentHomeError::denied("output_folder_not_approved", "Output folder falls outside Project Context Pack ∩ Grant boundary."))?;
+    }
     if let Some(ref recipient) = req.requested_recipient {
         let in_grant = grant.allowed_recipients.is_empty() || grant.allowed_recipients.iter().any(|r| r.eq_ignore_ascii_case(recipient));
         let in_pack = req.project_pack.as_ref().is_none_or(|p| p.allowed_providers.is_empty() || p.allowed_providers.iter().any(|x| x.eq_ignore_ascii_case(recipient)));
@@ -915,8 +958,11 @@ impl ProjectContextPackStore {
                 continue;
             }
             let path = Path::new(trimmed);
-            ensure(!is_refused_secret_file(path), || AgentHomeError::denied("secret_file_refused", format!("Refused sensitive path '{trimmed}' in Project Context Pack.")))?;
             let canonical = canonical_string(path);
+            ensure(
+                !is_refused_secret_file(path) && !is_refused_secret_file(Path::new(&canonical)),
+                || AgentHomeError::denied("secret_file_refused", format!("Refused sensitive path '{trimmed}' in Project Context Pack.")),
+            )?;
             if !deduped.contains(&canonical) {
                 deduped.push(canonical);
             }
@@ -931,13 +977,13 @@ impl ProjectContextPackStore {
         self.store.mutate_locked(AgentHomeError::Storage, |state| {
             if let Some(existing) = state.packs.iter_mut().find(|p| p.project_id == pack.project_id) {
                 pack.pack_version = existing.pack_version.saturating_add(1);
-                if pack.handoff_artifacts.is_empty() {
-                    pack.handoff_artifacts = existing.handoff_artifacts.clone();
-                }
+                // Never accept caller-supplied handoff_artifacts; preserve store-owned verified records only.
+                pack.handoff_artifacts = existing.handoff_artifacts.clone();
                 pack.pack_sha256 = pack.compute_digest()?;
                 *existing = pack.clone();
             } else {
                 pack.pack_version = pack.pack_version.max(1);
+                pack.handoff_artifacts.clear();
                 pack.pack_sha256 = pack.compute_digest()?;
                 state.packs.insert(0, pack.clone());
             }
@@ -978,12 +1024,7 @@ impl ProjectContextPackStore {
             .map(|n| format!("{n}/{file_name}"))
             .unwrap_or_else(|| format!("Pack Private Handoffs/{file_name}"));
         let content_sha256 = sha256_hex(clean_content.as_bytes());
-        let proposal_hash = sha256_prefixed_jcs(&json!({
-            "opId": "cloak_pack_save_handoff", "projectId": pack.project_id, "packSha256": pack.pack_sha256,
-            "fileName": file_name, "title": clean_title, "contentSha256": content_sha256,
-            "policyEpoch": policy.policy_epoch, "postureHash": policy.posture_hash,
-        }))
-        .map_err(|e| AgentHomeError::Storage(format!("proposal hash: {e}")))?;
+        let proposal_hash = handoff_proposal_hash(pack.project_id, &pack.pack_sha256, &file_name, clean_title, &content_sha256, policy)?;
         let proposal = Proposal {
             proposal_id: Uuid::new_v4(),
             principal_id: principal.principal_id,
@@ -1029,35 +1070,52 @@ impl ProjectContextPackStore {
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<HandoffCommitOutcome, AgentHomeError> {
-        let state = self.snapshot()?;
-        let proposal = state.proposals.into_iter().find(|p| p.proposal_id == proposal_id).ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
-        let pid = proposal.project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
-        let pack = state.packs.into_iter().find(|p| p.project_id == pid).ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {pid}")))?;
-
-        if let Err(err) = proposal.verify_approval(live_policy, &pack.pack_sha256, expected_proposal_hash, approver, now) {
-            if matches!(err.code(), "policy_epoch_drift" | "state_snapshot_drift") {
-                let _ = self.store.mutate_locked(AgentHomeError::Storage, |s| {
-                    if let Some(p) = s.proposals.iter_mut().find(|x| x.proposal_id == proposal_id) {
-                        p.status = ProposalStatus::Stale;
-                    }
-                    Ok(())
-                });
-            }
-            return Err(err);
-        }
-
         let (clean_title, clean_content) = (title.trim(), content.trim());
-        let content_sha256 = sha256_hex(clean_content.as_bytes());
-        let expected_sha = proposal.touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
-        ensure(content_sha256 == expected_sha, || AgentHomeError::integrity("content_digest_mismatch", "Committed handoff bytes differ from rehearsed proposal."))?;
+        ensure(!clean_title.is_empty() && clean_title.chars().count() <= 120, || AgentHomeError::Invalid("Handoff title must be 1..=120 characters.".into()))?;
+        ensure(!clean_content.is_empty() && clean_content.len() <= MAX_HANDOFF_BYTES, || AgentHomeError::Invalid("Handoff content must be 1..=65536 bytes.".into()))?;
         ensure(PrivacyShield::detect_secrets(clean_content).is_empty(), || AgentHomeError::denied("secret_detected", "Refused handoff commit containing credentials."))?;
+        let content_sha256 = sha256_hex(clean_content.as_bytes());
+        let slug = safe_library_slug(clean_title);
+
+        // Verify caller-supplied live_policy matches persisted live PolicyEpochStore (prevents stale-caller bypass).
+        let persisted_policy = PolicyEpochStore::open(&self.data_dir).current(now)?;
+        let persisted_drifted = persisted_policy
+            .as_ref()
+            .is_some_and(|p| p.policy_epoch != live_policy.policy_epoch || p.posture_hash != live_policy.posture_hash);
+
+        // Atomically verify approval, exact title+content proposal_hash, and claim Pending -> Approved under lock.
+        // Return Ok(Err(err)) when marking Stale so SyncedJsonStore persists the Stale transition atomically!
+        let claimed: Result<(Proposal, ProjectContextPack), AgentHomeError> = self.store.mutate_locked(AgentHomeError::Storage, |s| {
+            let prop_idx = s.proposals.iter().position(|p| p.proposal_id == proposal_id).ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+            if s.proposals[prop_idx].status != ProposalStatus::Pending {
+                return Err(AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", s.proposals[prop_idx].status)));
+            }
+            if persisted_drifted {
+                s.proposals[prop_idx].status = ProposalStatus::Stale;
+                return Ok(Err(AgentHomeError::integrity("policy_epoch_drift", "Caller PolicySnapshot is stale against persisted PolicyEpochStore.")));
+            }
+            let pid = s.proposals[prop_idx].project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+            let pack = s.packs.iter().find(|p| p.project_id == pid).cloned().ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {pid}")))?;
+            if let Err(err) = s.proposals[prop_idx].verify_approval(live_policy, &pack.pack_sha256, expected_proposal_hash, approver, now) {
+                if matches!(err.code(), "policy_epoch_drift" | "state_snapshot_drift") {
+                    s.proposals[prop_idx].status = ProposalStatus::Stale;
+                    return Ok(Err(err));
+                }
+                return Err(err);
+            }
+            let expected_sha = s.proposals[prop_idx].touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
+            ensure(content_sha256 == expected_sha, || AgentHomeError::integrity("content_digest_mismatch", "Committed handoff bytes differ from rehearsed proposal."))?;
+            let recomputed = handoff_proposal_hash(pack.project_id, &pack.pack_sha256, &slug, clean_title, &content_sha256, live_policy)?;
+            ensure(recomputed == s.proposals[prop_idx].proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Committed title or payload differs from rehearsed proposalHash."))?;
+            s.proposals[prop_idx].status = ProposalStatus::Approved;
+            Ok(Ok((s.proposals[prop_idx].clone(), pack)))
+        })?;
+        let (proposal, pack) = claimed?;
 
         let target_dir = self.handoff_dir_for(&pack);
         make_owner_only_dir(&target_dir)?;
         check_no_symlinks(&target_dir)?;
-        let (file_name, file_path) = unique_non_overwriting_path(&target_dir, &safe_library_slug(clean_title))?;
-        check_no_symlinks(&file_path)?;
-        write_new_owner_only_file(&file_path, clean_content.as_bytes())?;
+        let file_name = write_unique_owner_only_handoff(&target_dir, &slug, clean_content.as_bytes())?;
 
         let (artifact_id, job_id, receipt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let artifact = HandoffArtifactRecord {
@@ -1104,9 +1162,6 @@ impl ProjectContextPackStore {
             ..Default::default()
         })?;
         let updated_pack = self.store.mutate_locked(AgentHomeError::Storage, |s| {
-            if let Some(p) = s.proposals.iter_mut().find(|x| x.proposal_id == proposal_id) {
-                p.status = ProposalStatus::Approved;
-            }
             let p = s.packs.iter_mut().find(|x| x.project_id == pack.project_id).ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {}", pack.project_id)))?;
             p.handoff_artifacts.insert(0, artifact.clone());
             p.pack_version = p.pack_version.saturating_add(1);
@@ -1120,6 +1175,7 @@ impl ProjectContextPackStore {
     pub fn read_verified_handoff(&self, project_id: Uuid, artifact_id: Uuid) -> Result<VerifiedHandoffReadResult, AgentHomeError> {
         let pack = self.get_pack(project_id)?;
         let artifact = pack.handoff_artifacts.iter().find(|a| a.artifact_id == artifact_id).cloned().ok_or_else(|| AgentHomeError::NotFound(format!("handoff artifact {artifact_id}")))?;
+        ensure_single_normal_filename(&artifact.file_name)?;
         let path = self.handoff_dir_for(&pack).join(&artifact.file_name);
         check_no_symlinks(&path)?;
         let bytes = read_file_no_follow(&path, MAX_HANDOFF_BYTES)?;
@@ -1184,16 +1240,23 @@ pub struct AgentHomeMcpContext {
 
 pub fn dispatch_agent_home_mcp_tool(data_dir: &Path, name: &str, args: &Value, ctx: &AgentHomeMcpContext) -> Result<Value, AgentHomeError> {
     let now = Utc::now();
-    let policy = PolicyEpochStore::open(data_dir).observe(
-        PolicyDimensions {
-            security_profile: ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly),
-            offline_session_enforced: ctx.offline_session_enforced,
-            ..Default::default()
-        },
-        now,
-    )?;
+    let mut epoch_store = PolicyEpochStore::open(data_dir);
+    // Read-only lookup of live PolicySnapshot; only initialize if policy_epoch == 0 so MCP calls never clobber live posture.
+    let policy = match epoch_store.current(now)? {
+        Some(existing) => existing,
+        None => epoch_store.observe(
+            PolicyDimensions {
+                security_profile: ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+                offline_session_enforced: ctx.offline_session_enforced,
+                ..Default::default()
+            },
+            now,
+        )?,
+    };
     if ctx.is_remote {
         policy.allows_remote_bridge()?;
+        ensure(!ctx.offline_session_enforced, || AgentHomeError::denied("offline_session_blocked", "Offline Session blocks Remote MCP Bridge."))?;
+        ensure(ctx.security_profile == Some(SecurityProfile::PrivateCloud), || AgentHomeError::denied("security_profile_blocked", "Remote MCP Bridge requires PrivateCloud posture."))?;
     }
     let mut store = ProjectContextPackStore::open(data_dir)?;
     let pid = if let Some(raw) = args.get("projectId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -1263,30 +1326,59 @@ fn count_private_term_hits(text: &str, private_terms: &[String]) -> usize {
     private_terms.iter().map(|t| t.trim()).filter(|t| t.len() >= 2 && lower.contains(&t.to_ascii_lowercase())).count()
 }
 
-fn unique_non_overwriting_path(dir: &Path, base_slug: &str) -> Result<(String, PathBuf), AgentHomeError> {
+fn handoff_proposal_hash(
+    project_id: Uuid,
+    pack_sha256: &str,
+    file_name: &str,
+    clean_title: &str,
+    content_sha256: &str,
+    policy: &PolicySnapshot,
+) -> Result<String, AgentHomeError> {
+    sha256_prefixed_jcs(&json!({
+        "opId": "cloak_pack_save_handoff", "projectId": project_id, "packSha256": pack_sha256,
+        "fileName": file_name, "title": clean_title, "contentSha256": content_sha256,
+        "policyEpoch": policy.policy_epoch, "postureHash": policy.posture_hash,
+    }))
+    .map_err(|e| AgentHomeError::Storage(format!("proposal hash: {e}")))
+}
+
+fn ensure_single_normal_filename(name: &str) -> Result<(), AgentHomeError> {
+    let mut comps = Path::new(name).components();
+    let ok = !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none();
+    ensure(ok, || AgentHomeError::integrity("unsafe_path", format!("Refused invalid handoff filename '{name}'.")))
+}
+
+fn write_unique_owner_only_handoff(dir: &Path, base_slug: &str, bytes: &[u8]) -> Result<String, AgentHomeError> {
     let stem = base_slug.strip_suffix(".md").unwrap_or(base_slug);
     for idx in 0..1000u32 {
         let name = if idx == 0 { format!("{stem}.md") } else { format!("{stem}-{idx}.md") };
+        ensure_single_normal_filename(&name)?;
         let candidate = dir.join(&name);
-        if !candidate.exists() {
-            return Ok((name, candidate));
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                return Ok(name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     Err(AgentHomeError::Storage("Could not allocate unique non-overwriting handoff filename.".into()))
-}
-
-fn write_new_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), AgentHomeError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 fn read_file_no_follow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AgentHomeError> {
