@@ -7,46 +7,38 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use cloak_core::ai_profile::AiProfileData;
-use cloak_core::attachments::{extract_docx_text, extract_odt_text, extract_rtf_text, inspect_image_attachment};
-use cloak_core::bridge::{BridgeAsset, ChainBalanceInputs, ChainBalanceSummary, CrossRailBridgePolicy, RelayBridgeQuote, is_valid_relay_request_id};
+use cloak_core::bridge::{BridgeAsset, CrossRailBridgePolicy};
 use cloak_core::cloud_usage::{ActivityRangeFilter, CloudActivityEvent, CloudSpendAnalytics, VeniceAccountStatus, build_cloud_spend_analytics, compute_tray_credit_glance, csv_formula_safe, estimate_approx_tokens, estimate_cloud_cost, format_cloud_activity_csv, format_cloud_activity_json};
-use cloak_core::diagnostics::{redact_and_truncate_line, redact_diagnostic_text};
+use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::encrypted_kv_cache::{DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode};
 use cloak_core::firewall::{FirewallLevel, FirewallPreset, FirewallSettingsSnapshot};
 use cloak_core::firewall_demo::run_secret_firewall_demo;
 use cloak_core::gguf::parse_gguf_header_path;
-use cloak_core::gguf_scan::check_gguf_model;
 use cloak_core::job_record::{self, JobRecord};
 use cloak_core::library_archive::{IntelligenceBundle, open_archive_bytes, seal_intelligence_archive};
 use cloak_core::local_models_studio::{ConnectedAppModelSpec, ExecutionProfile, HfInspectConfig, ModelArtifact, PinnedArtifactStore, SmokeCheckRequest, inspect_hf_gguf_repo, inspect_hf_mlx_repo, inspect_local_gguf_file, inspect_local_mlx_dir, is_apple_silicon_host, run_loopback_smoke_check, search_hf_gguf_repos, search_hf_mlx_repos};
-use cloak_core::local_models_workflows::{CompareProfilesRequest, ContextInspectorInput, EscalationBuildRequest, ExtendedEvalRequest, OfflineReadinessInput, OwnedDeviceScope, StagedWorkspaceSession, apply_staged_diff, build_context_inspector_snapshot, build_owned_device_scope_from_regents_account, build_staged_diff_manifest, check_offline_readiness, compare_two_profiles, create_staged_workspace, detect_platform_isolation_posture, export_model_recipe_bundle, export_pinned_models_for_mobile_companion, import_model_recipe_bundle, narrow_owned_device_scope, prepare_cloud_escalation_bundle, run_extended_evaluation};
-use cloak_core::regents_account::RegentsAccountSummary;
+use cloak_core::local_models_workflows::{CompareProfilesRequest, EscalationBuildRequest, ExtendedEvalRequest, OfflineReadinessInput, check_offline_readiness, compare_two_profiles, detect_platform_isolation_posture, export_model_recipe_bundle, export_pinned_models_for_mobile_companion, import_model_recipe_bundle, prepare_cloud_escalation_bundle, run_extended_evaluation};
 use cloak_core::mcp_firewall::{MCPFirewallEngine, MCPFirewallPolicy};
-use cloak_core::models::{DEFAULT_HUGGINGFACE_BASE_URL, ModelDownloadProgress, ModelFileSpec, OFFLINE_DATASETS_JSON, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, RewordingTier, TESTED_LOCAL_MODELS_JSON, check_model_updates, default_user_overrides_path, delete_model_preserving_shared_sidecars, detect_gpu_backend, detect_system_memory_gib, find_curated_model, is_safe_model_id, load_curated_catalog, load_user_model_overrides, local_weight_search_roots, pinned_gguf_fingerprints, recommended_for_hardware, reuse_cached_model_file, rewording_model_for_tier, scan_all_installed_models, scan_installed_models};
+use cloak_core::models::{DEFAULT_HUGGINGFACE_BASE_URL, ModelDownloadProgress, ModelFileSpec, OFFLINE_DATASETS_JSON, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, RewordingTier, TESTED_LOCAL_MODELS_JSON, check_model_updates, default_user_overrides_path, delete_model_preserving_shared_sidecars, detect_gpu_backend, detect_system_memory_gib, find_curated_model, is_safe_model_id, load_curated_catalog, load_user_model_overrides, local_weight_search_roots, recommended_for_hardware, reuse_cached_model_file, rewording_model_for_tier, scan_all_installed_models};
 use cloak_core::neural_pii::{NeuralPiiManager, NeuralSpanDetector};
-use cloak_core::opengradient::{OpenGradientError, OpenGradientSettlementMode, service::OpenGradientService};
-use cloak_core::orbio::{
-    OrbioInfraCallRequest, OrbioPrivateTextRequest, OrbioServingProvider, OrbioToolCallRequest,
-    policy::validate_incognito_openai_compat_request, service::OrbioService,
-};
+use cloak_core::opengradient::{OpenGradientError, service::{OpenGradientDispatchCtx, OpenGradientDispatchError, OpenGradientService}};
+use cloak_core::orbio::{policy::validate_incognito_openai_compat_request, service::{OrbioDispatchCtx, OrbioDispatchError, OrbioService}};
 use cloak_core::prime::{PRIME_LOCAL_SPEND_CAP_DISCLAIMER, parse_prime_models};
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy};
 use cloak_core::provider_catalog::{CatalogStore, SignedCatalog};
 use cloak_core::provider_registry::{ProviderRegistry, RuntimePrivacyContext};
-use cloak_core::task_grant::{GrantEvaluationRequest, TaskGrant};
 use cloak_core::private_inbox::{is_refused_secret_file, safe_library_slug};
-use cloak_core::rag::{LocalFolderRagIndex, MarkdownNoteMetadata, RagHit, extract_safe_query_terms, is_allowed_rag_file};
-use cloak_core::regents_account::{assert_profile_allows_regents_account, canonical_link_poll_message, compute_pkce_s256_challenge, generate_pkce_pair, verify_link_poll_signature};
+use cloak_core::rag::{MarkdownNoteMetadata, extract_safe_query_terms, is_allowed_rag_file};
+use cloak_core::regents_account::{canonical_link_poll_message, compute_pkce_s256_challenge, generate_pkce_pair, verify_link_poll_signature};
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::{DoorRoute, SecurityProfile, evaluate_network_policy_verdict};
-use cloak_core::spend_guard::{CloudSpendSummary, SpendPolicy, SpendReceipt, export_spend_receipts_csv, export_spend_receipts_json, format_diem, format_micro_usd, parse_usd_to_micro, summarize_spend_receipts};
+use cloak_core::spend_guard::SpendPolicy;
 use cloak_core::state::{DEFAULT_DOOR_PORT, SmartPrivatePreset};
 use cloak_core::storage::default_data_dir;
-use cloak_core::surplus::{SurplusChatPolicy, SurplusEip3009Transfer, SurplusPaymentResponse, SurplusPaymentScheme, SurplusPermit2Transfer, SurplusProviderCatalog, SurplusRouteObjective, SurplusTurnReceipt, SurplusX402Terms, build_surplus_chat_headers, build_surplus_model_id, eip3009_signing_digest, encode_exact_payment_signature_header, encode_permit2_payment_signature_header, filter_surplus_request_headers, is_allowed_surplus_url, permit2_signing_digest, recover_eth_signer, sign_eip3009_exact, sign_permit2_upto, surplus_chat_completions_path, validate_permit2_approval_cap};
+use cloak_core::surplus::{SurplusPaymentResponse, SurplusX402Terms};
 use cloak_core::taskmarket::{CallerAuth, DeviceGrantPatch, EvmSecp256k1Signer, TaskmarketConfigPatch, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError, dispatch_taskmarket_action, is_shared_taskmarket_action, taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions};
-use cloak_core::trust_bundle::{AttestationSummary, BuildPosture, ReceiptBundle, ReceiptEntry, formal_verification_catalog, sha256_file_hex, sha256_hex, verify_receipt_bundle_bytes, verify_receipt_bundle_file};
-use cloak_core::vault::{VaultEntry, WalletRecoveryVault, derive_evm_address_from_key, is_valid_evm_address};
+use cloak_core::trust_bundle::{AttestationSummary, BuildPosture, ReceiptBundle, ReceiptEntry, formal_verification_catalog, sha256_hex, verify_receipt_bundle_bytes, verify_receipt_bundle_file};
+use cloak_core::vault::{VaultEntry, WalletRecoveryVault, derive_evm_address_from_key};
 use cloak_core::{AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeModelProfile, TargetShell};
 use cloak_door::anthropic::AnthropicBridge;
 use cloak_door::decisions::{DecisionEngine, DecisionRequest};
@@ -151,13 +143,13 @@ fn default_host_ram_bytes(override_bytes: Option<u64>) -> u64 {
 pub fn dispatch(op: &str, params: Value) -> FfiResult {
     match op.split_once('.').map(|(ns, _)| ns).unwrap_or("") {
         "privacy_shield" | "firewall" | "security_profile" | "scrub_engine" => dispatch_security(op, params),
-        "vault" | "spend" | "bridge" | "surplus" | "trust_bundle" | "job_record" | "cloud_usage" => dispatch_funds_and_cloud(op, params),
+        "vault" | "bridge" | "surplus" | "trust_bundle" | "job_record" | "cloud_usage" => dispatch_funds_and_cloud(op, params),
         "agents" | "mcp_firewall" | "chat" | "anthropic" | "responses" | "diagnostics" => dispatch_agents_and_bridges(op, params),
         "local_ai" => dispatch_local_ai(op, params),
         "models" | "gguf" => dispatch_models(op, params),
-        "attachments" | "rag" | "library_archive" | "private_inbox" | "regents_account" => dispatch_workspace_and_account(op, params),
-        "local_server" | "failover" | "neural_pii" | "decisions" | "kv_cache" | "ai_profile" => dispatch_runtime(op, params),
-        "providers" | "prime" | "catalog" | "openrouter" | "grants" => dispatch_providers(op, params),
+        "rag" | "library_archive" | "private_inbox" | "regents_account" => dispatch_workspace_and_account(op, params),
+        "local_server" | "failover" | "neural_pii" | "decisions" | "kv_cache" => dispatch_runtime(op, params),
+        "providers" | "prime" | "catalog" | "openrouter" => dispatch_providers(op, params),
         "opengradient" => dispatch_opengradient(op, params),
         "taskmarket" => dispatch_taskmarket(op, params),
         "regents_agent" if op == "regents_agent.run" => {
@@ -184,7 +176,6 @@ fn dispatch_security(op: &str, params: Value) -> FfiResult {
         "privacy_shield.detect_secrets" => val(PrivacyShield::detect_secrets(&ffi_params!(params; text: String).text)),
         "privacy_shield.scrub_secrets" => { let (t, c) = PrivacyShield::scrub_secrets(&ffi_params!(params; text: String).text); Ok(json!({ "text": t, "count": c })) }
         "privacy_shield.scan_request_json" => val(PrivacyShield::scan_request_json_for_secrets(&b64_decode(&ffi_params!(params; body_base64: String).body_base64)?)),
-        "privacy_shield.secret_blocked_message" => Ok(json!({ "message": PrivacyShield::secret_blocked_message(&ffi_params!(params; kinds: Vec<String>).kinds) })),
         "privacy_shield.scrub_request_json" => match PrivacyShield::scrub_secrets_in_request_json(&b64_decode(&ffi_params!(params; body_base64: String).body_base64)?) {
             Some((out, count)) => Ok(json!({ "bodyBase64": b64_encode(&out), "count": count })),
             None => Ok(Value::Null),
@@ -237,7 +228,6 @@ fn dispatch_security(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; repo_root: PathBuf, cloak_bin: Option<String>);
             val(ScrubEngine::install_git_pre_commit_hook(&p.repo_root, p.cloak_bin.as_deref().unwrap_or("cloak")).map_err(|e| FfiError::failed("scrub_error", e))?)
         }
-        "scrub_engine.uninstall_git_hook" => Ok(json!({ "removed": ScrubEngine::uninstall_git_pre_commit_hook(&ffi_params!(params; repo_root: PathBuf).repo_root).map_err(|e| FfiError::failed("scrub_error", e))? })),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -262,7 +252,6 @@ fn dispatch_funds_and_cloud(op: &str, params: Value) -> FfiResult {
             for e in &mut payload.entries { e.private_key_hex.zeroize(); }
             out
         }
-        "vault.is_valid_evm_address" => Ok(json!({ "valid": is_valid_evm_address(&ffi_params!(params; address: String).address) })),
         "vault.derive_evm_address" => {
             let key_hex = Zeroizing::new(ffi_params!(params; private_key_hex: String).private_key_hex);
             let raw = Zeroizing::new(hex::decode(key_hex.trim().trim_start_matches("0x")).map_err(|e| FfiError::invalid(format!("invalid hex: {e}")))?);
@@ -272,114 +261,19 @@ fn dispatch_funds_and_cloud(op: &str, params: Value) -> FfiResult {
             Ok(json!({ "address": addr? }))
         }
 
-        // ---- Spend Guard Stateless ----
-        "spend.format_micro_usd" => Ok(json!({ "formatted": format_micro_usd(ffi_params!(params; micro_usd: u64).micro_usd) })),
-        "spend.parse_usd_to_micro" => Ok(json!({ "microUsd": parse_usd_to_micro(&ffi_params!(params; input: String).input) })),
-        "spend.format_diem" => Ok(json!({ "formatted": format_diem(ffi_params!(params; micro_units: u64).micro_units) })),
-        "spend.summarize_receipts" => {
-            let p = ffi_params!(params; receipts: Vec<SpendReceipt>, timeframe: Option<String>, provider_filter: Option<String>, now: Option<String>);
-            val(summarize_spend_receipts(&p.receipts, p.timeframe.as_deref().unwrap_or("30d"), p.provider_filter.as_deref().unwrap_or("all"), parse_timestamp(p.now.as_deref())?))
-        }
-        "spend.export_csv" => Ok(json!({ "csv": export_spend_receipts_csv(&ffi_params!(params; summary: CloudSpendSummary).summary) })),
-        "spend.export_json" => {
-            let b = export_spend_receipts_json(&ffi_params!(params; summary: CloudSpendSummary).summary).map_err(|e| FfiError::failed("serialize", e))?;
-            Ok(json!({ "json": String::from_utf8_lossy(&b) }))
-        }
-
         // ---- Cross-Rail Bridge ----
         "bridge.parse_atomic_amount" => { let p = ffi_params!(params; asset: BridgeAsset, input: String); Ok(json!({ "atomic": p.asset.parse_atomic_amount(&p.input) })) }
         "bridge.parse_stablecoin_micros" => { let p = ffi_params!(params; asset: BridgeAsset, input: String); Ok(json!({ "micros": p.asset.parse_stablecoin_micros(&p.input) })) }
-        "bridge.valid_destinations" => val(ffi_params!(params; asset: BridgeAsset).asset.valid_destinations()),
-        "bridge.validate_quote" => {
-            let p = ffi_params!(params; profile: SecurityProfile, spend_policy: SpendPolicy, origin: BridgeAsset, destination: BridgeAsset, recipient: String, quote: RelayBridgeQuote);
-            match CrossRailBridgePolicy::validate(p.profile, &p.spend_policy, p.origin, p.destination, &p.recipient, &p.quote) {
-                Ok(()) => Ok(json!({ "valid": true })),
-                Err(v) => Ok(json!({ "valid": false, "violation": v.to_string() })),
-            }
-        }
         "bridge.privacy_notice" => { let p = ffi_params!(params; origin: BridgeAsset, destination: BridgeAsset); Ok(json!({ "notice": CrossRailBridgePolicy::privacy_notice(p.origin, p.destination) })) }
         "bridge.circle_alternative_note" => { let p = ffi_params!(params; origin: BridgeAsset, destination: BridgeAsset); Ok(json!({ "note": CrossRailBridgePolicy::circle_alternative_note(p.origin, p.destination) })) }
-        "bridge.is_valid_relay_request_id" => Ok(json!({ "valid": is_valid_relay_request_id(&ffi_params!(params; id: String).id) })),
-        "bridge.chain_balance_summary" => val(ChainBalanceSummary::compute(&ffi_params!(params; inputs: ChainBalanceInputs).inputs)),
-        "bridge.format_usd_2dp" => Ok(json!({ "formatted": ChainBalanceSummary::format_usd_2dp(ffi_params!(params; micro_usd: u64).micro_usd) })),
-        "bridge.format_eth_gwei" => Ok(json!({ "formatted": ChainBalanceSummary::format_eth_gwei(ffi_params!(params; gwei: u64).gwei) })),
 
         // ---- Surplus x402 ----
-        "surplus.validate_policy" => {
-            let p = ffi_params!(params; policy: SurplusChatPolicy, profile: SecurityProfile, catalog: Option<SurplusProviderCatalog>);
-            p.policy.validate(p.profile, p.catalog.as_ref()).map_err(|e| FfiError::failed("surplus_error", e))?;
-            Ok(json!({ "valid": true }))
-        }
-        "surplus.chat_completions_path" => {
-            let p = ffi_params!(params; require_zdr: bool, min_discount_pct: Option<u8>);
-            Ok(json!({ "path": surplus_chat_completions_path(p.require_zdr, p.min_discount_pct).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
-        "surplus.build_chat_headers" => {
-            let p = ffi_params!(params; require_zdr: bool, route_objective: SurplusRouteObjective, min_discount_pct: Option<u8>, api_key: Option<String>, payment_signature: Option<String>);
-            val(build_surplus_chat_headers(p.require_zdr, p.route_objective, p.min_discount_pct, p.api_key.as_deref(), p.payment_signature.as_deref()))
-        }
-        "surplus.build_model_id" => {
-            let p = ffi_params!(params; model: String, require_zdr: bool, min_discount_pct: Option<u8>);
-            Ok(json!({ "modelId": build_surplus_model_id(&p.model, p.require_zdr, p.min_discount_pct).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
-        "surplus.is_allowed_url" => match is_allowed_surplus_url(&ffi_params!(params; url: String).url) {
-            Ok(u) => Ok(json!({ "allowed": true, "normalized": u.to_string() })),
-            Err(e) => Ok(json!({ "allowed": false, "reason": e.to_string() })),
-        },
-        "surplus.filter_request_headers" => val(filter_surplus_request_headers(&ffi_params!(params; headers: BTreeMap<String, String>).headers)),
         "surplus.parse_challenge" => {
             let p = ffi_params!(params; headers: BTreeMap<String, String>, body_base64: Option<String>, prefer_upto: bool);
             let body = match p.body_base64.as_deref() { Some(b) => b64_decode(b)?, None => Vec::new() };
             val(SurplusX402Terms::parse_challenge(&p.headers, &body, p.prefer_upto).map_err(|e| FfiError::failed("surplus_error", e))?)
         }
-        "surplus.enforce_budget" => {
-            let p = ffi_params!(params; terms: SurplusX402Terms, max_turn_micro_usd: u64, spend_policy: Option<SpendPolicy>);
-            p.terms.enforce_budget(p.max_turn_micro_usd, p.spend_policy.as_ref()).map_err(|e| FfiError::failed("surplus_error", e))?;
-            Ok(json!({ "allowed": true }))
-        }
-        "surplus.validate_permit2_approval_cap" => {
-            let p = ffi_params!(params; amount_micro_usd: u64, #[serde(default)] payment_uncertain: bool);
-            validate_permit2_approval_cap(p.amount_micro_usd, p.payment_uncertain).map_err(|e| FfiError::failed("surplus_error", e))?;
-            Ok(json!({ "valid": true }))
-        }
-        "surplus.eip3009_signing_digest" => {
-            let p = ffi_params!(params; transfer: SurplusEip3009Transfer, token_name: String, token_version: String);
-            let d = eip3009_signing_digest(&p.transfer, &p.token_name, &p.token_version).map_err(|e| FfiError::failed("surplus_error", e))?;
-            Ok(json!({ "digestHex": format!("0x{}", hex::encode(d)) }))
-        }
-        "surplus.permit2_signing_digest" => {
-            let d = permit2_signing_digest(&ffi_params!(params; transfer: SurplusPermit2Transfer).transfer).map_err(|e| FfiError::failed("surplus_error", e))?;
-            Ok(json!({ "digestHex": format!("0x{}", hex::encode(d)) }))
-        }
-        "surplus.sign_eip3009_exact" => {
-            let p = ffi_params!(params; private_key_hex: String, transfer: SurplusEip3009Transfer, token_name: String, token_version: String);
-            let key = Zeroizing::new(p.private_key_hex);
-            Ok(json!({ "signatureHex": sign_eip3009_exact(&key, &p.transfer, &p.token_name, &p.token_version).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
-        "surplus.sign_permit2_upto" => {
-            let p = ffi_params!(params; private_key_hex: String, transfer: SurplusPermit2Transfer);
-            let key = Zeroizing::new(p.private_key_hex);
-            Ok(json!({ "signatureHex": sign_permit2_upto(&key, &p.transfer).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
-        "surplus.encode_exact_header" => {
-            let p = ffi_params!(params; terms: SurplusX402Terms, transfer: SurplusEip3009Transfer, signature_hex: String);
-            Ok(json!({ "header": encode_exact_payment_signature_header(&p.transfer, &p.signature_hex, &p.terms).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
-        "surplus.encode_permit2_header" => {
-            let p = ffi_params!(params; terms: SurplusX402Terms, transfer: SurplusPermit2Transfer, signature_hex: String);
-            Ok(json!({ "header": encode_permit2_payment_signature_header(&p.transfer, &p.signature_hex, &p.terms).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
         "surplus.parse_payment_response" => val(SurplusPaymentResponse::parse_headers(&ffi_params!(params; headers: BTreeMap<String, String>).headers)),
-        "surplus.receipt_from_headers" => {
-            let p = ffi_params!(params; requested_model: Option<String>, headers: BTreeMap<String, String>, payment_scheme: Option<SurplusPaymentScheme>);
-            val(SurplusTurnReceipt::from_headers(p.requested_model.as_deref(), &p.headers, p.payment_scheme))
-        }
-        "surplus.recover_eth_signer" => {
-            let p = ffi_params!(params; digest_hex: String, signature_hex: String);
-            let raw = hex::decode(p.digest_hex.trim().trim_start_matches("0x")).map_err(|e| FfiError::invalid(format!("invalid digest hex: {e}")))?;
-            let digest: [u8; 32] = raw.try_into().map_err(|_| FfiError::invalid("digest must be 32 bytes"))?;
-            Ok(json!({ "signer": recover_eth_signer(&digest, &p.signature_hex).map_err(|e| FfiError::failed("surplus_error", e))? }))
-        }
 
         // ---- Trust Bundle ----
         "trust_bundle.build" => {
@@ -498,30 +392,6 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
         "agents.hermes_remote_mcp_validate" | "agents.remote_mcp_validate" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, token: String, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); let token = Zeroizing::new(p.token); val(cloak_core::validate_remote_mcp_token(&p.data_dir.unwrap_or_else(default_data_dir), &token, p.security_profile, p.offline_session_enforced)) }
         "agents.hermes_remote_mcp_scrub_and_record" | "agents.remote_mcp_scrub_and_record" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, lease_id: Uuid, json_utf8: String); let (clean, n) = cloak_core::redact_remote_mcp_json_secrets(p.json_utf8.as_bytes()); cloak_core::record_remote_mcp_call(&p.data_dir.unwrap_or_else(default_data_dir), p.lease_id, n); Ok(json!({ "jsonUtf8": String::from_utf8_lossy(&clean), "secretsRedacted": n })) }
         "agents.build_harness_launch_plan" => { let p = ffi_params!(params; tool: DetectedCodingTool, workspace_path: PathBuf, prompt_seed: String, task_id: String, #[serde(default)] door_port: Option<u16>, custom_template: Option<String>); val(cloak_core::build_harness_launch_plan(&p.tool, &p.workspace_path, &p.prompt_seed, &p.task_id, p.door_port.unwrap_or(DEFAULT_DOOR_PORT), p.custom_template.as_deref())) }
-        "agents.wire_with_model_spec" => {
-            let p = ffi_params!(params;
-                tool: DetectedCodingTool,
-                base_url: String,
-                openai_base_url: String,
-                api_key: String,
-                home_dir: PathBuf,
-                backup_dir: Option<PathBuf>,
-                shell: Option<TargetShell>,
-                data_dir: Option<PathBuf>,
-                artifact_id: Option<String>,
-                model_spec: Option<ConnectedAppModelSpec>
-            );
-            let resolved_spec = p.model_spec.or_else(|| {
-                let store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir));
-                let target_id = p.artifact_id.or(store.data.active_artifact_id.clone());
-                target_id.as_deref().and_then(|id| store.export_connected_app_spec(id))
-            });
-            val(AgentAutoWirer::wire_with_model_spec(
-                &p.tool, &p.base_url, &p.openai_base_url, &p.api_key, &p.home_dir,
-                p.backup_dir.as_deref(), p.shell.unwrap_or_else(TargetShell::current),
-                resolved_spec.as_ref(),
-            ).map_err(|e| FfiError::failed("agent_error", e))?)
-        }
         "mcp_firewall.tokenize_tool_name" => val(MCPFirewallPolicy::tokenize_tool_name(&ffi_params!(params; name: String).name)),
         "mcp_firewall.is_likely_mutating_tool" => Ok(json!({ "mutating": MCPFirewallPolicy::is_likely_mutating_tool(&ffi_params!(params; name: String).name) })),
         "mcp_firewall.config_snippet" => {
@@ -556,7 +426,6 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
 
         // ---- Diagnostics ----
         "diagnostics.redact_text" => Ok(json!({ "redacted": redact_diagnostic_text(&ffi_params!(params; raw: String).raw) })),
-        "diagnostics.redact_and_truncate_line" => { let p = ffi_params!(params; line: String, max_chars: usize); Ok(json!({ "redacted": redact_and_truncate_line(&p.line, p.max_chars) })) }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -595,9 +464,7 @@ fn dispatch_local_ai(op: &str, params: Value) -> FfiResult {
         "local_ai.scan_adoptable_weights" => { let p = ffi_params!(params; home_dir: PathBuf, data_dir: Option<PathBuf>, host_ram_bytes: u64); val(cloak_core::scan_adoptable_local_weights(&p.home_dir, &p.data_dir.unwrap_or_else(default_data_dir), p.host_ram_bytes)) }
         "local_ai.adopt_weight_zero_copy" => { let p = ffi_params!(params; source_path: PathBuf, data_dir: Option<PathBuf>, host_ram_bytes: u64, free_disk_bytes: Option<u64>); val(cloak_core::adopt_local_weight_zero_copy(&p.source_path, &p.data_dir.unwrap_or_else(default_data_dir), p.host_ram_bytes, p.free_disk_bytes).map_err(|e| FfiError::failed("adopt_error", e))?) }
         "local_ai.import_agent_sessions" => { let p = ffi_params!(params; home_dir: PathBuf, #[serde(default)] sources: Vec<String>, #[serde(default = "default_true")] scrub_secrets: bool, #[serde(default = "default_true")] mask_pii: bool, #[serde(default)] private_words: Vec<String>, max_sessions: Option<usize>); val(cloak_core::import_external_agent_sessions(&p.home_dir, &p.sources, p.scrub_secrets, p.mask_pii, &p.private_words, p.max_sessions.unwrap_or(15))) }
-        "local_ai.analyze_prefix_boundary" => { let p = ffi_params!(params; prev_request: Option<Value>, curr_request: Value, usage: Option<Value>); val(cloak_core::analyze_prefix_boundary(p.prev_request.as_ref(), &p.curr_request, p.usage.as_ref())) }
         "local_ai.lora_parse_metric" => { let p = ffi_params!(params; line: String, total_iters: u32, step1_started_ms: Option<u64>, now_ms: u64); val(cloak_core::parse_mlx_lora_metric_line(&p.line, p.total_iters, p.step1_started_ms, p.now_ms)) }
-        "local_ai.lora_evaluate_promotion" => { let p = ffi_params!(params; base_pass_pct: f64, adapter_pass_pct: f64, base_tps: f64, adapter_tps: f64); val(cloak_core::evaluate_lora_promotion(p.base_pass_pct, p.adapter_pass_pct, p.base_tps, p.adapter_tps)) }
         "local_ai.speculative_qualify" => { let p = ffi_params!(params; base_url: String, target_model: String, draft_model: String); val(ffi_runtime().block_on(cloak_core::qualify_speculative_loopback(&p.base_url, &p.target_model, &p.draft_model)).map_err(|e| FfiError::failed("speculative_error", e))?) }
         "local_ai.mcp_tool_defs" => val(cloak_core::local_ai_mcp_tool_definitions()),
         "local_ai.valid_routine_schedule" => val(cloak_core::local_ai_wave2::is_valid_cron_5field(&ffi_params!(params; schedule: String).schedule)),
@@ -629,11 +496,6 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
         "models.offline_datasets" => serde_json::from_str(OFFLINE_DATASETS_JSON).map_err(|e| FfiError::failed("model_error", e)),
         "models.load_catalog" => val(load_curated_catalog(ffi_params!(default params; override_path: Option<PathBuf>).override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?),
         "models.rewording_model" => val(rewording_model_for_tier(ffi_params!(default params; tier: Option<RewordingTier>).tier.unwrap_or(RewordingTier::Standard)).map_err(|e| FfiError::failed("model_error", e))?),
-        "models.scan_installed" => {
-            let p = ffi_params!(params; models_dir: PathBuf, override_path: Option<PathBuf>);
-            val(scan_installed_models(&p.models_dir, p.override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?)
-        }
-        "models.is_safe_model_id" => Ok(json!({ "safe": is_safe_model_id(&ffi_params!(params; model_id: String).model_id) })),
         "models.detect_gpu_backend" => val(detect_gpu_backend()),
         "models.detect_system_memory_gib" => Ok(json!({ "gib": detect_system_memory_gib() })),
         "gguf.inspect" => val(parse_gguf_header_path(&ffi_params!(params; path: PathBuf).path).map_err(|e| FfiError::failed("gguf_error", e))?),
@@ -869,12 +731,6 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
         "models.download_progress" => { let tid = ffi_params!(params; task_id: String).task_id; let e = download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(&tid).cloned().ok_or_else(|| FfiError::new("not_found", format!("download task '{tid}' not found")))?; val(e.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()) }
         "models.download_cancel" => { let tid = ffi_params!(params; task_id: String).task_id; Ok(json!({ "cancelled": download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(&tid).is_some_and(|e| { e.cancel.store(true, Ordering::Relaxed); true }) })) }
         "models.inspect_local_gguf" => { let p = ffi_params!(params; path: PathBuf, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>); val(inspect_local_gguf_file(&p.path, default_host_ram_bytes(p.host_ram_bytes), p.host_free_disk_bytes).map_err(|e| FfiError::failed("studio_error", e))?) }
-        "models.check_gguf" => {
-            let p = ffi_params!(params; path: PathBuf, sha256: Option<String>);
-            let trusted = pinned_gguf_fingerprints().map_err(|e| FfiError::failed("studio_error", e))?;
-            let sha256 = match p.sha256 { Some(s) => s.to_ascii_lowercase(), None => sha256_file_hex(&p.path).map_err(|e| FfiError::failed("studio_error", e))? };
-            val(check_gguf_model(&p.path, &sha256, &trusted).map_err(|e| FfiError::failed("studio_error", e))?)
-        }
         "models.inspect_hf_repo" | "models.inspect_hf_mlx_repo" => {
             let p = ffi_params!(params; repo_ref: String, preferred_file: Option<String>, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool, base_url: Option<String>, bearer_token: Option<String>, is_apple_silicon: Option<bool>, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>);
             let cfg = HfInspectConfig { security_profile: p.security_profile.unwrap_or(SecurityProfile::LocalOnly), offline_session_enforced: p.offline_session_enforced, base_url: p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into()), bearer_token: p.bearer_token, host_ram_bytes: default_host_ram_bytes(p.host_ram_bytes), host_free_disk_bytes: p.host_free_disk_bytes, is_apple_silicon: p.is_apple_silicon.unwrap_or_else(is_apple_silicon_host) };
@@ -918,18 +774,12 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             val(summary)
         }
         "models.compare_profiles" => val(ffi_runtime().block_on(compare_two_profiles(parse_params::<CompareProfilesRequest>(params)?)).map_err(|e| FfiError::failed("studio_error", e))?),
-        "models.context_inspector" => val(build_context_inspector_snapshot(&parse_params::<ContextInspectorInput>(params)?)),
         "models.platform_isolation_posture" => val(detect_platform_isolation_posture()),
-        "models.staged_workspace_create" => { let p = ffi_params!(params; project_root: PathBuf, selected_rel_paths: Vec<String>, staging_root: Option<PathBuf>); val(create_staged_workspace(&p.project_root, &p.selected_rel_paths, &p.staging_root.unwrap_or_else(|| default_data_dir().join("staged-workspaces"))).map_err(|e| FfiError::failed("studio_error", e))?) }
-        "models.staged_workspace_diff" => { let manifest = build_staged_diff_manifest(&ffi_params!(params; session: StagedWorkspaceSession).session).map_err(|e| FfiError::failed("studio_error", e))?; let mobile = manifest.to_mobile_approval_summary(); Ok(json!({ "manifest": manifest, "mobileSummary": mobile })) }
-        "models.staged_workspace_apply" => { let p = ffi_params!(params; session: StagedWorkspaceSession, approved_manifest_sha256: String); val(apply_staged_diff(&p.session, &p.approved_manifest_sha256).map_err(|e| FfiError::failed("studio_error", e))?) }
         "models.offline_readiness" => val(check_offline_readiness(&parse_params::<OfflineReadinessInput>(params)?)),
         "models.prepare_cloud_escalation" => val(prepare_cloud_escalation_bundle(&parse_params::<EscalationBuildRequest>(params)?).map_err(|e| FfiError::failed("studio_error", e))?),
         "models.export_mobile_mesh_models" => val(export_pinned_models_for_mobile_companion(&PinnedArtifactStore::open(&ffi_params!(default params; data_dir: Option<PathBuf>).data_dir.unwrap_or_else(default_data_dir)))),
         "models.export_recipe_bundle" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, artifact_id: String, source_device_label: Option<String>); val(export_model_recipe_bundle(&PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)), &p.artifact_id, p.source_device_label.as_deref().unwrap_or("This device")).map_err(|e| FfiError::failed("studio_error", e))?) }
         "models.import_recipe_bundle" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, recipe_json: String); let mut store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)); let art = import_model_recipe_bundle(&mut store, &p.recipe_json).map_err(|e| FfiError::failed("studio_error", e))?; Ok(json!({ "artifact": art, "store": store.data })) }
-        "models.owned_device_scope_from_account" => { let p = ffi_params!(params; profile: SecurityProfile, account: RegentsAccountSummary, #[serde(default)] selected_device_ids: Vec<String>); val(build_owned_device_scope_from_regents_account(p.profile, &p.account, &p.selected_device_ids).map_err(|e| FfiError::failed("studio_error", e))?) }
-        "models.narrow_owned_device_scope" => { let p = ffi_params!(params; scope: OwnedDeviceScope, subset_device_ids: Vec<String>); val(narrow_owned_device_scope(&p.scope, &p.subset_device_ids)) }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -939,22 +789,10 @@ fn default_rmcp_ttl() -> u32 { 60 }
 #[inline(never)]
 fn dispatch_workspace_and_account(op: &str, params: Value) -> FfiResult {
     match op {
-        // ---- Attachments, RAG, Archive, Inbox ----
-        "attachments.extract_rtf" => Ok(json!({ "text": extract_rtf_text(&b64_decode(&ffi_params!(params; bytes_base64: String).bytes_base64)?).map_err(|e| FfiError::new("attachment_error", e))? })),
-        "attachments.extract_docx" => Ok(json!({ "text": extract_docx_text(&b64_decode(&ffi_params!(params; bytes_base64: String).bytes_base64)?).map_err(|e| FfiError::new("attachment_error", e))? })),
-        "attachments.extract_odt" => Ok(json!({ "text": extract_odt_text(&b64_decode(&ffi_params!(params; bytes_base64: String).bytes_base64)?).map_err(|e| FfiError::new("attachment_error", e))? })),
-        "attachments.inspect_image" => {
-            let p = ffi_params!(params; ext: String, bytes_base64: String);
-            let (mime, (w, h), data_url) = inspect_image_attachment(&p.ext, &b64_decode(&p.bytes_base64)?).map_err(|e| FfiError::new("attachment_error", e))?;
-            Ok(json!({ "mime": mime, "width": w, "height": h, "dataUrl": data_url }))
-        }
+        // ---- RAG, Archive, Inbox ----
         "rag.parse_markdown_metadata" => val(MarkdownNoteMetadata::parse(&ffi_params!(params; markdown: String).markdown)),
         "rag.is_allowed_file" => Ok(json!({ "allowed": is_allowed_rag_file(Path::new(&ffi_params!(params; path: String).path)) })),
         "rag.extract_safe_query_terms" => val(extract_safe_query_terms(&ffi_params!(params; query: String).query)),
-        "rag.format_context_block" => {
-            let p = ffi_params!(params; hits: Vec<RagHit>, max_chars: usize);
-            Ok(json!({ "text": LocalFolderRagIndex::format_context_block(&p.hits, p.max_chars) }))
-        }
         "library_archive.seal_intelligence_archive" => {
             let p = ffi_params!(params; bundle: IntelligenceBundle, password: String);
             let pass = Zeroizing::new(p.password);
@@ -984,10 +822,6 @@ fn dispatch_workspace_and_account(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; public_key_b64: String, signature_b64: String, link_id: String, pkce_verifier: String);
             Ok(json!({ "valid": verify_link_poll_signature(&p.public_key_b64, &p.link_id, &p.pkce_verifier, &p.signature_b64) }))
         }
-        "regents_account.assert_profile_allows" => match assert_profile_allows_regents_account(ffi_params!(params; profile: SecurityProfile).profile) {
-            Ok(()) => Ok(json!({ "allowed": true })),
-            Err(e) => Ok(json!({ "allowed": false, "reason": e.to_string() })),
-        },
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -1054,7 +888,6 @@ fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
             let dir = ffi_params!(default params; dir: Option<PathBuf>).dir.unwrap_or_else(|| EncryptedKvCache::default_dir(&default_data_dir()));
             Ok(json!({ "shredded": get_or_open_kv_cache(dir, None)?.shred_all().map_err(|e| FfiError::failed("kv_cache_error", e))? }))
         }
-        "ai_profile.validate_snapshot" => val(parse_params::<AiProfileData>(params)?),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
@@ -1118,13 +951,6 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
             let cat = p.data_dir.as_deref().map(CatalogStore::new).map(|s| s.load_verified()).unwrap_or_else(SignedCatalog::bundled);
             val(cat)
         }
-        "catalog.verify_and_store" => {
-            let p = ffi_params!(params; data_dir: PathBuf, catalog_json: String, signature_base64: String);
-            let sig = b64_decode(&p.signature_base64)?;
-            let cat = CatalogStore::new(&p.data_dir).verify_and_store(p.catalog_json.as_bytes(), &sig)
-                .map_err(|e| FfiError::failed("catalog_error", e))?;
-            val(cat)
-        }
         "openrouter.zdr_status" => {
             let p = ffi_params!(params; zdr_requested: bool, safety_retention_disabled: Option<bool>);
             let status = cloak_door::OpenRouterZdrStatus::evaluate(p.zdr_requested, p.safety_retention_disabled);
@@ -1155,10 +981,6 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
             }.ok_or_else(|| FfiError::new("pkce_not_found", "Unknown or expired OpenRouter PKCE state."))?;
             let verified_code = sess.verify_callback(&p.state, &p.code, now).map_err(|e| FfiError::new("pkce_invalid", e))?;
             Ok(json!({ "exchangeBody": sess.exchange_request_body(&verified_code), "callbackUrl": sess.callback_url }))
-        }
-        "grants.evaluate" => {
-            let p = ffi_params!(params; grant: TaskGrant, request: GrantEvaluationRequest, now: Option<String>);
-            val(p.grant.evaluate(&p.request, parse_timestamp(p.now.as_deref())?))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
@@ -1341,182 +1163,157 @@ fn default_lora_rank() -> u32 { 16 }
 fn default_one_u32() -> u32 { 1 }
 fn default_quant_bits() -> u8 { 4 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OrbioCtx {
-    data_dir: Option<PathBuf>,
-    profile: SecurityProfile,
-    #[serde(default)]
-    via_tor: bool,
-    tor_socks_proxy: Option<String>,
-}
-impl OrbioCtx {
-    fn open(&self) -> Arc<OrbioService> { get_or_open_orbio_with_tor(self.data_dir.clone(), self.tor_socks_proxy.clone()) }
-}
-
 #[inline(never)]
 fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
-    match op {
-        // ---- Full Orbio Suite (OAuth 2.1, Incognito Private Text, Gateway, Tools, Infra) ----
-        "orbio.status" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>, profile: Option<SecurityProfile>, tor_socks_proxy: Option<String>);
-            val(get_or_open_orbio_with_tor(p.data_dir, p.tor_socks_proxy).suite_status(p.profile.unwrap_or(SecurityProfile::PrivateCloud)))
-        }
-        "orbio.start_oauth" => {
+    let action = op.strip_prefix("orbio.").unwrap_or(op);
+    let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
+    let data_dir = str_opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let tor = str_opt("torSocksProxy").map(str::to_string);
+    let profile: SecurityProfile = params
+        .get("profile")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(SecurityProfile::PrivateCloud);
+    let via_tor = params.get("viaTor").and_then(Value::as_bool).unwrap_or(false);
+    let map_orbio_dispatch = |e: OrbioDispatchError| match e {
+        OrbioDispatchError::InvalidParams(msg) => FfiError::invalid(msg),
+        OrbioDispatchError::Core(err) => orbio_err(err),
+    };
+
+    match action {
+        "status" => val(get_or_open_orbio_with_tor(Some(data_dir), tor).suite_status(profile)),
+        "start_oauth" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, profile: SecurityProfile, redirect_uri: String, #[serde(default)] extra_scopes: Vec<String>);
             val(ffi_runtime().block_on(get_or_open_orbio(p.data_dir).start_oauth(p.profile, &p.redirect_uri, &p.extra_scopes)).map_err(orbio_err)?)
         }
-        "orbio.complete_oauth" => {
-            let p = ffi_params!(params; #[serde(flatten)] ctx: OrbioCtx, state: String, code: String, iss: Option<String>);
-            val(ffi_runtime().block_on(p.ctx.open().complete_oauth(p.ctx.profile, &p.state, &p.code, p.iss.as_deref(), p.ctx.via_tor)).map_err(orbio_err)?)
-        }
-        "orbio.refresh_key_info" => { let c: OrbioCtx = parse_params(params)?; val(ffi_runtime().block_on(c.open().refresh_key_info(c.profile, c.via_tor)).map_err(orbio_err)?) }
-        "orbio.disconnect_local" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>);
-            ffi_runtime().block_on(get_or_open_orbio(p.data_dir).disconnect_local()).map_err(orbio_err)?;
-            Ok(json!({ "disconnected": true }))
-        }
-        "orbio.revoke_upstream" => { let c: OrbioCtx = parse_params(params)?; Ok(json!({ "revoked": ffi_runtime().block_on(c.open().revoke_upstream(c.profile, c.via_tor)).map_err(orbio_err)? })) }
-        "orbio.list_private_models" => { let c: OrbioCtx = parse_params(params)?; val(ffi_runtime().block_on(c.open().list_private_models(c.profile, c.via_tor)).map_err(orbio_err)?) }
-        "orbio.list_gateway_models" => { let c: OrbioCtx = parse_params(params)?; val(ffi_runtime().block_on(c.open().list_gateway_models(c.profile, c.via_tor)).map_err(orbio_err)?) }
-        "orbio.doctor" => {
-            let p = ffi_params!(params; #[serde(flatten)] ctx: OrbioCtx, provider: OrbioServingProvider, model: String);
-            ffi_runtime().block_on(p.ctx.open().doctor(p.ctx.profile, p.provider, &p.model, p.ctx.via_tor)).map_err(orbio_err)
-        }
-        "orbio.run_private_text" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, profile: SecurityProfile, request: OrbioPrivateTextRequest, spend_policy: Option<SpendPolicy>, tor_socks_proxy: Option<String>, #[serde(default)] skip_inner_spend_ledger: bool);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let (svc, pol) = (get_or_open_orbio_with_tor(Some(dir.clone()), p.tor_socks_proxy), p.spend_policy.unwrap_or_default());
-            let ledger = (!p.skip_inner_spend_ledger).then(|| get_or_open_orbio_spend_ledger(&dir));
-            let sink: &dyn cloak_core::SpendSink = match ledger.as_deref() { Some(l) => l, None => &cloak_core::orbio::NoopOrbioSpendSink };
-            val(ffi_runtime().block_on(svc.run_private_text_with_sink(p.profile, &p.request, &pol, sink, |_| {})).map_err(orbio_err)?)
-        }
-        "orbio.cancel" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, operation_id: Option<Uuid>);
-            let svc = get_or_open_orbio(p.data_dir);
-            let cancelled = match p.operation_id { Some(id) => svc.cancel_operation(id), None => svc.cancel_all_active() > 0 };
-            Ok(json!({ "cancelled": cancelled }))
-        }
-        "orbio.list_tools" => { let c: OrbioCtx = parse_params(params)?; val(ffi_runtime().block_on(c.open().list_tools(c.profile, c.via_tor)).map_err(orbio_err)?) }
-        "orbio.call_tool" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, profile: SecurityProfile, request: OrbioToolCallRequest, spend_policy: Option<SpendPolicy>, tor_socks_proxy: Option<String>);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let (svc, ledger, pol) = (get_or_open_orbio_with_tor(Some(dir.clone()), p.tor_socks_proxy), get_or_open_orbio_spend_ledger(&dir), p.spend_policy.unwrap_or_default());
-            val(ffi_runtime().block_on(svc.call_tool_with_sink(p.profile, &p.request, &pol, ledger.as_ref())).map_err(orbio_err)?)
-        }
-        "orbio.list_infra_tools" => { let c: OrbioCtx = parse_params(params)?; val(ffi_runtime().block_on(c.open().list_infra_tools(c.profile, c.via_tor)).map_err(orbio_err)?) }
-        "orbio.call_infra" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, profile: SecurityProfile, request: OrbioInfraCallRequest, spend_policy: Option<SpendPolicy>, tor_socks_proxy: Option<String>);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let (svc, ledger, pol) = (get_or_open_orbio_with_tor(Some(dir.clone()), p.tor_socks_proxy), get_or_open_orbio_spend_ledger(&dir), p.spend_policy.unwrap_or_default());
-            val(ffi_runtime().block_on(svc.call_infra_tool_with_sink(p.profile, &p.request, &pol, ledger.as_ref())).map_err(orbio_err)?)
-        }
-        "orbio.recent_receipts" => val(get_or_open_orbio(ffi_params!(default params; data_dir: Option<PathBuf>).data_dir).recent_receipts()),
-        "orbio.validate_incognito_request" => {
+        "validate_incognito_request" => {
             let (prompt, max_tokens) = validate_incognito_openai_compat_request(&ffi_params!(params; body: Value).body).map_err(orbio_err)?;
             Ok(json!({ "valid": true, "prompt": prompt, "maxTokens": max_tokens }))
         }
-        "orbio.gateway_access_token" => {
-            let c: OrbioCtx = parse_params(params)?;
-            let tok = ffi_runtime().block_on(c.open().oauth().access_token(c.profile, c.via_tor, Utc::now())).map_err(orbio_err)?;
-            Ok(json!({ "accessToken": tok.as_str() }))
-        }
-        "orbio.gateway_http" => {
-            let p = ffi_params!(params; #[serde(flatten)] ctx: OrbioCtx, method: String, suffix: String, body_base64: Option<String>);
+        "gateway_http" => {
+            let p = ffi_params!(params; method: String, suffix: String, body_base64: Option<String>);
             let body_bytes = p.body_base64.as_deref().map(|b64| b64_decode(b64).map_err(|e| FfiError::new("invalid_body", e.message))).transpose()?;
-            let bytes = ffi_runtime().block_on(p.ctx.open().gateway_http(p.ctx.profile, &p.method, &p.suffix, body_bytes.as_deref(), p.ctx.via_tor)).map_err(orbio_err)?;
+            let svc = get_or_open_orbio_with_tor(Some(data_dir), tor);
+            let bytes = ffi_runtime().block_on(svc.gateway_http(profile, &p.method, &p.suffix, body_bytes.as_deref(), via_tor)).map_err(orbio_err)?;
             Ok(json!({ "bodyBase64": b64_encode(&bytes) }))
         }
-        _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
+        other => {
+            let svc = if matches!(other, "disconnect_local" | "cancel") {
+                get_or_open_orbio(Some(data_dir.clone()))
+            } else {
+                get_or_open_orbio_with_tor(Some(data_dir.clone()), tor)
+            };
+            let skip_ledger = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);
+            let ledger = (!skip_ledger && matches!(other, "run_private_text" | "call_tool" | "call_infra"))
+                .then(|| get_or_open_orbio_spend_ledger(&data_dir));
+            let sink: &dyn cloak_core::SpendSink = match ledger.as_deref() {
+                Some(l) => l,
+                None => &cloak_core::orbio::NoopOrbioSpendSink,
+            };
+            let default_pol = SpendPolicy::default();
+            let ctx = OrbioDispatchCtx {
+                profile,
+                via_tor,
+                spend_policy: &default_pol,
+                spend_sink: sink,
+                allow_param_via_tor: true,
+                allow_param_spend_policy: true,
+            };
+            ffi_runtime()
+                .block_on(svc.dispatch_shared_action(other, &params, &ctx))
+                .map_err(map_orbio_dispatch)?
+                .ok_or_else(|| FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}")))
+        }
     }
 }
 
 #[inline(never)]
 fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
+    let action = op.strip_prefix("opengradient.").unwrap_or(op);
     let og_err = |e: OpenGradientError| FfiError::new(e.code(), e.to_string());
     let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
-    let req_str = |k: &str| str_opt(k).ok_or_else(|| FfiError::invalid(format!("{k} is required")));
     let data_dir = str_opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
     let tor = str_opt("torSocksProxy").map(str::to_string);
     // Fail-closed default: missing or malformed profile defaults strictly to LocalOnly.
-    let profile: SecurityProfile = params.get("profile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
+    let profile: SecurityProfile = params
+        .get("profile")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(SecurityProfile::LocalOnly);
     let via_tor = params.get("viaTor").and_then(Value::as_bool).unwrap_or(false);
     let updates_tor = matches!(
-        op,
-        "opengradient.status" | "opengradient.list_active_tees" | "opengradient.opg_status"
-            | "opengradient.opg_approve_permit2" | "opengradient.doctor"
-            | "opengradient.run_private_chat" | "opengradient.run_verified_chat"
+        action,
+        "status" | "list_active_tees" | "opg_status" | "opg_approve_permit2"
+            | "doctor" | "run_private_chat" | "run_verified_chat"
     );
     let svc = if updates_tor {
         cloak_door::providers::shared_opengradient_service(data_dir.clone(), tor)
     } else {
         cloak_door::providers::shared_opengradient_service_existing_tor(data_dir.clone())
     };
-    type OgChatCtx = (Value, SpendPolicy, Option<Arc<Mutex<cloak_core::SpendLedger>>>);
-    let og_chat_ctx = || -> FfiResult<OgChatCtx> {
-        let body = params.get("body").cloned().ok_or_else(|| FfiError::invalid("body JSON is required"))?;
-        let policy = params.get("spendPolicy").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        let skip = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);
-        let ledger = (!skip).then(|| get_or_open_orbio_spend_ledger(&data_dir));
-        Ok((body, policy, ledger))
+    let map_og_dispatch = |e: OpenGradientDispatchError| match e {
+        OpenGradientDispatchError::InvalidParams(msg) => FfiError::invalid(msg),
+        OpenGradientDispatchError::Core(err) => og_err(err),
     };
 
-    match op {
-        "opengradient.status" => val(svc.suite_status(profile, str_opt("walletAddress").map(str::to_string))),
-        "opengradient.set_api_key" => { svc.set_api_key(str_opt("apiKey").map(str::to_string)).map_err(og_err)?; val(svc.suite_status(profile, None)) }
-        "opengradient.disconnect" => { svc.disconnect().map_err(og_err)?; Ok(json!({ "disconnected": true })) }
-        "opengradient.cli_auth_url" => {
-            let port = params.get("callbackPort").and_then(Value::as_u64).unwrap_or(17661) as u16;
-            Ok(json!({ "authUrl": OpenGradientService::build_cli_auth_url(port), "callbackPort": port }))
+    match action {
+        "set_api_key" => {
+            svc.set_api_key(str_opt("apiKey").map(str::to_string)).map_err(og_err)?;
+            val(svc.suite_status(profile, None))
         }
-        "opengradient.start_cli_auth" => {
+        "disconnect" => {
+            svc.disconnect().map_err(og_err)?;
+            Ok(json!({ "disconnected": true }))
+        }
+        "start_cli_auth" => {
             if profile != SecurityProfile::PrivateCloud {
                 return Err(FfiError::new("profile_blocked", profile.refusal_message("OpenGradient")));
             }
             let port = params.get("callbackPort").and_then(Value::as_u64).unwrap_or(17661) as u16;
-            if let Some(prev) = opengradient_cli_auth_task().lock().unwrap_or_else(|e| e.into_inner()).take() { prev.abort(); }
+            if let Some(prev) = opengradient_cli_auth_task().lock().unwrap_or_else(|e| e.into_inner()).take() {
+                prev.abort();
+            }
             let (bound_port, auth_url) = ffi_runtime().block_on(async {
                 tokio::task::yield_now().await;
-                let (listener, bound_port, auth_url) = OpenGradientService::bind_cli_auth_listener(port).await.map_err(|e| FfiError::failed("cli_auth_bind", e))?;
+                let (listener, bound_port, auth_url) = OpenGradientService::bind_cli_auth_listener(port)
+                    .await
+                    .map_err(|e| FfiError::failed("cli_auth_bind", e))?;
                 let svc_bg = Arc::clone(&svc);
                 let handle = tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(120), OpenGradientService::accept_cli_auth_loopback(listener, svc_bg)).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(120),
+                        OpenGradientService::accept_cli_auth_loopback(listener, svc_bg),
+                    )
+                    .await;
                 });
                 *opengradient_cli_auth_task().lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 Ok::<_, FfiError>((bound_port, auth_url))
             })?;
             Ok(json!({ "authUrl": auth_url, "callbackPort": bound_port }))
         }
-        "opengradient.ingest_cli_auth" => { svc.ingest_cli_auth_bundle(params.get("bundle").unwrap_or(&params)).map_err(og_err)?; val(svc.suite_status(profile, None)) }
-        "opengradient.list_models" => val(svc.list_models()),
-        "opengradient.list_active_tees" => val(ffi_runtime().block_on(svc.list_active_tees(profile, via_tor)).map_err(og_err)?),
-        "opengradient.set_pcr_pin" => val(svc.set_pcr_pin(str_opt("pcrHash").map(str::to_string)).map_err(og_err)?),
-        "opengradient.set_settlement_mode" => {
-            let raw = str_opt("settlementMode").unwrap_or("private");
-            let mode = OpenGradientSettlementMode::parse(raw).ok_or_else(|| FfiError::invalid(format!("invalid settlementMode '{raw}'")))?;
-            val(svc.set_settlement_mode(mode).map_err(og_err)?)
+        "ingest_cli_auth" => {
+            svc.ingest_cli_auth_bundle(params.get("bundle").unwrap_or(&params)).map_err(og_err)?;
+            val(svc.suite_status(profile, None))
         }
-        "opengradient.set_relay_url" => val(svc.set_relay_url(req_str("relayUrl")?).map_err(og_err)?),
-        "opengradient.opg_status" => val(ffi_runtime().block_on(svc.opg_wallet_status(profile, req_str("address")?, via_tor)).map_err(og_err)?),
-        "opengradient.opg_approve_permit2" => {
-            let (addr, key, cap) = (req_str("address")?, Zeroizing::new(req_str("privateKeyHex")?.to_string()), req_str("opgCap")?);
-            ffi_runtime().block_on(svc.approve_opg_permit2(profile, &key, addr, cap, via_tor)).map_err(og_err)
-        }
-        "opengradient.doctor" => ffi_runtime().block_on(svc.doctor(profile, str_opt("walletAddress"), via_tor)).map_err(og_err),
-        "opengradient.run_private_chat" => {
-            let (body, policy, ledger) = og_chat_ctx()?;
+        other => {
+            let skip = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);
+            let ledger = (!skip && matches!(other, "run_private_chat" | "run_verified_chat"))
+                .then(|| get_or_open_orbio_spend_ledger(&data_dir));
             let sink = ledger.as_deref().map(|l| l as &dyn cloak_core::SpendSink);
-            val(ffi_runtime().block_on(svc.run_private_ohttp(profile, &body, via_tor, &policy, sink)).map_err(og_err)?)
+            let default_pol = SpendPolicy::default();
+            let ctx = OpenGradientDispatchCtx {
+                profile,
+                via_tor,
+                wallet_address: None,
+                wallet_key: None,
+                spend_policy: &default_pol,
+                spend_sink: sink,
+                allow_param_via_tor: true,
+                allow_param_spend_policy: true,
+                allow_param_wallet: true,
+            };
+            ffi_runtime()
+                .block_on(svc.dispatch_shared_action(other, &params, &ctx))
+                .map_err(map_og_dispatch)?
+                .ok_or_else(|| FfiError::new("unknown_op", format!("unsupported opengradient op: {op}")))
         }
-        "opengradient.run_verified_chat" => {
-            let (body, policy, ledger) = og_chat_ctx()?;
-            let (addr, key) = (req_str("walletAddress")?, Zeroizing::new(req_str("privateKeyHex")?.to_string()));
-            let sm = str_opt("settlementMode").and_then(OpenGradientSettlementMode::parse);
-            let sink = ledger.as_deref().map(|l| l as &dyn cloak_core::SpendSink);
-            val(ffi_runtime().block_on(svc.run_verified_x402(profile, &body, &key, addr, sm, via_tor, &policy, sink)).map_err(og_err)?)
-        }
-        "opengradient.recent_receipts" => val(svc.recent_receipts()),
-        "opengradient.clear_payment_guard" => { svc.clear_expired_or_reconciled_guard(); Ok(json!({ "cleared": true })) }
-        _ => Err(FfiError::new("unknown_op", format!("unsupported opengradient op: {op}"))),
     }
 }

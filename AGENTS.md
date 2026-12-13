@@ -53,6 +53,10 @@ Run every applicable gate before pushing to `main`:
 ## Core Engineering & Honesty Rules
 
 - **4-state honesty (`spec A19`):** Keep **implemented != released != active != enforced** strictly distinct in code, UI copy, docs, and status output. Never write "protected", "private", "audited", or "equivalent" beyond what verified gates establish.
+- **macOS-first design & shipping order (standing rule):**
+  - Design, implement, verify, and ship every new feature, helper integration, or UI workflow to a **stable macOS build first** without blocking macOS delivery on simultaneous Windows/Linux feature ports.
+  - Keep existing shipped Windows and Linux targets compiling and CI-green via clean platform/compile-time boundaries (never break shared Rust crates or existing installers).
+  - Execute dedicated Windows and Linux feature ports only **after** the macOS milestone is stable.
 - **No fallback, ever (`spec REF04`):** When a model, daemon, sandbox, Tor circuit, oracle, spend ledger, or payment prerequisite fails, affected work stops fail-closed.
 - **Prevent known click errors (standing UX rule):** Never leave a button or flow enabled to fail with a predictable error after the user clicks it. Either resolve the missing prerequisite inline inside the triggered flow with live progress (e.g., downloading an uninstalled runtime pack inside the wallet-creation modal and auto-continuing once verified), or disable the control upfront with a clear inline explanation of what must be fixed first.
 - **Full download URLs everywhere (standing UX rule):** Every download shown anywhere in the app (runtime packs, ZK circuits, local models, adapters, offline voices, offline datasets, and updates) MUST show its full, untruncated clickable source/GitHub URL right beside the download control or progress bar.

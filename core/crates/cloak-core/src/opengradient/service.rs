@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{
     OG_AMBIGUOUS_CHARGE_NOTICE, OG_BASE_MAINNET_RPC, OG_CHAT_OHTTP_PATH, OG_CLI_AUTH_URL,
@@ -1006,6 +1006,170 @@ fn ambiguous_io_err(code: &str, e: impl std::fmt::Display) -> OpenGradientError 
     OpenGradientError::Upstream { status: 502, code: code.into(), message: format!("{OG_AMBIGUOUS_CHARGE_NOTICE} ({e})"), retryable: false }
 }
 
+/// Host-supplied trust boundary for shared cross-host OpenGradient action dispatch.
+///
+/// Untrusted WebView hosts (Tauri) MUST use [`Self::fail_closed`] so incoming JSON params
+/// can never override host `profile`, `tor_socks_proxy`, `via_tor`, `spend_policy`, or wallet keys.
+pub struct OpenGradientDispatchCtx<'a> {
+    pub profile: SecurityProfile,
+    pub via_tor: bool,
+    pub wallet_address: Option<&'a str>,
+    pub wallet_key: Option<&'a str>,
+    pub spend_policy: &'a SpendPolicy,
+    pub spend_sink: Option<&'a dyn crate::SpendSink>,
+    pub allow_param_via_tor: bool,
+    pub allow_param_spend_policy: bool,
+    pub allow_param_wallet: bool,
+}
+
+impl<'a> OpenGradientDispatchCtx<'a> {
+    pub fn fail_closed(
+        profile: SecurityProfile,
+        via_tor: bool,
+        wallet_address: Option<&'a str>,
+        wallet_key: Option<&'a str>,
+        spend_policy: &'a SpendPolicy,
+        spend_sink: Option<&'a dyn crate::SpendSink>,
+    ) -> Self {
+        Self {
+            profile,
+            via_tor,
+            wallet_address,
+            wallet_key,
+            spend_policy,
+            spend_sink,
+            allow_param_via_tor: false,
+            allow_param_spend_policy: false,
+            allow_param_wallet: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum OpenGradientDispatchError {
+    InvalidParams(String),
+    Core(OpenGradientError),
+}
+
+impl From<OpenGradientError> for OpenGradientDispatchError {
+    fn from(err: OpenGradientError) -> Self { Self::Core(err) }
+}
+
+fn og_to_val<T: Serialize>(v: T) -> Result<Value, OpenGradientDispatchError> {
+    serde_json::to_value(v).map_err(|e| OpenGradientDispatchError::InvalidParams(e.to_string()))
+}
+
+impl OpenGradientService {
+    /// Shared cross-host dispatcher for OpenGradient actions used by `cloak-ffi` and `windows/src-tauri`.
+    /// Returns `Ok(None)` for host-specific actions (`set_api_key`, `disconnect`, `start_cli_auth`,
+    /// `ingest_cli_auth`, `create_wallet`) that emit OS tray/browser side effects.
+    pub async fn dispatch_shared_action(
+        &self,
+        action: &str,
+        params: &Value,
+        ctx: &OpenGradientDispatchCtx<'_>,
+    ) -> Result<Option<Value>, OpenGradientDispatchError> {
+        let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
+        let via_tor = if ctx.allow_param_via_tor {
+            params.get("viaTor").and_then(Value::as_bool).unwrap_or(ctx.via_tor)
+        } else {
+            ctx.via_tor
+        };
+        let eff_policy = || -> SpendPolicy {
+            if ctx.allow_param_spend_policy {
+                params
+                    .get("spendPolicy")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| ctx.spend_policy.clone())
+            } else {
+                ctx.spend_policy.clone()
+            }
+        };
+        let resolve_wallet_addr = |param_key: &str| -> Option<String> {
+            if ctx.allow_param_wallet {
+                str_opt(param_key).map(str::to_string).or_else(|| ctx.wallet_address.map(str::to_string))
+            } else {
+                ctx.wallet_address.map(str::to_string)
+            }
+        };
+        let resolve_wallet_pair = |addr_key: &str| -> Result<(String, Zeroizing<String>), OpenGradientDispatchError> {
+            if ctx.allow_param_wallet {
+                let addr = str_opt(addr_key)
+                    .or(ctx.wallet_address)
+                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams(format!("{addr_key} is required")))?
+                    .to_string();
+                let key = str_opt("privateKeyHex")
+                    .or(ctx.wallet_key)
+                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("privateKeyHex is required".into()))?
+                    .to_string();
+                Ok((addr, Zeroizing::new(key)))
+            } else {
+                let (Some(addr), Some(key)) = (ctx.wallet_address, ctx.wallet_key) else {
+                    return Err(OpenGradientDispatchError::Core(OpenGradientError::WalletMissing));
+                };
+                Ok((addr.to_string(), Zeroizing::new(key.to_string())))
+            }
+        };
+
+        let out = match action {
+            "status" => og_to_val(self.suite_status(ctx.profile, resolve_wallet_addr("walletAddress")))?,
+            "list_models" => og_to_val(self.list_models())?,
+            "list_active_tees" => og_to_val(self.list_active_tees(ctx.profile, via_tor).await?)?,
+            "set_pcr_pin" => og_to_val(self.set_pcr_pin(str_opt("pcrHash").map(str::to_string))?)?,
+            "set_settlement_mode" => {
+                let raw = str_opt("settlementMode").unwrap_or("private");
+                let mode = OpenGradientSettlementMode::parse(raw)
+                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams(format!("Invalid settlementMode '{raw}'")))?;
+                og_to_val(self.set_settlement_mode(mode)?)?
+            }
+            "set_relay_url" => {
+                let raw = str_opt("relayUrl")
+                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("relayUrl is required".into()))?;
+                og_to_val(self.set_relay_url(raw)?)?
+            }
+            "opg_status" => {
+                let addr = resolve_wallet_addr("address")
+                    .ok_or(OpenGradientDispatchError::Core(OpenGradientError::WalletMissing))?;
+                og_to_val(self.opg_wallet_status(ctx.profile, &addr, via_tor).await?)?
+            }
+            "opg_approve_permit2" => {
+                let (addr, key) = resolve_wallet_pair("address")?;
+                let cap = str_opt("opgCap").unwrap_or("5.0");
+                self.approve_opg_permit2(ctx.profile, &key, &addr, cap, via_tor).await?
+            }
+            "doctor" => {
+                let addr = resolve_wallet_addr("walletAddress");
+                self.doctor(ctx.profile, addr.as_deref(), via_tor).await?
+            }
+            "run_private_chat" => {
+                let body = params
+                    .get("body")
+                    .cloned()
+                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("body JSON is required".into()))?;
+                let pol = eff_policy();
+                og_to_val(self.run_private_ohttp(ctx.profile, &body, via_tor, &pol, ctx.spend_sink).await?)?
+            }
+            "run_verified_chat" => {
+                let body = params
+                    .get("body")
+                    .cloned()
+                    .ok_or_else(|| OpenGradientDispatchError::InvalidParams("body JSON is required".into()))?;
+                let (addr, key) = resolve_wallet_pair("walletAddress")?;
+                let sm = str_opt("settlementMode").and_then(OpenGradientSettlementMode::parse);
+                let pol = eff_policy();
+                og_to_val(self.run_verified_x402(ctx.profile, &body, &key, &addr, sm, via_tor, &pol, ctx.spend_sink).await?)?
+            }
+            "recent_receipts" => og_to_val(self.recent_receipts())?,
+            "clear_payment_guard" => {
+                self.clear_expired_or_reconciled_guard();
+                json!({ "cleared": true })
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,6 +1183,28 @@ mod tests {
     };
     use rustls::client::danger::ServerCertVerifier;
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+
+    #[tokio::test]
+    async fn dispatch_opengradient_fail_closed_blocks_param_via_tor_override() {
+        let dir = std::env::temp_dir().join(format!("cloak-og-fc-{}", Uuid::new_v4()));
+        let svc = OpenGradientService::new(dir.clone(), None);
+        let pol = SpendPolicy::default();
+        let ctx = OpenGradientDispatchCtx::fail_closed(
+            SecurityProfile::PrivateCloud,
+            true,
+            None,
+            None,
+            &pol,
+            None,
+        );
+        // Untrusted JSON attempts to downgrade viaTor to false; fail-closed host ctx must reject without Tor.
+        let err = svc
+            .dispatch_shared_action("list_active_tees", &json!({ "viaTor": false }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpenGradientDispatchError::Core(OpenGradientError::TorNotQualified(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ohttp_single_and_chunked_roundtrip_and_tamper_detection() {

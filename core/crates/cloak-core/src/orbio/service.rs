@@ -18,11 +18,11 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::{
-    AMBIGUOUS_CHARGE_NOTICE, ORBIO_API_V1_BASE, OrbioAccountKeyInfo, OrbioConnectionStatus,
-    OrbioError, OrbioGatewayModel, OrbioInfraCallRequest, OrbioInfraCallResult,
-    OrbioInfraToolSpec, OrbioPendingOAuth, OrbioPrivateModel, OrbioPrivateTextRequest,
-    OrbioPrivateTextResult, OrbioProgressStage, OrbioServingProvider, OrbioSpendSink,
-    OrbioSuiteStatus, OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec,
+    AMBIGUOUS_CHARGE_NOTICE, DEFAULT_ORBIO_PHALA_MODEL, ORBIO_API_V1_BASE, OrbioAccountKeyInfo,
+    OrbioConnectionStatus, OrbioError, OrbioGatewayModel, OrbioInfraCallRequest,
+    OrbioInfraCallResult, OrbioInfraToolSpec, OrbioPendingOAuth, OrbioPrivateModel,
+    OrbioPrivateTextRequest, OrbioPrivateTextResult, OrbioProgressStage, OrbioServingProvider,
+    OrbioSpendSink, OrbioSuiteStatus, OrbioToolCallRequest, OrbioToolCallResult, OrbioToolSpec,
     OrbioVerificationOutcome, OrbioVerificationReceipt, ReservationDropGuard,
     authorize_orbio_spend,
     broker::{ORBIO_BROKER_SENTINEL_TOKEN, OrbioNetworkBroker},
@@ -702,12 +702,181 @@ pub fn parse_gateway_models(body: &[u8]) -> Result<Vec<OrbioGatewayModel>, Orbio
     Ok(out)
 }
 
+/// Host-supplied trust boundary for shared cross-host Orbio action dispatch.
+///
+/// Untrusted WebView hosts (Tauri) MUST construct this via [`Self::fail_closed`] so incoming JSON
+/// params can never override host `profile`, `tor_socks_proxy`, `via_tor`, or `spend_policy`.
+pub struct OrbioDispatchCtx<'a> {
+    pub profile: SecurityProfile,
+    pub via_tor: bool,
+    pub spend_policy: &'a SpendPolicy,
+    pub spend_sink: &'a dyn crate::SpendSink,
+    pub allow_param_via_tor: bool,
+    pub allow_param_spend_policy: bool,
+}
+
+impl<'a> OrbioDispatchCtx<'a> {
+    pub fn fail_closed(
+        profile: SecurityProfile,
+        via_tor: bool,
+        spend_policy: &'a SpendPolicy,
+        spend_sink: &'a dyn crate::SpendSink,
+    ) -> Self {
+        Self {
+            profile,
+            via_tor,
+            spend_policy,
+            spend_sink,
+            allow_param_via_tor: false,
+            allow_param_spend_policy: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum OrbioDispatchError {
+    InvalidParams(String),
+    Core(OrbioError),
+}
+
+impl From<OrbioError> for OrbioDispatchError {
+    fn from(err: OrbioError) -> Self { Self::Core(err) }
+}
+
+fn orbio_to_val<T: serde::Serialize>(v: T) -> Result<Value, OrbioDispatchError> {
+    serde_json::to_value(v).map_err(|e| OrbioDispatchError::InvalidParams(e.to_string()))
+}
+
+impl OrbioService {
+    /// Shared cross-host dispatcher for Orbio actions used by both `cloak-ffi` and `windows/src-tauri`.
+    /// Returns `Ok(None)` for host-specific actions (`status`, `start_oauth`, `gateway_http`, etc.).
+    pub async fn dispatch_shared_action(
+        &self,
+        action: &str,
+        params: &Value,
+        ctx: &OrbioDispatchCtx<'_>,
+    ) -> Result<Option<Value>, OrbioDispatchError> {
+        let via_tor = if ctx.allow_param_via_tor {
+            params.get("viaTor").and_then(Value::as_bool).unwrap_or(ctx.via_tor)
+        } else {
+            ctx.via_tor
+        };
+        let eff_policy = || -> SpendPolicy {
+            if ctx.allow_param_spend_policy {
+                params
+                    .get("spendPolicy")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| ctx.spend_policy.clone())
+            } else {
+                ctx.spend_policy.clone()
+            }
+        };
+        let out = match action {
+            "complete_oauth" => {
+                let state = params.get("state").and_then(Value::as_str).unwrap_or("");
+                let code = params.get("code").and_then(Value::as_str).unwrap_or("");
+                let iss = params.get("iss").and_then(Value::as_str);
+                orbio_to_val(self.complete_oauth(ctx.profile, state, code, iss, via_tor).await?)?
+            }
+            "refresh_key_info" => orbio_to_val(self.refresh_key_info(ctx.profile, via_tor).await?)?,
+            "disconnect_local" => {
+                self.disconnect_local().await?;
+                json!({ "disconnected": true, "status": self.suite_status(ctx.profile) })
+            }
+            "revoke_upstream" => {
+                let revoked = self.revoke_upstream(ctx.profile, via_tor).await?;
+                json!({ "revoked": revoked, "status": self.suite_status(ctx.profile) })
+            }
+            "list_private_models" => orbio_to_val(self.list_private_models(ctx.profile, via_tor).await?)?,
+            "list_gateway_models" => orbio_to_val(self.list_gateway_models(ctx.profile, via_tor).await?)?,
+            "doctor" => {
+                let provider = params
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .and_then(OrbioServingProvider::parse)
+                    .unwrap_or(OrbioServingProvider::Phala);
+                let model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_ORBIO_PHALA_MODEL);
+                self.doctor(ctx.profile, provider, model, via_tor).await?
+            }
+            "run_private_text" => {
+                let raw = params.get("request").unwrap_or(params);
+                let mut req: OrbioPrivateTextRequest = serde_json::from_value(raw.clone())
+                    .map_err(|e| OrbioDispatchError::InvalidParams(format!("invalid private text request: {e}")))?;
+                if !ctx.allow_param_via_tor {
+                    req.via_tor = ctx.via_tor;
+                }
+                let pol = eff_policy();
+                orbio_to_val(self.run_private_text_with_sink(ctx.profile, &req, &pol, ctx.spend_sink, |_| {}).await?)?
+            }
+            "cancel" => {
+                let op_id = params
+                    .get("operationId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let cancelled = match op_id {
+                    Some(id) => self.cancel_operation(id),
+                    None => self.cancel_all_active() > 0,
+                };
+                json!({ "cancelled": cancelled })
+            }
+            "list_tools" => orbio_to_val(self.list_tools(ctx.profile, via_tor).await?)?,
+            "call_tool" => {
+                let raw = params.get("request").unwrap_or(params);
+                let mut req: OrbioToolCallRequest = serde_json::from_value(raw.clone())
+                    .map_err(|e| OrbioDispatchError::InvalidParams(format!("invalid tool request: {e}")))?;
+                if !ctx.allow_param_via_tor {
+                    req.via_tor = ctx.via_tor;
+                }
+                let pol = eff_policy();
+                orbio_to_val(self.call_tool_with_sink(ctx.profile, &req, &pol, ctx.spend_sink).await?)?
+            }
+            "list_infra_tools" => orbio_to_val(self.list_infra_tools(ctx.profile, via_tor).await?)?,
+            "call_infra" => {
+                let raw = params.get("request").unwrap_or(params);
+                let mut req: OrbioInfraCallRequest = serde_json::from_value(raw.clone())
+                    .map_err(|e| OrbioDispatchError::InvalidParams(format!("invalid infra request: {e}")))?;
+                if !ctx.allow_param_via_tor {
+                    req.via_tor = ctx.via_tor;
+                }
+                let pol = eff_policy();
+                orbio_to_val(self.call_infra_tool_with_sink(ctx.profile, &req, &pol, ctx.spend_sink).await?)?
+            }
+            "recent_receipts" => orbio_to_val(self.recent_receipts())?,
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::orbio::broker::WorkerHttpRequest;
     use axum::{Router, extract::State, http::HeaderMap, routing::{get, post}};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn dispatch_orbio_fail_closed_blocks_param_via_tor_override() {
+        let dir = std::env::temp_dir().join(format!("cloak-orbio-fc-{}", Uuid::new_v4()));
+        let svc = OrbioService::new(dir.clone(), None);
+        let pol = SpendPolicy::default();
+        let ctx = OrbioDispatchCtx::fail_closed(
+            SecurityProfile::PrivateCloud,
+            true,
+            &pol,
+            &super::super::NoopOrbioSpendSink,
+        );
+        // Untrusted JSON attempts to downgrade viaTor to false; fail-closed host ctx must reject without Tor.
+        let err = svc
+            .dispatch_shared_action("list_private_models", &json!({ "viaTor": false }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OrbioDispatchError::Core(OrbioError::TorNotQualified(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn policy_enforces_incognito_capability_gate_and_distinct_provider_scopes() {
