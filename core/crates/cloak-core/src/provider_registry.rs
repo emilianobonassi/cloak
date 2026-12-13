@@ -233,13 +233,16 @@ impl ProviderRegistry {
     pub fn evaluate_taxonomy(&self, ctx: &RuntimePrivacyContext) -> EvaluatedPrivacyTaxonomy {
         let platform = PlatformKind::current();
         let providers = self.taxonomy.providers.iter().map(|spec| {
-            let platform_ok = if spec.provider_id == "zkapi" {
-                zkapi_supported_on_platform(platform)
-            } else {
-                spec.catalog_ids.is_empty()
-                    || spec.catalog_ids.iter().any(|cid| self.providers.get(cid).is_none_or(|d| d.supported_platforms.supports(platform)))
-            };
+            let catalog_platform_ok = spec.catalog_ids.is_empty()
+                || spec.catalog_ids.iter().any(|cid| self.providers.get(cid).is_none_or(|d| d.supported_platforms.supports(platform)));
             let modes = spec.modes.iter().map(|m| {
+                let platform_ok = if spec.provider_id == "zkapi" {
+                    zkapi_supported_on_platform(platform)
+                } else if spec.provider_id == "chutes" && m.id == "https" {
+                    true
+                } else {
+                    catalog_platform_ok
+                };
                 let mut runnable = platform_ok && match m.toggle_gate.as_deref() {
                     Some("veniceAllTiers") => ctx.venice_all_tiers, Some("surplusRequireZdr") => ctx.surplus_require_zdr,
                     Some("notSurplusRequireZdr") => !ctx.surplus_require_zdr, Some("engyRequireZdr") => ctx.engy_require_zdr,
