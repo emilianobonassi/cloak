@@ -194,9 +194,16 @@ struct LocalWorkWorkspaceView: View {
         case .bio:
             BioWorkspaceView(settings: settings, supervisor: supervisor, openNotebook: openNotebook, onExternalURL: { confirmExternalURL = $0 })
         case .yukon:
-            YukonView(store: yukon, settings: settings, supervisor: supervisor, door: door, visible: isVisible, chatAvailable: chatAvailable) { brief in
-                openDraft(brief, from: LocalWorkTab.yukon.rawValue, tab: .yukon)
-            }
+            YukonView(
+                store: yukon,
+                settings: settings,
+                supervisor: supervisor,
+                door: door,
+                visible: isVisible,
+                chatAvailable: chatAvailable,
+                openDraft: { brief in openDraft(brief, from: LocalWorkTab.yukon.rawValue, tab: .yukon) },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
         }
     }
 

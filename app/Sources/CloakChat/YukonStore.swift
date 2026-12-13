@@ -8,17 +8,28 @@ public struct YukonTrackState: Codable, Sendable {
     public var history: YukonHistory?
     public var resultsDate: Date?
     public var savedReceipt: YukonPinnedReceipt?
+    public var experiments: [YukonExperiment]
 
     public init(
-        candidates: [YukonCandidate] = [],
-        history: YukonHistory? = nil,
-        resultsDate: Date? = nil,
-        savedReceipt: YukonPinnedReceipt? = nil
+        candidates: [YukonCandidate] = [], history: YukonHistory? = nil,
+        resultsDate: Date? = nil, savedReceipt: YukonPinnedReceipt? = nil,
+        experiments: [YukonExperiment] = []
     ) {
         self.candidates = candidates
         self.history = history
         self.resultsDate = resultsDate
         self.savedReceipt = savedReceipt
+        self.experiments = experiments
+    }
+
+    private enum CodingKeys: String, CodingKey { case candidates, history, resultsDate, savedReceipt, experiments }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        candidates = try c.decodeIfPresent([YukonCandidate].self, forKey: .candidates) ?? []
+        history = try c.decodeIfPresent(YukonHistory.self, forKey: .history)
+        resultsDate = try c.decodeIfPresent(Date.self, forKey: .resultsDate)
+        savedReceipt = try c.decodeIfPresent(YukonPinnedReceipt.self, forKey: .savedReceipt)
+        experiments = try c.decodeIfPresent([YukonExperiment].self, forKey: .experiments) ?? []
     }
 }
 
@@ -27,17 +38,27 @@ public struct YukonCacheFile: Codable, Sendable {
     public var catalogDate: Date?
     public var selected: YukonTrack?
     public var byTrack: [UUID: YukonTrackState]
+    public var campaign: YukonCampaignPlan
 
     public init(
-        tracks: [YukonTrack] = [],
-        catalogDate: Date? = nil,
-        selected: YukonTrack? = nil,
-        byTrack: [UUID: YukonTrackState] = [:]
+        tracks: [YukonTrack] = [], catalogDate: Date? = nil, selected: YukonTrack? = nil,
+        byTrack: [UUID: YukonTrackState] = [:], campaign: YukonCampaignPlan = YukonCampaignPlan()
     ) {
         self.tracks = tracks
         self.catalogDate = catalogDate
         self.selected = selected
         self.byTrack = byTrack
+        self.campaign = campaign
+    }
+
+    private enum CodingKeys: String, CodingKey { case tracks, catalogDate, selected, byTrack, campaign }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tracks = try c.decodeIfPresent([YukonTrack].self, forKey: .tracks) ?? []
+        catalogDate = try c.decodeIfPresent(Date.self, forKey: .catalogDate)
+        selected = try c.decodeIfPresent(YukonTrack.self, forKey: .selected)
+        byTrack = try c.decodeIfPresent([UUID: YukonTrackState].self, forKey: .byTrack) ?? [:]
+        campaign = try c.decodeIfPresent(YukonCampaignPlan.self, forKey: .campaign) ?? YukonCampaignPlan()
     }
 }
 
@@ -50,13 +71,9 @@ public struct YukonFFIReply: Decodable, Sendable {
     public let retryAfterSecs: UInt64?
 
     public init(
-        kind: String,
-        tracks: [YukonTrack]? = nil,
-        submissions: [YukonReceipt]? = nil,
-        leaderboard: YukonLeaderboard? = nil,
-        content: String? = nil,
-        fetchedAt: String? = nil,
-        retryAfterSecs: UInt64? = nil
+        kind: String, tracks: [YukonTrack]? = nil, submissions: [YukonReceipt]? = nil,
+        leaderboard: YukonLeaderboard? = nil, content: String? = nil,
+        fetchedAt: String? = nil, retryAfterSecs: UInt64? = nil
     ) {
         self.kind = kind
         self.tracks = tracks
@@ -122,6 +139,7 @@ public final class YukonStore {
     public typealias CancelHandler = @Sendable (_ requestID: String) -> Void
     public typealias WriteStateHandler = @Sendable (_ data: Data, _ file: URL) throws -> Void
     public typealias WriteSkillHandler = @Sendable (_ content: String) throws -> [URL]
+    public typealias PreflightHandler = @Sendable (_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply
 
     public var page = Page.challenges {
         didSet {
@@ -160,6 +178,7 @@ public final class YukonStore {
     private let invokeCancel: CancelHandler
     private let writeState: WriteStateHandler
     private let writeSkill: WriteSkillHandler
+    private let invokePreflight: PreflightHandler
     private var stateFile: URL { directory.appending(path: "state.json") }
 
     public var hasUnsavedChanges: Bool { cacheNeedsSave || !pendingReceipts.isEmpty }
@@ -168,6 +187,12 @@ public final class YukonStore {
     public var unsavedReceipt: YukonReceipt? { cache.selected.flatMap { pendingReceipts[$0.id]?.receipt } }
     public var isBusy: Bool { activeOp != .idle }
     public var canInspect: Bool { cache.selected?.canInspect == true && selectedInCatalog }
+
+    public var bestLocalMedianMs: Double? {
+        let medians = trackState.experiments.compactMap(\.medianMs)
+        guard !medians.isEmpty else { return nil }
+        return cache.selected?.higherIsBetter == true ? medians.max() : medians.min()
+    }
 
     public var savedReceiptChanged: Bool {
         guard let saved = trackState.savedReceipt?.receipt,
@@ -190,7 +215,8 @@ public final class YukonStore {
         invokeRead: ReadHandler? = nil,
         invokeCancel: CancelHandler? = nil,
         writeState: WriteStateHandler? = nil,
-        writeSkill: WriteSkillHandler? = nil
+        writeSkill: WriteSkillHandler? = nil,
+        invokePreflight: PreflightHandler? = nil
     ) {
         self.directory = directory
         self.now = now
@@ -198,6 +224,7 @@ public final class YukonStore {
         self.invokeCancel = invokeCancel ?? Self.defaultCancel
         self.writeState = writeState ?? { try Places.writeOwnerOnlyAtomically($0, to: $1) }
         self.writeSkill = writeSkill ?? { try YukonRunner.writeSkill($0) }
+        self.invokePreflight = invokePreflight ?? Self.defaultPreflight
     }
 
     public func isRateLimited(at date: Date? = nil) -> Bool {
@@ -321,7 +348,6 @@ public final class YukonStore {
         if persistCache() {
             pendingReceipts[id] = nil
         } else {
-            // Keep previous persisted receipt intact until storage write succeeds.
             cache.byTrack[id]?.savedReceipt = previous
             pendingReceipts[id] = pinned
         }
@@ -352,6 +378,139 @@ public final class YukonStore {
                 cache.byTrack[id]?.savedReceipt = prev
             }
         }
+    }
+
+    @discardableResult
+    public func addExperiment(lens: YukonLens, hypothesis: String, targetFile: String = "", baselineMs: Double? = nil) -> YukonExperiment? {
+        guard let trackID = cache.selected?.id else { return nil }
+        let trimmed = hypothesis.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let validBaseline = baselineMs.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let exp = YukonExperiment(
+            createdAt: now(),
+            lens: lens,
+            hypothesis: String(trimmed.prefix(240)),
+            targetFile: String(targetFile.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)),
+            baselineMs: validBaseline
+        )
+        var list = cache.byTrack[trackID]?.experiments ?? []
+        list.insert(exp, at: 0)
+        if list.count > 100 { list = Array(list.prefix(100)) }
+        cache.byTrack[trackID, default: .init()].experiments = list
+        persistCache()
+        return exp
+    }
+
+    public func recordTrial(_ valueMs: Double, for experimentID: UUID) {
+        guard let trackID = cache.selected?.id, valueMs.isFinite, valueMs > 0 else { return }
+        guard let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
+        var trials = cache.byTrack[trackID]?.experiments[idx].trialsMs ?? []
+        if trials.count >= 20 { trials.removeFirst() }
+        trials.append(valueMs)
+        cache.byTrack[trackID]?.experiments[idx].trialsMs = trials
+        persistCache()
+    }
+
+    public func updateExperimentStatus(_ status: YukonExperiment.Status, for experimentID: UUID, attribution: YukonObservedAttribution? = nil) {
+        guard let trackID = cache.selected?.id,
+              let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
+        cache.byTrack[trackID]?.experiments[idx].status = status
+        if let attr = attribution, attr.hasTraffic {
+            cache.byTrack[trackID]?.experiments[idx].observedModel = attr.modelSummary
+            cache.byTrack[trackID]?.experiments[idx].observedRoute = attr.routeSummary
+            cache.byTrack[trackID]?.experiments[idx].observedSpendMicroUSD = attr.chargedMicroUSD
+        }
+        persistCache()
+    }
+
+    public func deleteExperiment(_ experimentID: UUID) {
+        guard let trackID = cache.selected?.id else { return }
+        cache.byTrack[trackID]?.experiments.removeAll { $0.id == experimentID }
+        persistCache()
+    }
+
+    public func updateCampaign(_ mutate: (inout YukonCampaignPlan) -> Void) {
+        mutate(&cache.campaign)
+        persistCache()
+    }
+
+    public func buildScrubbedExport(
+        kind: YukonExportKind,
+        track: YukonTrack,
+        experiment: YukonExperiment? = nil,
+        receipt: YukonReceipt? = nil,
+        attribution: YukonObservedAttribution = .empty,
+        privateTerms: [String] = []
+    ) async -> (text: String, scrubbedCount: Int)? {
+        var lines: [String] = [
+            "## Yukon \(kind.rawValue) — \(track.title)",
+            "- Benchmark: `\(track.name)` (`\(track.id.uuidString.lowercased())`)",
+            "- Metric: \(track.measure)",
+        ]
+        if let exp = experiment {
+            lines.append("- Lens: \(exp.lens.title) · Status: \(exp.status.rawValue)")
+            lines.append("- Hypothesis: \(exp.hypothesis)")
+            if !exp.targetFile.isEmpty { lines.append("- Target path: `\(exp.targetFile)`") }
+            if let med = exp.medianMs {
+                let unit = track.labinius ? " ms" : ""
+                lines.append(String(format: "- Local dev estimate (UNVERIFIED, %d trials): %.3f%@ p50", exp.validTrialsMs.count, med, unit))
+            }
+            if !exp.notes.isEmpty { lines.append("- Notes: \(exp.notes)") }
+        }
+        if let row = receipt {
+            lines.append("- Receipt: `\(row.id.uuidString.lowercased())` · Decision: \(row.decision) · Official score: \(row.score ?? "Unavailable")")
+            if let claimed = row.claimedScoreText { lines.append("- Claimed score: \(claimed)") }
+            if let rev = row.evaluatedRev ?? row.submittedRev { lines.append("- Revision: `\(rev)`") }
+        }
+        let deadEnds = (cache.byTrack[track.id]?.experiments ?? []).filter { $0.status == .deadEnd }.prefix(5)
+        if !deadEnds.isEmpty {
+            lines.append("- Dead ends falsified:")
+            for dead in deadEnds { lines.append("  - [\(dead.lens.title)] \(dead.hypothesis)") }
+        }
+        if attribution.hasTraffic {
+            let usd = ArcUSDC(microUnits: attribution.chargedMicroUSD).formattedUSD
+            lines.append("- Observed via Cloak Incognito (this session): model=\(attribution.modelSummary); route=\(attribution.routeSummary); requests=\(attribution.requestCount); tokens=\(attribution.promptTokens + attribution.completionTokens); spend=\(usd); TEE-verified=\(attribution.teeVerifiedCount)")
+        } else {
+            lines.append("- Actual solver model: Unknown (no Cloak Incognito traffic observed this session)")
+        }
+        lines.append("- Trace capture: Unknown (Cloak does not invoke the Yukon CLI)")
+        let raw = lines.joined(separator: "\n")
+        do {
+            let reply = try await invokePreflight(raw, privateTerms)
+            guard let clean = reply.scrubbedNotes else {
+                notice = "Privacy Shield couldn’t scrub this draft. Retry before copying or sending."
+                return nil
+            }
+            return (clean, reply.scrubbedCount)
+        } catch {
+            notice = "Privacy Shield couldn’t scrub this draft. Retry before copying or sending."
+            return nil
+        }
+    }
+
+    private static func safeComment(_ raw: String, limit: Int = 120) -> String {
+        let scalars = raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }.joined()
+        return String(scalars.trimmingCharacters(in: .whitespaces).prefix(limit))
+    }
+
+    public func buildGuardedAgentCommand(
+        config: YukonRunnerConfig, track: YukonTrack, doorPort: UInt16 = 8742, apiKey: String = "<cloak-app-key>"
+    ) -> String {
+        let campaign = cache.campaign
+        let title = Self.safeComment(track.title)
+        let cap = ArcUSDC.parseUSD(campaign.budgetCapUSD)?.formattedUSD ?? "unset"
+        let fleet = Self.safeComment(config.fleetID, limit: 64)
+        var tuned = config
+        tuned.benchmark = Self.safeComment(track.name)
+        tuned.fleetID = fleet
+        let base = YukonRunner.launchCommand(config: tuned, doorPort: doorPort, apiKey: apiKey)
+        let header = [
+            "# Copy-only guarded Cloak Incognito research command (never auto-run by Cloak)",
+            "# Track: \(title) (\(track.id.uuidString.lowercased()))",
+            "# Campaign envelope: cap=\(cap) · funding=\(campaign.fundingRail.rawValue) · stealth_cloud=\(campaign.stealthPrivateCloudOnly ? "on" : "off") · local_hybrid=\(campaign.localHybridTriage ? "on" : "off")",
+            "# Regents: keyfleet=\(campaign.syncKeyfleet ? (fleet.isEmpty ? "set-fleet-id" : fleet) : "off") · techtree=\(campaign.logTechtree ? "on" : "off") · patchbay=\(campaign.usePatchbayFixes ? "on" : "off") · human_approval=required · trace_capture=off",
+        ].joined(separator: "\n")
+        return "\(header)\n\(base)"
     }
 
     public func inspect(_ root: URL, for track: YukonTrack, reviewing: YukonCandidate? = nil) {
@@ -489,8 +648,6 @@ public final class YukonStore {
         guard var pinned = cache.byTrack[trackID]?.savedReceipt else { return }
         if let match = nextHistory.submissions.first(where: { $0.id == pinned.receipt.id }) {
             pinned.missingSince = nil
-            // Preserve the user's saved copy until they explicitly replace it;
-            // only advance lastSeenAt when the returned version matches verbatim.
             if match == pinned.receipt {
                 pinned.lastSeenAt = fetchedAt
             }
@@ -555,5 +712,13 @@ public final class YukonStore {
         Task.detached(priority: .userInitiated) {
             _ = try? CloakFFI.invoke("yukon.cancel", params: params) as YukonFFIReply
         }
+    }
+
+    nonisolated private static func defaultPreflight(_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply {
+        struct Payload: Encodable, Sendable {
+            let notes: String
+            let privateTerms: [String]
+        }
+        return try await CloakFFI.invokeDetached("yukon.preflight_scan", params: Payload(notes: notes, privateTerms: privateTerms))
     }
 }
