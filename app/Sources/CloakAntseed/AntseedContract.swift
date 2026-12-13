@@ -193,6 +193,8 @@ public struct AntseedDeposits: Decodable, Equatable, Sendable {
 }
 
 public extension Antseed {
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     /// Exact sign check for unsigned integer base-unit strings (e.g. 18-decimal wei). `nil` if missing or non-numeric.
     static func hasPositiveUnits(_ base: String?) -> Bool? {
         guard let raw = base?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
@@ -203,15 +205,14 @@ public extension Antseed {
     /// Exact sign check for decimal strings (e.g. USDC). `nil` if missing or unparseable.
     static func hasPositiveDecimal(_ text: String?) -> Bool? {
         guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-              let dec = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")), !dec.isNaN else { return nil }
+              let dec = Decimal(string: raw, locale: posixLocale), !dec.isNaN else { return nil }
         return dec > 0
     }
 
     /// Exact comparison of two decimal strings without Double rounding drift.
     static func compareDecimal(_ lhs: String, _ rhs: String) -> ComparisonResult? {
-        let posix = Locale(identifier: "en_US_POSIX")
-        guard let a = Decimal(string: lhs.trimmingCharacters(in: .whitespacesAndNewlines), locale: posix),
-              let b = Decimal(string: rhs.trimmingCharacters(in: .whitespacesAndNewlines), locale: posix),
+        guard let a = Decimal(string: lhs.trimmingCharacters(in: .whitespacesAndNewlines), locale: posixLocale),
+              let b = Decimal(string: rhs.trimmingCharacters(in: .whitespacesAndNewlines), locale: posixLocale),
               !a.isNaN, !b.isNaN else { return nil }
         if a < b { return .orderedAscending }
         if a > b { return .orderedDescending }

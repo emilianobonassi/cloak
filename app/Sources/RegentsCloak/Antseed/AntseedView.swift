@@ -87,7 +87,9 @@ struct AntseedView: View {
             }
             if (allowed && tab == .colony) || (!allowed && mode.colony.active) {
                 AntseedColonySection(mode: mode, chatModelID: chatModelID, openModels: {
-                    AppDelegate.current?.openLocalModels(returnTo: .init(sphere: .localWork, label: "Antseed"))
+                    AppDelegate.current?.openLocalModels(
+                        returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.antseed.rawValue, label: "Antseed")
+                    )
                 }, openChat: { stoppedModelID in
                     if let stoppedModelID, chatModelID == stoppedModelID { AppDelegate.current?.openNewChat(mode: .llama) }
                 })
@@ -154,10 +156,14 @@ struct AntseedConfirm: Identifiable {
 }
 
 enum AntseedFormat {
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let usdStyle = FloatingPointFormatStyle<Double>.Currency(code: "USD").precision(.fractionLength(2...6))
+    private static let groupedIntStyle = Decimal.FormatStyle.number.grouping(.automatic).precision(.fractionLength(0))
+
     static func usd(_ value: Double) -> String {
         guard value.isFinite else { return "—" }
         if value > 0, value < 0.000001 { return "<$0.000001" }
-        return value.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
+        return value.formatted(usdStyle)
     }
 
     static func price(_ input: Double, _ output: Double) -> String { "\(usd(input)) / \(usd(output)) per 1M tokens" }
@@ -189,8 +195,8 @@ enum AntseedFormat {
     static func groupDecimalString(_ value: String) -> String {
         let parts = value.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
         let intPart = String(parts[0])
-        let groupedInt: String = if let num = Decimal(string: intPart, locale: Locale(identifier: "en_US_POSIX")) {
-            num.formatted(.number.grouping(.automatic).precision(.fractionLength(0)))
+        let groupedInt: String = if let num = Decimal(string: intPart, locale: posixLocale) {
+            num.formatted(groupedIntStyle)
         } else { intPart }
         return parts.count == 2 ? "\(groupedInt).\(parts[1])" : groupedInt
     }
