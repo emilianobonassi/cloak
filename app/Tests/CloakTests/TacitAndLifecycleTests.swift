@@ -5,7 +5,7 @@ import Testing
 
 @Suite("Private Funds Lifecycle Teardown & Tacit/STARFISH Dev-Gate Invariants")
 struct TacitAndLifecycleTests {
-    @Test("PrivateFundsTeardownCoordinator handles all 13 reasons, hard-locks on Local only downgrade, and keeps rail activation idempotent")
+    @Test("PrivateFundsTeardownCoordinator handles all 14 reasons, blocks zombie rail re-open on teardown, and enforces hard lock on Local only")
     @MainActor
     func unifiedLifecycleTeardownCoversAllReasons() {
         var evmDeactivations: [PrivateFundsTeardownReason] = []
@@ -32,60 +32,75 @@ struct TacitAndLifecycleTests {
             clearClipboard: { clipboardClears += 1 }
         )
 
-        #expect(PrivateFundsTeardownReason.allCases.count == 13)
+        #expect(PrivateFundsTeardownReason.allCases.count == 14)
         for (idx, reason) in PrivateFundsTeardownReason.allCases.enumerated() {
             var didReset = false
             coordinator.deactivateAll(reason: reason, resetSelection: { didReset = true })
             #expect(coordinator.sessionGeneration == UInt64(idx + 1))
+            #expect(coordinator.surfaceState == .inactive)
             #expect(didReset)
         }
         #expect(evmDeactivations == PrivateFundsTeardownReason.allCases)
         #expect(tacitDeactivations == PrivateFundsTeardownReason.allCases)
-        #expect(clipboardClears == 13)
+        #expect(clipboardClears == 14)
+
+        // P0 SM-1 Regression: resetting selection inside deactivateAll MUST NOT allow SwiftUI .onChange(of: rail) to re-open EVM!
+        #expect(coordinator.enterSurface(railID: "tacit", termsAccepted: true))
+        #expect(coordinator.surfaceState == .active(railID: "tacit"))
+        var zombieReopenAllowed = true
+        coordinator.deactivateAll(reason: .sphereChanged) {
+            // Simulates mounted ShieldedWalletView.onChange(of: rail) firing when privateRail resets from .zcash/.tacit -> .evm
+            zombieReopenAllowed = coordinator.selectRail("evm", termsAccepted: true)
+        }
+        #expect(!zombieReopenAllowed)
+        #expect(coordinator.surfaceState == .inactive)
+
+        // P1 SM-2 Regression: repeated enterSurface while terms unaccepted & already .inactive MUST NOT thrash sessionGeneration
+        let genInactive = coordinator.sessionGeneration
+        #expect(!coordinator.enterSurface(railID: "evm", termsAccepted: false))
+        #expect(coordinator.sessionGeneration == genInactive)
 
         // Non-locked-out profile change invokes profileChanged without wiping clipboard
+        let clearsBefore = clipboardClears
         let genBefore = coordinator.sessionGeneration
         coordinator.handleSecurityOrProfileChange(reason: .securityProfileChanged, lockedOut: false)
         #expect(coordinator.sessionGeneration == genBefore + 1)
         #expect(profileChanges == [.securityProfileChanged, .securityProfileChanged])
-        #expect(clipboardClears == 13)
+        #expect(clipboardClears == clearsBefore)
 
-        // P0 Regression: downgrading securityProfile to .localOnly (lockedOut == true) MUST deliver a hard-lock reason!
+        // P0 Regression: downgrading securityProfile to .localOnly (lockedOut == true) MUST deliver a hard-lock reason (.localOnlyProfile)!
         coordinator.handleSecurityOrProfileChange(reason: .securityProfileChanged, lockedOut: true)
         #expect(coordinator.sessionGeneration == genBefore + 2)
+        #expect(evmDeactivations.last == .localOnlyProfile)
         #expect(evmDeactivations.last?.locksWalletsHard == true)
         #expect(tacitDeactivations.last?.locksWalletsHard == true)
-        #expect(clipboardClears == 14)
+        #expect(clipboardClears == clearsBefore + 1)
 
-        // Explicit offlineEnforced lockdown delivers hard-lock reason
+        // Explicit offlineEnforced lockdown preserves .offlineEnforced hard-lock reason
         coordinator.handleSecurityOrProfileChange(reason: .offlineEnforced, lockedOut: true)
-        #expect(coordinator.sessionGeneration == genBefore + 3)
         #expect(evmDeactivations.last == .offlineEnforced)
         #expect(tacitDeactivations.last == .offlineEnforced)
-        #expect(clipboardClears == 15)
 
-        // Rail switch deactivates inactive adapters while staying idempotent on repeated activation of active rail
+        // Entering surface and idempotent re-entry (e.g. onBecomeKey) MUST NOT bump sessionGeneration or clear clipboard
         evmDeactivations.removeAll(); tacitDeactivations.removeAll()
-        let genRail = coordinator.sessionGeneration
-        coordinator.activateRail("evm", reason: .railSwitched)
-        #expect(coordinator.sessionGeneration == genRail + 1)
-        #expect(coordinator.activeRailID == "evm")
-        #expect(evmDeactivations.isEmpty)
-        #expect(tacitDeactivations == [.railSwitched])
+        #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
+        let genActive = coordinator.sessionGeneration
+        let clearsActive = clipboardClears
+        #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
+        #expect(coordinator.sessionGeneration == genActive)
+        #expect(clipboardClears == clearsActive)
 
-        coordinator.activateRail("evm", reason: .railSwitched)
-        #expect(coordinator.sessionGeneration == genRail + 1)
-        #expect(tacitDeactivations.count == 1)
-
-        coordinator.activateRail(nil, reason: .railSwitched)
-        #expect(coordinator.sessionGeneration == genRail + 2)
+        // Switching rail via selectRail while active deactivates prior rail and clears clipboard
+        #expect(coordinator.selectRail(nil, termsAccepted: true))
+        #expect(coordinator.surfaceState == .active(railID: nil))
         #expect(evmDeactivations == [.railSwitched])
+        #expect(clipboardClears == clearsActive + 1)
 
         coordinator.stopAllForQuit()
         #expect(quitCount == 2)
-        #expect(clipboardClears == 18)
+        #expect(coordinator.surfaceState == .inactive)
 
-        for hard in [PrivateFundsTeardownReason.systemSleep, .screenSleep, .emergencyLockdown, .offlineEnforced, .projectProfileSwitched] {
+        for hard in [PrivateFundsTeardownReason.systemSleep, .screenSleep, .emergencyLockdown, .offlineEnforced, .localOnlyProfile, .projectProfileSwitched] {
             #expect(hard.locksWalletsHard)
         }
         for soft in [PrivateFundsTeardownReason.windowClosed, .windowHidden, .windowMiniaturized, .sphereChanged, .railSwitched] {

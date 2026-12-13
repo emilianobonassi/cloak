@@ -19,11 +19,18 @@ struct ShieldedWalletView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }
-                            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 420)
-                        Spacer()
-                        RegentsAgentsButton(); NetworkTrafficSigil()
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }
+                                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 420).layoutPriority(1)
+                            Spacer()
+                            RegentsAgentsButton(); NetworkTrafficSigil()
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }
+                                .pickerStyle(.segmented).labelsHidden()
+                            HStack { RegentsAgentsButton(); Spacer(); NetworkTrafficSigil() }
+                        }
                     }.padding(.horizontal, 16).padding(.vertical, 8).background(.bar)
                     Divider()
                     switch rail {
@@ -40,7 +47,7 @@ struct ShieldedWalletView: View {
                     }
                 }
                 .onChange(of: rail) { _, next in
-                    PrivateFundsLifecycle.shared.handleSphereChange(sphere: .privateFunds, activeRail: next, termsAccepted: anonFundsTermsAccepted.wrappedValue)
+                    PrivateFundsLifecycle.shared.handleRailPickerChange(to: next, termsAccepted: anonFundsTermsAccepted.wrappedValue)
                 }
             }
         }
@@ -60,11 +67,13 @@ private struct PrivateFundsOverviewView: View {
             Section("Private Funds Rails") {
                 ForEach(Self.rails, id: \.0) { target, symbol, subtitle in
                     Button { onSelect(target) } label: {
-                        HStack(spacing: 12) {
+                        HStack(alignment: .top, spacing: 12) {
                             Image(systemName: symbol).font(.title3).foregroundStyle(.tint).frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) { Text(target.rawValue).font(.headline); Text(subtitle).font(.caption).foregroundStyle(.secondary) }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(target.rawValue).font(.headline).fixedSize(horizontal: false, vertical: true)
+                                Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).flipsForRightToLeftLayoutDirection(true).padding(.top, 3)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }

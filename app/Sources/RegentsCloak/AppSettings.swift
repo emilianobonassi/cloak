@@ -300,10 +300,8 @@ final class AppSettings {
         set {
             write(\.offlineSessionEnforced, .offlineSessionEnforced, newValue)
             NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil)
-            if newValue {
-                PrivateFundsLifecycle.shared.deactivateAll(reason: .offlineEnforced) {
-                    AppDelegate.current?.mainSelection.privateRail = .defaultRail
-                }
+            PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .offlineEnforced) {
+                AppDelegate.current?.mainSelection.privateRail = .defaultRail
             }
         }
     }

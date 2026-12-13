@@ -85,13 +85,14 @@ public struct ShieldedAmount: Sendable {
 public enum PrivateFundsTeardownReason: String, CaseIterable, Sendable {
     case windowClosed, windowHidden, windowMiniaturized, systemSleep, screenSleep, appQuit
     case sphereChanged, sphereHidden, railSwitched
-    case securityProfileChanged, projectProfileSwitched, offlineEnforced, emergencyLockdown
+    case securityProfileChanged, localOnlyProfile, projectProfileSwitched, offlineEnforced, emergencyLockdown
 
     public var lockMessage: String {
         switch self {
         case .systemSleep, .screenSleep: "Locked when Mac went to sleep"
         case .emergencyLockdown: "Locked by Emergency Lockdown"
         case .offlineEnforced: "Locked because Offline Session is enforced"
+        case .localOnlyProfile: "Locked in Local only security profile"
         case .projectProfileSwitched: "Locked after switching project profile"
         case .securityProfileChanged: "Locked after security profile change"
         case .windowHidden, .windowMiniaturized, .windowClosed: "Locked when window closed or hid"
@@ -101,15 +102,20 @@ public enum PrivateFundsTeardownReason: String, CaseIterable, Sendable {
 
     public var locksWalletsHard: Bool {
         switch self {
-        case .systemSleep, .screenSleep, .emergencyLockdown, .offlineEnforced, .projectProfileSwitched: true
+        case .systemSleep, .screenSleep, .emergencyLockdown, .offlineEnforced, .localOnlyProfile, .projectProfileSwitched: true
         default: false
         }
     }
 }
 
-/// Extensible `@MainActor` teardown registry shared by `RegentsCloak` and `CloakTests`.
+/// Explicit `@MainActor` surface & teardown FSM shared by `RegentsCloak` and `CloakTests`.
 @MainActor @Observable
 public final class PrivateFundsTeardownCoordinator {
+    public enum SurfaceState: Equatable, Sendable {
+        case inactive
+        case active(railID: String?)
+    }
+
     public struct RailAdapter {
         public let id: String
         public let deactivate: @MainActor (PrivateFundsTeardownReason) -> Void
@@ -127,7 +133,8 @@ public final class PrivateFundsTeardownCoordinator {
     }
 
     public private(set) var sessionGeneration: UInt64 = 0
-    public private(set) var activeRailID: String?
+    public private(set) var surfaceState: SurfaceState = .inactive
+    public var activeRailID: String? { if case .active(let id) = surfaceState { id } else { nil } }
     @ObservationIgnored private var adapters: [RailAdapter] = []
     @ObservationIgnored private let clearClipboard: @MainActor () -> Void
 
@@ -143,19 +150,54 @@ public final class PrivateFundsTeardownCoordinator {
     }
 
     public func deactivateAll(reason: PrivateFundsTeardownReason, resetSelection: (() -> Void)? = nil) {
-        activeRailID = nil; sessionGeneration &+= 1
+        // Transition to .inactive BEFORE resetSelection so mounted SwiftUI .onChange(of: rail)
+        // triggered by resetting privateRail to .defaultRail is strictly ignored (SM-1).
+        surfaceState = .inactive
+        sessionGeneration &+= 1
         for adapter in adapters { adapter.deactivate(reason) }
-        clearClipboard(); resetSelection?()
+        clearClipboard()
+        resetSelection?()
     }
 
-    public func activateRail(_ railID: String?, reason: PrivateFundsTeardownReason = .railSwitched) {
-        guard activeRailID != railID else { return }
-        activeRailID = railID
+    /// Enters or updates the active Private Funds surface (visibility entry points only).
+    /// Returns `true` when the caller should activate the target rail's visible pane.
+    @discardableResult
+    public func enterSurface(
+        railID: String?,
+        termsAccepted: Bool,
+        blockedReason: PrivateFundsTeardownReason? = nil
+    ) -> Bool {
+        if let blocked = blockedReason {
+            if surfaceState != .inactive || blocked.locksWalletsHard {
+                deactivateAll(reason: blocked)
+            }
+            return false
+        }
+        guard termsAccepted else {
+            if surfaceState != .inactive { deactivateAll(reason: .sphereChanged) }
+            return false
+        }
+        if surfaceState == .active(railID: railID) { return true }
+        let wasActive = surfaceState != .inactive
+        surfaceState = .active(railID: railID)
         let inactive = adapters.filter { $0.id != railID }
-        guard !inactive.isEmpty else { return }
-        sessionGeneration &+= 1
-        for adapter in inactive { adapter.deactivate(reason) }
-        clearClipboard()
+        if !inactive.isEmpty {
+            sessionGeneration &+= 1
+            for adapter in inactive { adapter.deactivate(.railSwitched) }
+            if wasActive { clearClipboard() }
+        }
+        return true
+    }
+
+    /// Handles a SwiftUI rail picker change strictly while the surface is `.active` (prevents zombie re-open on teardown).
+    @discardableResult
+    public func selectRail(
+        _ railID: String?,
+        termsAccepted: Bool,
+        blockedReason: PrivateFundsTeardownReason? = nil
+    ) -> Bool {
+        guard case .active = surfaceState else { return false }
+        return enterSurface(railID: railID, termsAccepted: termsAccepted, blockedReason: blockedReason)
     }
 
     public func handleSecurityOrProfileChange(
@@ -165,18 +207,19 @@ public final class PrivateFundsTeardownCoordinator {
     ) {
         sessionGeneration &+= 1
         if lockedOut {
-            activeRailID = nil
-            // Downgrading into Local only / Offline MUST always deliver a hard-lock reason.
-            let hardReason: PrivateFundsTeardownReason = reason.locksWalletsHard ? reason : .offlineEnforced
+            surfaceState = .inactive
+            let hardReason: PrivateFundsTeardownReason = reason.locksWalletsHard ? reason : .localOnlyProfile
             for adapter in adapters { adapter.deactivate(hardReason) }
-            clearClipboard(); resetSelection?()
+            clearClipboard()
+            resetSelection?()
             return
         }
         for adapter in adapters { adapter.profileChanged(reason) }
     }
 
     public func stopAllForQuit() {
-        activeRailID = nil; sessionGeneration &+= 1
+        surfaceState = .inactive
+        sessionGeneration &+= 1
         for adapter in adapters { adapter.stopForQuit() }
         clearClipboard()
     }
