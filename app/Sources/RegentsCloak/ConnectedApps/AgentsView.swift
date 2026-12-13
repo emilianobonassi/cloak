@@ -90,7 +90,7 @@ struct AgentsView: View {
         }
         .onChange(of: settings.doorPaused) { _, paused in if !paused { Task { await probeConnectedApps() } } }
         .onChange(of: door.state) { _, next in if next == .open { Task { await probeConnectedApps() } } }
-        .onChange(of: door.apps.map { "\($0.id.uuidString):\($0.policy.isPaused)" }) { _, _ in Task { await refreshDetectedTools(); await refreshYukonState(); await probeConnectedApps() } }
+        .onChange(of: door.apps.map { "\($0.id.uuidString):\($0.policy.isPaused)" }) { _, _ in Task { await refreshDetectedTools(); await probeConnectedApps() } }
         .onChange(of: pendingInspectRequestID) { openPendingRequestIfNeeded() }
         .textSelection(.enabled)
         .sheet(item: $activeSheet) { sheet in
