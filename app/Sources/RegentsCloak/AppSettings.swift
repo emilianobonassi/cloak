@@ -143,8 +143,9 @@ final class AppSettings {
         get { read(\.securityProfile, Self.securityProfile(in:)) }
         set {
             write(\.securityProfile, .securityProfile, newValue.rawValue)
-            ShieldedWallet.ifInitialized?.securityProfileChanged()
-            ZcashWallet.ifInitialized?.securityProfileChanged()
+            PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) {
+                AppDelegate.current?.mainSelection.privateRail = .defaultRail
+            }
             switch newValue {
             case .localOnly:
                 doorPayment = .local; boundlessAttribution = false
@@ -298,9 +299,12 @@ final class AppSettings {
         get { read(\.offlineSessionEnforced, Self.offlineSessionEnforced(in:)) }
         set {
             write(\.offlineSessionEnforced, .offlineSessionEnforced, newValue)
-            ShieldedWallet.ifInitialized?.securityProfileChanged()
-            ZcashWallet.ifInitialized?.securityProfileChanged()
             NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil)
+            if newValue {
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .offlineEnforced) {
+                    AppDelegate.current?.mainSelection.privateRail = .defaultRail
+                }
+            }
         }
     }
     nonisolated static func offlineSessionEnforced(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: Key.offlineSessionEnforced.rawValue) }
@@ -485,7 +489,18 @@ final class AppSettings {
     nonisolated static func projectProfiles(in defaults: UserDefaults) -> [ProjectProfile] {
         defaults.data(forKey: Key.projectProfiles.rawValue).flatMap { try? JSONDecoder().decode([ProjectProfile].self, from: $0) } ?? []
     }
-    var activeProjectProfileID: UUID? { get { read(\.activeProjectProfileID, Self.activeProjectProfileID(in:)) } set { write(\.activeProjectProfileID, .activeProjectProfileID, newValue?.uuidString) } }
+    var activeProjectProfileID: UUID? {
+        get { read(\.activeProjectProfileID, Self.activeProjectProfileID(in:)) }
+        set {
+            let prev = activeProjectProfileID
+            write(\.activeProjectProfileID, .activeProjectProfileID, newValue?.uuidString)
+            if prev != newValue {
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .projectProfileSwitched) {
+                    AppDelegate.current?.mainSelection.privateRail = .defaultRail
+                }
+            }
+        }
+    }
     nonisolated static func activeProjectProfileID(in defaults: UserDefaults) -> UUID? { defaults.string(forKey: Key.activeProjectProfileID.rawValue).flatMap(UUID.init(uuidString:)) }
     var activeProjectProfile: ProjectProfile? { activeProjectProfileID.flatMap { id in projectProfiles.first { $0.id == id } } }
     nonisolated static func activeProjectProfile(in defaults: UserDefaults) -> ProjectProfile? { activeProjectProfileID(in: defaults).flatMap { id in projectProfiles(in: defaults).first { $0.id == id } } }
@@ -651,8 +666,8 @@ final class AppSettings {
             case .servingPauseOnHighThermal: reset(key, \.servingPauseOnHighThermal); case .servingQuietHoursEnabled: reset(key, \.servingQuietHoursEnabled); case .servingQuietStartHour: reset(key, \.servingQuietStartHour)
             case .servingQuietEndHour: reset(key, \.servingQuietEndHour); case .servingInUseComputePercent: reset(key, \.servingInUseComputePercent); case .servingInUseMaxRAMGB: reset(key, \.servingInUseMaxRAMGB)
             case .servingIdleComputePercent: reset(key, \.servingIdleComputePercent); case .servingIdleMaxRAMGB: reset(key, \.servingIdleMaxRAMGB); case .servingIdleAfterMinutes: reset(key, \.servingIdleAfterMinutes)
-            case .darkbloomLocalHandoff: reset(key, \.darkbloomLocalHandoff); case .activeProjectProfileID: reset(key, \.activeProjectProfileID); case .securityProfile: reset(key, \.securityProfile); ShieldedWallet.ifInitialized?.securityProfileChanged(); ZcashWallet.ifInitialized?.securityProfileChanged(); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
-            case .doorPaused: reset(key, \.doorPaused); case .notifyWhenReady: reset(key, \.notifyWhenReady); case .persistEncryptedKVCache: reset(key, \.persistEncryptedKVCache); case .yukonRunnerConfig: reset(key, \.yukonRunnerConfig); case .offlineSessionEnforced: reset(key, \.offlineSessionEnforced); ShieldedWallet.ifInitialized?.securityProfileChanged(); ZcashWallet.ifInitialized?.securityProfileChanged(); NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
+            case .darkbloomLocalHandoff: reset(key, \.darkbloomLocalHandoff); case .activeProjectProfileID: reset(key, \.activeProjectProfileID); PrivateFundsLifecycle.shared.deactivateAll(reason: .projectProfileSwitched) { AppDelegate.current?.mainSelection.privateRail = .defaultRail }; case .securityProfile: reset(key, \.securityProfile); PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) { AppDelegate.current?.mainSelection.privateRail = .defaultRail }; NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
+            case .doorPaused: reset(key, \.doorPaused); case .notifyWhenReady: reset(key, \.notifyWhenReady); case .persistEncryptedKVCache: reset(key, \.persistEncryptedKVCache); case .yukonRunnerConfig: reset(key, \.yukonRunnerConfig); case .offlineSessionEnforced: reset(key, \.offlineSessionEnforced); PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .offlineEnforced) { AppDelegate.current?.mainSelection.privateRail = .defaultRail }; NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
             case .updateChannel: reset(key, \.updateChannel); case .deviceLabel: reset(key, \.deviceLabel); case .remoteControlEnabled: reset(key, \.remoteControlEnabled)
             case .appIconStyle: reset(key, \.appIconStyle); CloakAppIconRenderer.apply(style: .dynamic)
             case .appIconVisibility: reset(key, \.appIconVisibility); case .colorSchemePreference: reset(key, \.colorSchemePreference); AppWindow.applyPresentationPreferences(settings: self)

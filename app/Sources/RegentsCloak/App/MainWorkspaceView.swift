@@ -96,6 +96,11 @@ final class MainWindowSelection {
             if localWorkTab != oldValue { Speed.untilDrawn("local work tab") }
         }
     }
+    var privateRail: PrivateFundsRail = .defaultRail {
+        didSet {
+            if privateRail != oldValue { Speed.untilDrawn("private rail \(privateRail.rawValue)") }
+        }
+    }
     enum ActiveSheet: Hashable, Identifiable { case credits, trustProofs, agents(String?); var id: Self { self } }
     var activeSheet: ActiveSheet?
     init() {
@@ -204,10 +209,16 @@ struct MainWorkspaceView: View {
                     }
                     AppKitPaneDeck(selection: selection.sphere, onVisibilityChange: { sphere, visible in
                         if sphere == .privateFunds {
-                            if visible && settings.anonFundsTermsAccepted {
-                                ShieldedWallet.shared.setPaneVisible(true)
+                            if visible {
+                                PrivateFundsLifecycle.shared.handleSphereChange(
+                                    sphere: .privateFunds,
+                                    activeRail: selection.privateRail,
+                                    termsAccepted: settings.anonFundsTermsAccepted
+                                )
                             } else {
-                                ShieldedWallet.ifInitialized?.setPaneVisible(false)
+                                PrivateFundsLifecycle.shared.deactivateAll(reason: .sphereChanged) {
+                                    selection.privateRail = .defaultRail
+                                }
                             }
                         }
                         if sphere == .localWork, !visible { AppDelegate.current?.madeAntseedMode?.close() }
@@ -230,7 +241,12 @@ struct MainWorkspaceView: View {
             .onChange(of: narrowCollapse) { _, isNarrow in if !isNarrow { railPeekOpen = false } }
         }
         .cloakThemeSurface(settings)
-        .onChange(of: settings.hiddenSpheres) { _, _ in if !settings.isSphereVisible(selection.sphere) { selection.navigate(to: .chat) } }
+        .onChange(of: settings.hiddenSpheres) { _, _ in
+            if !settings.isSphereVisible(.privateFunds) {
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .sphereHidden) { selection.privateRail = .defaultRail }
+            }
+            if !settings.isSphereVisible(selection.sphere) { selection.navigate(to: .chat) }
+        }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading).buttonStyle(.cloakPush)
         .sheet(item: $selection.activeSheet) { sheet in
             switch sheet {
@@ -262,7 +278,7 @@ struct MainWorkspaceView: View {
         case .connectedApps:
             ConnectedAppsWorkspaceView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showAdvancedSettings, showFunds: { AppDelegate.current?.showCloudAndFunds() }, selection: selection, settingsSelection: settingsSelection)
         case .privateFunds:
-            ShieldedWalletView(embeddedInSettings: true, anonFundsTermsAccepted: Binding(get: { settings.anonFundsTermsAccepted }, set: { if $0 { settings.acceptAnonFundsTerms() } }), anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt)
+            ShieldedWalletView(embeddedInSettings: true, anonFundsTermsAccepted: Binding(get: { settings.anonFundsTermsAccepted }, set: { if $0 { settings.acceptAnonFundsTerms() } }), anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt, rail: $selection.privateRail)
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .regents:
             RegentsWorkspaceView(settings: settings, selection: selection)

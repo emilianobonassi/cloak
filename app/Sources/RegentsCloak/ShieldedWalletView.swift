@@ -1,32 +1,100 @@
 import CloakChat
 import CloakControl
 import SwiftUI
-private enum PrivateFundsRail: String, CaseIterable, Identifiable { case evm = "EVM Shielded", zcash = "Zcash (ZEC)"; var id: Self { self } }
 struct ShieldedWalletView: View {
     static var isAvailable: Bool { true }
     var embeddedInSettings = true; var anonFundsTermsAccepted: Binding<Bool> = .constant(true); var anonFundsTermsAcceptedAt: Date? = nil; var onAcceptAnonFundsTerms: (() -> Void)? = nil
-    @State private var rail: PrivateFundsRail = .evm
+    @Binding var rail: PrivateFundsRail
+
+    init(
+        embeddedInSettings: Bool = true,
+        anonFundsTermsAccepted: Binding<Bool> = .constant(true),
+        anonFundsTermsAcceptedAt: Date? = nil,
+        onAcceptAnonFundsTerms: (() -> Void)? = nil,
+        rail: Binding<PrivateFundsRail> = .constant(.defaultRail)
+    ) {
+        self.embeddedInSettings = embeddedInSettings
+        self.anonFundsTermsAccepted = anonFundsTermsAccepted
+        self.anonFundsTermsAcceptedAt = anonFundsTermsAcceptedAt
+        self.onAcceptAnonFundsTerms = onAcceptAnonFundsTerms
+        self._rail = rail
+    }
+
     var body: some View {
         Group {
             if !anonFundsTermsAccepted.wrappedValue {
                 VStack(spacing: 0) {
                     NetworkTrafficTopStrip(title: "Private Funds Wallet")
-                    ShieldedAnonFundsTermsGateView(embeddedInForm: embeddedInSettings, onAccept: { anonFundsTermsAccepted.wrappedValue = true; onAcceptAnonFundsTerms?(); ShieldedWallet.shared.setPaneVisible(true) })
+                    ShieldedAnonFundsTermsGateView(embeddedInForm: embeddedInSettings, onAccept: {
+                        anonFundsTermsAccepted.wrappedValue = true
+                        onAcceptAnonFundsTerms?()
+                        PrivateFundsLifecycle.shared.handleSphereChange(sphere: .privateFunds, activeRail: rail, termsAccepted: true)
+                    })
                 }
             } else {
                 VStack(spacing: 0) {
                     HStack(spacing: 12) {
-                        Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280)
+                        Picker("Private Funds Wallet Rail", selection: $rail) { ForEach(PrivateFundsRail.allCases) { Text($0.rawValue).tag($0) } }
+                            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 420)
                         Spacer()
                         RegentsAgentsButton(); NetworkTrafficSigil()
                     }.padding(.horizontal, 16).padding(.vertical, 8).background(.bar)
                     Divider()
-                    if rail == .zcash { ZcashWalletView() } else { WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt).id(ShieldedWallet.shared.visit) }
+                    switch rail {
+                    case .zcash:
+                        ZcashWalletView()
+                    case .evm:
+                        WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt).id(ShieldedWallet.shared.visit)
+                    #if CLOAK_DEV_PRIVATE_FUNDS
+                    case .overview:
+                        PrivateFundsOverviewView(onSelect: { rail = $0 })
+                    case .tacit:
+                        TacitWorkspacePlaceholderView()
+                    #endif
+                    }
+                }
+                .onChange(of: rail) { _, next in
+                    PrivateFundsLifecycle.shared.handleSphereChange(sphere: .privateFunds, activeRail: next, termsAccepted: anonFundsTermsAccepted.wrappedValue)
                 }
             }
         }
     }
 }
+
+#if CLOAK_DEV_PRIVATE_FUNDS
+private struct PrivateFundsOverviewView: View {
+    let onSelect: (PrivateFundsRail) -> Void
+    var body: some View {
+        Form {
+            Section("Private Funds Rails") {
+                railRow(.evm, symbol: "lock.shield.fill", subtitle: "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon)")
+                railRow(.zcash, symbol: "shield.lefthalf.filled", subtitle: "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault")
+                railRow(.tacit, symbol: "sparkles.rectangle.stack", subtitle: "Dev Preview · Tacit V2 STARFISH, Swarm Prover, Metal Salt Miner & ERC-8810 PQ")
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
+    }
+
+    private func railRow(_ target: PrivateFundsRail, symbol: String, subtitle: String) -> some View {
+        Button { onSelect(target) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.title3).foregroundStyle(.tint).frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(target.rawValue).font(.headline)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+private struct TacitWorkspacePlaceholderView: View {
+    var body: some View {
+        ContentUnavailableView("Tacit & STARFISH Preview", systemImage: "sparkles.rectangle.stack")
+    }
+}
+#endif
 private enum WalletTab: String, CaseIterable, Identifiable { case overview = "Overview", privacyPools = "Privacy Pools", poolAndNotes = "Pool & Notes", swap = "Swap", fundAI = "Fund AI"; var id: Self { self } }
 private struct WalletScreens: View {
     private enum NoWalletSheet: String, Identifiable { case add, hardware; var id: String { rawValue } }
@@ -206,6 +274,7 @@ private struct WalletForm: View {
             if req.rail == .privacyPoolsV2 { selectedTab = .privacyPools }
             else { wallet.pendingShieldDeposit = nil; selectedTab = .overview; activeSheet = .action(kind: .deposit, tokenSymbol: req.symbol, amount: req.amount) }
         }
+        .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in activeSheet = nil }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .action(_, let kind, let tokenSymbol, let amount): ShieldedWalletActionSheet(wallet: wallet, opened: opened, kind: kind, initialTokenSymbol: tokenSymbol, initialAmount: amount)

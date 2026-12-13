@@ -355,6 +355,9 @@ final class PhoneHandoff {
 
     private func handleEmergencySecurityProfile(_ profile: SecurityProfile) -> CloakCompanionControlStatus {
         guard profile == .localOnly else { return buildControlStatus() }
+        PrivateFundsLifecycle.shared.deactivateAll(reason: .emergencyLockdown) {
+            AppDelegate.current?.mainSelection.privateRail = .defaultRail
+        }
         AppSettings.standard.securityProfile = .localOnly; AppSettings.standard.doorPaused = true
         AppDelegate.current?.door.setPaused(true); AppDelegate.current?.supervisor.shredEncryptedKVCache(force: true)
         bonjour.stop(); bonjourActive = false

@@ -294,6 +294,10 @@ final class ShieldedWallet {
     }
     private func syncOpenState() { if settingsPaneOpen { open() } else { close() } }
     func securityProfileChanged() {
+        if AppSettings.standard.securityProfile == .localOnly || AppSettings.standard.offlineSessionEnforced {
+            forceTeardown(reason: "Locked after security profile change")
+            return
+        }
         if case .locked = phase {
             if transportDecision != .torRequired { stopTor() }
             return
@@ -322,13 +326,25 @@ final class ShieldedWallet {
         case .ready, .opening: break
         default: return
         }
-        resetBusyFlags()
+        forceTeardown(reason: reason)
+    }
+
+    func forceTeardown(reason: String) {
+        showing = false
+        startingTestChain = false
+        resetBusyFlags(clearProgress: true)
         idleSleepMonitor.cancelTimer()
         lockError = nil
         ShieldedWalletClipboard.shared.clearNowIfOwned()
         stopEngine()
         stopTor()
-        phase = .locked(reason)
+        stopWatching()
+        switch phase {
+        case .ready, .opening, .needsTestChain, .locked:
+            phase = .locked(reason)
+        case .closed, .noWallet, .failed:
+            phase = .closed
+        }
         resetSnapshots()
         artifactProgress = nil
         visit += 1

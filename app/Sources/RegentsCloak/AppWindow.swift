@@ -16,7 +16,7 @@ final class SheetDismissRequest {
 final class AppWindow: NSObject, NSWindowDelegate {
     private let make: () -> NSWindow; private var window: NSWindow?; private var releaseTask: Task<Void, Never>?
     private let releaseAfter: Duration = .seconds(30)
-    var onBecomeKey: (() -> Void)?; var onWillClose: (() -> Void)?
+    var onBecomeKey: (() -> Void)?; var onWillClose: (() -> Void)?; var onMiniaturize: (() -> Void)?
     init(_ make: @escaping () -> NSWindow) { self.make = make }
     var isVisible: Bool { window?.isVisible == true }
     var isVisibleAndKey: Bool { NSApp.isActive && window?.isVisible == true && window?.isKeyWindow == true }
@@ -57,6 +57,7 @@ final class AppWindow: NSObject, NSWindowDelegate {
     }
     func windowDidResize(_ notification: Notification) { if let window = notification.object as? NSWindow { Self.enforceFrameBounds(on: window) } }
     func windowDidBecomeKey(_ notification: Notification) { onBecomeKey?() }
+    func windowWillMiniaturize(_ notification: Notification) { onMiniaturize?() }
     func windowWillClose(_ notification: Notification) {
         onWillClose?(); Self.leaveDock(closing: notification.object as? NSWindow)
         releaseTask?.cancel()

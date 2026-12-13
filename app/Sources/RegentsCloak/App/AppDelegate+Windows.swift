@@ -52,7 +52,16 @@ extension AppDelegate {
     func showSettings() { settings.show() }
     func showCredits() { mainWindow.show(); mainSelection.activeSheet = .credits }
     func showTrustProofs() { mainWindow.show(); mainSelection.activeSheet = .trustProofs }
-    func showShieldedWallet() { if AppSettings.standard.anonFundsTermsAccepted { ShieldedWallet.shared.setPaneVisible(true) }; showMain(sphere: .privateFunds) }
+    func showShieldedWallet() { showShieldedWallet(rail: nil) }
+    func showShieldedWallet(rail: PrivateFundsRail?) {
+        if let rail { mainSelection.privateRail = rail }
+        showMain(sphere: .privateFunds)
+        PrivateFundsLifecycle.shared.handleSphereChange(
+            sphere: .privateFunds,
+            activeRail: mainSelection.privateRail,
+            termsAccepted: AppSettings.standard.anonFundsTermsAccepted
+        )
+    }
     func showSettings(on pane: SettingsView.Pane) {
         switch pane {
         case .general: settingsSelection.generalTab = .preferences; settings.show()

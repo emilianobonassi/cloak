@@ -262,6 +262,7 @@ struct SendToPrivateWalletSheet: View {
         .onChange(of: selectedSourceID) { resetTransientStepState() }
         .onChange(of: asset) { resetTransientStepState() }
         .modalEditingGuard(isBusyAction || !amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in if !isBusyAction { close() } }
         .onChange(of: needsGaslessFallback, initial: true) { _, need in if need { useGaslessEthPPv2 = true } }
         .task {
             if settings.anonFundsTermsAccepted {
@@ -437,7 +438,7 @@ struct SendToPrivateWalletSheet: View {
         let frac = parts.count == 2 ? String(parts[1]) : ""; guard frac.count <= decimals, frac.allSatisfy(\.isNumber) else { return nil }
         let stripped = String(((whole.isEmpty ? "0" : String(whole)) + frac.padding(toLength: decimals, withPad: "0", startingAt: 0)).drop { $0 == "0" }); return stripped.isEmpty ? nil : stripped
     }
-    private func closeAndOpenPrivate(prefill: ShieldedWallet.PendingShieldDeposit?) { navigatingToPrivate = true; if let prefill { PrivateDepositRailChoice.saved = prefill.rail; shielded.network = prefill.network; shielded.pendingShieldDeposit = prefill }; close(); AppDelegate.current?.showShieldedWallet() }
+    private func closeAndOpenPrivate(prefill: ShieldedWallet.PendingShieldDeposit?) { navigatingToPrivate = true; if let prefill { PrivateDepositRailChoice.saved = prefill.rail; shielded.network = prefill.network; shielded.pendingShieldDeposit = prefill }; close(); AppDelegate.current?.showShieldedWallet(rail: .evm) }
     private func close() { if openedShieldedPane && !navigatingToPrivate { shielded.setPaneVisible(false); openedShieldedPane = false }; onClose?(); dismiss() }
 }
 

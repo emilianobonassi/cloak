@@ -105,8 +105,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.onBecomeKey = { [weak self] in
             guard let self else { return }
             if self.mainSelection.sphere == .chat { self.menuBarIndicator.hasUnreadAnswer = false }
-            if self.mainSelection.sphere == .privateFunds && AppSettings.standard.anonFundsTermsAccepted {
-                ShieldedWallet.shared.setPaneVisible(true)
+            if self.mainSelection.sphere == .privateFunds {
+                PrivateFundsLifecycle.shared.handleSphereChange(
+                    sphere: .privateFunds,
+                    activeRail: self.mainSelection.privateRail,
+                    termsAccepted: AppSettings.standard.anonFundsTermsAccepted
+                )
             }
             #if DARKBLOOM
             if self.mainSelection.sphere == .localWork && self.mainSelection.localWorkTab == .darkbloom {
@@ -114,11 +118,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             #endif
         }
+        window.onMiniaturize = { [weak self] in
+            PrivateFundsLifecycle.shared.deactivateAll(reason: .windowMiniaturized) {
+                self?.mainSelection.privateRail = .defaultRail
+            }
+        }
         window.onWillClose = { [weak self] in
             guard let self else { return }
             if !self.popoutChat.isVisible { self.madeChat?.voice.stopAll() }
-            ShieldedWallet.ifInitialized?.setPaneVisible(false)
-            ZcashWallet.ifInitialized?.lock()
+            PrivateFundsLifecycle.shared.deactivateAll(reason: .windowClosed) {
+                self.mainSelection.privateRail = .defaultRail
+            }
             #if DARKBLOOM
             self.madeDarkbloomMode?.close()
             #endif

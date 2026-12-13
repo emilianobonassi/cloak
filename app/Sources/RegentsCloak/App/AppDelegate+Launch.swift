@@ -340,7 +340,15 @@ extension AppDelegate {
             }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self, supervisor] _ in
-            MainActor.assumeIsolated { self?.madeChat?.voice.stopAll(); _ = supervisor.send(.sleep) }
+            MainActor.assumeIsolated {
+                self?.madeChat?.voice.stopAll(); _ = supervisor.send(.sleep)
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .systemSleep) { self?.mainSelection.privateRail = .defaultRail }
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                PrivateFundsLifecycle.shared.deactivateAll(reason: .screenSleep) { self?.mainSelection.privateRail = .defaultRail }
+            }
         }
         NotificationCenter.default.addObserver(forName: NSWindow.willMiniaturizeNotification, object: nil, queue: .main) { notification in
             guard let window = notification.object as? ClosingWindow else { return }
@@ -348,6 +356,12 @@ extension AppDelegate {
                 let name = window.contentViewController is NSHostingController<SettingsView> ? "Settings" : window.title
                 window.miniwindowTitle = "Cloak - \(name)"
             }
+        }
+    }
+
+    func applicationDidHide(_ notification: Notification) {
+        PrivateFundsLifecycle.shared.deactivateAll(reason: .windowHidden) {
+            self.mainSelection.privateRail = .defaultRail
         }
     }
 
@@ -391,8 +405,7 @@ extension AppDelegate {
         Launch.networkMonitor.stop()
         supervisor.runtimePacks.cancelAll()
         OfflineDataManager.ifInitialized?.cancelAll()
-        ShieldedWallet.ifInitialized?.stopForQuit()
-        ZcashWallet.ifInitialized?.stopForQuit()
+        PrivateFundsLifecycle.shared.stopAllForQuit()
         madeChat?.keepDraft()
         let antseedToStop = madeAntseedMode
         #if DARKBLOOM
