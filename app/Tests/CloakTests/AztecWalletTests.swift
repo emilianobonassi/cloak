@@ -7,19 +7,39 @@ import os
 import Security
 import Testing
 
-@Suite("Aztec Stage 1 macOS Adapter — Compile Locks, Posture, Vault Isolation, Broker IPC, DM-1 Sandbox & Pack Policy", .serialized)
+@Suite("Aztec Stage 1 macOS Adapter — Compile Locks, SSRF, Posture, Vault Isolation, Broker IPC, DM-1 Sandbox & Pack Policy", .serialized)
 struct AztecWalletTests {
-    @Test("AztecNetwork compile-locks mainnet off and AztecBrokerURLPolicy blocks SSRF & non-sandbox HTTP")
+    @Test("AztecNetwork compile-locks mainnet off and AztecBrokerPolicy blocks canonical & non-canonical IPv4/IPv6/DNS SSRF")
     func networkCompileLocksAndURLPolicy() {
         #expect(!AztecNetwork.isMainnetEnabled)
         #expect(AztecNetwork.sandbox.allowsLoopbackHTTP)
         #expect(!AztecNetwork.testnet.allowsLoopbackHTTP)
         #expect(!AztecNetwork.mainnet.allowsLoopbackHTTP)
 
+        // Valid public HTTPS & sandbox-only canonical loopback HTTP
         #expect(AztecBrokerPolicy.validateURL("https://testnet-node.aztec.network/rpc", allowLoopbackHTTP: false) != nil)
+        #expect(AztecBrokerPolicy.validateURL("https://1.1.1.1/rpc", allowLoopbackHTTP: false) != nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[2606:4700:4700::1111]/rpc", allowLoopbackHTTP: false) != nil)
         #expect(AztecBrokerPolicy.validateURL("http://127.0.0.1:8080", allowLoopbackHTTP: true) != nil)
+        #expect(AztecBrokerPolicy.validateURL("http://127.0.0.1.:8080", allowLoopbackHTTP: true) == nil)
         #expect(AztecBrokerPolicy.validateURL("http://127.0.0.1:8080", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("http://testnet-node.aztec.network/rpc", allowLoopbackHTTP: false) == nil)
+
+        // Trailing DNS dots & local suffixes
+        #expect(AztecBrokerPolicy.validateURL("https://localhost./rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://foo.local./rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://foo.internal./rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://router.home.arpa./rpc", allowLoopbackHTTP: false) == nil)
+
+        // Non-canonical IPv4 (decimal, hex, shorthand, octal) + private/CGNAT/multicast/reserved/0.0.0.0/8
+        #expect(AztecBrokerPolicy.validateURL("https://2130706433/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://0x7f000001/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://127.1/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://0177.0.0.1/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://0.1.2.3/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://100.64.0.1/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://224.0.0.1/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://240.0.0.1/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://127.0.0.2/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://0.0.0.0/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://169.254.169.254/latest/meta-data", allowLoopbackHTTP: false) == nil)
@@ -27,14 +47,24 @@ struct AztecWalletTests {
         #expect(AztecBrokerPolicy.validateURL("https://172.16.0.1/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://172.31.255.1/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://192.168.1.1/rpc", allowLoopbackHTTP: false) == nil)
+
+        // Expanded, mapped, compatible, 6to4, malformed & zone-ID IPv6
         #expect(AztecBrokerPolicy.validateURL("https://[::1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[0:0:0:0:0:0:0:1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[0::1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[0:0:0:0:0:ffff:127.0.0.1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[::ffff:0:127.0.0.1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[::127.0.0.1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[00fe80::1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[fe80::1%25en0]/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://[fc00::1]/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://[fe80::1]/rpc", allowLoopbackHTTP: false) == nil)
+        #expect(AztecBrokerPolicy.validateURL("https://[2002:7f00:0001::1]/rpc", allowLoopbackHTTP: false) == nil)
         #expect(AztecBrokerPolicy.validateURL("https://user:pass@testnet-node.aztec.network/rpc", allowLoopbackHTTP: false) == nil)
     }
 
-    @Test("AztecBrokerPolicy fails closed on LocalOnly & offlineSessionEnforced and enforces Tor-only in Stage 1")
-    func posturePolicyFailClosedAndTorOnly() {
+    @Test("AztecBrokerPolicy fails closed on LocalOnly & offlineSessionEnforced, validates role/method/opId, and defaults omitted headers")
+    func posturePolicyAndBrokerRequestGuards() throws {
         #expect(AztecBrokerPolicy.decide(profile: .localOnly, offlineSessionEnforced: false) == .offline)
         #expect(AztecBrokerPolicy.decide(profile: .anonCloud, offlineSessionEnforced: false) == .torRequired)
         #expect(AztecBrokerPolicy.decide(profile: .privateCloud, offlineSessionEnforced: false) == .torRequired)
@@ -45,6 +75,30 @@ struct AztecWalletTests {
         #expect(AztecBrokerPolicy.allowsBrokerURL("http://127.0.0.1:8080", network: .sandbox, decision: .offline) == nil)
         #expect(AztecBrokerPolicy.allowsBrokerURL("https://testnet-node.aztec.network/rpc", network: .testnet, decision: .torRequired) != nil)
         #expect(AztecBrokerPolicy.allowsBrokerURL("http://127.0.0.1:8080", network: .sandbox, decision: .torRequired) != nil)
+
+        // Omitted and null headers default cleanly to [:]
+        let minimalJSON = Data("""
+        {"type":"broker_http","id":9,"role":"aztec_sync","opId":"op-1","method":"POST","url":"https://testnet-node.aztec.network"}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(AztecBrokerRequest.self, from: minimalJSON)
+        #expect(decoded.resolvedHeaders.isEmpty)
+        #expect(AztecBrokerPolicy.rejectDisallowedRequest(decoded, activeOpId: "op-1") == nil)
+
+        let nullHeadersJSON = Data("""
+        {"type":"broker_http","id":10,"role":"aztec_sync","opId":"op-1","method":"GET","url":"https://testnet-node.aztec.network","headers":null}
+        """.utf8)
+        let decodedNull = try JSONDecoder().decode(AztecBrokerRequest.self, from: nullHeadersJSON)
+        #expect(decodedNull.resolvedHeaders.isEmpty)
+
+        // Disallowed role, HTTP method, and mismatched opId fail closed
+        let badRole = AztecBrokerRequest(type: "broker_http", id: 1, role: "clearnet_evil", opId: "op-1", method: "POST", url: "https://testnet-node.aztec.network", headers: nil, bodyBase64: nil)
+        #expect(AztecBrokerPolicy.rejectDisallowedRequest(badRole, activeOpId: "op-1")?.error?.code == "disallowed_role")
+
+        let badMethod = AztecBrokerRequest(type: "broker_http", id: 2, role: "aztec_sync", opId: "op-1", method: "DELETE", url: "https://testnet-node.aztec.network", headers: nil, bodyBase64: nil)
+        #expect(AztecBrokerPolicy.rejectDisallowedRequest(badMethod, activeOpId: "op-1")?.error?.code == "disallowed_method")
+
+        let badOpId = AztecBrokerRequest(type: "broker_http", id: 3, role: "aztec_sync", opId: "other-op", method: "GET", url: "https://testnet-node.aztec.network", headers: nil, bodyBase64: nil)
+        #expect(AztecBrokerPolicy.rejectDisallowedRequest(badOpId, activeOpId: "op-1")?.error?.code == "mismatched_op_id")
     }
 
     @Test("AztecWalletVault isolates Keychain namespace from EVM & Zcash and blocks Mainnet")
@@ -84,19 +138,27 @@ struct AztecWalletTests {
         #expect(token == "v1:1800000000:\(expectedMac)")
     }
 
-    @Test("AztecTransport builds strict zero-network DM-1 seatbelt policy and verifies SHA-256 binary pin")
-    func seatbeltPolicyAndPinVerification() throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "cloak-aztec-sb-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+    @Test("AztecTransport creates 0o700 dirs before symlink resolution, builds zero-network DM-1 seatbelt policy, and verifies SHA-256 binary pin")
+    func seatbeltPolicyCanonicalDirAndPinVerification() throws {
+        let nonExistentDir = URL(filePath: "/tmp/cloak-aztec-sb-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: nonExistentDir) }
 
-        let policy = try AztecTransport.sandboxPolicy(dataDirectory: tmpDir)
+        let prepared = try AztecTransport.prepareDataDirectories(nonExistentDir)
+        #expect(prepared.data.path.hasPrefix("/private/tmp/"))
+        #expect(prepared.tmp.path == prepared.data.appending(path: "tmp").path)
+        let dataPerms = (try FileManager.default.attributesOfItem(atPath: prepared.data.path)[.posixPermissions] as? NSNumber)?.intValue
+        let tmpPerms = (try FileManager.default.attributesOfItem(atPath: prepared.tmp.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dataPerms == 0o700)
+        #expect(tmpPerms == 0o700)
+
+        let policy = try AztecTransport.sandboxPolicy(dataDirectory: prepared.data)
         #expect(policy.contains("(deny network*)"))
         #expect(!policy.contains("network-outbound"))
         #expect(policy.contains("(deny file-write*)"))
         #expect(policy.contains("(allow file-write* (literal \"/dev/null\"))"))
+        #expect(policy.contains("(allow file-write* (subpath \"\(prepared.data.path)\"))"))
 
-        let binURL = tmpDir.appending(path: "cloak-aztec-helper")
+        let binURL = prepared.data.appending(path: "cloak-aztec-helper")
         let payload = Data("aztec-helper-binary-fixture".utf8)
         try payload.write(to: binURL)
         let goodPin = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
@@ -106,17 +168,18 @@ struct AztecWalletTests {
         }
     }
 
-    @Test("AztecWalletEngine handles interactive broker_http SHA-256 replies, stdin approvalKeyHex, authorization check, and beforeProving")
-    func engineMockBrokerAndBeforeProving() async throws {
+    @Test("AztecWalletEngine handles interactive broker_http, stdin approvalKeyHex, beforeProving, outcomeUnknown, and fails closed after stop()")
+    func engineMockBrokerBeforeProvingAndPostStopLock() async throws {
         let provingUnloaded = OSAllocatedUnfairLock(initialState: false)
         let brokerSawSync = OSAllocatedUnfairLock(initialState: false)
         let capturedApprovalHex = OSAllocatedUnfairLock<String?>(initialState: nil)
 
-        let transport = AztecTransport(sendRequest: { line, broker in
+        let transport = AztecTransport(sendRequest: { line, activeOpId, broker in
             let reqObj = (try? JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
             let op = reqObj["op"] as? String ?? ""
             let opId = reqObj["opId"] as? String ?? ""
             let params = reqObj["params"] as? [String: Any] ?? [:]
+            #expect(opId == activeOpId)
             #expect(reqObj["schemaVersion"] as? Int == 1)
             #expect(reqObj["network"] as? String == "testnet")
 
@@ -217,6 +280,14 @@ struct AztecWalletTests {
         struct SubmitParams: Encodable { let txHash, nodeRpcUrl: String }
         let submitted: AztecSubmitResult = try await engine.call(.Submit, params: SubmitParams(txHash: signed.txHash, nodeRpcUrl: "https://testnet-node.aztec.network"))
         #expect(submitted.outcomeUnknown == [signed.txHash])
+
+        // Post-stop() clears HMAC key and rejects any further authorizeAndSign / call fail-closed
+        await engine.stop()
+        #expect((await engine.approvalKeyHex).isEmpty)
+        #expect(!(await engine.isRunning))
+        await #expect(throws: AztecWalletError.stopped) {
+            _ = try await engine.authorizeAndSign(reviewId: "rev-2", proposalDigest: "deadbeef")
+        }
     }
 
     @Test("RuntimePackManager enforces offline refusal for anon_funds_aztec")
