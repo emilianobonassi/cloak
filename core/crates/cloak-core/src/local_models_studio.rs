@@ -382,22 +382,65 @@ pub fn detect_split_gguf_shard(filename: &str) -> Option<(String, u32, u32)> { l
 // ---- Local GGUF Import (100% Offline) ----
 fn sha256_file_streaming(path: &Path) -> io::Result<String> { let mut f = File::open(path)?; let mut hasher = Sha256::new(); let mut buf = [0u8; 64 * 1024]; loop {
         let n = f.read(&mut buf)?; if n == 0 { break; } hasher.update(&buf[..n]); } Ok(hex::encode(hasher.finalize())) }
-pub fn inspect_local_gguf_file(path: &Path, host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,) -> Result<ModelArtifact, StudioError> { if !path.is_file() {
-        return Err(StudioError::InvalidRef(format!("file not found: {}", path.display()))); } let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if !fname.to_ascii_lowercase().ends_with(".gguf") { return Err(StudioError::InvalidRef("only .gguf files are supported for local GGUF import".into())); }
+pub(crate) fn has_gguf_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+pub(crate) fn is_verified_ollama_gguf_blob(path: &Path) -> bool {
+    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(hex_part) = fname.strip_prefix("sha256-") else { return false };
+    if hex_part.len() < 32 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+    let in_ollama_blobs = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("blobs")
+        && path.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("models");
+    in_ollama_blobs && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) && has_gguf_magic(path)
+}
+pub(crate) fn hf_cache_repo_root(dir: &Path) -> Option<PathBuf> {
+    for anc in dir.ancestors() {
+        if anc.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("snapshots") {
+            let repo_root = anc.parent()?.parent()?;
+            if repo_root.join("blobs").is_dir() { return fs::canonicalize(repo_root).ok(); }
+        }
+    }
+    None
+}
+pub(crate) fn resolve_cache_entry_file(path: &Path, allowed_symlink_root: Option<&Path>) -> Option<(PathBuf, fs::Metadata)> {
+    let sym = fs::symlink_metadata(path).ok()?;
+    if !sym.file_type().is_symlink() {
+        return sym.file_type().is_file().then(|| (path.to_path_buf(), sym));
+    }
+    let root = allowed_symlink_root?;
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.starts_with(root) { return None; }
+    let meta = fs::metadata(&canon).ok()?;
+    meta.is_file().then_some((canon, meta))
+}
+pub fn inspect_local_gguf_file(path: &Path, host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,) -> Result<ModelArtifact, StudioError> {
+    let sym = fs::symlink_metadata(path).map_err(|_| StudioError::InvalidRef(format!("file not found: {}", path.display())))?;
+    let hf_root = path.parent().and_then(hf_cache_repo_root);
+    if sym.file_type().is_symlink() {
+        if resolve_cache_entry_file(path, hf_root.as_deref()).is_none() {
+            return Err(StudioError::InvalidRef("symlinks outside the Hugging Face cache root are not supported".into()));
+        }
+    } else if !sym.file_type().is_file() {
+        return Err(StudioError::InvalidRef(format!("file not found: {}", path.display())));
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !fname.to_ascii_lowercase().ends_with(".gguf") && !is_verified_ollama_gguf_blob(path) {
+        return Err(StudioError::InvalidRef("only .gguf files or verified Ollama GGUF blobs are supported for local GGUF import".into()));
+    }
     let meta = parse_gguf_header_path(path)?; let compatibility = classify_gguf_compatibility(&meta); let file_size = fs::metadata(path)?.len();
     let digest = sha256_file_streaming(path)?; let parent = path.parent(); let mut files = Vec::new(); let mut split_shard_count = 1u32;
     if let Some((prefix, _idx, total)) = detect_split_gguf_shard(fname) { split_shard_count = total; if let Some(dir) = parent { for shard_i in 1..=total {
                 let shard_name = format!("{prefix}-{shard_i:05}-of-{total:05}.gguf"); let shard_path = dir.join(&shard_name);
-                let sym = fs::symlink_metadata(&shard_path).ok().filter(|m| m.file_type().is_file());
-                let sz = sym.as_ref().map(|m| m.len());
-                let sha = if shard_name == fname { Some(digest.clone()) } else if sym.is_some() { sha256_file_streaming(&shard_path).ok() } else { None };
+                let resolved = resolve_cache_entry_file(&shard_path, hf_root.as_deref());
+                let sz = resolved.as_ref().map(|(_, m)| m.len());
+                let sha = if shard_name == fname { Some(digest.clone()) } else { resolved.as_ref().and_then(|(p, _)| sha256_file_streaming(p).ok()) };
                 files.push(ArtifactFileEntry { path: shard_name, size_bytes: sz, sha256: sha, role: "shard".into() }); } } } else {
         files.push(ArtifactFileEntry { path: fname.into(), size_bytes: Some(file_size), sha256: Some(digest.clone()), role: "weights".into() }); }
     let mut has_mmproj_sibling = false; if let Some(dir) = parent && let Ok(entries) = fs::read_dir(dir) { for e in entries.flatten() {
             let n = e.file_name().to_string_lossy().to_string(); if n.to_ascii_lowercase().contains("mmproj") && n.to_ascii_lowercase().ends_with(".gguf") {
-                let ep = e.path(); let sym = fs::symlink_metadata(&ep).ok().filter(|m| m.file_type().is_file());
-                if let Some(meta_mm) = sym {
+                if let Some((ep, meta_mm)) = resolve_cache_entry_file(&e.path(), hf_root.as_deref()) {
                     has_mmproj_sibling = true;
                     files.push(ArtifactFileEntry { path: n, size_bytes: Some(meta_mm.len()), sha256: sha256_file_streaming(&ep).ok(), role: "mmproj".into() });
                     break;
@@ -693,18 +736,30 @@ fn is_mlx_support_file(name: &str) -> Option<&'static str> { let lower = name.to
     if lower == "preprocessor_config.json" || lower == "processor_config.json" || lower == "video_preprocessor_config.json" { return Some("processor"); }
     if lower.ends_with(".safetensors") { return Some("weights"); } None }
 /// 100% offline inspection of a local Apple Silicon MLX snapshot directory.
-pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,) -> Result<ModelArtifact, StudioError> { if !dir.is_dir() {
-        return Err(StudioError::InvalidRef(format!("directory not found: {}", dir.display()))); } let config_path = dir.join("config.json"); if !config_path.is_file() {
-        return Err(StudioError::InvalidRef("directory does not contain config.json (not an MLX snapshot)".into())); } let cfg_bytes = fs::read(&config_path)?;
+pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,) -> Result<ModelArtifact, StudioError> {
+    if !dir.is_dir() { return Err(StudioError::InvalidRef(format!("directory not found: {}", dir.display()))); }
+    let allowed_root = hf_cache_repo_root(dir);
+    let Some((cfg_resolved, _)) = resolve_cache_entry_file(&dir.join("config.json"), allowed_root.as_deref()) else {
+        return Err(StudioError::InvalidRef("directory does not contain config.json (not an MLX snapshot)".into()));
+    };
+    let cfg_bytes = fs::read(&cfg_resolved)?;
     if cfg_bytes.len() > MAX_MLX_CONFIG_BYTES { return Err(StudioError::InvalidRef("config.json exceeds bounded inspection limit (256 KiB)".into())); }
     let mut meta = parse_mlx_config_json(&cfg_bytes)?; let cfg_sha = hex::encode(Sha256::digest(&cfg_bytes)); let mut present_names = BTreeSet::new(); let mut files = Vec::new();
-    let mut shard_count = 0u32; for entry in fs::read_dir(dir)? { let entry = entry?;
-        let ep = entry.path(); let Ok(sym) = fs::symlink_metadata(&ep) else { continue }; if !sym.file_type().is_file() { continue; }
-        let name = entry.file_name().to_string_lossy().to_string(); if let Some(role) = is_mlx_support_file(&name) { present_names.insert(name.clone());
-            if role == "weights" { shard_count += 1; } let sz = Some(sym.len());
+    let mut shard_count = 0u32;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some((_, meta_f)) = resolve_cache_entry_file(&entry.path(), allowed_root.as_deref()) else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(role) = is_mlx_support_file(&name) {
+            present_names.insert(name.clone());
+            if role == "weights" { shard_count += 1; }
             let sha = if name == "config.json" { Some(cfg_sha.clone()) } else { None };
-            files.push(ArtifactFileEntry { path: name, size_bytes: sz, sha256: sha, role: role.into() }); } } files.sort_by(|a, b| a.path.cmp(&b.path));
-    let idx_bytes = dir.join("model.safetensors.index.json").is_file().then(|| fs::read(dir.join("model.safetensors.index.json")).ok()).flatten().filter(|b| b.len() <= MAX_MLX_INDEX_BYTES);
+            files.push(ArtifactFileEntry { path: name, size_bytes: Some(meta_f.len()), sha256: sha, role: role.into() });
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let idx_bytes = resolve_cache_entry_file(&dir.join("model.safetensors.index.json"), allowed_root.as_deref())
+        .and_then(|(p, _)| fs::read(p).ok()).filter(|b| b.len() <= MAX_MLX_INDEX_BYTES);
     let (missing_shards, compatibility, resource_estimate) = finalize_mlx_inspection(
         &mut meta,
         &present_names,

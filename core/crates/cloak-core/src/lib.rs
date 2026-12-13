@@ -224,6 +224,7 @@ pub use local_models_workflows::{
     detect_platform_isolation_posture, export_model_recipe_bundle,
     export_pinned_models_for_mobile_companion, import_model_recipe_bundle,
     narrow_owned_device_scope, prepare_cloud_escalation_bundle, run_extended_evaluation,
+    validate_lookup_city_temp_tool_call,
 };
 pub use local_ai_power::{
     AppleSiliconLoraPlan, CompactionTurnInput, ContextBudgetReport, ContextBudgetRequest,
@@ -234,8 +235,8 @@ pub use local_ai_power::{
     build_training_dataset, discover_skill_catalog, estimate_apple_silicon_lora_plan,
     estimate_local_context_budget, extract_declared_tool_names, extract_explicit_skill_mentions,
     fallback_extractive_compaction, heal_local_completion_tool_calls,
-    prune_request_for_lean_local, rank_gguf_candidates_pareto, resolve_local_grounding,
-    strip_leaked_tool_markup,
+    prune_request_for_lean_local, rank_gguf_candidates_pareto, render_mlx_lora_config_yaml,
+    resolve_local_grounding, strip_leaked_tool_markup,
 };
 pub use local_ai_wave2::{
     AdoptableWeightCandidate, AgentSessionImportReport, EncryptedKvSlotReceipt, LoraJobStore,
@@ -246,9 +247,9 @@ pub use local_ai_wave2::{
     build_cut_thought_continuation, build_mlx_lora_argv, detect_and_trim_repetition_loop,
     dispatch_local_ai_mcp_tool, evaluate_lora_promotion, evaluate_speculative_benchmark,
     guard_completion_json_loops, import_external_agent_sessions, local_ai_mcp_tool_definitions,
-    parse_mlx_lora_metric_line, plan_routine_execution, qualify_speculative_loopback,
-    restore_encrypted_kv_slot, save_encrypted_kv_slot, scan_adoptable_local_weights,
-    validate_speculative_pair,
+    lora_job_config_path, parse_mlx_lora_metric_line, plan_routine_execution,
+    qualify_speculative_loopback, restore_encrypted_kv_slot, save_encrypted_kv_slot,
+    scan_adoptable_local_weights, validate_speculative_pair,
 };
 pub use model_matrix::{
     AllowedModelMatrix, BUNDLED_ALLOWED_MATRIX_JSON, BUNDLED_RECOMMENDED_MATRIX_JSON,

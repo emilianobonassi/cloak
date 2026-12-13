@@ -346,16 +346,78 @@ pub fn build_training_dataset(req: &DataRecipeRequest) -> Result<DataRecipeBuild
             match req.format { DataRecipeFormat::Chatml => push_row(json!({"messages": [{"role": "user", "content": p_clean}, {"role": "assistant", "content": a_clean}]})),
                 DataRecipeFormat::Sharegpt => push_row(json!({"conversations": [{"from": "human", "value": p_clean}, {"from": "gpt", "value": a_clean}]})),
                 DataRecipeFormat::Grpo => push_row(json!({"prompt": p_clean, "reference_answer": a_clean})), DataRecipeFormat::Dpo => {} } } }
-    let full_jsonl = if rows.is_empty() { String::new() } else { format!("{}\n", rows.join("\n")) }; let dataset_sha256 = sha256_hex(full_jsonl.as_bytes());
-    let mut written_path = None; if let Some(out) = req.output_path.as_deref() { if let Some(parent) = out.parent() {
-            storage::make_owner_only_dir(parent).map_err(|e| e.to_string())?; } storage::write_owner_only_atomically(out, full_jsonl.as_bytes()).map_err(|e| e.to_string())?;
-        written_path = Some(out.to_string_lossy().into_owned()); } let total_tokens: usize = row_tokens.iter().sum(); row_tokens.sort_unstable();
+    let join_jsonl = |slice: &[String]| if slice.is_empty() { String::new() } else { format!("{}\n", slice.join("\n")) };
+    let shell_sq = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+    let full_jsonl = join_jsonl(&rows);
+    let dataset_sha256 = sha256_hex(full_jsonl.as_bytes());
+    let plan = estimate_apple_silicon_lora_plan(4 * GIB, 4096, req.host_ram_bytes.max(16 * GIB), 0, 16, 1, 4);
+    let (train_rows, valid_rows): (&[String], &[String]) = if rows.len() >= 2 {
+        let val_n = (rows.len() / 10).max(1);
+        (&rows[..rows.len() - val_n], &rows[rows.len() - val_n..])
+    } else {
+        (&rows[..], &rows[..])
+    };
+    let mut written_path = None;
+    let mut data_dir_str = None;
+    let mut wrote_config = false;
+    if let Some(out) = req.output_path.as_deref() {
+        let is_jsonl_file = out.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+        let dataset_dir = if is_jsonl_file { out.parent().unwrap_or_else(|| Path::new(".")) } else { out };
+        storage::make_owner_only_dir(dataset_dir).map_err(|e| e.to_string())?;
+        let fname_lower = out.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase);
+        if is_jsonl_file && !matches!(fname_lower.as_deref(), Some("train.jsonl" | "valid.jsonl")) {
+            storage::write_owner_only_atomically(out, full_jsonl.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        storage::write_owner_only_atomically(&dataset_dir.join("train.jsonl"), join_jsonl(train_rows).as_bytes()).map_err(|e| e.to_string())?;
+        storage::write_owner_only_atomically(&dataset_dir.join("valid.jsonl"), join_jsonl(valid_rows).as_bytes()).map_err(|e| e.to_string())?;
+        if rows.len() == 1 && req.format == DataRecipeFormat::Chatml {
+            warnings.push(TraceWarning {
+                code: "single_row_valid_mirror".into(),
+                source: "dataset".into(),
+                detail: "Dataset has 1 row; mirrored into valid.jsonl so mlx_lm.lora split loading succeeds.".into(),
+            });
+        }
+        if req.format == DataRecipeFormat::Chatml {
+            let cfg_yaml = render_mlx_lora_config_yaml(plan.recommended_rank, Some(plan.recommended_lora_layers));
+            storage::write_owner_only_atomically(&dataset_dir.join("lora_config.yaml"), cfg_yaml.as_bytes()).map_err(|e| e.to_string())?;
+            wrote_config = true;
+        }
+        written_path = Some(out.to_string_lossy().into_owned());
+        data_dir_str = Some(dataset_dir.to_string_lossy().into_owned());
+    }
+    let total_tokens: usize = row_tokens.iter().sum(); row_tokens.sort_unstable();
     let p50_tokens = if row_tokens.is_empty() { 0 } else { row_tokens[row_tokens.len() / 2] };
     let p95_tokens = if row_tokens.is_empty() { 0 } else { row_tokens[(row_tokens.len().saturating_mul(95)) / 100] };
-    let plan = estimate_apple_silicon_lora_plan(4 * GIB, 4096, req.host_ram_bytes.max(16 * GIB), 0, 16, 1, 4); let data_arg = written_path.as_deref().unwrap_or("./cloak-dataset");
-    let mlx_lora_command = format!(
-        "mlx_lm.lora --model <mlx-model-dir> --train --data \"{data_arg}\" --batch-size {} --num-layers {} --iters 400 --max-seq-length {} --grad-checkpoint",
-        plan.recommended_batch_size, plan.recommended_lora_layers, plan.recommended_max_seq_len); Ok(DataRecipeBuildReport { format: req.format, row_count: rows.len(),
+    let data_arg = data_dir_str.as_deref().unwrap_or("./cloak-dataset");
+    let data_base = data_arg.trim_end_matches(['/', '\\']);
+    let data_q = shell_sq(data_arg);
+    let cfg_q = shell_sq(&format!("{data_base}/lora_config.yaml"));
+    let train_q = shell_sq(&format!("{data_base}/train.jsonl"));
+    let valid_q = shell_sq(&format!("{data_base}/valid.jsonl"));
+    let mlx_lora_command = match req.format {
+        DataRecipeFormat::Chatml if wrote_config => format!(
+            "mlx_lm.lora --model <mlx-model-dir> --train --data {data_q} -c {cfg_q} --batch-size {} --num-layers {} --iters 400 --max-seq-length {} --grad-checkpoint",
+            plan.recommended_batch_size, plan.recommended_lora_layers, plan.recommended_max_seq_len
+        ),
+        DataRecipeFormat::Chatml => format!(
+            "printf 'lora_parameters:\\n  rank: {}\\n  scale: {}.0\\n  dropout: 0.0\\n' > {cfg_q} && mlx_lm.lora --model <mlx-model-dir> --train --data {data_q} -c {cfg_q} --batch-size {} --num-layers {} --iters 400 --max-seq-length {} --grad-checkpoint",
+            plan.recommended_rank, plan.recommended_rank.saturating_mul(2),
+            plan.recommended_batch_size, plan.recommended_lora_layers, plan.recommended_max_seq_len
+        ),
+        DataRecipeFormat::Sharegpt => format!(
+            "# ShareGPT schema ({{\"conversations\":[{{\"from\",\"value\"}}]}}) — not read directly by mlx_lm.lora SFT. Train with Unsloth/LLaMA-Factory/Axolotl (sharegpt) on {train_q} & {valid_q} (r={}, batch={}, max_seq={}), or re-export as ChatML for mlx_lm.lora.",
+            plan.recommended_rank, plan.recommended_batch_size, plan.recommended_max_seq_len
+        ),
+        DataRecipeFormat::Dpo => format!(
+            "# DPO preference pairs ({{\"prompt\",\"chosen\",\"rejected\"}}) — requires a preference trainer (not mlx_lm.lora SFT). Train with TRL DPOTrainer or Unsloth DPO on {train_q} & {valid_q} (r={}, batch={}, max_seq={}).",
+            plan.recommended_rank, plan.recommended_batch_size, plan.recommended_max_seq_len
+        ),
+        DataRecipeFormat::Grpo => format!(
+            "# GRPO prompts + references ({{\"prompt\",\"reference_answer\"}}) — requires an RL/GRPO trainer with a reward verifier (not mlx_lm.lora SFT). Train with TRL GRPOTrainer or Unsloth GRPO on {train_q} (r={}, batch={}, max_seq={}).",
+            plan.recommended_rank, plan.recommended_batch_size, plan.recommended_max_seq_len
+        ),
+    };
+    Ok(DataRecipeBuildReport { format: req.format, row_count: rows.len(),
         duplicate_rows_dropped, secrets_redacted_count, pii_entities_masked_count, total_tokens, p50_tokens, p95_tokens, dataset_sha256, output_path: written_path,
         preview_lines: rows.into_iter().take(4).collect(), warnings, mlx_lora_command, }) }
 // 5B. Unsloth Dynamic Quant (UD-*) Pareto Ranking + Apple Silicon LoRA Planner
@@ -388,6 +450,13 @@ pub fn rank_gguf_candidates_pareto(candidates: &[HfGgufCandidate], host_ram_byte
     ranked.sort_by(|a, b| b.pareto_score.cmp(&a.pareto_score).then_with(|| a.candidate_id.cmp(&b.candidate_id)));
     if let Some(best) = ranked.iter_mut().find(|r| r.fits_ram && r.fits_disk) { best.recommended = true;
         best.badge = if best.is_unsloth_dynamic { "Best Fit · Dynamic Quant".into() } else { "Best Fit".into() }; } ranked }
+pub fn render_mlx_lora_config_yaml(lora_rank: u32, lora_layers: Option<u32>) -> String {
+    let rank = lora_rank.clamp(4, 128);
+    let scale = rank.saturating_mul(2);
+    let mut yaml = format!("lora_parameters:\n  rank: {rank}\n  scale: {scale}.0\n  dropout: 0.0\n");
+    if let Some(layers) = lora_layers { yaml.push_str(&format!("num_layers: {layers}\n")); }
+    yaml
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct AppleSiliconLoraPlan { pub base_weights_bytes: u64,
     pub lora_adapters_bytes: u64, pub optimizer_states_bytes: u64, pub activations_kv_bytes: u64, pub total_required_bytes: u64, pub usable_gpu_memory_bytes: u64, pub fits: bool,
     pub evict_resident_chat_first: bool, pub recommended_rank: u32, pub recommended_lora_layers: u32, pub recommended_batch_size: u32, pub recommended_max_seq_len: u32,
@@ -414,7 +483,8 @@ pub fn estimate_apple_silicon_lora_plan(model_weight_bytes: u64, context_length:
         format!("Fits MLX QLoRA (~{req_gb:.1} GB / {pool_gb:.1} GB GPU pool) — unload resident chat model first for 4 GB headroom.") } else {
         format!("Tight for full settings (~{req_gb:.1} GB > {pool_gb:.1} GB pool) — drop to rank {recommended_rank}, seq {recommended_max_seq_len}, batch 1, or pick a smaller quant.")
     }; let mlx_command = format!(
-        "mlx_lm.lora --model <mlx-model-dir> --train --data ./cloak-dataset --batch-size {recommended_batch_size} --num-layers {recommended_lora_layers} --max-seq-length {recommended_max_seq_len} --grad-checkpoint"
+        "printf 'lora_parameters:\\n  rank: {recommended_rank}\\n  scale: {}.0\\n  dropout: 0.0\\n' > ./cloak-dataset/lora_config.yaml && mlx_lm.lora --model <mlx-model-dir> --train --data ./cloak-dataset -c ./cloak-dataset/lora_config.yaml --batch-size {recommended_batch_size} --num-layers {recommended_lora_layers} --max-seq-length {recommended_max_seq_len} --grad-checkpoint",
+        recommended_rank.saturating_mul(2),
     ); AppleSiliconLoraPlan { base_weights_bytes: base_weights, lora_adapters_bytes: lora_adapters, optimizer_states_bytes: optimizer_states, activations_kv_bytes: activations_kv,
         total_required_bytes: total_required, usable_gpu_memory_bytes: usable_gpu, fits, evict_resident_chat_first, recommended_rank, recommended_lora_layers,
         recommended_batch_size, recommended_max_seq_len, summary, mlx_command, } }

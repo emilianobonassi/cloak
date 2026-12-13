@@ -28,6 +28,25 @@ fn median_u64(mut vals: Vec<u64>) -> Option<u64> { if vals.is_empty() { return N
 fn p95_u64(mut vals: Vec<u64>) -> Option<u64> { if vals.is_empty() { return None; } vals.sort_unstable(); let idx = ((vals.len() as f64) * 0.95).ceil() as usize;
     Some(vals[idx.saturating_sub(1).min(vals.len() - 1)]) }
 fn median_f64(mut vals: Vec<f64>) -> Option<f64> { if vals.is_empty() { return None; } vals.sort_by(|a, b| a.total_cmp(b)); Some(vals[vals.len() / 2]) }
+pub fn validate_lookup_city_temp_tool_call(response_json: &serde_json::Value) -> bool {
+    response_json
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(|a| a.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|tc| {
+                if tc.get("type").and_then(|t| t.as_str()).is_some_and(|t| t != "function") { return false; }
+                if tc.pointer("/function/name").and_then(|n| n.as_str()) != Some("lookup_city_temp") { return false; }
+                let parsed = match tc.pointer("/function/arguments") {
+                    Some(serde_json::Value::String(raw)) => serde_json::from_str::<serde_json::Value>(raw).ok(),
+                    Some(obj @ serde_json::Value::Object(_)) => Some(obj.clone()),
+                    _ => None,
+                };
+                parsed.and_then(|v| v.as_object().cloned())
+                    .and_then(|obj| obj.get("city").and_then(|c| c.as_str()).map(str::to_string))
+                    .is_some_and(|city| { let t = city.trim(); !t.is_empty() && t.to_ascii_lowercase().contains("boston") })
+            })
+        })
+}
 /// Runs warmup + repeated timed samples + structured JSON, tool-calling, and optional personal
 /// regression checks strictly against a loopback endpoint. Timeouts are always `Inconclusive`.
 pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<ExtendedEvalSummary, StudioError> { if !is_strict_loopback_endpoint(&req.base_url) {
@@ -127,11 +146,10 @@ pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<Extende
                         "parameters": { "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] } } }], "tool_choice": "auto", "max_tokens": 64,
                 "temperature": 0.0 }); match client.post(format!("{base}/v1/chat/completions")).json(&tbody).send().await { Ok(r) if r.status().is_success() => {
                     let dur = tt.elapsed().as_millis() as u64; let v = r.json::<serde_json::Value>().await.unwrap_or_default();
-                    let called = v.pointer("/choices/0/message/tool_calls").and_then(|a| a.as_array())
-                        .is_some_and(|arr| arr.iter().any(|tc| tc.pointer("/function/name").and_then(|n| n.as_str()) == Some("lookup_city_temp")));
+                    let called = validate_lookup_city_temp_tool_call(&v);
                     checks.push(EvaluationCheckResult { id: "tool_call_fixture".into(), title: "Structured tool-call fixture".into(),
                         outcome: if called { CheckOutcome::Passed } else { CheckOutcome::Failed }, duration_ms: dur,
-                        detail: if called { "Model emitted valid structured tool_call for lookup_city_temp.".into() } else { "Model did not emit the expected tool_call.".into() },
+                        detail: if called { "Model emitted valid structured tool_call for lookup_city_temp with city=\"Boston\".".into() } else { "Model did not emit a valid lookup_city_temp tool call with structured JSON city=\"Boston\" arguments.".into() },
                         capability_tag: called.then(|| "tools".into()), }); } Err(e) if e.is_timeout() => checks.push(EvaluationCheckResult {
                     id: "tool_call_fixture".into(), title: "Structured tool-call fixture".into(), outcome: CheckOutcome::Inconclusive, duration_ms: tt.elapsed().as_millis() as u64,
                     detail: "Tool fixture timed out (inconclusive).".into(), capability_tag: None, }), _ => checks.push(EvaluationCheckResult {

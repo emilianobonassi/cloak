@@ -118,13 +118,13 @@ struct LocalDataRecipeSheet: View {
                             Text("Tokens: \(report.totalTokens.formatted()) total · p50 \(report.p50Tokens.formatted()) · p95 \(report.p95Tokens.formatted())")
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if let path = report.outputPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-                                Text("Saved owner-only (0600): \(path)")
+                                Text("Saved owner-only dataset (train.jsonl / valid.jsonl): \(path)")
                                     .font(.caption2.monospaced()).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
                             }
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text("Apple Silicon MLX LoRA Command").font(.caption.weight(.semibold))
+                                    Text(report.format == "chatml" ? "Apple Silicon MLX LoRA Command" : "Recommended Training Instructions").font(.caption.weight(.semibold))
                                     Spacer()
                                     CopyButton("Copy Command", side: 20, text: report.mlxLoraCommand)
                                 }
@@ -165,7 +165,7 @@ struct LocalDataRecipeSheet: View {
         } footer: {
             let closeBtn = Button("Close", role: .cancel) { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
             let previewBtn = Button(buildingMode == .preview ? "Building…" : "Preview Stats") { runBuild(saveToDisk: false) }.disabled(isBusy).fixedSize()
-            let exportBtn = Button(buildingMode == .export ? "Exporting…" : "Export JSONL…") { runBuild(saveToDisk: true) }.buttonStyle(.cloakProminent).disabled(isBusy).fixedSize()
+            let exportBtn = Button(buildingMode == .export ? "Exporting…" : "Export Dataset…") { runBuild(saveToDisk: true) }.buttonStyle(.cloakProminent).disabled(isBusy).fixedSize()
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     closeBtn; Spacer(minLength: 8); previewBtn; exportBtn
@@ -193,7 +193,7 @@ struct LocalDataRecipeSheet: View {
         guard !isBusy else { return }
         let targetPath: String?
         if saveToDisk {
-            let save = NSSavePanel(); save.nameFieldStringValue = "cloak-\(format.wireValue)-dataset.jsonl"
+            let save = NSSavePanel(); save.nameFieldStringValue = "cloak-\(format.wireValue)-dataset"
             guard save.runModal() == .OK, let url = save.url else { return }
             targetPath = url.path
         } else { targetPath = nil }

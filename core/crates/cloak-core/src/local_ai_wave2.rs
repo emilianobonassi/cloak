@@ -16,15 +16,16 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use crate::encrypted_kv_cache::{DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode};
 use crate::gguf::parse_gguf_header_path;
-use crate::local_ai_power::{ RecipeConversationInput, RecipeTurnInput, estimate_apple_silicon_lora_plan, is_secret_filename, };
-use crate::local_models_studio::{ ExecutionProfile, ModelArtifact, PinnedArtifactStore, build_loopback_http_client, inspect_local_gguf_file,
-    inspect_local_mlx_dir, is_apple_silicon_host, is_strict_loopback_endpoint, };
+use crate::local_ai_power::{ RecipeConversationInput, RecipeTurnInput, estimate_apple_silicon_lora_plan, is_secret_filename, render_mlx_lora_config_yaml, };
+use crate::local_models_studio::{ ArtifactFormat, ArtifactProvenance, ExecutionProfile, ModelArtifact, PinnedArtifactStore, build_loopback_http_client, has_gguf_magic,
+    inspect_local_gguf_file, inspect_local_mlx_dir, is_apple_silicon_host, is_strict_loopback_endpoint, is_verified_ollama_gguf_blob, resolve_cache_entry_file, };
 use crate::model_matrix::{ModelMatrixStore, detect_host_machine_spec, resolve_machine_model_matrix};
 use crate::models::detect_system_memory_gib;
 use crate::privacy_shield::PrivacyShield;
 use crate::scrub_engine::ScrubEngine;
 use crate::security_profile::SecurityProfile;
 use crate::storage::{make_owner_only_dir, write_owner_only_atomically};
+use crate::trust_bundle::sha256_hex;
 // #6: Reasoning Budget, Mid-Stream Cut-Thought & Repetition-Loop Circuit Breaker
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct RepetitionGuardResult {
     pub loop_detected: bool, pub cleaned_text: String, pub trimmed_tokens: usize, pub reason: Option<String>,
@@ -95,25 +96,60 @@ pub fn guard_completion_json_loops(response_json: &[u8]) -> (Vec<u8>, usize) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct AdoptableWeightCandidate {
     pub id: String, pub source: String, pub display_name: String, pub format: String,
     pub path: String, pub size_bytes: u64, pub already_pinned: bool, pub fits_ram: bool, }
-fn dir_size_capped(dir: &Path, limit: usize) -> u64 { let mut total = 0u64; let mut stack = vec![dir.to_path_buf()]; let mut seen = 0usize;
-    while let Some(d) = stack.pop() { let Ok(rd) = fs::read_dir(&d) else { continue };
-        for e in rd.flatten() { seen += 1; if seen > limit { return total; }
+fn dir_size_capped(dir: &Path, limit: usize, allowed_symlink_root: Option<&Path>) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    let mut counted: HashSet<PathBuf> = HashSet::new();
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > limit { return total; }
             let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() { continue; }
-            if ft.is_dir() { stack.push(e.path()); }
-            else if ft.is_file() { total = total.saturating_add(e.metadata().map(|m| m.len()).unwrap_or(0)); } } }
-    total }
+            let p = e.path();
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(p);
+            } else if let Some((resolved, meta)) = resolve_cache_entry_file(&p, allowed_symlink_root) {
+                let key = fs::canonicalize(&resolved).unwrap_or(resolved);
+                if counted.insert(key) { total = total.saturating_add(meta.len()); }
+            }
+        }
+    }
+    total
+}
 /// Scans Ollama manifests+blobs, LM Studio, Hugging Face cache, and Jan for zero-copy adoptable weights.
 pub fn scan_adoptable_local_weights(home_dir: &Path, data_dir: &Path, host_ram_bytes: u64,) -> Vec<AdoptableWeightCandidate> {
-    let pinned_paths: HashSet<String> = PinnedArtifactStore::open(data_dir).data.artifacts.into_iter()
-        .filter_map(|a| a.local_dir).collect(); let max_fit_bytes = ((host_ram_bytes as f64) * 0.72) as u64;
-    let mut found: Vec<AdoptableWeightCandidate> = Vec::new(); let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut push_cand = |source: &str, name: String, format: &str, path: PathBuf, size: u64| { if size < 50 * 1024 * 1024 { return; }
+    let canon_or_raw = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (mut pinned_files, mut pinned_dirs): (HashSet<PathBuf>, HashSet<PathBuf>) = (HashSet::new(), HashSet::new());
+    for a in PinnedArtifactStore::open(data_dir).data.artifacts {
+        if a.format == ArtifactFormat::Gguf {
+            if let ArtifactProvenance::LocalFile { ref path } = a.provenance { pinned_files.insert(canon_or_raw(Path::new(path))); }
+            if let Some(ref dir) = a.local_dir {
+                for f in &a.files {
+                    if matches!(f.role.as_str(), "weights" | "shard") { pinned_files.insert(canon_or_raw(&Path::new(dir).join(&f.path))); }
+                }
+            }
+        } else {
+            if let Some(ref dir) = a.local_dir { pinned_dirs.insert(canon_or_raw(Path::new(dir))); }
+            if let ArtifactProvenance::LocalFile { ref path } = a.provenance { pinned_dirs.insert(canon_or_raw(Path::new(path))); }
+        }
+    }
+    let max_fit_bytes = ((host_ram_bytes as f64) * 0.72) as u64;
+    let mut found: Vec<AdoptableWeightCandidate> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut push_cand = |source: &str, name: String, format: &str, path: PathBuf, size: u64| {
+        if size < 50 * 1024 * 1024 { return; }
         let ps = path.to_string_lossy().into_owned();
         if !seen_paths.insert(ps.clone()) { return; }
-        let already = pinned_paths.contains(&ps) || path.parent().is_some_and(|p| pinned_paths.contains(p.to_string_lossy().as_ref()));
-        found.push(AdoptableWeightCandidate { id: format!("{source}:{name}"), source: source.into(), display_name: name,
-            format: format.into(), path: ps, size_bytes: size, already_pinned: already, fits_ram: size <= max_fit_bytes, }); };
+        let canon = canon_or_raw(&path);
+        let already = if format == "gguf" { pinned_files.contains(&canon) } else { pinned_dirs.contains(&canon) };
+        let id = format!("{source}:{}", &sha256_hex(format!("{source}\0{}", canon.to_string_lossy()).as_bytes())[..16]);
+        found.push(AdoptableWeightCandidate {
+            id, source: source.into(), display_name: name, format: format.into(),
+            path: ps, size_bytes: size, already_pinned: already, fits_ram: size <= max_fit_bytes,
+        });
+    };
     // 1. Ollama manifests -> sha256 blobs (exact zero-copy GGUF reference!)
     let ollama_manifests = home_dir.join(".ollama/models/manifests"); let ollama_blobs = home_dir.join(".ollama/models/blobs");
     if ollama_manifests.is_dir() { let mut stack = vec![ollama_manifests.clone()]; let mut visits = 0usize;
@@ -128,30 +164,51 @@ pub fn scan_adoptable_local_weights(home_dir: &Path, data_dir: &Path, host_ram_b
                     && let Some(layers) = v.get("layers").and_then(Value::as_array)
                     && let Some(model_layer) = layers.iter().find(|l| l.get("mediaType").and_then(Value::as_str).is_some_and(|m| m.contains("ollama.image.model")))
                     && let Some(digest) = model_layer.get("digest").and_then(Value::as_str)
-                { let blob = ollama_blobs.join(digest.replace(':', "-"));
-                    if let Ok(meta) = fs::metadata(&blob) {
+                    && let Some(hex_part) = digest.strip_prefix("sha256:")
+                    && hex_part.len() >= 32
+                    && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    let blob = ollama_blobs.join(format!("sha256-{hex_part}"));
+                    if let Ok(meta) = fs::symlink_metadata(&blob) && meta.is_file() && !meta.file_type().is_symlink() && has_gguf_magic(&blob) {
                         let rel = p.strip_prefix(&ollama_manifests).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                         let label = rel.rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(":");
-                        push_cand("ollama", label, "gguf", blob, meta.len()); } } } } }
+                        push_cand("ollama", label, "gguf", blob, meta.len());
+                    }
+                } } } }
     // 2. LM Studio, Hugging Face Hub cache, Jan, and llama.cpp caches
     let scan_roots = [("lmstudio", home_dir.join(".lmstudio/models")), ("huggingface", home_dir.join(".cache/huggingface/hub")),
         ("jan", home_dir.join("jan/models")), ("llamacpp", home_dir.join("Library/Caches/llama.cpp")),];
-    for (src, root) in scan_roots { if !root.is_dir() { continue; }
-        let mut stack = vec![root]; let mut visits = 0usize;
-        while let Some(d) = stack.pop() { let Ok(rd) = fs::read_dir(&d) else { continue }; let mut entries = Vec::new();
+    for (src, root) in scan_roots {
+        if !root.is_dir() { continue; }
+        let allowed_symlink_root = (src == "huggingface").then(|| fs::canonicalize(&root).ok()).flatten();
+        let mut stack = vec![root];
+        let mut visits = 0usize;
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            let mut entries = Vec::new();
             for e in rd.flatten() { visits += 1; if visits > 1_500 { break; } entries.push(e); }
-            let has_mlx = entries.iter().any(|e| e.file_name() == "config.json")
-                && entries.iter().any(|e| e.file_name().to_string_lossy().ends_with(".safetensors"));
-            if has_mlx { let sz = dir_size_capped(&d, 200);
+            let has_cfg = entries.iter().any(|e| e.file_name() == "config.json" && resolve_cache_entry_file(&e.path(), allowed_symlink_root.as_deref()).is_some());
+            let has_st = entries.iter().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".safetensors") && resolve_cache_entry_file(&e.path(), allowed_symlink_root.as_deref()).is_some());
+            if has_cfg && has_st {
+                let sz = dir_size_capped(&d, 200, allowed_symlink_root.as_deref());
                 let name = d.file_name().and_then(|s| s.to_str()).unwrap_or("mlx-snapshot").to_string();
-                push_cand(src, name, "mlx", d.clone(), sz); continue; }
-            for e in entries { let Ok(ft) = e.file_type() else { continue };
-                if ft.is_symlink() { continue; }
+                push_cand(src, name, "mlx", d.clone(), sz);
+                continue;
+            }
+            for e in entries {
+                let Ok(ft) = e.file_type() else { continue };
                 let p = e.path();
-                if ft.is_dir() { stack.push(p); continue; }
-                let fname = e.file_name().to_string_lossy().to_string(); let low = fname.to_ascii_lowercase();
-                if low.ends_with(".gguf") && !low.contains("mmproj") { let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    push_cand(src, fname, "gguf", p, sz); } } } }
+                if ft.is_dir() && !ft.is_symlink() {
+                    if !(src == "huggingface" && matches!(e.file_name().to_str(), Some("blobs" | ".no_exist"))) { stack.push(p); }
+                    continue;
+                }
+                let Some((_, meta)) = resolve_cache_entry_file(&p, allowed_symlink_root.as_deref()) else { continue };
+                let fname = e.file_name().to_string_lossy().to_string();
+                let low = fname.to_ascii_lowercase();
+                if low.ends_with(".gguf") && !low.contains("mmproj") { push_cand(src, fname, "gguf", p, meta.len()); }
+            }
+        }
+    }
     found.sort_by(|a, b| b.fits_ram.cmp(&a.fits_ram).then_with(|| a.already_pinned.cmp(&b.already_pinned)).then_with(|| b.size_bytes.cmp(&a.size_bytes)));
     found }
 /// Zero-copy pins an existing GGUF file or MLX snapshot directory into Cloak's `PinnedArtifactStore`.
@@ -174,22 +231,52 @@ fn scrub_imported_text(text: &str, scrub_secrets: bool, mask_pii: bool, private_
     }
     (out, sec, r.entity_count)
 }
-fn parse_agent_jsonl_turns(raw: &str) -> Vec<RecipeTurnInput> { let mut turns = Vec::new(); let mut pending_user: Option<String> = None;
-    for line in raw.lines().take(2_000) { let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let role = v.get("role").and_then(Value::as_str).or_else(|| v.pointer("/message/role").and_then(Value::as_str))
-            .or_else(|| v.get("type").and_then(Value::as_str)).unwrap_or(""); let extract_text = |val: &Value| -> Option<String> {
-            if let Some(s) = val.as_str() { return Some(s.to_string()); }
-            if let Some(arr) = val.as_array() {
-                let joined: Vec<&str> = arr.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
-                if !joined.is_empty() { return Some(joined.join("\n")); } }
-            None
-        }; let content = v.get("content").and_then(extract_text).or_else(|| v.pointer("/message/content").and_then(extract_text))
-            .or_else(|| v.pointer("/payload/content").and_then(extract_text));
+fn extract_json_text(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() { return Some(s.to_string()); }
+    if let Some(arr) = val.as_array() {
+        let joined: Vec<&str> = arr.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
+        if !joined.is_empty() { return Some(joined.join("\n")); }
+    }
+    None
+}
+fn parse_agent_jsonl_turns(raw: &str) -> Vec<RecipeTurnInput> {
+    let lines: Vec<Value> = raw.lines().take(2_000).filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    let has_codex_items = lines.iter().any(|v| {
+        v.get("type").and_then(Value::as_str) == Some("response_item")
+            && v.pointer("/payload/type").and_then(Value::as_str) == Some("message")
+    });
+    let mut turns = Vec::new();
+    let mut pending_user: Option<String> = None;
+    for v in &lines {
+        let rec_type = v.get("type").and_then(Value::as_str);
+        let (role, content) = match rec_type {
+            Some("response_item") => {
+                if v.pointer("/payload/type").and_then(Value::as_str) != Some("message") { continue; }
+                (v.pointer("/payload/role").and_then(Value::as_str).unwrap_or(""), v.pointer("/payload/content").and_then(extract_json_text))
+            }
+            Some("event_msg") => {
+                if has_codex_items { continue; }
+                match v.pointer("/payload/type").and_then(Value::as_str) {
+                    Some("user_message") => ("user", v.pointer("/payload/message").and_then(extract_json_text)),
+                    Some("agent_message") => ("assistant", v.pointer("/payload/message").and_then(extract_json_text)),
+                    _ => continue,
+                }
+            }
+            Some("session_meta" | "turn_context") => continue,
+            _ => (
+                v.get("role").and_then(Value::as_str).or_else(|| v.pointer("/message/role").and_then(Value::as_str)).or(rec_type).unwrap_or(""),
+                v.get("content").and_then(extract_json_text).or_else(|| v.pointer("/message/content").and_then(extract_json_text))
+                    .or_else(|| v.pointer("/payload/content").and_then(extract_json_text)),
+            ),
+        };
         let Some(text) = content.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { continue };
-        if matches!(role, "user" | "human") { pending_user = Some(text);
-        } else if matches!(role, "assistant" | "model") && let Some(u) = pending_user.take() {
-            turns.push(RecipeTurnInput { user: u, assistant: Some(text), thinking: None, rejected_assistant: None }); } }
-    turns }
+        if matches!(role, "user" | "human") { pending_user = Some(text); }
+        else if matches!(role, "assistant" | "model") && let Some(u) = pending_user.take() {
+            turns.push(RecipeTurnInput { user: u, assistant: Some(text), thinking: None, rejected_assistant: None });
+        }
+    }
+    turns
+}
 /// Imports and Privacy-Shield-scrubs coding traces from Claude Code, Codex, Hermes, OpenCode, Pi, Cursor.
 pub fn import_external_agent_sessions(
     home_dir: &Path, sources: &[String], scrub_secrets: bool, mask_pii: bool, private_words: &[String], max_sessions: usize,
@@ -276,8 +363,12 @@ fn def_patience() -> u32 { 3 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct LoraTrainingJob {
     pub job_id: String, pub status: String, pub created_at: String, pub updated_at: String, pub spec: LoraTrainingJobSpec, pub metrics: Vec<LoraMetricsPoint>,
     pub best_val_loss: Option<f64>, pub stalled_evals: u32, pub should_early_stop: bool, pub qos_pause_reason: Option<String>, pub argv: Vec<String>, }
+pub fn lora_job_config_path(spec: &LoraTrainingJobSpec) -> PathBuf {
+    Path::new(&spec.adapter_out_dir).join("lora_config.yaml")
+}
 pub fn build_mlx_lora_argv(spec: &LoraTrainingJobSpec) -> Vec<String> {
-    let mut args = vec!["-m".into(), "mlx_lm.lora".into(), "--model".into(), spec.model_repo_or_path.clone(), "--train".into(), "--data".into(), spec.dataset_dir.clone(), "--adapter-path".into(), spec.adapter_out_dir.clone(), "--iters".into(), spec.iters.to_string(), "--batch-size".into(), spec.batch_size.max(1).to_string(), "--learning-rate".into(), format!("{:.1e}", spec.learning_rate), "--max-seq-length".into(), spec.max_seq_length.max(256).to_string(), "--grad-checkpoint".into()];
+    let cfg_path = lora_job_config_path(spec).to_string_lossy().into_owned();
+    let mut args = vec!["-m".into(), "mlx_lm.lora".into(), "--model".into(), spec.model_repo_or_path.clone(), "--train".into(), "--data".into(), spec.dataset_dir.clone(), "-c".into(), cfg_path, "--adapter-path".into(), spec.adapter_out_dir.clone(), "--iters".into(), spec.iters.to_string(), "--batch-size".into(), spec.batch_size.max(1).to_string(), "--learning-rate".into(), format!("{:.1e}", spec.learning_rate), "--max-seq-length".into(), spec.max_seq_length.max(256).to_string(), "--grad-checkpoint".into()];
     if let Some(ref ckpt) = spec.resume_adapter_file && !ckpt.trim().is_empty() { args.push("--resume-adapter-file".into()); args.push(ckpt.clone()); }
     args
 }
@@ -350,6 +441,9 @@ impl LoraJobStore {
         if spec.iters == 0 || !spec.learning_rate.is_finite() || spec.learning_rate <= 0.0 {
             return Err("Training iterations and learning rate must be positive finite values.".into());
         }
+        make_owner_only_dir(&resolved_out).map_err(|e| e.to_string())?;
+        let cfg_yaml = render_mlx_lora_config_yaml(spec.lora_rank, None);
+        write_owner_only_atomically(&lora_job_config_path(&spec), cfg_yaml.as_bytes()).map_err(|e| e.to_string())?;
         let now = Utc::now().to_rfc3339();
         let job = LoraTrainingJob { job_id: Uuid::new_v4().to_string(), status: "awaiting_approval".into(), created_at: now.clone(), updated_at: now, argv: build_mlx_lora_argv(&spec), spec, metrics: Vec::new(), best_val_loss: None, stalled_evals: 0, should_early_stop: false, qos_pause_reason: None };
         let mut jobs = self.load()?;
@@ -432,7 +526,11 @@ pub fn validate_speculative_pair(target_path: &Path, draft_path: &Path, host_ram
 pub fn evaluate_speculative_benchmark(baseline_tps: f64, draft_tps: f64) -> SpeculativeQualificationReport {
     let ratio = if baseline_tps > 0.0 { draft_tps / baseline_tps } else { 0.0 };
     let keep = ratio >= 1.05 && draft_tps > 0.0;
-    let summary = if keep { format!("Speculative draft verified: {draft_tps:.1} vs {baseline_tps:.1} tok/s ({ratio:.2}x) — keeping enabled.") } else { format!("Draft did not beat baseline ({draft_tps:.1} vs {baseline_tps:.1} tok/s, {ratio:.2}x) — auto-disabled.") };
+    let summary = if keep {
+        format!("Recommendation: speculative draft measured faster ({draft_tps:.1} vs {baseline_tps:.1} tok/s, {ratio:.2}x). Runtime config was not changed automatically.")
+    } else {
+        format!("Not recommended: draft did not beat baseline by >= 1.05x ({draft_tps:.1} vs {baseline_tps:.1} tok/s, {ratio:.2}x). Runtime config was not changed.")
+    };
     SpeculativeQualificationReport { keep_enabled: keep, baseline_tok_per_sec: baseline_tps, draft_tok_per_sec: draft_tps, speedup_ratio: ratio, summary }
 }
 pub async fn qualify_speculative_loopback(base_url: &str, target_model: &str, draft_model: &str) -> Result<SpeculativeQualificationReport, String> {
@@ -469,20 +567,38 @@ pub fn local_ai_mcp_tool_definitions() -> Vec<Value> { let mut tools = vec![
     tools
 }
 fn confine_local_model_path(raw: &str, data_dir: &Path, home_dir: &Path, require_file: bool) -> Result<PathBuf, String> {
-    let clean = validate_lora_path_arg("modelPath", raw)?;
-    let meta = fs::symlink_metadata(&clean).map_err(|_| "Model path not found.".to_string())?;
-    if meta.file_type().is_symlink() || (require_file && !meta.is_file()) { return Err("Model path must be a non-symlink regular model path.".into()); }
-    let canon = fs::canonicalize(&clean).map_err(|_| "Could not resolve model path.".to_string())?;
+    let clean = raw.trim();
+    let path = Path::new(clean);
+    if clean.is_empty() || clean.starts_with('-') || clean.contains(['\0', '\n', '\r'])
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.file_name().and_then(|n| n.to_str()).is_some_and(is_secret_filename)
+    {
+        return Err("Model path is invalid or contains disallowed characters.".into());
+    }
+    let sym = fs::symlink_metadata(path).map_err(|_| "Model path not found.".to_string())?;
+    let is_symlink = sym.file_type().is_symlink();
+    let hf_root = fs::canonicalize(home_dir.join(".cache/huggingface/hub")).ok();
+    let target_meta = if is_symlink {
+        let parent_in_hf = hf_root.as_deref().is_some_and(|r| path.parent().and_then(|p| fs::canonicalize(p).ok()).is_some_and(|p| p.starts_with(r)));
+        if !parent_in_hf { return Err("Model path cannot be a symlink outside Hugging Face cache.".into()); }
+        resolve_cache_entry_file(path, hf_root.as_deref()).ok_or("Model symlink escaped Hugging Face cache root.")?.1
+    } else {
+        sym
+    };
+    if require_file && !target_meta.is_file() { return Err("Model path must be a regular model file.".into()); }
+    let canon = fs::canonicalize(path).map_err(|_| "Could not resolve model path.".to_string())?;
     let roots = [data_dir.join("models"), home_dir.join(".ollama/models"), home_dir.join(".lmstudio/models"), home_dir.join(".cache/huggingface/hub"), home_dir.join("jan/models"), home_dir.join("Library/Caches/llama.cpp")];
     if !roots.iter().filter_map(|r| fs::canonicalize(r).ok()).any(|root| canon.starts_with(&root)) {
         return Err("Model path must stay inside a supported local model directory.".into());
     }
-    if meta.is_file() {
-        let is_gguf = canon.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf"));
-        let is_blob = fs::canonicalize(home_dir.join(".ollama/models/blobs")).is_ok_and(|b| canon.starts_with(&b));
-        if !is_gguf && !is_blob { return Err("Model file must be a .gguf weight or Ollama blob.".into()); }
+    let logical_gguf = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf"));
+    if target_meta.is_file() {
+        let canon_gguf = canon.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf"));
+        if !logical_gguf && !canon_gguf && !is_verified_ollama_gguf_blob(&canon) {
+            return Err("Model file must be a .gguf weight or verified Ollama GGUF blob.".into());
+        }
     }
-    Ok(canon)
+    Ok(if is_symlink && logical_gguf { path.to_path_buf() } else { canon })
 }
 pub fn dispatch_local_ai_mcp_tool(data_dir: &Path, home_dir: &Path, name: &str, args: &Value, profile: SecurityProfile) -> Result<Value, String> {
     let ram_bytes = detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824);

@@ -243,12 +243,12 @@ struct LocalPowerToolsSheet: View {
                     Spacer()
                     Button(busy ? "Benchmarking…" : "Qualify A/B Speed") { runSpecQualify(target) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .disabled(busy || draftModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .tip("Measures baseline vs. draft tok/s on this Mac and only keeps speculative decoding enabled if speedup ≥ 1.05×.")
+                        .tip("Measures baseline vs. draft tok/s on this Mac and recommends speculative decoding when speedup ≥ 1.05×. Does not change your server’s live runtime config.")
                 }
                 if let r = effSpecReport {
                     let ratioText = r.speedupRatio.isFinite ? " (\(r.speedupRatio.formatted(.number.precision(.fractionLength(2))))x)" : ""
                     HStack(alignment: .top, spacing: 8) {
-                        StatusPill(r.keepEnabled ? "Enabled\(ratioText)" : "Auto-Disabled", r.keepEnabled ? .ready : .off).fixedSize()
+                        StatusPill(r.keepEnabled ? "Recommended\(ratioText)" : "Not recommended", r.keepEnabled ? .ready : .off).fixedSize()
                         Text(r.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
