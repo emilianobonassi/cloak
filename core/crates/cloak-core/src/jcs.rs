@@ -172,7 +172,7 @@ fn write_canonical_value(
                     entries.sort_by(|(ka, _), (kb, _)| ka.encode_utf16().cmp(kb.encode_utf16()));
                 }
                 CanonicalJsonStyle::PythonSorted => {
-                    entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+                    entries.sort_by_key(|(ka, _)| *ka);
                 }
             }
             out.push('{');
