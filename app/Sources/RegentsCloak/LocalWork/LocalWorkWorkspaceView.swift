@@ -485,10 +485,16 @@ struct TaskmarketView: View {
                     }.padding(.top, 4)
                 }
                 TMFlowLayout(spacing: 8) {
+                    let fundPrivatelyTip = net == .base
+                        ? "Fund a fresh zero-ETH Base requester address directly from Privacy Pools v2 over Tor so bounties stay unlinkable to your personal EOA."
+                        : "Private requester funding uses Privacy Pools v2 on Base Mainnet (8453). Switch network to Base to fund privately."
                     Button {
                         ShieldedWallet.shared.pendingPrivateFund = .init(network: .base, target: "taskmarket_requester")
                         AppDelegate.current?.showShieldedWallet()
-                    } label: { Label("Fund Privately…", systemImage: "lock.shield") }.controlSize(.small).tip("Fund a fresh zero-ETH Base requester address directly from Privacy Pools v2 over Tor so bounties stay unlinkable to your personal EOA.")
+                    } label: { Label("Fund Privately…", systemImage: "lock.shield") }
+                        .controlSize(.small)
+                        .disabled(net != .base)
+                        .tip(fundPrivatelyTip)
                     Button("Post a Task…") { store.postChain = net; Task { await store.submitPostTaskDraft() } }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.postDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rewardMicro == 0 || durSecs == nil || store.isBusy).accessibilityIdentifier("cloak.taskmarket.postTaskButton")
                 }
             }

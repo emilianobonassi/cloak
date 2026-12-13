@@ -218,7 +218,7 @@ public struct Surplus: Sendable {
 
     public init(
         auth: SurplusAuth, transport: @escaping SurplusTransport, now: @escaping @Sendable () -> Date = { .now },
-        random: @escaping @Sendable (Int) -> [UInt8] = { count in var b = [UInt8](repeating: 0, count: count); _ = SecRandomCopyBytes(kSecRandomDefault, count, &b); return b }
+        random: @escaping @Sendable (Int) -> [UInt8] = CloakRandom.bytes
     ) { self.auth = auth; self.transport = transport; self.now = now; self.random = random }
 
     public static func models(transport: SurplusTransport) async throws(SurplusStop) -> [SurplusModel] {

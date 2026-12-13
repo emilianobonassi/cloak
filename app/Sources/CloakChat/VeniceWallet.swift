@@ -49,7 +49,8 @@ public struct VeniceTopUpGuard: Codable, Equatable, Sendable {
         let usdcDropped = beforeUsdc.map { $0.units >= usdc.units && ($0.units - usdc.units) >= amount.units } ?? false
         let creditIncreased = (credit != nil && beforeCredit != nil) ? ((credit! - beforeCredit!) >= amount.dollars) : false
         if usdcDropped || creditIncreased { return .settled }
-        return now >= expiresAt ? .expiredUnchanged : .stillPending
+        let hasBaseline = beforeUsdc != nil || (beforeCredit != nil && credit != nil)
+        return (now >= expiresAt && hasBaseline) ? .expiredUnchanged : .stillPending
     }
 }
 

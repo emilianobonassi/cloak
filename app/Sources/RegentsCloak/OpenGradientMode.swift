@@ -141,16 +141,38 @@ final class OpenGradientMode: EVMWalletMode {
     }
 
     func approvePermit2(opgCap: String) {
+        guard busyMessage == nil else { return }
         guard AppSettings.standard.walletTermsAccepted else { errorMessage = "Accept Beta Wallet Terms before approving a Base $OPG Permit2 cap."; return }
         guard let addr = walletAddress else { errorMessage = "Create an OpenGradient Base wallet first."; return }
-        do {
-            let keyHex = try OpenGradientWalletKeychain.key().cloakHexString
-            struct Req: Encodable, Sendable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool }
-            struct Res: Decodable, Sendable { let txHash: String }
-            runDetached("opengradient.opg_approve_permit2", params: Req(dataDir: dataDirPath, profile: profileRaw(), address: addr, privateKeyHex: keyHex, opgCap: opgCap, torSocksProxy: torProxyURL(), viaTor: AppSettings.standard.tokenTor), busy: "Broadcasting bounded $OPG Permit2 approval on Base…") { (res: Res) in
-                self.doctorSummary = "Permit2 approved on Base: \(res.txHash)"; self.refreshOpgWalletStatus()
-            }
-        } catch { errorMessage = error.localizedDescription }
+        let isRevoke = opgCap == "0"
+        let authReason = isRevoke
+            ? "Authenticate to revoke your OpenGradient $OPG Permit2 allowance on Base."
+            : "Authenticate to approve a \(opgCap) $OPG Permit2 cap on Base."
+        let busyText = isRevoke
+            ? "Revoking $OPG Permit2 allowance on Base…"
+            : "Broadcasting bounded $OPG Permit2 approval on Base…"
+        Task {
+            do { try await OwnerAuth.authenticateForSigning(reason: authReason) }
+            catch OwnerAuth.Failure.cancelled { return }
+            catch { errorMessage = error.localizedDescription; return }
+            guard busyMessage == nil else { return }
+            do {
+                let keyHex = try OpenGradientWalletKeychain.key().cloakHexString
+                struct Req: Encodable, Sendable { let dataDir, profile, address, privateKeyHex, opgCap: String; let torSocksProxy: String?; let viaTor: Bool }
+                struct Res: Decodable, Sendable { let txHash: String }
+                let req = Req(
+                    dataDir: dataDirPath, profile: profileRaw(), address: addr,
+                    privateKeyHex: keyHex, opgCap: opgCap, torSocksProxy: torProxyURL(),
+                    viaTor: AppSettings.standard.tokenTor
+                )
+                runDetached("opengradient.opg_approve_permit2", params: req, busy: busyText) { (res: Res) in
+                    self.doctorSummary = isRevoke
+                        ? "Permit2 allowance revoked on Base: \(res.txHash)"
+                        : "Permit2 approved on Base: \(res.txHash)"
+                    self.refreshOpgWalletStatus()
+                }
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     func runDoctor() {

@@ -327,7 +327,7 @@ impl TorSocksResolver {
     }
 }
 
-fn isolate_socks5_url(raw: &str) -> Result<String, String> {
+pub(crate) fn isolate_socks5_url(raw: &str) -> Result<String, String> {
     let rest = raw.strip_prefix("socks5h://").or_else(|| raw.strip_prefix("socks5://")).ok_or_else(|| "Tor proxy URL must use socks5h://".to_string())?;
     if rest.contains('@') { return Ok(format!("socks5h://{rest}")); }
     let mut cred = [0u8; 24];

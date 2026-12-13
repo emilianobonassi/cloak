@@ -55,10 +55,22 @@ struct OpenGradientPane: View {
         if let notice = og.status?.profileNotice { Section { Label(notice, systemImage: "lock.shield").foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true) } }
         if settings.tokenTor && Launch.supervisor.torSocket == nil { Section { InlineStartTorBanner(message: "OpenGradient requires Tor while Tor routing is enabled.", settings: settings) } }
         if let busy = og.busyMessage { Section { HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } } }
-        if let err = og.errorMessage { Section { Label(err, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) } }
+        if let err = og.errorMessage {
+            Section {
+                Label {
+                    Text(verbatim: err)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .foregroundStyle(.red)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            }
+        }
         if let summary = og.doctorSummary {
             Section("OpenGradient Status") {
-                ScrollView { Text(summary).font(.caption.monospaced()).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }.frame(maxHeight: 130)
+                ScrollView { Text(verbatim: summary).font(.caption.monospaced()).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }.frame(maxHeight: 130)
                 HStack(spacing: 8) { CopyActionButton("Copy", text: summary).controlSize(.small); Button("Dismiss") { og.doctorSummary = nil }.controlSize(.small) }
             }
         }
@@ -66,7 +78,7 @@ struct OpenGradientPane: View {
         if shownTab == 0 { privateOhttpSections } else if shownTab == 1 { verifiedX402Sections } else { receiptsAndEnclavesSections }
         if let res = og.lastResult {
             Section("Latest Verified Reply") {
-                ScrollView { Text(res.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 220)
+                ScrollView { Text(verbatim: res.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }.frame(maxHeight: 220)
                 LabeledContent("Verified Locally", value: res.receipt.verifiedLocally ? "RSA-PSS-SHA256 Verified" : "Unverified")
                 CopyableMonoRow(label: "TEE Enclave", value: res.receipt.teeId); CopyableMonoRow(label: "PCR Measurement", value: res.receipt.pcrHash)
                 if let sm = res.receipt.settlementMode { LabeledContent("Settlement Mode", value: sm) }
@@ -157,6 +169,12 @@ struct OpenGradientPane: View {
                                 .controlSize(.small)
                                 .disabled(og.busyMessage != nil || opgCapError != nil || og.status?.paymentUncertainPending == true || og.opgWallet?.hasMinimumGas == false)
                                 .tip(og.opgWallet?.hasMinimumGas == false ? "Add ~$0.01 Base ETH to this OpenGradient wallet for Permit2 approval gas." : "Approve a bounded $OPG Permit2 cap.")
+                            if let w = og.opgWallet, w.permit2AllowanceWei != "0" {
+                                Button("Revoke", role: .destructive) { og.approvePermit2(opgCap: "0") }
+                                    .controlSize(.small)
+                                    .disabled(og.busyMessage != nil || og.status?.paymentUncertainPending == true || !w.hasMinimumGas)
+                                    .tip(!w.hasMinimumGas ? "Add ~$0.01 Base ETH to revoke Permit2 allowance." : "Revoke $OPG Permit2 allowance (set to 0).")
+                            }
                             Button("Refresh Balances") { og.refreshOpgWalletStatus() }
                                 .controlSize(.small)
                                 .disabled(og.busyMessage != nil)
@@ -277,7 +295,7 @@ struct OpenGradientPane: View {
             let capped = Array(og.models.prefix(50))
             let modelBinding = Binding(get: { capped.contains(where: { $0.id == selectedModel }) ? selectedModel : capped[0].id }, set: { selectedModel = $0 })
             Picker("Model", selection: modelBinding) {
-                ForEach(capped) { m in Text("\(m.name) (\(m.upstreamProvider))").tag(m.id) }
+                ForEach(capped) { m in Text(verbatim: "\(m.name) (\(m.upstreamProvider))").tag(m.id) }
             }
             if og.models.count > 50 { Text("Showing first 50 of \(og.models.count.formatted()) models.").font(.caption2).foregroundStyle(.secondary) }
         }

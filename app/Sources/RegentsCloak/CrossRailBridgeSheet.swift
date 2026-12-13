@@ -51,26 +51,18 @@ struct CrossRailBridgeSheet: View {
     private var effectiveRecipient: String { useCustomRecipient ? customRecipient.trimmingCharacters(in: .whitespacesAndNewlines) : (address(for: destination) ?? "") }
     private var originAddress: String? { address(for: origin) }
     private var amountExceedsOriginBalance: Bool {
-        guard let atomic = origin.parseAtomicAmount(amountText) else { return false }
-        switch origin {
-        case .arcUSDC:
-            guard let avail = arcMode.status?.erc20USDC.microUnits, let req = UInt64(atomic) else { return false }
-            return req > avail
-        case .baseUSDC:
-            guard let avail = veniceMode.funds?.units, let req = UInt64(atomic) else { return false }
-            return req > avail
-        case .tempoUSDCe:
-            guard let avail = wallet.look?.balance.units, let req = UInt64(atomic) else { return false }
-            return req > avail
-        case .ethereumETH:
-            guard let raw = payer.funding?.ethBalance, let avail = Decimal(string: raw), let req = Decimal(string: atomic) else { return false }
-            return req > avail
+        let micros: UInt64? = switch origin {
+        case .arcUSDC: arcMode.status?.erc20USDC.microUnits
+        case .baseUSDC: veniceMode.funds?.units
+        case .tempoUSDCe: wallet.look?.balance.units
+        case .ethereumETH: nil
         }
+        return origin.exceedsOriginBalance(amountText, availableMicros: micros, availableWei: payer.funding?.ethBalance)
     }
     private var canQuote: Bool {
         settings.securityProfile == .privateCloud && settings.walletTermsAccepted && journalCorruption == nil && !needsTorRunning && !zkAPIClearnetBlocked
             && origin != destination && originAddress != nil && ArcClient.isValidEVMAddress(effectiveRecipient)
-            && origin.parseAtomicAmount(amountText) != nil && !amountExceedsOriginBalance && !quoting && !executing
+            && origin.isValidAmount(amountText) && !amountExceedsOriginBalance && !quoting && !executing
     }
 
     var body: some View {
@@ -78,13 +70,8 @@ struct CrossRailBridgeSheet: View {
             if settings.securityProfile != .privateCloud {
                 Form {
                     Section {
-                        Label {
-                            Text(CrossRailBridgePolicy.Violation.profileDisabled(settings.securityProfile).message)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } icon: {
-                            Image(systemName: settings.securityProfile.symbol)
-                        }
-                        .foregroundStyle(.orange)
+                        Label(CrossRailBridgePolicy.Violation.profileDisabled(settings.securityProfile).message, systemImage: settings.securityProfile.symbol)
+                            .fixedSize(horizontal: false, vertical: true).foregroundStyle(.orange)
                     }
                 }
                 .formStyle(.grouped).scrollContentBackground(.hidden)
@@ -118,7 +105,7 @@ struct CrossRailBridgeSheet: View {
             Button("Done", action: onClose).keyboardShortcut(.cancelAction).fixedSize().layoutPriority(1)
         }
         .textSelection(.enabled)
-        .modalEditingGuard(quoting || executing || !customRecipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .modalEditingGuard(quoting || executing || quoteState.activeQuote != nil || !customRecipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .onAppear {
             let loaded = journal.loadChecked(); records = loaded.records; journalCorruption = loaded.corruption
             pickBestInitialOrigin()
@@ -137,21 +124,13 @@ struct CrossRailBridgeSheet: View {
 
     private var routeSection: some View {
         Section("Route & Amount") {
+            let fromPicker = Picker("From", selection: $origin) { ForEach(BridgeAsset.allCases) { Text($0.displayName).tag($0) } }.disabled(executing)
+            let toPicker = Picker("To", selection: $destination) { ForEach(BridgeAsset.allCases.filter { $0 != origin }) { Text($0.displayName).tag($0) } }.disabled(executing)
+            let swapButton = Button { let prev = origin; origin = destination; destination = prev } label: { Label("Swap", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly) }
+                .controlSize(.small).fixedSize().help("Swap source and destination rails").disabled(executing)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    Picker("From", selection: $origin) { ForEach(BridgeAsset.allCases) { Text($0.displayName).tag($0) } }.fixedSize().disabled(executing)
-                    Button { let prev = origin; origin = destination; destination = prev } label: { Label("Swap", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly) }
-                        .controlSize(.small).fixedSize().help("Swap source and destination rails").disabled(executing)
-                    Picker("To", selection: $destination) { ForEach(BridgeAsset.allCases.filter { $0 != origin }) { Text($0.displayName).tag($0) } }.fixedSize().disabled(executing)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("From", selection: $origin) { ForEach(BridgeAsset.allCases) { Text($0.displayName).tag($0) } }.disabled(executing)
-                    HStack(spacing: 8) {
-                        Picker("To", selection: $destination) { ForEach(BridgeAsset.allCases.filter { $0 != origin }) { Text($0.displayName).tag($0) } }.disabled(executing)
-                        Button { let prev = origin; origin = destination; destination = prev } label: { Label("Swap", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly) }
-                            .controlSize(.small).fixedSize().layoutPriority(1).help("Swap source and destination rails").disabled(executing)
-                    }
-                }
+                HStack(spacing: 8) { fromPicker.fixedSize(); swapButton; toPicker.fixedSize() }
+                VStack(alignment: .leading, spacing: 8) { fromPicker; HStack(spacing: 8) { toPicker; swapButton.layoutPriority(1) } }
             }
             LabeledContent("Available on \(origin.shortLabel)") {
                 VStack(alignment: .trailing, spacing: 2) {
@@ -164,21 +143,13 @@ struct CrossRailBridgeSheet: View {
                     .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
             }
             LabeledContent("Amount (\(origin.symbol))") {
+                let presets = ForEach(origin.defaultPresets, id: \.self) { p in
+                    Button(origin.isUSDStablecoin ? "$\(p)" : "\(p) ETH") { amountText = p }.controlSize(.small).buttonStyle(.cloakPush).tint(amountText == p ? .accentColor : nil).fixedSize().disabled(executing)
+                }
+                let field = TextField("Amount", text: $amountText, prompt: Text(origin.defaultPresets[0])).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).disabled(executing)
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(origin.defaultPresets, id: \.self) { p in
-                            Button(origin.isUSDStablecoin ? "$\(p)" : "\(p) ETH") { amountText = p }.controlSize(.small).buttonStyle(.cloakPush).tint(amountText == p ? .accentColor : nil).fixedSize().disabled(executing)
-                        }
-                        TextField("Amount", text: $amountText, prompt: Text(origin.defaultPresets[0])).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 88, idealWidth: 108, maxWidth: 140).disabled(executing)
-                    }
-                    VStack(alignment: .trailing, spacing: 6) {
-                        TMFlowLayout(spacing: 6) {
-                            ForEach(origin.defaultPresets, id: \.self) { p in
-                                Button(origin.isUSDStablecoin ? "$\(p)" : "\(p) ETH") { amountText = p }.controlSize(.small).buttonStyle(.cloakPush).tint(amountText == p ? .accentColor : nil).fixedSize().disabled(executing)
-                            }
-                        }
-                        TextField("Amount", text: $amountText, prompt: Text(origin.defaultPresets[0])).labelsHidden().textFieldStyle(.roundedBorder).font(.callout.monospacedDigit()).frame(minWidth: 96, idealWidth: 120, maxWidth: 180).disabled(executing)
-                    }
+                    HStack(spacing: 6) { presets; field.frame(minWidth: 88, idealWidth: 108, maxWidth: 140) }
+                    VStack(alignment: .trailing, spacing: 6) { TMFlowLayout(spacing: 6) { presets }; field.frame(minWidth: 96, idealWidth: 120, maxWidth: 180) }
                 }
             }
             Toggle(isOn: $useCustomRecipient) {
@@ -220,8 +191,8 @@ struct CrossRailBridgeSheet: View {
                             : (needsTorRunning ? "Start Cloak (Tor) first."
                                 : (originAddress == nil ? "Create your \(origin.shortLabel) wallet first."
                                     : (!ArcClient.isValidEVMAddress(effectiveRecipient) ? "Enter a valid 0x destination address or create the destination wallet."
-                                        : (origin.parseAtomicAmount(amountText) == nil ? "Enter a valid amount greater than 0."
-                                            : (amountExceedsOriginBalance ? "Amount exceeds available \(origin.shortLabel) balance." : nil))))))))
+                                        : (!origin.isValidAmount(amountText) ? "Enter a valid amount greater than 0."
+                                            : (amountExceedsOriginBalance ? (origin.requiresNativeGasReserve ? "Amount exceeds spendable \(origin.shortLabel) balance (leave ~$0.01 for gas)." : "Amount exceeds available \(origin.shortLabel) balance.") : nil))))))))
             HStack(spacing: 8) {
                 if quoting {
                     ProgressView().controlSize(.small)
@@ -240,13 +211,16 @@ struct CrossRailBridgeSheet: View {
             let rem = quoteExpiresAtUnix.map { max(0, $0 - now) } ?? 60
             let expired = rem == 0
             Section("Quote") {
-                LabeledContent("You send") { Text("\(quote.amountInFormatted) \(quote.amountInSymbol)").font(.callout.weight(.semibold).monospacedDigit()) }
-                LabeledContent("Estimated receive") { Text("\(quote.amountOutFormatted) \(quote.amountOutSymbol)").font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(.green) }
-                LabeledContent("Estimated arrival") { Text(quote.formattedETA).font(.callout.monospacedDigit()) }
+                LabeledContent("You send") { Text(verbatim: "\(quote.amountInFormatted) \(quote.amountInSymbol)").font(.callout.weight(.semibold).monospacedDigit()) }
+                LabeledContent("Estimated receive") { Text(verbatim: "\(quote.amountOutFormatted) \(quote.amountOutSymbol)").font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(.green) }
+                LabeledContent("Estimated arrival") { Text(verbatim: quote.formattedETA).font(.callout.monospacedDigit()) }
                 LabeledContent("Relay fee + gas") {
-                    HStack(spacing: 6) {
-                        Text(quote.formattedTotalFeeUSD).font(.callout.monospacedDigit())
-                        if quote.executionKind == .baseEip3009Permit { StatusPill("Gasless", .ready).fixedSize() }
+                    VStack(alignment: .trailing, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: quote.formattedTotalFeeUSD).font(.callout.monospacedDigit())
+                            if quote.executionKind == .baseEip3009Permit { StatusPill("Gasless", .ready).fixedSize() }
+                        }
+                        if let detail = quote.feeDetailSummary { Text(verbatim: detail).font(.caption2).foregroundStyle(.secondary).monospacedDigit() }
                     }
                 }
                 LabeledContent("Quote expires") {
@@ -266,16 +240,17 @@ struct CrossRailBridgeSheet: View {
                                 .font(.callout).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    let primaryAction = Button(expired ? "Refresh Quote" : (boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge")) {
+                        if expired { startFetchQuote() } else { Task { await executeBoundQuote() } }
+                    }.buttonStyle(.cloakProminent).fixedSize().disabled(expired ? !canQuote : executing)
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
                             Spacer(minLength: 0)
                             Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().layoutPriority(1).disabled(executing)
-                            Button(boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge") { Task { await executeBoundQuote() } }
-                                .buttonStyle(.cloakProminent).fixedSize().layoutPriority(1).disabled(executing || expired)
+                            primaryAction.layoutPriority(1)
                         }
                         VStack(alignment: .trailing, spacing: 6) {
-                            Button(boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge") { Task { await executeBoundQuote() } }
-                                .buttonStyle(.cloakProminent).fixedSize().disabled(executing || expired)
+                            primaryAction
                             Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().disabled(executing)
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -291,7 +266,7 @@ struct CrossRailBridgeSheet: View {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(r.origin.shortLabel) → \(r.destination.shortLabel)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                        Text("\(r.amountInDisplay) → \(r.amountOutDisplay) · fee \(r.feeUSD) · \(r.createdAt.formatted(.relative(presentation: .named)))")
+                        Text(verbatim: "\(r.amountInDisplay) → \(r.amountOutDisplay) · fee \(r.feeUSD) · \(r.createdAt.formatted(.relative(presentation: .named)))")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 6)
@@ -458,13 +433,19 @@ struct CrossRailBridgeSheet: View {
         }
     }
 
+    private func persistRecords() {
+        guard journalCorruption == nil else { return }
+        do { try journal.saveChecked(records) }
+        catch { errorMessage = "Couldn't save bridge history on disk: \(error.localizedDescription)" }
+    }
+
     private func saveRecord(quote: RelayBridgeQuote, params: CrossRailQuoteParams, status: String, originTxHash: String?) {
         guard journalCorruption == nil else { return }
         let r = CrossRailBridgeJournal.Record(
             requestId: quote.requestId, origin: params.origin, destination: params.destination, recipient: params.recipient,
             amountInDisplay: "\(quote.amountInFormatted) \(quote.amountInSymbol)", amountOutDisplay: "\(quote.amountOutFormatted) \(quote.amountOutSymbol)",
             feeUSD: quote.formattedTotalFeeUSD, status: status, originTxHash: originTxHash)
-        records.removeAll { $0.requestId == r.requestId }; records.insert(r, at: 0); journal.save(records)
+        records.removeAll { $0.requestId == r.requestId }; records.insert(r, at: 0); persistRecords()
     }
 
     @discardableResult
@@ -481,7 +462,7 @@ struct CrossRailBridgeSheet: View {
                 records[idx].status = live.status
                 if let inTx = live.inTxHashes.first { records[idx].originTxHash = inTx }
                 if let outTx = live.txHashes.first { records[idx].destinationTxHash = outTx }
-                if journalCorruption == nil { journal.save(records) }
+                persistRecords()
             }
             if live.isTerminalSuccess { await arcMode.refresh(); await veniceMode.refresh(); await wallet.refresh(); payer.follow() }
             return live.isTerminalSuccess || ["failure", "failed", "refund", "refunded"].contains(live.status.lowercased())

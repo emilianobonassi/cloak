@@ -83,19 +83,23 @@ struct ShieldedPrivateSwapView: View {
         self.onAuthenticateOwner = onAuthenticateOwner; self.onSubmitted = onSubmitted
     }
 
-    private var availableDestinationChains: [ShieldedChainId] { let l = chains.filter(\.enabled).map(\.chainId); return l.isEmpty ? [.ethereum, .arbitrum, .polygon, .base, .arc] : l }
+    private var availableDestinationChains: [ShieldedChainId] {
+        let base = chains.isEmpty ? [.ethereum, .arbitrum, .polygon, .base] : chains.filter(\.enabled).map(\.chainId)
+        return preferredRail == .across ? base.filter { $0 != .arc && $0 != .tempo } : base
+    }
     private var currentRequest: PrivateSwapQuoteRequest {
         PrivateSwapQuoteRequest(sourceChainId: sourceChainId, destinationChainId: destinationChainId, sellTokenSymbol: sellTokenSymbol, buyTokenSymbol: buyTokenSymbol,
             sellAmountDecimal: sellAmount.trimmingCharacters(in: .whitespacesAndNewlines), maxSlippageBps: maxSlippageBps, preferredRail: preferredRail)
     }
 
     private var availableRails: [ShieldedBridgeRail] {
-        sourceChainId == destinationChainId
-            ? ShieldedBridgeRail.allCases.filter { $0 != .across }
-            : ShieldedBridgeRail.allCases.filter { $0 != .cow }
+        if sourceChainId == destinationChainId {
+            return ShieldedBridgeRail.allCases.filter { $0 != .across && ($0 != .cow || sourceChainId != .polygon) }
+        }
+        return ShieldedBridgeRail.allCases.filter { $0 != .cow && ($0 != .across || (destinationChainId != .arc && destinationChainId != .tempo)) }
     }
     private var isSameChainSameToken: Bool { sourceChainId == destinationChainId && sellTokenSymbol == buyTokenSymbol }
-    private var isRailIncompatible: Bool { (preferredRail == .cow && sourceChainId != destinationChainId) || (preferredRail == .across && sourceChainId == destinationChainId) }
+    private var isRailIncompatible: Bool { !availableRails.contains(preferredRail) }
     private var isMainnetPreviewOnly: Bool { !sourceChainId.isTestnet }
 
     var body: some View {
@@ -154,7 +158,8 @@ struct ShieldedPrivateSwapView: View {
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
             .onChange(of: "\(sourceChainId)-\(destinationChainId)-\(sellTokenSymbol)-\(buyTokenSymbol)-\(sellAmount)-\(maxSlippageBps)-\(preferredRail)") {
-                if !availableRails.contains(preferredRail) { preferredRail = sourceChainId == destinationChainId ? .cow : .across }
+                if !availableRails.contains(preferredRail) { preferredRail = availableRails.first ?? .direct }
+                if !availableDestinationChains.contains(destinationChainId), let fallback = availableDestinationChains.first { destinationChainId = fallback }
                 invalidateQuote()
             }
     }
@@ -166,16 +171,16 @@ struct ShieldedPrivateSwapView: View {
                 if !verification.isApproved { ShieldedWalletPill(words: "Blocked", color: .red) }
             }
             if let c = quote.isolatedTorCircuitId, !c.isEmpty { LabeledContent("Transport") { ShieldedIsolatedTorBadge(circuitId: c) } }
-            LabeledContent("Expected receive") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.expectedBuyAmountDecimal)) \(quote.buyTokenSymbol)").fontWeight(.medium).monospacedDigit() }
-            LabeledContent("Minimum received") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.minBuyAmountDecimal)) \(quote.buyTokenSymbol)").monospacedDigit() }
+            LabeledContent("Expected receive") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.expectedBuyAmountDecimal)) \(quote.buyTokenSymbol)").fontWeight(.medium).monospacedDigit() }
+            LabeledContent("Minimum received") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.minBuyAmountDecimal)) \(quote.buyTokenSymbol)").monospacedDigit() }
             LabeledContent("Chainlink reference") {
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(ShieldedDecimalParser.formattedDisplay(quote.chainlinkOracle.referenceRateDecimal)) (\(quote.chainlinkOracle.pairLabel))").monospacedDigit()
+                    Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.chainlinkOracle.referenceRateDecimal)) (\(quote.chainlinkOracle.pairLabel))").monospacedDigit()
                     Text("Oracle updated \(NoteLockReason.formatCountdown(quote.chainlinkOracle.ageSeconds(nowUnix: nowUnix))) ago").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             LabeledContent("Price impact") { Text(String(format: "%.2f%%", Double(quote.priceImpactBps) / 100.0)).monospacedDigit() }
-            LabeledContent("Fee") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sellTokenSymbol)").monospacedDigit() }
+            LabeledContent("Fee") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sellTokenSymbol)").monospacedDigit() }
             ShieldedQuoteReviewTail(
                 expiresAtUnix: quote.expiresAtUnix, nowUnix: nowUnix, quoteSha256: quote.exactQuoteSha256,
                 verificationErrors: verification.isApproved ? [] : verification.reasons.map(\.message),
@@ -184,7 +189,8 @@ struct ShieldedPrivateSwapView: View {
                 isSubmitting: isSubmitting,
                 submittingLabel: isAuthenticating ? "Waiting for Touch ID…" : "Submitting verified swap…",
                 confirmLabel: "Confirm with Touch ID",
-                canConfirm: verification.isApproved
+                canConfirm: verification.isApproved,
+                onRefresh: fetchQuote
             ) { confirmSwap(quote: quote, request: request) }
         }
     }
@@ -361,14 +367,14 @@ struct ShieldedFundPrivateAIView: View {
                 }
             }
             LabeledContent("Network isolation") { ShieldedIsolatedTorBadge(circuitId: quote.isolatedTorCircuitId) }
-            LabeledContent("Route") { Text(quote.routeSummary).font(.callout).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
+            LabeledContent("Route") { Text(verbatim: quote.routeSummary).font(.callout).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
             LabeledContent("Estimated AI credits") { Text("~$\(ShieldedDecimalParser.formattedDisplay(quote.estimatedAiCreditsUsd, maxFractionDigits: 2))").fontWeight(.semibold).monospacedDigit() }
-            LabeledContent("Minimum received") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.minReceivedDecimal)) \(quote.destinationTokenSymbol)").monospacedDigit() }
+            LabeledContent("Minimum received") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.minReceivedDecimal)) \(quote.destinationTokenSymbol)").monospacedDigit() }
             LabeledContent("Chainlink reference") {
-                Text("\(ShieldedDecimalParser.formattedDisplay(quote.chainlinkReferenceRateDecimal)) (\(quote.chainlinkOracle.pairLabel)) · \(NoteLockReason.formatCountdown(quote.chainlinkOracle.ageSeconds(nowUnix: nowUnix))) ago")
+                Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.chainlinkReferenceRateDecimal)) (\(quote.chainlinkOracle.pairLabel)) · \(NoteLockReason.formatCountdown(quote.chainlinkOracle.ageSeconds(nowUnix: nowUnix))) ago")
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
-            LabeledContent("Fee") { Text("\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sourceTokenSymbol)").monospacedDigit() }
+            LabeledContent("Fee") { Text(verbatim: "\(ShieldedDecimalParser.formattedDisplay(quote.feeDecimal)) \(quote.sourceTokenSymbol)").monospacedDigit() }
             if !quote.privacyGuarantees.isEmpty { bulletBlock("What this protects", items: quote.privacyGuarantees, icon: "checkmark.shield", tint: .green, secondaryText: false) }
             if !quote.residualRisks.isEmpty { bulletBlock("Residual risks", items: quote.residualRisks, icon: "exclamationmark.triangle", tint: .orange, secondaryText: true) }
             ShieldedQuoteReviewTail(
@@ -379,7 +385,8 @@ struct ShieldedFundPrivateAIView: View {
                 isSubmitting: isSubmitting,
                 submittingLabel: isAuthenticating ? "Waiting for Touch ID…" : "Funding \(quote.target.shortTitle)…",
                 confirmLabel: "Fund \(quote.target.shortTitle) with Touch ID",
-                canConfirm: verification.isApproved
+                canConfirm: verification.isApproved,
+                onRefresh: fetchFundingQuote
             ) { confirmFunding(quote: quote, request: request) }
         }
     }
@@ -390,7 +397,7 @@ struct ShieldedFundPrivateAIView: View {
             ForEach(items, id: \.self) { line in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: icon).font(.caption2).foregroundStyle(tint).accessibilityHidden(true)
-                    Text(line).font(.caption).foregroundStyle(secondaryText ? .secondary : .primary).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: line).font(.caption).foregroundStyle(secondaryText ? .secondary : .primary).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }.padding(.vertical, 2)
@@ -429,21 +436,19 @@ struct ShieldedFundPrivateAIView: View {
             let preCheck = await ledger.verifyAndConsumePrivateAIFunding(quote: quote, against: request, securityProfile: securityProfile, knownPublicEOAs: knownPublicEOAs, nowUnix: Int64(Date().timeIntervalSince1970))
             consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
             guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Private AI funding quote failed verification."; return }
+            func releaseReservation() async {
+                await ledger.releaseQuoteHash(sha)
+                if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
+                consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
+            }
             do {
                 let res = try await dataSource.executePrivateAIFunding(PrivateAIFundingExecuteRequest(quoteId: quote.quoteId, exactQuoteSha256: sha, freshEphemeralAddress: quote.freshEphemeralAddress, isolatedTorCircuitId: quote.isolatedTorCircuitId))
                 activeQuote = nil; activeRequest = nil
                 fundedResponse = res; onFunded?(res)
             } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
-                await ledger.releaseQuoteHash(sha)
-                if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
-                consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
-                return
+                await releaseReservation(); return
             } catch {
-                if isConfirmedPreBroadcastRefusal(error) {
-                    await ledger.releaseQuoteHash(sha)
-                    if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
-                    consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()
-                }
+                if isConfirmedPreBroadcastRefusal(error) { await releaseReservation() }
                 errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
             }
         }
@@ -459,11 +464,12 @@ private struct ShieldedQuoteReviewTail: View {
     let isSubmitting: Bool
     let submittingLabel, confirmLabel: String
     let canConfirm: Bool
+    var onRefresh: (() -> Void)? = nil
     let onConfirm: () -> Void
     var body: some View {
+        let rem = max(0, expiresAtUnix - nowUnix), expired = rem == 0
         LabeledContent("Expires") {
-            let rem = max(0, expiresAtUnix - nowUnix)
-            Text(rem == 0 ? "Expired" : "In \(NoteLockReason.formatCountdown(rem))").monospacedDigit().foregroundStyle(rem == 0 ? .red : .secondary)
+            Text(expired ? "Expired" : "In \(NoteLockReason.formatCountdown(rem))").monospacedDigit().foregroundStyle(expired ? .red : .secondary)
         }
         if let sha = quoteSha256 {
             LabeledContent("Quote SHA-256") {
@@ -480,8 +486,12 @@ private struct ShieldedQuoteReviewTail: View {
         HStack {
             if isSubmitting { ProgressView().controlSize(.small); Text(submittingLabel).font(.callout).foregroundStyle(.secondary) }
             Spacer()
-            Button(isMainnetPreviewOnly ? "Preview Only (Mainnet Gated)" : confirmLabel, action: onConfirm)
-                .buttonStyle(.cloakProminent).disabled(isMainnetPreviewOnly || !canConfirm || isSubmitting)
+            if expired, let onRefresh {
+                Button("Refresh Quote", action: onRefresh).buttonStyle(.cloakProminent).disabled(isSubmitting)
+            } else {
+                Button(isMainnetPreviewOnly ? "Preview Only (Mainnet Gated)" : confirmLabel, action: onConfirm)
+                    .buttonStyle(.cloakProminent).disabled(isMainnetPreviewOnly || !canConfirm || isSubmitting)
+            }
         }
     }
 }

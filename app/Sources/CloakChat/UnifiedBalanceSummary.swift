@@ -159,9 +159,17 @@ public struct UnifiedBalanceSummary: Sendable, Equatable {
         guard let raw = weiString?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty, raw.utf8.allSatisfy({ (48...57).contains($0) }), let wei = UInt128(raw) else { return 0 }
         let g = wei / 1_000_000_000; return g > UInt128(UInt64.max) ? UInt64.max : UInt64(g)
     }
-    public static func microUSD(fromDollars usd: Double?) -> UInt64 { guard let usd, usd.isFinite, usd > 0 else { return 0 }; return UInt64((usd * 1_000_000.0).rounded()) }
+    public static func microUSD(fromDollars usd: Double?) -> UInt64 {
+        guard let usd, usd.isFinite, usd > 0 else { return 0 }
+        let scaled = (usd * 1_000_000.0).rounded()
+        return scaled >= Double(UInt64.max) ? UInt64.max : UInt64(scaled)
+    }
     public static func microUSD(fromDecimal usd: Decimal?) -> UInt64 {
-        guard let usd, usd > 0 else { return 0 }
-        let v = NSDecimalNumber(decimal: usd * Decimal(1_000_000)).rounding(accordingToBehavior: nil).int64Value; return v > 0 ? UInt64(v) : 0
+        guard let usd, !usd.isNaN, usd > 0 else { return 0 }
+        if usd >= Decimal(UInt64.max) / Decimal(1_000_000) { return UInt64.max }
+        var scaled = usd * Decimal(1_000_000), rounded = Decimal()
+        NSDecimalRound(&rounded, &scaled, 0, .plain)
+        guard !rounded.isNaN, rounded > 0 else { return 0 }
+        return rounded >= Decimal(UInt64.max) ? UInt64.max : NSDecimalNumber(decimal: rounded).uint64Value
     }
 }

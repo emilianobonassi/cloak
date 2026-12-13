@@ -107,7 +107,9 @@ final class Wallet: EVMWalletMode {
         stop = failed
         await refresh()
         if failed == nil {
-            Task { [weak self] in try? await Task.sleep(for: .seconds(5)); await self?.refresh() }
+            Task { [weak self] in
+                for delay in [5, 15] { try? await Task.sleep(for: .seconds(delay)); guard !Task.isCancelled else { return }; await self?.refresh() }
+            }
         }
     }
 

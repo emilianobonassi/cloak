@@ -99,7 +99,10 @@ extension Chat {
             mark(&conversation, as: mode); conversation.turns.append(turn); opened = turn.id; update(conversation)
             send(turn.id, in: id, approvedProvider: approvedProvider)
         } else if mode == .token && !tokenUsesTor(for: conversation) {
-            guard canRewordLocally else { restoreDraft(); return }
+            guard canRewordLocally else {
+                cloudComposerNotice = "Install the local prompt rewriter (or turn on Never reword) before sending without Tor."
+                restoreDraft(); return
+            }
             let sends = !settings.review
             start(id, original, .new(draft: written, picks: picked, mode: mode, sends: sends, approvedProvider: sends ? approvedProvider : nil))
         } else {

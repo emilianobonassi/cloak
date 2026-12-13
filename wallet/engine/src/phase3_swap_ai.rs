@@ -47,6 +47,20 @@ pub const QUOTE_LIFETIME_SECS: i64 = 300;
 /// Hard upper ceiling on accepted quote lifetime (30 minutes) to reject unbounded far-future TTLs.
 pub const MAX_QUOTE_LIFETIME_SECS: i64 = 1_800;
 
+/// Clamps an optional upstream quote deadline (`validTo` / `fillDeadline`) to `now + QUOTE_LIFETIME_SECS`
+/// while preserving already-expired timestamps so downstream quote verification fails closed.
+pub fn clamp_quote_expiry_unix(now_unix: i64, upstream_valid_until: Option<i64>) -> i64 {
+    let local_cap = now_unix.saturating_add(QUOTE_LIFETIME_SECS);
+    upstream_valid_until.map_or(local_cap, |u| u.min(local_cap))
+}
+
+/// Computes adverse price impact in basis points against the Chainlink reference expectation.
+pub fn compute_swap_price_impact_bps(expected_e8: u128, oracle_expected_e8: u128) -> u32 {
+    if oracle_expected_e8 == 0 || expected_e8 >= oracle_expected_e8 { return 0; }
+    ((oracle_expected_e8 - expected_e8).saturating_mul(10_000) / oracle_expected_e8)
+        .min(u128::from(u32::MAX)) as u32
+}
+
 /// Exact base-unit decimal parser (POSIX `.`, zero floating-point drift).
 pub fn parse_decimal_to_units(raw: &str, decimals: u8) -> Result<u128, Failure> {
     let trimmed = raw.trim();

@@ -102,7 +102,11 @@ final class ArcMode: EVMWalletMode {
     }
     private func persistJournal() {
         guard let journal, journalCorruption == nil else { return }
-        journal.save(ArcBridgeJournal.Snapshot(pendingCCTPBurns: queuedCCTPBurns, recentGatewayTransfers: recentGatewayTransfers))
+        do { try journal.saveChecked(ArcBridgeJournal.Snapshot(pendingCCTPBurns: queuedCCTPBurns, recentGatewayTransfers: recentGatewayTransfers)) }
+        catch {
+            logger.error("cannot persist Arc bridge journal: \(error.localizedDescription, privacy: .public)")
+            stop = RemoteStop(code: .failed, detail: "Couldn't save Arc bridge journal: \(error.localizedDescription)")
+        }
     }
     private func persistClaimedBurns() {
         guard let claimedBurnsJournal, journalCorruption == nil else { return }
@@ -194,7 +198,7 @@ final class ArcMode: EVMWalletMode {
 
     func estimateGatewayBridge(recipient: String, amount: ArcUSDC) async -> CircleGatewayEstimate? {
         guard let depositor = presence.address else { return nil }
-        return await runAction(.estimatingGateway, clearNotice: false) {
+        return await runAction(.estimatingGateway, networks: [.arc, .base], clearNotice: false) {
             try await ArcClient.gatewayEstimate(source: .arc, destination: .base, depositor: depositor, recipient: recipient, amount: amount, enableForwarder: true, exchange: activeExchange)
         }
     }

@@ -183,5 +183,10 @@ struct VeniceTests {
         #expect(guardState.evaluate(usdc: Amount(units: 20_000_000), credit: 6.50, now: start.addingTimeInterval(20)) == .settled)
         #expect(guardState.evaluate(usdc: Amount(units: 20_000_000), credit: 1.50, now: start.addingTimeInterval(330)) == .expiredUnchanged)
         #expect(try JSONDecoder().decode(VeniceTopUpGuard.self, from: JSONEncoder().encode(guardState)) == guardState)
+        let blind = VeniceTopUpGuard(address: "0x1111111111111111111111111111111111111111", amount: Amount(units: 5_000_000), beforeUsdc: nil, beforeCredit: nil, submittedAt: start, timeoutSeconds: 300)
+        #expect(blind.evaluate(usdc: Amount(units: 20_000_000), credit: nil, now: start.addingTimeInterval(9_999)) == .stillPending)
+        #expect(UnifiedBalanceSummary.microUSD(fromDecimal: Decimal(string: "10000000000000")!) == 10_000_000_000_000_000_000)
+        #expect(UnifiedBalanceSummary.microUSD(fromDecimal: Decimal.greatestFiniteMagnitude) == UInt64.max)
+        #expect(UnifiedBalanceSummary.microUSD(fromDollars: 1e30) == UInt64.max)
     }
 }

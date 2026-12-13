@@ -36,6 +36,25 @@ public enum BridgeAsset: String, CaseIterable, Identifiable, Codable, Hashable, 
         struct Req: Encodable { let asset: BridgeAsset; let input: String }; struct Res: Decodable { let micros: UInt64? }
         return (try? CloakFFI.invoke("bridge.parse_stablecoin_micros", params: Req(asset: self, input: input)) as Res)?.micros
     }
+    public static let nativeGasReserveMicros: UInt64 = 10_000
+    public var requiresNativeGasReserve: Bool { self == .arcUSDC || self == .tempoUSDCe }
+
+    public func isValidAmount(_ input: String) -> Bool {
+        isUSDStablecoin ? parseStablecoinMicros(input) != nil : parseAtomicAmount(input) != nil
+    }
+
+    public func exceedsOriginBalance(_ amountText: String, availableMicros: UInt64?, availableWei: String? = nil) -> Bool {
+        if self == .ethereumETH {
+            guard let raw = availableWei, let atomic = parseAtomicAmount(amountText),
+                  let avail = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")),
+                  let req = Decimal(string: atomic, locale: Locale(identifier: "en_US_POSIX")) else { return false }
+            return req > avail
+        }
+        guard let avail = availableMicros, let req = parseStablecoinMicros(amountText) else { return false }
+        let spendable = requiresNativeGasReserve ? (avail > Self.nativeGasReserveMicros ? avail - Self.nativeGasReserveMicros : 0) : avail
+        return req > spendable
+    }
+
     public static func from(chainID: UInt64) -> BridgeAsset? { allCases.first { $0.chainID == chainID } }
 }
 
@@ -67,7 +86,12 @@ public struct RelayBridgeQuote: Codable, Equatable, Sendable {
         let hours = totalMins / 60, remMins = totalMins % 60
         return remMins == 0 ? "~\(hours.formatted()) hr" : "~\(hours.formatted()) hr \(remMins.formatted()) min"
     }
-    public var formattedTotalFeeUSD: String { let n = NSDecimalNumber(decimal: totalFeeUSD).doubleValue; return String(format: (n < 0.01 && n > 0) ? "$%.4f" : "$%.2f", n) }
+    public var formattedTotalFeeUSD: String { Self.formatUSD(totalFeeUSD) }
+    public var feeDetailSummary: String? {
+        let rel = max(0, Self.dec(relayerFeeUsd)), gas = max(0, Self.dec(gasFeeUsd))
+        return (rel > 0 && gas > 0) ? "Relayer \(Self.formatUSD(rel)) · Gas \(Self.formatUSD(gas))" : nil
+    }
+    private static func formatUSD(_ value: Decimal) -> String { let n = NSDecimalNumber(decimal: value).doubleValue; return String(format: (n < 0.01 && n > 0) ? "$%.4f" : "$%.2f", n) }
     private static func dec(_ s: String) -> Decimal { Decimal(string: s, locale: Locale(identifier: "en_US_POSIX")) ?? 0 }
 }
 
@@ -155,6 +179,7 @@ public struct CrossRailBridgeJournal: Sendable {
     public func loadChecked() -> (records: [Record], corruption: CorruptLedgerState?) { let r = store.loadChecked(); return (r.payload, r.corruption) }
     public func load() -> [Record] { loadChecked().records }
     public func save(_ records: [Record]) { store.save(records) }
+    public func saveChecked(_ records: [Record]) throws { try store.saveChecked(records) }
     @discardableResult public func acknowledgeAndResetCorruptJournal() -> URL? { store.acknowledgeAndResetCorruptJournal() }
 }
 

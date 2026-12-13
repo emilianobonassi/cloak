@@ -1,4 +1,14 @@
 import Foundation
+import Security
+
+public enum CloakRandom {
+    public static func bytes(_ count: Int) -> [UInt8] {
+        var b = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &b)
+        precondition(status == errSecSuccess, "SecRandomCopyBytes failed: \(status)")
+        return b
+    }
+}
 
 public struct VeniceRequest: Sendable, Equatable {
     public let method: String, url: URL, headers: [String: String], body: Data?
@@ -125,11 +135,7 @@ public struct VeniceCost: Codable, Sendable, Equatable {
         let parsed = VeniceCost(usd: raw.usd, diem: raw.diem); return parsed.hasReportedComponent ? parsed : nil
     }
 
-    private static func microUnits(from decimal: Decimal) -> UInt64 {
-        guard decimal > 0 else { return 0 }
-        let v = NSDecimalNumber(decimal: decimal * Decimal(1_000_000)).rounding(accordingToBehavior: nil).int64Value
-        return v > 0 ? UInt64(v) : 0
-    }
+    private static func microUnits(from decimal: Decimal) -> UInt64 { UnifiedBalanceSummary.microUSD(fromDecimal: decimal) }
 
     public static func formatDIEM(_ value: Decimal) -> String { value.formatted(.number.precision(.fractionLength(2...4))) }
     public static func formatUSD(_ value: Decimal) -> String {
@@ -230,7 +236,7 @@ public struct Venice: Sendable {
     static let base = "https://api.venice.ai/api/v1/"
 
     public init(auth: VeniceAuth, transport: @escaping VeniceTransport) {
-        self.init(auth: auth, transport: transport, now: Date.init, random: { count in (0..<count).map { _ in .random(in: .min ... .max) } })
+        self.init(auth: auth, transport: transport, now: Date.init, random: CloakRandom.bytes)
     }
     init(auth: VeniceAuth, transport: @escaping VeniceTransport, now: @escaping @Sendable () -> Date, random: @escaping @Sendable (_ count: Int) -> [UInt8]) {
         self.auth = auth; self.transport = transport; self.now = now; self.random = random

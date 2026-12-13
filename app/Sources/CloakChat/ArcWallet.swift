@@ -201,6 +201,7 @@ public struct ArcBridgeJournal: Sendable {
     public func loadChecked() -> (snapshot: Snapshot, corruption: CorruptLedgerState?) { let r = store.loadChecked(); return (r.payload, r.corruption) }
     public func load() -> Snapshot { loadChecked().snapshot }
     public func save(_ snapshot: Snapshot) { store.save(snapshot) }
+    public func saveChecked(_ snapshot: Snapshot) throws { try store.saveChecked(snapshot) }
     @discardableResult public func acknowledgeAndResetCorruptJournal() -> URL? { store.acknowledgeAndResetCorruptJournal() }
 }
 

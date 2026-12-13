@@ -36,9 +36,10 @@ use crate::{
     phase3_swap_ai::{
         self, ExternalNotifyPayload, ExternalSwapExecutePayload, ExternalSwapQuoteRequest,
         HARD_MAX_FEE_RATIO_BPS, HARD_MAX_SLIPPAGE_BPS, QUOTE_LIFETIME_SECS,
-        compute_ai_fund_quote_sha256, compute_pair_rate_e8, compute_swap_quote_sha256,
-        format_units_decimal, normalize_ai_target, parse_decimal_to_units, random_id,
-        verify_ai_fund_execute, verify_swap_execute, verify_swap_quote,
+        clamp_quote_expiry_unix, compute_ai_fund_quote_sha256, compute_pair_rate_e8,
+        compute_swap_price_impact_bps, compute_swap_quote_sha256, format_units_decimal,
+        normalize_ai_target, parse_decimal_to_units, random_id, verify_ai_fund_execute,
+        verify_swap_execute, verify_swap_quote,
     },
     protocol::{
         Action, ActivityEntry, BroadcastMode, BroadcastOptions, BroadcasterSpec,
@@ -1866,7 +1867,9 @@ impl Wallet {
         let http_scope = isolated_circuit.as_deref().unwrap_or("direct-swap");
         let quote_id = random_id("swap-q")?;
 
+        let oracle_expected_e8 = sell_e8.saturating_mul(rate_e8) / 100_000_000;
         let mut across_buy_addr: Option<Address> = None;
+        let mut upstream_valid_until: Option<i64> = None;
         let (expected_buy_dec, fee_dec, price_impact_bps, router_addr, buy_precision_dec) =
             if let Some(swap_url) = self.network.test_chain().and_then(|t| t.swap_url.as_deref()) {
                 let ext = phase3_swap_ai::fetch_external_swap_quote(
@@ -1894,7 +1897,8 @@ impl Wallet {
                     req.buy_token_address.as_deref(),
                 )?;
                 let sell_units = parse_decimal_to_units(&req.sell_amount_decimal, sell_dec)?;
-                let net_sell = sell_units.saturating_sub(sell_units.saturating_mul(25) / 10_000);
+                let railgun_fee = sell_units.saturating_mul(25) / 10_000;
+                let net_sell = sell_units.saturating_sub(railgun_fee);
                 // Throwaway preview address avoids revealing HD ephemeral address to CoW orderbook.
                 let preview = PrivateKeySigner::random().address();
                 let receiver = req.recipient_address.as_deref().and_then(hex_address).unwrap_or(preview);
@@ -1908,10 +1912,21 @@ impl Wallet {
                     net_sell,
                 )
                 .await?;
+                let expected_dec = format_units_decimal(
+                    cow.quote.buy_amount.parse::<u128>().unwrap_or(0),
+                    buy_dec,
+                );
+                let total_fee =
+                    railgun_fee.saturating_add(cow.quote.fee_amount.parse::<u128>().unwrap_or(0));
+                let impact_bps = compute_swap_price_impact_bps(
+                    parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
+                    oracle_expected_e8,
+                );
+                upstream_valid_until = (cow.quote.valid_to > 0).then_some(i64::from(cow.quote.valid_to));
                 (
-                    format_units_decimal(cow.quote.buy_amount.parse::<u128>().unwrap_or(0), buy_dec),
-                    format_units_decimal(cow.quote.fee_amount.parse::<u128>().unwrap_or(0), sell_dec),
-                    10,
+                    expected_dec,
+                    format_units_decimal(total_fee, sell_dec),
+                    impact_bps,
                     real_rails::COW_VAULT_RELAYER.to_checksum(None),
                     buy_dec,
                 )
@@ -1934,7 +1949,8 @@ impl Wallet {
                     req.buy_token_address.as_deref(),
                 )?;
                 let sell_units = parse_decimal_to_units(&req.sell_amount_decimal, sell_dec)?;
-                let net_sell = sell_units.saturating_sub(sell_units.saturating_mul(25) / 10_000);
+                let railgun_fee = sell_units.saturating_mul(25) / 10_000;
+                let net_sell = sell_units.saturating_sub(railgun_fee);
                 let across = real_rails::fetch_across_suggested_fees(
                     http_scope,
                     req.source_chain_id,
@@ -1945,11 +1961,17 @@ impl Wallet {
                 )
                 .await?;
                 let relay_fee = across.total_relay_fee.total.parse::<u128>().unwrap_or(0);
+                let expected_dec = format_units_decimal(net_sell.saturating_sub(relay_fee), buy_dec);
+                let impact_bps = compute_swap_price_impact_bps(
+                    parse_decimal_to_units(&expected_dec, 8).unwrap_or(0),
+                    oracle_expected_e8,
+                );
+                upstream_valid_until = across.fill_deadline.trim().parse::<i64>().ok().filter(|&v| v > 0);
                 across_buy_addr = Some(buy_addr);
                 (
-                    format_units_decimal(net_sell.saturating_sub(relay_fee), buy_dec),
-                    format_units_decimal(relay_fee, sell_dec),
-                    10,
+                    expected_dec,
+                    format_units_decimal(railgun_fee.saturating_add(relay_fee), sell_dec),
+                    impact_bps,
                     spoke_pool.to_checksum(None),
                     buy_dec,
                 )
@@ -1998,7 +2020,7 @@ impl Wallet {
             isolated_tor_circuit_id: isolated_circuit,
             router_address: Some(router_addr),
             recipient_address: req.recipient_address.clone(),
-            expires_at_unix: now_unix.saturating_add(QUOTE_LIFETIME_SECS),
+            expires_at_unix: clamp_quote_expiry_unix(now_unix, upstream_valid_until),
             exact_quote_sha256: String::new(),
         };
         quote.exact_quote_sha256 = compute_swap_quote_sha256(&quote);

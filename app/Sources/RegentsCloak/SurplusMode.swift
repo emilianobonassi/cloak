@@ -53,7 +53,7 @@ final class SurplusMode: EVMWalletMode {
 
     init(supervisor: Supervisor, settings: AppSettings) {
         self.supervisor = supervisor; self.settings = settings
-        if let saved = settings.surplusUncertainPayment, saved.expiresAt > .now { self.uncertainPayment = saved }
+        if let saved = settings.surplusUncertainPayment, saved.expiresAt > .now || saved.beforeUsdc == nil { self.uncertainPayment = saved }
         else if settings.surplusUncertainPayment != nil { settings.surplusUncertainPayment = nil }
         Task { await findWallet(); await findKey() }
     }
@@ -248,7 +248,7 @@ final class SurplusMode: EVMWalletMode {
             if isBaseNetworkBlocked { throw SurplusStop(.networkNotAllowed, sent: false, Self.baseBlockedMessage) }
             guard !walletSendInFlight else { throw SurplusStop(.uncertainPaymentPending, sent: false, "another Surplus wallet payment is already in progress") }
             if let existing = uncertainPayment {
-                if existing.expiresAt > .now { throw SurplusStop(.uncertainPaymentPending, sent: false, "earlier signed x402 authorization still pending") }
+                if existing.expiresAt > .now || existing.beforeUsdc == nil { throw SurplusStop(.uncertainPaymentPending, sent: false, "earlier signed x402 authorization still pending") }
                 setUncertainPayment(nil)
             }
             var addr = presence.address

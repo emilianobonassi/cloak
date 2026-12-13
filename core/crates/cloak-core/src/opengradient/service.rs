@@ -25,7 +25,7 @@ use super::{
     OpenGradientAuthKind, OpenGradientChatResult, OpenGradientError, OpenGradientMode,
     OpenGradientModelInfo, OpenGradientOpgWalletStatus, OpenGradientProofReceipt,
     OpenGradientSettlementMode, OpenGradientSuiteStatus, OpenGradientTeeSummary,
-    curated_opengradient_models, opg_decimal_to_wei_string,
+    curated_opengradient_models, opg_decimal_to_wei_string, opg_decimal_to_wei_string_allowing_zero,
     ohttp::{
         OHTTP_CHUNKED_RESPONSE_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
         decrypt_chunked_response, decrypt_single_response, encapsulate_request,
@@ -289,10 +289,7 @@ impl OpenGradientService {
             auth_kind,
             account_email: auth.email.clone(),
             relay_url: if auth_kind == OpenGradientAuthKind::ChatSession {
-                auth.chat_api_base_url
-                    .as_deref()
-                    .map(|b| format!("{}{}", b.trim_end_matches('/'), OG_CHAT_OHTTP_PATH))
-                    .unwrap_or_else(|| s.relay_url.clone())
+                Self::chat_relay_url(&auth, &s)
             } else {
                 s.relay_url.clone()
             },
@@ -462,6 +459,12 @@ impl OpenGradientService {
         )
     }
 
+    fn chat_relay_url(auth: &SealedOpenGradientAuth, s: &OpenGradientSettings) -> String {
+        auth.chat_api_base_url.as_deref()
+            .map(|b| format!("{}{}", b.trim_end_matches('/'), OG_CHAT_OHTTP_PATH))
+            .unwrap_or_else(|| s.relay_url.clone())
+    }
+
     async fn resolve_bearer_and_relay(&self, via_tor: bool) -> Result<(String, String), OpenGradientError> {
         let _guard = self.refresh_lock.lock().await;
         let auth = self.load_auth();
@@ -476,12 +479,7 @@ impl OpenGradientService {
         let Some(ref tok) = auth.access_token else {
             return Err(OpenGradientError::NotConfigured);
         };
-        let relay = auth
-            .chat_api_base_url
-            .as_deref()
-            .map(|b| format!("{}{}", b.trim_end_matches('/'), OG_CHAT_OHTTP_PATH))
-            .unwrap_or_else(|| s.relay_url.clone());
-        let valid_relay = validate_opengradient_relay_url(&relay)?.to_string();
+        let valid_relay = validate_opengradient_relay_url(&Self::chat_relay_url(&auth, &s))?.to_string();
 
         let now = Utc::now().timestamp();
         let needs_refresh = auth.expires_at_unix.is_some_and(|exp| now + 60 >= exp);
@@ -563,7 +561,7 @@ impl OpenGradientService {
                 "cannot modify Permit2 allowance while an x402 payment is pending".into(),
             ));
         }
-        let wei = opg_decimal_to_wei_string(opg_cap_decimal)?;
+        let wei = opg_decimal_to_wei_string_allowing_zero(opg_cap_decimal)?;
         let client = self.build_standard_http_client(via_tor)?;
         let tx_hash = send_bounded_opg_permit2_approve(&client, &self.settings().base_rpc_url, wallet_key, wallet_address, &wei).await?;
         Ok(json!({ "txHash": tx_hash, "approvedOpgWei": wei }))
@@ -740,13 +738,17 @@ impl OpenGradientService {
             ProviderId::OpenGradientVerified, "opengradient_verified", Some(&tee.payment_address), est_micro, &call, spend_policy, spend_sink,
         )?;
 
+        let build_x402_req = || {
+            pinned_client
+                .post(&chat_url)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {OG_X402_PLACEHOLDER_KEY}"))
+                .header("x-settlement-type", settlement.wire_value())
+                .json(&call.wire)
+        };
+
         // Step 1: Probe for x402 402 Payment-Required challenge (zero payment signed yet)
-        let first = pinned_client
-            .post(&chat_url)
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {OG_X402_PLACEHOLDER_KEY}"))
-            .header("x-settlement-type", settlement.wire_value())
-            .json(&call.wire)
+        let first = build_x402_req()
             .send()
             .await
             .map_err(|e| dispatch.fail_pre(OpenGradientError::Upstream { status: 503, code: "tee_tls_or_connect".into(), message: e.to_string(), retryable: false }))?;
@@ -757,14 +759,7 @@ impl OpenGradientService {
             let max_opg_wei = opg_decimal_to_wei_string(&s.max_turn_opg)
                 .and_then(|w| Ok(parse_decimal_uint256_be(&w)?)).map_err(|e| dispatch.fail_pre(e))?;
             let challenge = parse_opg_x402_challenge(pr_header, &tee.payment_address, &max_opg_wei).map_err(|e| dispatch.fail_pre(e))?;
-            if spend_policy.enabled
-                && !spend_policy.allowed_recipients.is_empty()
-                && !spend_policy.allowed_recipients.contains(&challenge.pay_to.to_ascii_lowercase())
-            {
-                return Err(dispatch.fail_pre(OpenGradientError::BudgetRejected(format!(
-                    "x402 recipient {} is not in SpendPolicy allowed_recipients", challenge.pay_to
-                ))));
-            }
+            validate_x402_spend_policy(spend_policy, &challenge.pay_to).map_err(|e| dispatch.fail_pre(e))?;
             let now_unix = Utc::now().timestamp().max(0) as u64;
             let (payment_sig_header, nonce_dec) = sign_opg_permit2_payment_header(wallet_key, wallet_address, &challenge, now_unix).map_err(|e| dispatch.fail_pre(e))?;
 
@@ -780,13 +775,8 @@ impl OpenGradientService {
             }));
             dispatch.mark_accepted();
 
-            let paid = pinned_client
-                .post(&chat_url)
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {OG_X402_PLACEHOLDER_KEY}"))
-                .header("x-settlement-type", settlement.wire_value())
+            let paid = build_x402_req()
                 .header("payment-signature", payment_sig_header)
-                .json(&call.wire)
                 .send()
                 .await
                 .map_err(|e| dispatch.fail_post(ambiguous_io_err("x402_post_sign_lost", e)))?;
@@ -862,6 +852,46 @@ impl OpenGradientService {
             })?;
         Ok(OpenGradientDispatch { svc: self, spend_sink, reservation_id, operation_id: op_rec.operation_id })
     }
+}
+
+pub fn validate_x402_spend_policy(
+    spend_policy: &SpendPolicy,
+    recipient: &str,
+) -> Result<(), OpenGradientError> {
+    if !spend_policy.enabled {
+        return Ok(());
+    }
+    if !spend_policy.allowed_networks.contains(&PaymentNetworkId::Base) {
+        return Err(OpenGradientError::BudgetRejected(
+            "Base network is disabled in SpendPolicy".into(),
+        ));
+    }
+    if !spend_policy.allowed_providers.is_empty()
+        && !spend_policy
+            .allowed_providers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("opengradient_verified") || p.eq_ignore_ascii_case("opengradient"))
+    {
+        return Err(OpenGradientError::BudgetRejected(
+            "opengradient_verified is not in SpendPolicy allowed_providers".into(),
+        ));
+    }
+    if !spend_policy.allowed_recipients.is_empty()
+        && !spend_policy
+            .allowed_recipients
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(recipient))
+    {
+        return Err(OpenGradientError::BudgetRejected(format!(
+            "x402 recipient {recipient} is not in SpendPolicy allowed_recipients"
+        )));
+    }
+    if spend_policy.per_call_limit_micro_usd == 0 {
+        return Err(OpenGradientError::BudgetRejected(
+            "SpendPolicy per-call limit is $0.00".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reserve_spend(

@@ -173,4 +173,14 @@ struct SurplusTests {
         _ = try await client.ask(chat, turn: turn.id, in: conv, maxTurnCapMicroUSD: 250_000, preferPermit2Upto: true, permit2AllowanceMicroUSD: 1_000, partial: { _ in })
         #expect(seenExactSign.withLock { $0 } == 1)
     }
+    @Test("PaymentGuard honors explicit nonceSettled=false on exact and fails closed on nil baseline")
+    func paymentGuardP0Invariants() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let exact = SurplusPaymentGuard(address: Self.sampleFrom, amount: Amount(units: 100_000), beforeUsdc: Amount(units: 500_000), submittedAt: start, timeoutSeconds: 120, scheme: "exact", nonce: "0xdead")
+        #expect(exact.evaluate(usdc: Amount(units: 350_000), nonceSettled: false, now: start.addingTimeInterval(50)) == .stillPending)
+        #expect(exact.evaluate(usdc: Amount(units: 350_000), nonceSettled: false, now: start.addingTimeInterval(150)) == .expiredUnchanged)
+        let blind = SurplusPaymentGuard(address: Self.sampleFrom, amount: Amount(units: 100_000), beforeUsdc: nil, submittedAt: start, timeoutSeconds: 120)
+        #expect(blind.evaluate(usdc: Amount(units: 500_000), nonceSettled: nil, now: start.addingTimeInterval(9_999)) == .stillPending)
+        #expect(blind.evaluate(usdc: Amount(units: 500_000), nonceSettled: false, now: start.addingTimeInterval(150)) == .expiredUnchanged)
+    }
 }

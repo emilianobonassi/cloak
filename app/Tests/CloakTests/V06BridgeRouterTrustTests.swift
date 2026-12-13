@@ -16,6 +16,15 @@ struct V06BridgeRouterTrustTests {
         #expect(BridgeAsset.baseUSDC.parseAtomicAmount("-5") == nil)
         #expect(BridgeAsset.tempoUSDCe.parseAtomicAmount("1.1234567") == nil)
         #expect(BridgeAsset.ethereumETH.parseAtomicAmount("$0.01") == nil)
+        // P0 Relay Arc 18-dec vs 6-dec, >= $18.45 UInt64 overflow, and $0.01 native gas reserve.
+        #expect(!BridgeAsset.arcUSDC.exceedsOriginBalance("5", availableMicros: 50_000_000))
+        #expect(BridgeAsset.arcUSDC.exceedsOriginBalance("25", availableMicros: 20_000_000))
+        #expect(BridgeAsset.arcUSDC.exceedsOriginBalance("20", availableMicros: 20_000_000))
+        #expect(!BridgeAsset.arcUSDC.exceedsOriginBalance("19.99", availableMicros: 20_000_000))
+        #expect(BridgeAsset.tempoUSDCe.exceedsOriginBalance("10", availableMicros: 10_000_000))
+        #expect(!BridgeAsset.tempoUSDCe.exceedsOriginBalance("9.99", availableMicros: 10_000_000))
+        #expect(!BridgeAsset.baseUSDC.exceedsOriginBalance("10", availableMicros: 10_000_000))
+        #expect(!BridgeAsset.arcUSDC.isValidAmount("5.1234567") && BridgeAsset.arcUSDC.isValidAmount("5.123456"))
     }
     @Test func crossRailBridgePolicyEnforcesProfileNetworksFeeCapsAndPermitIntegrity() {
         let validArcToTempo = RelayBridgeQuote(
@@ -47,6 +56,7 @@ struct V06BridgeRouterTrustTests {
             profile: .privateCloud,
             spendPolicy: .disabled)
         #expect(violation(ok) == nil)
+        #expect(validArcToTempo.feeDetailSummary == "Relayer $0.03 · Gas $0.0010")
         // Hard-blocked under Local only and Anon only.
         let blockedLocal = CrossRailBridgePolicy.validate(
             quote: validArcToTempo,

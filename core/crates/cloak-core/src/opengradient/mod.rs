@@ -388,7 +388,7 @@ pub fn format_wei_18(decimal_wei: &str) -> String {
     format!("{w}.{} OPG", &frac[..4])
 }
 
-pub fn opg_decimal_to_wei_string(opg_str: &str) -> Result<String, OpenGradientError> {
+fn opg_decimal_to_wei_inner(opg_str: &str, allow_zero: bool) -> Result<String, OpenGradientError> {
     let s = opg_str.trim();
     if s.is_empty() || s.starts_with('-') {
         return Err(OpenGradientError::Payment("OPG amount must be a positive decimal number".into()));
@@ -396,7 +396,8 @@ pub fn opg_decimal_to_wei_string(opg_str: &str) -> Result<String, OpenGradientEr
     let mut parts = s.split('.');
     let whole = parts.next().unwrap_or("");
     let frac = parts.next().unwrap_or("");
-    if parts.next().is_some() || (whole.is_empty() && frac.is_empty())
+    if parts.next().is_some()
+        || (whole.is_empty() && frac.is_empty())
         || !whole.bytes().all(|b| b.is_ascii_digit())
         || !frac.bytes().all(|b| b.is_ascii_digit())
         || frac.len() > 18
@@ -406,11 +407,22 @@ pub fn opg_decimal_to_wei_string(opg_str: &str) -> Result<String, OpenGradientEr
     let combined = format!("{whole}{frac:0<18}");
     let trimmed = combined.trim_start_matches('0');
     if trimmed.is_empty() {
+        if allow_zero {
+            return Ok("0".into());
+        }
         return Err(OpenGradientError::Payment("OPG amount must be greater than zero".into()));
     }
     // Validate fits in uint256
     crate::surplus::parse_decimal_uint256_be(trimmed)?;
     Ok(trimmed.to_string())
+}
+
+pub fn opg_decimal_to_wei_string(opg_str: &str) -> Result<String, OpenGradientError> {
+    opg_decimal_to_wei_inner(opg_str, false)
+}
+
+pub fn opg_decimal_to_wei_string_allowing_zero(opg_str: &str) -> Result<String, OpenGradientError> {
+    opg_decimal_to_wei_inner(opg_str, true)
 }
 
 pub fn curated_opengradient_models() -> Vec<OpenGradientModelInfo> {

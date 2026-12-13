@@ -62,7 +62,7 @@ final class VeniceMode: EVMWalletMode {
 
     init(supervisor: Supervisor, settings: AppSettings) {
         self.supervisor = supervisor; self.settings = settings
-        if let saved = settings.veniceUncertainTopUp, saved.expiresAt > .now { self.uncertainTopUp = saved }
+        if let saved = settings.veniceUncertainTopUp, saved.expiresAt > .now || (saved.beforeUsdc == nil && saved.beforeCredit == nil) { self.uncertainTopUp = saved }
         else if settings.veniceUncertainTopUp != nil { settings.veniceUncertainTopUp = nil }
         Task { await findWallet(); await findKey() }
     }
@@ -281,8 +281,10 @@ final class VeniceMode: EVMWalletMode {
 
     func topUp(_ amount: Amount) async {
         guard running, !adding, !topUpUncertain, let address = presence.address else { return }
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to top up \(amount.dollars.formatted(.currency(code: "USD"))) to Venice Credit.") }
-        catch { if error != .cancelled { topUpStop = VeniceStop(.signing, sent: false, error.localizedDescription) }; return }
+        let policy = AppSettings.spendPolicy(in: .standard)
+        if policy.enabled && !policy.allowedNetworks.contains(.base) {
+            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."); return
+        }
         adding = true; topUpStop = nil; topUpSettledNotice = nil; added = nil; defer { adding = false }
         let beforeUsdc = funds, beforeCredit = credit?.usd, walletSigner = signer(address)
         let venice = Venice(auth: .wallet(walletSigner), transport: transport(walletIdentity))
@@ -293,6 +295,15 @@ final class VeniceMode: EVMWalletMode {
             topUpStop = VeniceStop(error.kind, sent: false, "the terms stopped: \(error.text)")
             logger.error("Venice top-up terms stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .public)"); return
         }
+        if amount < liveTerms.least { topUpStop = VeniceStop(.belowLeast, sent: false, "below Venice's minimum top-up (\(liveTerms.least.text))"); return }
+        if policy.enabled && !policy.allowedRecipients.isEmpty
+            && !policy.allowedRecipients.contains(where: { $0.caseInsensitiveCompare(liveTerms.payTo) == .orderedSame })
+        {
+            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Venice recipient \(liveTerms.payTo) is not in Allowed recipients."); return
+        }
+        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to top up \(amount.dollars.formatted(.currency(code: "USD"))) Base USDC to Venice (\(liveTerms.payTo.prefix(10))…).") }
+        catch { if error != .cancelled { topUpStop = VeniceStop(.signing, sent: false, error.localizedDescription) }; return }
+        guard running, !topUpUncertain else { return }
         let submittedAt = Date.now; var signed = false
         let topUpGuard = VeniceTopUpGuard(address: address, amount: amount, beforeUsdc: beforeUsdc, beforeCredit: beforeCredit, submittedAt: submittedAt, timeoutSeconds: liveTerms.timeout)
         do throws(VeniceStop) {
