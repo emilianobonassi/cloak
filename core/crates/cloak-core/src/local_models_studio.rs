@@ -583,12 +583,22 @@ pub async fn search_hf_gguf_repos(query: &str, limit: usize, config: &HfInspectC
 #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct SmokeCheckRequest { pub base_url: String, pub model_id: String,
     pub artifact_id: String, pub profile: ExecutionProfile, pub hardware_summary: String, #[serde(default)] pub cold_load: bool, #[serde(default)] pub timeout_secs: Option<u64>,
     #[serde(default)] pub run_json_fixture: bool, }
-pub fn is_strict_loopback_endpoint(raw: &str) -> bool { let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) else { return false; }; let host_port = rest.split('/').next().unwrap_or("");
-    if host_port.starts_with("[::1]") { return true; } let host = host_port.split(':').next().unwrap_or(""); matches!(host, "127.0.0.1" | "localhost") }
+pub fn is_strict_loopback_endpoint(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else { return false };
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    matches!(bare.parse::<std::net::IpAddr>(), Ok(ip) if ip == std::net::Ipv4Addr::LOCALHOST || ip == std::net::Ipv6Addr::LOCALHOST)
+}
+pub(crate) fn build_loopback_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder().timeout(timeout).no_proxy().redirect(reqwest::redirect::Policy::none()).build()
+}
+
 pub async fn run_loopback_smoke_check(req: SmokeCheckRequest) -> Result<EvaluationRun, StudioError> { if !is_strict_loopback_endpoint(&req.base_url) {
         return Err(StudioError::NonLoopbackUrl(req.base_url)); } let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 60));
-    let client = reqwest::Client::builder().timeout(timeout).no_proxy().build().map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
+    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
     let mut checks = Vec::new(); let mut load_ms = None; let mut ttft_ms = None; let mut tok_per_sec = None;
     // 1. Endpoint availability (/v1/models)
     let t0 = Instant::now(); let models_res = client.get(format!("{base}/v1/models")).send().await; let m_ms = t0.elapsed().as_millis() as u64;

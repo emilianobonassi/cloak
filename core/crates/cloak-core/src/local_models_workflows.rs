@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet}; use std::fs; use std::path::{Component, Path, PathBuf}; use std::time::{Duration, Instant}; use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize}; use sha2::{Digest, Sha256}; use uuid::Uuid; use crate::local_models_studio::{
     ArtifactFormat, ArtifactProvenance, CheckOutcome, DEFAULT_SMOKE_TIMEOUT_SECS, EvaluationCheckResult, EvaluationRun, ExecutionProfile, ModelArtifact, PinnedArtifactStore,
-    StudioError, is_strict_loopback_endpoint, }; use crate::privacy_shield::PrivacyShield; use crate::regents_account::{LinkedRegentsDevice, RegentsAccountSummary};
+    StudioError, build_loopback_http_client, is_strict_loopback_endpoint, }; use crate::privacy_shield::PrivacyShield; use crate::regents_account::{LinkedRegentsDevice, RegentsAccountSummary};
 use crate::scrub_engine::ScrubEngine; use crate::security_profile::{DoorRoute, PlatformKind, SecurityProfile}; use crate::storage;
 // Milestone 2: Extended Benchmarks, Side-by-Side Comparison & Context Inspector
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct PersonalPromptCheck { pub id: String, pub title: String,
@@ -32,7 +32,7 @@ fn median_f64(mut vals: Vec<f64>) -> Option<f64> { if vals.is_empty() { return N
 /// regression checks strictly against a loopback endpoint. Timeouts are always `Inconclusive`.
 pub async fn run_extended_evaluation(req: ExtendedEvalRequest) -> Result<ExtendedEvalSummary, StudioError> { if !is_strict_loopback_endpoint(&req.base_url) {
         return Err(StudioError::NonLoopbackUrl(req.base_url)); } let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 90));
-    let client = reqwest::Client::builder().timeout(timeout).no_proxy().build().map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
+    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?; let base = req.base_url.trim_end_matches('/');
     let mut checks = Vec::new();
     // 1. Endpoint availability
     let t0 = Instant::now(); let ready = client.get(format!("{base}/v1/models")).send().await.is_ok_and(|r| r.status().is_success());
@@ -188,7 +188,7 @@ pub async fn compare_two_profiles(req: CompareProfilesRequest) -> Result<Profile
     if !is_strict_loopback_endpoint(&req.baseline.base_url) { return Err(StudioError::NonLoopbackUrl(req.baseline.base_url)); }
     if !is_strict_loopback_endpoint(&req.candidate.base_url) { return Err(StudioError::NonLoopbackUrl(req.candidate.base_url)); }
     let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_SMOKE_TIMEOUT_SECS).clamp(5, 90));
-    let client = reqwest::Client::builder().timeout(timeout).no_proxy().build().map_err(|e| StudioError::Network(e.to_string()))?;
+    let client = build_loopback_http_client(timeout).map_err(|e| StudioError::Network(e.to_string()))?;
     let max_toks = req.max_tokens.unwrap_or(192).clamp(16, 1024); let baseline = run_compare_side(&client, &req.baseline, &req.prompt, max_toks).await;
     let candidate = run_compare_side(&client, &req.candidate, &req.prompt, max_toks).await;
     let total_toks = baseline.output_tokens.unwrap_or(0) + candidate.output_tokens.unwrap_or(0) + (req.prompt.len() as u64 / 4).max(1) * 2;

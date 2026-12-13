@@ -399,14 +399,34 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Err(e) => Err(e),
                     }
                 }
-                "cloak_regents_describe" | "cloak_regents_prepare"
-                | "cloak_models_matrix" | "cloak_models_adopt_scan" | "cloak_sessions_import_scrub"
+                "cloak_regents_describe" | "cloak_regents_prepare" => {
+                    let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());
+                    cloak_core::dispatch_local_ai_mcp_tool(&backend.taskmarket_data_dir(), &home, name, &args, SecurityProfile::LocalOnly)
+                        .map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e))
+                }
+                "cloak_models_matrix" | "cloak_models_adopt_scan" | "cloak_sessions_import_scrub"
                 | "cloak_kv_cache_inspect" | "cloak_lora_plan_or_propose"
                 | "cloak_speculative_check" | "cloak_routines_manage" => {
-                    let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());
-                    cloak_core::dispatch_local_ai_mcp_tool(
-                        &backend.taskmarket_data_dir(), &home, name, &args, cloak_core::SecurityProfile::LocalOnly,
-                    ).map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e))
+                    let action = args.get("action").and_then(Value::as_str);
+                    let required_scope = match name {
+                        "cloak_models_adopt_scan" if args.get("adoptPath").and_then(Value::as_str).is_some() => ContextPermissionScope::WriteDrafts,
+                        "cloak_models_adopt_scan" => ContextPermissionScope::ReadLibraryFiles,
+                        "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => ContextPermissionScope::ReadMemory,
+                        "cloak_lora_plan_or_propose" if action == Some("propose") => ContextPermissionScope::WriteDrafts,
+                        "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => ContextPermissionScope::WriteDrafts,
+                        "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => ContextPermissionScope::ReadLibraryFiles,
+                        _ => ContextPermissionScope::ReadProjects,
+                    };
+                    authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {name}")).await.and_then(|_| {
+                        let home = cloak_core::user_home_dir().unwrap_or_else(|| backend.taskmarket_data_dir());
+                        let profile = if backend.offline_session_enforced() {
+                            SecurityProfile::LocalOnly
+                        } else {
+                            backend.taskmarket_runtime_context().map(|(p, _, _)| p).unwrap_or(SecurityProfile::LocalOnly)
+                        };
+                        cloak_core::dispatch_local_ai_mcp_tool(&backend.taskmarket_data_dir(), &home, name, &args, profile)
+                            .map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, "local_ai_mcp_error", e))
+                    })
                 }
                 _ => return (rpc_err(id, -32601, format!("Unknown tool '{name}'"), None), 0),
             };

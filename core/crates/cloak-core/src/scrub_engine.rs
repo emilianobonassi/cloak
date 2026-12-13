@@ -118,11 +118,16 @@ impl ScrubEngine {
 
     /// Scrubs secrets (always) and optionally reversible private entities from `text`.
     pub fn scrub_text(text: &str, mask_entities: bool, private_terms: &[String]) -> ScrubTextResult {
-        let (no_secrets, secret_count) = PrivacyShield::scrub_secrets(text);
+        Self::scrub_text_with_options(text, true, mask_entities, private_terms)
+    }
+
+    /// Scrubs secrets and/or masks reversible private entities according to explicit caller flags.
+    pub fn scrub_text_with_options(text: &str, scrub_secrets: bool, mask_entities: bool, private_terms: &[String]) -> ScrubTextResult {
+        let (stage, secret_count) = if scrub_secrets { PrivacyShield::scrub_secrets(text) } else { (text.to_string(), 0) };
         if !mask_entities {
-            return ScrubTextResult { scrubbed: no_secrets, secret_count, entity_count: 0 };
+            return ScrubTextResult { scrubbed: stage, secret_count, entity_count: 0 };
         }
-        let (scrubbed, entity_count) = RedactionMap::new().mask(&no_secrets, private_terms);
+        let (scrubbed, entity_count) = RedactionMap::new().mask(&stage, private_terms);
         ScrubTextResult { scrubbed, secret_count, entity_count }
     }
 

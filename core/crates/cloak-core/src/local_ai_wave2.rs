@@ -7,7 +7,7 @@
 //! - #11: Self-Qualifying Speculative Decoding (Tokenizer-Exact Pairing + A/B tok/s Gate)
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use chrono::Utc;
 use regex::Regex;
@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use crate::encrypted_kv_cache::{DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode};
 use crate::gguf::parse_gguf_header_path;
-use crate::local_ai_power::{ RecipeConversationInput, RecipeTurnInput, estimate_apple_silicon_lora_plan, };
-use crate::local_models_studio::{ ExecutionProfile, ModelArtifact, PinnedArtifactStore, inspect_local_gguf_file,
+use crate::local_ai_power::{ RecipeConversationInput, RecipeTurnInput, estimate_apple_silicon_lora_plan, is_secret_filename, };
+use crate::local_models_studio::{ ExecutionProfile, ModelArtifact, PinnedArtifactStore, build_loopback_http_client, inspect_local_gguf_file,
     inspect_local_mlx_dir, is_apple_silicon_host, is_strict_loopback_endpoint, };
 use crate::model_matrix::{ModelMatrixStore, detect_host_machine_spec, resolve_machine_model_matrix};
 use crate::models::detect_system_memory_gib;
@@ -166,11 +166,14 @@ pub fn adopt_local_weight_zero_copy(source_path: &Path, data_dir: &Path, host_ra
     pub conversations: Vec<RecipeConversationInput>, pub sources_scanned: Vec<String>, pub files_scanned: usize,
     pub secrets_redacted: usize, pub pii_masked: usize, }
 fn scrub_imported_text(text: &str, scrub_secrets: bool, mask_pii: bool, private_words: &[String]) -> (String, usize, usize) {
-    if !scrub_secrets && !mask_pii { return (text.to_string(), 0, 0); }
-    let r = ScrubEngine::scrub_text(text, mask_pii, private_words); let mut out = r.scrubbed; let mut sec = r.secret_count;
-    if scrub_secrets { let ps = PrivacyShield::detect_secrets(&out);
-        if !ps.is_empty() { sec += ps.len(); out = "[REDACTED_CREDENTIAL]".into(); } }
-    (out, sec, if mask_pii { r.entity_count } else { 0 }) }
+    let r = ScrubEngine::scrub_text_with_options(text, scrub_secrets, mask_pii, private_words);
+    let (mut out, mut sec) = (r.scrubbed, r.secret_count);
+    if scrub_secrets {
+        let ps = PrivacyShield::detect_secrets(&out);
+        if !ps.is_empty() { sec += ps.len(); out = "[REDACTED_CREDENTIAL]".into(); }
+    }
+    (out, sec, r.entity_count)
+}
 fn parse_agent_jsonl_turns(raw: &str) -> Vec<RecipeTurnInput> { let mut turns = Vec::new(); let mut pending_user: Option<String> = None;
     for line in raw.lines().take(2_000) { let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let role = v.get("role").and_then(Value::as_str).or_else(|| v.pointer("/message/role").and_then(Value::as_str))
@@ -301,15 +304,62 @@ fn read_saved_list<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> 
         Err(_) => Err(format!("Cloak couldn't read the saved {label} list. Check file access and try again.")),
     }
 }
+fn validate_lora_path_arg(field: &str, raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    let path = Path::new(clean);
+    if clean.is_empty() || clean.starts_with('-') || clean.contains(['\0', '\n', '\r'])
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.file_name().and_then(|n| n.to_str()).is_some_and(is_secret_filename)
+        || fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!("{field} is invalid or contains disallowed flag, traversal, symlink, or secret characters."));
+    }
+    Ok(clean.to_string())
+}
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf, String> {
+    let (mut tail, mut cur) = (Vec::new(), path);
+    loop {
+        if fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) { return Err("Path cannot traverse symlinks.".into()); }
+        if cur.exists() { break; }
+        tail.push(cur.file_name().ok_or("Invalid path.")?.to_os_string());
+        cur = cur.parent().ok_or("Invalid path.")?;
+    }
+    let mut base = fs::canonicalize(cur).map_err(|e| e.to_string())?;
+    for seg in tail.into_iter().rev() { base.push(seg); }
+    Ok(base)
+}
 pub struct LoraJobStore { path: PathBuf }
 impl LoraJobStore {
     pub fn new(data_dir: &Path) -> Self { Self { path: data_dir.join("lora-jobs.json") } }
     pub fn load(&self) -> Result<Vec<LoraTrainingJob>, String> { read_saved_list(&self.path, "training job") }
     pub fn save(&self, jobs: &[LoraTrainingJob]) -> Result<(), String> { if let Some(p) = self.path.parent() { make_owner_only_dir(p).map_err(|e| e.to_string())?; } write_owner_only_atomically(&self.path, &serde_json::to_vec_pretty(jobs).map_err(|e| e.to_string())?).map_err(|e| e.to_string()) }
-    pub fn propose_job(&self, spec: LoraTrainingJobSpec) -> Result<LoraTrainingJob, String> {
+    pub fn propose_job(&self, mut spec: LoraTrainingJobSpec) -> Result<LoraTrainingJob, String> {
+        let data_dir = self.path.parent().ok_or("Invalid LoRA job store path.")?;
+        spec.model_repo_or_path = validate_lora_path_arg("modelRepoOrPath", &spec.model_repo_or_path)?;
+        spec.dataset_dir = validate_lora_path_arg("datasetDir", &spec.dataset_dir)?;
+        let out_raw = validate_lora_path_arg("adapterOutDir", &spec.adapter_out_dir)?;
+        make_owner_only_dir(data_dir).map_err(|e| e.to_string())?;
+        let canon_root = fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
+        let out_path = if Path::new(&out_raw).is_relative() { data_dir.join(&out_raw) } else { PathBuf::from(&out_raw) };
+        let resolved_out = canonicalize_existing_prefix(&out_path)?;
+        if !resolved_out.starts_with(&canon_root) || resolved_out == canon_root {
+            return Err("adapterOutDir must stay inside Cloak's local data directory.".into());
+        }
+        spec.adapter_out_dir = resolved_out.to_string_lossy().into_owned();
+        spec.resume_adapter_file = spec.resume_adapter_file.take().filter(|s| !s.trim().is_empty()).map(|s| validate_lora_path_arg("resumeAdapterFile", &s)).transpose()?;
+        if spec.iters == 0 || !spec.learning_rate.is_finite() || spec.learning_rate <= 0.0 {
+            return Err("Training iterations and learning rate must be positive finite values.".into());
+        }
         let now = Utc::now().to_rfc3339();
         let job = LoraTrainingJob { job_id: Uuid::new_v4().to_string(), status: "awaiting_approval".into(), created_at: now.clone(), updated_at: now, argv: build_mlx_lora_argv(&spec), spec, metrics: Vec::new(), best_val_loss: None, stalled_evals: 0, should_early_stop: false, qos_pause_reason: None };
-        let mut jobs = self.load()?; jobs.insert(0, job.clone()); jobs.truncate(32); self.save(&jobs)?; Ok(job)
+        let mut jobs = self.load()?;
+        jobs.insert(0, job.clone());
+        while jobs.len() > 32 {
+            let Some(idx) = jobs.iter().rposition(|j| !matches!(j.status.as_str(), "running" | "paused")) else { break };
+            jobs.remove(idx);
+        }
+        self.save(&jobs)?;
+        Ok(job)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct LocalRoutineSpec { pub id: String, pub title: String, pub schedule_cron: String, pub prompt: String, pub allow_web_research: bool, pub enabled: bool, #[serde(default)] pub last_run_at: Option<String>, #[serde(default)] pub last_summary: Option<String>, }
@@ -387,7 +437,7 @@ pub fn evaluate_speculative_benchmark(baseline_tps: f64, draft_tps: f64) -> Spec
 }
 pub async fn qualify_speculative_loopback(base_url: &str, target_model: &str, draft_model: &str) -> Result<SpeculativeQualificationReport, String> {
     if !is_strict_loopback_endpoint(base_url) { return Err("Speculative qualification only runs against strict loopback endpoints.".into()); }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45)).build().map_err(|e| e.to_string())?;
+    let client = build_loopback_http_client(std::time::Duration::from_secs(45)).map_err(|e| e.to_string())?;
     let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
     let measure = |extra_draft: Option<&str>| {
         let (client, endpoint, target_model, draft) = (client.clone(), endpoint.clone(), target_model.to_string(), extra_draft.map(ToString::to_string));
@@ -395,7 +445,11 @@ pub async fn qualify_speculative_loopback(base_url: &str, target_model: &str, dr
             let mut body = json!({"model": target_model, "messages": [{"role": "user", "content": "Write a 40-word summary of local AI privacy."}], "max_tokens": 64, "temperature": 0.0});
             if let Some(d) = draft { body["speculative_draft_model"] = json!(d); }
             let t0 = std::time::Instant::now();
-            let v: Value = client.post(&endpoint).json(&body).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+            let resp = client.post(&endpoint).json(&body).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Loopback endpoint returned HTTP {}.", resp.status().as_u16()));
+            }
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
             Ok::<f64, String>(v.pointer("/usage/completion_tokens").and_then(Value::as_f64).unwrap_or(32.0) / t0.elapsed().as_secs_f64().max(0.01))
         }
     };
@@ -414,6 +468,22 @@ pub fn local_ai_mcp_tool_definitions() -> Vec<Value> { let mut tools = vec![
     tools.extend(crate::regents_work::tools());
     tools
 }
+fn confine_local_model_path(raw: &str, data_dir: &Path, home_dir: &Path, require_file: bool) -> Result<PathBuf, String> {
+    let clean = validate_lora_path_arg("modelPath", raw)?;
+    let meta = fs::symlink_metadata(&clean).map_err(|_| "Model path not found.".to_string())?;
+    if meta.file_type().is_symlink() || (require_file && !meta.is_file()) { return Err("Model path must be a non-symlink regular model path.".into()); }
+    let canon = fs::canonicalize(&clean).map_err(|_| "Could not resolve model path.".to_string())?;
+    let roots = [data_dir.join("models"), home_dir.join(".ollama/models"), home_dir.join(".lmstudio/models"), home_dir.join(".cache/huggingface/hub"), home_dir.join("jan/models"), home_dir.join("Library/Caches/llama.cpp")];
+    if !roots.iter().filter_map(|r| fs::canonicalize(r).ok()).any(|root| canon.starts_with(&root)) {
+        return Err("Model path must stay inside a supported local model directory.".into());
+    }
+    if meta.is_file() {
+        let is_gguf = canon.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf"));
+        let is_blob = fs::canonicalize(home_dir.join(".ollama/models/blobs")).is_ok_and(|b| canon.starts_with(&b));
+        if !is_gguf && !is_blob { return Err("Model file must be a .gguf weight or Ollama blob.".into()); }
+    }
+    Ok(canon)
+}
 pub fn dispatch_local_ai_mcp_tool(data_dir: &Path, home_dir: &Path, name: &str, args: &Value, profile: SecurityProfile) -> Result<Value, String> {
     let ram_bytes = detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824);
     match name {
@@ -430,7 +500,10 @@ pub fn dispatch_local_ai_mcp_tool(data_dir: &Path, home_dir: &Path, name: &str, 
             serde_json::to_value(resolve_machine_model_matrix(&allowed, &recommended, &q)).map_err(|e| e.to_string())
         }
         "cloak_models_adopt_scan" => {
-            if let Some(p) = args.get("adoptPath").and_then(Value::as_str) { return serde_json::to_value(adopt_local_weight_zero_copy(Path::new(p), data_dir, ram_bytes, None)?).map_err(|e| e.to_string()); }
+            if let Some(p) = args.get("adoptPath").and_then(Value::as_str) {
+                let confined = confine_local_model_path(p, data_dir, home_dir, false)?;
+                return serde_json::to_value(adopt_local_weight_zero_copy(&confined, data_dir, ram_bytes, None)?).map_err(|e| e.to_string());
+            }
             serde_json::to_value(scan_adoptable_local_weights(home_dir, data_dir, ram_bytes)).map_err(|e| e.to_string())
         }
         "cloak_sessions_import_scrub" => {
@@ -449,7 +522,9 @@ pub fn dispatch_local_ai_mcp_tool(data_dir: &Path, home_dir: &Path, name: &str, 
         "cloak_speculative_check" => {
             if let (Some(bt), Some(dt)) = (args.get("baselineTps").and_then(Value::as_f64), args.get("draftTps").and_then(Value::as_f64)) { return serde_json::to_value(evaluate_speculative_benchmark(bt, dt)).map_err(|e| e.to_string()); }
             let (tp, dp) = (args.get("targetPath").and_then(Value::as_str).ok_or("targetPath required")?, args.get("draftPath").and_then(Value::as_str).ok_or("draftPath required")?);
-            serde_json::to_value(validate_speculative_pair(Path::new(tp), Path::new(dp), ram_bytes)).map_err(|e| e.to_string())
+            let target = confine_local_model_path(tp, data_dir, home_dir, true)?;
+            let draft = confine_local_model_path(dp, data_dir, home_dir, true)?;
+            serde_json::to_value(validate_speculative_pair(&target, &draft, ram_bytes)).map_err(|e| e.to_string())
         }
         "cloak_routines_manage" => {
             let store = LocalRoutineStore::new(data_dir);

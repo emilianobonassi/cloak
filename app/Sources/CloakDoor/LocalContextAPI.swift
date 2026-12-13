@@ -298,15 +298,7 @@ enum LocalContextAPI {
             case "cloak_regents_describe", "cloak_regents_prepare",
                  "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
-                do {
-                    let argData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)
-                    let home = FileManager.default.homeDirectoryForCurrentUser.path
-                    let resData = try CloakFFI.localAIMcpDispatch(dataDir: remoteLease?.dataDir, homeDir: home, name: name, argumentsJSON: argData, profile: "localOnly")
-                    let obj = (try? JSONSerialization.jsonObject(with: resData) as? [String: Any]) ?? ["result": String(data: resData, encoding: .utf8) ?? "{}"]
-                    outcome = .success(obj)
-                } catch {
-                    outcome = .failure(APIError(status: 400, code: "local_ai_mcp_error", message: error.localizedDescription))
-                }
+                outcome = await localAIToolData(name: name, args: args, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot, remoteLease: remoteLease)
             default:
                 return mcpError(id: id, code: -32601, message: "Unknown Cloak Context tool: \(name)")
             }
@@ -353,6 +345,38 @@ enum LocalContextAPI {
         }
     }
     private static let taskmarketGate = TaskmarketMCPGate()
+
+    private static func localAIToolData(name: String, args: [String: Any], purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot, remoteLease: (leaseID: String, dataDir: String)?) async -> Result<[String: Any], APIError> {
+        if remoteLease != nil {
+            return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
+        }
+        let action = args["action"] as? String
+        let scope: AgentPermissionScope? = switch name {
+        case "cloak_regents_describe", "cloak_regents_prepare": nil
+        case "cloak_models_adopt_scan": (args["adoptPath"] is String) ? .writeDrafts : .readLibraryFiles
+        case "cloak_sessions_import_scrub", "cloak_kv_cache_inspect": .readMemory
+        case "cloak_lora_plan_or_propose": action == "propose" ? .writeDrafts : .readProjects
+        case "cloak_routines_manage": (action == "upsert" || action == "remove") ? .writeDrafts : .readProjects
+        case "cloak_speculative_check": (args["targetPath"] != nil || args["draftPath"] != nil || (args["baselineTps"] as? Double) == nil || (args["draftTps"] as? Double) == nil) ? .readLibraryFiles : .readProjects
+        default: .readProjects
+        }
+        if let scope, case .denied(let c, let m) = await pc.authorize(appID: app.id, appName: app.name, scope: scope, endpoint: endpoint, purpose: purpose ?? "Local AI MCP tool \(name)") {
+            return .failure(APIError(status: 403, code: c, message: m))
+        }
+        do {
+            let argData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let dataDir = snapshot.taskmarketDataDir
+            let profile = snapshot.offlineSessionEnforced ? "localOnly" : (snapshot.taskmarketSecurityProfile.flatMap { $0.isEmpty ? nil : $0 } ?? "localOnly")
+            let resData = try await Task.detached(priority: .userInitiated) {
+                try CloakFFI.localAIMcpDispatch(dataDir: dataDir, homeDir: home, name: name, argumentsJSON: argData, profile: profile)
+            }.value
+            let obj = (try? JSONSerialization.jsonObject(with: resData) as? [String: Any]) ?? ["result": String(data: resData, encoding: .utf8) ?? "{}"]
+            return .success(obj)
+        } catch {
+            return .failure(APIError(status: 400, code: "local_ai_mcp_error", message: error.localizedDescription))
+        }
+    }
 
     private static func taskmarketToolData(name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
         if isRemote && !remoteSafeTaskmarketTools.contains(name) {

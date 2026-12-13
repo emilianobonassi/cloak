@@ -360,12 +360,30 @@ struct LocalPowerToolsSheet: View {
             catch { await MainActor.run { errorText = error.localizedDescription; busy = false } }
         }
     }
+    private func validatedLoraInputs() -> (base: String, dataPath: String)? {
+        let base = loraBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dataPath = loraDataDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bad: (String) -> Bool = {
+            $0.isEmpty || $0.hasPrefix("-") || $0.unicodeScalars.contains { $0 == "\0" || $0 == "\n" || $0 == "\r" }
+                || $0.split { $0 == "/" || $0 == "\\" }.contains("..")
+        }
+        var isDir: ObjCBool = false
+        let isLink = ((try? FileManager.default.attributesOfItem(atPath: dataPath))?[.type] as? FileAttributeType) == .typeSymbolicLink
+        let err: String? = if bad(base) || bad(dataPath) {
+            "Model and dataset folder must be non-empty without leading '-', control chars, or '..'."
+        } else if isLink || !FileManager.default.fileExists(atPath: dataPath, isDirectory: &isDir) || !isDir.boolValue {
+            "Dataset folder must be an existing non-symlink directory."
+        } else { nil }
+        if let err { loraMetrics = []; statusText = nil; errorText = err; return nil }
+        return (base, dataPath)
+    }
+
     private func startLoraRun() {
+        guard let (base, dataPath) = validatedLoraInputs() else { return }
+        let iters = max(1, min(loraIters, 10_000))
         let outDir = URL(fileURLWithPath: dataDir).appending(path: "adapters/\(UUID().uuidString.prefix(8))").path
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        let base = loraBase.trimmingCharacters(in: .whitespacesAndNewlines), data = loraDataDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty, !data.isEmpty else { return }
-        p.arguments = ["python3", "-u", "-m", "mlx_lm.lora", "--model", base, "--train", "--data", data, "--adapter-path", outDir, "--iters", "\(loraIters)", "--grad-checkpoint"]
+        p.arguments = ["python3", "-u", "-m", "mlx_lm.lora", "--model", base, "--train", "--data", dataPath, "--adapter-path", outDir, "--iters", "\(iters)", "--grad-checkpoint"]
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         let (exits, exit) = AsyncStream.makeStream(of: Int32.self)
         p.terminationHandler = { exit.yield($0.terminationStatus); exit.finish() }
@@ -376,9 +394,9 @@ struct LocalPowerToolsSheet: View {
             return
         }
         loraMetrics = []; errorText = nil
-        loraTotal = loraIters
+        loraTotal = iters
         statusText = "Started MLX LoRA → \(outDir)"
-        let total = UInt32(loraIters)
+        let total = UInt32(iters)
         Task.detached {
             var step1Ms: UInt64?
             do {

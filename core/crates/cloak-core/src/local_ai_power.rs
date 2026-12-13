@@ -20,7 +20,7 @@ fn read_confined_utf8(path: &Path, root: &Path, max_bytes: u64) -> Option<String
     let canon_file = fs::canonicalize(path).ok()?; if !canon_file.starts_with(&canon_root) { return None; } fs::read_to_string(&canon_file).ok() }
 fn tilde_label(path: &Path, home: &Path) -> String { if let Ok(rel) = path.strip_prefix(home) { format!("~/{}", rel.to_string_lossy().replace('\\', "/")) } else {
         path.to_string_lossy().replace('\\', "/") } }
-fn is_secret_filename(name: &str) -> bool { let l = name.to_ascii_lowercase(); l == ".env" || l.starts_with(".env.") || l == ".envrc" || l.ends_with(".pem") || l.ends_with(".key")
+pub(crate) fn is_secret_filename(name: &str) -> bool { let l = name.to_ascii_lowercase(); l == ".env" || l.starts_with(".env.") || l == ".envrc" || l.ends_with(".pem") || l.ends_with(".key")
 }
 // 1. Explicit @skill Mentions + Project AGENTS.md Grounding
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct SkillCatalogEntry { pub name: String, pub description: String,
@@ -268,11 +268,12 @@ pub fn prune_request_for_lean_local(request_json: &[u8], extra_allowed: &[String
     pub row_count: usize, pub duplicate_rows_dropped: usize, pub secrets_redacted_count: usize, pub pii_entities_masked_count: usize, pub total_tokens: usize,
     pub p50_tokens: usize, pub p95_tokens: usize, pub dataset_sha256: String, pub output_path: Option<String>, pub preview_lines: Vec<String>, pub warnings: Vec<TraceWarning>,
     pub mlx_lora_command: String, }
-fn sanitize_training_text(raw: &str, scrub_secrets: bool, mask_pii: bool, private_words: &[String], secrets_total: &mut usize, pii_total: &mut usize,) -> String {
-    let mut text = raw.to_string(); if scrub_secrets || mask_pii { let res = ScrubEngine::scrub_text(&text, mask_pii, private_words); *secrets_total += res.secret_count;
-        *pii_total += res.entity_count; if scrub_secrets { text = res.scrubbed; } else if mask_pii {
-            // Re-run only entity masking if scrub_secrets was explicitly disabled
-            text = res.scrubbed; } } text }
+fn sanitize_training_text(raw: &str, scrub_secrets: bool, mask_pii: bool, private_words: &[String], secrets_total: &mut usize, pii_total: &mut usize) -> String {
+    let res = ScrubEngine::scrub_text_with_options(raw, scrub_secrets, mask_pii, private_words);
+    *secrets_total += res.secret_count;
+    *pii_total += res.entity_count;
+    res.scrubbed
+}
 fn extract_source_file_chunks(path: &Path) -> Result<Vec<(String, String)>, String> { let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if is_secret_filename(fname) { return Err("Skipped secret file (.env/.key/.pem).".into()); } let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() || !meta.is_file() { return Err("Skipped symlink or non-regular file.".into()); }
