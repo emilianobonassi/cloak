@@ -37,6 +37,18 @@ public enum PqFramesDisclosure {
     public static let firstUseDeploymentNotice = "Includes automatic first-use smart-account CREATE2 deployment frame before execution."
     public static let atomicBatchNotice = "Atomic batch enabled (EIP-8141 ATOMIC_BATCH_FLAG): if any batched sender frame reverts, subsequent frames in the batch are skipped."
     public static let nonAtomicBatchNotice = "Non-atomic frames: earlier frames can succeed even if a later frame reverts (per-frame receipt status is tracked individually)."
+
+    public static func formatWeiDisplay(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "0 wei" }
+        if let val = UInt64(trimmed) {
+            return "\(val.formatted()) wei"
+        }
+        if trimmed.count > 20 {
+            return "\(trimmed.prefix(10))…\(trimmed.suffix(6)) wei"
+        }
+        return "\(trimmed) wei"
+    }
 }
 
 public struct PqFramesDaisugiManifest: Codable, Equatable, Sendable {

@@ -234,10 +234,22 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
 
 pub fn review_checklist(path: &str) -> Result<(&'static str, &'static str), String> {
     match path.trim() {
-        "Pay" => Ok(("Tacit · Pay review", "Open Private → Tacit & STARFISH → Pay & PQ. Enter amount locally, review the unverified draft line, and verify deposit, sweep, and pool credit separately.")),
-        "STARFISH" => Ok(("Tacit · STARFISH V2 review", "Open Private → Tacit & STARFISH → STARFISH V2. Verify any public migration archive before reviewing successor notes. Do not retry an uncertain move.")),
-        "Prove" => Ok(("Tacit · Swarm Node review", "Open Private → Tacit & STARFISH → Swarm Node. Verify SHA-256 pins before starting tacit-prover or BLS12-381 ceremony, keep ServingQoS active on battery/thermals, and confirm your Cloak payout address.")),
-        "PQ" => Ok(("Tacit · ERC-8810 PQ recovery review", "Open Private → Tacit & STARFISH → Pay & PQ. Verify PQRecoveryRegistry (0x0000000000002128fD14004c9f5EA831e93f2022) without pasting raw 24-word seeds into a browser.")),
+        "Pay" => Ok((
+            "Tacit · Pay review",
+            "Open Private → Tacit → Pay & PQ. Enter amount locally, review the unverified draft line, and verify deposit, sweep, and pool credit separately.",
+        )),
+        "STARFISH" | "Starfish" => Ok((
+            "Tacit · Starfish V2 review",
+            "Open Private → Tacit → Starfish. Verify any public migration archive before reviewing successor notes. Do not retry an uncertain move.",
+        )),
+        "Prove" => Ok((
+            "Tacit · Swarm Node review",
+            "Open Private → Tacit → Swarm Node. Verify SHA-256 pins before starting tacit-prover or BLS12-381 ceremony, keep ServingQoS active on battery/thermals, and confirm your Cloak payout address.",
+        )),
+        "PQ" => Ok((
+            "Tacit · ERC-8810 PQ recovery review",
+            "Open Private → Tacit → Pay & PQ. Verify PQRecoveryRegistry (0x0000000000002128fD14004c9f5EA831e93f2022) without pasting raw 24-word seeds into a browser.",
+        )),
         _ => Err("Choose Pay, STARFISH, Prove, or PQ.".into()),
     }
 }

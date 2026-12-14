@@ -696,7 +696,7 @@ struct PqaiEthereumView: View {
                     .fixedSize()
             }
             Text(
-                verbatim: "Target \(ShieldedWalletAddress.short(frame.target))\(frame.selectorHex.map { " · selector \($0)" } ?? "") · value \(Self.formatWeiDisplay(frame.valueWei))"
+                verbatim: "Target \(ShieldedWalletAddress.short(frame.target))\(frame.selectorHex.map { " · selector \($0)" } ?? "") · value \(PqFramesDisclosure.formatWeiDisplay(frame.valueWei))"
             )
             .font(.caption2.monospaced())
             .foregroundStyle(.secondary)
@@ -836,18 +836,6 @@ struct PqaiEthereumView: View {
 
     private static func formatRssMb(_ bytes: UInt64) -> String {
         (Double(bytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))
-    }
-
-    private static func formatWeiDisplay(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "0 wei" }
-        if let val = UInt64(trimmed) {
-            return "\(val.formatted()) wei"
-        }
-        if trimmed.count > 20 {
-            return "\(trimmed.prefix(10))…\(trimmed.suffix(6)) wei"
-        }
-        return "\(trimmed) wei"
     }
 }
 #endif

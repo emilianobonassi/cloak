@@ -452,5 +452,54 @@ struct TacitAndLifecycleTests {
         #expect(res.predictedAddress.hasPrefix("0x"))
         #expect(res.calldataGasSaved == UInt32(res.totalZeroBytes) * 12)
     }
+
+    @Test("CloakFFI catalog exposes Tacit and PQAI Ethereum in dev-private-funds and updates Starfish checklist")
+    func ffiDevCatalogAndStarfishChecklist() throws {
+        struct CatalogEntry: Decodable {
+            let id: String
+            let displayName: String
+            let websiteUrl: String?
+        }
+        let entries: [CatalogEntry] = try CloakFFI.invoke("providers.integration_catalog")
+        let tacit = try #require(entries.first { $0.id == "tacit" })
+        #expect(tacit.displayName == "Tacit")
+        let pqai = try #require(entries.first { $0.id == "pqai_ethereum" })
+        #expect(pqai.displayName == "PQAI Ethereum")
+        #expect(pqai.websiteUrl == "https://daisugi.fyi")
+        #expect(entries.contains { $0.id == "privacy_pools_v2" })
+        #expect(entries.contains { $0.id == "railgun" })
+
+        struct CheckParams: Encodable { let path: String }
+        struct CheckRes: Decodable { let title: String; let content: String }
+        let chk: CheckRes = try CloakFFI.invoke("starfish.review_checklist", params: CheckParams(path: "Starfish"))
+        #expect(chk.title == "Tacit · Starfish V2 review")
+        #expect(chk.content.contains("Private → Tacit → Starfish"))
+    }
+    #else
+    @Test("Default production FFI hides Tacit & PQAI Ethereum from catalog and rejects starfish.* ops")
+    func ffiProdExcludesTacitAndPqaiCatalogEntries() throws {
+        struct CatalogEntry: Decodable { let id: String }
+        let entries: [CatalogEntry] = try CloakFFI.invoke("providers.integration_catalog")
+        #expect(!entries.contains { $0.id == "tacit" })
+        #expect(!entries.contains { $0.id == "pqai_ethereum" })
+        #expect(entries.contains { $0.id == "privacy_pools_v2" })
+        #expect(entries.contains { $0.id == "railgun" })
+
+        struct AnyJSON: Decodable {}
+        for op in [
+            "starfish.registry",
+            "starfish.live_status",
+            "starfish.pq_coverage",
+            "starfish.mine_vanity_batch",
+            "starfish.cancel",
+        ] {
+            do {
+                let _: AnyJSON = try CloakFFI.invoke(op)
+                Issue.record("Production FFI unexpectedly accepted \(op)")
+            } catch let err as CloakFFIError {
+                #expect(err.code == "unknown_op")
+            }
+        }
+    }
     #endif
 }

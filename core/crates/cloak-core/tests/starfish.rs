@@ -69,11 +69,24 @@ fn registry_and_review_checklist_invariants() {
     assert_eq!(snap.contracts.len(), 14);
     assert!(snap.quantum_status_notice.contains("ML-KEM-768"));
     assert!(review_checklist("STARFISH").is_ok());
+    let (title, body) = review_checklist("Starfish").expect("Starfish checklist");
+    assert_eq!(title, "Tacit · Starfish V2 review");
+    assert!(body.contains("Private → Tacit → Starfish"));
     assert!(review_checklist("Invalid").is_err());
 
     let private_catalog =
         ProviderRegistry::bundled().integration_catalog(Some(IntegrationSphere::Private));
-    assert!(private_catalog.iter().any(|item| item.id == "tacit"));
+    let tacit = private_catalog
+        .iter()
+        .find(|item| item.id == "tacit")
+        .expect("dev catalog must expose tacit");
+    assert_eq!(tacit.display_name, "Tacit");
+    let pqai = private_catalog
+        .iter()
+        .find(|item| item.id == "pqai_ethereum")
+        .expect("dev catalog must expose pqai_ethereum");
+    assert_eq!(pqai.display_name, "PQAI Ethereum");
+    assert_eq!(pqai.website_url.as_deref(), Some("https://daisugi.fyi"));
 }
 
 #[test]

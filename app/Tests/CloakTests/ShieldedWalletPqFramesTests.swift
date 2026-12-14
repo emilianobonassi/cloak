@@ -137,4 +137,65 @@ struct ShieldedWalletPqFramesTests {
         let decoded = try JSONDecoder().decode(PqFramesPlanPreviewRequest.self, from: encoded)
         #expect(decoded == req)
     }
+
+    @Test("Pinned Daisugi manifest addresses, wei display formatter, and chain/sender edge cases")
+    func pinnedManifestWeiFormatterAndEdgeGuards() {
+        let m = PqFramesDaisugiManifest.pinned
+        for addr in [
+            m.entryPoint,
+            m.eip8141ExpiryVerifier,
+            m.eip8250NonceManager,
+            m.nativeVerifier,
+            m.nativeFactory,
+            m.nativeImplementation,
+        ] {
+            #expect(addr.hasPrefix("0x") && addr.count == 42)
+        }
+        #expect(m.pinnedLeanVmCommit.count == 40)
+
+        #expect(PqFramesDisclosure.formatWeiDisplay("") == "0 wei")
+        #expect(PqFramesDisclosure.formatWeiDisplay("   ") == "0 wei")
+        #expect(PqFramesDisclosure.formatWeiDisplay("0") == "0 wei")
+        #expect(PqFramesDisclosure.formatWeiDisplay("1000") == "\(UInt64(1000).formatted()) wei")
+        let huge = PqFramesDisclosure.formatWeiDisplay("99999999999999999999999999999")
+        #expect(huge == "9999999999…999999 wei")
+
+        let unknownChain = eval(samplePlan(chainId: 999_999))
+        #expect(!unknownChain.isAllowed && unknownChain.blockCode == "frames_profile_chain_mismatch")
+
+        let nonAtomic = eval(samplePlan(includesFirstUseDeployment: false, atomicBatch: false))
+        #expect(nonAtomic.isAllowed)
+        #expect(nonAtomic.disclosures.contains(PqFramesDisclosure.nonAtomicBatchNotice))
+        #expect(!nonAtomic.disclosures.contains(PqFramesDisclosure.firstUseDeploymentNotice))
+
+        let noSenderPlan = PqFramesIntentReviewModel(
+            opId: "op_no_sender",
+            chainId: PqFramesDisclosure.pinnedDaisugiChainId,
+            framesProfile: .daisugiDemo,
+            protocolVersion: PqFramesDisclosure.pinnedProtocolVersion,
+            routingAddress: "0x1111111111111111111111111111111111111111",
+            authorizedPqPubkeyHex: "0x" + String(repeating: "ab", count: 32),
+            authorizedPqPubkeyFingerprint: String(repeating: "cd", count: 32),
+            accountDeployed: true,
+            includesFirstUseDeployment: false,
+            nonce: 0,
+            atomicBatch: false,
+            feePayer: "0x1111111111111111111111111111111111111111",
+            maxFeePerGasWei: 1_000_000_000,
+            maxPriorityFeePerGasWei: 100_000_000,
+            estimatedFeeCeilingWei: 1_000_000,
+            frameSummaries: [
+                PqFramesFrameSummary(
+                    index: 0, mode: .verify, flags: 3,
+                    target: "0x1111111111111111111111111111111111111111",
+                    valueWei: "0", calldataBytes: 19, selectorHex: nil, label: "Verify only"
+                ),
+            ],
+            sigHashHex: "0x" + String(repeating: "12", count: 32),
+            approvedIntentSha256: String(repeating: "ef", count: 32),
+            honestLabel: PqFramesDisclosure.honestSecurityLabel
+        )
+        let noSenderDecision = eval(noSenderPlan, reviewed: 0)
+        #expect(!noSenderDecision.isAllowed && noSenderDecision.blockCode == "frames_incomplete_intent_review")
+    }
 }

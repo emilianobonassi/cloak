@@ -102,20 +102,26 @@ struct TacitWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            adaptiveRow(spacing: 10) {
-                tabPicker
-            } trailing: {
-                headerPosturePill
+            SettingsSubTabBar(
+                tabs: TacitPreviewSession.Tab.allCases,
+                selection: $session.selectedTab,
+                title: \.rawValue,
+                showsTrafficSigil: false
+            )
+            Form {
+                switch session.selectedTab {
+                case .starfish: starfishSections
+                case .swarm: swarmSections
+                case .payPQ: payAndPQSections
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            Divider()
-            switch session.selectedTab {
-            case .starfish: starfishView
-            case .swarm: swarmView
-            case .payPQ: payAndPQView
-            }
+            .id(session.selectedTab)
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.top, 8, for: .scrollContent)
         }
+        .textSelection(.enabled)
+        .applyBreakUILayoutDirection()
         .task { session.ensureRegistryLoaded() }
         .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
             showContracts = false
@@ -123,28 +129,18 @@ struct TacitWorkspaceView: View {
         }
     }
 
-    private func adaptiveRow<Leading: View, Trailing: View>(
-        spacing: CGFloat = 8,
-        @ViewBuilder leading: () -> Leading,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: spacing) {
-                leading()
-                Spacer(minLength: 8)
-                trailing()
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                leading()
-                trailing()
-            }
+    private func sectionHeaderWithPosture(_ title: String) -> some View {
+        AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
+            Text(title)
+        } trailing: {
+            headerPosturePill
         }
     }
 
     private func copyablePinRow(_ title: String, sha: String) -> some View {
         LabeledContent(title) {
             HStack(spacing: 4) {
-                Text("\(sha.prefix(8))…\(sha.suffix(8))")
+                Text(verbatim: "\(sha.prefix(8))…\(sha.suffix(8))")
                     .font(.caption.monospaced())
                     .help(sha)
                 ShieldedCopyButton(text: sha, sensitive: false)
@@ -156,7 +152,7 @@ struct TacitWorkspaceView: View {
     private func progressNote(_ text: String) -> some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small)
-            Text(text)
+            Text(verbatim: text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -167,31 +163,19 @@ struct TacitWorkspaceView: View {
         let label = session.torIsRunning
             ? "Dev Preview · Tor Active"
             : (session.isNetworkBlocked ? "Dev Preview · Offline Locked" : "Dev Preview · Tor On-Demand")
-        return ShieldedWalletPill(words: label, color: session.torIsRunning ? .green : .orange)
+        return ShieldedWalletPill(words: label, color: session.torIsRunning ? .green : .orange, flexible: true)
     }
 
-    private var tabPicker: some View {
-        Picker("Tacit Section", selection: $session.selectedTab) {
-            ForEach(TacitPreviewSession.Tab.allCases) { tab in
-                Text(tab.rawValue).tag(tab)
+    // MARK: - Starfish Tab
+
+    @ViewBuilder
+    private var starfishSections: some View {
+        Section {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                liveControlButtons
+            } trailing: {
+                liveStatusBadge
             }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: 360)
-        .layoutPriority(1)
-    }
-
-    // MARK: - STARFISH V2 Tab
-
-    private var starfishView: some View {
-        Form {
-            Section("Starfish V2 · Live On-Chain State (Tor-Only)") {
-                adaptiveRow {
-                    liveControlButtons
-                } trailing: {
-                    liveStatusBadge
-                }
                 Text(
                     "Reads TacitBlocksV2 and TacitSeatsV2 directly over Cloak's isolated Tor "
                         + "SOCKS5 transport on demand (zero background polling, zero clearnet fallback)."
@@ -220,6 +204,8 @@ struct TacitWorkspaceView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } header: {
+                sectionHeaderWithPosture("Starfish V2 · Live On-Chain State (Tor-Only)")
             }
 
             Section("Offline Successor Migration Archive Verifier") {
@@ -240,14 +226,14 @@ struct TacitWorkspaceView: View {
                         visibleMoveLimit = 20
                     }
 
-                adaptiveRow {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
                     archiveActionButtons
                 } trailing: {
                     archiveSizeIndicator
                 }
 
                 if let statusMsg = session.archiveStatusMessage {
-                    Text(statusMsg)
+                    Text(verbatim: statusMsg)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -274,7 +260,7 @@ struct TacitWorkspaceView: View {
                         ForEach(contracts) { contract in
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(alignment: .top, spacing: 8) {
-                                    Text(contract.label)
+                                    Text(verbatim: contract.label)
                                         .font(.callout.weight(.medium))
                                         .lineLimit(2)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -286,7 +272,7 @@ struct TacitWorkspaceView: View {
                                     )
                                 }
                                 ShieldedWalletAddress(address: contract.address, sensitive: false)
-                                Text(contract.note)
+                                Text(verbatim: contract.note)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -296,10 +282,6 @@ struct TacitWorkspaceView: View {
                     }
                 }
             }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .contentMargins(.top, 8, for: .scrollContent)
     }
 
     private var liveControlButtons: some View {
@@ -403,7 +385,7 @@ struct TacitWorkspaceView: View {
             if snap.currentLeader.hasPrefix("0x") {
                 ShieldedWalletAddress(address: snap.currentLeader, sensitive: false)
             } else {
-                Text(snap.currentLeader).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: snap.currentLeader).font(.caption).foregroundStyle(.secondary)
             }
         }
 
@@ -412,15 +394,15 @@ struct TacitWorkspaceView: View {
                 .font(.callout.weight(.medium))
             ForEach(snap.pools) { pool in
                 VStack(alignment: .leading, spacing: 4) {
-                    adaptiveRow {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
                         HStack(spacing: 6) {
-                            Text(pool.symbol).font(.callout.weight(.semibold))
-                            Text("\(pool.poolFormatted) / \(pool.capFormatted)")
+                            Text(verbatim: pool.symbol).font(.callout.weight(.semibold))
+                            Text(verbatim: "\(pool.poolFormatted) / \(pool.capFormatted)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     } trailing: {
-                        Text("Share \(pool.sharePriceFormatted) (\(pool.yieldFormatted))")
+                        Text(verbatim: "Share \(pool.sharePriceFormatted) (\(pool.yieldFormatted))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(pool.yieldFormatted.hasPrefix("+") ? .green : .secondary)
                     }
@@ -496,7 +478,7 @@ struct TacitWorkspaceView: View {
     @ViewBuilder
     private func archiveReportView(_ report: StarfishArchiveReportDTO) -> some View {
         let filtered = session.filteredMoves(from: report.moves)
-        adaptiveRow {
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
             ShieldedWalletPill(
                 words: report.example ? "Example Archive" : "Mainnet Archive",
                 color: report.example ? .orange : .green
@@ -543,16 +525,15 @@ struct TacitWorkspaceView: View {
                         let totalsLine = move.totals.map { "\($0.key): \($0.value) units" }
                             .sorted()
                             .joined(separator: " · ")
-                        Text(totalsLine)
+                        Text(verbatim: totalsLine)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.vertical, 2)
                 }
                 if filtered.count > visibleMoveLimit {
-                    HStack(spacing: 8) {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
                         Text(
                             "Showing \(visibleMoveLimit.formatted()) of "
                                 + "\(Self.plural(filtered.count, "move")) — filter to narrow"
@@ -560,11 +541,11 @@ struct TacitWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
-                        Spacer()
-                        Button("Show 20 more") { visibleMoveLimit += 20 }
-                            .controlSize(.small)
-                            .buttonStyle(.cloakPush)
-                            .fixedSize()
+                    } trailing: {
+                        ShieldedShowMoreButton(remaining: filtered.count - visibleMoveLimit, step: 20) {
+                            visibleMoveLimit += 20
+                        }
+                        .fixedSize()
                     }
                 }
             }
@@ -573,21 +554,21 @@ struct TacitWorkspaceView: View {
 
     // MARK: - Swarm Node Tab
 
-    private var swarmView: some View {
+    @ViewBuilder
+    private var swarmSections: some View {
         let prover = effectiveProverState
         let pre = effectivePreFlight
         let vanity = effectiveVanityState
-        return Form {
-            Section("Local tacit-prover Health & Managed Sandbox") {
-                adaptiveRow {
-                    Text("Local Prover (127.0.0.1:47815)").font(.callout.weight(.medium))
-                } trailing: {
-                    proverControls(prover)
-                }
-                Text(prover.statusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        Section {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                Text("Local Prover (127.0.0.1:47815)").font(.callout.weight(.medium))
+            } trailing: {
+                proverControls(prover)
+            }
+            Text(verbatim: prover.statusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
                 Divider()
 
@@ -632,6 +613,8 @@ struct TacitWorkspaceView: View {
                     .foregroundStyle(.secondary)
                 }
                 managedWorkerStatusView
+            } header: {
+                sectionHeaderWithPosture("Local tacit-prover Health & Managed Sandbox")
             }
 
             Section("Real Vanity Address Salt Miner (Keccak-256 · QoS-Governed)") {
@@ -718,7 +701,7 @@ struct TacitWorkspaceView: View {
                     )
                 }
                 if let pause = pre.qosPauseReason {
-                    Text(pause)
+                    Text(verbatim: pause)
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -728,7 +711,7 @@ struct TacitWorkspaceView: View {
                     sha: TacitCeremonyPreFlight.pinnedDarwinArm64Sha256
                 )
                 if let disclosure = effectiveRegistry?.ceremonyTransportDisclosure {
-                    Text(disclosure)
+                    Text(verbatim: disclosure)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -774,10 +757,6 @@ struct TacitWorkspaceView: View {
                     .fixedSize()
                 }
             }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .contentMargins(.top, 8, for: .scrollContent)
     }
 
     private var managedProverButtons: some View {
@@ -826,7 +805,7 @@ struct TacitWorkspaceView: View {
                     )
                     ShieldedWalletPill(words: "Sleep Guard On", color: .blue, flexible: true)
                 }
-                Text(summary).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                Text(verbatim: summary).font(.caption2.monospaced()).foregroundStyle(.secondary)
             }
         case .pausedByQoS(let kind, let reason):
             ShieldedWalletProblemText(message: "\(kind.displayTitle) paused: \(reason)")
@@ -920,17 +899,17 @@ struct TacitWorkspaceView: View {
 
     // MARK: - Pay & PQ Tab
 
-    private var payAndPQView: some View {
+    @ViewBuilder
+    private var payAndPQSections: some View {
         let pqState = effectivePQCoverageState
-        return Form {
-            Section("Local Pay Draft (Offline Format Check Only)") {
-                Text(
-                    "Formats a local review line offline via ShieldedAmount. Holds zero keys, "
-                        + "makes zero network calls, and clears on sleep, hide, lock, or rail switch."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        Section {
+            Text(
+                "Formats a local review line offline via ShieldedAmount. Holds zero keys, "
+                    + "makes zero network calls, and clears on sleep, hide, lock, or rail switch."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
 
                 Picker("Asset", selection: $session.payAsset) {
                     ForEach(TacitAsset.allCases) { Text($0.rawValue).tag($0) }
@@ -960,12 +939,11 @@ struct TacitWorkspaceView: View {
 
                 if let draft = effectivePayDraft {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(draft.previewLine)
+                        Text(verbatim: draft.previewLine)
                             .font(.callout.monospaced())
-                            .textSelection(.enabled)
                             .privacySensitive()
                             .fixedSize(horizontal: false, vertical: true)
-                        adaptiveRow {
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
                             ShieldedCopyButton(
                                 text: draft.previewLine,
                                 sensitive: true,
@@ -977,6 +955,8 @@ struct TacitWorkspaceView: View {
                         }
                     }
                 }
+            } header: {
+                sectionHeaderWithPosture("Local Pay Draft (Offline Format Check Only)")
             }
 
             Section("ERC-8810 PQRecoveryRegistry · 4-Chain Tor Inspector") {
@@ -1034,10 +1014,6 @@ struct TacitWorkspaceView: View {
                 case .checked(let report): pqCoverageReportView(report)
                 }
             }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .contentMargins(.top, 8, for: .scrollContent)
     }
 
     @ViewBuilder
@@ -1072,19 +1048,19 @@ struct TacitWorkspaceView: View {
                     pqChainPill(chain)
                 }
                 if let err = chain.error {
-                    Text(err)
+                    Text(verbatim: err)
                         .font(.caption2)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if chain.registered {
                     let mode = chain.permanent ? "Permanent" : "Rotatable (7d seal)"
                     let commit = chain.commitment.map { "\($0.prefix(12))…\($0.suffix(6))" } ?? "—"
-                    Text("\(chain.algorithm) · \(mode) · nonce \(chain.nonce) · commit \(commit)")
+                    Text(verbatim: "\(chain.algorithm) · \(mode) · nonce \(chain.nonce) · commit \(commit)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("No ERC-8810 ML-DSA-44 backup registered on \(chain.chainName).")
+                    Text(verbatim: "No ERC-8810 ML-DSA-44 backup registered on \(chain.chainName).")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1111,7 +1087,7 @@ struct TacitWorkspaceView: View {
 
     private func weiLabel(_ wei: UInt128) -> some View {
         let raw = "\(wei) wei"
-        return Text(raw)
+        return Text(verbatim: raw)
             .font(.caption2.monospaced())
             .foregroundStyle(.secondary)
             .lineLimit(1)
