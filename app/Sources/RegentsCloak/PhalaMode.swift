@@ -43,7 +43,8 @@ final class PhalaMode: NearKeyedMode {
         if settings.offlineSessionEnforced { return "Phala is disabled while Offline Session is enabled." }
         if !settings.effectiveSecurityProfile.allowsTokenInference { return settings.effectiveSecurityProfile.refusalMessage(for: "Phala") }
         if hasKey == nil { return "Checking Phala key…" }
-        return hasKey == false ? "Add your Phala key to send." : nil
+        if hasKey == false { return "Add your Phala key to send." }
+        return route == nil ? "Start Tor to send through Tor." : nil
     }
 
     func clearSensitiveState() {
@@ -87,10 +88,10 @@ final class PhalaMode: NearKeyedMode {
         checking = true; defer { checking = false }
         do throws(NearStop) {
             let passed = try await near.phalaCheck(route: route, proofAge: .everyMessage)
-            guard gen == checkGeneration, !Task.isCancelled else { return }
+            guard gen == checkGeneration, self.route == route, !Task.isCancelled else { return }
             proof = passed; checkStop = nil
         } catch {
-            guard gen == checkGeneration, !Task.isCancelled else { return }
+            guard gen == checkGeneration, self.route == route, !Task.isCancelled else { return }
             modeLogger.error("a Phala check stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
             rotateTorIfNeeded(after: error, useTor: settings.tokenTor); proof = nil; checkStop = error
         }
@@ -112,6 +113,7 @@ final class PhalaMode: NearKeyedMode {
         } catch {
             if self.route == route && checkGeneration == gen {
                 rotateTorIfNeeded(after: error, useTor: settings.tokenTor)
+                if [.fetch, .refused, .pin, .helper, .ended].contains(error.kind) { proof = nil; checkStop = error }
             }
             throw error
         }
@@ -123,6 +125,8 @@ final class PhalaMode: NearKeyedMode {
         case .receipt: "Phala's receipt for this reply didn't check out, so Cloak withheld the reply."
         case .key: "The keychain didn't give Cloak your Phala key."
         case .status where [401, 403].contains(stop.code): "Phala didn't accept your key. Replace it in Cloud AI."
+        case .status where stop.code == 429: "Phala rate-limited this request. Wait a moment and try again."
+        case .status where [502, 503, 504].contains(stop.code): "Phala is temporarily unavailable. Try again shortly."
         case .status: "Phala answered with error \(stop.code ?? 0)."
         case .refused, .pin: "Phala's hardware check didn't pass."
         case .fetch, .connect: viaTor ? "Cloak couldn't reach Phala over Tor. Try again for a fresh circuit." : "Cloak couldn't reach Phala."

@@ -24,13 +24,20 @@ struct OrbioPane: View {
     @State private var infraExpiryAccepted = false; @State private var infraNonAbortableAccepted = false; @State private var confirmingRevoke = false
 
     private let servingProviders: [(id: String, title: String, defaultModel: String, note: String)] = [
-        ("phala", "Phala · Attested Gateway (E2EE v2)", "deepseek/deepseek-v3.2", "Gateway attestation + signed receipt verified locally. keyCustodyAppraised: false."),
-        ("near", "NEAR · Model Enclave (E2EE v3)", "deepseek-ai/DeepSeek-V4.1-Flash-1017", "Model-enclave TDX + NVIDIA GPU attestation verified locally. keyCustodyAppraised: false."),
-        ("orbio-private", "Orbio-Private · Pinned Enclave", "orbio/deepseek-v4.1-flash-uncensored", "Orbio-operated enclave with pinned compose measurements verified locally. keyCustodyAppraised: false."),
+        ("phala", "Phala · Attested Gateway (E2EE v2)", "deepseek/deepseek-v3.2", "Gateway attestation and signed receipt verified locally; key custody is not appraised."),
+        ("near", "NEAR · Model Enclave (E2EE v3)", "deepseek-ai/DeepSeek-V4.1-Flash-1017", "Model-enclave TDX and NVIDIA GPU attestation verified locally; key custody is not appraised."),
+        ("orbio-private", "Orbio-Private · Pinned Enclave", "orbio/deepseek-v4.1-flash-uncensored", "Orbio-operated enclave with pinned compose measurements verified locally; key custody is not appraised."),
     ]
     private var parsedMaxTokens: UInt32? { let t = maxTokensText.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : UInt32(t) }
     private var maxTokensInvalid: Bool { let t = maxTokensText.trimmingCharacters(in: .whitespacesAndNewlines); if t.isEmpty { return false }; guard let v = UInt32(t) else { return true }; return v == 0 || v > 262_144 }
     private var torBlocked: Bool { settings.orbioTor && supervisor.torSocket == nil }
+    private var authBlocked: Bool { settings.effectiveSecurityProfile != .privateCloud }
+    private var networkBlocked: Bool { authBlocked || torBlocked }
+    private var blockedTip: String? {
+        if settings.offlineSessionEnforced { return "Disabled while Offline Session is enabled." }
+        if authBlocked { return "Requires \(SecurityProfile.privateCloud.title) in Settings → General." }
+        return torBlocked ? "Start Tor or disable Orbio Tor routing first." : nil
+    }
     private var isBusy: Bool { orbio.busyMessage != nil }
 
     var body: some View {
@@ -61,7 +68,7 @@ struct OrbioPane: View {
                         Text(conn?.uncertainReason ?? (orbio.isRevoked ? "Orbio revoked this session upstream. Reconnect your account to continue." : "Previous rotating token refresh was interrupted. Reconnect to restore without replaying old credentials."))
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
-                        Button("Reconnect…") { orbio.startOAuth() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        Button("Reconnect…") { orbio.startOAuth() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(isBusy || authBlocked)
                     }
                 }
 
@@ -74,16 +81,16 @@ struct OrbioPane: View {
                             Spacer(minLength: 0)
                         }
                         TMFlowLayout(spacing: 8) {
-                            Button("Refresh Balance") { orbio.refreshBalance() }.controlSize(.small).disabled(isBusy || torBlocked)
+                            Button("Refresh Balance") { orbio.refreshBalance() }.controlSize(.small).disabled(isBusy || networkBlocked)
                             Button("Disconnect Locally") { orbio.disconnectLocal() }.controlSize(.small).disabled(isBusy)
-                            Button("Revoke Upstream…", role: .destructive) { confirmingRevoke = true }.controlSize(.small).disabled(isBusy || torBlocked)
+                            Button("Revoke Upstream…", role: .destructive) { confirmingRevoke = true }.controlSize(.small).disabled(isBusy || networkBlocked)
                         }
                     }
                 } else {
                     HStack(alignment: .top, spacing: 8) {
-                        Text("Public PKCE OAuth (`orbio_app_5lT7ZcfV-CrUUIpb8hw2-w`). No secret stored in app; refresh tokens stay in Cloak's sealed store.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text("Sign in with Orbio in your browser. Refresh tokens stay in Cloak's sealed store.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
-                        Button("Connect Orbio…") { orbio.startOAuth() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(settings.effectiveSecurityProfile != .privateCloud)
+                        Button("Connect Orbio…") { orbio.startOAuth() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(isBusy || authBlocked)
                     }
                 }
 
@@ -100,9 +107,9 @@ struct OrbioPane: View {
                             }
                         }
                         TMFlowLayout(spacing: 6) {
-                            if !allScopes.contains("tools") { Button("+ Tools") { orbio.startOAuth(extraScopes: ["tools"]) }.controlSize(.mini).disabled(isBusy) }
-                            if !allScopes.contains("social") { Button("+ Social") { orbio.startOAuth(extraScopes: ["tools", "social"]) }.controlSize(.mini).disabled(isBusy) }
-                            if !allScopes.contains("infra") { Button("+ Infra") { orbio.startOAuth(extraScopes: ["tools", "infra"]) }.controlSize(.mini).disabled(isBusy) }
+                            if !allScopes.contains("tools") { Button("+ Tools") { orbio.startOAuth(extraScopes: ["tools"]) }.controlSize(.mini).disabled(isBusy || authBlocked) }
+                            if !allScopes.contains("social") { Button("+ Social") { orbio.startOAuth(extraScopes: ["tools", "social"]) }.controlSize(.mini).disabled(isBusy || authBlocked) }
+                            if !allScopes.contains("infra") { Button("+ Infra") { orbio.startOAuth(extraScopes: ["tools", "infra"]) }.controlSize(.mini).disabled(isBusy || authBlocked) }
                         }
                     }
                 }
@@ -114,8 +121,14 @@ struct OrbioPane: View {
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if (settings.orbioTor || (orbio.errorMessage?.localizedCaseInsensitiveContains("tor") == true)) && supervisor.torSocket == nil {
+                if settings.offlineSessionEnforced {
+                    Label("Orbio is disabled while Offline Session is enabled in Settings → General.", systemImage: "wifi.slash")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                } else if (settings.orbioTor || (orbio.errorMessage?.localizedCaseInsensitiveContains("tor") == true)) && supervisor.torSocket == nil {
                     InlineStartTorBanner(message: "Tor proxy is not running yet. Start Tor or switch to Direct HTTPS above.", supervisor: supervisor, settings: settings)
+                } else if settings.orbioTor, orbio.status?.torQualified == false {
+                    Label("Tor routing for Orbio is not qualified on this connection. Switch to Direct HTTPS above or retry after Tor settles.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 if let busy = orbio.busyMessage { HStack(spacing: 8) { ProgressView().controlSize(.small); Text(verbatim: busy).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
                 if let err = orbio.errorMessage { Text(verbatim: err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
@@ -154,7 +167,8 @@ struct OrbioPane: View {
             orbio.refreshStatusAsync()
             #endif
         }
-        .onChange(of: settings.securityProfile) { _, _ in orbio.refreshStatusAsync() }
+        .onChange(of: settings.effectiveSecurityProfile) { _, _ in orbio.refreshStatusAsync() }
+        .onChange(of: settings.orbioTor) { _, _ in orbio.refreshStatusAsync() }
         .sheet(item: $inspectingReceipt) { receipt in OrbioReceiptSheet(receipt: receipt) { inspectingReceipt = nil } }
         .alert("Revoke Orbio access upstream?", isPresented: $confirmingRevoke) {
             Button("Revoke & Disconnect", role: .destructive) { orbio.revokeUpstream() }; Button("Cancel", role: .cancel) {}
@@ -166,14 +180,17 @@ struct OrbioPane: View {
         let workerReady = orbio.status?.incognitoWorkerReady == true
         Section("Verified Private Text (Attested E2EE)") {
             HStack { Text("Zero-network worker").font(.callout); Spacer(); StatusPill(workerReady ? "Ready (sandbox-exec)" : "Runtime missing", workerReady ? .ready : .attention) }
+            if !workerReady, let detail = orbio.status?.incognitoWorkerDetail.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+                Text(verbatim: detail).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             Picker("Serving provider", selection: $selectedProvider) { ForEach(servingProviders, id: \.id) { Text($0.title).tag($0.id) } }
                 .onChange(of: selectedProvider) { _, next in if let match = servingProviders.first(where: { $0.id == next }) { selectedModel = match.defaultModel } }
             if let prov = servingProviders.first(where: { $0.id == selectedProvider }) { Text(prov.note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             let modelField = TextField("Model ID", text: $selectedModel, prompt: Text("Model ID")).labelsHidden().textFieldStyle(.roundedBorder)
             let modelActions = HStack(spacing: 6) {
-                Button("Fetch Models") { orbio.refreshPrivateModels() }.controlSize(.small).fixedSize().disabled(isBusy || torBlocked)
-                Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(isBusy || torBlocked || !orbio.isConnected || !workerReady)
-                    .tip(torBlocked ? "Start Tor or disable Orbio Tor routing first." : (workerReady ? "Verify remote enclave attestation via zero-network worker." : "Orbio zero-network runtime is missing."))
+                Button("Fetch Models") { orbio.refreshPrivateModels() }.controlSize(.small).fixedSize().disabled(isBusy || networkBlocked)
+                Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(isBusy || networkBlocked || !orbio.isConnected || !workerReady)
+                    .tip(blockedTip ?? (workerReady ? "Verify remote enclave attestation via zero-network worker." : "Orbio zero-network runtime is missing."))
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { Text("Model ID").fixedSize(); modelField.frame(minWidth: 140); modelActions }
@@ -189,18 +206,14 @@ struct OrbioPane: View {
                 TextField("Max tokens", text: $maxTokensText, prompt: Text("Max tokens")).labelsHidden().frame(width: 76).textFieldStyle(.roundedBorder).monospacedDigit()
                 if orbio.activeOperationId != nil { Button("Cancel") { orbio.cancelActiveOperation() }.controlSize(.small).fixedSize() }
                 Button("Send Private Text") { orbio.runPrivateText(provider: selectedProvider, model: selectedModel, prompt: promptText, maxTokens: parsedMaxTokens) }
-                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady || torBlocked || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || isBusy)
-                    .tip(workerReady ? "Send attested E2EE private text." : "Orbio zero-network runtime is missing.")
+                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady || networkBlocked || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || isBusy)
+                    .tip(blockedTip ?? (workerReady ? "Send attested E2EE private text." : "Orbio zero-network runtime is missing."))
             }
+            let privateHint = Text("Single text prompt · no tools · no streaming · never falls back to Standard Cloud")
+                .font(.caption2).foregroundStyle(.secondary)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    Text("Single text prompt · no tools · no streaming · never falls back to Standard Cloud").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                    Spacer(minLength: 8); sendControls.fixedSize()
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Single text prompt · no tools · no streaming · never falls back to Standard Cloud").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack { Spacer(minLength: 0); sendControls }
-                }
+                HStack(spacing: 8) { privateHint.lineLimit(2); Spacer(minLength: 8); sendControls.fixedSize() }
+                VStack(alignment: .leading, spacing: 6) { privateHint.fixedSize(horizontal: false, vertical: true); HStack { Spacer(minLength: 0); sendControls } }
             }
             if maxTokensInvalid { Text("Max tokens must be a positive whole number (up to 262,144).").font(.caption2).foregroundStyle(.red) }
             if let res = orbio.lastPrivateResult {
@@ -220,11 +233,11 @@ struct OrbioPane: View {
         let q = gatewayQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = q.isEmpty ? orbio.gatewayModels : orbio.gatewayModels.filter { $0.id.lowercased().contains(q) || $0.name.lowercased().contains(q) }
         Section("Orbio Standard Cloud Gateway (Non-Attested)") {
-            Text("Standard OpenAI (`/api/v1`) and Anthropic (`/api/v1/messages`) gateway billed to your Orbio balance. Plaintext is visible to the Orbio gateway and serving host (`verificationStatus: none`). Cloak NEVER silently falls back from Incognito to this route.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text("Standard OpenAI (`/api/v1`) and Anthropic (`/api/v1/messages`) gateway billed to your Orbio balance. Plaintext is visible to the Orbio gateway and serving host (unverified). Cloak NEVER silently falls back from Incognito to this route.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 let total = orbio.gatewayModels.count
                 Text("Live catalog: \(total.formatted()) \(total == 1 ? "model" : "models") loaded").font(.callout).monospacedDigit()
-                Spacer(); Button("Refresh Catalog") { gatewayShown = pageStep; orbio.refreshGatewayModels() }.controlSize(.small).disabled(isBusy || torBlocked)
+                Spacer(); Button("Refresh Catalog") { gatewayShown = pageStep; orbio.refreshGatewayModels() }.controlSize(.small).disabled(isBusy || networkBlocked)
             }
             if !orbio.gatewayModels.isEmpty {
                 TextField("Filter models…", text: $gatewayQuery, prompt: Text("Filter models…")).labelsHidden().textFieldStyle(.roundedBorder).onChange(of: gatewayQuery) { _, _ in gatewayShown = pageStep }
@@ -247,7 +260,7 @@ struct OrbioPane: View {
         let selectedTool = orbio.tools.first(where: { $0.name == selectedToolName })
         Section("Orbio Hosted Tools & MCP (Outside Enclave)") {
             Text("External tools receive plaintext inputs outside the confidential enclave. Publishing tools (`social.post`, `social.post.delete`) require the `social` scope plus explicit confirmation.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small).disabled(isBusy || torBlocked) }
+            HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small).disabled(isBusy || networkBlocked) }
             if !orbio.tools.isEmpty {
                 cappedPicker("Available tools", items: orbio.tools, limit: 200, selection: $selectedToolName, tag: \.name, overflowNoun: "tools")
                 if let desc = selectedTool?.description, !desc.isEmpty { Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -255,7 +268,7 @@ struct OrbioPane: View {
             TextEditor(text: $toolArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             HStack {
                 Toggle("Confirm public publish (required for social.*)", isOn: $toolPublishConfirmed).font(.caption); Spacer()
-                Button("Run Tool") { orbio.invokeTool(name: selectedToolName, argsJSON: toolArgsJSON, publishConfirmed: toolPublishConfirmed) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked)
+                Button("Run Tool") { orbio.invokeTool(name: selectedToolName, argsJSON: toolArgsJSON, publishConfirmed: toolPublishConfirmed) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || networkBlocked)
             }
             if let out = orbio.lastToolOutput { ScrollView { Text(verbatim: out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
@@ -265,7 +278,7 @@ struct OrbioPane: View {
         let selectedInfra = orbio.infraTools.first(where: { $0.name == selectedInfraName })
         Section("Orbio Managed Agent Infrastructure (`infra` scope)") {
             Text("Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key in Cloak's operation journal before dispatch and are never auto-replayed on lost responses.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked) }
+            HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected || isBusy || networkBlocked) }
             if !orbio.infraTools.isEmpty {
                 cappedPicker("Infra operations", items: orbio.infraTools, limit: 200, selection: $selectedInfraName, tag: \.name, label: { "\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")" }, overflowNoun: "operations")
                 if let desc = selectedInfra?.description, !desc.isEmpty { Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -274,7 +287,7 @@ struct OrbioPane: View {
             TextEditor(text: $infraArgsJSON).font(.caption.monospaced()).frame(minHeight: 56, maxHeight: 140).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
             Toggle("I acknowledge funded workspaces may be deleted upon expiry.", isOn: $infraExpiryAccepted).font(.caption)
             Toggle("I acknowledge local cancel does not stop remote resources.", isOn: $infraNonAbortableAccepted).font(.caption)
-            HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || torBlocked || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(torBlocked ? "Start Tor or disable Orbio Tor routing first." : (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.")) }
+            HStack { Spacer(); Button("Execute Infra Operation") { orbio.invokeInfra(name: selectedInfraName, argsJSON: infraArgsJSON, expiryAccepted: infraExpiryAccepted, nonAbortableAccepted: infraNonAbortableAccepted) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!orbio.isConnected || isBusy || networkBlocked || (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted))).tip(blockedTip ?? (needsInfraAcks && !(infraExpiryAccepted && infraNonAbortableAccepted) ? "Check both funded-resource acknowledgments above first." : "Run Orbio managed infra operation.")) }
             if let out = orbio.lastInfraOutput { ScrollView { Text(verbatim: out).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 140) }
         }
     }
@@ -339,12 +352,8 @@ struct OrbioReceiptSheet: View {
                     detailRow("Compose pinned", value: receipt.scope.composePinned ? "Yes" : "No")
                     detailRow("Key custody appraised", value: receipt.scope.keyCustodyAppraised ? "Yes" : "No (honest scope)")
                     detailRow("Cost status", value: receipt.costStatus)
-                    if let notice = receipt.chargeNotice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
-                        Text(verbatim: notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                    let honesty = receipt.scope.honestyNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !honesty.isEmpty {
-                        Text(verbatim: honesty).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    ForEach(Array([receipt.chargeNotice, receipt.scope.honestyNote].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.enumerated()), id: \.offset) { _, note in
+                        Text(verbatim: note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
                     Text(allChecks.isEmpty ? "Attestation & receipt checks" : "Attestation & receipt checks (\(allChecks.count.formatted()))")
                         .font(.subheadline.weight(.semibold)).monospacedDigit()
@@ -356,13 +365,11 @@ struct OrbioReceiptSheet: View {
                                 Text(verbatim: "• \(check)").font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                        if allChecks.count > checksLimit {
+                        if allChecks.count > checksLimit || (allChecks.count > 20 && checksLimit > 20) {
                             HStack(spacing: 10) {
-                                PagedListFooter(total: allChecks.count, visible: $checksLimit, step: 50, style: .link)
+                                if allChecks.count > checksLimit { PagedListFooter(total: allChecks.count, visible: $checksLimit, step: 50, style: .link) }
                                 if checksLimit > 20 { Button("Show fewer") { checksLimit = 20 }.buttonStyle(.link).font(.caption) }
                             }
-                        } else if allChecks.count > 20 && checksLimit > 20 {
-                            Button("Show fewer") { checksLimit = 20 }.buttonStyle(.link).font(.caption)
                         }
                     }
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
