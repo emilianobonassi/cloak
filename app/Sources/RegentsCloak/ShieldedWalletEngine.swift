@@ -187,6 +187,42 @@ final class ShieldedWalletEngine {
     func privacyPoolsPhase2Plan(_ req: PrivacyPoolsPhase2PlanRequest) async throws -> PrivacyPoolsPhase2PlanReply {
         try decodeRPC(await request("privacyPoolsPhase2Plan", merging: try req.encodeRPC()), PrivacyPoolsPhase2PlanReply.decodeRPC)
     }
+    func clearSignPreview(_ req: ClearSignPreviewRequest) async throws -> ClearSignPreviewResponse {
+        try decodeRPC(
+            await request("clearSignPreview", merging: try req.encodeRPC()),
+            ClearSignPreviewResponse.decodeRPC
+        )
+    }
+
+    func allowanceScan(_ req: WalletAllowanceScanRequest) async throws -> WalletAllowanceScanResponse {
+        try decodeRPC(
+            await request("allowanceScan", merging: try req.encodeRPC()),
+            WalletAllowanceScanResponse.decodeRPC
+        )
+    }
+
+    func allowanceRevokeBuild(
+        _ req: WalletAllowanceRevokeBuildRequest
+    ) async throws -> WalletAllowanceRevokeBuildResponse {
+        try decodeRPC(
+            await request("allowanceRevokeBuild", merging: try req.encodeRPC()),
+            WalletAllowanceRevokeBuildResponse.decodeRPC
+        )
+    }
+
+    func safeTxPreview(_ req: SafeTxPreviewRequest) async throws -> SafeTxPreviewResponse {
+        try decodeRPC(
+            await request("safeTxPreview", merging: try req.encodeRPC()),
+            SafeTxPreviewResponse.decodeRPC
+        )
+    }
+
+    func hardwareSignTx(_ req: HardwareSignTxRequest) async throws -> HardwareSignTxResponse {
+        try decodeRPC(
+            await request("hardwareSignTx", merging: try req.encodeRPC()),
+            HardwareSignTxResponse.decodeRPC
+        )
+    }
 
     private func request(_ op: String, _ fields: [(key: String, value: Data)] = [], progress: @escaping (Data) throws -> Void = { _ in }) async throws -> Data {
         guard isRunning else { throw stoppedWith }

@@ -399,9 +399,14 @@ final class ShieldedWallet {
         }
     }
 
+    private func runStateless<T>(_ work: (ShieldedWalletEngine) async throws -> T) async throws -> T {
+        let engine = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: false)
+        defer { engine.end() }
+        return try await work(engine)
+    }
+
     func newPhrase() async throws -> String {
-        let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: false); defer { e.end() }
-        return try await e.phrase()
+        try await runStateless { try await $0.phrase() }
     }
     func create(phrase: String) throws {
         var secret = try ShieldedWalletJSON.value(ShieldedWalletSecret.phrase(phrase))
@@ -666,14 +671,62 @@ final class ShieldedWallet {
     func leanPcsStatus() async throws -> LeanPcsStatusResponse { try await engine().leanPcsStatus() }
     func runLeanPcsWhirClaim(numVariables: UInt8 = 15) async throws -> LeanPcsWhirResponse { try await engine().leanPcsProveWhirClaim(numVariables: numVariables) }
     func queryHardwareDevices(accountIndex: UInt32 = 0) async throws -> HardwareDevicesResponse {
-        let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: false); defer { e.end() }
-        return try await e.hardwareDevices(accountIndex: accountIndex)
+        try await runStateless { try await $0.hardwareDevices(accountIndex: accountIndex) }
+    }
+
+    func previewClearSign(_ req: ClearSignPreviewRequest) async throws -> ClearSignPreviewResponse {
+        if req.simulate {
+            guard online else { throw ShieldedWalletProblem.offline }
+            return try await engine().clearSignPreview(req)
+        }
+        return try await runStateless { try await $0.clearSignPreview(req) }
+    }
+
+    func scanAllowances(
+        owner: String? = nil,
+        targets: [WalletAllowanceTargetSpec] = []
+    ) async throws -> WalletAllowanceScanResponse {
+        guard online else { throw ShieldedWalletProblem.offline }
+        let request = WalletAllowanceScanRequest(
+            owner: owner,
+            targets: targets,
+            securityProfile: securityProfile.rawValue
+        )
+        return try await engine().allowanceScan(request)
+    }
+
+    func buildAllowanceRevoke(
+        token: String,
+        spender: String,
+        nonce: UInt64 = 0,
+        simulate: Bool = false
+    ) async throws -> WalletAllowanceRevokeBuildResponse {
+        let req = WalletAllowanceRevokeBuildRequest(
+            chainId: network.chainId,
+            token: token,
+            spender: spender,
+            nonce: nonce,
+            simulate: simulate,
+            securityProfile: securityProfile.rawValue
+        )
+        if simulate {
+            guard online else { throw ShieldedWalletProblem.offline }
+            return try await engine().allowanceRevokeBuild(req)
+        }
+        return try await runStateless { try await $0.allowanceRevokeBuild(req) }
+    }
+
+    func previewSafeTx(_ req: SafeTxPreviewRequest) async throws -> SafeTxPreviewResponse {
+        try await runStateless { try await $0.safeTxPreview(req) }
+    }
+
+    func hardwareSignTx(_ req: HardwareSignTxRequest) async throws -> HardwareSignTxResponse {
+        try await runStateless { try await $0.hardwareSignTx(req) }
     }
 
     func deriveAndSaveHardwareWallet(_ req: HardwareDeriveWalletRequest) async throws {
         let gen = sessionGeneration
-        let e = try await ShieldedWalletEngine.start(network: nil, allowArtifactLoopback: false); defer { e.end() }
-        let d = try await e.hardwareDeriveWallet(req)
+        let d = try await runStateless { try await $0.hardwareDeriveWallet(req) }
         guard sessionGeneration == gen else { throw CancellationError() }
         var secret = try ShieldedWalletJSON.value(ShieldedWalletSecret.phrase(d.phrase)); defer { Places.zeroize(&secret) }
         let meta = HardwareCustodyMetadata(custodyModel: d.custodyModel, vendor: d.vendor, model: d.model, transport: d.transport, firmwareVersion: d.firmwareVersion, appVersion: d.appVersion, accountIndex: d.accountIndex, derivationPath: d.derivationPath, deviceAddress: d.deviceAddress, secureEnclaveWrapped: false)
@@ -691,14 +744,11 @@ final class ShieldedWallet {
         return nil
     }
 
-    func recoveryPhrase() async -> String? {
+    private func readSecretAfterAuth(reason: String, load: () async throws -> String) async -> String? {
         problem = nil
         do {
-            try await authenticateOwner(reason: "show the wallet’s recovery phrase")
-            guard var data = try ShieldedWalletVault.read() else { throw ShieldedWalletProblem.noWallet }
-            defer { Places.zeroize(&data) }
-            guard case .phrase(let phrase) = try JSONDecoder().decode(ShieldedWalletSecret.self, from: data) else { throw ShieldedWalletProblem.noPhrase }
-            return phrase
+            try await authenticateOwner(reason: reason)
+            return try await load()
         } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
             return nil
         } catch {
@@ -707,16 +757,20 @@ final class ShieldedWallet {
         }
     }
 
+    func recoveryPhrase() async -> String? {
+        await readSecretAfterAuth(reason: "show the wallet’s recovery phrase") {
+            guard var data = try ShieldedWalletVault.read() else { throw ShieldedWalletProblem.noWallet }
+            defer { Places.zeroize(&data) }
+            guard case .phrase(let phrase) = try JSONDecoder().decode(ShieldedWalletSecret.self, from: data) else {
+                throw ShieldedWalletProblem.noPhrase
+            }
+            return phrase
+        }
+    }
+
     func exportViewingKey() async -> String? {
-        problem = nil
-        do {
-            try await authenticateOwner(reason: "export your RAILGUN read-only viewing key")
-            return try await engine().exportViewingKey()
-        } catch let p as ShieldedWalletProblem where p.message == ShieldedWalletProblem.authenticationCancelled.message {
-            return nil
-        } catch {
-            show(error, at: .recoveryPhrase)
-            return nil
+        await readSecretAfterAuth(reason: "export your RAILGUN read-only viewing key") {
+            try await engine().exportViewingKey()
         }
     }
 

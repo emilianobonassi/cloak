@@ -52,7 +52,7 @@ struct WalletView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum ActiveSheet: String, Identifiable {
-        case crossRailBridge, terms, recovery
+        case crossRailBridge, terms, recovery, allowances
         var id: Self { self }
     }
 
@@ -108,6 +108,8 @@ struct WalletView: View {
                 WalletTermsGateView(settings: settings, readOnly: true) { activeSheet = nil }.frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
             case .recovery:
                 WalletRecoverySheet(wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode)
+            case .allowances:
+                WalletAllowanceView(wallet: .shared)
             }
         }
         .dismissOnSheetRequest()
@@ -247,6 +249,8 @@ struct WalletView: View {
         }
         let backupBtn = Button { activeSheet = .recovery } label: { Label("Encrypted Backup…", systemImage: "lock.shield") }
             .controlSize(.small).fixedSize().tip("Back up or restore your wallet keys with a password.")
+        let allowBtn = Button { activeSheet = .allowances } label: { Label("Allowances…", systemImage: "hand.raised.shield") }
+            .controlSize(.small).fixedSize().tip("Inspect and revoke active ERC-20 token approvals with Clear-Signing.")
         let termsBtn = Button("Terms & Privacy") { activeSheet = .terms }.buttonStyle(.link).font(.callout).fixedSize()
         let primaryActions = HStack(spacing: 10) {
             if canRefresh {
@@ -257,12 +261,29 @@ struct WalletView: View {
             Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).fixedSize()
         }
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) { statusView.fixedSize(horizontal: true, vertical: false); Spacer(minLength: 8); backupBtn; termsBtn; primaryActions }
-            VStack(alignment: .leading, spacing: 8) {
-                TMFlowLayout(spacing: 10) { statusView; backupBtn; termsBtn }
-                HStack(spacing: 10) { Spacer(minLength: 0); primaryActions }
+            HStack(spacing: 10) {
+                statusView.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                allowBtn
+                backupBtn
+                termsBtn
+                primaryActions
             }
-        }.padding(.horizontal, 20).padding(.vertical, 16)
+            VStack(alignment: .leading, spacing: 8) {
+                TMFlowLayout(spacing: 10) {
+                    statusView
+                    allowBtn
+                    backupBtn
+                    termsBtn
+                }
+                HStack(spacing: 10) {
+                    Spacer(minLength: 0)
+                    primaryActions
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
     }
 
     private func refreshActiveTab(running: Bool, tokenReady: Bool, ensureLoaded: Bool) async {

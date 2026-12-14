@@ -5,6 +5,7 @@ import Security
 public enum ShieldedHardwareDisclosure {
     public static let custodyModel = "hardware_derived_software"
     public static let summary = "Hardware-derived software custody: your Ledger or Trezor signs a one-time USB message to deterministically derive your RAILGUN 0zk wallet. Derived 0zk spending keys are stored encrypted on this device; this is NOT on-device 0zk signing. Physical USB signing has not yet been independently verified on real hardware."
+    public static let txSigningNotice = "On-device USB HID transaction (Ledger 0x04 / Trezor 452) and EIP-712 (Ledger 0x0C / Trezor 464) framing is bound to Cloak Clear-Signing review hashes and verified with mock USB HID unit tests. Physical USB Ledger and Trezor transaction signing has NOT yet been independently verified on real hardware devices."
     public static let detailedNotice = "Because RAILGUN Groth16 zero-knowledge proofs cannot yet execute inside Ledger or Trezor secure elements, Cloak uses your USB hardware wallet to sign a one-time domain-separated message and deterministically derive your 0zk keys. Your hardware wallet's root seed phrase never leaves the device, but derived 0zk spending happens in software on this Mac (protected at rest by Secure Enclave / Touch ID Keychain wrapping). Note: physical USB signing flows have not yet been verified on real Ledger/Trezor hardware."
     public static func challengeMessage(accountIndex: UInt32) -> String { "Cloak Shielded Wallet Key Derivation v1\nAccount: \(accountIndex)\nChain: RAILGUN 0zk\nOnly sign this message in Cloak to derive your shielded wallet viewing and spending keys." }
     public static func derivationPath(accountIndex: UInt32) -> String { "m/44'/60'/0'/0/\(accountIndex)" }
@@ -140,15 +141,65 @@ public enum LedgerHIDFramer {
         return out
     }
 
-    public static func signPersonalMessageAPDUs(accountIndex: UInt32, message: String) -> [Data] {
-        let msg = Data(message.utf8); var payload = encodeEthBip32Path(accountIndex: accountIndex), lenBE = UInt32(msg.count).bigEndian
-        withUnsafeBytes(of: &lenBE) { payload.append(contentsOf: $0) }; payload.append(msg)
-        var apdus: [Data] = [], offset = 0, idx = 0
+    private static func chunkAPDUs(ins: UInt8, payload: Data) -> [Data] {
+        var apdus: [Data] = []
+        var offset = 0
+        var idx = 0
         while offset < payload.count {
-            let end = min(offset + 255, payload.count), chunk = payload[offset..<end]
-            apdus.append(Data([0xE0, 0x08, idx == 0 ? 0x00 : 0x80, 0x00, UInt8(chunk.count)]) + chunk); offset = end; idx += 1
+            let end = min(offset + 255, payload.count)
+            let chunk = payload[offset..<end]
+            let p1: UInt8 = idx == 0 ? 0x00 : 0x80
+            apdus.append(Data([0xE0, ins, p1, 0x00, UInt8(chunk.count)]) + chunk)
+            offset = end
+            idx += 1
         }
         return apdus
+    }
+
+    public static func signPersonalMessageAPDUs(accountIndex: UInt32, message: String) -> [Data] {
+        let msg = Data(message.utf8)
+        var payload = encodeEthBip32Path(accountIndex: accountIndex)
+        var lenBE = UInt32(msg.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { payload.append(contentsOf: $0) }
+        payload.append(msg)
+        return chunkAPDUs(ins: 0x08, payload: payload)
+    }
+
+    public static func signTransactionAPDUs(accountIndex: UInt32, unsignedEip1559: Data) -> [Data]? {
+        guard unsignedEip1559.first == 0x02 else {
+            return nil
+        }
+        let payload = encodeEthBip32Path(accountIndex: accountIndex) + unsignedEip1559
+        return chunkAPDUs(ins: 0x04, payload: payload)
+    }
+
+    public static func signEIP712APDU(
+        accountIndex: UInt32,
+        domainHash: Data,
+        messageHash: Data
+    ) -> Data? {
+        guard domainHash.count == 32, messageHash.count == 32 else {
+            return nil
+        }
+        let payload = encodeEthBip32Path(accountIndex: accountIndex) + domainHash + messageHash
+        return chunkAPDUs(ins: 0x0C, payload: payload).first
+    }
+
+    public static func parseSignatureResponse(_ response: Data) -> Data? {
+        guard response.count == 67, response[65] == 0x90, response[66] == 0x00 else {
+            return nil
+        }
+        let rs = response[1..<65]
+        let hasNonZeroR = rs.prefix(32).contains(where: { $0 != 0 })
+        let hasNonZeroS = rs.suffix(32).contains(where: { $0 != 0 })
+        guard hasNonZeroR, hasNonZeroS else {
+            return nil
+        }
+        let v = response[0] < 27 ? response[0] &+ 27 : response[0]
+        guard v == 27 || v == 28 else {
+            return nil
+        }
+        return Data(rs) + Data([v])
     }
 
     public static func frameHIDPackets(apdu: Data) -> [Data] {
@@ -179,6 +230,9 @@ public enum LedgerHIDFramer {
 
 public enum TrezorWireFramer {
     public static let packetSize = 64
+    public static let msgEthereumSignTx: UInt16 = 58
+    public static let msgEthereumSignTxEIP1559: UInt16 = 452
+    public static let msgEthereumSignTypedHash: UInt16 = 464
     public static func frameWireMessage(messageType: UInt16, payload: Data) -> [Data] {
         var wire = Data([0x23, 0x23]), tBE = messageType.bigEndian, lBE = UInt32(payload.count).bigEndian
         withUnsafeBytes(of: &tBE) { wire.append(contentsOf: $0) }; withUnsafeBytes(of: &lBE) { wire.append(contentsOf: $0) }; wire.append(payload)

@@ -526,11 +526,15 @@ private struct TorPosturePill: View {
 private struct WalletForm: View {
     private enum ActiveSheet: Identifiable {
         case action(id: UUID = UUID(), kind: ShieldedWalletAction.Kind, tokenSymbol: String?, amount: String?)
-        case nodes, audit, ephemeralVaults, terms, recoveryPhrase(String), viewingKey(String)
+        case nodes, audit, allowances, ephemeralVaults, terms, recoveryPhrase(String), viewingKey(String)
         var id: String {
             switch self {
             case .action(let id, _, _, _): "action-\(id.uuidString)"
-            case .nodes: "nodes"; case .audit: "audit"; case .ephemeralVaults: "ephemeralVaults"; case .terms: "terms"
+            case .nodes: "nodes"
+            case .audit: "audit"
+            case .allowances: "allowances"
+            case .ephemeralVaults: "ephemeralVaults"
+            case .terms: "terms"
             case .recoveryPhrase: "recoveryPhrase"
             case .viewingKey: "viewingKey"
             }
@@ -612,6 +616,7 @@ private struct WalletForm: View {
             case .action(_, let kind, let tokenSymbol, let amount): ShieldedWalletActionSheet(wallet: wallet, opened: opened, kind: kind, initialTokenSymbol: tokenSymbol, initialAmount: amount)
             case .nodes: PrivacyNodesSheet(wallet: wallet)
             case .audit: ShieldedPrivacyAuditSheet(wallet: wallet)
+            case .allowances: WalletAllowanceView(wallet: wallet)
             case .terms:
                 ShieldedAnonFundsTermsGateView(readOnly: true, acceptedAt: termsAcceptedAt, onClose: { activeSheet = nil })
                     .frame(minWidth: 320, idealWidth: 600, minHeight: 360, idealHeight: 520)
@@ -638,7 +643,14 @@ private struct WalletForm: View {
         Form {
             ShieldedNetworkSection(wallet: wallet)
             Section {
-                ShieldedVaultHeroCard(wallet: wallet, opened: opened, onAction: { activeSheet = .action(kind: $0, tokenSymbol: nil, amount: nil) }, onOpenPrivacyPools: { selectedTab = .privacyPools }, onVerifyPrivacy: { activeSheet = .audit })
+                ShieldedVaultHeroCard(
+                    wallet: wallet,
+                    opened: opened,
+                    onAction: { activeSheet = .action(kind: $0, tokenSymbol: nil, amount: nil) },
+                    onOpenPrivacyPools: { selectedTab = .privacyPools },
+                    onVerifyPrivacy: { activeSheet = .audit },
+                    onOpenAllowances: { activeSheet = .allowances }
+                )
                 SyncRow(wallet: wallet); ProblemText(wallet: wallet, place: .sync)
                 if wallet.network == .testChain, opened.canSend {
                     HStack { Button("Test funds") { wallet.addTestFunds() }.disabled(!wallet.online); if wallet.faucets > 0 { ProgressView().controlSize(.small) } }
@@ -954,7 +966,12 @@ private struct PrivateRow: View {
     }
 }
 private struct ShieldedVaultHeroCard: View {
-    let wallet: ShieldedWallet; let opened: ShieldedWalletOpened; let onAction: (ShieldedWalletAction.Kind) -> Void; let onOpenPrivacyPools: () -> Void; let onVerifyPrivacy: () -> Void
+    let wallet: ShieldedWallet
+    let opened: ShieldedWalletOpened
+    let onAction: (ShieldedWalletAction.Kind) -> Void
+    let onOpenPrivacyPools: () -> Void
+    let onVerifyPrivacy: () -> Void
+    let onOpenAllowances: () -> Void
     var body: some View {
         let artifactReady = (wallet.artifactStatus ?? opened.artifacts).ready
         let hasSpendable = wallet.snapshot?.privateTokens.contains(where: { !$0.available.isZero }) ?? false
@@ -965,7 +982,16 @@ private struct ShieldedVaultHeroCard: View {
                     if !opened.canSend { ShieldedWalletPill(words: "View only", color: .gray) }
                 }
             } trailing: {
-                Button("Privacy Audit…", action: onVerifyPrivacy).controlSize(.small).buttonStyle(.cloakPush).fixedSize()
+                HStack(spacing: 6) {
+                    Button("Allowances…", action: onOpenAllowances)
+                        .controlSize(.small)
+                        .buttonStyle(.cloakPush)
+                        .fixedSize()
+                    Button("Privacy Audit…", action: onVerifyPrivacy)
+                        .controlSize(.small)
+                        .buttonStyle(.cloakPush)
+                        .fixedSize()
+                }
             }
             if !wallet.network.hasRailgunPool {
                 Text("RAILGUN has no native pool on Base. Use Privacy Pools v2 for shielded Base ETH and USDC (ppUSDC) over per-tx Tor circuits.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
