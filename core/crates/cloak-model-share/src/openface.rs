@@ -387,9 +387,9 @@ fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || o[0] >= 240
 }
 
-/// Returns true when an IPv6 address is non-public (loopback, unspecified, multicast, ULA `fc00::/7`,
-/// link-local `fe80::/10`, site-local `fec0::/10`, documentation `2001:db8::/32`, IPv4-mapped/compatible,
-/// or NAT64 well-known prefix).
+/// Returns true when an IPv6 address is non-public (anything outside Global Unicast `2000::/3`,
+/// plus 6to4 `2002::/16`, Teredo `2001::/32`, documentation `2001:db8::/32`, and IPv4-mapped
+/// non-public addresses; closes `GHSA-cwwp-h393-7c44` fail-closed).
 fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
     let segs = ip.segments();
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
@@ -398,15 +398,9 @@ fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_non_public_ipv4(v4);
     }
-    // Reject deprecated IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, discard `100::/64`,
-    // ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, and docs `2001:db8::/32`.
-    segs[0..6] == [0; 6]
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b)
-        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
-        || (segs[0] & 0xfe00) == 0xfc00
-        || (segs[0] & 0xffc0) == 0xfe80
-        || (segs[0] & 0xffc0) == 0xfec0
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+    (segs[0] & 0xe000) != 0x2000
+        || segs[0] == 0x2002
+        || (segs[0] == 0x2001 && (segs[1] == 0 || segs[1] == 0x0db8))
 }
 
 /// Shared SSRF-hardened validator for control-plane mirror / API base URLs.
@@ -2043,8 +2037,24 @@ fn should_exclude_from_pack(norm_path: &str) -> bool {
         || SUFFIXES.iter().any(|suffix| base.ends_with(suffix))
 }
 
+/// Fail-closed check for credential/private-key files that must never be packed into a public torrent
+/// (`pirateface_cli v0.3.1` #413 secret safety guard).
+fn is_sensitive_secret_file(norm_path: &str) -> bool {
+    const SECRET_NAMES: [&str; 6] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".env", "credentials.enc"];
+    const SECRET_SUFFIXES: [&str; 4] = [".pem", ".key", ".p12", ".pfx"];
+    let base = norm_path.rsplit_once('/').map_or(norm_path, |(_, name)| name).to_ascii_lowercase();
+    SECRET_NAMES.contains(&base.as_str())
+        || base.starts_with(".env.")
+        || SECRET_SUFFIXES.iter().any(|suffix| base.ends_with(suffix))
+}
+
+fn is_python_cache_path(norm_path: &str) -> bool {
+    norm_path.split('/').any(|seg| seg == "__pycache__")
+}
+
 /// Collects regular file paths and sizes from a local model directory safely (zero bulk RAM reads, `SM-10`),
-/// skipping exactly what upstream excludes (`should_exclude_from_pack`).
+/// skipping upstream pack exclusions (`should_exclude_from_pack`) and `__pycache__/`, and refusing
+/// symlinks or private-key/secret files fail-closed.
 pub fn collect_local_dir_for_packing(dir: &Path) -> Result<Vec<(String, PathBuf, u64)>, OpenFaceError> {
     let mut out = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
@@ -2058,7 +2068,7 @@ pub fn collect_local_dir_for_packing(dir: &Path) -> Result<Vec<(String, PathBuf,
             let path = ent.path();
             let rel = path.strip_prefix(root).map_err(|e| OpenFaceError::Io(e.to_string()))?
                 .to_string_lossy().replace('\\', "/");
-            if should_exclude_from_pack(&rel) { continue; }
+            if should_exclude_from_pack(&rel) || is_python_cache_path(&rel) { continue; }
             let meta = fs::symlink_metadata(&path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
             if meta.file_type().is_symlink() {
                 return Err(OpenFaceError::InvalidPayload(format!("symlinks are not allowed when packing '{rel}'")));
@@ -2066,6 +2076,11 @@ pub fn collect_local_dir_for_packing(dir: &Path) -> Result<Vec<(String, PathBuf,
             if meta.is_dir() {
                 walk(root, &path, visited, out)?;
             } else if meta.is_file() {
+                if is_sensitive_secret_file(&rel) {
+                    return Err(OpenFaceError::InvalidPayload(format!(
+                        "refusing to pack sensitive key or secret file '{rel}' into a public torrent"
+                    )));
+                }
                 validate_safe_relative_path(&rel).map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
                 out.push((rel, path, meta.len()));
             }

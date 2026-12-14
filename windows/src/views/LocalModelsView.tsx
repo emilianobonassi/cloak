@@ -8,7 +8,7 @@ import { cloakIpc, isTauriRuntime, pickFolderDialog, pickLocalFile, plural } fro
 import { isFeatured32GbModel, isGgufRunnable, startManagedLlamaChecked, useModelDownloads } from "../lib/localModels";
 import { fileManagerLabel } from "../lib/platform";
 import { MODEL_CANDIDATES, candidateResources } from "../lib/modelCandidates";
-import { endangeredRescueHint, evaluateSwarmPosture, friendlySwarmError, groupGgufQuantOptions, seederClarityLabel, selectedDownloadBytes, type SwarmQuantOption } from "../lib/swarmClient";
+import { checkDownloadDiskSpace, checkSimpleModelDiskSpace, endangeredRescueHint, evaluateSwarmPosture, formatSmokeRunSummary, friendlySwarmError, groupGgufQuantOptions, seederClarityLabel, selectedDownloadBytes, type SwarmQuantOption } from "../lib/swarmClient";
 import { ConfirmModal, Disclosure, Modal, SegmentedControl, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
 import { AlertBanner, CollapsiblePills, ConfirmActionBar, CopyablePathRow, FormRow, ItemRow, ModelProgressStrip, PaginatedList, ProgressBar, RefreshButton, SectionCard, SettingRow, StatusNote, SubtlePanel, ToggleRow } from "../components/primitives";
@@ -16,7 +16,7 @@ import { AlertBanner, CollapsiblePills, ConfirmActionBar, CopyablePathRow, FormR
 const STANDARD_SERVERS = ["Ollama", "LM Studio", "llama-server", "Splash", "Jan"];
 const ROLE_LABELS: Record<string, string> = { everyday: "Everyday", fastSmall: "Fast & small", codingTools: "Coding & tools", specialist: "Specialist" };
 const GGUF_BADGE: Record<string, string> = { vision: "Vision", audio: "Audio", embeddings: "Embeddings", decision: "Decision", speculative: "Speculative", moe: "MoE" };
-const CHECK_OUTCOME: Record<string, string> = { passed: "Passed", failed: "Failed", skipped: "Skipped" };
+const CHECK_OUTCOME: Record<string, string> = { passed: "Passed", failed: "Failed", skipped: "Skipped", inconclusive: "Inconclusive" };
 const TRANSFER_PHASE: Record<string, string> = { checking: "Checking…", starting: "Starting…", downloading: "Downloading", verifying: "Verifying…", stopping: "Stopping…", seeding: "Sharing", completed: "Completed", failed: "Failed", cancelled: "Cancelled", stopped: "Stopped" };
 const TRANSFER_KIND: Record<string, string> = { "download-https": "HTTPS", "download-p2p": "P2P · No upload", seed: "Upload" };
 const HEALTH_LABEL: Record<string, string> = { endangered: "Low availability", vulnerable: "Limited peers", healthy: "Available" };
@@ -147,6 +147,8 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
     const deleteModel = () => void catOp.run(`del:${model.id}`, async () => { await cloakIpc.deleteGgufModel(model.id); await refreshCatalog(); onAnnounce(`Deleted ${model.name} from this PC`); });
     const chatWithModel = () => void catOp.run(`chat:${model.id}`, async () => { onStateUpdated(await cloakIpc.setLocalServer(null, model.name)); onAnnounce(`Using built-in model ${model.name}`); onOpenLocalChat(); });
     const runnable = Boolean(catalog?.llamaServerAvailable) && isGgufRunnable(model);
+    const diskCheck = !model.installed ? checkSimpleModelDiskSpace(model.totalBytes, model.downloadedBytes, catalog?.freeDiskBytes ?? null) : null;
+    const diskBlocked = diskCheck?.status === "insufficient";
     return (
       <div key={model.id} className={`rounded-[8px] p-3.5 space-y-2.5 border ${running || selected ? "bg-subtle border-strong" : "bg-card border-hairline"}`}>
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -165,11 +167,14 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
               {running ? <button type="button" disabled={llamaBusy} onClick={stopLlama} className="cloak-btn-secondary inline-flex items-center gap-1"><Square aria-hidden="true" className="h-3 w-3" />Stop</button> : <button type="button" aria-label={`Start ${model.name}`} disabled={llamaBusy || !runnable} title={catalog?.llamaServerAvailable ? "Start this model in the background" : "Engine unavailable"} onClick={() => startLlama(model)} className="cloak-btn-secondary inline-flex items-center gap-1"><Play aria-hidden="true" className="h-3 w-3" />Start</button>}
               <button type="button" disabled={deleting || running} aria-label={`Delete ${model.name}`} title={running ? "Stop the model before deleting it" : "Delete from this PC"} onClick={deleteModel} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{deleting ? "Deleting…" : "Delete"}</button>
             </> : downloading ? <PauseCancel name={model.name} onPause={() => pauseById(model.id, model.name, catOp.setError)} onCancel={() => setCancelling(model)} /> : <>
-              <DownloadBtn label={paused || model.downloadedBytes > 0 ? "Continue" : "Download"} name={model.name} disabled={anyDownloading} onClick={() => downloadModel(model)} />
+              <DownloadBtn label={paused || model.downloadedBytes > 0 ? "Continue" : "Download"} name={model.name} disabled={anyDownloading || diskBlocked} onClick={() => downloadModel(model)} />
               {paused && <button type="button" disabled={deleting} aria-label={`Cancel ${model.name}`} onClick={deleteModel} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{deleting ? "Cancelling…" : "Cancel"}</button>}
             </>}
           </div>
         </div>
+        {diskCheck?.status === "insufficient" && !downloading && (
+          <p className="text-[11.5px] tabular-nums text-warn">Not enough free disk space: needs {formatBytes(diskCheck.requiredBytes)} (including verification headroom), only {formatBytes(diskCheck.availableBytes)} free.</p>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11.5px]">
           {!model.installed && (downloading || paused) ? <div className="min-w-0 w-full sm:min-w-[200px] flex-1"><ModelProgressStrip phase={phase} downloadedBytes={bytes} totalBytes={model.totalBytes} label={`${word} ${model.name}`} /></div> : <div className="flex flex-wrap items-center gap-4 tabular-nums text-sec"><span className="inline-flex items-center gap-1"><HardDrive aria-hidden="true" className="h-3.5 w-3.5" />Download: <strong>{formatGbValue(model.downloadGb)}</strong></span><span>Memory: <strong>{formatGbValue(model.workingMemoryGb)}</strong></span><span>Tested context: <strong>{model.testedContext}</strong></span></div>}
           <div className="flex flex-wrap items-center gap-1.5">
@@ -275,7 +280,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
         {catalog?.modelsDir && <CopyablePathRow label="Models folder" path={catalog.modelsDir} onAnnounce={onAnnounce} />}
       </SectionCard>
 
-      <ModelStudioSection state={state} localServers={localServers} onStateUpdated={onStateUpdated} onAnnounce={onAnnounce} />
+      <ModelStudioSection state={state} localServers={localServers} freeDiskBytes={catalog?.freeDiskBytes ?? null} onStateUpdated={onStateUpdated} onAnnounce={onAnnounce} />
 
       <SectionCard headingId="rewriter-heading" title="Prompt Rewriter" className="p-5 space-y-4">
         {rewording && (
@@ -335,8 +340,8 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
   );
 }
 
-function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }: {
-  state: AppStateSnapshot; localServers: DiscoveredLocalServerDto[];
+function ModelStudioSection({ state, localServers, freeDiskBytes, onStateUpdated, onAnnounce }: {
+  state: AppStateSnapshot; localServers: DiscoveredLocalServerDto[]; freeDiskBytes: number | null;
   onStateUpdated: (next: AppStateSnapshot) => void; onAnnounce: (msg: string) => void;
 }) {
   const [hf, setHf] = useState({ repo: "", query: "", inspection: null as HfRepoInspectionDto | null, cand: "", searchRes: null as HfSearchResponseDto | null });
@@ -439,9 +444,10 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
               {inspArt.resourceEstimate.downloadBytesKnown != null && <p className="text-sec tabular-nums">Download size: <strong>{formatBytes(inspArt.resourceEstimate.downloadBytesKnown)}</strong>{inspArt.resourceEstimate.hasMissingFileSizes ? " (partial sizes)" : ""}{inspArt.splitShardCount > 1 ? ` · ${inspArt.splitShardCount} parts` : ""}{inspArt.hasMmprojSibling ? " + vision support" : ""}</p>}
               <p className="text-sec tabular-nums">{inspArt.resourceEstimate.fitSummary}</p>
               <p className="text-[11px] text-muted" title={inspection.inspectStats ? `Checked via ${inspection.inspectStats.requestsUsed} bounded requests (${formatBytes(inspection.inspectStats.bytesFetched)})` : undefined}>Performance: {inspArt.resourceEstimate.performanceStatus}</p>
+              {inspArt.resourceEstimate.fitsDisk === false && <p className="text-[11.5px] text-warn">Not enough free disk space for this model and verification headroom.</p>}
               <div className="flex flex-wrap gap-2 pt-1">
                 {inspCand && inspCand.downloadSpecs.length > 0 && inspection.compatibility.status !== "unsupported" && !inspection.gated ? (
-                  <button type="button" disabled={op.busy || !onlineAllowed} onClick={() => runPinOp("install", async () => ({ pins: await cloakIpc.installHfModelArtifact(inspArt, inspCand.downloadSpecs), msg: `Installed & verified ${inspArt.displayName} side-by-side.`, announce: `Installed ${inspArt.displayName}` }))} className="cloak-btn-primary inline-flex items-center gap-1.5"><Download aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("install") ? "Installing…" : "Install & Pin"}</button>
+                  <button type="button" disabled={op.busy || !onlineAllowed || inspArt.resourceEstimate.fitsDisk === false} onClick={() => runPinOp("install", async () => ({ pins: await cloakIpc.installHfModelArtifact(inspArt, inspCand.downloadSpecs), msg: `Installed & verified ${inspArt.displayName} side-by-side.`, announce: `Installed ${inspArt.displayName}` }))} className="cloak-btn-primary inline-flex items-center gap-1.5"><Download aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("install") ? "Installing…" : "Install & Pin"}</button>
                 ) : inspection.compatibility.status !== "unsupported" && (
                   <button type="button" disabled={op.busy} onClick={() => runPinOp("pin", async () => ({ pins: await cloakIpc.pinModelArtifact(inspArt), msg: `Pinned ${inspArt.displayName} side-by-side.` }))} className="cloak-btn-secondary">Pin Metadata</button>
                 )}
@@ -458,24 +464,29 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
             const active = pins.activeArtifactId === art.artifactId, v = verdict(art.compatibility.status);
             const prof = pins.profiles.find((p) => p.artifactId === art.artifactId);
             const run = [...pins.evaluations].reverse().find((e) => e.artifactId === art.artifactId && (!prof || e.profileFingerprint === prof.fingerprint));
-            const passedCount = run ? run.checks.filter((c) => c.outcome === "passed").length : 0, failedCount = run ? run.checks.filter((c) => c.outcome === "failed").length : 0;
+            const smoke = run ? formatSmokeRunSummary(run) : null;
             return (
               <div key={art.artifactId} className={`rounded-[8px] border p-3 space-y-1.5 text-[12px] ${active ? "bg-subtle border-strong" : "bg-card border-hairline"}`}>
                 <ItemRow className="" primary={<span className="font-semibold">{art.displayName}</span>}
                   badge={<><span className={`text-[11.5px] font-medium ${v.cls}`}>{v.label}</span>{active && <StatusPill tone="green">Active</StatusPill>}</>}
                   actions={<>
                     {!active && <button type="button" onClick={() => runPinOp(`act:${art.artifactId}`, async () => ({ pins: await cloakIpc.setActivePinnedModelArtifact(art.artifactId), announce: `Active Connected Apps model set to ${art.displayName}` }))} className="cloak-btn-secondary">Set Active</button>}
-                    <button type="button" disabled={!activeSmokeServer || op.busy} title={activeSmokeServer ? `Run Quick Health Check on ${activeSmokeServer.baseUrl}` : "Start a local server first"} onClick={() => activeSmokeServer && runPinOp(`smoke:${art.artifactId}`, async () => { await cloakIpc.runLocalModelSmokeCheck(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId, true); await refreshPins(); return { announce: `Health check recorded for ${art.displayName}` }; })} className="cloak-btn-secondary">{op.isBusy(`smoke:${art.artifactId}`) ? "Checking…" : "Quick Health Check"}</button>
+                    <button type="button" disabled={!activeSmokeServer || op.busy} title={activeSmokeServer ? `Run Quick Health Check (streaming smoke-v2) on ${activeSmokeServer.baseUrl}` : "Start a local server first"} onClick={() => activeSmokeServer && runPinOp(`smoke:${art.artifactId}`, async () => { await cloakIpc.runLocalModelSmokeCheck(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId, true); await refreshPins(); return { announce: `Streaming smoke-v2 check recorded for ${art.displayName}` }; })} className="cloak-btn-secondary">{op.isBusy(`smoke:${art.artifactId}`) ? "Checking…" : "Quick Health Check"}</button>
                     <button type="button" disabled={!activeSmokeServer || op.busy} title="Runs warmup, 3 timed samples, and structured output checks" onClick={() => activeSmokeServer && runPinOp(`ext:${art.artifactId}`, async () => { const s = await cloakIpc.runLocalModelExtendedEval(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId); setExtSummary((p) => ({ ...p, [art.artifactId]: s })); await refreshPins(); return { msg: `Speed test complete for ${art.displayName} (${s.samplesCollected} samples, p50 ${s.p50Ms ?? "—"} ms).`, announce: `Speed test recorded for ${art.displayName}` }; })} className="cloak-btn-secondary inline-flex items-center gap-1"><Gauge aria-hidden="true" className="h-3 w-3" />{op.isBusy(`ext:${art.artifactId}`) ? "Testing…" : "Speed Test"}</button>
                     <button type="button" disabled={op.busy} title="Copy shareable setup for another Cloak machine (no weights, prompts, or secrets)" onClick={() => runPinOp(`exp:${art.artifactId}`, async () => { const json = await cloakIpc.exportModelRecipeBundle(art.artifactId); await navigator.clipboard.writeText(json).catch(() => undefined); return { msg: `Copied model setup for ${art.displayName} (no weights, prompts, or secrets).`, announce: `Copied setup for ${art.displayName}` }; })} className="cloak-btn-secondary inline-flex items-center gap-1"><Copy aria-hidden="true" className="h-3 w-3" />Copy Setup</button>
                     <button type="button" aria-label={`Remove pin ${art.displayName}`} onClick={() => runPinOp(`rm:${art.artifactId}`, async () => ({ pins: await cloakIpc.removePinnedModelArtifact(art.artifactId) }))} className="cloak-btn-secondary"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" /></button>
                   </>} />
                 <p className={`text-[11.5px] ${art.filesVerified ? "text-ok" : "text-sec"}`}>{art.badgeText}</p>
                 <p className="text-[11.5px] text-sec tabular-nums">{art.resourceEstimate.fitSummary}</p>
-                {run ? (
+                {run && smoke ? (
                   <div className="space-y-1 pt-0.5 text-[11.5px] tabular-nums">
-                    <p className={failedCount > 0 ? "text-warn font-medium" : "text-ok font-medium"}>Health check: {passedCount}/{run.checks.length} passed{run.tokPerSec != null ? <span className="font-normal text-sec"> · {run.tokPerSec.toFixed(1)} tok/s</span> : ""}{extSummary[art.artifactId]?.p50Ms != null ? <span className="font-normal text-muted"> · median {extSummary[art.artifactId].p50Ms} ms</span> : ""}</p>
-                    {run.checks.length > 0 && <details className="text-[11px] text-sec"><summary className="block w-full cursor-pointer font-medium text-sec hover:text-ink">Check details ({run.checks.length})</summary><ul className="mt-1 space-y-0.5 pl-3">{run.checks.map((c) => <li key={c.id}><span className="font-medium text-ink">{c.title}:</span> {CHECK_OUTCOME[c.outcome] ?? c.outcome}</li>)}</ul></details>}
+                    <p className={smoke.tone === "warn" ? "text-warn font-medium" : "text-ok font-medium"}>
+                      Health check ({smoke.suiteLabel}): {smoke.passedCount}/{run.checks.length} passed
+                      {smoke.inconclusiveCount > 0 && <span className="font-normal"> · {smoke.inconclusiveCount} inconclusive</span>}
+                      {extSummary[art.artifactId]?.p50Ms != null ? <span className="font-normal text-muted"> · median {extSummary[art.artifactId].p50Ms} ms</span> : ""}
+                    </p>
+                    {smoke.metricsLine && <p className="text-[11px] text-sec">{smoke.metricsLine}</p>}
+                    {run.checks.length > 0 && <details className="text-[11px] text-sec"><summary className="block w-full cursor-pointer font-medium text-sec hover:text-ink">Check details ({run.checks.length})</summary><ul className="mt-1 space-y-0.5 pl-3">{run.checks.map((c) => <li key={c.id}><span className="font-medium text-ink">{c.title}:</span> {CHECK_OUTCOME[c.outcome] ?? c.outcome}{c.outcome === "passed" && c.durationMs > 0 ? ` · ${c.durationMs} ms` : ""}{c.outcome !== "passed" && c.detail ? ` — ${c.detail}` : ""}</li>)}</ul></details>}
                   </div>
                 ) : <p className="text-[11px] text-muted">Health check not run yet on this PC.</p>}
               </div>
@@ -516,7 +527,7 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
         <p>Verified pinned models sync automatically to Connected Apps, paired Regents Mobile App (E2EE LAN/Tailscale), and Taskmarket recommendations.</p>
         {posture && <p><strong>Workspace isolation ({posture.platform}):</strong> {posture.mechanism} — {posture.note}</p>}
       </div>
-      <ModelSharingPanel platform={state.platform} securityProfile={state.securityProfile} offlineSessionEnforced={Boolean(state.offlineSessionEnforced)} />
+      <ModelSharingPanel platform={state.platform} securityProfile={state.securityProfile} offlineSessionEnforced={Boolean(state.offlineSessionEnforced)} freeDiskBytes={freeDiskBytes} />
     </SectionCard>
   );
 }
@@ -558,7 +569,7 @@ const QuantSelect = ({ label, value, allLabel, options, showBytes = false, onCha
 interface PendingPirateFaceP2p { repoId: string; expectedRevision: string; expectedInfohash: string; expectedManifestFingerprint: string | null; quant: string | null; includePatterns: string[]; licenseHint: string | null; }
 type PendingP2pConfirm = { kind: "openface"; selection: OpenFaceSelectionDto; includePatterns: string[] } | { kind: "pirateface"; pin: PendingPirateFaceP2p };
 
-function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }: { platform: AppStateSnapshot["platform"]; securityProfile: AppStateSnapshot["securityProfile"]; offlineSessionEnforced: boolean }) {
+function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced, freeDiskBytes }: { platform: AppStateSnapshot["platform"]; securityProfile: AppStateSnapshot["securityProfile"]; offlineSessionEnforced: boolean; freeDiskBytes: number | null }) {
   const [open, setOpen] = useState(false), [status, setStatus] = useState<ModelShareStatusDto | null>(null);
   const [flt, setFlt] = useState({ mirrorUrl: "https://openface.co", query: "", health: "all", safeOnly: true, officialOnly: false, useTor: false, offlineOnly: false });
   const [snapshotInfo, setSnapshotInfo] = useState<OpenFaceSnapshotSyncDto | null>(null);
@@ -569,7 +580,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
   const [insp, setInsp] = useState({ input: "", result: null as LocalTorrentInspectDto | null, shaFind: null as Sha256ProvenanceResponseDto | null, lastSha: "" });
   const [pendingP2p, setPendingP2p] = useState<PendingP2pConfirm | null>(null), [pendingSeedId, setPendingSeedId] = useState<string | null>(null);
   const [checking, setChecking] = useState<OpenFaceSelectionDto[]>([]), [dismissed, setDismissed] = useState<string[]>([]);
-  const [pf, setPf] = useState({ home: null as PirateFaceHomeDto | null, lookup: null as PirateFaceLookupDto | null, licenseHint: null as string | null, quant: "", option: "" });
+  const [pf, setPf] = useState({ home: null as PirateFaceHomeDto | null, lookup: null as PirateFaceLookupDto | null, licenseHint: null as string | null, sizeHint: 0, quant: "", option: "" });
   const [cs, setCs] = useState({ open: false, roots: [] as DiscoveredModelRootDto[], selected: [] as string[], customDir: "", scan: null as CrossSeedScanResultDto | null });
   const browseSeq = useSeqGuard(), inspectSeq = useSeqGuard(), pfLookupSeq = useSeqGuard(), statusSeq = useSeqGuard();
   const browseTokenRef = useRef(0), browseRef = useRef<OpenFaceBrowseResponseDto | null>(null);
@@ -658,8 +669,8 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
   };
   const loadPirateFaceHome = () => void runSwarmOp(pfOp, "home", async () => { const home = await cloakIpc.getPirateFaceHome({ viaTor: effectiveTor }); setPf((p) => ({ ...p, home })); });
   const closePirateFaceLookup = () => { pfLookupSeq.invalidate(); setPf((p) => ({ ...p, lookup: null, option: "" })); };
-  const inspectPirateFaceRepo = (repoId: string, quant: string | null, licenseHint: string | null) => {
-    setPf((p) => ({ ...p, licenseHint, option: "" }));
+  const inspectPirateFaceRepo = (repoId: string, quant: string | null, licenseHint: string | null, sizeHint = 0) => {
+    setPf((p) => ({ ...p, licenseHint, sizeHint, option: "" }));
     void runSeq(pfOp, "lookup", pfLookupSeq, pfLookupSeq.next(), () => cloakIpc.lookupPirateFaceRepo({ repoId, quant, viaTor: effectiveTor }), (lookup) =>
       setPf((p) => ({ ...p, lookup, quant: lookup.activeQuant ?? lookup.quants[0]?.quantId ?? "" })), friendlySwarmError);
   };
@@ -732,9 +743,13 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
   const pfSelectedOpt = pfQuantOptions.find((o) => o.id === pf.option);
   const pfIncompleteQuant = pfSelectedOpt?.isComplete === false;
   const pfIncludePatterns = pfSelectedOpt?.includePatterns ?? [];
+  const pfTargetBytes = pf.option ? 0 : pf.sizeHint;
+  const supportsHardLinks = status?.fsProbe?.supportsHardLinks ?? true;
+  const pfDiskCheck = checkDownloadDiskSpace(pfTargetBytes, freeDiskBytes, supportsHardLinks);
+  const pfDiskBlocked = pfDiskCheck.status === "insufficient";
   const pfActive = Boolean(pf.lookup && (sharing.isBusy(`pf:${pf.lookup.repoId}`) || inProgress(pf.lookup.infohash)));
   const pfPin: PendingPirateFaceP2p | null = pf.lookup ? { repoId: pf.lookup.repoId, expectedRevision: pf.lookup.revision, expectedInfohash: pf.lookup.infohash, expectedManifestFingerprint: pf.lookup.manifestFingerprint ?? null, quant: pf.lookup.activeQuant, includePatterns: pfIncludePatterns, licenseHint: pf.lookup.license ?? pf.licenseHint } : null;
-  const pfP2pBtn = pfPin ? <button type="button" disabled={pfActive || !p2pAllowed || pfIncompleteQuant} onClick={() => setPendingP2p({ kind: "pirateface", pin: pfPin })} className="cloak-btn-secondary text-[11px]">Download via P2P…</button> : null;
+  const pfP2pBtn = pfPin ? <button type="button" disabled={pfActive || !p2pAllowed || pfIncompleteQuant || pfDiskBlocked} onClick={() => setPendingP2p({ kind: "pirateface", pin: pfPin })} className="cloak-btn-secondary text-[11px]">Download via P2P…</button> : null;
   const browsing = uiOp.isBusy("browse"), loadingMore = uiOp.isBusy("more"), shaOnlineLoading = uiOp.isBusy("shaOnline");
   const browsePreset = (patch: { health: string; safeOnly?: boolean }) => { setFlt((p) => ({ ...p, ...patch })); runBrowse(patch); };
   const loadMoreBtn = (label: string, busyLabel: string) => <button type="button" disabled={loadingMore || !canBrowseCatalog} onClick={() => runBrowse({ append: true })} className="cloak-btn-secondary text-[11px]">{loadingMore ? busyLabel : label}</button>;
@@ -784,7 +799,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                       {sp.sizeBytes > 0 && <span>· {formatBytes(sp.sizeBytes)}</span>}
                       <VerifiedBadge openface={sp.openfaceWitnessVerified} prefix="· " />
                       <span>· {sp.license?.trim() || "License unspecified"}</span>
-                      <button type="button" disabled={pfOp.isBusy("lookup") || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(sp.repoId, null, sp.license)} className="cloak-btn-secondary text-[11px]">Inspect Versions</button>
+                      <button type="button" disabled={pfOp.isBusy("lookup") || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(sp.repoId, null, sp.license, sp.sizeBytes)} className="cloak-btn-secondary text-[11px]">Inspect Versions</button>
                     </div>
                   </SubtlePanel>
                 ))}
@@ -798,10 +813,11 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 <div className="flex items-center justify-between gap-2"><strong dir="auto">{pf.lookup.repoId}</strong><button type="button" onClick={closePirateFaceLookup} className="cloak-btn-secondary text-[10.5px]">Close</button></div>
                 <p className="font-mono-cloak text-muted">rev {pf.lookup.revision.slice(0, 12)} · {plural(pf.lookup.seeders, "peer", "peers")} · {plural(pf.lookup.files.length, "file", "files")}</p>
                 <div className="flex flex-wrap items-center gap-1.5"><OrgTrustBadges isOfficial={pf.lookup.isOfficialOrg} typosquatOf={pf.lookup.typosquatOf} /><VerifiedBadge openface={pf.lookup.openfaceWitnessVerified} /><CautionBadge pickleFiles={pf.lookup.pickleWarningFiles} hasPython={pf.lookup.hasPythonCode} pythonFiles={pf.lookup.pythonWarningFiles} /><span className="text-muted">License: {(pf.lookup.license ?? pf.licenseHint)?.trim() || "Unspecified (download-only)"}</span></div>
-                {pf.lookup.quants.length > 1 && <div className="flex flex-wrap items-center gap-1.5"><select aria-label="Model version set" value={pf.quant} onChange={(e) => setPf((p) => ({ ...p, quant: e.target.value }))} className="cloak-input text-[11px] flex-1 min-w-0">{pf.lookup.quants.map((q) => <option key={q.quantId} value={q.quantId}>{q.label} ({q.quantId})</option>)}</select><button type="button" disabled={pfOp.isBusy("lookup") || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(pf.lookup!.repoId, pf.quant || null, pf.lookup!.license ?? pf.licenseHint)} className="cloak-btn-secondary text-[11px]">Load Version</button></div>}
+                {pf.lookup.quants.length > 1 && <div className="flex flex-wrap items-center gap-1.5"><select aria-label="Model version set" value={pf.quant} onChange={(e) => setPf((p) => ({ ...p, quant: e.target.value }))} className="cloak-input text-[11px] flex-1 min-w-0">{pf.lookup.quants.map((q) => <option key={q.quantId} value={q.quantId}>{q.label} ({q.quantId})</option>)}</select><button type="button" disabled={pfOp.isBusy("lookup") || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(pf.lookup!.repoId, pf.quant || null, pf.lookup!.license ?? pf.licenseHint, pf.sizeHint)} className="cloak-btn-secondary text-[11px]">Load Version</button></div>}
                 <QuantSelect label="Select model file size" value={pf.option} allLabel={`All files (${pf.lookup.files.length})`} options={pfQuantOptions} onChange={(option) => setPf((p) => ({ ...p, option }))} />
                 {pfIncompleteQuant && <p className="text-warn">Selected split GGUF is missing shards and cannot run. Choose another quant or All files.</p>}
-                <div className="flex flex-wrap items-center gap-2">{pf.lookup.hfBacked ? <button type="button" disabled={pfActive || !httpsAllowed || pfIncompleteQuant} onClick={() => startPirateFaceDl(pfPin, false)} className="cloak-btn-primary text-[11px]">Download</button> : pfP2pBtn}</div>
+                {pfDiskCheck.status === "insufficient" && <p className="text-warn tabular-nums">Not enough free disk space: needs {formatBytes(pfDiskCheck.requiredBytes)}{pfDiskCheck.requiresDoubleSpace ? " (2× copy headroom on this drive)" : " (including verification headroom)"}, only {formatBytes(pfDiskCheck.availableBytes)} free.</p>}
+                <div className="flex flex-wrap items-center gap-2">{pf.lookup.hfBacked ? <button type="button" disabled={pfActive || !httpsAllowed || pfIncompleteQuant || pfDiskBlocked} onClick={() => startPirateFaceDl(pfPin, false)} className="cloak-btn-primary text-[11px]">Download</button> : pfP2pBtn}</div>
                 {pf.lookup.hfBacked && posture.httpsBlockedReason && <p className="text-sec">{posture.httpsBlockedReason}</p>}
                 {pf.lookup.hfBacked && <details className="text-[11px] text-sec"><summary className="block w-full cursor-pointer text-sec hover:text-ink">Advanced: Peer-to-peer download</summary><div className="mt-1.5 flex flex-wrap items-center gap-2">{pfP2pBtn}<span className="text-muted">{posture.p2pBlockedReason ?? "Uses public BitTorrent peers (requires confirmation)."}</span></div></details>}
                 <p className="text-[10.5px] text-muted">{pf.lookup.note}</p>
@@ -885,13 +901,15 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                       const incompleteQuant = selectedOption?.isComplete === false;
                       const includePatterns = selectedOption?.includePatterns ?? [];
                       const targetBytes = selectedDownloadBytes(item.totalSizeBytes, selectedQuant, quantOptions);
+                      const itemDiskCheck = checkDownloadDiskSpace(targetBytes, freeDiskBytes, supportsHardLinks);
+                      const itemDiskBlocked = itemDiskCheck.status === "insufficient";
                       const peerIssue = !item.locallyVerifiedWitnesses ? "Peer download requires an approved OpenFace signature." : posture.p2pBlockedReason;
                       const healthKey = item.health.trim().toLowerCase(), healthText = HEALTH_LABEL[healthKey] ?? (healthKey ? `${healthKey[0].toUpperCase()}${healthKey.slice(1)}` : "Availability unknown");
                       const rescueHint = endangeredRescueHint(item.health, item.seederCount, item.seedingEligible);
                       return (
                         <SubtlePanel key={selection.id} className="p-2.5 space-y-1.5">
                           <ItemRow className="min-w-0" primary={<span dir="auto" className="font-semibold text-[12px]">{item.repoId}</span>}
-                            actions={<><span className="text-[11px] tabular-nums text-muted">{formatBytes(targetBytes)}</span><button type="button" disabled={active || !!downloadIssue || !httpsAllowed || incompleteQuant} title="Verified HTTPS download (privacy-first default)" onClick={() => startDl(selection, includePatterns, false)} className="cloak-btn-primary text-[11px]">Download</button></>} />
+                            actions={<><span className="text-[11px] tabular-nums text-muted">{formatBytes(targetBytes)}</span><button type="button" disabled={active || !!downloadIssue || !httpsAllowed || incompleteQuant || itemDiskBlocked} title="Verified HTTPS download (privacy-first default)" onClick={() => startDl(selection, includePatterns, false)} className="cloak-btn-primary text-[11px]">Download</button></>} />
                           {!downloadIssue && <QuantSelect label={`Select version for ${item.repoId}`} value={selectedQuant} allLabel={`All files (${formatBytes(item.totalSizeBytes)})`} options={quantOptions} showBytes onChange={(v) => setSelectedQuantByItem((prev) => ({ ...prev, [selection.id]: v }))} />}
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted tabular-nums">
                             <OrgTrustBadges isOfficial={item.isOfficialOrg} typosquatOf={item.typosquatOf} /><span className={healthKey === "endangered" ? "font-medium text-warn" : "text-sec"} title={rescueHint ?? undefined}>{healthText}</span><CautionBadge pickleFiles={item.pickleWarningFiles} hasPython={item.hasPythonCode} pythonFiles={item.pythonWarningFiles} />
@@ -899,6 +917,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                           </div>
                           {downloadIssue ? <p className="text-sec">{downloadIssue}</p> : <>
                             {incompleteQuant && <p className="text-warn">Selected split GGUF is missing shards and cannot run. Choose another quant or All files.</p>}
+                            {itemDiskCheck.status === "insufficient" && !active && <p className="text-warn tabular-nums">Not enough free disk space: needs {formatBytes(itemDiskCheck.requiredBytes)}{itemDiskCheck.requiresDoubleSpace ? " (2× copy headroom on this drive)" : " (including verification headroom)"}, only {formatBytes(itemDiskCheck.availableBytes)} free.</p>}
                             {active && <p className="text-sec">A download for these files is in progress.</p>}
                             {!active && posture.httpsBlockedReason && <p className="text-sec">{posture.httpsBlockedReason}</p>}
                             {!active && rescueHint && <p className="text-[11px] text-muted">{rescueHint}</p>}
@@ -906,7 +925,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                               <summary className="block w-full cursor-pointer text-sec hover:text-ink">Files ({formatInt(item.files.length)}) &amp; advanced options</summary>
                               <div className="mt-1.5 space-y-1.5">
                                 <OpenFaceSources selection={selection} prefix={item.repoType} showRevision />
-                                <div className="flex flex-wrap items-center gap-2"><button type="button" disabled={active || !!downloadIssue || !!peerIssue || incompleteQuant} onClick={() => setPendingP2p({ kind: "openface", selection, includePatterns })} className="cloak-btn-secondary text-[11px]" title={p2pAllowed ? "Join confined verified-first swarm (0 B upload until SHA-256)" : "Requires All modes + OS worker confinement"}>Download via P2P…</button>{peerIssue && <span className="text-muted">{peerIssue}</span>}</div>
+                                <div className="flex flex-wrap items-center gap-2"><button type="button" disabled={active || !!downloadIssue || !!peerIssue || incompleteQuant || itemDiskBlocked} onClick={() => setPendingP2p({ kind: "openface", selection, includePatterns })} className="cloak-btn-secondary text-[11px]" title={p2pAllowed ? "Join confined verified-first swarm (0 B upload until SHA-256)" : "Requires All modes + OS worker confinement"}>Download via P2P…</button>{peerIssue && <span className="text-muted">{peerIssue}</span>}</div>
                                 {item.files.slice(0, 25).map((file) => <p key={file.path} className="[overflow-wrap:anywhere]"><OutsideLink href={file.url} label={file.path} variant="inline" className={INLINE_LINK} /> · {formatBytes(file.size)} · <span className="font-mono-cloak text-muted" title={`SHA-256: ${file.sha256}`}>sha256:{file.sha256.slice(0, 10)}…</span></p>)}
                                 {item.files.length > 25 && <p className="text-muted">+{formatInt(item.files.length - 25)} more files in archive manifest.</p>}
                               </div>

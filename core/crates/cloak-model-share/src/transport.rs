@@ -29,7 +29,7 @@ use librqbit::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::bencode::parse_v1_torrent_bytes;
+use crate::bencode::{parse_v1_torrent_bytes, strip_top_level_nodes_field};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransportError {
@@ -370,8 +370,10 @@ impl RqbitTransport {
             ..Default::default()
         };
 
+        let sanitized_torrent_bytes = strip_top_level_nodes_field(&spec.torrent_bytes)
+            .map_err(|e| TransportError::InvalidMetainfo(e.to_string()))?;
         let handle = session
-            .add_torrent(AddTorrent::TorrentFileBytes(Bytes::from(spec.torrent_bytes)), Some(add_opts))
+            .add_torrent(AddTorrent::TorrentFileBytes(Bytes::from(sanitized_torrent_bytes)), Some(add_opts))
             .await
             .map_err(|e| TransportError::Engine(format!("add_torrent failed: {e:#}")))?
             .into_handle()

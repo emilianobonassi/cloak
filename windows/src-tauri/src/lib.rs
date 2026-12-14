@@ -2944,7 +2944,7 @@ rt_cmds! { async
         let mut store = cloak_core::PinnedArtifactStore::open(&rt.data_dir);
         let profile = store.evaluation_profile(&artifact_id);
         let run = cloak_core::run_loopback_smoke_check(cloak_core::SmokeCheckRequest {
-            base_url, model_id, artifact_id, profile, hardware_summary: platform_io::platform_wire_name().into(),
+            base_url, model_id, artifact_id, profile, hardware_summary: local_hardware_summary(),
             cold_load: false, timeout_secs: None, run_json_fixture: run_json_fixture.unwrap_or(true),
         }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
         store.record_evaluation(run.clone()).map_err(|e| AppError::Storage(e.to_string()))?;
@@ -2954,12 +2954,43 @@ rt_cmds! { async
         let mut store = cloak_core::PinnedArtifactStore::open(&rt.data_dir);
         let profile = store.evaluation_profile(&artifact_id);
         let summary = cloak_core::run_extended_evaluation(cloak_core::ExtendedEvalRequest {
-            base_url, model_id, artifact_id, profile, hardware_summary: platform_io::platform_wire_name().into(),
+            base_url, model_id, artifact_id, profile, hardware_summary: local_hardware_summary(),
             warmup_runs: 1, sample_runs: 3, timeout_secs: None, run_json_fixture: true, run_tool_fixture: true, personal_prompts: Vec::new(),
         }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
         store.record_evaluation(summary.run.clone()).map_err(|e| AppError::Storage(e.to_string()))?;
         Ok(summary)
     };
+}
+fn local_hardware_summary() -> String {
+    let os = match platform_io::platform_wire_name() {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    let mut parts = vec![os.to_string()];
+    if let Some(gb) = cloak_core::detect_system_memory_gib() {
+        parts.push(format!("{gb} GB RAM"));
+    }
+    parts.push(format!("{:?}", cloak_core::detect_gpu_backend()));
+    parts.join(" · ")
+}
+const MODEL_DOWNLOAD_DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+fn check_download_free_disk(models_dir: &Path, name: &str, total_bytes: u64, already_on_disk: u64) -> Result<(), AppError> {
+    let remaining = total_bytes.saturating_sub(already_on_disk);
+    if remaining == 0 {
+        return Ok(());
+    }
+    let needed = remaining.saturating_add(MODEL_DOWNLOAD_DISK_RESERVE_BYTES);
+    if let Some(free) = memory::available_disk_bytes(models_dir)
+        && free < needed
+    {
+        return Err(AppError::Model(format!(
+            "Not enough free disk space for {name}: needs {:.1} GB free (including verification headroom), only {:.1} GB available.",
+            needed as f64 / 1_073_741_824.0,
+            free as f64 / 1_073_741_824.0
+        )));
+    }
+    Ok(())
 }
 fn build_hf_inspect_config(rt: &CloakRuntime, bearer_token: Option<String>, with_host: bool) -> cloak_core::HfInspectConfig {
     let cfg = rt.door_state.config();
@@ -3432,6 +3463,8 @@ async fn download_unfiltered_adapter(model_id: String, app: AppHandle, runtime: 
 
 async fn run_download(app: &AppHandle, runtime: &CloakRuntime, id: &str, name: &str, files: &[ModelFileSpec], on_disk: impl Fn() -> u64) -> Result<cloak_core::DownloadOutcome, AppError> {
     let (models_dir, total_bytes) = (default_models_dir(&runtime.data_dir), files.iter().map(|f| f.size).sum::<u64>());
+    let already = on_disk();
+    check_download_free_disk(&models_dir, name, total_bytes, already)?;
     let initial_file = files.iter().find(|f| f.is_weights_gguf()).or_else(|| files.first()).map_or_else(|| id.into(), |f| f.path.clone());
     struct SlotGuard<'a> { runtime: &'a CloakRuntime, id: String }
     impl Drop for SlotGuard<'_> { fn drop(&mut self) { if let Ok(mut d) = self.runtime.downloads.lock() { d.remove(&self.id); } } }
@@ -3441,7 +3474,6 @@ async fn run_download(app: &AppHandle, runtime: &CloakRuntime, id: &str, name: &
     let emit = |downloaded: u64, percent: f64, phase: &str, message: String| {
         let _ = app.emit(EVENT_MODEL_DOWNLOAD_PROGRESS, ModelDownloadProgressEvent { model_id: id.into(), file_name: initial_file.clone(), downloaded_bytes: downloaded, total_bytes, percent, phase: phase.into(), message });
     };
-    let already = on_disk();
     emit(already, already as f64 / total_bytes.max(1) as f64 * 100.0, "downloading", format!("Starting download of {name}…"));
     let (app_p, name_p, throttle) = (app.clone(), name.to_string(), Arc::new(Mutex::new((Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now), -1.0_f64, usize::MAX))));
     let (cancel, reuse_roots) = (Arc::new(AtomicBool::new(false)), cloak_core::local_weight_search_roots(&models_dir));

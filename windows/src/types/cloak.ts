@@ -188,6 +188,9 @@ export interface EvaluationCheckResultDto { id: string; title: string; outcome: 
 export interface EvaluationRunDto {
   runId: string; artifactId: string; profileId: string; profileFingerprint: string; suiteVersion: string;
   hardwareSummary: string; coldLoad: boolean; recordedAt: string; loadMs: number | null; ttftMs: number | null; tokPerSec: number | null;
+  measurementVersion?: "monotonicStreamingV2" | "legacyWallClockNonStreaming" | null;
+  firstGenTokenMs?: number | null; firstVisibleTokenMs?: number | null; decodeMsExclPrefill?: number | null;
+  promptTokens?: number | null; completionTokens?: number | null;
   checks: EvaluationCheckResultDto[];
 }
 export interface PinnedArtifactStoreDto { artifacts: ModelArtifactDto[]; profiles: ExecutionProfileDto[]; evaluations: EvaluationRunDto[]; activeArtifactId: string | null; }
