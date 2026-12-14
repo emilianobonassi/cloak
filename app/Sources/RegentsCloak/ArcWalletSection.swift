@@ -69,6 +69,7 @@ struct ArcFundsSections: View {
                     }
                 }.padding(.vertical, 2)
             }
+            if !arc.transportReady { Section { InlineStartTorBanner(message: "Start Tor or turn off Tor routing to refresh or bridge on Arc.", settings: settings) } }
             if let stop = arc.stop { Section { InlineNoticeBanner(stop.detail, tone: .attention, onDismiss: { arc.dismissStop() }) } }
             if let notice = arc.lastNotice { Section { InlineNoticeBanner(notice, tone: .ready) } }
             walletBody
@@ -163,11 +164,7 @@ struct ArcFundsSections: View {
                 ForEach(BridgeRail.allCases) { Text($0.title).tag($0) }
             }
             if bridgeProtocol == .gateway {
-                let depDisabledTip = arcDisabledTip(
-                    amountText: gatewayDepositText,
-                    availableMicros: arc.status?.erc20USDC.microUnits,
-                    reserveMicros: BridgeAsset.nativeGasReserveMicros,
-                    overTip: "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas).")
+                let depDisabledTip = arcDisabledTip(amountText: gatewayDepositText, availableMicros: arc.status?.erc20USDC.microUnits)
                 usdAmountRow("Deposit to Gateway", fieldLabel: "Gateway deposit amount", text: $gatewayDepositText, prompt: "5",
                     buttonTitle: arc.activeAction == .depositingGateway ? "Depositing…" : "Deposit",
                     disabledTip: depDisabledTip, helpTip: "Deposit Arc USDC into Circle Gateway.") {
@@ -187,9 +184,9 @@ struct ArcFundsSections: View {
             let label = arc.activeAction == .estimatingGateway ? "Quoting Fee…" : ((arc.activeAction == .bridgingGateway || arc.activeAction == .bridgingCCTP) ? "Signing…" : (bridgeProtocol == .gateway ? "Bridge (Gateway)" : "Burn (CCTP V2)"))
             let bridgeAvail: UInt64? = bridgeProtocol == .gateway ? arc.status?.gatewayArcUnits?.units : arc.status?.erc20USDC.microUnits
             let bridgeDisabledTip = arcDisabledTip(
-                amountText: bridgeAmountText, availableMicros: bridgeAvail, reserveMicros: BridgeAsset.nativeGasReserveMicros,
+                amountText: bridgeAmountText, availableMicros: bridgeAvail,
                 recipient: bridgeRecipient, invalidRecipientTip: "Enter a valid 0x Base recipient address.",
-                overTip: bridgeProtocol == .gateway ? "Amount exceeds your Circle Gateway Arc balance (leave ~$0.01+ for Gateway fee)." : "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas).")
+                overTip: bridgeProtocol == .gateway ? "Amount exceeds your Circle Gateway Arc balance (leave ~$0.01+ for Gateway fee)." : Self.defaultSpendableOverTip)
             usdAmountRow("Bridge Arc → Base", fieldLabel: "Bridge amount", text: $bridgeAmountText, prompt: "5",
                 buttonTitle: label, prominent: true, disabledTip: bridgeDisabledTip, helpTip: "Bridge USDC from Arc Mainnet to Base.") {
                 guard let p = ArcUSDC.parseUSD(bridgeAmountText), p.microUnits > 0 else { return }
@@ -197,9 +194,12 @@ struct ArcFundsSections: View {
                 guard ArcClient.isValidEVMAddress(dest) else { return }
                 if bridgeProtocol == .gateway {
                     Task {
-                        let q = await arc.estimateGatewayBridge(recipient: dest, amount: p)
-                        guard arc.stop == nil else { return }
-                        if let q, let avail = arc.status?.gatewayArcUnits?.units {
+                        guard let q = await arc.estimateGatewayBridge(recipient: dest, amount: p),
+                              arc.stop == nil,
+                              bridgeProtocol == .gateway,
+                              bridgeRecipient.trimmingCharacters(in: .whitespacesAndNewlines) == dest,
+                              ArcUSDC.parseUSD(bridgeAmountText) == p else { return }
+                        if let avail = arc.status?.gatewayArcUnits?.units {
                             let (total, ov) = p.microUnits.addingReportingOverflow(q.recommendedMaxFee.microUnits)
                             if ov || total > avail {
                                 arc.rejectPreflight("Insufficient Circle Gateway Arc balance for \(p.formattedUSD) + estimated max fee (\(q.recommendedMaxFee.formattedUSD)). Available: \(ArcUSDC(microUnits: avail).formattedUSD).")
@@ -303,14 +303,17 @@ struct ArcFundsSections: View {
         }
     }
 
+    private static let defaultSpendableOverTip = "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas)."
+
     private func arcDisabledTip(
         amountText: String,
         availableMicros: UInt64?,
-        reserveMicros: UInt64,
+        reserveMicros: UInt64 = BridgeAsset.nativeGasReserveMicros,
         recipient: String? = nil,
         invalidRecipientTip: String? = nil,
-        overTip: String
+        overTip: String = defaultSpendableOverTip
     ) -> String? {
+        if !arc.transportReady { return "Start Tor or turn off Tor routing first." }
         if arc.working { return "Another Arc operation is already running." }
         if let recipient, !ArcClient.isValidEVMAddress(recipient) { return invalidRecipientTip }
         let micros = ArcUSDC.parseUSD(amountText)?.microUnits ?? 0
@@ -323,12 +326,8 @@ struct ArcFundsSections: View {
         Section("Transfer") {
             LabeledContent("Recipient") { TextField("Arc recipient address", text: $sendRecipient, prompt: Text("0x… Arc address")).labelsHidden().textFieldStyle(.roundedBorder).font(.caption.monospaced()).frame(maxWidth: 260) }
             let sendDisabledTip = arcDisabledTip(
-                amountText: sendAmountText,
-                availableMicros: arc.status?.erc20USDC.microUnits,
-                reserveMicros: BridgeAsset.nativeGasReserveMicros,
-                recipient: sendRecipient,
-                invalidRecipientTip: "Enter a valid 0x Arc recipient address.",
-                overTip: "Amount exceeds spendable Arc USDC balance (leave ~$0.01 for gas).")
+                amountText: sendAmountText, availableMicros: arc.status?.erc20USDC.microUnits,
+                recipient: sendRecipient, invalidRecipientTip: "Enter a valid 0x Arc recipient address.")
             usdAmountRow("Send Arc USDC", fieldLabel: "Send amount", text: $sendAmountText, prompt: "1",
                 buttonTitle: arc.activeAction == .transferring ? "Sending…" : "Send",
                 disabledTip: sendDisabledTip, helpTip: "Send ERC-20 USDC on Arc Mainnet.") {

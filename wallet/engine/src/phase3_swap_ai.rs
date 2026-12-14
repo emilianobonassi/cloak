@@ -327,11 +327,17 @@ pub fn verify_swap_quote(
     let sell_e18 = parse_decimal_u256_18(&quote.sell_amount_decimal)?;
     let expected_e18 = parse_decimal_u256_18(&quote.expected_buy_amount_decimal)?;
     let min_buy_e18 = parse_decimal_u256_18(&quote.min_buy_amount_decimal)?;
+    let fee_e18 = parse_decimal_u256_18(&quote.fee_decimal)?;
     let oracle_rate_e18 = parse_decimal_u256_18(&quote.chainlink_oracle.reference_rate_decimal)?;
     if sell_e18.is_zero() || expected_e18.is_zero() || min_buy_e18.is_zero() {
         return Err(Failure::rejected("Swap quote amounts must be strictly positive.", "swap zero"));
     }
     let bps_scale = U256::from(10_000u64);
+    let max_fee_e18 = sell_e18.checked_mul(U256::from(HARD_MAX_FEE_RATIO_BPS))
+        .ok_or_else(|| Failure::rejected("Swap quote fee overflow.", "swap fee overflow"))? / bps_scale;
+    if fee_e18 > max_fee_e18 {
+        return Err(Failure::rejected("Swap fee exceeds the allowed safety ceiling.", "swap fee ratio"));
+    }
     let floor = expected_e18.checked_mul(U256::from(10_000 - u64::from(quote.slippage_bps)))
         .ok_or_else(|| Failure::rejected("Swap quote overflow.", "swap overflow"))? / bps_scale;
     if min_buy_e18 < floor {

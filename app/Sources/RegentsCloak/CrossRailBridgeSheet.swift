@@ -17,6 +17,7 @@ struct CrossRailBridgeSheet: View {
     @State private var checkingIDs: Set<String> = []; @State private var pollTasks: [String: Task<Void, Never>] = [:]
     @State private var errorMessage: String?; @State private var successNotice: String?
     @State private var records: [CrossRailBridgeJournal.Record] = []; @State private var journalCorruption: CorruptLedgerState?
+    @State private var transfersLimit = 6
 
     private var journal: CrossRailBridgeJournal { CrossRailBridgeJournal(file: Places.support.appending(path: "wallet/cross-rail-bridge-journal.json")) }
     private var currentParams: CrossRailQuoteParams {
@@ -31,10 +32,6 @@ struct CrossRailBridgeSheet: View {
 
     private func exchange(forOrigin o: BridgeAsset, destination d: BridgeAsset) -> Exchange {
         supervisor.tokenExchange(useTor: settings.tokenTor || involvesZkAPI(origin: o, destination: d))
-    }
-    private var exchange: Exchange { exchange(forOrigin: origin, destination: destination) }
-    private func exchangeForRecord(_ r: CrossRailBridgeJournal.Record?) -> Exchange {
-        supervisor.tokenExchange(useTor: settings.tokenTor || (r.map { $0.origin == .ethereumETH || $0.destination == .ethereumETH } ?? false))
     }
 
     private func address(for asset: BridgeAsset) -> String? {
@@ -111,7 +108,7 @@ struct CrossRailBridgeSheet: View {
             pickBestInitialOrigin()
             resumePollingForPendingRecords()
         }
-        .onDisappear { quoteTask?.cancel(); quoteTask = nil; pollTasks.values.forEach { $0.cancel() }; pollTasks.removeAll() }
+        .onDisappear { cancelAllTasks() }
         .onChange(of: origin) {
             if origin == destination { destination = BridgeAsset.allCases.first { $0 != origin } ?? .baseUSDC }
             amountText = origin.defaultPresets.first ?? "5"; invalidateQuote(clearError: true)
@@ -120,6 +117,11 @@ struct CrossRailBridgeSheet: View {
         .onChange(of: amountText) { invalidateQuote(clearError: false) }
         .onChange(of: useCustomRecipient) { invalidateQuote(clearError: true) }
         .onChange(of: customRecipient) { invalidateQuote(clearError: true) }
+        .onChange(of: settings.effectiveSecurityProfile) { _, next in
+            guard next != .privateCloud else { return }
+            cancelAllTasks()
+            if !executing { quoteState = .idle; quoteExpiresAtUnix = nil }
+        }
     }
 
     private var routeSection: some View {
@@ -242,19 +244,12 @@ struct CrossRailBridgeSheet: View {
                     }
                     let primaryAction = Button(expired ? "Refresh Quote" : (boundParams.origin == .ethereumETH ? "Quote in Anon Inference…" : "Confirm & Bridge")) {
                         if expired { startFetchQuote() } else { Task { await executeBoundQuote() } }
-                    }.buttonStyle(.cloakProminent).fixedSize().disabled(expired ? !canQuote : executing)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) {
-                            Spacer(minLength: 0)
-                            Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().layoutPriority(1).disabled(executing)
-                            primaryAction.layoutPriority(1)
-                        }
-                        VStack(alignment: .trailing, spacing: 6) {
-                            primaryAction
-                            Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().disabled(executing)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    }.buttonStyle(.cloakProminent).fixedSize().disabled(expired ? !canQuote : (executing || needsTorRunning || zkAPIClearnetBlocked || journalCorruption != nil || amountExceedsOriginBalance))
+                    TMFlowLayout(spacing: 8) {
+                        Button("Discard") { invalidateQuote(clearError: false) }.fixedSize().disabled(executing)
+                        primaryAction
                     }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
         }
@@ -262,7 +257,8 @@ struct CrossRailBridgeSheet: View {
 
     private var recentTransfersSection: some View {
         Section("Recent Transfers") {
-            ForEach(records.prefix(6)) { r in
+            ForEach(records.prefix(transfersLimit)) { r in
+                let refHash = r.originTxHash ?? r.destinationTxHash ?? r.requestId
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(r.origin.shortLabel) → \(r.destination.shortLabel)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
@@ -270,11 +266,15 @@ struct CrossRailBridgeSheet: View {
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 6)
+                    CopyButton("Copy transfer reference", side: 20, text: refHash).help(refHash)
                     statusPill(r.status).fixedSize().layoutPriority(1)
                     Button { Task { await refreshStatus(for: r.requestId) } } label: {
                         if checkingIDs.contains(r.requestId) { ProgressView().controlSize(.mini) } else { Text("Check") }
                     }.controlSize(.small).fixedSize().layoutPriority(1).disabled(checkingIDs.contains(r.requestId))
                 }
+            }
+            if records.count > 6 {
+                PagedListFooter(total: records.count, visible: $transfersLimit, step: 6, style: .pushFullWidth)
             }
         }
     }
@@ -297,6 +297,11 @@ struct CrossRailBridgeSheet: View {
         else if let f = veniceMode.funds, f.units > 0 { origin = .baseUSDC; destination = .tempoUSDCe }
         else if let b = wallet.look?.balance, b.units > 0 { origin = .tempoUSDCe; destination = .baseUSDC }
         else if let w = payer.funding?.ethBalance, (Decimal(string: w) ?? 0) > 0 { origin = .ethereumETH; destination = .baseUSDC }
+    }
+
+    private func cancelAllTasks() {
+        quoteTask?.cancel(); quoteTask = nil
+        pollTasks.values.forEach { $0.cancel() }; pollTasks.removeAll()
     }
 
     private func invalidateQuote(clearError: Bool) {
@@ -344,6 +349,16 @@ struct CrossRailBridgeSheet: View {
         }
     }
 
+    private func validateBridgeSubmission(params: CrossRailQuoteParams, quote: RelayBridgeQuote) -> String? {
+        let needsZkTor = involvesZkAPI(origin: params.origin, destination: params.destination)
+        if needsZkTor && !settings.tokenTor { return "Bridging to or from Anon Inference (zkAPI ETH) requires Tor to stay enabled." }
+        if (settings.tokenTor || needsZkTor) && supervisor.phase != .running { return "Start Cloak (Tor) before submitting this bridge." }
+        if case .failure(let v) = CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.effectiveSecurityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
+            return v.message
+        }
+        return nil
+    }
+
     private func executeBoundQuote() async {
         guard journalCorruption == nil else { errorMessage = "Bridge history is quarantined. Reset the corrupt journal before starting a new bridge."; return }
         let bound: (id: UUID, params: CrossRailQuoteParams, quote: RelayBridgeQuote)
@@ -352,16 +367,7 @@ struct CrossRailBridgeSheet: View {
         case .failure(let reason): errorMessage = reason.message; return
         }
         let params = bound.params, quote = bound.quote
-        let needsZkTor = involvesZkAPI(origin: params.origin, destination: params.destination)
-        if needsZkTor && !settings.tokenTor {
-            quoteState = .idle; errorMessage = "Bridging to or from Anon Inference (zkAPI ETH) requires Tor to stay enabled."; return
-        }
-        if (settings.tokenTor || needsZkTor) && supervisor.phase != .running {
-            quoteState = .idle; errorMessage = "Start Cloak (Tor) before submitting this bridge."; return
-        }
-        if case .failure(let v) = CrossRailBridgePolicy.validate(quote: quote, origin: params.origin, destination: params.destination, profile: settings.effectiveSecurityProfile, spendPolicy: AppSettings.spendPolicy(in: .standard)) {
-            quoteState = .idle; errorMessage = v.message; return
-        }
+        if let err = validateBridgeSubmission(params: params, quote: quote) { quoteState = .idle; errorMessage = err; return }
         do {
             try await OwnerAuth.authenticateForSigning(reason: "Authenticate to sign and submit your \(params.origin.shortLabel) → \(params.destination.shortLabel) bridge transfer.")
         } catch {
@@ -369,6 +375,8 @@ struct CrossRailBridgeSheet: View {
             if error != .cancelled { errorMessage = error.localizedDescription }
             return
         }
+        guard currentParams == params else { quoteState = .idle; errorMessage = CrossRailQuoteState.ExecutionRejection.inputsChanged.message; return }
+        if let err = validateBridgeSubmission(params: params, quote: quote) { quoteState = .idle; errorMessage = err; return }
         if let exp = quoteExpiresAtUnix, Int64(Date().timeIntervalSince1970) >= exp {
             quoteState = .idle; quoteExpiresAtUnix = nil; errorMessage = CrossRailQuoteState.ExecutionRejection.expired.message; return
         }
@@ -465,7 +473,8 @@ struct CrossRailBridgeSheet: View {
         }
         checkingIDs.insert(requestId); defer { checkingIDs.remove(requestId) }
         do throws(RemoteStop) {
-            let live = try await CrossRailBridgeClient.status(requestId: requestId, exchange: exchangeForRecord(existing))
+            let ex = existing.map { exchange(forOrigin: $0.origin, destination: $0.destination) } ?? supervisor.tokenExchange(useTor: settings.tokenTor)
+            let live = try await CrossRailBridgeClient.status(requestId: requestId, exchange: ex)
             if let idx = records.firstIndex(where: { $0.requestId == requestId }) {
                 records[idx].status = live.status
                 if let inTx = live.inTxHashes.first { records[idx].originTxHash = inTx }

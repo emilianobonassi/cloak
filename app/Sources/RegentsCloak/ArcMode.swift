@@ -144,7 +144,12 @@ final class ArcMode: EVMWalletMode {
 
     @discardableResult
     private func runAction<T>(_ kind: ActionKind, networks: [PaymentNetwork.ID] = [], requireAddress: Bool = false, requireCleanJournal: Bool = false, clearNotice: Bool = true, authReason: String? = nil, _ work: () async throws -> T) async -> T? {
-        guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
+        guard isAllowedByProfile, settings.walletTermsAccepted else { return nil }
+        if !transportReady {
+            stop = RemoteStop(code: .failed, detail: "Start Tor or turn off Tor routing to use Arc and Circle Bridge.")
+            return nil
+        }
+        guard activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
         if requireCleanJournal, journalCorruption != nil {
             stop = RemoteStop(code: .failed, detail: "Arc bridge journal is quarantined. Reset the corrupt journal before starting a new bridge."); return nil
         }
@@ -152,7 +157,9 @@ final class ArcMode: EVMWalletMode {
         if let authReason {
             do { try await OwnerAuth.authenticateForSigning(reason: authReason) }
             catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return nil }
-            guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
+            guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil),
+                  (!requireCleanJournal || journalCorruption == nil),
+                  (networks.isEmpty || checkSpendNetworks(networks)) else { return nil }
         }
         stop = nil; if clearNotice { lastNotice = nil }; activeAction = kind; defer { activeAction = nil }
         do { return try await work() }

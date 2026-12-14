@@ -235,8 +235,7 @@ public enum PrivateAIFundingVerifier {
         if let tr = topRate, let or = oRate, tr != or { reasons.append(.oracleRateMismatch) }
         if request.maxSlippageBps < 0 || request.maxSlippageBps > policy.hardMaxSlippageBps { reasons.append(.slippageExceedsCeiling(actualBps: request.maxSlippageBps, ceilingBps: policy.hardMaxSlippageBps)) }
         if let qa = qAmt, qa > 0, let f = fee, f >= 0 {
-            let rawFeeBps = NSDecimalNumber(decimal: (f / qa) * Decimal(10_000)).doubleValue.rounded(.up)
-            let feeBps = (rawFeeBps.isFinite && rawFeeBps >= 0 && rawFeeBps < Double(Int.max)) ? Int(rawFeeBps) : Int.max
+            let feeBps = shieldedRatioBps(f, over: qa)
             if feeBps > policy.maxFeeRatioBps { reasons.append(.feeExceedsCeiling(feeRatioBps: feeBps, maxFeeRatioBps: policy.maxFeeRatioBps)) }
         }
         let oracle = quote.chainlinkOracle
