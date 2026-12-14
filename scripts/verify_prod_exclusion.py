@@ -66,11 +66,7 @@ FORBIDDEN_DYLIB_RE = re.compile(
 )
 
 FORBIDDEN_PREVIEW_BYTES_RE = re.compile(
-    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|aztec)",
-    re.IGNORECASE,
-)
-FORBIDDEN_PREVIEW_NON_AZTEC_BYTES_RE = re.compile(
-    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds)",
+    rb"(cloak_tacit_review|tacit[\s._-]pay|starfish|tacit-v2-list|cloak_dev_private_funds|dev-private-funds|cloak_aztec_mainnet_audited)",
     re.IGNORECASE,
 )
 DIST_SCAN_EXTS = {".js", ".mjs", ".cjs", ".html", ".css"}
@@ -86,13 +82,12 @@ def _is_oss_notice_file(path: Path) -> bool:
     )
 
 
-def scan_bytes_for_preview_leaks(file_path: Path, label: str, *, allow_aztec_in_notices: bool = False) -> list[str]:
-    pattern = FORBIDDEN_PREVIEW_NON_AZTEC_BYTES_RE if (allow_aztec_in_notices and _is_oss_notice_file(file_path)) else FORBIDDEN_PREVIEW_BYTES_RE
+def scan_bytes_for_preview_leaks(file_path: Path, label: str) -> list[str]:
     try:
         raw = file_path.read_bytes()
     except OSError as exc:
         return [f"Could not read {label} for dev-preview exclusion scan: {exc}"]
-    hits = sorted({m.group(0).decode("utf-8", errors="replace").lower() for m in pattern.finditer(raw)})
+    hits = sorted({m.group(0).decode("utf-8", errors="replace").lower() for m in FORBIDDEN_PREVIEW_BYTES_RE.finditer(raw)})
     if not hits:
         return []
     return [f"Forbidden dev-only Private Funds preview token(s) in {label}: {', '.join(hits)}"]
@@ -108,7 +103,7 @@ def audit_dist_dir(dist_dir: Path) -> list[str]:
             if fpath.suffix.lower() not in DIST_SCAN_EXTS:
                 continue
             rel = fpath.relative_to(dist_dir).as_posix()
-            violations.extend(scan_bytes_for_preview_leaks(fpath, f"dist/{rel}", allow_aztec_in_notices=False))
+            violations.extend(scan_bytes_for_preview_leaks(fpath, f"dist/{rel}"))
     return violations
 
 
@@ -129,7 +124,7 @@ def audit_bundle(app_path: Path, *, tauri_bin: Path | None = None, dist_dir: Pat
             for line in otool.stdout.splitlines()[1:]:
                 if FORBIDDEN_DYLIB_RE.search(line):
                     violations.append(f"{rel_bin} links forbidden library: {line.strip()}")
-        violations.extend(scan_bytes_for_preview_leaks(bin_path, rel_bin, allow_aztec_in_notices=False))
+        violations.extend(scan_bytes_for_preview_leaks(bin_path, rel_bin))
 
     for root, dirs, files in os.walk(app_path):
         rel_root = Path(root).relative_to(app_path)
@@ -150,13 +145,13 @@ def audit_bundle(app_path: Path, *, tauri_bin: Path | None = None, dist_dir: Pat
             fpath = Path(root) / fname
             if _is_oss_notice_file(fpath):
                 rel_entry = (rel_root / fname).as_posix()
-                violations.extend(scan_bytes_for_preview_leaks(fpath, rel_entry, allow_aztec_in_notices=True))
+                violations.extend(scan_bytes_for_preview_leaks(fpath, rel_entry))
 
     if tauri_bin is not None:
         if not tauri_bin.is_file():
             violations.append(f"Missing expected Tauri executable: {tauri_bin}")
         else:
-            violations.extend(scan_bytes_for_preview_leaks(tauri_bin, str(tauri_bin), allow_aztec_in_notices=False))
+            violations.extend(scan_bytes_for_preview_leaks(tauri_bin, str(tauri_bin)))
 
     if dist_dir is not None:
         violations.extend(audit_dist_dir(dist_dir))

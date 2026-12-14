@@ -294,7 +294,7 @@ final class ShieldedWallet {
     }
     private func syncOpenState() { if settingsPaneOpen { open() } else { close() } }
     func securityProfileChanged() {
-        if AppSettings.standard.securityProfile == .localOnly || AppSettings.standard.offlineSessionEnforced {
+        if AppSettings.standard.effectiveSecurityProfile == .localOnly {
             forceTeardown(reason: "Locked after security profile change")
             return
         }

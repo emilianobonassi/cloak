@@ -163,7 +163,7 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
             .trim()
             .strip_prefix("0x")
             .unwrap_or("");
-        for chunk in rows.as_bytes().chunks_exact(192) {
+        for chunk in rows.as_bytes().as_chunks::<192>().0 {
             let row = std::str::from_utf8(chunk).map_err(|_| "Inconsistent totals row.")?;
             let key = &row[..128];
             let to = format!("0x{}", &row[24..64]);
@@ -190,7 +190,7 @@ pub fn verify_archive(raw_json: &str) -> Result<StarfishArchiveReport, String> {
         let mut remaining_dests: HashSet<String> = totals.keys().cloned().collect();
         let mut last_move = "";
         let items = block.migrations.trim().strip_prefix("0x").unwrap_or("");
-        for (pos, chunk) in items.as_bytes().chunks_exact(104).enumerate() {
+        for (pos, chunk) in items.as_bytes().as_chunks::<104>().0.iter().enumerate() {
             let rec = std::str::from_utf8(chunk).map_err(|_| "Inconsistent migration item.")?;
             if !last_move.is_empty() && rec <= last_move {
                 return Err("Migration items must be strictly ordered and unique.".into());

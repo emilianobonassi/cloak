@@ -142,9 +142,7 @@ final class TacitPreviewSession {
             },
             profileChanged: { [weak self] _ in
                 guard let self else { return }
-                let locked = AppSettings.standard.offlineSessionEnforced
-                    || AppSettings.standard.securityProfile == .localOnly
-                if locked {
+                if AppSettings.standard.effectiveSecurityProfile == .localOnly {
                     self.teardownVolatileState()
                 } else {
                     self.cancelProverProbe()
@@ -288,9 +286,7 @@ final class TacitPreviewSession {
     }
 
     func probeLocalProver() {
-        let blocked = AppSettings.standard.offlineSessionEnforced
-            || AppSettings.standard.securityProfile == .localOnly
-        guard !blocked else {
+        guard AppSettings.standard.effectiveSecurityProfile != .localOnly else {
             cancelProverProbe()
             proverState = .unavailable(
                 "Loopback probe paused while Offline / Local only is active."
