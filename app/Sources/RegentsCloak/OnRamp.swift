@@ -40,6 +40,16 @@ enum CardOnRamp {
     }
 
     static var isConfigured: Bool { coinbaseAppID != nil || configuredSessionEndpoint != nil }
+    @MainActor static func canOffer(for settings: AppSettings) -> Bool {
+        isConfigured && settings.effectiveSecurityProfile == .privateCloud && !settings.offlineSessionEnforced
+    }
+    static func blockedReason() -> String? {
+        if AppSettings.offlineSessionEnforced(in: .standard) {
+            return "Strict Offline Session is active — card checkout is paused until you end the offline session."
+        }
+        let profile = AppSettings.effectiveSecurityProfile(in: .standard)
+        return profile == .privateCloud ? nil : "Card checkout is disabled in \(profile.title) mode because it connects directly to an external KYC provider."
+    }
     private static var configuredSessionEndpoint: URL? {
         (Bundle.main.infoDictionary?["CloakOnRampSessionURL"] as? String).flatMap { !$0.isEmpty ? URL(string: $0) : nil }.flatMap { $0.scheme == "https" ? $0 : nil }
     }
@@ -47,8 +57,7 @@ enum CardOnRamp {
     private static var coinbaseAppID: String? { (Bundle.main.infoDictionary?["CloakCoinbaseOnRampAppID"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
 
     static func checkoutURL(for target: Target, amountUSD: Int, preferredMethod: PaymentMethod = .stripeLink) async throws(Failure) -> URL {
-        let profile = AppSettings.effectiveSecurityProfile(in: .standard)
-        guard profile == .privateCloud else { throw .unavailable("Card checkout is disabled in \(profile.title) mode because it connects directly to an external KYC provider.") }
+        if let reason = blockedReason() { throw .unavailable(reason) }
         guard ArcClient.isValidEVMAddress(target.address) else { throw .unavailable("Invalid wallet address for card checkout.") }
         guard (5...500).contains(amountUSD) else { throw .invalidAmount }
         if target.network != "tempo", let appID = coinbaseAppID {
@@ -87,6 +96,7 @@ struct CardOnRampSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var amountText: String; @State private var paymentMethod: CardOnRamp.PaymentMethod = .stripeLink
     @State private var loading = false; @State private var openedBrowser = false; @State private var errorMessage: String?
+    @State private var pendingCheckoutURL: URL?
     @State private var checkoutTask: Task<Void, Never>?
 
     init(target: CardOnRamp.Target, onRefresh: @escaping () -> Void) {
@@ -145,6 +155,10 @@ struct CardOnRampSheet: View {
             }
         }
         .modalEditingGuard(loading)
+        .cloakExternalBrowserSheet($pendingCheckoutURL) { url in
+            if let reason = CardOnRamp.blockedReason() { errorMessage = reason; return }
+            NSWorkspace.shared.open(url); openedBrowser = true
+        }
         .onDisappear { checkoutTask?.cancel(); checkoutTask = nil }
     }
 
@@ -154,6 +168,7 @@ struct CardOnRampSheet: View {
 
     private func startCheckout() {
         guard !loading else { return }
+        if let reason = CardOnRamp.blockedReason() { errorMessage = reason; return }
         guard let amount = Int(amountText.trimmingCharacters(in: .whitespaces)), (5...500).contains(amount) else { errorMessage = CardOnRamp.Failure.invalidAmount.errorDescription; return }
         loading = true; errorMessage = nil
         checkoutTask?.cancel()
@@ -162,8 +177,8 @@ struct CardOnRampSheet: View {
             do {
                 let url = try await CardOnRamp.checkoutURL(for: target, amountUSD: amount, preferredMethod: paymentMethod)
                 guard !Task.isCancelled else { return }
-                NSWorkspace.shared.open(url)
-                openedBrowser = true
+                if let reason = CardOnRamp.blockedReason() { errorMessage = reason; return }
+                pendingCheckoutURL = url
             } catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription

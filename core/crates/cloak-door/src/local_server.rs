@@ -303,9 +303,10 @@ impl ApprovedDeviceScope {
             .filter(|id| current_policy_allowed.contains(*id) && !revoked.contains(*id)).cloned().collect();
         Self { allowed_endpoint_ids: narrowed, execution_class: self.execution_class, authority: self.authority } }
     /// Transport-boundary check executed before sending any request to an owned remote peer.
-    pub fn authorize_destination(&self, endpoint_id: &str, required_authority: PeerAuthority, profile: SecurityProfile,) -> Result<(), LocalServerError> {
-        if profile == SecurityProfile::LocalOnly || self.execution_class == RemoteExecutionClass::ThisDeviceOnly {
-            return Err(LocalServerError::ScopeDenied("LocalOnly execution forbids remote peer dispatch.".into())); }
+    pub fn authorize_destination(&self, endpoint_id: &str, required_authority: PeerAuthority, profile: SecurityProfile) -> Result<(), LocalServerError> {
+        if profile != SecurityProfile::PrivateCloud || self.execution_class == RemoteExecutionClass::ThisDeviceOnly {
+            return Err(LocalServerError::ScopeDenied(format!("Remote peer dispatch requires PrivateCloud (blocked under {profile:?}).")));
+        }
         if required_authority != self.authority {
             return Err(LocalServerError::ScopeDenied(format!("Peer scope authority {:?} does not permit {:?}.", self.authority, required_authority))); }
         if !self.allowed_endpoint_ids.contains(endpoint_id) {
@@ -836,7 +837,14 @@ mod tests { use super::*;
         assert!(narrowed.authorize_destination("workstation", PeerAuthority::InferenceOnly, SecurityProfile::PrivateCloud).is_err());
         assert!(narrowed.authorize_destination("friend-box", PeerAuthority::InferenceOnly, SecurityProfile::PrivateCloud).is_err());
         assert!(narrowed.authorize_destination("laptop", PeerAuthority::WalletActions, SecurityProfile::PrivateCloud).is_err());
-        assert!(narrowed.authorize_destination("laptop", PeerAuthority::InferenceOnly, SecurityProfile::LocalOnly).is_err()); }
+        assert!(narrowed.authorize_destination("laptop", PeerAuthority::InferenceOnly, SecurityProfile::LocalOnly).is_err());
+        assert!(narrowed.authorize_destination("laptop", PeerAuthority::InferenceOnly, SecurityProfile::AnonCloud).is_err()); }
+    #[test]
+    fn approved_device_scope_blocks_anon_cloud_fail_closed() {
+        let scope = ApprovedDeviceScope::for_owned_inference_devices(["lan-peer-1"]);
+        let err = scope.authorize_destination("lan-peer-1", PeerAuthority::InferenceOnly, SecurityProfile::AnonCloud).unwrap_err();
+        assert!(matches!(err, LocalServerError::ScopeDenied(msg) if msg.contains("PrivateCloud")));
+    }
     #[test]
     fn base64_image_does_not_inflate_context_budget_and_native_local_probes_upgrade_evidence() {
         // 1. A 900 KB base64 PNG data URI with max_tokens=1024 MUST NOT look like 300k text tokens.

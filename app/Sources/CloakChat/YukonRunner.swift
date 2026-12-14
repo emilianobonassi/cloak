@@ -157,13 +157,12 @@ public enum YukonRunner {
     }
 
     public static func installSkill(
-        from url: URL = YukonRunnerConfig.skillURL,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        session: URLSession? = nil
+        from url: URL = YukonRunnerConfig.skillURL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        securityProfile: SecurityProfile = .localOnly, offlineSessionEnforced: Bool = true, session: URLSession? = nil
     ) async throws -> [URL] {
-        guard url.scheme?.lowercased() == "https" else {
-            throw YukonSkillError.downloadFailed("HTTPS is required to download regents-yukon.")
-        }
+        guard url.scheme?.lowercased() == "https" else { throw YukonSkillError.downloadFailed("HTTPS is required to download regents-yukon.") }
+        guard !offlineSessionEnforced else { throw YukonSkillError.downloadFailed("Strict Offline Session is active — skill download is paused.") }
+        guard securityProfile == .privateCloud else { throw YukonSkillError.downloadFailed("Skill download requires All modes (blocked under \(securityProfile.title)).") }
         var req = URLRequest(url: url); req.setValue("text/markdown", forHTTPHeaderField: "Accept")
         let (data, resp) = try await (session ?? ephemeralSkillSession).data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
