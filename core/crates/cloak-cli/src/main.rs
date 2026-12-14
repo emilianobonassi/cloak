@@ -2238,18 +2238,33 @@ fn run_bench(dir: Option<PathBuf>, action: BenchAction) -> CliRes {
                 verified = verify_envelope(&env).ctx("cloak bench submit (verify re-signed)")?;
             }
 
+            let profile_rank = |p: SecurityProfile| match p {
+                SecurityProfile::LocalOnly => 0u8,
+                SecurityProfile::AnonCloud => 1u8,
+                SecurityProfile::PrivateCloud => 2u8,
+            };
             let loaded_cfg = CloakConfig::load_or_default(&config.unwrap_or_else(CloakConfig::default_path));
-            let effective_profile = if loaded_cfg.offline_session_enforced {
+            let base_profile = if loaded_cfg.offline_session_enforced {
                 SecurityProfile::LocalOnly
             } else {
-                match profile {
-                    Some(ref raw) => parse_profile(raw).ok_or_else(|| {
+                loaded_cfg.security_profile()
+            };
+            let effective_profile = match profile {
+                Some(ref raw) => {
+                    let requested = parse_profile(raw).ok_or_else(|| {
                         CliErr::invalid(format!(
                             "cloak bench submit: invalid --profile '{raw}' (expected localOnly|anonCloud|privateCloud)"
                         ))
-                    })?,
-                    None => loaded_cfg.security_profile(),
+                    })?;
+                    if profile_rank(requested) > profile_rank(base_profile) {
+                        return Err(CliErr::fail(format!(
+                            "cloak bench submit: --profile '{raw}' cannot widen active Cloak security posture ({base_profile:?}{}). Update Connections in Cloak Settings to allow submission.",
+                            if loaded_cfg.offline_session_enforced { ", offline session enforced" } else { "" }
+                        )));
+                    }
+                    requested
                 }
+                None => base_profile,
             };
 
             if !yes {
@@ -2447,6 +2462,12 @@ mod tests {
         assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::Inspect { file: saved.path.clone(), json: true }).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::List { json: true }).unwrap(), ExitCode::SUCCESS);
 
+        // Write an explicit PrivateCloud config so narrowing via --profile can be tested cleanly.
+        let priv_cfg_path = dir.path().join("cfg-private.json");
+        let mut priv_cfg = CloakConfig::default();
+        priv_cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        priv_cfg.save(&priv_cfg_path).unwrap();
+
         // Submit without --yes is a dry-run preview (exits 0 without network)
         assert_eq!(
             run_bench(
@@ -2458,7 +2479,7 @@ mod tests {
                     x_handle: None,
                     source_url: None,
                     api_url: DEFAULT_BENCH_API_URL.into(),
-                    config: None,
+                    config: Some(priv_cfg_path.clone()),
                     profile: Some("localOnly".into()),
                     json: true,
                 }
@@ -2477,12 +2498,36 @@ mod tests {
                     x_handle: None,
                     source_url: None,
                     api_url: DEFAULT_BENCH_API_URL.into(),
-                    config: None,
+                    config: Some(priv_cfg_path.clone()),
                     profile: Some(blocked_profile.into()),
                     json: false,
                 },
             );
             assert!(blocked.is_err(), "expected {blocked_profile} to fail closed");
+        }
+
+        // --profile privateCloud MUST NOT widen LocalOnly or AnonCloud config posture.
+        for (name, cfg_profile) in [("cfg-local.json", SecurityProfile::LocalOnly), ("cfg-anon.json", SecurityProfile::AnonCloud)] {
+            let cfg_path = dir.path().join(name);
+            let mut cfg = CloakConfig::default();
+            cfg.set_security_profile(cfg_profile);
+            cfg.save(&cfg_path).unwrap();
+            let err = run_bench(
+                Some(dir.path().to_path_buf()),
+                BenchAction::Submit {
+                    file: saved.path.clone(),
+                    yes: true,
+                    handle: None,
+                    x_handle: None,
+                    source_url: None,
+                    api_url: DEFAULT_BENCH_API_URL.into(),
+                    config: Some(cfg_path),
+                    profile: Some("privateCloud".into()),
+                    json: false,
+                },
+            )
+            .unwrap_err();
+            assert!(err.1.contains("cannot widen"), "expected cannot-widen refusal for {cfg_profile:?}, got: {}", err.1);
         }
     }
 }

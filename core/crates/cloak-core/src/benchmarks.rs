@@ -764,15 +764,47 @@ pub fn validate_payload(payload: &BenchPayload) -> Result<(), BenchError> {
                 "field '{name}' exceeds maximum length ({max_len} chars)"
             )));
         }
-        if val.contains('\n') || val.contains('\r') {
+        if contains_forbidden_control_char(val) {
             return Err(BenchError::PrivacyViolation(format!(
-                "field '{name}' contains multi-line text"
+                "field '{name}' contains disallowed control characters"
             )));
         }
         check_string_safety(val, name)?;
     }
 
     Ok(())
+}
+
+fn contains_forbidden_control_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        matches!(u, 0x00..=0x1F | 0x7F..=0x9F | 0xFFFE | 0xFFFF)
+    })
+}
+
+fn read_regular_file_no_follow(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "benchmark signing key path must be a regular file, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    let mut limited = io::Read::take(file, 4096);
+    io::Read::read_to_end(&mut limited, &mut buf)?;
+    Ok(Some(buf))
 }
 
 // MARK: - Canonicalization, Signing & Verification
@@ -797,8 +829,8 @@ pub fn load_or_create_signing_key(data_dir: &Path) -> Result<Ed25519KeyPair, Ben
     make_owner_only_dir(&bench_dir)?;
     let path = signing_key_path(data_dir);
     with_file_lock(&path, || {
-        match fs::read(&path) {
-            Ok(raw) => {
+        match read_regular_file_no_follow(&path) {
+            Ok(Some(raw)) => {
                 let raw = Zeroizing::new(raw);
                 let _ = set_owner_only_file_permissions(&path);
                 if raw.len() == 32 {
@@ -808,7 +840,7 @@ pub fn load_or_create_signing_key(data_dir: &Path) -> Result<Ed25519KeyPair, Ben
                 Ed25519KeyPair::from_pkcs8(&raw)
                     .map_err(|_| BenchError::SigningKey("corrupt Ed25519 signing key file".into()))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(None) => {
                 let mut seed = Zeroizing::new([0u8; 32]);
                 SystemRandom::new()
                     .fill(seed.as_mut())
@@ -1441,9 +1473,21 @@ async fn execute_loopback_turn(
     let mut peak_ram_gb = current_resident_memory_gb();
 
     if content_type.contains("application/json") {
-        let v: Value = resp
-            .json()
+        const MAX_NON_STREAMING_BYTES: usize = 4 * 1024 * 1024;
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
+            .map_err(|e| BenchError::Endpoint(format!("JSON response read error: {e}")))?
+        {
+            if raw.len().saturating_add(chunk.len()) > MAX_NON_STREAMING_BYTES {
+                return Err(BenchError::Endpoint(
+                    "loopback endpoint JSON response exceeded 4 MiB limit".into(),
+                ));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let v: Value = serde_json::from_slice(&raw)
             .map_err(|e| BenchError::Endpoint(format!("invalid JSON response: {e}")))?;
         let elapsed = started.elapsed().as_millis().max(1) as u64;
         if let Some(p) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
@@ -1608,6 +1652,7 @@ pub async fn run_benchmark(
     let completions_url = chat_completions_url(&cfg.endpoint)?;
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| BenchError::Endpoint(e.to_string()))?;
@@ -1841,6 +1886,7 @@ pub async fn submit_envelope(
     verify_envelope(envelope)?;
     let url = submission_endpoint_url(api_base_url)?;
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .user_agent(format!("Regents-Cloak-CLI/{}", env!("CARGO_PKG_VERSION")));
     if is_strict_loopback_bench_url(&url) {
@@ -1862,9 +1908,11 @@ pub async fn submit_envelope(
         let detail = serde_json::from_str::<Value>(&body)
             .ok()
             .and_then(|v| {
-                v.get("message")
-                    .or_else(|| v.get("error"))
+                v.pointer("/error/message")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| v.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                    .or_else(|| v.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()))
                     .map(String::from)
             })
             .unwrap_or_else(|| body.trim().chars().take(240).collect());
@@ -2179,5 +2227,107 @@ mod tests {
         assert_eq!(receipt.id, "bench_rust_1");
         assert_eq!(receipt.evidence_tier, "cloak_signed");
         assert_eq!(receipt.permalink, "https://regents.sh/cloak/benchmarks/bench_rust_1");
+    }
+
+    #[tokio::test]
+    async fn runner_and_submitter_refuse_http_redirects_and_surface_nested_errors() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use axum::{http::header::LOCATION, routing::get};
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = sign_payload(dir.path(), &sample_payload()).unwrap();
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&followed_hits);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target_url = format!("http://{addr}/followed");
+        let target_run = target_url.clone();
+        let target_submit = target_url.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let loc = target_run.clone();
+                    async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/api/v1/cloak/benchmarks",
+                post(move || {
+                    let loc = target_submit.clone();
+                    async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/nested-err/api/v1/cloak/benchmarks",
+                post(|| async {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        axum::Json(json!({"error": {"code": "invalid_field", "message": "Nested Regents rejection"}})),
+                    )
+                }),
+            )
+            .route(
+                "/followed",
+                get(move || {
+                    let hits = Arc::clone(&hits_for_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let run_cfg = BenchRunConfig {
+            endpoint: format!("http://{addr}"),
+            model_id: "test-model".into(),
+            suite: BenchSuiteKind::SpeedMem,
+            quantization: Some("4-bit".into()),
+            runtime_engine: "Local server".into(),
+            adapter_name: None,
+            draft_model: None,
+            thinking_enabled: false,
+            api_key: None,
+            ..Default::default()
+        };
+        assert!(run_benchmark(dir.path(), &run_cfg).await.is_err());
+        assert!(submit_envelope(&env, SecurityProfile::PrivateCloud, &format!("http://{addr}")).await.is_err());
+        assert_eq!(followed_hits.load(Ordering::SeqCst), 0, "HTTP redirect MUST NOT be followed");
+
+        let nested_err = submit_envelope(
+            &env,
+            SecurityProfile::PrivateCloud,
+            &format!("http://{addr}/nested-err"),
+        )
+        .await
+        .unwrap_err();
+        assert!(nested_err.to_string().contains("Nested Regents rejection"));
+        server.abort();
+    }
+
+    #[test]
+    fn sanitizer_rejects_control_chars_and_signing_key_rejects_symlink() {
+        for bad_char in ['\u{0000}', '\u{001B}', '\u{007F}', '\u{0085}', '\u{FFFE}', '\u{FFFF}'] {
+            let mut p = sample_payload();
+            p.model.display_name = format!("Qwen4{bad_char}35B");
+            assert!(matches!(validate_payload(&p), Err(BenchError::PrivacyViolation(_))));
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let decoy = dir.path().join("decoy.key");
+            fs::write(&decoy, [7u8; 32]).unwrap();
+            let key_path = signing_key_path(dir.path());
+            fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&decoy, &key_path).unwrap();
+            assert!(load_or_create_signing_key(dir.path()).is_err());
+        }
     }
 }

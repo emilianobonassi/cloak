@@ -1,6 +1,8 @@
 import CloakChat
 import CryptoKit
+import Darwin
 import Foundation
+import os
 import Testing
 
 struct LocalBenchmarksTests {
@@ -368,5 +370,129 @@ struct LocalBenchmarksTests {
         #expect(verified.signerKeyID == "cb247899cad509773695c8e6cfd94a769968cd6267dcc3fe56159bc32ccdd4ac")
         #expect(verified.payload.suite.digestSHA256 == CloakBenchConstants.speedMemDigestSHA256)
         #expect(verified.payload.hardware.chip == "Apple M4 Max")
+    }
+
+    @Test func sanitizerRejectsControlCharsAndSigningKeyRefusesSymlink() throws {
+        for scalar in ["\u{0000}", "\u{001B}", "\u{007F}", "\u{0085}", "\u{FFFE}", "\u{FFFF}"] {
+            let bad = samplePayload(displayName: "Qwen4\(scalar)35B")
+            #expect(throws: CloakBenchError.self) {
+                try CloakBenchSanitizer.validate(payload: bad)
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "cloak-bench-symlink-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let decoy = tmpDir.appending(path: "decoy.key")
+        try Data(repeating: 0x07, count: 32).write(to: decoy)
+        let symlinkKey = tmpDir.appending(path: "bench-signing.key")
+        try FileManager.default.createSymbolicLink(at: symlinkKey, withDestinationURL: decoy)
+        #expect(throws: CloakBenchError.self) {
+            _ = try CloakBenchSigner.loadOrCreatePrivateKey(at: symlinkKey)
+        }
+    }
+
+    @Test func submitterSurfacesNestedRegentsErrorMessage() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "cloak-bench-err-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = LocalBenchmarksStore(baseDirectory: tmpDir)
+        let envelope = try CloakBenchSigner.sign(payload: samplePayload(), keyURL: store.signingKeyURL)
+        do {
+            _ = try await LocalBenchmarksSubmitter.submit(
+                envelope: envelope,
+                securityProfile: .privateCloud,
+                baseURL: URL(string: "https://regents.sh")!,
+                cloakVersion: "0.11.0-beta.1"
+            ) { _ in
+                (Data(#"{"error":{"code":"invalid_field","message":"Nested Regents rejection"}}"#.utf8), 422)
+            }
+            Issue.record("Expected invalidResponse for HTTP 422")
+        } catch CloakBenchError.invalidResponse(let detail) {
+            #expect(detail.contains("Nested Regents rejection"))
+        }
+    }
+
+    @Test func runnerAndSubmitterRefuseHTTP302RedirectsWithoutFollowing() async throws {
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        try #require(listenFD >= 0)
+        defer {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            _ = Darwin.close(listenFD)
+        }
+        var yes: Int32 = 1
+        _ = setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in(
+            sin_len: UInt8(MemoryLayout<sockaddr_in>.size),
+            sin_family: sa_family_t(AF_INET),
+            sin_port: 0,
+            sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")),
+            sin_zero: (0, 0, 0, 0, 0, 0, 0, 0)
+        )
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        try #require(bindRes == 0)
+        try #require(Darwin.listen(listenFD, 8) == 0)
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        let followedHits = OSAllocatedUnfairLock(initialState: 0)
+        let serverTask = Task.detached {
+            for _ in 0..<4 {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(listenFD, $0, &clientLen)
+                    }
+                }
+                guard clientFD >= 0 else { break }
+                defer { _ = Darwin.close(clientFD) }
+                var buf = [UInt8](repeating: 0, count: 2048)
+                let n = Darwin.read(clientFD, &buf, buf.count)
+                let reqText = n > 0 ? String(decoding: buf[0..<n], as: UTF8.self) : ""
+                if reqText.contains("/followed") {
+                    followedHits.withLock { $0 += 1 }
+                    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    _ = ok.withCString { Darwin.write(clientFD, $0, strlen($0)) }
+                } else {
+                    let redir = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/followed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    _ = redir.withCString { Darwin.write(clientFD, $0, strlen($0)) }
+                }
+            }
+        }
+        defer { serverTask.cancel() }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "cloak-bench-redir-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = LocalBenchmarksStore(baseDirectory: tmpDir)
+        let runner = LocalBenchmarksRunner(
+            hardware: CloakBenchHardware(chip: "Apple M5 Pro", chipFamily: "M5 Pro", ramGiB: 64, gpuVramGiB: 48, os: "macOS", osVersion: "26.2", arch: "arm64", formFactor: "Mac mini"),
+            cloakVersion: "0.11.0-beta.1",
+            cloakChannel: "macos",
+            keyURL: store.signingKeyURL
+        )
+        let target = BenchmarkTarget(endpointURL: URL(string: "http://127.0.0.1:\(port)")!, modelID: "test-model")
+        await #expect(throws: CloakBenchError.self) {
+            _ = try await runner.run(suite: .speedMem, target: target)
+        }
+
+        let envelope = try CloakBenchSigner.sign(payload: samplePayload(), keyURL: store.signingKeyURL)
+        await #expect(throws: CloakBenchError.self) {
+            _ = try await LocalBenchmarksSubmitter.submit(
+                envelope: envelope,
+                securityProfile: .privateCloud,
+                baseURL: URL(string: "http://127.0.0.1:\(port)")!,
+                cloakVersion: "0.11.0-beta.1"
+            )
+        }
+        #expect(followedHits.withLock { $0 } == 0)
     }
 }

@@ -913,10 +913,17 @@ public enum CloakBenchSanitizer {
             if val.count > maxLen {
                 throw CloakBenchError.privacyViolation("Field '\(name)' exceeds maximum length (\(maxLen) chars).")
             }
-            if val.contains("\n") || val.contains("\r") {
-                throw CloakBenchError.privacyViolation("Field '\(name)' contains multi-line text (possible transcript leak).")
+            if containsForbiddenControlScalar(val) {
+                throw CloakBenchError.privacyViolation("Field '\(name)' contains disallowed control characters.")
             }
             try checkStringSafety(val, fieldName: name)
+        }
+    }
+
+    private static func containsForbiddenControlScalar(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return v <= 0x1F || (0x7F...0x9F).contains(v) || v == 0xFFFE || v == 0xFFFF
         }
     }
 
@@ -1009,21 +1016,48 @@ public enum CloakBenchSigner {
         } catch {
             throw CloakBenchError.signingKeyError("Unable to prepare owner-only key directory: \(error.localizedDescription)")
         }
-        if FileManager.default.fileExists(atPath: keyURL.path) {
-            do {
-                var raw = try Data(contentsOf: keyURL)
-                defer { Places.zeroize(&raw) }
-                // Enforce 0600 permissions even if an older file existed.
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-                guard raw.count == 32 else {
-                    throw CloakBenchError.signingKeyError("Existing signing key has invalid length (\(raw.count) bytes).")
-                }
-                return try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
-            } catch let err as CloakBenchError {
-                throw err
-            } catch {
-                throw CloakBenchError.signingKeyError("Failed to read signing key: \(error.localizedDescription)")
+        let fd = Darwin.open(keyURL.path, O_RDONLY | O_NOFOLLOW)
+        let openErr = errno
+        if fd >= 0 {
+            defer { Darwin.close(fd) }
+            var st = stat()
+            guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                throw CloakBenchError.signingKeyError("Benchmark signing key path must be a regular file.")
             }
+            _ = Darwin.fchmod(fd, 0o600)
+            var buf = [UInt8](repeating: 0, count: 64)
+            defer {
+                buf.withUnsafeMutableBytes { ptr in
+                    if let base = ptr.baseAddress { _ = Darwin.memset_s(base, ptr.count, 0, ptr.count) }
+                }
+            }
+            var total = 0
+            while total < buf.count {
+                let n = buf.withUnsafeMutableBytes { ptr in
+                    Darwin.read(fd, ptr.baseAddress!.advanced(by: total), buf.count - total)
+                }
+                if n < 0 {
+                    let readErr = errno
+                    if readErr == EINTR { continue }
+                    throw CloakBenchError.signingKeyError("Failed to read signing key (errno \(readErr)).")
+                }
+                if n == 0 { break }
+                total += n
+            }
+            guard total == 32 else {
+                throw CloakBenchError.signingKeyError("Existing signing key has invalid length (\(total) bytes).")
+            }
+            var raw = Data(buf[0..<32])
+            defer { Places.zeroize(&raw) }
+            do {
+                return try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+            } catch {
+                throw CloakBenchError.signingKeyError("Failed to decode signing key: \(error.localizedDescription)")
+            }
+        } else if openErr == ELOOP {
+            throw CloakBenchError.signingKeyError("Refused symlink at benchmark signing key path.")
+        } else if openErr != ENOENT {
+            throw CloakBenchError.signingKeyError("Failed to open signing key (errno \(openErr)).")
         }
         let generated = Curve25519.Signing.PrivateKey()
         var raw = generated.rawRepresentation
@@ -2231,12 +2265,14 @@ public struct LocalBenchmarksRunner: Sendable {
             return acc.finalize()
         }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [:]
-        cfg.waitsForConnectivity = false
-        cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 300
-        let session = URLSession(configuration: cfg)
+        let session = URLSession.cloakEphemeralNoRedirect(
+            requestTimeout: 180,
+            resourceTimeout: 300,
+            bypassProxies: true
+        ) { cfg in
+            cfg.waitsForConnectivity = false
+            cfg.httpCookieAcceptPolicy = .never
+        }
         defer { session.invalidateAndCancel() }
 
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
@@ -2260,9 +2296,13 @@ public struct LocalBenchmarksRunner: Sendable {
 
         let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         if contentType.contains("application/json") {
+            let maxNonStreamingBytes = 4 * 1024 * 1024
             var raw = Data()
             for try await b in bytes {
                 try Task.checkCancellation()
+                guard raw.count < maxNonStreamingBytes else {
+                    throw CloakBenchError.invalidResponse("Loopback endpoint JSON response exceeded 4 MiB limit.")
+                }
                 raw.append(b)
             }
             acc.ingestNonStreamingJSON(raw)
@@ -2345,10 +2385,14 @@ public enum LocalBenchmarksSubmitter {
         if let transport {
             (data, statusCode) = try await transport(request)
         } else {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.waitsForConnectivity = false
-            cfg.timeoutIntervalForRequest = 30
-            let session = URLSession(configuration: cfg)
+            let session = URLSession.cloakEphemeralNoRedirect(
+                requestTimeout: 30,
+                resourceTimeout: 30
+            ) { cfg in
+                cfg.waitsForConnectivity = false
+                cfg.httpCookieAcceptPolicy = .never
+                cfg.httpShouldSetCookies = false
+            }
             defer { session.invalidateAndCancel() }
             let (raw, resp) = try await session.data(for: request)
             guard let http = resp as? HTTPURLResponse else {
@@ -2372,6 +2416,8 @@ public enum LocalBenchmarksSubmitter {
 
     private static func extractServerError(from data: Data) -> String? {
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let errObj = obj["error"] as? [String: Any],
+               let msg = errObj["message"] as? String, !msg.isEmpty { return msg }
             if let msg = obj["message"] as? String, !msg.isEmpty { return msg }
             if let err = obj["error"] as? String, !err.isEmpty { return err }
         }
