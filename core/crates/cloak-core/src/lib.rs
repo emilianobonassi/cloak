@@ -126,8 +126,10 @@ pub use agent_task::{
     TaskLines, run_task,
 };
 pub use approval_contract::{
-    APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalRevalidationError, ApprovalStage,
-    ExecutionRevalidationInput, verify_approval_binding_for_execution,
+    APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalRevalidationError,
+    ApprovalSignatureScheme, ApprovalStage, ExecutionRevalidationInput,
+    NormalizedApprovalSignature, normalize_approval_signature_encoding,
+    verify_approval_binding_for_execution,
 };
 pub use agents::{
     AgentAutoWirer, AgentError, ContextMcpWireOutcome, DetectedCodingTool, HarnessLaunchMode,

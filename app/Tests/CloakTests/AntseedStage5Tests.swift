@@ -295,8 +295,49 @@ struct AntseedPostureImmutabilityTests {
         let snapD = PolicySnapshot(policyEpoch: 1, dimensions: dimsD)
         #expect(snapA.postureHash.hasPrefix("preview-sha256:"))
         #expect(!snapA.isAuthoritativeHash)
+        #expect(throws: PersonalAgentHomeError.self) {
+            _ = try snapA.requireAuthoritativeHash()
+        }
         let authSnap = PolicySnapshot(policyEpoch: 1, postureHash: "sha256:" + String(repeating: "a", count: 64), dimensions: dimsA)
         #expect(authSnap.isAuthoritativeHash)
+        #expect((try? authSnap.requireAuthoritativeHash().rawValue) == authSnap.postureHash)
+        let v3Binding = ApprovalBindingV3(
+            approvalId: UUID(),
+            operationKind: "cloak_pack_save_handoff",
+            stage: .finalPublish,
+            destination: "Pack Private Handoffs/notes.md",
+            artifactOrArgsSha256: "sha256:" + String(repeating: "b", count: 64),
+            maxCostMicroUsd: 0,
+            currency: "NONE",
+            expiresAtRfc3339: "2099-01-01T00:00:00Z",
+            policyEpoch: 1,
+            postureHash: authSnap.postureHash,
+            challengeNonce: "nonce-1",
+            approvingPrincipalId: principal.principalId,
+            approvingDeviceId: "local-desktop"
+        )
+        let boundProp = WorkProposal(
+            principalId: principal.principalId,
+            opId: "cloak_pack_save_handoff",
+            policyEpoch: 1,
+            postureHash: authSnap.postureHash,
+            stateSnapshotHash: "sha256:" + String(repeating: "c", count: 64),
+            proposalHash: "sha256:" + String(repeating: "d", count: 64),
+            plainEnglishSummary: "Save notes",
+            exactEffect: "Save file",
+            reversibility: .locallyReversible,
+            destinationLabel: "Pack Private Handoffs/notes.md",
+            costCeilingMicroUsd: 0,
+            expiresAt: Date().addingTimeInterval(300),
+            approvalBindingV3: v3Binding
+        )
+        #expect((try? boundProp.validateBindingV3ForApproval(livePolicy: authSnap, expectedStage: .finalPublish)) != nil)
+        #expect(throws: PersonalAgentHomeError.self) {
+            try boundProp.validateBindingV3ForApproval(livePolicy: authSnap, expectedStage: .claimOrFund)
+        }
+        #expect(throws: PersonalAgentHomeError.self) {
+            try boundProp.validateBindingV3ForApproval(livePolicy: snapA, expectedStage: .finalPublish)
+        }
         #expect(Set([snapA.postureHash, snapB.postureHash, snapC.postureHash, snapD.postureHash]).count == 4)
 
         // 1. Local teardown (`networkRequirement == .none`) succeeds under LocalOnly and even when appsPaused == true.

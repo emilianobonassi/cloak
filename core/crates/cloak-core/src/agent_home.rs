@@ -504,9 +504,37 @@ pub struct Proposal {
     pub cost_ceiling_micro_usd: u64,
     pub expires_at: DateTime<Utc>,
     pub status: ProposalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_binding_v3: Option<crate::approval_contract::ApprovalBindingV3>,
 }
 
 impl Proposal {
+    /// Execution-time `ApprovalBindingV3` revalidation gate (when a v3 binding is attached).
+    pub fn verify_approval_binding_v3(
+        &self,
+        live_policy: &PolicySnapshot,
+        expected_stage: crate::approval_contract::ApprovalStage,
+        live_artifact_or_args_sha256: &str,
+        actual_cost_micro_usd: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(), AgentHomeError> {
+        let Some(binding) = &self.approval_binding_v3 else {
+            return Ok(());
+        };
+        let input = crate::approval_contract::ExecutionRevalidationInput {
+            live_policy,
+            expected_operation_kind: &self.op_id,
+            expected_stage,
+            expected_destination: &self.destination_label,
+            live_artifact_or_args_sha256,
+            actual_cost_micro_usd,
+            expected_currency: &binding.currency,
+            now,
+        };
+        crate::approval_contract::verify_approval_binding_for_execution(binding, &input)
+            .map_err(|err| AgentHomeError::integrity(err.code(), err.to_string()))
+    }
+
     /// Strict exact-epoch, exact-state-hash, owner-only approval verification.
     pub fn verify_approval(
         &self,
@@ -524,7 +552,29 @@ impl Proposal {
             || AgentHomeError::integrity("policy_epoch_drift", "Security posture changed since rehearsal; proposal is stale."),
         )?;
         ensure(live_state_snapshot_hash == self.state_snapshot_hash, || AgentHomeError::integrity("state_snapshot_drift", "Project state changed since rehearsal; proposal is stale."))?;
-        ensure(expected_proposal_hash == self.proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Approved digest does not match rehearsed proposalHash."))
+        ensure(expected_proposal_hash == self.proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Approved digest does not match rehearsed proposalHash."))?;
+        if self.approval_binding_v3.is_some() {
+            let live_digest = self
+                .touched_resources
+                .first()
+                .and_then(|r| r.content_sha256.as_deref())
+                .map(|raw| {
+                    if raw.starts_with("sha256:") {
+                        raw.to_string()
+                    } else {
+                        format!("sha256:{raw}")
+                    }
+                })
+                .unwrap_or_else(|| self.proposal_hash.clone());
+            self.verify_approval_binding_v3(
+                live_policy,
+                crate::approval_contract::ApprovalStage::from_op_id(&self.op_id),
+                &live_digest,
+                self.cost_ceiling_micro_usd,
+                now,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1103,8 +1153,26 @@ impl ProjectContextPackStore {
             .unwrap_or_else(|| format!("Pack Private Handoffs/{file_name}"));
         let content_sha256 = sha256_hex(clean_content.as_bytes());
         let proposal_hash = handoff_proposal_hash(pack.project_id, &pack.pack_sha256, &file_name, clean_title, &content_sha256, policy)?;
+        let proposal_id = Uuid::new_v4();
+        let expires_at = now + Duration::seconds(MAX_PROPOSAL_TTL_SECS);
+        let approval_binding_v3 = crate::approval_contract::ApprovalBindingV3 {
+            schema_version: crate::approval_contract::APPROVAL_BINDING_SCHEMA_VERSION,
+            approval_id: proposal_id,
+            operation_kind: "cloak_pack_save_handoff".into(),
+            stage: crate::approval_contract::ApprovalStage::FinalPublish,
+            destination: dest_label.clone(),
+            artifact_or_args_sha256: format!("sha256:{content_sha256}"),
+            max_cost_micro_usd: 0,
+            currency: "NONE".into(),
+            expires_at_rfc3339: expires_at.to_rfc3339(),
+            policy_epoch: policy.policy_epoch,
+            posture_hash: policy.posture_hash.clone(),
+            challenge_nonce: Uuid::new_v4().to_string(),
+            approving_principal_id: principal.principal_id,
+            approving_device_id: "local-desktop".into(),
+        };
         let proposal = Proposal {
-            proposal_id: Uuid::new_v4(),
+            proposal_id,
             principal_id: principal.principal_id,
             project_id: Some(pack.project_id),
             op_id: "cloak_pack_save_handoff".into(),
@@ -1126,8 +1194,9 @@ impl ProjectContextPackStore {
             redacted_term_count,
             destination_label: dest_label,
             cost_ceiling_micro_usd: 0,
-            expires_at: now + Duration::seconds(MAX_PROPOSAL_TTL_SECS),
+            expires_at,
             status: ProposalStatus::Pending,
+            approval_binding_v3: Some(approval_binding_v3),
         };
         // Persist owner-only 0600 staged draft BEFORE inserting proposal into packs.json so no Pending proposal
         // exists without its cryptographically bound staged draft; clean up draft on store failure and prune evicted drafts.
@@ -1315,8 +1384,19 @@ impl ProjectContextPackStore {
             }
             let expected_sha = s.proposals[prop_idx].touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
             ensure(content_sha256 == expected_sha, || AgentHomeError::integrity("content_digest_mismatch", "Committed handoff bytes differ from rehearsed proposal."))?;
+            let live_prefixed_sha = format!("sha256:{content_sha256}");
+            s.proposals[prop_idx].verify_approval_binding_v3(
+                live_policy,
+                crate::approval_contract::ApprovalStage::FinalPublish,
+                &live_prefixed_sha,
+                0,
+                now,
+            )?;
             let recomputed = handoff_proposal_hash(pack.project_id, &pack.pack_sha256, &slug, clean_title, &content_sha256, live_policy)?;
             ensure(recomputed == s.proposals[prop_idx].proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Committed title or payload differs from rehearsed proposalHash."))?;
+            if let Some(binding) = s.proposals[prop_idx].approval_binding_v3.as_mut() {
+                binding.approving_principal_id = approver.principal_id;
+            }
             s.proposals[prop_idx].status = ProposalStatus::Approved;
             Ok(Ok((s.proposals[prop_idx].clone(), pack)))
         })?;
@@ -1606,4 +1686,109 @@ fn read_file_no_follow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AgentHo
     file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
     ensure(buf.len() <= max_bytes, || AgentHomeError::integrity("handoff_too_large", "Handoff artifact exceeds maximum size limit."))?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod approval_binding_v3_enforcement_tests {
+    use super::*;
+    use crate::approval_contract::ApprovalStage;
+
+    #[test]
+    fn staged_handoff_proposal_attaches_and_enforces_approval_binding_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let policy = PolicyEpochStore::open(dir.path()).observe(PolicyDimensions::default(), now).unwrap();
+        let mut store = ProjectContextPackStore::open(dir.path()).unwrap();
+        let project_id = Uuid::new_v4();
+        let pack = store
+            .upsert_pack(
+                ProjectContextPack {
+                    project_id,
+                    name: "Enforced Handoff".into(),
+                    pack_version: 1,
+                    pack_sha256: String::new(),
+                    approved_folders: vec![],
+                    output_folder: None,
+                    private_terms: vec![],
+                    local_notes: "ApprovalBindingV3 live execution revalidation test.".into(),
+                    allowed_providers: vec![],
+                    max_task_cost_micro_usd: None,
+                    handoff_artifacts: vec![],
+                    updated_at: now,
+                },
+                now,
+            )
+            .unwrap();
+        let proposer = Principal {
+            principal_id: Uuid::new_v4(),
+            kind: PrincipalKind::LocalApp,
+            label: "Claude Code".into(),
+            parent_principal_id: None,
+            harness_id: Some("claude-code".into()),
+        };
+        let owner = Principal {
+            principal_id: Uuid::new_v4(),
+            kind: PrincipalKind::Owner,
+            label: "Sean".into(),
+            parent_principal_id: None,
+            harness_id: None,
+        };
+
+        let prop = store
+            .rehearse_handoff(
+                &proposer,
+                &policy,
+                pack.project_id,
+                "Phase 2 Notes",
+                "Verified exact-effect handoff payload.",
+                now,
+            )
+            .unwrap();
+        let binding = prop.approval_binding_v3.as_ref().expect("v3 binding attached");
+        assert_eq!(binding.schema_version, 3);
+        assert_eq!(binding.stage, ApprovalStage::FinalPublish);
+        assert_eq!(binding.policy_epoch, policy.policy_epoch);
+        assert_eq!(binding.posture_hash, policy.posture_hash);
+
+        // ClaimOrFund binding MUST NEVER authorize FinalPublish handoff execution.
+        let mut wrong_stage = prop.clone();
+        wrong_stage.approval_binding_v3.as_mut().unwrap().stage = ApprovalStage::ClaimOrFund;
+        let err = wrong_stage
+            .verify_approval(&policy, &pack.pack_sha256, &prop.proposal_hash, &owner, now)
+            .unwrap_err();
+        assert_eq!(err.code(), "approval_stage_mismatch");
+
+        // Non-authoritative preview posture hash MUST fail closed even if both sides match.
+        let mut preview_policy = policy.clone();
+        preview_policy.posture_hash = format!("preview-{}", policy.posture_hash);
+        let preview_err = prop
+            .verify_approval(&preview_policy, &pack.pack_sha256, &prop.proposal_hash, &owner, now)
+            .unwrap_err();
+        assert_eq!(preview_err.code(), "policy_epoch_drift");
+        let mut preview_prop = prop.clone();
+        preview_prop.posture_hash = preview_policy.posture_hash.clone();
+        preview_prop.approval_binding_v3.as_mut().unwrap().posture_hash =
+            preview_policy.posture_hash.clone();
+        let forged_preview_err = preview_prop
+            .verify_approval(&preview_policy, &pack.pack_sha256, &prop.proposal_hash, &owner, now)
+            .unwrap_err();
+        assert_eq!(forged_preview_err.code(), "approval_invalid_field");
+
+        // Valid owner approval with authoritative policy passes execution-time revalidation.
+        let outcome = store
+            .approve_staged_handoff_proposal(prop.proposal_id, &prop.proposal_hash, &owner, &policy, now)
+            .unwrap();
+        assert!(outcome.receipt.verify());
+        let saved = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.proposal_id == prop.proposal_id)
+            .unwrap();
+        assert_eq!(saved.status, ProposalStatus::Approved);
+        assert_eq!(
+            saved.approval_binding_v3.as_ref().map(|b| b.approving_principal_id),
+            Some(owner.principal_id)
+        );
+    }
 }

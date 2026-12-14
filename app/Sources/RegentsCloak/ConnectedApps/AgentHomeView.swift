@@ -97,6 +97,8 @@ final class AgentHomeStore {
         let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
         do {
             let freshPolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            _ = try freshPolicy.requireAuthoritativeHash()
+            try proposal.validateBindingV3ForApproval(livePolicy: freshPolicy, expectedStage: .finalPublish)
             let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
             let outcome = try await PersonalAgentHomeClient.approveStagedHandoff(StagedHandoffApproveRequest(
                 dataDir: dir,

@@ -28,9 +28,15 @@ class CapabilityManifestTests(unittest.TestCase):
         by_id = {c["id"]: c for c in manifest["capabilities"]}
         self.assertEqual(by_id["strict_offline_pauses_updates"]["statusTier"], "enforced")
         self.assertIn("Updates.swift", by_id["strict_offline_pauses_updates"]["enforcementSite"])
-        # Unwired contract modules MUST report "implemented", never overstated "enforced".
+        # Phase 2 wired desktop runtime enforcement gates report "enforced".
         for cap_id in (
+            "authoritative_policy_hash",
             "exact_effect_approval_binding_v3",
+            "universal_memory_governor",
+        ):
+            self.assertEqual(by_id[cap_id]["statusTier"], "enforced", f"{cap_id} must report enforced once wired into runtime callers")
+        # Unwired contract modules MUST still report "implemented", never overstated "enforced".
+        for cap_id in (
             "property_matched_route_failover",
             "tuf_signed_attestation_pin_updates",
             "bounded_observation_receipts_v2",

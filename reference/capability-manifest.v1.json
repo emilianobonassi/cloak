@@ -89,14 +89,15 @@
       "release": "0.11.0-beta",
       "featureGate": "none",
       "runtimePackDependency": null,
-      "defaultState": "rust_jcs_authoritative",
+      "defaultState": "rust_jcs_authoritative_enforced",
       "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:PolicyDimensions::canonical_hash",
       "verificationEvidence": [
         "core/crates/cloak-core/src/jcs.rs",
-        "reference/fixtures/jcs-policy-vectors.v1.json"
+        "reference/fixtures/jcs-policy-vectors.v1.json",
+        "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift"
       ],
-      "statusTier": "implemented",
-      "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative hashes; Swift AuthoritativePolicyHash & throwing localPreviewDigest() boundary is implemented and verified against shared fixtures (pending full live Rust/Swift build slot)."
+      "statusTier": "enforced",
+      "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative posture hashes; macOS AgentHomeView enforces requireAuthoritativeHash() before proposal approval and Rust verify_approval() rejects non-authoritative preview digests fail-closed."
     },
     {
       "id": "exact_effect_approval_binding_v3",
@@ -105,14 +106,16 @@
       "release": "0.11.0-beta",
       "featureGate": "none",
       "runtimePackDependency": null,
-      "defaultState": "contract_implemented_pending_full_dispatch_cutover",
-      "enforcementSite": "core/crates/cloak-core/src/approval_contract.rs",
+      "defaultState": "desktop_execution_revalidation_enforced",
+      "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:Proposal::verify_approval_binding_v3",
       "verificationEvidence": [
+        "core/crates/cloak-core/src/agent_home.rs#approval_binding_v3_enforcement_tests",
+        "core/crates/cloak-core/src/approval_contract.rs#tests",
         "handoff/companion_v3_test.go",
         "reference/fixtures/jcs-policy-vectors.v1.json"
       ],
-      "statusTier": "implemented",
-      "releaseDeltaNote": "Contract implemented across Rust, Swift, Go handoff (decision-bound v3 verifier), iOS, and Android; desktop UI/caller cutover from v1/v2 to v3 execution-time revalidation is queued after compiled verification."
+      "statusTier": "enforced",
+      "releaseDeltaNote": "Desktop Personal Agent Home attaches ApprovalBindingV3 on rehearsed handoff proposals and enforces execution-time revalidation (stage, epoch, posture hash, artifact SHA-256) in Rust agent_home.rs + macOS AgentHomeView; mobile iOS/Android auto-v3 dispatch follows after macOS Phase 2 + companion Area #8."
     },
     {
       "id": "universal_memory_governor",
@@ -121,13 +124,15 @@
       "release": "0.11.0-beta",
       "featureGate": "none",
       "runtimePackDependency": null,
-      "defaultState": "heavy_and_auxiliary_admission_enforced_work_leases_implemented",
-      "enforcementSite": "core/crates/cloak-core/src/memory_governor.rs",
+      "defaultState": "heavy_auxiliary_and_macos_work_leases_enforced",
+      "enforcementSite": "core/crates/cloak-ffi/src/handles.rs:MemoryGovernor",
       "verificationEvidence": [
-        "core/crates/cloak-core/src/memory_governor.rs#tests"
+        "core/crates/cloak-core/src/memory_governor.rs#tests",
+        "core/crates/cloak-ffi/src/handles.rs#work_lease_tests",
+        "app/Sources/CloakSupervisor/Supervisor.swift"
       ],
-      "statusTier": "implemented",
-      "releaseDeltaNote": "Closed auxiliary and heavy reacquire-resize bypasses in MemoryGovernor and implemented 5-tier LeasePriority, single-GPU WorkLeaseKind default, and ModelEvictionOwnershipRegistry; Work-host caller wiring and live compiled tests are queued."
+      "statusTier": "enforced",
+      "releaseDeltaNote": "MemoryGovernor enforces auxiliary and heavy reacquire-resize admission over FFI and coordinates single active background GPU-serving Work leases + foreground preemption across macOS Darkbloom, Antseed Colony, and Malibu via Supervisor."
     },
     {
       "id": "property_matched_route_failover",
