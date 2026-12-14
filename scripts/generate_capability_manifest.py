@@ -55,16 +55,46 @@ def build_manifest() -> dict[str, object]:
     live_mem_fail_closed = "measurement_failed" in bench_py and "valid_samples" in bench_py
 
     mem_gov_rs = _read("core/crates/cloak-core/src/memory_governor.rs")
-    gov_unified_admission = "try_acquire_auxiliary" in mem_gov_rs or "LeasePriority" in mem_gov_rs
+    handles_rs = _read("core/crates/cloak-ffi/src/handles.rs")
+    supervisor_swift = _read("app/Sources/CloakSupervisor/Supervisor.swift")
+    darkbloom_swift = _read("app/Sources/CloakDarkbloom/DarkbloomMode.swift")
+    colony_swift = _read("app/Sources/CloakAntseed/ColonyWorker.swift")
+    malibu_store_swift = _read("app/Sources/RegentsCloak/LocalWork/MalibuStore.swift")
+    app_delegate_swift = _read("app/Sources/RegentsCloak/App/AppDelegate.swift")
+    gov_unified_admission = "try_acquire_auxiliary" in mem_gov_rs and "try_acquire_work_lease" in mem_gov_rs
+    gov_work_hosts_enforced = (
+        gov_unified_admission
+        and '"try_acquire_work_lease"' in handles_rs
+        and "try_acquire_auxiliary" in handles_rs
+        and "acquireWorkLease" in supervisor_swift
+        and "preemptWorkLeases" in supervisor_swift
+        and "acquireWorkLease" in darkbloom_swift
+        and "acquireWorkLease" in colony_swift
+        and "acquireWorkLease" in malibu_store_swift
+        and "registerWorkLeasePreemptionHandler" in app_delegate_swift
+    )
 
     agent_home_rs = _read("core/crates/cloak-core/src/agent_home.rs")
     has_jcs_policy_hash = "sha256_prefixed_jcs" in agent_home_rs
 
     personal_home_swift = _read("app/Sources/CloakControl/PersonalAgentHome.swift")
+    agent_home_view_swift = _read("app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift")
     swift_consumes_authoritative = "AuthoritativePolicyHash" in personal_home_swift
+    authoritative_hash_enforced = (
+        has_jcs_policy_hash
+        and swift_consumes_authoritative
+        and "requireAuthoritativeHash" in personal_home_swift
+        and "requireAuthoritativeHash()" in agent_home_view_swift
+    )
 
     route_elig_exists = (ROOT / "core/crates/cloak-core/src/route_eligibility.rs").is_file()
     approval_v3_exists = (ROOT / "core/crates/cloak-core/src/approval_contract.rs").is_file()
+    approval_v3_enforced = (
+        approval_v3_exists
+        and "verify_approval_binding_for_execution" in agent_home_rs
+        and "approval_binding_v3" in agent_home_rs
+        and "validateBindingV3ForApproval" in agent_home_view_swift
+    )
     obs_receipt_exists = (ROOT / "core/crates/cloak-core/src/observation_receipt.rs").is_file()
     pin_updates_exists = (ROOT / "core/crates/cloak-core/src/pin_updates.rs").is_file()
 
@@ -131,11 +161,15 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "rust_jcs_authoritative",
+            "defaultState": "rust_jcs_authoritative_enforced",
             "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:PolicyDimensions::canonical_hash",
-            "verificationEvidence": ["core/crates/cloak-core/src/jcs.rs", "reference/fixtures/jcs-policy-vectors.v1.json"],
-            "statusTier": "implemented" if (has_jcs_policy_hash and swift_consumes_authoritative) else "documented",
-            "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative hashes; Swift AuthoritativePolicyHash & throwing localPreviewDigest() boundary is implemented and verified against shared fixtures (pending full live Rust/Swift build slot).",
+            "verificationEvidence": [
+                "core/crates/cloak-core/src/jcs.rs",
+                "reference/fixtures/jcs-policy-vectors.v1.json",
+                "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift",
+            ],
+            "statusTier": "enforced" if authoritative_hash_enforced else ("implemented" if (has_jcs_policy_hash and swift_consumes_authoritative) else "documented"),
+            "releaseDeltaNote": "Rust RFC 8785 JCS produces authoritative posture hashes; macOS AgentHomeView enforces requireAuthoritativeHash() before proposal approval and Rust verify_approval() rejects non-authoritative preview digests fail-closed.",
         },
         {
             "id": "exact_effect_approval_binding_v3",
@@ -144,11 +178,16 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "contract_implemented_pending_full_dispatch_cutover",
-            "enforcementSite": "core/crates/cloak-core/src/approval_contract.rs",
-            "verificationEvidence": ["handoff/companion_v3_test.go", "reference/fixtures/jcs-policy-vectors.v1.json"],
-            "statusTier": "implemented" if approval_v3_exists else "documented",
-            "releaseDeltaNote": "Contract implemented across Rust, Swift, Go handoff (decision-bound v3 verifier), iOS, and Android; desktop UI/caller cutover from v1/v2 to v3 execution-time revalidation is queued after compiled verification.",
+            "defaultState": "desktop_execution_revalidation_enforced",
+            "enforcementSite": "core/crates/cloak-core/src/agent_home.rs:Proposal::verify_approval_binding_v3",
+            "verificationEvidence": [
+                "core/crates/cloak-core/src/agent_home.rs#approval_binding_v3_enforcement_tests",
+                "core/crates/cloak-core/src/approval_contract.rs#tests",
+                "handoff/companion_v3_test.go",
+                "reference/fixtures/jcs-policy-vectors.v1.json",
+            ],
+            "statusTier": "enforced" if approval_v3_enforced else ("implemented" if approval_v3_exists else "documented"),
+            "releaseDeltaNote": "Desktop Personal Agent Home attaches ApprovalBindingV3 on rehearsed handoff proposals and enforces execution-time revalidation (stage, epoch, posture hash, artifact SHA-256) in Rust agent_home.rs + macOS AgentHomeView; mobile iOS/Android auto-v3 dispatch follows after macOS Phase 2 + companion Area #8.",
         },
         {
             "id": "universal_memory_governor",
@@ -157,11 +196,15 @@ def build_manifest() -> dict[str, object]:
             "release": f"{mac_ver}-beta",
             "featureGate": "none",
             "runtimePackDependency": None,
-            "defaultState": "heavy_and_auxiliary_admission_enforced_work_leases_implemented",
-            "enforcementSite": "core/crates/cloak-core/src/memory_governor.rs",
-            "verificationEvidence": ["core/crates/cloak-core/src/memory_governor.rs#tests"],
-            "statusTier": "implemented" if gov_unified_admission else "documented",
-            "releaseDeltaNote": "Closed auxiliary and heavy reacquire-resize bypasses in MemoryGovernor and implemented 5-tier LeasePriority, single-GPU WorkLeaseKind default, and ModelEvictionOwnershipRegistry; Work-host caller wiring and live compiled tests are queued.",
+            "defaultState": "heavy_auxiliary_and_macos_work_leases_enforced",
+            "enforcementSite": "core/crates/cloak-ffi/src/handles.rs:MemoryGovernor",
+            "verificationEvidence": [
+                "core/crates/cloak-core/src/memory_governor.rs#tests",
+                "core/crates/cloak-ffi/src/handles.rs#work_lease_tests",
+                "app/Sources/CloakSupervisor/Supervisor.swift",
+            ],
+            "statusTier": "enforced" if gov_work_hosts_enforced else ("implemented" if gov_unified_admission else "documented"),
+            "releaseDeltaNote": "MemoryGovernor enforces auxiliary and heavy reacquire-resize admission over FFI and coordinates single active background GPU-serving Work leases + foreground preemption across macOS Darkbloom, Antseed Colony, and Malibu via Supervisor.",
         },
         {
             "id": "property_matched_route_failover",

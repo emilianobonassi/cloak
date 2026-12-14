@@ -135,9 +135,18 @@ public struct LocalPreviewDigest: Equatable, Hashable, Sendable {
     public let rawValue: String
 }
 
-public enum PersonalAgentHomeError: Error, Equatable, Sendable {
+public enum PersonalAgentHomeError: LocalizedError, Equatable, Sendable {
     case encodingFailed(String)
     case invalidAuthoritativeHash(String)
+    case approvalBindingMismatch(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .encodingFailed(let msg): "Failed to encode policy snapshot: \(msg)"
+        case .invalidAuthoritativeHash: "Policy snapshot lacks an authoritative Rust RFC 8785 JCS posture hash."
+        case .approvalBindingMismatch(let msg): msg
+        }
+    }
 }
 
 /// Two-stage approval separation: `claimOrFund` can never authorize `finalPublish`.
@@ -194,6 +203,15 @@ public struct PolicySnapshot: Codable, Equatable, Hashable, Sendable {
     public var authoritativeHash: AuthoritativePolicyHash? {
         guard isAuthoritativeHash else { return nil }
         return try? AuthoritativePolicyHash(fromRustWire: postureHash)
+    }
+
+    /// Requires a Rust-produced RFC 8785 JCS `AuthoritativePolicyHash` before any authorization
+    /// decision, rejecting non-authoritative local `preview-sha256:` digests fail-closed.
+    public func requireAuthoritativeHash() throws -> AuthoritativePolicyHash {
+        guard let hash = authoritativeHash else {
+            throw PersonalAgentHomeError.invalidAuthoritativeHash(postureHash)
+        }
+        return hash
     }
 
     public var securityProfile: String { dimensions.securityProfile }
@@ -399,6 +417,7 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
     public let costCeilingMicroUsd: UInt64
     public let expiresAt: Date
     public var status: WorkProposalStatus
+    public let approvalBindingV3: ApprovalBindingV3?
     public var id: UUID { proposalId }
 
     public init(
@@ -419,7 +438,8 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
         destinationLabel: String,
         costCeilingMicroUsd: UInt64,
         expiresAt: Date,
-        status: WorkProposalStatus = .pending
+        status: WorkProposalStatus = .pending,
+        approvalBindingV3: ApprovalBindingV3? = nil
     ) {
         self.proposalId = proposalId
         self.principalId = principalId
@@ -439,6 +459,26 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
         self.costCeilingMicroUsd = costCeilingMicroUsd
         self.expiresAt = Date(timeIntervalSince1970: floor(expiresAt.timeIntervalSince1970))
         self.status = status
+        self.approvalBindingV3 = approvalBindingV3
+    }
+
+    /// Client-side pre-flight guard complementing Rust execution-time `ApprovalBindingV3` revalidation.
+    public func validateBindingV3ForApproval(
+        livePolicy: PolicySnapshot,
+        expectedStage: ApprovalStage
+    ) throws {
+        let authHash = try livePolicy.requireAuthoritativeHash()
+        guard let binding = approvalBindingV3 else { return }
+        guard binding.schemaVersion == 3 else {
+            throw PersonalAgentHomeError.approvalBindingMismatch("Unsupported approval binding schema v\(binding.schemaVersion).")
+        }
+        guard binding.stage == expectedStage else {
+            throw PersonalAgentHomeError.approvalBindingMismatch("Approval stage \(binding.stage.rawValue) cannot authorize \(expectedStage.rawValue).")
+        }
+        guard binding.policyEpoch == livePolicy.policyEpoch,
+              binding.postureHash == authHash.rawValue else {
+            throw PersonalAgentHomeError.approvalBindingMismatch("Security posture changed since rehearsal; refresh and review before approving.")
+        }
     }
 }
 

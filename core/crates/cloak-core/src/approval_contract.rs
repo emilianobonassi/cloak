@@ -30,6 +30,109 @@ pub enum ApprovalStage {
     Configure,
 }
 
+impl ApprovalStage {
+    /// Classifies an operation identifier into its default exact-effect approval stage.
+    pub fn from_op_id(op_id: &str) -> Self {
+        let lower = op_id.trim().to_ascii_lowercase();
+        if lower.contains("handoff")
+            || lower.contains("publish")
+            || lower.contains("submit")
+            || lower.contains("post")
+        {
+            Self::FinalPublish
+        } else if lower.contains("claim")
+            || lower.contains("fund")
+            || lower.contains("transfer")
+            || lower.contains("sweep")
+            || lower.contains("stake")
+        {
+            Self::ClaimOrFund
+        } else if lower.contains("config")
+            || lower.contains("policy")
+            || lower.contains("setting")
+            || lower.contains("grant")
+        {
+            Self::Configure
+        } else {
+            Self::Execute
+        }
+    }
+}
+
+/// Canonical signature scheme decoded from desktop/mobile companion signature prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalSignatureScheme {
+    EcdsaP256Sha256,
+    Ed25519,
+    Raw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedApprovalSignature {
+    pub scheme: ApprovalSignatureScheme,
+    pub encoded_payload: String,
+}
+
+/// Normalizes desktop, iOS (`ecdsa-p256-sha256=`), Android (`ecdsa-p256-sha256=`), and Go companion
+/// (`p256-der-base64:`, `p256-raw-base64:`, `ed25519-base64:`) approval signature encodings into a
+/// single canonical scheme + base64/hex payload representation.
+pub fn normalize_approval_signature_encoding(
+    raw: &str,
+) -> Result<NormalizedApprovalSignature, ApprovalRevalidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApprovalRevalidationError::InvalidField("signature"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("ecdsa-p256-sha256=") {
+        (
+            ApprovalSignatureScheme::EcdsaP256Sha256,
+            &trimmed["ecdsa-p256-sha256=".len()..],
+        )
+    } else if lower.starts_with("p256-der-base64:") {
+        (
+            ApprovalSignatureScheme::EcdsaP256Sha256,
+            &trimmed["p256-der-base64:".len()..],
+        )
+    } else if lower.starts_with("p256-raw-base64:") {
+        (
+            ApprovalSignatureScheme::EcdsaP256Sha256,
+            &trimmed["p256-raw-base64:".len()..],
+        )
+    } else if lower.starts_with("p256-x963-base64:") {
+        (
+            ApprovalSignatureScheme::EcdsaP256Sha256,
+            &trimmed["p256-x963-base64:".len()..],
+        )
+    } else if lower.starts_with("p256-spki-base64:") {
+        (
+            ApprovalSignatureScheme::EcdsaP256Sha256,
+            &trimmed["p256-spki-base64:".len()..],
+        )
+    } else if lower.starts_with("ed25519-base64:") {
+        (
+            ApprovalSignatureScheme::Ed25519,
+            &trimmed["ed25519-base64:".len()..],
+        )
+    } else {
+        (ApprovalSignatureScheme::Raw, trimmed)
+    };
+    let payload = rest.trim();
+    let valid_chars = !payload.is_empty()
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+    if !valid_chars {
+        return Err(ApprovalRevalidationError::InvalidField("signature"));
+    }
+    Ok(NormalizedApprovalSignature {
+        scheme,
+        encoded_payload: payload.to_string(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalBindingV3 {
@@ -360,6 +463,42 @@ mod tests {
         assert_eq!(
             verify_approval_binding_for_execution(&binding, &exp_in).unwrap_err().code(),
             "approval_expired"
+        );
+    }
+
+    #[test]
+    fn signature_prefix_normalization_handles_ios_android_and_go_companion_encodings() {
+        let ios = normalize_approval_signature_encoding("ecdsa-p256-sha256=MEUCIQAB+c/=").unwrap();
+        assert_eq!(ios.scheme, ApprovalSignatureScheme::EcdsaP256Sha256);
+        assert_eq!(ios.encoded_payload, "MEUCIQAB+c/=");
+
+        let go_p256 = normalize_approval_signature_encoding("p256-der-base64:MEUCIQAB").unwrap();
+        assert_eq!(go_p256.scheme, ApprovalSignatureScheme::EcdsaP256Sha256);
+        assert_eq!(go_p256.encoded_payload, "MEUCIQAB");
+
+        let go_ed = normalize_approval_signature_encoding("ed25519-base64:AAAA").unwrap();
+        assert_eq!(go_ed.scheme, ApprovalSignatureScheme::Ed25519);
+        assert_eq!(go_ed.encoded_payload, "AAAA");
+
+        assert!(normalize_approval_signature_encoding("ecdsa-p256-sha256=").is_err());
+        assert!(normalize_approval_signature_encoding("   ").is_err());
+        assert!(normalize_approval_signature_encoding("bad sig!").is_err());
+
+        assert_eq!(
+            ApprovalStage::from_op_id("cloak_pack_save_handoff"),
+            ApprovalStage::FinalPublish
+        );
+        assert_eq!(
+            ApprovalStage::from_op_id("tm.claim"),
+            ApprovalStage::ClaimOrFund
+        );
+        assert_eq!(
+            ApprovalStage::from_op_id("policy.update"),
+            ApprovalStage::Configure
+        );
+        assert_eq!(
+            ApprovalStage::from_op_id("malibu.start"),
+            ApprovalStage::Execute
         );
     }
 }
