@@ -628,6 +628,75 @@ export interface LocalTorrentInspectDto {
   magnet?: { infohashV1: string; infohashV2?: string | null; isHybridV2?: boolean; displayName: string | null; trackerHints: string[]; webseedHints?: string[]; trustBadge: string; note: string };
 }
 
+export interface AgentHomePolicySnapshotDto {
+  policyEpoch: number; postureHash: string; securityProfile: SecurityProfile;
+  appsPaused: boolean; offlineSessionEnforced: boolean; torRunning: boolean;
+  requireTorForCloud: boolean; requireTorForWork: boolean; firewallLevel: string;
+  capturedAt: string;
+}
+export interface AgentHomeHandoffArtifactDto {
+  artifactId: string; fileName: string; relativePath: string; sha256: string; title: string;
+  createdByPrincipal: string; createdByHarness?: string | null; createdAt: string; bytes: number; receiptId: string;
+}
+export interface AgentHomeContextPackDto {
+  projectId: string; name: string; packVersion: number; packSha256: string;
+  approvedFolders: string[]; outputFolder?: string | null; privateTerms: string[];
+  localNotes: string; allowedProviders: string[]; maxTaskCostMicroUsd?: number | null;
+  handoffArtifacts: AgentHomeHandoffArtifactDto[]; updatedAt: string;
+}
+export type AgentHomeProposalStatus = "pending" | "approved" | "rejected" | "expired" | "stale";
+export interface AgentHomeProposalDto {
+  proposalId: string; principalId: string; projectId?: string | null; opId: string;
+  policyEpoch: number; postureHash: string; stateSnapshotHash: string; proposalHash: string;
+  plainEnglishSummary: string; exactEffect: string; reversibility: string;
+  secretCount: number; redactedTermCount: number; destinationLabel: string;
+  costCeilingMicroUsd: number; expiresAt: string; status: AgentHomeProposalStatus;
+}
+export interface AgentHomeStagedDraftDto {
+  proposal: AgentHomeProposalDto; title: string; content: string; contentSha256: string;
+  proposer: { principalId: string; kind: string; label: string; harnessId?: string | null };
+  verified: boolean;
+}
+export interface AgentHomeVerifiedHandoffDto {
+  artifact: AgentHomeHandoffArtifactDto; content: string; verifiedSha256: string;
+  secretCount: number; privateTermHits: number;
+}
+export interface AgentHomePendingItemDto {
+  id: string; domainId: string; domainTitle: string; sphere: string; tabId: string;
+  targetId?: string | null; title: string; exactEffect: string; proposedBy: string;
+  status: "pending" | "approved" | "denied" | "stale"; createdAt: string;
+  costMicroUsd?: number | null; staleReason?: string | null;
+}
+export interface AgentHomePendingSnapshotDto {
+  policyEpoch: number; postureHash: string; pendingCount: number; staleCount: number;
+  countsByDomain: Record<string, number>; items: AgentHomePendingItemDto[];
+}
+export interface SiwaGrantProposalDto {
+  proposalId: string; agentId: string; agentName: string;
+  authenticatedCaller: { kind: string; id?: string | null };
+  serviceAudience: string; allowedOrigins: string[]; allowedActions: string[];
+  maxCalls: number; ttlMinutes?: number | null; taskLabel?: string | null;
+  policyEpoch: number; proposalHash: string; status: "pending" | "approved" | "denied";
+  createdAt: string; resolvedAt?: string | null; approvedGrantId?: string | null;
+  denialReason?: string | null;
+}
+export interface AgentHomeDurableJobDto {
+  jobId: string; proposalId?: string | null; projectId?: string | null; opId: string;
+  state: string; stopRequestedAt?: string | null; stopConfirmedAt?: string | null;
+  stopUnconfirmedReason?: string | null; createdAt: string; updatedAt: string;
+}
+export interface AgentHomeVerifiedReceiptDto {
+  verified: boolean;
+  receipt: {
+    payloadDigest: string; signerKeyId: string; publicKeyB64: string; signatureB64: string;
+    payload: {
+      receiptId: string; jobId: string; proposalId?: string | null; opId: string;
+      policyEpoch: number; postureHash: string; secretCount: number; redactedTermCount: number;
+      costMicroUsd: number; outputDigests: string[]; recordedAt: string;
+    };
+  };
+}
+
 export function liveActiveGrants(grants: PermissionGrant[], apps: ConnectedAppDto[], doorPaused: boolean): PermissionGrant[] {
   if (doorPaused) return [];
   const activeIds = new Set(apps.filter((a) => !a.paused).map((a) => a.id));

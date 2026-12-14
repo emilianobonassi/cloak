@@ -630,9 +630,10 @@ pub use siwa_identity::{
     DEFAULT_REGENTS_SERVICE_URL, DEFAULT_REQUEST_LIFETIME_SECS, DEFAULT_SIWA_AUDIENCE,
     DEFAULT_SIWA_BROKER_URL, DEFAULT_SIWA_CHAIN_ID, SiwaActionExecutionResult, SiwaActionGrant,
     SiwaAgentRecord, SiwaAgentStatus, SiwaCustodyKind, SiwaEndpointConfig, SiwaError,
-    SiwaGrantDecision, SiwaIdentityManager, SiwaPairingRecord, SiwaServiceAction,
-    SiwaSigningAuditEntry, build_rfc9421_signed_headers, derive_eip55_address as derive_siwa_eip55_address,
-    eip191_digest, enforce_network_profile, recover_eip191_address, sign_eip191,
+    SiwaGrantDecision, SiwaGrantProposal, SiwaGrantProposalStatus, SiwaIdentityManager,
+    SiwaPairingRecord, SiwaServiceAction, SiwaSigningAuditEntry, build_rfc9421_signed_headers,
+    derive_eip55_address as derive_siwa_eip55_address, eip191_digest, enforce_network_profile,
+    recover_eip191_address, sign_eip191,
 };
 pub use tor::{
     CoverConfig, CoverTrafficPolicy, DEFAULT_BOOTSTRAP_TIMEOUT, TorBootstrapProgress, TorError,

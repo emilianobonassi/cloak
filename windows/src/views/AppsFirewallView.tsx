@@ -16,8 +16,9 @@ import { SecretFirewallDemoCard } from "../components/SecretFirewallDemoCard";
 
 const PermissionsCenterPanel = lazy(() => import("../components/PermissionsCenterPanel").then((m) => ({ default: m.PermissionsCenterPanel })));
 const UnifiedActivityPanel = lazy(() => import("../components/UnifiedActivityPanel").then((m) => ({ default: m.UnifiedActivityPanel })));
+const AgentHomeView = lazy(() => import("./AgentHomeView").then((m) => ({ default: m.AgentHomeView })));
 
-export type AppsViewTab = "apps" | "activity" | "permissions";
+export type AppsViewTab = "apps" | "agentHome" | "activity" | "permissions";
 const doorTitle = (d: DoorState) => (d.state === "open" ? "Connected apps ready" : d.state === "closed" ? "Needs Cloak" : "Can't open");
 const doorRefusalWords = (r: DoorRefusal) => (r.kind === "portTaken" ? `Another app is using port ${r.port}. Choose another, or quit that app.` : "The address couldn't be opened.");
 const billsWallet = (r: DoorRoute) => r === "venice" || r === "surplus" || r === "tempo" || r === "zkapi";
@@ -47,7 +48,7 @@ const useSummary = (app: ConnectedAppDto) => !app.requests ? "No requests yet" :
 
 export function AppsFirewallView({
   state, tools, apps, activity, grants = [], requestedTab, onRefreshAll, onGrantsChanged, onApplyPreset, onUpdateRule, onUpdateSpend,
-  onSetPaused, onSetDefaultRoute, onPreviewTripwire, onPreviewPermissionHud, onOpenFunds, phase3Status, onStartCloak, onAnnounce,
+  onSetPaused, onSetDefaultRoute, onPreviewTripwire, onPreviewPermissionHud, onOpenFunds, onOpenTaskmarket, phase3Status, onStartCloak, onAnnounce,
 }: {
   state: AppStateSnapshot; tools: DetectedCodingTool[]; apps: ConnectedAppDto[]; activity: ActivityEntryDto[]; grants?: PermissionGrant[];
   requestedTab?: { tab: AppsViewTab; seq: number } | null;
@@ -55,7 +56,7 @@ export function AppsFirewallView({
   onUpdateRule: (p: FirewallRulePatch) => Promise<void>; onUpdateSpend: (p: SpendPolicyPatch) => Promise<void>;
   onSetPaused: (paused: boolean) => Promise<void>; onSetDefaultRoute: (r: DoorRoute, failover?: boolean) => Promise<void>;
   onPreviewTripwire: () => Promise<void>; onPreviewPermissionHud?: () => Promise<void>;
-  onOpenFunds: () => void; phase3Status: Phase3RuntimeStatusDto | null; onStartCloak: () => Promise<void>; onAnnounce: (msg: string) => void;
+  onOpenFunds: () => void; onOpenTaskmarket?: () => void; phase3Status: Phase3RuntimeStatusDto | null; onStartCloak: () => Promise<void>; onAnnounce: (msg: string) => void;
 }) {
   const [activeTab, setActiveTab] = useState<AppsViewTab>(requestedTab?.tab ?? "apps");
   const [wslOnly, setWslOnly] = useState(false);
@@ -195,9 +196,10 @@ export function AppsFirewallView({
     <div className="mx-auto max-w-[860px] space-y-5 pb-8">
       <header className="space-y-3">
         <h1 className="text-[22px] font-semibold tracking-tight">Connected Apps</h1>
-        <div className="max-w-[440px]"><SegmentedControl<AppsViewTab> ariaLabel="Connected Apps section" value={activeTab} onChange={setActiveTab} options={[{ value: "apps", label: "Apps & Rules" }, { value: "activity", label: "Live Activity" }, { value: "permissions", label: "Permissions" }]} /></div>
+        <div className="max-w-[560px]"><SegmentedControl<AppsViewTab> ariaLabel="Connected Apps section" value={activeTab} onChange={setActiveTab} options={[{ value: "apps", label: "Apps & Rules" }, { value: "agentHome", label: "Agent Home" }, { value: "activity", label: "Live Activity" }, { value: "permissions", label: "Permissions" }]} /></div>
       </header>
       <Suspense fallback={null}>
+        {activeTab === "agentHome" && <AgentHomeView state={state} onOpenTaskmarket={onOpenTaskmarket} onAnnounce={onAnnounce} />}
         {activeTab === "activity" && <UnifiedActivityPanel />}
         {activeTab === "permissions" && <PermissionsCenterPanel doorPort={state.doorPort} apps={apps} doorPaused={state.doorPaused} onPreviewHud={onPreviewPermissionHud ?? (async () => {})} onGrantsChanged={onGrantsChanged} onAnnounce={onAnnounce} />}
       </Suspense>

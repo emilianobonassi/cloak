@@ -654,6 +654,48 @@ public struct VerifiedReceiptEntry: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID { receipt.payload.receiptId }
 }
 
+public enum SiwaGrantProposalStatus: String, CaseIterable, Codable, Hashable, Sendable {
+    case pending, approved, denied
+}
+
+public struct SiwaGrantCallerRef: Codable, Equatable, Hashable, Sendable {
+    public let kind: String
+    public let id: UUID?
+}
+
+public struct SiwaGrantProposalRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let proposalId: UUID
+    public let agentId: UUID
+    public let agentName: String
+    public let authenticatedCaller: SiwaGrantCallerRef
+    public let serviceAudience: String
+    public let allowedOrigins: [String]
+    public let allowedActions: [String]
+    public let maxCalls: UInt32
+    public let ttlMinutes: UInt64?
+    public let taskLabel: String?
+    public let policyEpoch: UInt64
+    public let proposalHash: String
+    public var status: SiwaGrantProposalStatus
+    public let createdAt: Date
+    public let resolvedAt: Date?
+    public let approvedGrantId: UUID?
+    public let denialReason: String?
+    public var id: UUID { proposalId }
+}
+
+public struct SiwaApprovedGrantSummary: Codable, Equatable, Hashable, Sendable {
+    public let grantId: UUID
+    public let agentId: UUID
+    public let maxCalls: UInt32
+    public let expiresAt: Date?
+}
+
+public struct SiwaGrantApprovalOutcome: Codable, Equatable, Sendable {
+    public let proposal: SiwaGrantProposalRecord
+    public let grant: SiwaApprovedGrantSummary
+}
+
 public struct StagedHandoffApproveRequest: Encodable, Sendable {
     public let dataDir: String
     public let proposalId: UUID
@@ -797,6 +839,42 @@ public enum PersonalAgentHomeClient {
     public static func listReceipts(dataDir: String, limit: Int = 50) async throws -> [VerifiedReceiptEntry] {
         struct Req: Encodable, Sendable { let dataDir: String; let limit: Int }
         return try await CloakFFI.invokeDetached("agent_home.receipt_list", params: Req(dataDir: dataDir, limit: limit))
+    }
+
+    public static func listSiwaGrantProposals(dataDir: String, agentId: UUID? = nil) async throws -> [SiwaGrantProposalRecord] {
+        struct Req: Encodable, Sendable { let dataDir: String; let agentId: UUID? }
+        return try await CloakFFI.invokeDetached("agent_home.siwa_grant_proposals", params: Req(dataDir: dataDir, agentId: agentId))
+    }
+
+    public static func approveSiwaGrantProposal(
+        dataDir: String,
+        proposalId: UUID,
+        expectedProposalHash: String,
+        livePolicyEpoch: UInt64,
+        expectedPolicyEpoch: UInt64? = nil
+    ) async throws -> SiwaGrantApprovalOutcome {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let proposalId: UUID
+            let expectedProposalHash: String
+            let livePolicyEpoch: UInt64
+            let expectedPolicyEpoch: UInt64?
+        }
+        return try await CloakFFI.invokeDetached(
+            "agent_home.siwa_grant_approve",
+            params: Req(
+                dataDir: dataDir,
+                proposalId: proposalId,
+                expectedProposalHash: expectedProposalHash,
+                livePolicyEpoch: livePolicyEpoch,
+                expectedPolicyEpoch: expectedPolicyEpoch
+            )
+        )
+    }
+
+    public static func denySiwaGrantProposal(dataDir: String, proposalId: UUID, reason: String? = nil) async throws -> SiwaGrantProposalRecord {
+        struct Req: Encodable, Sendable { let dataDir: String; let proposalId: UUID; let reason: String? }
+        return try await CloakFFI.invokeDetached("agent_home.siwa_grant_deny", params: Req(dataDir: dataDir, proposalId: proposalId, reason: reason))
     }
 }
 

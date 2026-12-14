@@ -412,4 +412,91 @@ struct PersonalAgentHomeStage12Tests {
         #expect(try await PersonalAgentHomeClient.deletePack(dataDir: root.path, projectId: pack.projectId))
         #expect(try await PersonalAgentHomeClient.listPacks(dataDir: root.path).isEmpty)
     }
+
+    @Test("Tier A-3 + B-4: macOS cloak-ffi SIWA grant proposal list, JCS hash/epoch enforcement, approve, and deny round-trip")
+    func siwaGrantProposalFFIApprovalAndDenyRoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-siwa-prop-ffi-\(UUID().uuidString)")
+        let siwaDir = root.appending(path: "siwa")
+        try FileManager.default.createDirectory(at: siwaDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let policy = try await PersonalAgentHomeClient.observePolicy(
+            dataDir: root.path,
+            dimensions: PolicyDimensions(securityProfile: "localOnly", offlineSessionEnforced: false)
+        )
+        #expect(policy.policyEpoch == 1)
+
+        let agentId = UUID().uuidString.lowercased()
+        let prop1Id = UUID().uuidString.lowercased()
+        let prop2Id = UUID().uuidString.lowercased()
+        func jcsHash(proposalId: String) -> String {
+            let jcs = #"{"agentId":"\#(agentId)","allowedActions":["regents_check_in"],"allowedOrigins":["https://regents.sh"],"authenticatedCaller":{"kind":"nativeChat"},"maxCalls":3,"policyEpoch":1,"proposalId":"\#(proposalId)","serviceAudience":"regents","taskLabel":null,"ttlMinutes":30}"#
+            return "sha256:" + SHA256.hash(data: Data(jcs.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let hash1 = jcsHash(proposalId: prop1Id)
+        let hash2 = jcsHash(proposalId: prop2Id)
+        let stateJSON = """
+        {
+          "version": 1,
+          "agents": [{
+            "agentId": "\(agentId)", "name": "macOS SIWA Bot", "custody": "localSealedVault",
+            "custodyLabel": "Key managed locally in Cloak sealed vault",
+            "secretBacking": "localKeyFile", "chainId": 8453,
+            "address": "0x1111111111111111111111111111111111111111",
+            "subject": "eip155:8453:0x1111111111111111111111111111111111111111",
+            "status": "active", "pairings": [],
+            "createdAt": "2026-12-14T20:00:00Z", "updatedAt": "2026-12-14T20:00:00Z"
+          }],
+          "grants": [],
+          "grantProposals": [
+            {
+              "proposalId": "\(prop1Id)", "agentId": "\(agentId)", "agentName": "macOS SIWA Bot",
+              "authenticatedCaller": {"kind": "nativeChat"}, "serviceAudience": "regents",
+              "allowedOrigins": ["https://regents.sh"], "allowedActions": ["regents_check_in"],
+              "maxCalls": 3, "ttlMinutes": 30, "taskLabel": null, "policyEpoch": 1,
+              "proposalHash": "\(hash1)", "status": "pending", "createdAt": "2026-12-14T20:00:00Z"
+            },
+            {
+              "proposalId": "\(prop2Id)", "agentId": "\(agentId)", "agentName": "macOS SIWA Bot",
+              "authenticatedCaller": {"kind": "nativeChat"}, "serviceAudience": "regents",
+              "allowedOrigins": ["https://regents.sh"], "allowedActions": ["regents_check_in"],
+              "maxCalls": 3, "ttlMinutes": 30, "taskLabel": null, "policyEpoch": 1,
+              "proposalHash": "\(hash2)", "status": "pending", "createdAt": "2026-12-14T20:01:00Z"
+            }
+          ],
+          "receipts": []
+        }
+        """
+        try Data(stateJSON.utf8).write(to: siwaDir.appending(path: "state.json"))
+
+        let listed = try await PersonalAgentHomeClient.listSiwaGrantProposals(dataDir: root.path)
+        #expect(listed.count == 2)
+
+        // Wrong hash and epoch drift both fail closed across FFI.
+        let pid1 = try #require(UUID(uuidString: prop1Id))
+        await #expect(throws: Error.self) {
+            _ = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
+                dataDir: root.path, proposalId: pid1, expectedProposalHash: "sha256:bad", livePolicyEpoch: 1, expectedPolicyEpoch: 1
+            )
+        }
+        await #expect(throws: Error.self) {
+            _ = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
+                dataDir: root.path, proposalId: pid1, expectedProposalHash: hash1, livePolicyEpoch: 2, expectedPolicyEpoch: 1
+            )
+        }
+
+        // Exact hash + epoch approves cleanly and mints a live grant.
+        let approved = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
+            dataDir: root.path, proposalId: pid1, expectedProposalHash: hash1, livePolicyEpoch: 1, expectedPolicyEpoch: 1
+        )
+        #expect(approved.proposal.status == .approved)
+        #expect(approved.proposal.approvedGrantId == approved.grant.grantId)
+        #expect(approved.grant.maxCalls == 3)
+
+        // Deny transitions the second proposal to denied.
+        let pid2 = try #require(UUID(uuidString: prop2Id))
+        let denied = try await PersonalAgentHomeClient.denySiwaGrantProposal(dataDir: root.path, proposalId: pid2, reason: "Not needed")
+        #expect(denied.status == .denied)
+        #expect(denied.denialReason == "Not needed")
+    }
 }

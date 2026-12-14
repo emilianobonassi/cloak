@@ -1364,6 +1364,47 @@ pub fn collect_pending_proposals(
         }
     }
 
+    let siwa_path = data_dir.join("siwa").join("state.json");
+    if let Ok(Some(state)) = read_bounded_json::<Value>(&siwa_path, DEFAULT_JOURNAL_MAX_BYTES)
+        && let Some(rows) = state.get("grantProposals").and_then(Value::as_array)
+    {
+        for row in rows.iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("pending")) {
+            let pid = row.get("proposalId").and_then(Value::as_str).unwrap_or("").to_string();
+            if pid.is_empty() {
+                continue;
+            }
+            let prop_epoch = row.get("policyEpoch").and_then(Value::as_u64).unwrap_or(0);
+            let epoch_drifted = policy_epoch > 0 && prop_epoch > 0 && prop_epoch != policy_epoch;
+            let agent_name = row.get("agentName").and_then(Value::as_str).unwrap_or("SIWA Agent");
+            let actions: Vec<&str> = row
+                .get("allowedActions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let max_calls = row.get("maxCalls").and_then(Value::as_u64).unwrap_or(1);
+            let (status, stale_reason) = if epoch_drifted {
+                (PendingProposalStatus::Stale, Some("Security posture changed since this grant was proposed — re-propose it to review.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(PendingProposalItem {
+                id: pid.clone(),
+                domain_id: "siwa".into(),
+                domain_title: "SIWA Agents".into(),
+                sphere: "connectedApps".into(),
+                tab_id: "agentHome".into(),
+                target_id: Some(pid),
+                title: format!("Grant access for {agent_name}"),
+                exact_effect: format!("Allow {} (up to {} calls) after OS owner verification.", actions.join(", "), max_calls),
+                proposed_by: "Cloak CLI (siwa grant)".into(),
+                status,
+                created_at: row.get("createdAt").and_then(Value::as_str).unwrap_or("").into(),
+                cost_micro_usd: None,
+                stale_reason,
+            });
+        }
+    }
+
     let mut counts_by_domain: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_count = 0usize;
     let mut stale_count = 0usize;

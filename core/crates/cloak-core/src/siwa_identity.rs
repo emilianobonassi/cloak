@@ -74,6 +74,8 @@ pub enum SiwaError {
     AgentNotFound(Uuid),
     #[error("SIWA action grant '{0}' not found.")]
     GrantNotFound(Uuid),
+    #[error("SIWA grant proposal '{0}' not found.")]
+    ProposalNotFound(Uuid),
     #[error("Action refused ({code}): {reason}")]
     ActionRefused { code: String, reason: String },
     #[error("Invalid endpoint URL '{0}': {1}")]
@@ -209,6 +211,42 @@ impl SiwaServiceAction {
             _ => None,
         }
     }
+}
+
+/// Lifecycle state of a CLI/agent-requested SIWA action grant awaiting owner approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SiwaGrantProposalStatus {
+    Pending,
+    Approved,
+    Denied,
+}
+
+/// Pending SIWA grant proposal staged by CLI or local agents; never grants live signing
+/// authority until the human owner approves it via OS authentication in desktop Cloak.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiwaGrantProposal {
+    pub proposal_id: Uuid,
+    pub agent_id: Uuid,
+    pub agent_name: String,
+    pub authenticated_caller: GrantCaller,
+    pub service_audience: String,
+    pub allowed_origins: Vec<String>,
+    pub allowed_actions: Vec<SiwaServiceAction>,
+    pub max_calls: u32,
+    pub ttl_minutes: Option<u64>,
+    #[serde(default)]
+    pub task_label: Option<String>,
+    pub policy_epoch: u64,
+    pub proposal_hash: String,
+    pub status: SiwaGrantProposalStatus,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub approved_grant_id: Option<Uuid>,
+    #[serde(default)]
+    pub denial_reason: Option<String>,
 }
 
 /// Scoped Cloak grant controlling which caller may invoke which typed SIWA
@@ -391,6 +429,8 @@ struct SiwaPersistedState {
     #[serde(default)]
     grants: Vec<SiwaActionGrant>,
     #[serde(default)]
+    grant_proposals: Vec<SiwaGrantProposal>,
+    #[serde(default)]
     receipts: Vec<CachedSiwaReceipt>,
 }
 
@@ -403,6 +443,12 @@ impl SiwaPersistedState {
     }
     fn grant_mut(&mut self, grant_id: Uuid) -> Result<&mut SiwaActionGrant, SiwaError> {
         self.grants.iter_mut().find(|g| g.grant_id == grant_id).ok_or(SiwaError::GrantNotFound(grant_id))
+    }
+    fn proposal_mut(&mut self, proposal_id: Uuid) -> Result<&mut SiwaGrantProposal, SiwaError> {
+        self.grant_proposals
+            .iter_mut()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or(SiwaError::ProposalNotFound(proposal_id))
     }
 }
 
@@ -656,6 +702,13 @@ impl SiwaIdentityManager {
                     grant.revoked_at = Some(now);
                 }
             }
+            for prop in &mut state.grant_proposals {
+                if prop.agent_id == agent_id && prop.status == SiwaGrantProposalStatus::Pending {
+                    prop.status = SiwaGrantProposalStatus::Denied;
+                    prop.resolved_at = Some(now);
+                    prop.denial_reason = Some("Agent identity revoked.".into());
+                }
+            }
             state.receipts.retain(|r| r.agent_id != agent_id);
             let _ = remove_file_if_exists(&self.key_path(agent_id));
             Ok(out)
@@ -711,6 +764,210 @@ impl SiwaIdentityManager {
             };
             state.grants.push(grant.clone());
             Ok(grant)
+        })
+    }
+
+    /// Stages a pending [`SiwaGrantProposal`] for owner OS-authenticated approval
+    /// in desktop Cloak (Personal Agent Home). Never creates a live grant directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_action_grant(
+        &self,
+        agent_id: Uuid,
+        caller: GrantCaller,
+        service_audience: impl Into<String>,
+        allowed_origins: Vec<String>,
+        allowed_actions: Vec<SiwaServiceAction>,
+        max_calls: u32,
+        ttl_minutes: Option<u64>,
+        task_label: Option<String>,
+    ) -> Result<SiwaGrantProposal, SiwaError> {
+        let mut deduped = Vec::with_capacity(allowed_actions.len());
+        for act in allowed_actions {
+            if !deduped.contains(&act) {
+                deduped.push(act);
+            }
+        }
+        let service_audience = service_audience.into().trim().to_string();
+        let bounded_calls = max_calls.clamp(1, 10_000);
+        validate_siwa_grant_proposal_fields(&service_audience, &deduped, bounded_calls, ttl_minutes)?;
+        let now = Utc::now();
+        let policy_epoch = crate::agent_home::PolicyEpochStore::open(&self.data_dir)
+            .current(now)
+            .ok()
+            .flatten()
+            .map(|s| s.policy_epoch)
+            .unwrap_or(0);
+        let clean_label = task_label
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        self.mutate_state(|state| {
+            let agent = state.agent(agent_id)?;
+            agent.require_not_revoked("Cannot propose a grant for a revoked agent identity.")?;
+            let agent_name = agent.name.clone();
+            let origins: Vec<String> = allowed_origins
+                .into_iter()
+                .map(|o| normalize_origin(&o))
+                .filter(|o| !o.is_empty())
+                .collect();
+            let origins = if origins.is_empty() {
+                vec![normalize_origin(&self.endpoints.regents_url)]
+            } else {
+                origins
+            };
+            let proposal_id = Uuid::new_v4();
+            let proposal_hash = compute_siwa_proposal_hash(
+                proposal_id,
+                agent_id,
+                caller,
+                &service_audience,
+                &origins,
+                &deduped,
+                bounded_calls,
+                ttl_minutes,
+                clean_label.as_deref(),
+                policy_epoch,
+            )?;
+            let proposal = SiwaGrantProposal {
+                proposal_id,
+                agent_id,
+                agent_name,
+                authenticated_caller: caller,
+                service_audience,
+                allowed_origins: origins,
+                allowed_actions: deduped,
+                max_calls: bounded_calls,
+                ttl_minutes,
+                task_label: clean_label,
+                policy_epoch,
+                proposal_hash,
+                status: SiwaGrantProposalStatus::Pending,
+                created_at: now,
+                resolved_at: None,
+                approved_grant_id: None,
+                denial_reason: None,
+            };
+            state.grant_proposals.push(proposal.clone());
+            if state.grant_proposals.len() > 100 {
+                let drop_n = state.grant_proposals.len() - 100;
+                state.grant_proposals.drain(0..drop_n);
+            }
+            Ok(proposal)
+        })
+    }
+
+    pub fn list_grant_proposals(&self, agent_id: Option<Uuid>) -> Result<Vec<SiwaGrantProposal>, SiwaError> {
+        let mut list: Vec<SiwaGrantProposal> = self
+            .load_state()?
+            .grant_proposals
+            .into_iter()
+            .filter(|p| agent_id.is_none_or(|id| p.agent_id == id))
+            .collect();
+        list.reverse();
+        Ok(list)
+    }
+
+    /// Owner-approves a staged [`SiwaGrantProposal`] bound to exact recomputed
+    /// JCS `proposal_hash` and live `policy_epoch`, minting a live [`SiwaActionGrant`].
+    pub fn approve_grant_proposal(
+        &self,
+        proposal_id: Uuid,
+        expected_proposal_hash: &str,
+        live_policy_epoch: u64,
+    ) -> Result<(SiwaGrantProposal, SiwaActionGrant), SiwaError> {
+        self.mutate_state(|state| {
+            let now = Utc::now();
+            let snapshot = state.proposal_mut(proposal_id)?.clone();
+            if snapshot.status != SiwaGrantProposalStatus::Pending {
+                return Err(SiwaError::ActionRefused {
+                    code: "proposal_not_pending".into(),
+                    reason: format!("SIWA grant proposal is {:?}, not pending.", snapshot.status),
+                });
+            }
+            validate_siwa_grant_proposal_fields(
+                &snapshot.service_audience,
+                &snapshot.allowed_actions,
+                snapshot.max_calls,
+                snapshot.ttl_minutes,
+            )?;
+            if snapshot.allowed_origins.is_empty() || snapshot.allowed_origins.iter().any(|o| o.trim().is_empty()) {
+                return Err(SiwaError::ActionRefused {
+                    code: "invalid_origins".into(),
+                    reason: "SIWA grant proposal must specify at least one valid origin.".into(),
+                });
+            }
+            let recomputed = compute_siwa_proposal_hash(
+                snapshot.proposal_id,
+                snapshot.agent_id,
+                snapshot.authenticated_caller,
+                &snapshot.service_audience,
+                &snapshot.allowed_origins,
+                &snapshot.allowed_actions,
+                snapshot.max_calls,
+                snapshot.ttl_minutes,
+                snapshot.task_label.as_deref(),
+                snapshot.policy_epoch,
+            )?;
+            if recomputed != snapshot.proposal_hash || recomputed != expected_proposal_hash {
+                return Err(SiwaError::ActionRefused {
+                    code: "proposal_hash_mismatch".into(),
+                    reason: "Approved digest does not match the recomputed SIWA grant proposal contents.".into(),
+                });
+            }
+            if snapshot.policy_epoch > 0 && snapshot.policy_epoch != live_policy_epoch {
+                return Err(SiwaError::ActionRefused {
+                    code: "policy_epoch_drift".into(),
+                    reason: format!(
+                        "Security posture changed since this grant was proposed (epoch {} vs live {}). Re-propose it to review.",
+                        snapshot.policy_epoch, live_policy_epoch
+                    ),
+                });
+            }
+            state.agent(snapshot.agent_id)?.require_not_revoked("Cannot approve a grant for a revoked agent identity.")?;
+
+            let grant = SiwaActionGrant {
+                grant_id: Uuid::new_v4(),
+                agent_id: snapshot.agent_id,
+                authenticated_caller: snapshot.authenticated_caller,
+                service_audience: snapshot.service_audience,
+                allowed_origins: snapshot.allowed_origins,
+                allowed_actions: snapshot.allowed_actions,
+                max_calls: snapshot.max_calls.max(1),
+                used_calls: 0,
+                task_label: snapshot.task_label,
+                created_at: now,
+                expires_at: snapshot.ttl_minutes.map(|m| now + chrono::Duration::minutes(m as i64)),
+                revoked_at: None,
+            };
+            state.grants.push(grant.clone());
+            let prop = state.proposal_mut(proposal_id)?;
+            prop.status = SiwaGrantProposalStatus::Approved;
+            prop.resolved_at = Some(now);
+            prop.approved_grant_id = Some(grant.grant_id);
+            Ok((prop.clone(), grant))
+        })
+    }
+
+    pub fn deny_grant_proposal(
+        &self,
+        proposal_id: Uuid,
+        reason: Option<String>,
+    ) -> Result<SiwaGrantProposal, SiwaError> {
+        self.mutate_state(|state| {
+            let now = Utc::now();
+            let prop = state.proposal_mut(proposal_id)?;
+            if prop.status != SiwaGrantProposalStatus::Pending {
+                return Err(SiwaError::ActionRefused {
+                    code: "proposal_not_pending".into(),
+                    reason: format!("SIWA grant proposal is {:?}, not pending.", prop.status),
+                });
+            }
+            prop.status = SiwaGrantProposalStatus::Denied;
+            prop.resolved_at = Some(now);
+            prop.denial_reason = reason
+                .map(|s| s.trim().chars().take(200).collect::<String>())
+                .filter(|s| !s.is_empty());
+            Ok(prop.clone())
         })
     }
 
@@ -1134,6 +1391,74 @@ fn extract_authority(raw_url: &str) -> Result<String, SiwaError> {
     }
 }
 
+fn validate_siwa_grant_proposal_fields(
+    service_audience: &str,
+    allowed_actions: &[SiwaServiceAction],
+    max_calls: u32,
+    ttl_minutes: Option<u64>,
+) -> Result<(), SiwaError> {
+    if allowed_actions.contains(&SiwaServiceAction::RegentsPairWithCode) {
+        return Err(SiwaError::ActionRefused {
+            code: "owner_only_action".into(),
+            reason: "Pairing requires an owner one-time code and cannot be granted.".into(),
+        });
+    }
+    if allowed_actions.is_empty() {
+        return Err(SiwaError::ActionRefused {
+            code: "empty_action_set".into(),
+            reason: "A SIWA grant proposal must request at least one typed action.".into(),
+        });
+    }
+    if max_calls == 0 || max_calls > 10_000 {
+        return Err(SiwaError::ActionRefused {
+            code: "invalid_max_calls".into(),
+            reason: "Grant call cap must be between 1 and 10,000.".into(),
+        });
+    }
+    if let Some(m) = ttl_minutes && (m == 0 || m > 30 * 24 * 60) {
+        return Err(SiwaError::ActionRefused {
+            code: "invalid_ttl".into(),
+            reason: "Grant lifetime must be between 1 minute and 30 days.".into(),
+        });
+    }
+    if service_audience.trim().is_empty() {
+        return Err(SiwaError::ActionRefused {
+            code: "invalid_audience".into(),
+            reason: "Service audience must not be empty.".into(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_siwa_proposal_hash(
+    proposal_id: Uuid,
+    agent_id: Uuid,
+    authenticated_caller: GrantCaller,
+    service_audience: &str,
+    allowed_origins: &[String],
+    allowed_actions: &[SiwaServiceAction],
+    max_calls: u32,
+    ttl_minutes: Option<u64>,
+    task_label: Option<&str>,
+    policy_epoch: u64,
+) -> Result<String, SiwaError> {
+    let digest_input = json!({
+        "proposalId": proposal_id,
+        "agentId": agent_id,
+        "authenticatedCaller": authenticated_caller,
+        "serviceAudience": service_audience,
+        "allowedOrigins": allowed_origins,
+        "allowedActions": allowed_actions,
+        "maxCalls": max_calls,
+        "ttlMinutes": ttl_minutes,
+        "taskLabel": task_label,
+        "policyEpoch": policy_epoch,
+    });
+    crate::jcs::sha256_prefixed_jcs(&digest_input)
+        .map_err(|e| SiwaError::Crypto(format!("proposal hash: {e}")))
+}
+
 fn normalize_origin(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
@@ -1428,5 +1753,101 @@ mod tests {
         assert_eq!(dead_mgr.list_grants(Some(dead_agent.agent_id)).unwrap()[0].used_calls, 1);
         let audit = dead_mgr.read_audit_log(10).unwrap();
         assert_eq!((audit.len(), audit[0].decision.as_str(), audit[0].refusal_code.as_deref()), (1, "error", Some("transport_error")));
+    }
+
+    #[test]
+    fn tier_a3_propose_grant_never_self_grants_and_enforces_hash_and_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SiwaIdentityManager::with_local_key_store(dir.path(), SiwaEndpointConfig::default());
+        let agent = mgr.create_identity("CLI Guarded Bot", Some(8453)).unwrap();
+
+        // Observe PolicyEpoch #1 before proposing
+        let mut epoch_store = crate::agent_home::PolicyEpochStore::open(dir.path());
+        let snap1 = epoch_store.observe(crate::agent_home::PolicyDimensions::default(), Utc::now()).unwrap();
+        assert_eq!(snap1.policy_epoch, 1);
+
+        // Proposing never creates a live grant and refuses owner-only pairing action
+        assert!(matches!(
+            mgr.propose_action_grant(agent.agent_id, GrantCaller::NativeChat, "regents", vec![], vec![SiwaServiceAction::RegentsPairWithCode], 5, Some(30), None),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "owner_only_action"
+        ));
+        let prop = mgr
+            .propose_action_grant(agent.agent_id, GrantCaller::NativeChat, "regents", vec![], vec![SiwaServiceAction::RegentsCheckIn], 5, Some(60), Some("Status check".into()))
+            .unwrap();
+        assert_eq!((prop.status, prop.policy_epoch, prop.approved_grant_id), (SiwaGrantProposalStatus::Pending, 1, None));
+        assert!(mgr.list_grants(Some(agent.agent_id)).unwrap().is_empty(), "propose_action_grant must never mint a live grant");
+
+        // Wrong digest and drifted PolicyEpoch both fail closed
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, "sha256:bad", 1),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "proposal_hash_mismatch"
+        ));
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 2),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "policy_epoch_drift"
+        ));
+        assert!(mgr.list_grants(Some(agent.agent_id)).unwrap().is_empty());
+
+        // Exact hash + exact epoch approves cleanly and mints one live grant
+        let (approved, grant) = mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 1).unwrap();
+        assert_eq!((approved.status, approved.approved_grant_id), (SiwaGrantProposalStatus::Approved, Some(grant.grant_id)));
+        assert_eq!(mgr.list_grants(Some(agent.agent_id)).unwrap().len(), 1);
+        // Double approval fails closed
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 1),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "proposal_not_pending"
+        ));
+
+        // Deny path + revoking identity denies remaining pending proposals
+        let prop2 = mgr.propose_action_grant(agent.agent_id, GrantCaller::NativeChat, "regents", vec![], vec![SiwaServiceAction::RegentsWhoAmI], 2, Some(15), None).unwrap();
+        let denied = mgr.deny_grant_proposal(prop2.proposal_id, Some("Not needed".into())).unwrap();
+        assert_eq!((denied.status, denied.denial_reason.as_deref()), (SiwaGrantProposalStatus::Denied, Some("Not needed")));
+
+        let prop3 = mgr.propose_action_grant(agent.agent_id, GrantCaller::NativeChat, "regents", vec![], vec![SiwaServiceAction::RegentsWhoAmI], 2, Some(15), None).unwrap();
+        mgr.revoke_identity(agent.agent_id).unwrap();
+        let after_revoke = mgr.list_grant_proposals(Some(agent.agent_id)).unwrap();
+        assert_eq!(after_revoke.iter().find(|p| p.proposal_id == prop3.proposal_id).unwrap().status, SiwaGrantProposalStatus::Denied);
+    }
+
+    #[test]
+    fn tier_a3_approve_recomputes_hash_and_blocks_same_uid_state_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SiwaIdentityManager::with_local_key_store(dir.path(), SiwaEndpointConfig::default());
+        let agent = mgr.create_identity("Tamper Guard Bot", Some(8453)).unwrap();
+        let mut epoch_store = crate::agent_home::PolicyEpochStore::open(dir.path());
+        epoch_store.observe(crate::agent_home::PolicyDimensions::default(), Utc::now()).unwrap();
+
+        let prop = mgr
+            .propose_action_grant(agent.agent_id, GrantCaller::NativeChat, "regents", vec![], vec![SiwaServiceAction::RegentsCheckIn], 3, Some(30), None)
+            .unwrap();
+        let state_path = dir.path().join("siwa").join("state.json");
+
+        // Same-UID attacker escalates allowedActions & maxCalls in state.json while keeping proposalHash intact
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        doc["grantProposals"][0]["allowedActions"] = json!(["regents_publish_proposal"]);
+        doc["grantProposals"][0]["maxCalls"] = json!(999);
+        fs::write(&state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 1),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "proposal_hash_mismatch"
+        ));
+        assert!(mgr.list_grants(Some(agent.agent_id)).unwrap().is_empty());
+
+        // Even if attacker writes an empty action set or owner-only pairing action, approve fails closed
+        doc["grantProposals"][0]["allowedActions"] = json!(["regents_pair_with_code"]);
+        fs::write(&state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 1),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "owner_only_action"
+        ));
+
+        doc["grantProposals"][0]["allowedActions"] = json!([]);
+        fs::write(&state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 1),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "empty_action_set"
+        ));
+        assert!(mgr.list_grants(Some(agent.agent_id)).unwrap().is_empty());
     }
 }

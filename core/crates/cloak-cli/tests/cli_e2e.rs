@@ -229,13 +229,32 @@ fn binary_siwa_identity_grant_and_refusal_end_to_end() {
     let listed = run_ok_json(bin, &["siwa", "--data-dir", d, "list", "--json"], "siwa list");
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
-    // 3. Issue a read-only check-in grant
-    let grant = run_ok_json(
+    // 3. CLI `siwa grant` is propose-only (Tier A-3): stages a pending proposal, never self-grants!
+    let proposal = run_ok_json(
         bin,
         &["siwa", "--data-dir", d, "grant", &agent_id, "--actions", "regents_check_in", "--max-calls", "3", "--json"],
-        "siwa grant",
+        "siwa grant (propose-only)",
     );
-    let grant_id = grant["grantId"].as_str().unwrap().to_string();
+    let proposal_id = proposal["proposalId"].as_str().unwrap().to_string();
+    let proposal_hash = proposal["proposalHash"].as_str().unwrap().to_string();
+    let proposal_epoch = proposal["policyEpoch"].as_u64().unwrap();
+    assert_eq!(proposal["status"], "pending");
+    assert!(proposal["approvedGrantId"].is_null());
+
+    // Attempting to execute against an unapproved proposal fails closed (zero live grant minted by CLI)
+    let unapproved = run(bin, &["siwa", "--data-dir", d, "exec", &agent_id, "--grant", &proposal_id, "--action", "regents_check_in", "--json"]);
+    assert!(!unapproved.status.success(), "CLI proposal must not act as a live grant");
+
+    // `siwa proposals` lists the pending proposal
+    let proposals = run_ok_json(bin, &["siwa", "--data-dir", d, "proposals", "--json"], "siwa proposals");
+    assert_eq!(proposals.as_array().unwrap().len(), 1);
+
+    // Owner desktop approval (exact proposalHash + PolicyEpoch) mints the real grant_id
+    let mgr = cloak_core::SiwaIdentityManager::with_local_key_store(&data_dir, cloak_core::SiwaEndpointConfig::default());
+    let pid = uuid::Uuid::parse_str(&proposal_id).unwrap();
+    assert!(mgr.approve_grant_proposal(pid, "sha256:tampered", proposal_epoch).is_err());
+    let (_, approved_grant) = mgr.approve_grant_proposal(pid, &proposal_hash, proposal_epoch).unwrap();
+    let grant_id = approved_grant.grant_id.to_string();
 
     // 4. Executing an action OUTSIDE the grant visibly fails closed (and logs refusal to audit)
     let refused = run(

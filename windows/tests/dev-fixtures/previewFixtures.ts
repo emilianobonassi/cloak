@@ -140,6 +140,25 @@ export function previewRpc<TRes>(cmd: string, args?: Record<string, unknown>): T
     const appState = basePreviewRpc<T.AppStateSnapshot>("get_app_state");
     return handleTaskmarket(String(args?.action ?? ""), (args?.params ?? {}) as Record<string, unknown>, appState.securityProfile, cfg.os) as TRes;
   }
+  if (cmd === "agent_home_action") {
+    const action = String(args?.action ?? "");
+    const appState = basePreviewRpc<T.AppStateSnapshot>("get_app_state");
+    if (action === "policy_snapshot") {
+      return {
+        policyEpoch: 1, postureHash: "sha256:preview0000000000000000", securityProfile: appState.securityProfile,
+        appsPaused: appState.doorPaused, offlineSessionEnforced: appState.offlineSessionEnforced,
+        torRunning: false, requireTorForCloud: true, requireTorForWork: true, firewallLevel: appState.firewallLevel,
+        capturedAt: new Date().toISOString(),
+      } as TRes;
+    }
+    if (action === "pending_proposals") {
+      return { policyEpoch: 1, postureHash: "sha256:preview0000000000000000", pendingCount: 0, staleCount: 0, countsByDomain: {}, items: [] } as TRes;
+    }
+    if (action === "pack_list" || action === "proposal_list" || action === "siwa_grant_proposals" || action === "job_list" || action === "receipt_list") {
+      return [] as TRes;
+    }
+    throw new Error("Open Personal Agent Home in the Cloak desktop app.");
+  }
   if (cmd === "window_ready" || cmd === "hide_utility_window") return undefined as TRes;
   if (cmd === "get_active_tripwire_prompt") return null as TRes;
   return basePreviewRpc<TRes>(cmd, args);

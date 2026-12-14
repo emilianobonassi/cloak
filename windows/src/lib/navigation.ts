@@ -16,7 +16,7 @@ export interface ReturnLink { sphere: CloakSphere; localPage?: LocalPage; localW
 export interface SphereMeta { id: CloakSphere; railLabel: string; fullTitle: string; shortcutHint: string; }
 export interface ScreenDestination {
   sphere: CloakSphere; localPage?: LocalPage; cloudTab?: CloudProviderTab;
-  appsTab?: "apps" | "activity" | "permissions"; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab;
+  appsTab?: "apps" | "agentHome" | "activity" | "permissions"; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab;
   openTrustProofs?: boolean; openTour?: boolean; checkUpdates?: boolean;
 }
 
@@ -132,7 +132,7 @@ const SCREEN_ROUTES = {
   inbox: { sphere: "local", localPage: "inbox" }, profile: { sphere: "local", localPage: "aiProfile" },
   projects: MEMORY_PROJ, memory: MEMORY_PROJ, "secrets-broker": { sphere: "local", localPage: "secretsBroker" }, offline: { sphere: "local", localPage: "datasets" },
   cloud: { sphere: "cloud", cloudTab: "wallets" }, zkapi: { sphere: "cloud", cloudTab: "zkapi" }, malibu: { sphere: "cloud", cloudTab: "malibu" },
-  apps: { sphere: "apps", appsTab: "apps" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
+  apps: { sphere: "apps", appsTab: "apps" }, "agent-home": { sphere: "apps", appsTab: "agentHome" }, agentHome: { sphere: "apps", appsTab: "agentHome" }, proposals: { sphere: "apps", appsTab: "agentHome" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
   privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" },
   antseed: { sphere: "localWork", localWorkTab: "antseed" },

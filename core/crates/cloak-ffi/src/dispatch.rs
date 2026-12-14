@@ -1925,6 +1925,42 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             val(cloak_core::ExecutionReceiptRecord::list_verified(&dir, limit).map_err(err)?)
         }
+        "agent_home.siwa_grant_proposals" => {
+            let agent_id = params
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(|s| Uuid::parse_str(s).map_err(|e| FfiError::new("invalid_params", format!("invalid agentId: {e}"))))
+                .transpose()?;
+            let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());
+            val(mgr.list_grant_proposals(agent_id).map_err(|e| FfiError::new("siwa_error", e.to_string()))?)
+        }
+        "agent_home.siwa_grant_approve" => {
+            let p = ffi_params!(params;
+                proposal_id: Uuid,
+                expected_proposal_hash: String,
+                live_policy_epoch: u64,
+                expected_policy_epoch: Option<u64>
+            );
+            if let Some(expected) = p.expected_policy_epoch
+                && expected > 0
+                && p.live_policy_epoch != expected
+            {
+                return Err(FfiError::new(
+                    "policy_epoch_drift",
+                    format!("expected epoch {expected}, live epoch is {}", p.live_policy_epoch),
+                ));
+            }
+            let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());
+            let (proposal, grant) = mgr
+                .approve_grant_proposal(p.proposal_id, &p.expected_proposal_hash, p.live_policy_epoch)
+                .map_err(|e| FfiError::new("siwa_error", e.to_string()))?;
+            val(json!({ "proposal": proposal, "grant": grant }))
+        }
+        "agent_home.siwa_grant_deny" => {
+            let p = ffi_params!(params; proposal_id: Uuid, reason: Option<String>);
+            let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());
+            val(mgr.deny_grant_proposal(p.proposal_id, p.reason).map_err(|e| FfiError::new("siwa_error", e.to_string()))?)
+        }
         "agent_home.handoff_rehearse" => {
             let p = ffi_params!(params; principal: cloak_core::Principal, policy: cloak_core::PolicySnapshot, project_id: Uuid, title: String, content: String);
             val(packs()?.rehearse_handoff(&p.principal, &p.policy, p.project_id, &p.title, &p.content, now).map_err(err)?)

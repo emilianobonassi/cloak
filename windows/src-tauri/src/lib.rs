@@ -3060,7 +3060,19 @@ async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtim
     run_taskmarket_action_with_app(&runtime, Some(&app), &action, params).await
 }
 #[tauri::command]
-async fn agent_home_action(action: String, params: Value, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+    if matches!(action.as_str(), "proposal_approve_handoff" | "siwa_grant_approve") {
+        let prompt = if action == "siwa_grant_approve" {
+            "Confirm it's you to approve this SIWA agent access grant."
+        } else {
+            "Confirm it's you to approve and save this Agent Home proposal."
+        };
+        if !crate::funds::confirm_owner_for(&app, prompt).await? {
+            return Err(AppError::InvalidInput(
+                "owner_auth_cancelled: Owner verification was cancelled — proposal was not approved.".into(),
+            ));
+        }
+    }
     let dir = runtime.data_dir.clone();
     let cfg = runtime.door_state.config();
     let tor_running = runtime.tor_manager.socks_addr().is_some();
@@ -3133,6 +3145,43 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
         "receipt_list" => {
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             to_val(cloak_core::ExecutionReceiptRecord::list_verified(dir, limit).map_err(map_err)?)
+        }
+        "siwa_grant_proposals" => {
+            let agent_filter = params
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(|s| Uuid::parse_str(s).map_err(|e| AppError::InvalidInput(format!("invalid agentId: {e}"))))
+                .transpose()?;
+            let mgr = cloak_core::SiwaIdentityManager::open(dir, Default::default());
+            to_val(mgr.list_grant_proposals(agent_filter).map_err(|e| AppError::InvalidInput(e.to_string()))?)
+        }
+        "siwa_grant_approve" => {
+            let pid = parse_uuid("proposalId")?;
+            let hash = params
+                .get("expectedProposalHash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::InvalidInput("expectedProposalHash is required".into()))?;
+            let live = cloak_core::PolicyEpochStore::open(dir).observe(live_dims(), now).map_err(map_err)?;
+            if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
+                && expected_epoch > 0
+                && live.policy_epoch != expected_epoch
+            {
+                return Err(AppError::InvalidInput(format!(
+                    "policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}",
+                    live.policy_epoch
+                )));
+            }
+            let mgr = cloak_core::SiwaIdentityManager::open(dir, Default::default());
+            let (proposal, grant) = mgr
+                .approve_grant_proposal(pid, hash, live.policy_epoch)
+                .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            to_val(json!({ "proposal": proposal, "grant": grant }))
+        }
+        "siwa_grant_deny" => {
+            let pid = parse_uuid("proposalId")?;
+            let reason = params.get("reason").and_then(Value::as_str).map(ToOwned::to_owned);
+            let mgr = cloak_core::SiwaIdentityManager::open(dir, Default::default());
+            to_val(mgr.deny_grant_proposal(pid, reason).map_err(|e| AppError::InvalidInput(e.to_string()))?)
         }
         other => Err(AppError::InvalidInput(format!("unsupported agent_home action: {other}"))),
     }
@@ -5437,5 +5486,43 @@ mod tests {
         let receipts = run_agent_home_action(&rt.data_dir, &cfg, false, "receipt_list", json!({ "limit": 10 })).unwrap();
         assert_eq!(receipts.as_array().map(|a| a.len()), Some(1));
         assert_eq!(receipts[0]["verified"], json!(true));
+
+        // SIWA CLI grant proposals surface in Agent Home inbox and enforce hash + PolicyEpoch on approve.
+        let siwa_mgr = cloak_core::SiwaIdentityManager::with_local_key_store(&rt.data_dir, Default::default());
+        let siwa_agent = siwa_mgr.create_identity("Inbox Bot", Some(8453)).unwrap();
+        let siwa_prop = siwa_mgr
+            .propose_action_grant(
+                siwa_agent.agent_id,
+                cloak_core::GrantCaller::NativeChat,
+                cloak_core::DEFAULT_SIWA_AUDIENCE,
+                vec![],
+                vec![cloak_core::SiwaServiceAction::RegentsCheckIn],
+                3,
+                Some(30),
+                Some("Check status".into()),
+            )
+            .unwrap();
+        let unified = run_agent_home_action(&rt.data_dir, &cfg, false, "pending_proposals", json!({})).unwrap();
+        assert_eq!(unified["countsByDomain"]["siwa"], json!(1));
+        assert!(
+            run_agent_home_action(
+                &rt.data_dir,
+                &cfg,
+                false,
+                "siwa_grant_approve",
+                json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": "sha256:bad", "expectedPolicyEpoch": 1 }),
+            )
+            .is_err()
+        );
+        let approved = run_agent_home_action(
+            &rt.data_dir,
+            &cfg,
+            false,
+            "siwa_grant_approve",
+            json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": siwa_prop.proposal_hash, "expectedPolicyEpoch": 1 }),
+        )
+        .unwrap();
+        assert_eq!(approved["proposal"]["status"], json!("approved"));
+        assert!(approved["grant"]["grantId"].is_string());
     }
 }
