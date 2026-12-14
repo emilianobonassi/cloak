@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  budgets-and-memory:
-    name: Production LOC Ceiling, Formal Specs & Memory Governor Smoke
+  loc-budgets:
+    name: Production LOC Ceiling & Formal Specs
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -23,8 +23,22 @@ jobs:
           PYTHONPATH=scripts python3 -m unittest scripts/test_check_budgets.py
           python3 scripts/check_budgets.py
 
+  memory-smoke:
+    name: MemoryGovernor & 4-Regime Memory Invariants (Smoke)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Verify MemoryGovernor and 4-regime memory invariants (smoke)
         run: python3 scripts/bench_memory.py --smoke
+
+  release-readiness:
+    name: Release CHANGELOG, Notes & Docs/Formal Count Parity
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify release CHANGELOG, release-notes & docs/formal count parity
         run: python3 scripts/check_release_readiness.py --ci

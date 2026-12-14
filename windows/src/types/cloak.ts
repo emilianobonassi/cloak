@@ -2,7 +2,12 @@
 export type SecurityProfile = "localOnly" | "anonCloud" | "privateCloud";
 export type FirewallPreset = "standard" | "strict" | "paranoid";
 export type FirewallRewriteMode = "review" | "automatic" | "off";
-export type DoorRoute = "local" | "near" | "venice" | "tempo" | "surplus" | "zkapi" | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "chutes" | "phala" | "orbio_incognito" | "orbio_gateway" | "opengradient_private" | "opengradient_verified";
+export type DoorRoute =
+  | "local" | "near" | "venice" | "tempo" | "surplus" | "zkapi"
+  | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
+  | "malibu" | "chutes" | "phala" | "pearl"
+  | "orbio_incognito" | "orbio_gateway"
+  | "opengradient_private" | "opengradient_verified";
 export type TripwireDecision = "block" | "scrubAndSend" | "rerouteLocal";
 export type ProjectRoutePreference = "keepCurrent" | DoorRoute;
 export type ChatAttachmentKind = "text" | "pdf" | "document" | "image" | "audio" | "video";
@@ -388,8 +393,8 @@ export const DOOR_ROUTE_META: Record<DoorRoute, { label: string; shortLabel: str
   surplus: { label: "Surplus", shortLabel: "Surplus" }, zkapi: { label: "zkAPI", shortLabel: "zkAPI" },
   prime_inference: { label: "Prime Inference", shortLabel: "Prime" }, openrouter: { label: "OpenRouter", shortLabel: "OpenRouter" },
   engy: { label: "Engy (SN53)", shortLabel: "Engy" }, deepinfra: { label: "DeepInfra", shortLabel: "DeepInfra" },
-  akashml: { label: "AkashML", shortLabel: "AkashML" }, chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
-  phala: { label: "Phala", shortLabel: "Phala" },
+  akashml: { label: "AkashML", shortLabel: "AkashML" }, malibu: { label: "Malibu", shortLabel: "Malibu" }, chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
+  phala: { label: "Phala", shortLabel: "Phala" }, pearl: { label: "Pearl", shortLabel: "Pearl" },
   orbio_incognito: { label: "Orbio Incognito", shortLabel: "Orbio (Incognito)" },
   orbio_gateway: { label: "Orbio Gateway", shortLabel: "Orbio" },
   opengradient_private: { label: "OpenGradient Private", shortLabel: "OG Private" },

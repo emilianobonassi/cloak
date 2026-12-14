@@ -56,9 +56,21 @@ interface ChatViewProps {
 export type ChatOpenRequest = { kind: "new"; route: DoorRoute | null } | { kind: "compose"; text: string; route?: DoorRoute; source?: "taskmarket" };
 type BoxBack = NonNullable<RewordStop["back"]>;
 type ReadyReview = Extract<ChatTurnReview, { state: "ready" }>;
-const COMPAT_ROUTES = ["prime_inference", "openrouter", "engy", "deepinfra", "akashml", "chutes", "orbio_incognito", "orbio_gateway", "opengradient_private", "opengradient_verified"] as const;
+const COMPAT_ROUTES = [
+  "prime_inference", "openrouter", "engy", "deepinfra", "akashml",
+  "malibu", "chutes", "orbio_incognito", "orbio_gateway",
+  "opengradient_private", "opengradient_verified",
+] as const;
 type CompatRoute = (typeof COMPAT_ROUTES)[number];
-interface ModelLists extends Record<CompatRoute, ModelRow[] | null> { near: NearModel[] | null; phala: ModelRow[] | null; venice: VeniceModel[] | null; surplus: SurplusModel[] | null; tempo: BoundlessModel[] | null; zkapi: ZkapiModel[] | null; }
+interface ModelLists extends Record<CompatRoute, ModelRow[] | null> {
+  near: NearModel[] | null;
+  phala: ModelRow[] | null;
+  pearl: ModelRow[] | null;
+  venice: VeniceModel[] | null;
+  surplus: SurplusModel[] | null;
+  tempo: BoundlessModel[] | null;
+  zkapi: ZkapiModel[] | null;
+}
 interface ModelChoice { key: string; label: string; detail: string; model: string; serverBaseUrl?: string; builtInId?: string; effort?: boolean; }
 interface ModelPicker { rows: ModelChoice[]; red: ModelChoice[]; status: string | null; note: string | null; }
 interface DraftTurn { question: ChatMessage; resend: ChatResend; }
@@ -69,7 +81,11 @@ const PRESETS: ReadonlyArray<{ preset: SmartPrivatePreset; label: string; Icon: 
 const SUGGESTED_PROVIDER: Record<Exclude<CloudRoute, "venice">, string> = {
   near: "NEAR · Private secure hardware", phala: "Phala · Private secure hardware, no logs", surplus: "Surplus · Discounted private cloud, paid in USDC", tempo: "Boundless · Rewritten locally, pay per message", zkapi: "Anonymous Cloud · Private over Tor, no account",
   prime_inference: "Prime Inference · Your API key with local spend cap", openrouter: "OpenRouter · Your API key, approved hosts only", engy: "Engy · Zero data retention with region control",
-  deepinfra: "DeepInfra · Direct cloud with your API key", akashml: "AkashML · Direct cloud (30-day error log note)", chutes: "Chutes · Encrypted cloud with your API key",
+  deepinfra: "DeepInfra · Direct cloud with your API key",
+  akashml: "AkashML · Direct cloud (30-day error log note)",
+  malibu: "Malibu · Apple Silicon pool (1M free tokens/day, API key)",
+  chutes: "Chutes · Encrypted cloud with your API key",
+  pearl: "Pearl · Prepaid USD inference (API key)",
   orbio_incognito: "Orbio Incognito · Encrypted private chat", orbio_gateway: "Orbio Gateway · Standard cloud sign-in",
   opengradient_private: "OpenGradient Private · Encrypted chat, no wallet needed", opengradient_verified: "OpenGradient Verified · Secure hardware, paid per request",
 };
@@ -90,6 +106,7 @@ const compatSpec = (r: CompatRoute): CloudRouteSpec => ({ parse: parseCompatMode
 const CLOUD_ROUTES: Record<CloudRoute, CloudRouteSpec> = {
   near: { parse: parseNearModels, picker: (l, { nearFailed }) => { const m = l.near ?? NEAR_CATALOG; return { rows: cloudChoices("near", nearRows(m.filter((x) => !x.red))), red: cloudChoices("near", nearRows(m.filter((x) => x.red))), status: null, note: nearFailed ? "Couldn't refresh live NEAR catalog; showing verified default models." : null }; }, defaultModel: (_l, s) => s ?? NEAR_DEFAULT_MODEL },
   phala: { parse: parseCompatModels, picker: (l) => simplePicker("phala", l.phala ?? [], "Phala models will appear when Cloak can reach Phala."), defaultModel: (_l, s) => s ?? PHALA_DEFAULT_MODEL },
+  pearl: { parse: parseCompatModels, picker: (l) => simplePicker("pearl", l.pearl ?? [], "Pearl workspace integration is pending on this platform."), defaultModel: (l, s) => s ?? l.pearl?.[0]?.id ?? "" },
   venice: { parse: parseVeniceModels, picker: (l, { allTiers }) => simplePicker("venice", veniceRows(l.venice ?? [], allTiers), "Venice models will appear when Cloak can reach Venice."), defaultModel: (l, s, all) => veniceDefault(l.venice ?? null, s, all) ?? "" },
   surplus: { parse: parseSurplusModels, picker: (l, { filter }) => { const all = l.surplus ?? SURPLUS_CATALOG, q = filter.trim().toLowerCase(); return simplePicker("surplus", surplusRows(q ? all.filter((m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)) : all), "No Surplus models match that search."); }, defaultModel: (_l, s) => s ?? SURPLUS_DEFAULT_MODEL },
   tempo: { parse: parseBoundlessModels, picker: (l) => simplePicker("tempo", boundlessRows(l.tempo ?? []), "Set up Boundless in Cloud AI to load its model list."), defaultModel: (_l, s) => s ?? BOUNDLESS_DEFAULT_MODEL },

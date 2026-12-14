@@ -7,6 +7,7 @@ on:
     paths:
       - "core/**"
       - "handoff/**"
+      - "wallet/**"
       - "windows/**"
       - "guest/near/**"
       - "guest/sender/**"
@@ -38,6 +39,7 @@ jobs:
             core -> core/target
             guest/near -> guest/near/target
             guest/sender -> guest/sender/target
+            wallet -> wallet/target
             windows/src-tauri -> windows/src-tauri/target
 
       - name: Test shared Rust core workspace
@@ -56,6 +58,10 @@ jobs:
           cargo check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --lib
+
+      - name: Unit-test cloak-wallet on Windows
+        working-directory: wallet
+        run: cargo test --locked -p cloak-wallet --lib
 
       - name: Setup pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -77,8 +83,6 @@ jobs:
           pnpm build
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm test
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --test src/tests/stateMachines.test.mjs
 
       - name: Clippy & test Windows Tauri Rust shell
         run: |

@@ -43,13 +43,16 @@ const VeniceTopUpModal = lazyPick(() => loadFunds().then((m) => m.VeniceTopUpMod
 const WalletQrModal = lazyPick(() => loadFunds().then((m) => m.WalletQrModal));
 const ZkApiFundsSection = lazyPick(() => loadFunds().then((m) => m.ZkApiFundsSection));
 
-type CompatTab = "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "chutes";
+type CompatTab = "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml" | "malibu" | "chutes";
 const COMPAT_SUMMARIES: Record<CompatTab, string> = {
   prime_inference: "Prime Hosted and third-party Gateway models are kept strictly separate. Spending limits are enforced on this device.",
   openrouter: "Zero-data-retention providers only when enabled — no fallback to logging hosts. Plugins and app headers stay off by default, with honest safety-retention disclosure.",
   engy: "Zero-data-retention, region, and optional execution receipt settings are independent. Requests stop if no eligible host is available; execution receipts are not verified locally.",
   deepinfra: "Connects directly to DeepInfra with no intermediary gateway. Zero-data-retention mode excludes third-party models.",
   akashml: "Connects directly to AkashML. Inputs are transient with up to a 30-day error-log exception, and hardware is not verified.",
+  malibu:
+    "Connects to Malibu's Apple Silicon inference pool with your API key (1M free tokens/day on GLM 5.3 Flash Uncensored). "
+    + "Serving hosts see plaintext and compute integrity proofs are unavailable. Hosting a Malibu node remains macOS Apple Silicon only.",
   chutes: "Standard HTTPS is kept strictly separate from attested end-to-end encryption — Cloak never silently falls back to standard HTTPS.",
 };
 const isCompatTab = (tab: CloudProviderTab): tab is CompatTab => tab in COMPAT_SUMMARIES;
@@ -291,6 +294,7 @@ export function PrivateCloudView({
     engy: { rail: (state.engyRequireZdr ?? true) ? "Certified zero-retention · API key" : "Worker pool · API key", status: compatStatus("engy") },
     deepinfra: { rail: "Direct OpenAI-compatible host · API key", status: compatStatus("deepinfra") },
     akashml: { rail: "Direct AkashML host · API key", status: compatStatus("akashml") },
+    malibu: { rail: "Apple Silicon pool · 1M free/day · API key", status: compatStatus("malibu") },
   };
   const modesFor = (id: Exclude<CloudProviderTab, "wallets">) => taxonomy?.providers.find((p) => p.providerId === id)?.modes ?? [];
   const displayModeFor = (id: Exclude<CloudProviderTab, "wallets">) => { const r = modesFor(id).filter((m) => m.runnable); return (selectedTags.length ? r.find((m) => selectedTags.every((t) => m.enforcedTags.includes(t))) : r[0]) ?? r[0] ?? null; };
@@ -533,6 +537,12 @@ export function PrivateCloudView({
                   </>}
                   {activeTab === "chutes" && boolRow("chutesE2eeEnabled", "Require attested end-to-end encryption", <span title="Requires ML-KEM-768 E2EE; blocks Standard HTTPS fallback with HTTP 501.">{state.platform === "windows" ? "End-to-end encryption for Chutes is unavailable on Windows. Standard HTTPS only." : "Encrypted sessions are not supported yet; turning this on blocks Chutes chat so Cloak never falls back to standard HTTPS."}</span>, Boolean(state.chutesE2eeEnabled), { disabled: state.platform === "windows" })}
                   {activeTab === "akashml" && <p className="text-[12px] text-sec">Default chat model: <code className="font-mono-cloak">{state.chatModels.akashml ?? "Configured after catalog check"}</code>. Redirects are blocked so your API key can&apos;t be sent elsewhere.</p>}
+                  {activeTab === "malibu" && (
+                    <p className="text-[12px] text-sec">
+                      Malibu Client works on Windows, Linux, and macOS with a Malibu API key (<code className="font-mono-cloak">mp_…</code>).
+                      Hosting compute on the Malibu network requires Apple Silicon macOS. Redirects are blocked so your API key can&apos;t be sent elsewhere.
+                    </p>
+                  )}
                   {activeTab === "deepinfra" && <p className="text-[12px] text-sec">Zero-data-retention mode excludes third-party models. Redirects are blocked so your API key can&apos;t be sent elsewhere.</p>}
                 </div>
               }>
