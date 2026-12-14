@@ -14,25 +14,31 @@ import SwiftUI
 @MainActor @Observable
 final class PhoneHandoff {
     struct Failure: LocalizedError { let message: String; nonisolated init(_ message: String) { self.message = message }; var errorDescription: String? { message } }
+    struct PairedDevice: Decodable, Identifiable, Equatable, Sendable { let id, name, deviceKind: String }
     struct State: Decodable, Sendable {
-        var name, pending, requestID: String?; var inbox: [PhoneTranscript]?; var outbox = 0
+        var name, pending, requestID: String?; var devices: [PairedDevice]?; var inbox: [PhoneTranscript]?; var outbox = 0
         var inviting, hasGuardianBundle: Bool?; var sharedFolders: [String]?; var approvals: [CloakRemoteApprovalRequest]?
     }
     struct Command: Encodable, Sendable {
-        let command: String; var key, id, server, lan, bonjour, fingerprint: String?; var transfer: PhoneTranscript?
-        nonisolated init(_ command: String, key: String? = nil, id: String? = nil, transfer: PhoneTranscript? = nil, server: String? = nil, lan: String? = nil, bonjour: String? = nil, fingerprint: String? = nil) {
-            self.command = command; self.key = key; self.id = id; self.transfer = transfer; self.server = server; self.lan = lan; self.bonjour = bonjour; self.fingerprint = fingerprint
+        let command: String; var key, id, server, lan, bonjour, fingerprint: String?; var transfer: PhoneTranscript?; var policyEpoch: UInt64?
+        nonisolated init(_ command: String, key: String? = nil, id: String? = nil, transfer: PhoneTranscript? = nil, server: String? = nil, lan: String? = nil, bonjour: String? = nil, fingerprint: String? = nil, policyEpoch: UInt64? = nil) {
+            self.command = command; self.key = key; self.id = id; self.transfer = transfer; self.server = server; self.lan = lan; self.bonjour = bonjour; self.fingerprint = fingerprint; self.policyEpoch = policyEpoch
         }
     }
-    private struct Invitation: Decodable { let url: URL; let qrPNG: Data; let lan, server, spkiPin: String? }
+    private struct Invitation: Decodable { let url: URL; let qrPNG: Data; let lan, server, spkiPin, expiresAt: String? }
 
     @ObservationIgnored private var host: PhoneScreenshotHost?
+    @ObservationIgnored private var storageURL: URL?
     @ObservationIgnored private let bonjour = CloakBonjourAdvertiser()
     @ObservationIgnored private weak var attachedChat: Chat?
     @ObservationIgnored private var companionFingerprint: String?
     @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var invitationGen: UInt64 = 0
+    @ObservationIgnored private var suppressNextStop = false
     @ObservationIgnored private var resolvedTaskmarketApprovals: Set<UUID> = []
-    var state = State(); var invitation: URL?; var qrImage: NSImage?; var detectedLANOrigin: String?; var bonjourActive = false; var problem: String?; var working = false
+    var state = State(); var invitation: URL?; var invitationExpiresAt: Date?; var invitationExpired = false; var qrImage: NSImage?; var detectedLANOrigin: String?; var bonjourActive = false; var problem: String?; var working = false
+    var hasStoredPairingFile: Bool { storageURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+    var primaryPairedDeviceID: String? { state.devices?.first?.id ?? (state.pending == nil ? state.requestID : nil) }
 
     static func collections(_ settings: AppSettings) -> [PhoneScreenshotFolder] {
         let scope = (settings.activeProjectProfileID?.uuidString ?? "global") + "/" + settings.effectiveSecurityProfile.rawValue
@@ -41,14 +47,15 @@ final class PhoneHandoff {
 
     func configure(folder: URL, key: SymmetricKey, settings: AppSettings) {
         guard host == nil else { return }
-        let storage = folder.appending(path: "phone-handoff.sealed")
+        let storage = folder.appending(path: "phone-handoff.sealed"); storageURL = storage
         let derived = HKDF<SHA256>.deriveKey(inputKeyMaterial: key, info: Data("cloak-phone-handoff-v1".utf8), outputByteCount: 32)
         let fp = CloakCompanionNetworkDetector.companionFingerprint(from: key); companionFingerprint = fp; detectedLANOrigin = CloakCompanionNetworkDetector.lanOrigin()
         let created = PhoneScreenshotHost(helper: Bundle.main.bundleURL.appending(path: "Contents/MacOS/cloak-handoff"), store: storage, key: derived.withUnsafeBytes { Data($0) }) { Self.collections(settings) }
+        created.allowNetworkBind = { AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations }
+        created.onEmergencyLockReplied = { [weak self] in self?.stop(force: true) }
         created.onCompanionWake = { [weak self] in Task { @MainActor [weak self] in await self?.refresh() } }
         host = created; wireCompanionCallbacks()
-        let validTS = UserDefaults.standard.string(forKey: "phoneHandoffTailscaleOrigin").flatMap { CloakPairingPayload.isValidTailscaleOrigin($0) ? $0 : nil }
-        syncBonjour(settings: settings, fingerprint: fp, tailscaleOrigin: validTS)
+        syncBonjour(settings: settings, fingerprint: fp)
         if settings.effectiveSecurityProfile.allowsCloudIntegrations, FileManager.default.fileExists(atPath: storage.path) { Task { await refresh() } }
     }
 
@@ -60,23 +67,23 @@ final class PhoneHandoff {
         bonjourActive = bonjour.isAdvertising
     }
 
-    func stop() { bonjour.stop(); bonjourActive = false; host?.stop() }
+    func stop(force: Bool = false) {
+        bonjour.stop()
+        bonjourActive = false
+        if suppressNextStop && !force {
+            return
+        }
+        suppressNextStop = false
+        host?.stop()
+    }
 
     func attachCompanion(chat: Chat) { attachedChat = chat; wireCompanionCallbacks() }
 
     private func wireCompanionCallbacks() {
         guard let host else { return }
         host.walletSummaryProvider = { [weak self] in self?.buildLocalWalletsSummary() }
-        host.remoteChatTurnHandler = { [weak self] req, folders in
-            guard AppSettings.standard.effectiveRemoteControlEnabled else { throw Failure("Remote Control is disabled in Cloak Settings → General.") }
-            guard let chat = self?.attachedChat else { throw Failure("Open Cloak Desktop to answer local chats.") }
-            return try await chat.answerRemotePhoneTurn(req, authorizedFolders: folders)
-        }
-        host.remoteChatStreamHandler = { [weak self] req, folders, onDelta in
-            guard AppSettings.standard.effectiveRemoteControlEnabled else { throw Failure("Remote Control is disabled in Cloak Settings → General.") }
-            guard let chat = self?.attachedChat else { throw Failure("Open Cloak Desktop to answer local chats.") }
-            return try await chat.answerRemotePhoneTurn(req, authorizedFolders: folders, onPartial: onDelta)
-        }
+        host.remoteChatTurnHandler = { [weak self] req, folders in guard let self else { throw Failure("Open Cloak Desktop to answer local chats.") }; return try await self.answerRemoteChat(req, folders: folders) }
+        host.remoteChatStreamHandler = { [weak self] req, folders, onDelta in guard let self else { throw Failure("Open Cloak Desktop to answer local chats.") }; return try await self.answerRemoteChat(req, folders: folders, onPartial: onDelta) }
         host.meshModelsProvider = { [weak self] in self?.buildMeshModelsJSON() }
         host.meshEmbeddingsHandler = { body in
             let servers = await LocalServerDiscovery.discover(includeAuxiliary: true)
@@ -100,6 +107,12 @@ final class PhoneHandoff {
         host.controlTaskmarketTaskActionHandler = { [weak self] req in guard let self else { return .failure(.init(code: 503, error: "unavailable", message: "Cloak Desktop is unavailable.")) }; return await self.handleControlTaskmarketTaskAction(req) }
         host.controlTaskmarketTasksHandler = { [weak self] req in guard let self else { return .failure(.init(code: 503, error: "unavailable", message: "Cloak Desktop is unavailable.")) }; return self.handleControlTaskmarketTasks(req) }
         host.controlSecurityProfileHandler = { [weak self] profile in self?.handleEmergencySecurityProfile(profile) }
+    }
+
+    private func answerRemoteChat(_ req: CloakRemoteChatTurnRequest, folders: [PhoneScreenshotFolder], onPartial: (@Sendable (String) -> Void)? = nil) async throws -> CloakRemoteChatTurnResponse {
+        guard AppSettings.standard.effectiveRemoteControlEnabled else { throw Failure("Remote Control is disabled in Cloak Settings → General.") }
+        guard let chat = attachedChat else { throw Failure("Open Cloak Desktop to answer local chats.") }
+        return try await chat.answerRemotePhoneTurn(req, authorizedFolders: folders, onPartial: onPartial)
     }
 
     private func buildMeshModelsJSON() -> Data? {
@@ -132,52 +145,113 @@ final class PhoneHandoff {
     }
 
     private static let companionBlockedMessage = "Companion sync requires All modes in Settings → General (blocked in Local only, Anon only, and Offline Session)."
-    private func requireHost() throws -> PhoneScreenshotHost { guard let host else { throw Failure("Open saved chats first.") }; return host }
+    private func requireHost(allowOffline: Bool = false) throws -> PhoneScreenshotHost {
+        guard allowOffline || AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
+        guard let host else { throw Failure("Open saved chats first.") }
+        return host
+    }
     func share(_ folder: PhoneScreenshotFolder, with pair: String, enabled: Bool) async throws {
-        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
-        try await requireHost().share(folder: folder.id, with: pair, enabled: enabled); await refresh()
+        try await requireHost().share(folder: folder.id, with: pair, enabled: enabled)
+        await refresh()
+    }
+
+    private func clearInvitation(expired: Bool = false) {
+        invitation = nil
+        invitationExpiresAt = nil
+        invitationExpired = expired
+        qrImage = nil
     }
 
     func refresh() async {
         guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else {
-            stop(); state = State(); invitation = nil; qrImage = nil; problem = nil; return
-        }
-        guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
-        detectedLANOrigin = CloakCompanionNetworkDetector.lanOrigin(); syncBonjour()
-        do {
-            state = try JSONDecoder().decode(State.self, from: try await requireHost().command(Command("status")))
+            stop()
+            state = State()
+            clearInvitation()
             problem = nil
-            if state.inviting != true { invitation = nil; qrImage = nil }
-            if state.name != nil, let summary = buildLocalWalletsSummary() { try? await host?.publishWalletSummary(summary) }
+            return
+        }
+        guard !refreshing, !working else { return }
+        refreshing = true
+        defer { refreshing = false }
+        let gen = invitationGen
+        detectedLANOrigin = CloakCompanionNetworkDetector.lanOrigin()
+        syncBonjour()
+        do {
+            let liveEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch
+            let statusData = try await requireHost().command(Command("status", policyEpoch: liveEpoch))
+            state = try JSONDecoder().decode(State.self, from: statusData)
+            problem = nil
+            if gen == invitationGen,
+               invitation != nil,
+               state.inviting != true || (invitationExpiresAt.map { $0 <= .now } ?? false)
+            {
+                clearInvitation(expired: state.pending == nil && state.name == nil)
+            }
+            if state.name != nil, let summary = buildLocalWalletsSummary() {
+                try? await host?.publishWalletSummary(summary)
+            }
             reconcileDecidedTaskmarketApprovals(state.approvals ?? [])
-        } catch { problem = error.localizedDescription }
+        } catch {
+            problem = error.localizedDescription
+        }
     }
 
     func invite(at tailscaleAddress: String = "") async throws {
-        let t = tailscaleAddress.trimmingCharacters(in: .whitespacesAndNewlines), validTS: String? = t.isEmpty ? nil : t
-        if let validTS, !CloakPairingPayload.isValidTailscaleOrigin(validTS) { throw Failure("Tailscale address must be an HTTPS *.ts.net URL (or leave blank for LAN-only pairing).") }
+        clearInvitation()
+        invitationGen &+= 1
+        let trimmed = tailscaleAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validTS: String? = trimmed.isEmpty ? nil : trimmed
+        if let validTS, !CloakPairingPayload.isValidTailscaleOrigin(validTS) {
+            throw Failure("Tailscale address must be an HTTPS *.ts.net URL (or leave blank for LAN-only pairing).")
+        }
         detectedLANOrigin = CloakCompanionNetworkDetector.lanOrigin()
-        guard detectedLANOrigin != nil || validTS != nil else { throw Failure("Connect to Wi-Fi or enter your Mac’s HTTPS Tailscale address.") }
+        guard detectedLANOrigin != nil || validTS != nil else {
+            throw Failure("Connect to Wi-Fi or enter your Mac’s HTTPS Tailscale address.")
+        }
+        let activeHost = try requireHost()
         let serviceName = bonjour.publishedServiceName ?? AppSettings.standard.effectiveDeviceLabel
-        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure("Companion pairing requires All modes in Settings → General (blocked in Local only, Anon only, and Offline Session).") }
-        if AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations, let fp = companionFingerprint { bonjour.updateTailscaleOrigin(validTS, deviceName: serviceName, fingerprint: fp) }
-        let issued = try JSONDecoder().decode(Invitation.self, from: try await requireHost().command(Command("invite", server: validTS, lan: detectedLANOrigin, bonjour: serviceName, fingerprint: companionFingerprint)))
-        invitation = issued.url; qrImage = NSImage(data: issued.qrPNG)
+        if let fp = companionFingerprint {
+            bonjour.updateTailscaleOrigin(validTS, deviceName: serviceName, fingerprint: fp)
+        }
+        let issuedData = try await activeHost.command(
+            Command("invite", server: validTS, lan: detectedLANOrigin, bonjour: serviceName, fingerprint: companionFingerprint)
+        )
+        let issued = try JSONDecoder().decode(Invitation.self, from: issuedData)
+        guard let image = NSImage(data: issued.qrPNG) else {
+            throw Failure("Could not render pairing QR code. Try creating a new QR.")
+        }
+        invitation = issued.url
+        qrImage = image
+        invitationExpiresAt = issued.expiresAt.flatMap(CloakCompanionUX.parseRFC3339) ?? Date.now.addingTimeInterval(300)
     }
 
     func cancelRemoteApproval(id: UUID) async throws {
-        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
-        try await requireHost().cancelApproval(id: id); await refresh()
+        try await requireHost().cancelApproval(id: id)
+        await refresh()
     }
+
     func stageGuardianVault(encryptedVaultData: Data, walletAddresses: [WalletRecoveryVault.WalletKind: String]) async throws {
-        guard AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations else { throw Failure(Self.companionBlockedMessage) }
-        try await requireHost().stageGuardianBundle(try CloakGuardianBuilder.build(fromEncryptedVaultData: encryptedVaultData, walletAddresses: walletAddresses, deviceName: AppSettings.standard.effectiveDeviceLabel)); await refresh()
+        let bundle = try CloakGuardianBuilder.build(
+            fromEncryptedVaultData: encryptedVaultData,
+            walletAddresses: walletAddresses,
+            deviceName: AppSettings.standard.effectiveDeviceLabel
+        )
+        try await requireHost().stageGuardianBundle(bundle)
+        await refresh()
     }
+
     func perform(_ request: Command) async throws {
-        if request.command != "revoke", !AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations {
-            throw Failure(Self.companionBlockedMessage)
+        let allowed = AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations
+        _ = try await requireHost(allowOffline: request.command == "revoke").command(request)
+        if request.command == "revoke" {
+            clearInvitation()
+            if !allowed {
+                stop(force: true)
+                state = State()
+                return
+            }
         }
-        _ = try await requireHost().command(request); if request.command == "revoke" { invitation = nil }; await refresh()
+        await refresh()
     }
 
     private func walletStatus(presence: WalletPresence, total: UInt64) -> CloakCompanionWalletsSummary.WalletStatus {
@@ -267,24 +341,27 @@ final class PhoneHandoff {
         #endif
     }
     private struct TMCompanionOutcome: Decodable { let statusCode: Int; let error, message: String?; let taskmarket: CloakTaskmarketStatus?; let enqueueApproval: CloakRemoteApprovalCreateInput?; let cancelApprovalId: String? }
-    private func buildTaskmarketCompanionStatus() -> CloakTaskmarketStatus? {
-        struct P: Encodable { let dataDir, securityProfile: String; let torSocksUnixPath, activeModel: String?; let pausedByQos: Bool }
-        return try? CloakFFI.invoke("taskmarket.companion_status", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, activeModel: activeCompanionModelLabel, pausedByQos: darkbloomPausedByQoS))
+    private struct TMControlParams: Encodable { let dataDir, securityProfile: String; let torSocksUnixPath, taskId, action, activeModel: String?; let autoAccept: Bool?; let pausedByQos: Bool }
+    private func tmParams(taskId: String? = nil, action: String? = nil, autoAccept: Bool? = nil) -> TMControlParams {
+        TMControlParams(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, taskId: taskId, action: action, activeModel: activeCompanionModelLabel, autoAccept: autoAccept, pausedByQos: darkbloomPausedByQoS)
     }
-    private func handleControlTaskmarket(_ request: CloakControlTaskmarketRequest) -> Result<CloakCompanionControlStatus, CloakControlRejection> {
+    private func invokeTaskmarketControl(_ method: String, params: TMControlParams, failMsg: String, rejectMsg: String) -> Result<TMCompanionOutcome, CloakControlRejection> {
         guard AppSettings.standard.effectiveRemoteControlEnabled else { return .failure(.init(code: 403, error: "remote_control_disabled", message: "Remote Control is disabled in Cloak Settings → General.")) }
-        struct P: Encodable { let dataDir, securityProfile: String; let torSocksUnixPath, action, activeModel: String?; let autoAccept: Bool?; let pausedByQos: Bool }
-        guard let out: TMCompanionOutcome = try? CloakFFI.invoke("taskmarket.companion_control", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, action: request.action, activeModel: activeCompanionModelLabel, autoAccept: request.autoAccept, pausedByQos: darkbloomPausedByQoS)) else { return .failure(.init(code: 500, error: "taskmarket_error", message: "Could not update Taskmarket state.")) }
-        return out.statusCode == 200 ? .success(buildControlStatus()) : .failure(.init(code: out.statusCode, error: out.error ?? "taskmarket_error", message: out.message ?? "Taskmarket control rejected."))
+        guard let out: TMCompanionOutcome = try? CloakFFI.invoke(method, params: params) else { return .failure(.init(code: 500, error: "taskmarket_error", message: failMsg)) }
+        return out.statusCode == 200 ? .success(out) : .failure(.init(code: out.statusCode, error: out.error ?? "taskmarket_error", message: out.message ?? rejectMsg))
+    }
+    private func buildTaskmarketCompanionStatus() -> CloakTaskmarketStatus? { try? CloakFFI.invoke("taskmarket.companion_status", params: tmParams()) }
+    private func handleControlTaskmarket(_ request: CloakControlTaskmarketRequest) -> Result<CloakCompanionControlStatus, CloakControlRejection> {
+        invokeTaskmarketControl("taskmarket.companion_control", params: tmParams(action: request.action, autoAccept: request.autoAccept), failMsg: "Could not update Taskmarket state.", rejectMsg: "Taskmarket control rejected.").map { _ in buildControlStatus() }
     }
     private func handleControlTaskmarketTaskAction(_ request: CloakControlTaskmarketTaskActionRequest) async -> Result<CloakCompanionControlStatus, CloakControlRejection> {
-        guard AppSettings.standard.effectiveRemoteControlEnabled else { return .failure(.init(code: 403, error: "remote_control_disabled", message: "Remote Control is disabled in Cloak Settings → General.")) }
-        struct P: Encodable { let dataDir, securityProfile, taskId, action: String; let torSocksUnixPath, activeModel: String?; let pausedByQos: Bool }
-        guard let out: TMCompanionOutcome = try? CloakFFI.invoke("taskmarket.companion_task_action", params: P(dataDir: Launch.layout.support.path, securityProfile: AppSettings.standard.effectiveSecurityProfile.rawValue, taskId: request.taskId, action: request.action, torSocksUnixPath: AppDelegate.current?.supervisor.torSocket, activeModel: activeCompanionModelLabel, pausedByQos: darkbloomPausedByQoS)) else { return .failure(.init(code: 500, error: "taskmarket_error", message: "Could not process Taskmarket task action.")) }
-        guard out.statusCode == 200 else { return .failure(.init(code: out.statusCode, error: out.error ?? "taskmarket_error", message: out.message ?? "Taskmarket action rejected.")) }
-        if let draft = out.enqueueApproval { _ = try? await host?.createApproval(draft) }
-        if let cancelRaw = out.cancelApprovalId, let cid = UUID(uuidString: cancelRaw) { try? await host?.cancelApproval(id: cid) }
-        return .success(buildControlStatus())
+        switch invokeTaskmarketControl("taskmarket.companion_task_action", params: tmParams(taskId: request.taskId, action: request.action), failMsg: "Could not process Taskmarket task action.", rejectMsg: "Taskmarket action rejected.") {
+        case .failure(let rej): return .failure(rej)
+        case .success(let out):
+            if let draft = out.enqueueApproval { _ = try? await host?.createApproval(draft) }
+            if let cancelRaw = out.cancelApprovalId, let cid = UUID(uuidString: cancelRaw) { try? await host?.cancelApproval(id: cid) }
+            return .success(buildControlStatus())
+        }
     }
     private func handleControlTaskmarketTasks(_ request: CloakControlTaskmarketTasksRequest) -> Result<CloakTaskmarketTasksPage, CloakControlRejection> {
         struct P: Encodable { let dataDir: String; let limit: Int; let cursor: String? }
@@ -355,17 +432,24 @@ final class PhoneHandoff {
 
     private func handleEmergencySecurityProfile(_ profile: SecurityProfile) -> CloakCompanionControlStatus {
         guard profile == .localOnly else { return buildControlStatus() }
+        suppressNextStop = true
         PrivateFundsLifecycle.shared.deactivateAll(reason: .emergencyLockdown) {
             AppDelegate.current?.mainSelection.privateRail = .defaultRail
         }
-        AppSettings.standard.securityProfile = .localOnly; AppSettings.standard.doorPaused = true
-        AppDelegate.current?.door.setPaused(true); AppDelegate.current?.supervisor.shredEncryptedKVCache(force: true)
-        bonjour.stop(); bonjourActive = false
+        AppSettings.standard.securityProfile = .localOnly
+        AppSettings.standard.doorPaused = true
+        AppDelegate.current?.door.setPaused(true)
+        AppDelegate.current?.supervisor.shredEncryptedKVCache(force: true)
+        bonjour.stop()
+        bonjourActive = false
         #if DARKBLOOM
-        if let dm = AppDelegate.current?.madeDarkbloomMode, dm.isOn { dm.setServingMode(.off) }
+        if let dm = AppDelegate.current?.madeDarkbloomMode, dm.isOn {
+            dm.setServingMode(.off)
+        }
         #endif
         _ = handleControlTaskmarket(.init(action: "pause", autoAccept: nil))
-        AppDelegate.current?.publishWidgetSnapshot(); return buildControlStatus()
+        AppDelegate.current?.publishWidgetSnapshot()
+        return buildControlStatus()
     }
 }
 
@@ -382,126 +466,165 @@ struct PhoneHandoffView: View {
     @State private var copiedPairingLink = false
     @State private var approvalsLimit = 50
     private var phone: PhoneHandoff { chat.phone }
-    private var peerDisplayName: String {
-        let trimmed = phone.state.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "iPhone" : trimmed
-    }
+    private var peerDisplayName: String { CloakCompanionUX.deviceLabel(phone.state.name) }
+    private var liveEpoch: UInt64? { AgentHomeStore.shared.livePolicy?.policyEpoch }
 
     var body: some View {
-        ActionSheetChrome(title: "iPhone companion", symbol: "iphone", width: 540, minWidth: 320, minHeight: 360, height: 500, onDismissRequest: { if !phone.working { dismiss() } }) {
+        let profile = chat.settings.effectiveSecurityProfile
+        ActionSheetChrome(title: "Mobile Companion", symbol: "laptopcomputer.and.iphone", width: 540, minWidth: 320, minHeight: 360, height: 500, onDismissRequest: { if !phone.working { dismiss() } }) {
             if phone.working { ProgressView().controlSize(.small) }
         } content: {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if let snap = outgoing {
-                        Text("Send to \(peerDisplayName)").font(.headline).fixedSize(horizontal: false, vertical: true)
-                        transcript(snap)
+                    if !profile.allowsCloudIntegrations {
+                        InlineNoticeBanner("Mobile Companion is paused under \(profile.title). Switch to All modes in Connections to pair or sync.", tone: .attention)
                         TMFlowLayout(spacing: 8) {
-                            Button("Back") { outgoing = nil }.fixedSize()
-                            Button("Send reviewed chat") { action { try await phone.perform(.init("send", id: destinationID, transfer: snap)); outgoing = nil; note = "Waiting for your iPhone to receive this chat." } }
-                                .buttonStyle(.cloakProminent)
-                                .disabled(destinationID != phone.state.requestID || phone.state.name == nil)
-                                .fixedSize()
+                            Button("Open Connections…") {
+                                dismiss()
+                                ArrivalCueStore.shared.pulse(.settingsConnections)
+                                AppDelegate.current?.showSettings(on: .general)
+                            }
+                            .buttonStyle(.cloakProminent)
+                            .fixedSize()
+                            if phone.hasStoredPairingFile {
+                                Button("Revoke Paired Devices Offline", role: .destructive) { confirmDisconnect = true }
+                                    .fixedSize()
+                            }
+                        }
+                    } else if let snap = outgoing {
+                        transferReview(
+                            "Send to \(peerDisplayName)",
+                            snap: snap,
+                            actionTitle: "Send reviewed chat",
+                            disabled: destinationID != phone.primaryPairedDeviceID || phone.state.name == nil,
+                            onBack: { outgoing = nil }
+                        ) {
+                            action {
+                                try await phone.perform(.init("send", id: destinationID, transfer: snap))
+                                outgoing = nil
+                                note = "Waiting for \(peerDisplayName) to receive this chat."
+                            }
                         }
                     } else if let snap = selectedIncoming {
-                        Text("From \(peerDisplayName)").font(.headline).fixedSize(horizontal: false, vertical: true)
-                        transcript(snap)
-                        TMFlowLayout(spacing: 8) {
-                            Button("Back") { selectedIncoming = nil }.fixedSize()
-                            Button(snap.messages.last?.role == "user" ? "Answer on this Mac" : "Continue on this Mac") {
-                                action {
-                                    guard destinationID == phone.state.requestID, phone.state.inbox?.contains(snap) == true else { throw PhoneHandoff.Failure("This chat is no longer waiting.") }
-                                    try chat.continueOnMac(snap, answer: snap.messages.last?.role == "user"); try await phone.perform(.init("ack", id: snap.id.uuidString)); selectedIncoming = nil; dismiss()
+                        transferReview(
+                            "From \(peerDisplayName)",
+                            snap: snap,
+                            actionTitle: snap.messages.last?.role == "user" ? "Answer on this Mac" : "Continue on this Mac",
+                            onBack: { selectedIncoming = nil }
+                        ) {
+                            action {
+                                guard destinationID == phone.primaryPairedDeviceID, phone.state.inbox?.contains(snap) == true else {
+                                    throw PhoneHandoff.Failure("This chat is no longer waiting.")
                                 }
-                            }.buttonStyle(.cloakProminent).fixedSize()
-                        }
-                    } else if let device = phone.state.name {
-                        HStack(alignment: .top, spacing: 8) {
-                            Label { Text(device).lineLimit(1).truncationMode(.tail).help(device) } icon: { Image(systemName: "iphone") }
-                            Spacer(minLength: 8)
-                            if phone.bonjourActive { Label("LAN Bonjour active", systemImage: "wifi").font(.caption).foregroundStyle(.secondary).fixedSize() }
-                        }
-                        companionSecuritySection
-                        if let pair = phone.state.requestID {
-                            Text("Share folders with iPhone").font(.headline)
-                            let folders = PhoneHandoff.collections(chat.settings)
-                            let allFolderPaths = folders.map(\.url.path)
-                            if folders.isEmpty { Text("Choose a folder in Library first.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                            ForEach(folders) { folder in
-                                let label = CloakByteFormat.folderLabel(for: folder.url.path, among: allFolderPaths)
-                                Toggle(isOn: Binding(get: { phone.state.sharedFolders?.contains(folder.id) == true }, set: { en in action { try await phone.share(folder, with: pair, enabled: en) } })) {
-                                    Text(label).lineLimit(1).truncationMode(.middle)
-                                }.help(folder.url.path)
+                                try chat.continueOnMac(snap, answer: snap.messages.last?.role == "user")
+                                try await phone.perform(.init("ack", id: snap.id.uuidString))
+                                selectedIncoming = nil
+                                dismiss()
                             }
-                        }
-                        if let selected = chat.selected, selected.isLlama, let complete = PhoneTranscript(reviewing: selected, compareLast: false) {
-                            Button("Review chat to send") { destinationID = phone.state.requestID; outgoing = complete }
-                            if let q = PhoneTranscript(reviewing: selected, compareLast: true) { Button("Compare last question on iPhone") { destinationID = phone.state.requestID; outgoing = q } }
-                        }
-                        if phone.state.outbox > 0 { Text("Waiting for iPhone · \(phone.state.outbox.formatted())").font(.caption.monospacedDigit()) }
-                        ForEach(phone.state.inbox ?? []) { snap in
-                            let cleanTitle = snap.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let label = cleanTitle.isEmpty ? "Review received chat" : "Review received chat · \(cleanTitle)"
-                            Button { destinationID = phone.state.requestID; selectedIncoming = snap } label: {
-                                Text(label).lineLimit(1).truncationMode(.tail)
-                            }.help(label)
-                        }
-                        comparisons
-                        Button("Disconnect iPhone", role: .destructive) { confirmDisconnect = true }.fixedSize()
-                    } else if let pending = phone.state.pending, let id = phone.state.requestID {
-                        Text("Allow \(pending) to connect as your Cloak companion?").fixedSize(horizontal: false, vertical: true)
-                        TMFlowLayout(spacing: 8) {
-                            Button("Decline") { action { try await phone.perform(.init("revoke")) } }.fixedSize()
-                            Button("Allow iPhone") { action { try await phone.perform(.init("approve", id: id)) } }.buttonStyle(.cloakProminent).fixedSize()
                         }
                     } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Connect Mac + iPhone + regents.sh").font(.headline).fixedSize(horizontal: false, vertical: true)
-                            Text("1. Open Regents Mobile on your iPhone on the same Wi-Fi (or add your Mac’s Tailscale HTTPS address below for away-from-home access).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Text("2. Click Create five-minute pairing QR below.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Text("3. Tap Scan QR in Regents Mobile, then click Allow iPhone here.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if let pending = phone.state.pending, let id = phone.state.requestID {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Allow \(CloakCompanionUX.deviceLabel(pending)) to connect as your Cloak companion?").fixedSize(horizontal: false, vertical: true)
+                                TMFlowLayout(spacing: 8) {
+                                    Button("Decline") { action { try await phone.perform(.init("revoke", id: "pending")) } }.fixedSize()
+                                    Button("Allow device") { action { try await phone.perform(.init("approve", id: id)) } }.buttonStyle(.cloakProminent).fixedSize()
+                                }
+                            }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                         }
-                        if let lan = phone.detectedLANOrigin {
-                            Label { Text("LAN Bonjour ready · \(lan)").lineLimit(1).truncationMode(.middle).help(lan) } icon: { Image(systemName: "wifi") }
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        TextField("Tailscale HTTPS address", text: $origin, prompt: Text("Optional Tailscale HTTPS address (https://mac.tailnet.ts.net:8443)"))
-                            .labelsHidden().textFieldStyle(.roundedBorder)
-                        Button("Create five-minute pairing QR") { action { try await phone.invite(at: origin) } }.buttonStyle(.cloakProminent).fixedSize()
-                        if let url = phone.invitation {
-                            if let image = phone.qrImage {
-                                Image(nsImage: image).interpolation(.none).resizable().scaledToFit()
-                                    .frame(width: 208, height: 208).accessibilityLabel("Scan this pairing code with Regents Mobile")
+                        if let device = phone.state.name {
+                            AdaptiveSplitRow(alignment: .center, trailingWrap: .trailing) {
+                                Label { Text(device).lineLimit(1).truncationMode(.tail).help(device) } icon: { Image(systemName: "iphone") }.frame(minWidth: 0, alignment: .leading)
+                            } trailing: { if phone.bonjourActive { Label("LAN Bonjour active", systemImage: "wifi").font(.caption).foregroundStyle(.secondary).fixedSize() } }
+                            companionSecuritySection
+                            if let pair = phone.primaryPairedDeviceID {
+                                Text("Share folders with \(peerDisplayName)").font(.headline)
+                                let folders = PhoneHandoff.collections(chat.settings), allFolderPaths = folders.map(\.url.path)
+                                if folders.isEmpty { Text("Choose a folder in Library first.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                                ForEach(folders) { folder in
+                                    let label = CloakByteFormat.folderLabel(for: folder.url.path, among: allFolderPaths)
+                                    Toggle(isOn: Binding(get: { phone.state.sharedFolders?.contains(folder.id) == true }, set: { en in action { try await phone.share(folder, with: pair, enabled: en) } })) {
+                                        Text(label).lineLimit(1).truncationMode(.middle)
+                                    }.help(folder.url.path)
+                                }
                             }
-                            Button {
-                                Clipboard.copy(url.absoluteString)
-                                copiedPairingLink = true
-                                note = "Copied pairing link — paste in Regents Mobile."
-                                Task { try? await Task.sleep(for: .seconds(1.5)); copiedPairingLink = false }
-                            } label: { Label(copiedPairingLink ? "Copied Link" : "Copy pairing link", systemImage: copiedPairingLink ? "checkmark" : "doc.on.doc") }.fixedSize()
-                        }
-                        Divider().padding(.top, 4)
-                        HStack(alignment: .top, spacing: 8) {
-                            Label("Also link regents.sh Web (optional)", systemImage: "globe").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 8)
-                            Button("Regents Account…") { dismiss(); AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
+                            if let selected = chat.selected, selected.isLlama, let complete = PhoneTranscript(reviewing: selected, compareLast: false) {
+                                Button("Review chat to send") { destinationID = phone.primaryPairedDeviceID; outgoing = complete }
+                                if let q = PhoneTranscript(reviewing: selected, compareLast: true) { Button("Compare last question on phone") { destinationID = phone.primaryPairedDeviceID; outgoing = q } }
+                            }
+                            if phone.state.outbox > 0 { Text("Waiting for \(peerDisplayName) · \(phone.state.outbox.formatted())").font(.caption.monospacedDigit()) }
+                            ForEach(phone.state.inbox ?? []) { snap in
+                                let clean = snap.title.trimmingCharacters(in: .whitespacesAndNewlines), label = clean.isEmpty ? "Review received chat" : "Review received chat · \(clean)"
+                                Button { destinationID = phone.primaryPairedDeviceID; selectedIncoming = snap } label: { Text(label).lineLimit(1).truncationMode(.tail).frame(minWidth: 0, alignment: .leading) }.help(label)
+                            }
+                            comparisons
+                            Button("Disconnect device", role: .destructive) { confirmDisconnect = true }.fixedSize()
+                        } else if phone.state.pending == nil {
+                            Text("Connect your Mac and phone").font(.headline).fixedSize(horizontal: false, vertical: true)
+                            Text("Open Regents Mobile (iOS or Android) on the same Wi-Fi, or enter your Mac’s Tailscale HTTPS address below, then scan the five-minute QR and select Allow device.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if let lan = phone.detectedLANOrigin { Label { Text("LAN Bonjour ready · \(lan)").lineLimit(1).truncationMode(.middle).help(lan) } icon: { Image(systemName: "wifi") }.font(.caption).foregroundStyle(.secondary) }
+                            TextField("Tailscale HTTPS address", text: $origin, prompt: Text("Tailscale HTTPS address (https://mac.tailnet.ts.net:8443)")).labelsHidden().textFieldStyle(.roundedBorder)
+                            if phone.invitationExpired { InlineNoticeBanner("Pairing code expired. Create a new five-minute QR to connect.", tone: .attention) }
+                            Button(phone.invitationExpired ? "Create New QR" : "Create five-minute pairing QR") { action { try await phone.invite(at: origin) } }.buttonStyle(.cloakProminent).fixedSize()
+                            if let url = phone.invitation {
+                                if let image = phone.qrImage {
+                                    Image(nsImage: image)
+                                        .interpolation(.none)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 208, height: 208)
+                                        .accessibilityLabel("Scan this pairing code with Regents Mobile")
+                                }
+                                if let exp = phone.invitationExpiresAt {
+                                    let remaining = max(0, Int(ceil(exp.timeIntervalSinceNow)))
+                                    Text("QR code · \(CloakCompanionUX.remainingText(remaining))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button {
+                                    Clipboard.copy(url.absoluteString)
+                                    copiedPairingLink = true
+                                    note = "Copied pairing link — paste in Regents Mobile."
+                                    Task {
+                                        try? await Task.sleep(for: .seconds(1.5))
+                                        copiedPairingLink = false
+                                    }
+                                } label: {
+                                    Label(copiedPairingLink ? "Copied Link" : "Copy pairing link", systemImage: copiedPairingLink ? "checkmark" : "doc.on.doc")
+                                }
+                                .fixedSize()
+                            }
+                            Divider().padding(.top, 4)
+                            HStack(alignment: .top, spacing: 8) {
+                                Label("Link Regents Account", systemImage: "globe").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                Button("Open Settings") { dismiss(); AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
+                            }
                         }
                     }
                     if let problem = phone.problem { InlineNoticeBanner(problem, tone: .blocked) }
                     if let note { Text(note).font(.callout).fixedSize(horizontal: false, vertical: true) }
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
+            .textSelection(.enabled)
             .disabled(phone.working)
         } footer: {
             Spacer(minLength: 0)
             Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(phone.working).fixedSize()
         }
         .modalEditingGuard(phone.working)
-        .confirmationDialog("Disconnect this iPhone and remove waiting transfers?", isPresented: $confirmDisconnect) { Button("Disconnect", role: .destructive) { action { try await phone.perform(.init("revoke")) } } }
+        .onChange(of: phone.state.name) { oldName, newName in
+            if oldName != nil && newName == nil {
+                outgoing = nil
+                selectedIncoming = nil
+                note = "Your paired device disconnected."
+            }
+        }
+        .confirmationDialog("Disconnect \(CloakCompanionUX.deviceLabel(phone.state.name, maxLength: 48)) and remove waiting transfers?", isPresented: $confirmDisconnect) { Button("Disconnect", role: .destructive) { action { try await phone.perform(.init("revoke")) } } }
         .sheet(isPresented: $showingGuardianBackup) {
             WalletRecoverySheet(wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode) { sealedData, addresses in
                 try await phone.stageGuardianVault(encryptedVaultData: sealedData, walletAddresses: addresses)
-                note = "Encrypted .cloakvault recovery envelope synced to iPhone Guardian."
+                note = "Encrypted .cloakvault recovery backup synced to your phone."
             }
         }
         .task { while !Task.isCancelled { await phone.refresh(); do { try await Task.sleep(for: .seconds(2)) } catch { return } } }
@@ -509,29 +632,32 @@ struct PhoneHandoffView: View {
 
     @ViewBuilder private var companionSecuritySection: some View {
         let synced = phone.state.hasGuardianBundle == true
+        let resolved = (phone.state.approvals ?? []).map { ($0, $0.uxResolution(now: .now, livePolicyEpoch: liveEpoch)) }
+        let activePending = resolved.compactMap { req, state -> (CloakRemoteApprovalRequest, Int)? in if case .pending(let rem) = state { (req, rem) } else { nil } }
+        let driftBlocked = resolved.filter { if case .stalePolicyDrift = $0.1 { true } else { false } }.map(\.0)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
-                Label(synced ? "iPhone Guardian backup synced" : "iPhone Guardian backup not synced", systemImage: synced ? "lock.shield.fill" : "lock.shield")
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                Label(synced ? "Phone recovery backup synced" : "Phone recovery backup not synced", systemImage: synced ? "lock.shield.fill" : "lock.shield")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true).frame(minWidth: 0, alignment: .leading)
                 Spacer(minLength: 8)
-                Button(synced ? "Update Guardian…" : "Sync .cloakvault…") { showingGuardianBackup = true }.controlSize(.small).fixedSize()
+                Button(synced ? "Update Backup…" : "Sync .cloakvault…") { showingGuardianBackup = true }.controlSize(.small).fixedSize()
             }
-            let pending = (phone.state.approvals ?? []).filter { $0.status == .pending }
-            if !pending.isEmpty {
-                Text("Waiting for Face ID on iPhone").font(.headline)
+            ForEach(driftBlocked.prefix(3)) { InlineNoticeBanner(CloakCompanionUX.stalePolicyExplanation(title: $0.title), tone: .attention) }
+            if !activePending.isEmpty {
+                Text("Waiting for biometric approval on your phone").font(.headline)
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(pending.prefix(approvalsLimit)) { req in
-                        let meta = [req.formattedAmount, req.reason].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " · ")
+                    ForEach(activePending.prefix(approvalsLimit), id: \.0.id) { req, rem in
+                        let meta = [req.formattedAmount, CloakCompanionUX.remainingText(rem), req.reason].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " · ")
                         HStack(alignment: .top, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(req.title).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                                 if !meta.isEmpty { Text(meta).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                            }
+                            }.frame(minWidth: 0, alignment: .leading)
                             Spacer(minLength: 8)
                             Button("Cancel") { action { try await phone.cancelRemoteApproval(id: req.id) } }.controlSize(.small).fixedSize()
                         }
                     }
-                    PagedListFooter(total: pending.count, visible: $approvalsLimit)
+                    PagedListFooter(total: activePending.count, visible: $approvalsLimit)
                 }
             }
         }
@@ -568,10 +694,16 @@ struct PhoneHandoffView: View {
         var seen = Set<UUID>()
         return conversations.filter { c in guard let t = c.turns.first(where: { $0.id == question.id }), let a = t.answer else { return false }; return seen.insert(PhoneTranscript.answerID(for: t, answer: a)).inserted }
     }
-    @ViewBuilder private func transcript(_ snap: PhoneTranscript) -> some View {
-        if !snap.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            Text(snap.title).font(.headline).fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder private func transferReview(_ heading: String, snap: PhoneTranscript, actionTitle: String, disabled: Bool = false, onBack: @escaping () -> Void, onConfirm: @escaping () -> Void) -> some View {
+        Text(heading).font(.headline).fixedSize(horizontal: false, vertical: true)
+        transcript(snap)
+        TMFlowLayout(spacing: 8) {
+            Button("Back", action: onBack).fixedSize()
+            Button(actionTitle, action: onConfirm).buttonStyle(.cloakProminent).disabled(disabled).fixedSize()
         }
+    }
+    @ViewBuilder private func transcript(_ snap: PhoneTranscript) -> some View {
+        if !snap.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { Text(snap.title).font(.headline).fixedSize(horizontal: false, vertical: true) }
         LazyVStack(alignment: .leading, spacing: 8) {
             ForEach(snap.messages) { msg in
                 VStack(alignment: .leading, spacing: 3) {

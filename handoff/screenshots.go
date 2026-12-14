@@ -212,7 +212,7 @@ func (s *server) serveScreenshots(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := s.requirePairedLocked(w, r); !ok {
+	if _, ok := s.requireUnlockedPairedLocked(w, r); !ok {
 		return
 	}
 	if req.Operation == "start" && !slices.Contains(s.store.data.ScreenshotFolders, req.FolderID) {

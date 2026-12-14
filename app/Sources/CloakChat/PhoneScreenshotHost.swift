@@ -37,7 +37,6 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
         let controlTaskmarket: CloakControlTaskmarketRequest?
         let controlTaskmarketTaskAction: CloakControlTaskmarketTaskActionRequest?
         let controlTaskmarketTasks: CloakControlTaskmarketTasksRequest?
-        let yieldDarkbloom: Bool?
     }
     private struct CompanionDelivery: Decodable { let epoch: String; let shared: [String]; let request: CompanionRequest? }
     private struct CompanionResponsePayload: Encodable { let code: Int; var body: Data? }
@@ -69,6 +68,8 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
     public var controlTaskmarketTasksHandler: (@MainActor (CloakControlTaskmarketTasksRequest) async -> Result<CloakTaskmarketTasksPage, CloakControlRejection>)?
     public var controlSecurityProfileHandler: (@MainActor (SecurityProfile) -> CloakCompanionControlStatus?)?
     public var onCompanionWake: (@MainActor () -> Void)?
+    public var allowNetworkBind: (@MainActor () -> Bool)?
+    public var onEmergencyLockReplied: (@MainActor () -> Void)?
     private let logger = Logger(subsystem: "sh.regents.cloak.companion", category: "host")
     private var epoch = "", draining = false, notified = false
     private var search: Search?
@@ -80,7 +81,8 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
     }
 
     public func command<T: Encodable & Sendable>(_ request: T) async throws -> Data {
-        try await helper.command(request) { [weak self] in Task { @MainActor in await self?.drain() } }
+        let offlineAdmin = !(allowNetworkBind?() ?? true)
+        return try await helper.command(request, offlineAdmin: offlineAdmin) { [weak self] in Task { @MainActor in await self?.drain() } }
     }
 
     public func share(folder id: String, with pair: String, enabled: Bool) async throws {
@@ -118,16 +120,17 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
         do {
             while notified {
                 notified = false; onCompanionWake?()
-                let delivery = try JSONDecoder().decode(Delivery.self, from: try await command(["command": "screens-next"]))
+                let delivery = try JSONDecoder().decode(Delivery.self, from: try await helper.sendOnActiveSession(["command": "screens-next"]))
                 lastSharedIDs = Set(delivery.shared)
                 if epoch != delivery.epoch {
                     epoch = delivery.epoch; search?.worker.cancel(); search = nil; index.clear()
                 }
                 if let request = delivery.request {
                     let response = (try? await handle(request, shared: delivery.shared)) ?? Response(code: 500)
-                    _ = try await command(Reply(id: request.ticket, response: response)); notified = true
+                    _ = try await helper.sendOnActiveSession(Reply(id: request.ticket, response: response))
+                    notified = true
                 }
-                let compRaw = try await command(["command": "companion-next"])
+                let compRaw = try await helper.sendOnActiveSession(["command": "companion-next"])
                 let compDelivery = try JSONDecoder().decode(CompanionDelivery.self, from: compRaw)
                 if let compReq = compDelivery.request {
                     let rawPayload = Self.extractRawPayload(from: compRaw)
@@ -142,7 +145,7 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
                             defer { self.activeCompanionTasks.removeValue(forKey: ticket) }
                             let compResp = await self.handleCompanion(compReq, shared: shared, rawPayload: rawPayload)
                             do {
-                                _ = try await self.command(CompanionReply(id: ticket, companionResponse: compResp))
+                                _ = try await self.helper.sendOnActiveSession(CompanionReply(id: ticket, companionResponse: compResp))
                             } catch {
                                 self.logger.error("companion reply failed for \(compReq.operation, privacy: .public): \(error.localizedDescription, privacy: .public)")
                             }
@@ -150,9 +153,18 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
                         activeCompanionTasks[ticket]?.cancel()
                         activeCompanionTasks[ticket] = task
                         notified = true
+                    } else if compReq.operation == "control-security-profile"
+                        && compReq.controlSecurityProfile?.securityProfile == SecurityProfile.localOnly.rawValue
+                    {
+                        defer { onEmergencyLockReplied?() }
+                        let compResp = await handleCompanion(compReq, shared: compDelivery.shared, rawPayload: rawPayload)
+                        _ = try await helper.sendOnActiveSession(CompanionReply(id: compReq.ticket, companionResponse: compResp))
+                        try? await Task.sleep(for: .milliseconds(75))
+                        return
                     } else {
                         let compResp = await handleCompanion(compReq, shared: compDelivery.shared, rawPayload: rawPayload)
-                        _ = try await command(CompanionReply(id: compReq.ticket, companionResponse: compResp)); notified = true
+                        _ = try await helper.sendOnActiveSession(CompanionReply(id: compReq.ticket, companionResponse: compResp))
+                        notified = true
                     }
                 }
             }
@@ -171,9 +183,7 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
     private func handleCompanion(_ request: CompanionRequest, shared: [String], rawPayload: Data?) async -> CompanionResponsePayload {
         switch request.operation {
         case "wallets-summary":
-            guard let summary = await walletSummaryProvider?(),
-                  let data = try? CloakCompanionRedactor.validatedSummaryData(summary) else { return CompanionResponsePayload(code: 503) }
-            return CompanionResponsePayload(code: 200, body: data)
+            return encodeRedacted(await walletSummaryProvider?(), encode: CloakCompanionRedactor.validatedSummaryData)
         case "chat-turn", "chat-stream":
             guard let turn = request.chatTurn, (remoteChatStreamHandler != nil || remoteChatTurnHandler != nil) else { return CompanionResponsePayload(code: 503) }
             guard let authorized = CloakRemoteChatPolicy.authorizeFolders(
@@ -190,7 +200,7 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
                         struct Ack: Decodable { let ok: Bool }
                         for await delta in deltas {
                             guard !delta.isEmpty, !CloakCompanionRedactor.containsForbiddenLeak(delta) else { continue }
-                            if let raw = try? await helperRef.command(Chunk(id: ticket, text: delta), wake: {}),
+                            if let raw = try? await helperRef.sendOnActiveSession(Chunk(id: ticket, text: delta)),
                                let ack = try? JSONDecoder().decode(Ack.self, from: raw), !ack.ok { break }
                         }
                     }
@@ -210,51 +220,25 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
                 return CompanionResponsePayload(code: 503, body: try? JSONSerialization.data(withJSONObject: ["error": safeMsg]))
             }
         case "mesh-models":
-            guard let data = await meshModelsProvider?(), !CloakCompanionRedactor.containsForbiddenLeak(String(decoding: data, as: UTF8.self)) else {
-                return CompanionResponsePayload(code: 503)
-            }
+            guard let data = await meshModelsProvider?(), !CloakCompanionRedactor.containsForbiddenLeak(String(decoding: data, as: UTF8.self)) else { return CompanionResponsePayload(code: 503) }
             return CompanionResponsePayload(code: 200, body: data)
         case "mesh-embeddings":
-            guard let handler = meshEmbeddingsHandler, let body = rawPayload else { return CompanionResponsePayload(code: 503) }
-            onMeshDarkbloomYield?(true); defer { onMeshDarkbloomYield?(false) }
-            do {
-                let out = try await handler(body)
-                return CloakCompanionRedactor.containsForbiddenLeak(String(decoding: out, as: UTF8.self)) ? CompanionResponsePayload(code: 500) : CompanionResponsePayload(code: 200, body: out)
-            } catch { return CompanionResponsePayload(code: 503, body: try? JSONSerialization.data(withJSONObject: ["error": "Embeddings unavailable."])) }
+            return await runMeshBridge(rawPayload, meshEmbeddingsHandler, "Embeddings unavailable.")
         case "mesh-decisions", "mesh-systemone":
-            guard let handler = meshDecisionsHandler, let body = rawPayload else { return CompanionResponsePayload(code: 503) }
-            onMeshDarkbloomYield?(true); defer { onMeshDarkbloomYield?(false) }
-            do {
-                let out = try await handler(body, request.operation == "mesh-systemone")
-                return CloakCompanionRedactor.containsForbiddenLeak(String(decoding: out, as: UTF8.self)) ? CompanionResponsePayload(code: 500) : CompanionResponsePayload(code: 200, body: out)
-            } catch { return CompanionResponsePayload(code: 503, body: try? JSONSerialization.data(withJSONObject: ["error": "Decision engine unavailable."])) }
+            let isSys1 = request.operation == "mesh-systemone"
+            return await runMeshBridge(rawPayload, meshDecisionsHandler.map { h in { @MainActor (data: Data) async throws -> Data in try await h(data, isSys1) } }, "Decision engine unavailable.")
         case "control-status":
-            guard let status = controlStatusProvider?(),
-                  let data = try? CloakCompanionRedactor.validatedControlStatusData(status) else { return CompanionResponsePayload(code: 503) }
-            return CompanionResponsePayload(code: 200, body: data)
+            return encodeRedacted(controlStatusProvider?(), encode: CloakCompanionRedactor.validatedControlStatusData)
         case "control-apps":
-            guard let req = request.controlApps, let status = controlAppsHandler?(req.paused),
-                  let data = try? CloakCompanionRedactor.validatedControlStatusData(status) else { return CompanionResponsePayload(code: 503) }
-            return CompanionResponsePayload(code: 200, body: data)
+            return encodeRedacted(request.controlApps.flatMap { controlAppsHandler?($0.paused) }, encode: CloakCompanionRedactor.validatedControlStatusData)
         case "control-earn":
-            guard let req = request.controlEarn, let handler = controlEarnHandler else { return CompanionResponsePayload(code: 503) }
-            return encodeControlResult(await handler(req), fallbackError: "Earn control unavailable.")
+            return await runControl(request.controlEarn, controlEarnHandler, fallback: "Earn control unavailable.", encode: CloakCompanionRedactor.validatedControlStatusData)
         case "control-taskmarket":
-            guard let req = request.controlTaskmarket, let handler = controlTaskmarketHandler else { return CompanionResponsePayload(code: 503) }
-            return encodeControlResult(await handler(req), fallbackError: "Taskmarket control unavailable.")
+            return await runControl(request.controlTaskmarket, controlTaskmarketHandler, fallback: "Taskmarket control unavailable.", encode: CloakCompanionRedactor.validatedControlStatusData)
         case "control-taskmarket-task-action":
-            guard let req = request.controlTaskmarketTaskAction, let handler = controlTaskmarketTaskActionHandler else { return CompanionResponsePayload(code: 503) }
-            return encodeControlResult(await handler(req), fallbackError: "Taskmarket task action unavailable.")
+            return await runControl(request.controlTaskmarketTaskAction, controlTaskmarketTaskActionHandler, fallback: "Taskmarket task action unavailable.", encode: CloakCompanionRedactor.validatedControlStatusData)
         case "control-taskmarket-tasks":
-            guard let req = request.controlTaskmarketTasks, let handler = controlTaskmarketTasksHandler else { return CompanionResponsePayload(code: 503) }
-            switch await handler(req) {
-            case .success(let page):
-                guard let data = try? CloakCompanionRedactor.validatedTaskmarketTasksData(page) else { return CompanionResponsePayload(code: 500) }
-                return CompanionResponsePayload(code: 200, body: data)
-            case .failure(let rej):
-                let safeMsg = CloakCompanionRedactor.containsForbiddenLeak(rej.message) ? "Taskmarket tasks unavailable." : rej.message
-                return CompanionResponsePayload(code: rej.code, body: try? JSONSerialization.data(withJSONObject: ["error": rej.error, "message": safeMsg, "detail": safeMsg]))
-            }
+            return await runControl(request.controlTaskmarketTasks, controlTaskmarketTasksHandler, fallback: "Taskmarket tasks unavailable.", encode: CloakCompanionRedactor.validatedTaskmarketTasksData)
         case "control-security-profile":
             guard let req = request.controlSecurityProfile, req.securityProfile == SecurityProfile.localOnly.rawValue else {
                 return CompanionResponsePayload(code: 403, body: try? JSONSerialization.data(withJSONObject: [
@@ -263,21 +247,34 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
                 ]))
             }
             cancelInFlightRemoteWork()
-            guard let status = controlSecurityProfileHandler?(.localOnly),
-                  let data = try? CloakCompanionRedactor.validatedControlStatusData(status) else { return CompanionResponsePayload(code: 503) }
-            return CompanionResponsePayload(code: 200, body: data)
+            return encodeRedacted(controlSecurityProfileHandler?(.localOnly), encode: CloakCompanionRedactor.validatedControlStatusData)
         default: return CompanionResponsePayload(code: 404)
         }
     }
 
-    private func encodeControlResult(_ res: Result<CloakCompanionControlStatus, CloakControlRejection>, fallbackError: String) -> CompanionResponsePayload {
-        switch res {
-        case .success(let status):
-            guard let data = try? CloakCompanionRedactor.validatedControlStatusData(status) else { return CompanionResponsePayload(code: 500) }
-            return CompanionResponsePayload(code: 200, body: data)
+    private func runMeshBridge(_ body: Data?, _ handler: (@MainActor (Data) async throws -> Data)?, _ errorMessage: String) async -> CompanionResponsePayload {
+        guard let body, let handler else { return CompanionResponsePayload(code: 503) }
+        onMeshDarkbloomYield?(true); defer { onMeshDarkbloomYield?(false) }
+        do {
+            let out = try await handler(body)
+            return CloakCompanionRedactor.containsForbiddenLeak(String(decoding: out, as: UTF8.self)) ? CompanionResponsePayload(code: 500) : CompanionResponsePayload(code: 200, body: out)
+        } catch {
+            return CompanionResponsePayload(code: 503, body: try? JSONSerialization.data(withJSONObject: ["error": errorMessage]))
+        }
+    }
+
+    private func encodeRedacted<T>(_ value: T?, encode: (T) throws -> Data) -> CompanionResponsePayload {
+        guard let value, let data = try? encode(value) else { return CompanionResponsePayload(code: 503) }
+        return CompanionResponsePayload(code: 200, body: data)
+    }
+
+    private func runControl<Req, Res>(_ req: Req?, _ handler: (@MainActor (Req) async -> Result<Res, CloakControlRejection>)?, fallback: String, encode: (Res) throws -> Data) async -> CompanionResponsePayload {
+        guard let req, let handler else { return CompanionResponsePayload(code: 503) }
+        switch await handler(req) {
+        case .success(let value): return (try? encode(value)).map { CompanionResponsePayload(code: 200, body: $0) } ?? CompanionResponsePayload(code: 500)
         case .failure(let rej):
-            let safeMsg = CloakCompanionRedactor.containsForbiddenLeak(rej.message) ? fallbackError : rej.message
-            return CompanionResponsePayload(code: rej.code, body: try? JSONSerialization.data(withJSONObject: ["error": rej.error, "message": safeMsg, "detail": safeMsg]))
+            let msg = CloakCompanionRedactor.containsForbiddenLeak(rej.message) ? fallback : rej.message
+            return CompanionResponsePayload(code: rej.code, body: try? JSONSerialization.data(withJSONObject: ["error": rej.error, "message": msg, "detail": msg]))
         }
     }
 
@@ -367,7 +364,7 @@ private final class PhonePipeSession: @unchecked Sendable {
     private let closed = Mutex(false)
     private var buffer = Data()
 
-    init(executable: URL, storage: URL, wake: @escaping @Sendable () -> Void) throws {
+    init(executable: URL, storage: URL, offlineAdmin: Bool = false, wake: @escaping @Sendable () -> Void) throws {
         var fds: [Int32] = [-1, -1]
         guard Darwin.pipe(&fds) == 0 else { throw CocoaError(.fileReadUnknown) }
         _ = fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK)
@@ -379,6 +376,7 @@ private final class PhonePipeSession: @unchecked Sendable {
         _ = fcntl(to.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         worker.executableURL = executable
         worker.arguments = [storage.path, Host.current().localizedName ?? "Cloak on Mac"]
+        if offlineAdmin { var env = ProcessInfo.processInfo.environment; env["CLOAK_HANDOFF_BIND"] = "none"; worker.environment = env }
         worker.standardInput = to; worker.standardOutput = from; worker.standardError = notifications
         do {
             try worker.run()
@@ -469,6 +467,7 @@ private actor PhoneHelper {
     private let executable, storage: URL
     private let key: Data
     private var session: PhonePipeSession?
+    private var sessionOfflineAdmin = false
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -486,18 +485,32 @@ private actor PhoneHelper {
         if !waiters.isEmpty { waiters.removeFirst().resume() }
     }
 
-    func command<T: Encodable & Sendable>(_ request: T, wake: @escaping @Sendable () -> Void) async throws -> Data {
+    func command<T: Encodable & Sendable>(_ request: T, offlineAdmin: Bool = false, wake: @escaping @Sendable () -> Void) async throws -> Data {
         await acquireTurn()
         defer { releaseTurn() }
         try Task.checkCancellation()
-        if session?.isAlive != true {
-            session?.close(); session = nil
-            let next = try PhonePipeSession(executable: executable, storage: storage, wake: wake)
+        if session?.isAlive != true || sessionOfflineAdmin != offlineAdmin {
+            session?.close(); session = nil; sessionOfflineAdmin = offlineAdmin
+            let next = try PhonePipeSession(executable: executable, storage: storage, offlineAdmin: offlineAdmin, wake: wake)
             session = next
             do { _ = try await sendEncoded(["command": "open", "key": key.base64EncodedString()], on: next) }
             catch { next.close(); if session === next { session = nil }; throw error }
         }
         guard let active = session else { throw CocoaError(.fileReadUnknown) }
+        return try await exchange(request, on: active)
+    }
+
+    func sendOnActiveSession<T: Encodable & Sendable>(_ request: T) async throws -> Data {
+        await acquireTurn()
+        defer { releaseTurn() }
+        try Task.checkCancellation()
+        guard let active = session, active.isAlive else {
+            throw CancellationError()
+        }
+        return try await exchange(request, on: active)
+    }
+
+    private func exchange<T: Encodable>(_ request: T, on active: PhonePipeSession) async throws -> Data {
         do {
             return try await sendEncoded(request, on: active)
         } catch let serviceErr as PhoneServiceError {

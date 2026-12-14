@@ -43,10 +43,6 @@ var (
 	allowedApprovalStages = map[string]bool{
 		"claimOrFund": true, "finalPublish": true, "execute": true, "configure": true,
 	}
-	allowedDeviceGrantScopes = map[string]bool{
-		"approvals:sign": true, "control:lockdown": true, "work:monitor": true,
-		"chat:mesh": true, "guardian:backup": true,
-	}
 	allowedCapabilities     = map[string]bool{
 		"chat": true, "stream": true, "models": true, "embeddings": true, "decisions": true,
 		"wallets": true, "approvals": true, "control": true, "screenshots": true, "transfers": true,
@@ -1030,7 +1026,13 @@ func (s *server) serveApprovals(w http.ResponseWriter, r *http.Request, subpath 
 		denyCode, denyMsg = 409, "approval already finalized"
 	case subtle.ConstantTimeCompare([]byte(req.ChallengeNonce), []byte(target.ChallengeNonce)) != 1:
 		denyCode, denyMsg = 403, "challenge nonce mismatch"
-	case req.ExpectedPolicyEpoch != nil && target.PolicyEpoch > 0 && *req.ExpectedPolicyEpoch != target.PolicyEpoch:
+	case target.PolicyEpoch > 0 && ((s.livePolicyEpoch > 0 && s.livePolicyEpoch != target.PolicyEpoch) || (req.ExpectedPolicyEpoch != nil && *req.ExpectedPolicyEpoch != target.PolicyEpoch)):
+		if s.livePolicyEpoch > 0 && s.livePolicyEpoch != target.PolicyEpoch {
+			ts, note := now.Format(time.RFC3339), "policy_epoch_drift: Mac security posture changed after this approval was requested."
+			target.Status, target.DecidedAt, target.Note = "rejected", &ts, &note
+			_ = s.saveApprovalsLocked(approvals)
+			wakeDesktop()
+		}
 		denyCode, denyMsg = 409, "policy_epoch_drift"
 	case strings.TrimSpace(dev.PublicKey) == "":
 		denyCode, denyMsg = 403, "device public key required for approval decisions"
@@ -1191,7 +1193,7 @@ func (s *server) serveGuardianBundle(w http.ResponseWriter, r *http.Request) {
 	if bundle == nil {
 		reply(w, 404, map[string]string{
 			"error":   "no_guardian_bundle",
-			"message": "Create an encrypted .cloakvault backup on Cloak Mac to enable iPhone Guardian recovery.",
+			"message": "Create an encrypted .cloakvault backup in Cloak Desktop to enable mobile Guardian recovery.",
 		})
 		return
 	}
@@ -1818,8 +1820,12 @@ func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath st
 		return
 	}
 	if emergencyLock {
-		s.meshLocked = true
+		s.meshLocked, s.inviteHash, s.pending = true, "", nil
 		s.cancelActiveStreamsLocked()
+	} else if s.meshLocked && isLockdownBlockedControl(reqPayload) {
+		s.mu.Unlock()
+		writeMeshLockedError(w)
+		return
 	}
 	res, ok := s.dispatchCompanionLocked(w, r, 10*time.Second, 503, "Cloak Desktop is unavailable", reqPayload)
 	if !ok {
@@ -1898,6 +1904,12 @@ type meshModelsResponse struct {
 
 func writeMeshLockedError(w http.ResponseWriter) {
 	reply(w, 403, map[string]string{"error": "emergency_local_lock_active", "message": "Cloak Desktop is locked to Local only."})
+}
+
+func isLockdownBlockedControl(req companionRequest) bool {
+	return (req.ControlApps != nil && !req.ControlApps.Paused) ||
+		(req.ControlEarn != nil && req.ControlEarn.Action == "start") ||
+		(req.ControlTaskmarket != nil && (req.ControlTaskmarket.Action == "start" || req.ControlTaskmarket.Action == "resume"))
 }
 
 func yieldDarkbloomHeader(w http.ResponseWriter, ctx context.Context, fn DarkbloomYieldCallback, op string) (bool, func()) {
