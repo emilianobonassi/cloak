@@ -255,6 +255,36 @@ async fn sm03_sm04_pearl_zero_fallback_one_shot_refresh_and_legacy_completions()
         .unwrap();
     assert_eq!(empty_prompt.status(), reqwest::StatusCode::BAD_REQUEST);
 
+    // 4. Next-release AC-11/AC-02: Door rejects vision images or unsupported top_k/min_p/reasoning on text-only Pearl models pre-charge (HTTP 422 pearl_unsupported_control).
+    let unsupported_vision = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {pass}"))
+        .json(&json!({
+            "model": "pearl/v2",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsupported_vision.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let unsupported_vision_json: Value = unsupported_vision.json().await.unwrap();
+    assert_eq!(unsupported_vision_json["error"]["code"], "pearl_unsupported_control");
+
+    let unsupported_topk = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {pass}"))
+        .json(&json!({
+            "model": "pearl/v2",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 40
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsupported_topk.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let unsupported_topk_json: Value = unsupported_topk.json().await.unwrap();
+    assert_eq!(unsupported_topk_json["error"]["code"], "pearl_unsupported_control");
+
     server.shutdown().await;
 }
 

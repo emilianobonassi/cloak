@@ -13,7 +13,7 @@ use cloak_core::{
     map_http_status_error, parse_models_response, pearl_mcp_tool_definitions, pearl_state_path,
     redact_diagnostic_text, resolve_model_strict, save_pearl_state, validate_custom_base_url,
     validate_json_against_schema, validate_pearl_endpoint_for_residency,
-    validate_vision_image_data_uri,
+    validate_pearl_request_capabilities, validate_vision_image_data_uri,
 };
 use serde_json::json;
 
@@ -129,6 +129,68 @@ fn dynamic_catalog_parsing_and_strict_zero_fallback_selection() {
     let missing = resolve_model_strict(&snap, "pearl/non-existent");
     assert!(matches!(missing, Err(PearlError::ModelNotFound(_))));
     assert!(matches!(resolve_model_strict(&snap, "  "), Err(PearlError::ModelNotFound(_))));
+}
+
+#[test]
+fn dynamic_metadata_and_capability_gated_controls() {
+    let raw = br#"{
+        "data": [
+            {
+                "id": "pearl/vision-reasoner",
+                "context_window": 131072,
+                "max_output_tokens": 16384,
+                "quantization": "FP8",
+                "capabilities": {"vision": true, "reasoning": true},
+                "supported_parameters": ["top_k", "MIN_P", "reasoning", "top_k"]
+            },
+            {
+                "id": "pearl/text-only",
+                "context_window": 32768,
+                "max_completion_tokens": 4096,
+                "architecture": {"quantization": "BF16"},
+                "capabilities": {"vision": false, "reasoning": false},
+                "supported_parameters": ["temperature"]
+            }
+        ]
+    }"#;
+    let snap = parse_models_response(raw, PearlResidency::Global, "inference.pearlresearch.ai".into(), "abcdef123456".into(), Utc::now()).unwrap();
+    let vr = resolve_model_strict(&snap, "pearl/vision-reasoner").unwrap();
+    assert_eq!(vr.max_output_tokens, Some(16384));
+    assert_eq!(vr.quantization.as_deref(), Some("FP8"));
+    assert_eq!(vr.supported_parameters, vec!["min_p", "reasoning", "top_k"]);
+    assert!(vr.supports_vision());
+    assert!(vr.supports_parameter("top_k"));
+    assert!(vr.supports_parameter("min_p"));
+    assert!(vr.supports_parameter("reasoning"));
+
+    let full_body = json!({
+        "model": "pearl/vision-reasoner",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}],
+        "top_k": 40,
+        "min_p": 0.05,
+        "reasoning": {"effort": "high"}
+    });
+    assert!(validate_pearl_request_capabilities(vr, &full_body).is_ok());
+
+    let text = resolve_model_strict(&snap, "pearl/text-only").unwrap();
+    assert_eq!(text.max_output_tokens, Some(4096));
+    assert_eq!(text.quantization.as_deref(), Some("BF16"));
+    assert!(!text.supports_vision());
+
+    let img_err = validate_pearl_request_capabilities(text, &json!({
+        "model": "pearl/text-only",
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+    })).unwrap_err();
+    assert_eq!(img_err.code(), "pearl_unsupported_control");
+    assert_eq!(img_err.http_status(), 422);
+    assert!(img_err.is_definite_pre_charge());
+    assert_eq!(img_err.retry_delay_ms(0, false), None);
+
+    for bad_param in [json!({"top_k": 20}), json!({"min_p": 0.1}), json!({"reasoning": {"effort": "medium"}})] {
+        let err = validate_pearl_request_capabilities(text, &bad_param).unwrap_err();
+        assert_eq!(err.code(), "pearl_unsupported_control");
+        assert_eq!(err.http_status(), 422);
+    }
 }
 
 #[test]

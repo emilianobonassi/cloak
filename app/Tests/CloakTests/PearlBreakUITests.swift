@@ -265,4 +265,159 @@ struct PearlBreakUITests {
         #expect(statusObj["offlineSessionEnforced"] as? Bool == true)
         #expect(statusObj["allowedBySecurityProfile"] as? Bool == false)
     }
+
+    @Test("Next-release AC-07/AC-08: PearlSSEParser handles split UTF-8 chunks, reasoning, cached usage, partial EOF, and pre-stream retry bounds")
+    func pearlSSEParserAndRetryPolicy() {
+        // 1. Clean SSE stream across arbitrary chunk boundaries (including split multi-byte UTF-8 and alias tokens).
+        let sse = """
+        data: {"id":"req-sse-1","choices":[{"index":0,"delta":{"reasoning":{"text":"Step 1: "}},"finish_reason":null}]}
+
+        data: {"id":"req-sse-1","choices":[{"index":0,"delta":{"reasoning_text":"check [EMAIL_1]"},"finish_reason":null}]}
+
+        data: {"id":"req-sse-1","choices":[{"index":0,"delta":{"content":"Hello — [EMAIL_"},"finish_reason":null}]}
+
+        data: {"id":"req-sse-1","choices":[{"index":0,"delta":{"content":"1] ready ✅"},"finish_reason":"stop"}]}
+
+        data: {"id":"req-sse-1","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"input_cache_read":90,"completion_tokens_details":{"reasoning_tokens":18}}}
+
+        data: [DONE]
+
+        """
+        var map = RedactionMap()
+        _ = map.mask("alice@example.com")
+        var contentUnscrubber = StreamingUnscrubber(map: map)
+        var reasoningUnscrubber = StreamingUnscrubber(map: map)
+        var parser = PearlSSEParser()
+        let rawBytes = Data(sse.utf8)
+        var content = ""
+        var reasoning = ""
+        var usageTuple: (Int?, Int?, Int?, Int?) = (nil, nil, nil, nil)
+        // Push 7 bytes at a time to deliberately split UTF-8 scalars, JSON lines, and [EMAIL_1] aliases.
+        var idx = 0
+        while idx < rawBytes.count {
+            let end = min(rawBytes.count, idx + 7)
+            for ev in parser.push(rawBytes[idx..<end]) {
+                switch ev {
+                case .delta(let c, let r, _):
+                    content += contentUnscrubber.push(c)
+                    reasoning += reasoningUnscrubber.push(r)
+                case .usage(let pt, let ct, let cached, let rtok, _):
+                    usageTuple = (pt, ct, cached, rtok)
+                case .done, .upstreamError:
+                    break
+                }
+            }
+            idx = end
+        }
+        _ = parser.finish()
+        content += contentUnscrubber.finish()
+        reasoning += reasoningUnscrubber.finish()
+        #expect(parser.completedCleanly)
+        #expect(parser.lastRequestID == "req-sse-1")
+        #expect(reasoning == "Step 1: check alice@example.com")
+        #expect(content == "Hello — alice@example.com ready ✅")
+        #expect(usageTuple.0 == 120 && usageTuple.1 == 30 && usageTuple.2 == 90 && usageTuple.3 == 18)
+
+        // 2. Unexpected mid-stream EOF without [DONE] or finish_reason MUST report completedCleanly == false (partial stream).
+        var partialParser = PearlSSEParser()
+        _ = partialParser.pushLine(#"data: {"id":"req-partial","choices":[{"index":0,"delta":{"content":"Halfway"}}]}"#)
+        #expect(!partialParser.completedCleanly)
+
+        // 3. Pre-stream retry policy: max 2 retries, ONLY before first emitted token, NEVER on 401/402/404/422/3xx/Tor.
+        #expect(PearlRetryPolicy.parseRetryAfterSeconds("7") == 7)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 429, code: "pearl_rate_limited", retryAfterSecs: 4, attempt: 0, emittedAnyToken: false) == 4_000)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 429, code: "pearl_rate_limited", retryAfterSecs: 4, attempt: 1, emittedAnyToken: false) == 4_000)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 429, code: "pearl_rate_limited", retryAfterSecs: 4, attempt: 2, emittedAnyToken: false) == nil)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 429, code: "pearl_rate_limited", retryAfterSecs: 4, attempt: 0, emittedAnyToken: true) == nil)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_upstream_error", retryAfterSecs: nil, attempt: 0, emittedAnyToken: false) == 400)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_upstream_error", retryAfterSecs: nil, attempt: 0, emittedAnyToken: true) == nil)
+        #expect(PearlRetryPolicy.retryDelayMs(status: 503, code: "pearl_tor_required", retryAfterSecs: nil, attempt: 0, emittedAnyToken: false) == nil)
+        for noRetry in [(400, "pearl_bad_request"), (401, "pearl_unauthorized"), (402, "pearl_credit_exhausted"), (404, "pearl_model_not_found"), (422, "pearl_unsupported_control"), (302, "pearl_redirect_refused")] {
+            #expect(PearlRetryPolicy.retryDelayMs(status: noRetry.0, code: noRetry.1, retryAfterSecs: nil, attempt: 0, emittedAnyToken: false) == nil)
+        }
+        #expect(Door.isDefinitePreChargeCode("pearl_unsupported_control"))
+    }
+
+    @Test("Next-release AC-02/AC-10/AC-11/AC-15: Capability gating, JSON extraction, PrivacyShield streaming+repair messages, and FFI clear_receipts")
+    func pearlCapabilitiesJsonRepairAndClearReceipts() throws {
+        // 1. Backwards-compatible decoding of older cached PearlModelRecordDTO without new fields.
+        let legacyJSON = Data(#"{"id":"pearl/legacy","capabilities":["chat"]}"#.utf8)
+        let legacy = try JSONDecoder().decode(PearlModelRecordDTO.self, from: legacyJSON)
+        #expect(legacy.maxOutputTokens == nil)
+        #expect(legacy.quantization == nil)
+        #expect(legacy.supportedParameters.isEmpty)
+        #expect(!legacy.supportsVision && !legacy.supportsTopK && !legacy.supportsMinP && !legacy.supportsReasoning)
+
+        // 2. Pre-send capability validation rejects vision on text-only model and unsupported controls.
+        #expect(PearlFormatting.validateRequestCapabilities(model: legacy, hasVisionImage: true, controls: PearlSamplingControls()) != nil)
+        #expect(PearlFormatting.validateRequestCapabilities(model: legacy, hasVisionImage: false, controls: PearlSamplingControls(topK: 40)) != nil)
+        #expect(PearlFormatting.validateRequestCapabilities(model: legacy, hasVisionImage: false, controls: PearlSamplingControls(minP: 0.05)) != nil)
+        #expect(PearlFormatting.validateRequestCapabilities(model: legacy, hasVisionImage: false, controls: PearlSamplingControls(reasoningEffort: .high)) != nil)
+
+        let fullModel = PearlModelRecordDTO(
+            id: "pearl/full", contextWindow: 131_072, maxOutputTokens: 16_384, quantization: "FP8",
+            capabilities: [.chat, .vision, .reasoning], supportedParameters: ["top_k", "min_p", "reasoning"]
+        )
+        #expect(PearlFormatting.formatMaxOutputTokens(fullModel.maxOutputTokens) == "16K out")
+        #expect(PearlFormatting.validateRequestCapabilities(
+            model: fullModel, hasVisionImage: true,
+            controls: PearlSamplingControls(topK: 32, minP: 0.05, reasoningEffort: .medium)
+        ) == nil)
+
+        // 3. JSON fence extraction & USD spend cap parsing.
+        #expect(PearlFormatting.extractJSONCandidate(from: "```json\n{\"ok\":true}\n```") == "{\"ok\":true}")
+        #expect(PearlFormatting.parseUSDToMicroUSD("$25.50") == 25_500_000)
+        #expect(PearlFormatting.parseUSDToMicroUSD("0") == 0)
+        #expect(PearlFormatting.parseUSDToMicroUSD("-1") == nil)
+
+        // 4. PrivacyShield.protectChatMessages with stream=true, extraParams, and repair extraMessages blocks secrets fail-closed.
+        let policy = PrivacyShieldPolicy(blockSecrets: false, maskEntities: true, privateTerms: ["SecretProject"])
+        let streamed = try PrivacyShield.protectChatMessages(
+            modelID: "pearl/full",
+            systemPrompt: "Return JSON for SecretProject.",
+            userPrompt: "Analyze bob@example.com",
+            stream: true,
+            extraParams: ["response_format": ["type": "json_object"], "top_k": 32],
+            policy: policy
+        )
+        let streamedObj = try #require(JSONSerialization.jsonObject(with: streamed.data) as? [String: Any])
+        #expect(streamedObj["stream"] as? Bool == true)
+        #expect((streamedObj["stream_options"] as? [String: Any])?["include_usage"] as? Bool == true)
+        #expect((streamedObj["response_format"] as? [String: Any])?["type"] as? String == "json_object")
+        #expect(streamedObj["top_k"] as? Int == 32)
+
+        do {
+            _ = try PrivacyShield.protectChatMessages(
+                modelID: "pearl/full",
+                systemPrompt: "Return JSON.",
+                userPrompt: "Fix output",
+                stream: true,
+                extraMessages: [["role": "assistant", "content": "leaked sk-prl-infapi-0123456789abcdef01234567"]],
+                policy: policy
+            )
+            Issue.record("Expected secret in repair extraMessages to be blocked fail-closed")
+        } catch {
+            #expect(error.code == "secret_blocked")
+        }
+
+        // 5. FFI pearl.record_receipt + pearl.clear_receipts clears receipts while preserving profile.
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "cloak-pearl-clear-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let saveProfileReq = #"{"dataDir":"\#(tmp.path)","profile":{"residency":"enterpriseEu","maxConcurrency":99}}"#
+        let savedProfData = try CloakFFI.invokeRawJSONData("pearl.save_profile", rawParamsJSON: saveProfileReq)
+        let savedProf = try JSONDecoder().decode(PearlPersistedStateDTO.self, from: savedProfData)
+        #expect(savedProf.profile.maxConcurrency == 16, "maxConcurrency must clamp to 16")
+
+        let recReq = #"{"dataDir":"\#(tmp.path)","receipt":{"id":"r-1","timestamp":"2026-12-14T00:00:00Z","residency":"enterpriseEu","endpointHost":"inference-eu.pearlresearch.ai","modelId":"pearl/eu-1","status":"completed","partialStream":false,"clientStopped":false,"storePromptsPosture":"unknownUserDeclared","redactedSummary":"ok"}}"#
+        _ = try CloakFFI.invokeRawJSONData("pearl.record_receipt", rawParamsJSON: recReq)
+        let clearData = try CloakFFI.invokeRawJSONData("pearl.clear_receipts", rawParamsJSON: #"{"dataDir":"\#(tmp.path)"}"#)
+        let clearObj = try #require(JSONSerialization.jsonObject(with: clearData) as? [String: Any])
+        #expect(clearObj["cleared"] as? Bool == true)
+        #expect(clearObj["removedCount"] as? Int == 1)
+        let reloadedData = try CloakFFI.invokeRawJSONData("pearl.load_state", rawParamsJSON: #"{"dataDir":"\#(tmp.path)"}"#)
+        let reloaded = try JSONDecoder().decode(PearlPersistedStateDTO.self, from: reloadedData)
+        #expect(reloaded.recentReceipts.isEmpty)
+        #expect(reloaded.profile.residency == .enterpriseEu)
+    }
 }
