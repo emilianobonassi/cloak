@@ -164,7 +164,7 @@ struct SendToPrivateWalletSheet: View {
                     if guardsReady {
                         Label("All privacy gates verified · \(settings.securityProfile.title) · Isolated Tor · Vault ready", systemImage: "checkmark.shield.fill").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     } else {
-                        guardRow("Security profile", ok: profileAllowed, detail: profileAllowed ? settings.securityProfile.title : "Blocked by Local only") { Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small) }
+                        guardRow("Security profile", ok: profileAllowed, detail: profileAllowed ? settings.securityProfile.title : "Blocked by Local only") { Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small) }
                         guardRow("Tor isolation", ok: torReady, detail: torReady ? "Tor active · isolated circuits" : (!settings.tokenTor || shielded.allowDirectWithoutTor ? "Tor must be ON (clearnet blocked)" : "Cloak Tor not running")) { Button("Turn On Tor & Start") { settings.tokenTor = true; shielded.allowDirectWithoutTor = false; _ = supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!profileAllowed) }
                         guardRow("Private Funds vault", ok: settings.anonFundsTermsAccepted && privateDest != nil, detail: privateDest.map { "Ready (\(ShieldedWalletAddress.short($0)))" } ?? (!settings.anonFundsTermsAccepted ? "Accept Private Funds Beta Terms first" : "Open & unlock Private Funds first")) { Button("Open Private Funds") { closeAndOpenPrivate(prefill: nil) }.controlSize(.small) }
                     }
@@ -292,7 +292,7 @@ struct SendToPrivateWalletSheet: View {
                     allocatingDarkbloom = true; errorMessage = nil; let cid: UInt64 = rail == .privacyPoolsV2 ? 8453 : 1
                     Task { defer { allocatingDarkbloom = false }; do { freshDarkbloomDest = try await shielded.allocateEphemeralRecipient(purpose: "darkbloom_payout", destinationLabel: "Darkbloom Payout", chainId: cid).address; _ = try? await shielded.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) } }
                 }.controlSize(.small).disabled(!guardsReady || allocatingDarkbloom)
-                Button { showDarkbloomPayoutsBrowser = true } label: { Label("Open Darkbloom Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                Button { showDarkbloomPayoutsBrowser = true } label: { ExternalLinkLabel("Open Darkbloom Payouts") }.controlSize(.small)
                 Button("Refresh Balances") { Task { _ = try? await shielded.loadEphemeralVaults() } }.controlSize(.small).disabled(!guardsReady || sweepingVaultIndex != nil)
                 Button("Step 2: Open Private Funds…") { closeAndOpenPrivate(prefill: .init(rail: rail, network: rail == .privacyPoolsV2 ? .base : .ethereum, symbol: "USDC", amount: "")) }.controlSize(.small).disabled(!guardsReady)
             }

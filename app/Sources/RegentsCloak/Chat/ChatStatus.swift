@@ -193,13 +193,17 @@ struct Waiting: View {
                 }
                 Spacer(minLength: 4)
                 if needsRewriter {
-                    Button(download.isUnderWay ? "Downloading…" : "Download Model…", action: showDetails).controlSize(.small).buttonStyle(.cloakProminent)
+                    Button(download.isUnderWay ? "Downloading…" : "Download Model…") {
+                        if let app = AppDelegate.current { app.showStatusDownload() } else { showDetails() }
+                    }.controlSize(.small).buttonStyle(.cloakProminent)
                 } else {
                     switch phase {
                     case .needsAttention:
                         switch fix {
                         case .start?: Button { supervisor.send(.start) } label: { Label(Fix.start.title, systemImage: "play.fill") }.controlSize(.small)
-                        case .download(let u)?: Button(Fix.download(underWay: u).title, action: showDetails).controlSize(.small).buttonStyle(.cloakProminent)
+                        case .download(let u)?: Button(Fix.download(underWay: u).title) {
+                            if let app = AppDelegate.current { app.showStatusDownload() } else { showDetails() }
+                        }.controlSize(.small).buttonStyle(.cloakProminent)
                         case .repair?: Button(Fix.repair.title) { download.repair() }.controlSize(.small).buttonStyle(.cloakProminent)
                         case .showModel?: Button(Fix.showModel.title, action: Fix.showModel).controlSize(.small)
                         case nil: EmptyView()

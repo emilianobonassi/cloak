@@ -49,7 +49,11 @@ struct RegentsAgentsPanel: View {
                         if let agent = agents.first(where: { $0.input == selected }) { details(agent) }
                         else { creation }
                     } else if !busy { Button("Reload agents", action: refresh) }
-                    if !online { InlineNoticeBanner("Pairing and online checks require All modes with Offline Session off. You can still create an agent on this Mac.", tone: .off) }
+                    if !online {
+                        InlineNoticeBanner(text: "Pairing and online checks require All modes with Offline Session off. You can still create an agent on this Mac.", tone: .off) {
+                            Button("Connections…") { close(); AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
+                        }
+                    }
                     else if torNeeded { InlineNoticeBanner("Tor routing is on, but Tor isn’t running. Start Tor before pairing or checking status on Regents.", tone: .off) }
                     if let problem { InlineNoticeBanner(problem, tone: .attention) }
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading).disabled(busy)
@@ -81,7 +85,7 @@ struct RegentsAgentsPanel: View {
     @ViewBuilder private var creation: some View {
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         SectionGroup("Create a local agent") {
-            Text("Give the agent a name on this Mac. You can then pair it with a one-time code from regents.sh.")
+            Text("Give the agent a name on this Mac. You can then pair it with a one-time code from Regents.")
                 .fixedSize(horizontal: false, vertical: true)
             TextField("Agent name", text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("cloak.agents.name")
             if label.unicodeScalars.count > 80 { Text("Use up to 80 characters.") }
@@ -97,7 +101,7 @@ struct RegentsAgentsPanel: View {
             if agent.op == "pair" {
                 let length = code.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
                 SectionGroup("Pair with Regents") {
-                    Text("Get a one-time code from regents.sh. Pairing sends this agent’s identity and code to Regents.")
+                    Text("Get a one-time code from Regents. Pairing sends this agent’s identity and code to Regents.")
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
                         SecureField("One-time pairing code", text: $code).textFieldStyle(.roundedBorder).privacySensitive().accessibilityIdentifier("cloak.agents.code")
@@ -108,7 +112,7 @@ struct RegentsAgentsPanel: View {
                 }.disabled(!online)
             }
             TMFlowLayout(spacing: 8) {
-                Button { code = ""; showCodePage = true } label: { Label(agent.op == "pair" ? "Get pairing code" : "Manage on Regents", systemImage: "arrow.up.right") }
+                Button { code = ""; showCodePage = true } label: { ExternalLinkLabel(agent.op == "pair" ? "Get pairing code" : "Manage on Web") }
                     .accessibilityIdentifier("cloak.agents.web")
                 Button("Check pairing on Regents") { submit("status", agent.input) }.disabled(torNeeded).accessibilityIdentifier("cloak.agents.status")
             }.disabled(!online)

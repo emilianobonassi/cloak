@@ -628,6 +628,7 @@ struct TaskmarketView: View {
     @Bindable var store: TaskmarketStore
     @State private var showAllInterrupted = false; @State private var showAdvanced = false; @State private var overlapConfirmedOpID: String?
     @State private var pageLimits: [String: Int] = [:]
+    @State private var confirmExternalURL: URL?; @State private var confirmInspectorExternalURL: URL?
     private func limitBinding(_ key: String, default def: Int = 50) -> Binding<Int> {
         Binding(get: { pageLimits[key] ?? def }, set: { pageLimits[key] = $0 })
     }
@@ -703,6 +704,7 @@ struct TaskmarketView: View {
         .onChange(of: store.selectedSubTab) { _, _ in store.cancelBrief() }
         .onChange(of: store.activeSheet?.id) { _, _ in store.cancelBrief() }
         .onReceive(NotificationCenter.default.publisher(for: .cloakTaskmarketProposalQueued)) { _ in Task { await store.syncProfileAndLoad(background: true) } }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .sheet(item: $store.activeSheet) { sheet in
             switch sheet {
             case .approval(let op): approvalSheet(op); case .inspector(let state): taskInspectorSheet(state); case .reviewSubmissions: reviewSubmissionsSheet
@@ -748,8 +750,8 @@ struct TaskmarketView: View {
                 tabPicker.pickerStyle(.menu).labelsHidden().fixedSize().accessibilityIdentifier("cloak.taskmarket.subTabs")
             }
             if settings.effectiveSecurityProfile != .privateCloud {
-                bannerRow("Blocked under \(settings.effectiveSecurityProfile.title) even over Tor: Taskmarket requires All modes (PrivateCloud).", symbol: "hand.raised.fill", tint: .orange) {
-                    Button("Open Connections…") { AppDelegate.current?.showSettings(on: .general) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
+                bannerRow("Blocked under \(settings.effectiveSecurityProfile.title) even over Tor: Taskmarket requires All modes.", symbol: "hand.raised.fill", tint: .orange) {
+                    Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                 }
             } else if let reason = store.snap?.networkGate.reason {
                 bannerRow(reason, symbol: "exclamationmark.triangle.fill", tint: .orange) {
@@ -1026,7 +1028,7 @@ struct TaskmarketView: View {
                         : "Private requester funding uses Privacy Pools v2 on Base Mainnet (8453). Switch network to Base to fund privately."
                     Button {
                         ShieldedWallet.shared.pendingPrivateFund = .init(network: .base, target: "taskmarket_requester")
-                        AppDelegate.current?.showShieldedWallet()
+                        AppDelegate.current?.showShieldedWallet(rail: .evm)
                     } label: { Label("Fund Privately…", systemImage: "lock.shield") }
                         .controlSize(.small)
                         .fixedSize()
@@ -1075,7 +1077,7 @@ struct TaskmarketView: View {
                 Button("Copy Live MCP JSON (Real Key)") { Task { await store.copyLiveMcpConfigWithRealKey() } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.copyMcpConfig")
                 Button("Copy `cloak-auto-economy` Model ID") { store.copyEconomyAutoModelID() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 Button("Copy CLI Quickstart") { store.copyToPasteboard(store.agentCliQuickstart, label: "Copied `cloak taskmarket` CLI quickstart commands.") }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.copyCliQuickstart")
-                Button("Remote Cloud Agent Bridge…") { AppDelegate.current?.showSettings(on: .connectedApps) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                Button("Remote Cloud Agent Bridge…") { AppDelegate.current?.showHermesRemoteMCP() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
             }
             if !store.mcpTools.isEmpty {
                 Divider()
@@ -1116,7 +1118,7 @@ struct TaskmarketView: View {
                 if let err = store.walletBalance?.rpcError { Text(err).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 TMFlowLayout(spacing: 8) {
                     Button { store.openSendToPrivate() } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.sendToPrivate")
-                    Button("Fund Wallet") { AppDelegate.current?.showShieldedWallet() }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.fundWallet")
+                    Button("Fund Wallet") { AppDelegate.current?.showShieldedWallet(rail: .evm) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.fundWallet")
                     Button("Withdraw…") { store.activeSheet = .withdraw }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(store.activePin == nil).accessibilityIdentifier("cloak.taskmarket.withdrawButton")
                 }
                 DisclosureGroup("Switch or Import Existing Base Wallet…", isExpanded: $store.showSwitchWallet) { VStack(alignment: .leading, spacing: 8) { existingBaseWalletImportControls }.padding(.top, 6) }.font(.caption)
@@ -1352,7 +1354,7 @@ struct TaskmarketView: View {
                     if t.isOpenClaim { Button("Prepare Claim") { store.manualAction = .claimTask; store.actionTaskID = t.id; Task { await store.prepareOp(kind: "claimTask", taskID: t.id, worker: store.walletAddr, artifactID: nil, bodyJSON: "{}", escrowMicro: 0, feeMicro: TaskmarketHelpers.parseMicro(store.actionFeeUSD)) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize().disabled(!t.eligibility.eligible).accessibilityIdentifier("cloak.taskmarket.task.\(t.id).claim") }
                     Button("Review Submissions") { pageLimits["submissions"] = 50; store.openReviewSubmissions(taskID: t.id, rewardMicro: t.rewardMicroUsd) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
-                if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl), let host = url.host { Button(host) { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
+                if let url = TaskmarketHelpers.safeHttpsURL(t.settlement.webUrl) { Button { confirmExternalURL = url } label: { ExternalLinkLabel("Open on Web") }.buttonStyle(.cloakPush).controlSize(.small).fixedSize() }
             }
             .disabled(store.isBusy)
         }
@@ -1645,11 +1647,12 @@ struct TaskmarketView: View {
                         .buttonStyle(.cloakPush).disabled(store.isBusy).fixedSize()
                 }
                 TaskJSONCopyButton(json: state.rawJSON).id(state.id)
-                if let url = TaskmarketHelpers.safeHttpsURL(s.settlement.webUrl), let host = url.host {
-                    Button("Open on \(host)") { NSWorkspace.shared.open(url) }.buttonStyle(.cloakPush).fixedSize()
+                if let url = TaskmarketHelpers.safeHttpsURL(s.settlement.webUrl) {
+                    Button { confirmInspectorExternalURL = url } label: { ExternalLinkLabel("Open on Web") }.buttonStyle(.cloakPush).fixedSize()
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
+        .cloakExternalBrowserSheet($confirmInspectorExternalURL)
         .modalEditingGuard(store.isBusy)
         .onAppear { pageLimits["inspectorChecks"] = 50 }
     }

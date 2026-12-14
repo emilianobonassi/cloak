@@ -38,7 +38,7 @@ private struct HoverPopoverAnchor<Content: View>: NSViewRepresentable {
 
     func updateNSView(_ nsView: AnchorView, context: Context) {
         context.coordinator.isPresented = $isPresented
-        context.coordinator.update(shown: isPresented, anchor: nsView, arrowEdge: arrowEdge, content: AnyView(content()))
+        context.coordinator.update(shown: isPresented, anchor: nsView, arrowEdge: arrowEdge, content: AnyView(content().textSelection(.enabled)))
     }
 
     static func dismantleNSView(_ nsView: AnchorView, coordinator: Coordinator) {

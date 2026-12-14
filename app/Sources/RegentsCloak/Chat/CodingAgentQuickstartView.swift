@@ -152,7 +152,7 @@ struct CodingAgentQuickstartSheet: View {
                 AdaptiveSplitRow(minSpacer: 4) {
                     Text("Create a scoped key or connect with automatic config backup.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } trailing: {
-                    Button { dismiss(); showConnectedApps() } label: { Label("Open Connected Apps", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
+                    Button { dismiss(); showConnectedApps() } label: { Label("Open Connected Apps", systemImage: "cable.connector") }.controlSize(.small).fixedSize()
                 }
             }
             Divider()

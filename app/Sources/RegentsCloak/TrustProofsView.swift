@@ -25,6 +25,7 @@ struct TrustProofsSheet: View {
     @State private var showFormalSpecs = false; @State private var showVerifyCommands = false; @State private var showBundledPins = false
     @State private var fileBusy = false
     @State private var regentsAccountStatus: RegentsAccountStatus?
+    @State private var confirmExternalURL: URL?
 
     private var allReceipts: [SentCloudReceipt] {
         var seen = Set<UUID>()
@@ -71,6 +72,7 @@ struct TrustProofsSheet: View {
             }
         }
         .onChange(of: settings.securityProfile) { _, _ in reloadRegentsAccountStatus() }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .sheet(item: $inspectedReceipt) { receipt in SentCloudReceiptSheet(receipt: receipt) { inspectedReceipt = nil } }
     }
 
@@ -210,8 +212,8 @@ struct TrustProofsSheet: View {
 
                 LabeledContent("Compare") {
                     TMFlowLayout(spacing: 8) {
-                        Button { NSWorkspace.shared.open(ReleaseVerification.githubReleasesURL) } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
-                        Button { NSWorkspace.shared.open(ReleaseVerification.websiteInstallURL) } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small).fixedSize()
+                        Button { confirmExternalURL = ReleaseVerification.githubReleasesURL } label: { ExternalLinkLabel("GitHub Releases") }.controlSize(.small).fixedSize()
+                        Button { confirmExternalURL = ReleaseVerification.websiteInstallURL } label: { ExternalLinkLabel("Website") }.controlSize(.small).fixedSize()
                     }
                 }
 

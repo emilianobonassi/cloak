@@ -139,7 +139,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         case localSwarm
         case cloud(SettingsView.CloudProviderTab)
         case work(LocalWorkTab)
-        case privateFunds
+        case privateFunds(PrivateFundsRail)
 
         var sectionTitle: String {
             switch self {
@@ -174,21 +174,24 @@ struct SettingsSearchEntry: Identifiable, Hashable {
     let title: String
     let subtitle: String
     let destination: Destination
+    let anchor: ArrivalTarget?
     let keywords: [String]
 
-    init(id: String, title: String, subtitle: String, tab: SettingsView.GeneralSubTab, keywords: [String]) {
+    init(id: String, title: String, subtitle: String, tab: SettingsView.GeneralSubTab, anchor: ArrivalTarget? = nil, keywords: [String]) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
         self.destination = .general(tab)
+        self.anchor = anchor
         self.keywords = keywords
     }
 
-    init(id: String, title: String, subtitle: String, destination: Destination, keywords: [String]) {
+    init(id: String, title: String, subtitle: String, destination: Destination, anchor: ArrivalTarget? = nil, keywords: [String]) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
         self.destination = destination
+        self.anchor = anchor
         self.keywords = keywords
     }
 
@@ -204,31 +207,33 @@ struct SettingsSearchEntry: Identifiable, Hashable {
 
 enum SettingsSearchIndex {
     private static let settingsEntries: [SettingsSearchEntry] = [
-        .init(id: "upd", title: "Software Updates & Channel", subtitle: "Check for signed updates, auto-check, and Stable/Beta channel", tab: .preferences, keywords: ["sparkle", "beta", "stable", "version", "update"]),
-        .init(id: "conn", title: "Connections (Security Profile) & Tor", subtitle: "Switch between Local only, Anon only, and All modes or start/stop Tor", tab: .preferences, keywords: ["tor", "onion", "start tor", "stop tor", "local", "anon", "cloud", "profile", "security"]),
-        .init(id: "fw", title: "Firewall Preset", subtitle: "Standard, Strict, or Custom disclosure rules for connected apps", tab: .preferences, keywords: ["secrets", "pii", "mask", "rules", "tripwire"]),
-        .init(id: "label", title: "Device Label", subtitle: "Name this Mac for Companion pairing, Darkbloom, and Taskmarket", tab: .preferences, keywords: ["client", "hostname", "device", "name", "companion"]),
-        .init(id: "remctl", title: "Remote Control", subtitle: "Allow paired phones and external links to run actions in Cloak", tab: .preferences, keywords: ["phone", "handoff", "kill switch", "external", "remote"]),
-        .init(id: "icon", title: "App Icon & Dock Visibility", subtitle: "Pick Dynamic/Alternate icons and Dock or Menu Bar visibility", tab: .preferences, keywords: ["dock", "menu bar", "stealth", "obsidian", "icon"]),
-        .init(id: "login", title: "Launch at Login & Chat History", subtitle: "Start Cloak on login and choose whether chats save on disk", tab: .preferences, keywords: ["startup", "ephemeral", "history", "save"]),
-        .init(id: "voice", title: "Offline Voice & Read Aloud", subtitle: "Speak replies aloud and manage offline Kokoro voice downloads", tab: .preferences, keywords: ["tts", "speech", "audio", "kokoro"]),
-        .init(id: "regents", title: "Regents Account", subtitle: "Sign in to sync Regents account features", tab: .preferences, keywords: ["account", "login", "sync"]),
-        .init(id: "rhost", title: "Remote Hosts", subtitle: "Check HTTP or HTTPS hosts or copy an SSH tunnel command", tab: .remoteHosts, keywords: ["ollama", "lan", "tailscale", "ssh", "server", "studio"]),
-        .init(id: "otherdev", title: "Use Cloak on Other Devices", subtitle: "Install iOS/Android Companion or Mac, Linux, and Windows builds", tab: .remoteHosts, keywords: ["ios", "android", "iphone", "linux", "windows", "companion", "qr"]),
-        .init(id: "appear", title: "Appearance (Auto / Light / Dark)", subtitle: "Override system light or dark appearance for Cloak", tab: .interface, keywords: ["dark mode", "light mode", "color scheme"]),
-        .init(id: "glass", title: "Interface Style (Classic / Glass)", subtitle: "Choose crisp opaque Classic surfaces or Tahoe Liquid Glass", tab: .interface, keywords: ["liquid glass", "translucency", "material", "classic"]),
-        .init(id: "rail", title: "Sidebar Behavior & Customize Tabs", subtitle: "Auto-collapse on narrow windows and hide unused spheres", tab: .interface, keywords: ["tabs", "rail", "hide", "private", "work", "narrow"]),
-        .init(id: "density", title: "Pane Style (Comfortable / Compact)", subtitle: "Tighten chat and list spacing for split-screen coding", tab: .interface, keywords: ["compact", "comfortable", "spacing", "density"]),
-        .init(id: "themes", title: "Light & Dark Surface Themes", subtitle: "Curated reading palettes with independent Light/Dark picks", tab: .themes, keywords: ["palette", "warm paper", "oled", "slate", "tint", "theme"]),
-        .init(id: "quickbar", title: "Quick Bar & Command Wheel Shortcuts", subtitle: "Global hotkeys, navigation ⌘⌥1–7, and macOS Services", tab: .shortcuts, keywords: ["hotkey", "keyboard", "radial", "services", "command wheel"]),
-        .init(id: "notif", title: "Notification Categories & Sound", subtitle: "Per-category alerts for security, downloads, replies, and Work", tab: .notifications, keywords: ["alerts", "sound", "tripwire", "downloads", "taskmarket", "bell"]),
+        .init(id: "upd", title: "Software Updates & Channel", subtitle: "Check for signed updates, auto-check, and Stable/Beta channel", tab: .preferences, anchor: .settingsUpdates, keywords: ["sparkle", "beta", "stable", "version", "update"]),
+        .init(id: "conn", title: "Connections (Security Profile)", subtitle: "Switch between Local only, Anon only, and All modes", tab: .preferences, anchor: .settingsConnections, keywords: ["local", "anon", "cloud", "profile", "security", "connections"]),
+        .init(id: "tor", title: "Tor Privacy Engine", subtitle: "Start or stop bundled Tor routing", tab: .preferences, anchor: .settingsTor, keywords: ["tor", "onion", "start tor", "stop tor", "anonymous"]),
+        .init(id: "fw", title: "Firewall Preset", subtitle: "Standard, Strict, or Custom disclosure rules for connected apps", tab: .preferences, anchor: .settingsFirewall, keywords: ["secrets", "pii", "mask", "rules", "tripwire"]),
+        .init(id: "label", title: "Device Label", subtitle: "Name this Mac for Companion pairing, Darkbloom, and Taskmarket", tab: .preferences, anchor: .settingsDeviceLabel, keywords: ["client", "hostname", "device", "name", "companion"]),
+        .init(id: "remctl", title: "Remote Control", subtitle: "Allow paired phones and external links to run actions in Cloak", tab: .preferences, anchor: .settingsRemoteControl, keywords: ["phone", "handoff", "kill switch", "external", "remote"]),
+        .init(id: "icon", title: "App Icon & Dock Visibility", subtitle: "Pick Dynamic/Alternate icons and Dock or Menu Bar visibility", tab: .preferences, anchor: .settingsAppIcon, keywords: ["dock", "menu bar", "stealth", "obsidian", "icon"]),
+        .init(id: "regents", title: "Regents Account", subtitle: "Link Regents Web, Mobile, and this Mac via QR code", tab: .preferences, anchor: .settingsRegentsAccount, keywords: ["account", "login", "sync", "regents", "qr", "web"]),
+        .init(id: "backups", title: "Wallet Backup Boundaries", subtitle: "Back up operating EVM wallets, Private Funds EVM, and Zcash seeds", tab: .preferences, anchor: .settingsWalletBackups, keywords: ["wallet", "backup", "seed", "cloakvault", "recovery"]),
+        .init(id: "login", title: "Launch at Login & Chat History", subtitle: "Start Cloak on login and choose whether chats save on disk", tab: .preferences, anchor: .settingsLaunchHistory, keywords: ["startup", "ephemeral", "history", "save"]),
+        .init(id: "voice", title: "Offline Voice & Read Aloud", subtitle: "Speak replies aloud and manage offline Kokoro voice downloads", tab: .preferences, anchor: .settingsVoice, keywords: ["tts", "speech", "audio", "kokoro"]),
+        .init(id: "rhost", title: "Remote Hosts", subtitle: "Check HTTP or HTTPS hosts or copy an SSH tunnel command", tab: .remoteHosts, anchor: .settingsRemoteHosts, keywords: ["ollama", "lan", "tailscale", "ssh", "server", "studio"]),
+        .init(id: "otherdev", title: "Use Cloak on Other Devices", subtitle: "Install iOS/Android Companion or Mac, Linux, and Windows builds", tab: .remoteHosts, anchor: .settingsOtherDevices, keywords: ["ios", "android", "iphone", "linux", "windows", "companion", "qr"]),
+        .init(id: "appear", title: "Appearance (Auto / Light / Dark)", subtitle: "Override system light or dark appearance for Cloak", tab: .interface, anchor: .settingsAppearance, keywords: ["dark mode", "light mode", "color scheme"]),
+        .init(id: "glass", title: "Interface Style (Classic / Glass)", subtitle: "Choose crisp opaque Classic surfaces or Tahoe Liquid Glass", tab: .interface, anchor: .settingsInterfaceStyle, keywords: ["liquid glass", "translucency", "material", "classic"]),
+        .init(id: "rail", title: "Sidebar Behavior & Customize Tabs", subtitle: "Auto-collapse on narrow windows and hide unused spheres", tab: .interface, anchor: .settingsSidebar, keywords: ["tabs", "rail", "hide", "private", "work", "narrow"]),
+        .init(id: "density", title: "Pane Style (Comfortable / Compact)", subtitle: "Tighten chat and list spacing for split-screen coding", tab: .interface, anchor: .settingsPaneDensity, keywords: ["compact", "comfortable", "spacing", "density"]),
+        .init(id: "themes", title: "Light & Dark Surface Themes", subtitle: "Curated reading palettes with independent Light/Dark picks", tab: .themes, anchor: .settingsThemes, keywords: ["palette", "warm paper", "oled", "slate", "tint", "theme"]),
+        .init(id: "quickbar", title: "Quick Bar & Command Wheel Shortcuts", subtitle: "Global hotkeys, navigation ⌘⌥1–7, and macOS Services", tab: .shortcuts, anchor: .settingsQuickBar, keywords: ["hotkey", "keyboard", "radial", "services", "command wheel"]),
+        .init(id: "notif", title: "Notification Categories & Sound", subtitle: "Per-category alerts for security, downloads, replies, and Work", tab: .notifications, anchor: .settingsNotifications, keywords: ["alerts", "sound", "tripwire", "downloads", "taskmarket", "bell"]),
         .init(id: "status", title: "Status & Proofs", subtitle: "Live Tor circuits, model status, receipts, and cryptographic proofs", tab: .status, keywords: ["tor", "proof", "health", "attestation", "receipts"]),
-        .init(id: "cover", title: "Cover Traffic", subtitle: "Background Tor cover fetches to blur prompt timing", tab: .advanced, keywords: ["tor", "decoy", "timing", "privacy"]),
-        .init(id: "mem", title: "Free Memory & Encrypted KV Cache", subtitle: "Auto-unload idle models and control encrypted prefix cache", tab: .advanced, keywords: ["ram", "unload", "kv", "cache", "shred", "near", "venice"]),
-        .init(id: "restore", title: "Restore Defaults", subtitle: "Reset preferences without touching wallets, keys, or models", tab: .advanced, keywords: ["reset", "factory", "defaults"]),
-        .init(id: "port", title: "Incognito Port", subtitle: "Configure localhost port for connected coding agents", tab: .developer, keywords: ["8742", "localhost", "proxy", "api", "incognito"]),
-        .init(id: "logs", title: "Launch Commands & Session Log", subtitle: "Inspect spawned subprocess commands and redacted OSLog output", tab: .developer, keywords: ["oslog", "debug", "diagnostics", "commands", "log"]),
-        .init(id: "fb", title: "Send Feedback & Bug Report", subtitle: "Share diagnostics or report an issue", tab: .feedback, keywords: ["bug", "report", "support"]),
+        .init(id: "cover", title: "Cover Traffic", subtitle: "Background Tor cover fetches to blur prompt timing", tab: .advanced, anchor: .settingsCoverTraffic, keywords: ["tor", "decoy", "timing", "privacy"]),
+        .init(id: "mem", title: "Free Memory & Encrypted KV Cache", subtitle: "Auto-unload idle models and control encrypted prefix cache", tab: .advanced, anchor: .settingsMemoryCache, keywords: ["ram", "unload", "kv", "cache", "shred", "near", "venice"]),
+        .init(id: "restore", title: "Restore Defaults", subtitle: "Reset preferences without touching wallets, keys, or models", tab: .advanced, anchor: .settingsRestoreDefaults, keywords: ["reset", "factory", "defaults"]),
+        .init(id: "port", title: "Incognito Port", subtitle: "Configure localhost port for connected coding agents", tab: .developer, anchor: .advancedPort, keywords: ["8742", "localhost", "proxy", "api", "incognito"]),
+        .init(id: "logs", title: "Launch Commands & Session Log", subtitle: "Inspect spawned subprocess commands and redacted OSLog output", tab: .developer, anchor: .settingsSessionLog, keywords: ["oslog", "debug", "diagnostics", "commands", "log"]),
+        .init(id: "fb", title: "Send Feedback & Bug Report", subtitle: "Share diagnostics or report an issue", tab: .feedback, anchor: .settingsFeedback, keywords: ["bug", "report", "support"]),
     ]
 
     private static let integrationEntries: [SettingsSearchEntry] = {
@@ -257,15 +262,15 @@ enum SettingsSearchIndex {
             .init(id: "cloud.relay_bridge", title: "Relay Cross-Rail Bridge", subtitle: "Bridge between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and Ethereum ETH", destination: .cloud(.wallets), keywords: ["relay", "bridge", "arc", "base", "tempo", "mpp", "x402", "permit2", "usdc"]),
         ]
         let privateFundsBase: [SettingsSearchEntry] = [
-            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
-            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
-            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds, keywords: ["zcash", "zec", "orchard", "shielded"]),
-            .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds, keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
-            .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds, keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
-            .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
-            .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
-            .init(id: "priv.cow", title: "CoW Protocol (Private Swaps)", subtitle: "Same-chain EVM Shielded swap quotes over Tor with Chainlink oracle checks (mainnet preview-only)", destination: .privateFunds, keywords: ["cow", "cowswap", "swap", "eip712", "mev", "private", "chainlink"]),
-            .init(id: "priv.across", title: "Across Protocol (Cross-Chain Swaps)", subtitle: "Cross-chain Across v3 bridge quotes in EVM Shielded wallet over Tor (mainnet preview-only)", destination: .privateFunds, keywords: ["across", "bridge", "spokepool", "cross-chain", "private", "swap"]),
+            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds(.evm), keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
+            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .privateFunds(.evm), keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
+            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds(.zcash), keywords: ["zcash", "zec", "orchard", "shielded"]),
+            .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds(.evm), keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
+            .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds(.evm), keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
+            .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds(.evm), keywords: ["stealth", "erc5564", "fluidkey", "address"]),
+            .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds(.evm), keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
+            .init(id: "priv.cow", title: "CoW Protocol (Private Swaps)", subtitle: "Same-chain EVM Shielded swap quotes over Tor with Chainlink oracle checks (mainnet preview-only)", destination: .privateFunds(.evm), keywords: ["cow", "cowswap", "swap", "eip712", "mev", "private", "chainlink"]),
+            .init(id: "priv.across", title: "Across Protocol (Cross-Chain Swaps)", subtitle: "Cross-chain Across v3 bridge quotes in EVM Shielded wallet over Tor (mainnet preview-only)", destination: .privateFunds(.evm), keywords: ["across", "bridge", "spokepool", "cross-chain", "private", "swap"]),
         ]
         var privateFunds = privateFundsBase
         #if CLOAK_DEV_PRIVATE_FUNDS
@@ -274,7 +279,7 @@ enum SettingsSearchIndex {
                 id: "priv.tacit",
                 title: "Tacit & STARFISH V2",
                 subtitle: "Dev Preview: Dual-leg Ziren + SP1 archive verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
-                destination: .privateFunds,
+                destination: .privateFunds(.tacit),
                 keywords: ["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm", "prove"]
             )
         )
@@ -285,7 +290,7 @@ enum SettingsSearchIndex {
                 id: "priv.aztec",
                 title: "Aztec Private (Dev Alpha)",
                 subtitle: "Sandboxed Aztec v6 private notes and single-use receive requests over Tor in Private Funds",
-                destination: .privateFunds,
+                destination: .privateFunds(.aztec),
                 keywords: ["aztec", "private", "bn254", "ultrahonk", "shielded"]
             )
         )

@@ -14,6 +14,12 @@ struct GeneralPane: View {
         switch state { case .running: .ready; case .preparing, .stopping: .working; case .ready, .paused: .off; case .needsAttention: .blocked }
     }
 
+    private static let arrivalTargets: Set<ArrivalTarget> = [
+        .settingsUpdates, .settingsConnections, .settingsTor, .settingsFirewall,
+        .settingsDeviceLabel, .settingsRemoteControl, .settingsAppIcon,
+        .settingsRegentsAccount, .settingsWalletBackups, .settingsLaunchHistory, .settingsVoice,
+    ]
+
     var body: some View {
         let profile = settings.securityProfile, effectiveProfile = settings.effectiveSecurityProfile, firewall = settings.firewallLevel
         let customNotes = firewall == .custom ? FirewallLevel.customHighlights(from: settings.firewallSnapshot) : []
@@ -28,22 +34,22 @@ struct GeneralPane: View {
                         Text(profile.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         InfoButton("About \(profile.title)") { VStack(alignment: .leading, spacing: 0) { BulletNote("Allowed", bullets: profile.allowedItems); BulletNote("Blocked", bullets: profile.blockedItems) } }
                     }
-                }.padding(.vertical, 2)
+                }.padding(.vertical, 2).id(ArrivalTarget.settingsConnections)
             }
 
             Section {
                 LabeledContent("Tor") {
-                    if !effectiveProfile.allowsAnyCloud { StatusPill("Off", .off) } else {
+                    if !effectiveProfile.allowsAnyCloud { StatusPill("Off", .off).arrivalPulse(.settingsTor, cornerRadius: 8) } else {
                         HStack(spacing: 10) {
                             StatusPill(supervisor.phase == .paused ? "Stopped" : supervisor.phase.title, Self.phaseTone(supervisor.status.state))
                             switch supervisor.phase {
-                            case .running, .preparing: Button("Stop Tor") { supervisor.send(.pause) }.controlSize(.small)
-                            case .paused, .ready: Button("Start Tor") { supervisor.send(.start) }.controlSize(.small)
+                            case .running, .preparing: Button("Stop Tor") { supervisor.send(.pause) }.controlSize(.small).arrivalPulse(.settingsTor, cornerRadius: 6)
+                            case .paused, .ready: Button("Start Tor") { supervisor.send(.start) }.controlSize(.small).arrivalPulse(.settingsTor, cornerRadius: 6)
                             case .stopping, .needsAttention: EmptyView()
                             }
                         }
                     }
-                }
+                }.arrivalRowGuide(.settingsTor)
                 if supervisor.phase.state == .preparing { StartupProgressView(supervisor: supervisor).padding(.vertical, 2) }
                 if effectiveProfile.allowsAnyCloud, let reason = supervisor.status.reason {
                     let fix = Fix(for: reason, download: download)
@@ -67,7 +73,7 @@ struct GeneralPane: View {
                     HStack(spacing: 8) {
                         Picker("Firewall", selection: Binding<FirewallPreset?>(get: { firewall.preset }, set: { if let picked = $0 { settings.applyFirewallPreset(picked) } })) {
                             ForEach(FirewallPreset.allCases) { Text($0.title).tag(Optional($0)) }
-                        }.pickerStyle(.segmented).labelsHidden()
+                        }.pickerStyle(.segmented).labelsHidden().arrivalPulse(.settingsFirewall, cornerRadius: 7)
                         if firewall == .custom { StatusPill("Custom", .attention); Button("Reset") { settings.applyFirewallPreset(.standard) }.controlSize(.small) }
                     }
                     Text(firewall.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -77,14 +83,19 @@ struct GeneralPane: View {
                         Label(customNotes.joined(separator: " · "), systemImage: "slider.horizontal.3").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack { Text("Your local files and notes never leave this Mac.").font(.caption).foregroundStyle(.secondary); Spacer(); Button("Firewall Rules…", action: openFirewall).controlSize(.small) }
-                }.padding(.vertical, 2)
+                }.padding(.vertical, 2).id(ArrivalTarget.settingsFirewall)
             }
 
             Section("Client Info") {
-                LabeledContent("Label") { TextField("Device label", text: $settings.deviceLabel, prompt: Text(Host.current().localizedName ?? "Cloak on Mac")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 260) }
+                LabeledContent("Label") {
+                    TextField("Device label", text: $settings.deviceLabel, prompt: Text(Host.current().localizedName ?? "Cloak on Mac"))
+                        .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 260)
+                        .arrivalPulse(.settingsDeviceLabel, cornerRadius: 6)
+                }.arrivalRowGuide(.settingsDeviceLabel)
                 Row("Remote Control", note: effectiveProfile.allowsCloudIntegrations ? "Allow paired Companion phones and external links to run actions in Cloak." : "Always disabled under \(effectiveProfile.title) (requires All modes).") {
                     Switch("Remote Control", isOn: $settings.remoteControlEnabled).disabled(!effectiveProfile.allowsCloudIntegrations)
-                }
+                        .arrivalPulse(.settingsRemoteControl, cornerRadius: 12)
+                }.arrivalRowGuide(.settingsRemoteControl)
             }
             AppIconSection(settings: settings)
             RegentsAccountSection(profile: effectiveProfile)
@@ -93,15 +104,19 @@ struct GeneralPane: View {
                 Row("Launch at login", note: "Opens Cloak ready in the menu bar — local models load on demand, and Tor starts only when you pick a Tor route.") {
                     VStack(alignment: .trailing, spacing: 4) {
                         Switch("Launch at login", isOn: Binding(get: { login.isOn }, set: { login = LoginItem.set($0) }))
+                            .arrivalPulse(.settingsLaunchHistory, cornerRadius: 12)
                         if let words = login.words {
                             HStack(spacing: 2) { Text(words).font(.caption).foregroundStyle(login == .needsApproval ? Color.secondary : Color.red); SymbolButton("Open Login Items", symbol: "arrow.up.forward.app", action: LoginItem.openSettings).overhanging() }
                         }
                     }
-                }
+                }.arrivalRowGuide(.settingsLaunchHistory)
                 Row("Save chat history", note: "Off: new chats stay in memory only and disappear when Cloak quits.") { Switch("Save chat history", isOn: $settings.savedChats) }
             }
             Section("Voice") {
-                Row("Read aloud", note: "Reads new answers aloud on this Mac. Dictation and read-aloud work offline.") { Switch("Read aloud", isOn: $settings.localVoiceAutoSpeak) }
+                Row("Read aloud", note: "Reads new answers aloud on this Mac. Dictation and read-aloud work offline.") {
+                    Switch("Read aloud", isOn: $settings.localVoiceAutoSpeak)
+                        .arrivalPulse(.settingsVoice, cornerRadius: 12)
+                }.arrivalRowGuide(.settingsVoice)
                 if let download = LocalVoice.modelDownload {
                     Row(download.model.label, note: "Download this English voice from Hugging Face, then choose to use it for English replies offline.") {
                         if download.state == .installed { HStack { Switch("Use downloaded voice", isOn: $settings.localUseDownloadedVoice); Button("Download Again") { download.repair() }.controlSize(.small) } }
@@ -114,6 +129,7 @@ struct GeneralPane: View {
                 }
             }
         }
+        .arrivalScrollContainer(targets: Self.arrivalTargets)
         .task { login = await LoginItem.fresh(); supervisor.runtimePacks.refreshAsync() }
         .onReturn { Task { login = await LoginItem.fresh() } }
         .onChange(of: supervisor.manifest.runtimePacks.filter { supervisor.runtimePacks.state(for: $0.id).isBusy }.map(\.id), initial: true) { _, busyIDs in
@@ -231,18 +247,18 @@ struct GeneralPane: View {
             LabeledContent {
                 HStack(spacing: 8) {
                     StatusPill(settings.walletTermsAccepted ? "Active · .cloakvault" : "Not set up", settings.walletTermsAccepted ? .ready : .off)
-                    Button("Back Up…") { AppDelegate.current?.showFunds() }.controlSize(.small)
+                    Button("Back Up…") { AppDelegate.current?.showFunds() }.controlSize(.small).arrivalPulse(.settingsWalletBackups, cornerRadius: 6)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Operating EVM Wallets")
                     Text("Venice, Boundless, Surplus, Arc, Taskmarket · exported via encrypted .cloakvault v1.").font(.caption).foregroundStyle(.secondary)
                 }
-            }
+            }.arrivalRowGuide(.settingsWalletBackups)
             LabeledContent {
                 HStack(spacing: 8) {
                     StatusPill(evmShielded.0, evmShielded.1)
-                    Button("Open…") { AppDelegate.current?.showShieldedWallet() }.controlSize(.small)
+                    Button("Open…") { AppDelegate.current?.showShieldedWallet(rail: .evm) }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
@@ -253,7 +269,7 @@ struct GeneralPane: View {
             LabeledContent {
                 HStack(spacing: 8) {
                     StatusPill(zcashActive ? "Active · 24-word" : "Not created", zcashActive ? .attention : .off)
-                    Button("Open…") { AppDelegate.current?.showShieldedWallet() }.controlSize(.small)
+                    Button("Open…") { AppDelegate.current?.showShieldedWallet(rail: .zcash) }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
@@ -301,7 +317,7 @@ private struct AppIconSection: View {
                         }
                     }
                 }.padding(.vertical, 4)
-            }
+            }.id(ArrivalTarget.settingsAppIcon).arrivalPulse(.settingsAppIcon, cornerRadius: 12)
             LabeledContent("Show app icon") {
                 Picker("Show app icon", selection: $settings.appIconVisibility) {
                     ForEach(AppIconVisibility.allCases) { Text($0.title).tag($0) }
@@ -373,7 +389,7 @@ private struct UpdatesSection: View {
                         ProgressView().controlSize(.small)
                     case .available:
                         HStack(spacing: 6) {
-                            Button("Install Update") { updates.installAvailableUpdate() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                            Button("Install Update") { updates.installAvailableUpdate() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().arrivalPulse(.settingsUpdates, cornerRadius: 6)
                             SymbolButton("Check Again", symbol: "arrow.clockwise") { updates.checkInline() }.overhanging()
                         }
                     case .error:
@@ -381,13 +397,15 @@ private struct UpdatesSection: View {
                             .controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()).fixedSize()
                             .disabled(disabledReason != nil)
                             .tip(disabledReason ?? "Retry checking for signed Cloak updates.")
+                            .arrivalPulse(.settingsUpdates, cornerRadius: 12)
                     default:
                         Button("Check Now") { updates.checkInline() }
                             .controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()).fixedSize()
                             .disabled(disabledReason != nil)
                             .tip(disabledReason ?? "Check for signed Cloak updates.")
+                            .arrivalPulse(.settingsUpdates, cornerRadius: 12)
                     }
-                }.padding(.vertical, 3)
+                }.padding(.vertical, 3).arrivalRowGuide(.settingsUpdates)
             }
             DownloadSourceLink(url: Updates.changelogURL)
             LabeledContent {

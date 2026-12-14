@@ -45,7 +45,8 @@ struct NetworkTrafficSigil: View {
         }
         .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08))
         .popover(isPresented: $showingInspector, arrowEdge: .bottom) {
-            NetworkTrafficInspectorPopover(snapshot: snap, onOpenSecuritySettings: { showingInspector = false; AppDelegate.current?.showSettings(on: .general) })
+            NetworkTrafficInspectorPopover(snapshot: snap, onOpenSecuritySettings: { showingInspector = false; AppDelegate.current?.showSettingsConnections() })
+                .textSelection(.enabled)
         }
         .tip(snap.anomalyMessage ?? "Live OS network watcher · \(info.label) · ↑ \(Self.compactRate(snap.uploadBps)) · ↓ \(Self.compactRate(snap.downloadBps)). Click to inspect.")
         .accessibilityLabel("Live network watcher: \(info.label), upload \(Self.compactRate(snap.uploadBps)), download \(Self.compactRate(snap.downloadBps))")

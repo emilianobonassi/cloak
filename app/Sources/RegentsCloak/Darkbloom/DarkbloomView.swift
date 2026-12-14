@@ -46,12 +46,16 @@ struct DarkbloomView: View {
                     DarkbloomBrandHeader()
                     if (!settings.securityProfile.allowsNetworkServing || settings.offlineSessionEnforced) && !mode.connected {
                         Section {
-                            if settings.offlineSessionEnforced {
-                                Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
-                                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
-                                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                if settings.offlineSessionEnforced {
+                                    Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
+                                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
+                                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 8)
+                                Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
                             }
                         }
                     }

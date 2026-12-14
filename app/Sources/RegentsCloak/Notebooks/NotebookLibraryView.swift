@@ -258,7 +258,7 @@ struct NotebookLibraryView: View {
                     .disabled(blockedReason != nil)
                     copyMarimoButton
                     if blockedReason != nil {
-                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }
                             .buttonStyle(.cloakPush).controlSize(.small)
                     }
                 }
@@ -282,7 +282,7 @@ struct NotebookLibraryView: View {
                     copyMarimoButton
 
                     if blockedReason != nil {
-                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }
                             .buttonStyle(.cloakPush).controlSize(.small)
                     }
                 }

@@ -14,11 +14,16 @@ struct DetailsView: View {
     @State private var recentCrash: DiagnosticReport.CrashInfo?
     @State private var showingDiagnostics = false; @State private var showingTrustProofs = false
     @State private var showVerifySteps = false; @State private var technical = false
+    @State private var confirmExternalURL: URL?
 
     var body: some View {
         let status = supervisor.status
         Form {
-            if download.state != .installed { DownloadSection(download: download) }
+            if download.state != .installed {
+                DownloadSection(download: download)
+                    .id(ArrivalTarget.settingsStatusDownload)
+                    .arrivalPulse(.settingsStatusDownload, cornerRadius: 10)
+            }
             if let crash = recentCrash {
                 Section {
                     ActionRow(title: "Crash Report", subtitle: "Saved on this Mac on \(crash.date.formatted(date: .abbreviated, time: .shortened)). Cloak never sends it; you can copy a safe version.", symbol: "exclamationmark.triangle.fill", symbolTint: .orange) {
@@ -61,6 +66,8 @@ struct DetailsView: View {
                 }
             }
         }
+        .arrivalScrollContainer(targets: [.settingsStatusDownload])
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .onReturn { download.refreshAsync() }
         .sheet(isPresented: $showingDiagnostics) { DiagnosticReportSheet(supervisor: supervisor, negotiatedCryptoSummary: near.negotiatedCryptoSummary) }
         .sheet(isPresented: $showingTrustProofs) {
@@ -181,8 +188,8 @@ struct DetailsView: View {
                 } else { LabeledContent("Release Key") { StatusPill("Not enrolled", .off) } }
                 LabeledContent("Compare") {
                     HStack(spacing: 8) {
-                        Button { NSWorkspace.shared.open(ReleaseVerification.githubReleasesURL) } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small)
-                        Button { NSWorkspace.shared.open(ReleaseVerification.websiteInstallURL) } label: { Label("Website", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                        Button { confirmExternalURL = ReleaseVerification.githubReleasesURL } label: { ExternalLinkLabel("GitHub Releases") }.controlSize(.small)
+                        Button { confirmExternalURL = ReleaseVerification.websiteInstallURL } label: { ExternalLinkLabel("Website") }.controlSize(.small)
                     }
                 }
                 DisclosureHeader("Terminal Commands", isExpanded: $showVerifySteps)

@@ -296,14 +296,15 @@ struct SettingsView: View {
         switch hit.destination {
         case .general(let tab):
             selection.generalTab = tab
+            if let anchor = hit.anchor { ArrivalCueStore.shared.pulse(anchor) }
         case .localSwarm:
             AppDelegate.current?.showLocalWorkspace(page: .swarm)
         case .cloud(let provider):
             AppDelegate.current?.showPrivateCloudSettings(provider)
         case .work(let tab):
             AppDelegate.current?.showLocalWork(tab: tab)
-        case .privateFunds:
-            AppDelegate.current?.showShieldedWallet()
+        case .privateFunds(let rail):
+            AppDelegate.current?.showShieldedWallet(rail: rail)
         }
     }
 

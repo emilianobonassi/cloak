@@ -72,7 +72,7 @@ struct PopoutConversationView: View {
     let showDetails, showAgents, showNearSettings, showLlamaSettings, showLocalAccessSettings: () -> Void
     var body: some View {
         ChatDetailPane(chat: chat, selection: selection, fixedConversationID: selection.poppedOutConversationID, isPopout: true, showDetails: showDetails, showAgents: showAgents, showNearSettings: showNearSettings, showLlamaSettings: showLlamaSettings, showLocalAccessSettings: showLocalAccessSettings)
-            .cloakThemeSurface(chat.settings).frame(minWidth: CloakWindowMinSize.popoutChatWidth, minHeight: CloakWindowMinSize.popoutChatHeight).frame(maxWidth: .infinity, maxHeight: .infinity).task { await chat.open() }
+            .cloakThemeSurface(chat.settings).textSelection(.enabled).frame(minWidth: CloakWindowMinSize.popoutChatWidth, minHeight: CloakWindowMinSize.popoutChatHeight).frame(maxWidth: .infinity, maxHeight: .infinity).task { await chat.open() }
             .alert("Switch provider", isPresented: Binding(get: { chat.pendingProviderSwitch != nil && selection.poppedOutConversationID == chat.selection }, set: { if !$0 { chat.cancelProviderSwitch() } }), presenting: chat.pendingProviderSwitch) { _ in
                 Button("New Chat") { chat.confirmProviderSwitchNewThread() }; Button("Send All") { chat.confirmProviderSwitchSendContext() }; Button("Cancel", role: .cancel) { chat.cancelProviderSwitch() }
             } message: { p in Text("This chat has \(p.priorTurnCount == 1 ? "1 earlier message" : "\(p.priorTurnCount) earlier messages") from \(p.from.shortTitle). Send them to \(p.to.shortTitle) too, or start a new chat there with only this message.") }
@@ -235,16 +235,16 @@ private struct ChatDetailPane: View {
     @ViewBuilder private var phonePairingHeaderButton: some View {
         if let pairedName = chat.phone.state.name {
             Button { localSheet = .phone } label: { Image(systemName: "iphone").font(.body).foregroundStyle(.green).frame(width: 26, height: 26) }
-                .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).tip("Paired with \(pairedName) · Review chat handoff or sync .cloakvault").accessibilityLabel("iPhone paired: \(pairedName)")
+                .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).tip("Paired with \(pairedName) · Review chat handoff or sync backup").accessibilityLabel("Paired with \(pairedName)")
         } else if chat.phone.state.pending != nil {
-            Button { localSheet = .phone } label: { Label("Approve iPhone", systemImage: "iphone.badge.exclamationmark").font(.caption.weight(.medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false) }
-                .buttonStyle(.cloakProminent).tint(.orange).controlSize(.small).fixedSize().tip("An iPhone is waiting for your approval to pair with this Mac").accessibilityLabel("Approve pending iPhone pairing")
+            Button { localSheet = .phone } label: { Label("Approve", systemImage: "iphone.badge.exclamationmark").font(.caption.weight(.medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false) }
+                .buttonStyle(.cloakProminent).tint(.orange).controlSize(.small).fixedSize().tip("A phone is waiting for your approval to pair with this Mac").accessibilityLabel("Approve pending phone pairing")
         } else {
             ViewThatFits(in: .horizontal) {
-                Button { localSheet = .phone } label: { Label("Pair iPhone", systemImage: "iphone").font(.caption.weight(.medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false) }
-                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize().tip("Pair Regents Mobile on iPhone over Wi-Fi or Tailscale (optional)").accessibilityLabel("Pair iPhone")
+                Button { localSheet = .phone } label: { Label("Pair", systemImage: "iphone").font(.caption.weight(.medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false) }
+                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize().tip("Pair Regents Mobile over Wi-Fi or Tailscale").accessibilityLabel("Pair Phone")
                 Button { localSheet = .phone } label: { Image(systemName: "iphone").font(.body).frame(width: 26, height: 26) }
-                    .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip("Pair Regents Mobile on iPhone over Wi-Fi or Tailscale (optional)").accessibilityLabel("Pair iPhone")
+                    .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip("Pair Regents Mobile over Wi-Fi or Tailscale").accessibilityLabel("Pair Phone")
             }
         }
     }

@@ -75,7 +75,7 @@ struct PearlWorkspaceView: View {
                     Label("Strict Offline Session is active — Pearl cloud requests are paused until you end the offline session.", systemImage: "wifi.slash")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    Button("Connections…") { AppDelegate.current?.showSettings(on: .general) }
+                    Button("Connections…") { AppDelegate.current?.showSettingsConnections() }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
             }
@@ -85,7 +85,7 @@ struct PearlWorkspaceView: View {
                     Label(settings.effectiveSecurityProfile.refusalMessage(for: "Pearl"), systemImage: "hand.raised.fill")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    Button("Connections…") { AppDelegate.current?.showSettings(on: .general) }
+                    Button("Connections…") { AppDelegate.current?.showSettingsConnections() }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
             }
@@ -114,7 +114,7 @@ struct PearlWorkspaceView: View {
         }
         let actions = HStack(spacing: 8) {
             Button { pendingExternalURL = PearlConstants.dashboardURL } label: {
-                Label("Top Up Credits", systemImage: "arrow.up.right.square")
+                ExternalLinkLabel("Top Up Credits")
             }
             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
             .accessibilityIdentifier("cloak.pearl.topUpButton")

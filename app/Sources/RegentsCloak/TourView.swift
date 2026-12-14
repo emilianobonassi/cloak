@@ -18,6 +18,7 @@ struct TourView: View {
     var body: some View {
         Group { if let track { guidedTour(track) } else { landingView } }
             .frame(minWidth: 320, idealWidth: track == nil ? 420 : 500, maxWidth: track == nil ? 420 : 500)
+            .textSelection(.enabled)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: track)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: step)
             .onExitCommand { dismiss() }
@@ -41,7 +42,7 @@ struct TourView: View {
                         .buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).accessibilityIdentifier("cloak.tour.getStarted")
                     Button { track = .connectApps; step = 0 } label: { Text("Connect apps").frame(maxWidth: .infinity) }
                         .accessibilityIdentifier("cloak.tour.connectApps")
-                    Button { dismiss(); showPhonePairing() } label: { Label("Pair iPhone & Web (Optional)", systemImage: "laptopcomputer.and.iphone").frame(maxWidth: .infinity) }
+                    Button { dismiss(); showPhonePairing() } label: { Label("Pair Phone", systemImage: "iphone").frame(maxWidth: .infinity) }
                         .accessibilityIdentifier("cloak.tour.pairPhone")
                 }.controlSize(.extraLarge)
                 if let caption { Text(caption).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true) }

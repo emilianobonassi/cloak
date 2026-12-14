@@ -1090,7 +1090,18 @@ private struct AddWallet: View {
     }
 }
 private struct ProblemText: View { let wallet: ShieldedWallet; let place: ShieldedWallet.Place; var body: some View { if let p = wallet.problem, p.place == place { ShieldedWalletProblemText(message: p.message) } } }
-struct ShieldedWalletOfflineNote: View { let wallet: ShieldedWallet; var body: some View { if !wallet.online { Text("Local only blocks all network access. Choose Anon only (Tor) or All modes in Settings to sync.").fixedSize(horizontal: false, vertical: true) } } }
+struct ShieldedWalletOfflineNote: View {
+    let wallet: ShieldedWallet
+    var body: some View {
+        if !wallet.online {
+            HStack(spacing: 8) {
+                Text("Local only blocks all network access. Choose Anon only (Tor) or All modes in Settings to sync.").fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
+            }
+        }
+    }
+}
 struct ShieldedWalletProblemText: View {
     let message: String; @State private var showDetails = false
     private var isLong: Bool { message.count > 140 || message.contains("\n") }

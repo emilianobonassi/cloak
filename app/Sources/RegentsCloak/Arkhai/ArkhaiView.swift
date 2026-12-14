@@ -304,7 +304,7 @@ private struct ArkhaiPlanner: View {
             arkhaiVerbatimNote("Cloak saves requests, quotes, reviews, and the 0o600 Alkahest simulation journal on this Mac. Enter public terms only.", font: .callout)
             arkhaiVerbatimNote("No live Alkahest contract is pinned yet; live writes fail closed. Coding agents access Arkhai through PermissionCenter.", font: .callout)
             if let url = URL(string: "https://arkhai.io"), let openURL = parent.onExternalURL {
-                Button("Open arkhai.io in Browser…") { openURL(url) }.buttonStyle(.cloakPush)
+                Button { openURL(url) } label: { ExternalLinkLabel("Manage on Web") }.buttonStyle(.cloakPush)
             }
             if isEmpty { arkhaiVerbatimNote("No draft saved in this mode.", font: .callout) }
             TMFlowLayout(spacing: 8) {

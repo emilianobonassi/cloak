@@ -216,7 +216,7 @@ struct MenuPanelView: View {
                 ModelTransferRow(transfer: transfer) { dismiss(); indicator.showDownloads() }.padding(.horizontal, 8)
             }
             if download.state != .installed && (download.isUnderWay || settings.effectiveSecurityProfile.allowsAnyCloud) {
-                MenuActionRow(title: download.isUnderWay ? "Downloading \(download.model.label)…" : "Download \(download.model.label)", subtitle: "Prompt rewriter for Tor · \(DownloadSection.text(download.total))", symbol: "arrow.down.circle.fill", symbolTint: .accentColor) { dismiss(); actions.showDetails() }.accessibilityHint("Opens download details in Status")
+                MenuActionRow(title: download.isUnderWay ? "Downloading \(download.model.label)…" : "Download \(download.model.label)", subtitle: "Prompt rewriter for Tor · \(DownloadSection.text(download.total))", symbol: "arrow.down.circle.fill", symbolTint: .accentColor) { dismiss(); AppDelegate.current?.showStatusDownload() }.accessibilityHint("Opens download details in Status")
             }
             HStack(spacing: 6) {
                 QuickDraftField(draft: $draft, fill: fieldFill, stroke: fieldStroke, shape: fieldShape, submit: submitDraft)
@@ -349,7 +349,7 @@ struct MenuPanelView: View {
             MenuActionRow(title: "Work", symbol: "briefcase") { dismiss(); actions.showLocalWork() }
             MenuActionRow(title: "Cloud", symbol: "cloud", trailingText: settings.effectiveSecurityProfile.allowsAnyCloud ? actions.fundsBadge() : nil, trailingTint: .green) { dismiss(); actions.showFunds() }
             if ShieldedWalletView.isAvailable { MenuActionRow(title: "Private Funds Wallet", symbol: "lock.shield") { dismiss(); actions.showShieldedWallet() } }
-            MenuActionRow(title: "External Apps", symbol: "cable.connector", pill: settings.doorPaused ? ("Paused", .attention) : (liveGrants > 0 ? ("\(liveGrants) \(liveGrants == 1 ? "grant" : "grants")", .ready) : nil)) { dismiss(); actions.showConnectedApps() }
+            MenuActionRow(title: "Connected Apps", symbol: "cable.connector", pill: settings.doorPaused ? ("Paused", .attention) : (liveGrants > 0 ? ("\(liveGrants) \(liveGrants == 1 ? "grant" : "grants")", .ready) : nil)) { dismiss(); actions.showConnectedApps() }
         }
     }
 

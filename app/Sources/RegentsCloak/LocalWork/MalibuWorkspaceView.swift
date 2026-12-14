@@ -141,7 +141,7 @@ struct MalibuWorkspaceView: View {
                     Button {
                         onExternalURL(MalibuEndpoints.hostPortalURL)
                     } label: {
-                        Label("malibu.tech/host", systemImage: "arrow.up.right")
+                        ExternalLinkLabel("Host Portal")
                     }
                     .controlSize(.small)
                 }
@@ -157,8 +157,10 @@ struct MalibuWorkspaceView: View {
                 Label("Protocol & Economics Honesty", systemImage: "checkmark.shield")
                     .font(.headline)
                 Spacer()
-                Button("Read skill.md") {
+                Button {
                     onExternalURL(MalibuEndpoints.skillDocsURL)
+                } label: {
+                    ExternalLinkLabel("Host Guide")
                 }
                 .buttonStyle(.link)
                 .font(.caption)

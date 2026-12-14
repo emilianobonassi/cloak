@@ -938,8 +938,10 @@ struct BenchmarkSubmissionPreviewSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Read Trust Boundaries (/docs/trust-boundaries)…") {
+                        Button {
                             confirmExternalURL = CloakBenchConstants.trustBoundariesURL
+                        } label: {
+                            ExternalLinkLabel("Trust Boundaries")
                         }
                         .controlSize(.small)
                         .buttonStyle(.link)
@@ -970,7 +972,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
                 if isSubmitting {
                     ProgressView().controlSize(.small)
                 }
-                Button("Submit to regents.sh") {
+                Button("Submit to Leaderboard") {
                     submitEnvelope()
                 }
                 .buttonStyle(.borderedProminent)
@@ -979,6 +981,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
             .padding(16)
         }
         .frame(width: 640, height: 640)
+        .textSelection(.enabled)
         .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
@@ -1003,8 +1006,10 @@ struct BenchmarkSubmissionPreviewSheet: View {
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 if let url = URL(string: sub.permalink) {
-                    Button("Open Machine Card") {
+                    Button {
                         confirmExternalURL = url
+                    } label: {
+                        ExternalLinkLabel("Machine Card")
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)

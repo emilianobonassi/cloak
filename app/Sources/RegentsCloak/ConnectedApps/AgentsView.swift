@@ -43,6 +43,7 @@ struct AgentsView: View {
     @State var hermesRemoteAllowDrafts = false; @State var hermesRemoteAllowTaskmarketRead = false; @State var hermesRemoteAllowTaskmarketPropose = false
     @State var hermesRemoteTTLMinutes: UInt32 = 60; @State var hermesRemoteBusy = false; @State var showHermesRemoteMCP = false
     @State var hermesNote: String?; @State var hermesError: String?
+    @State var confirmExternalURL: URL?
     @ScaledMetric(relativeTo: .callout) private var toolSymbolWidth: CGFloat = 18
 
     private var effectiveApps: [AgentApp] {
@@ -101,6 +102,7 @@ struct AgentsView: View {
         .onChange(of: door.apps.map { "\($0.id.uuidString):\($0.policy.isPaused)" }) { _, _ in Task { await refreshDetectedTools(); await probeConnectedApps() } }
         .onChange(of: pendingInspectRequestID) { openPendingRequestIfNeeded() }
         .textSelection(.enabled)
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .addApp: AddApp(door: door)
@@ -367,8 +369,14 @@ struct AgentsView: View {
     }
 
     private func handleFirewallArrival(proxy: ScrollViewProxy) {
-        guard ArrivalCueStore.shared.isFresh(.firewallRules) else { return }; showCustomFirewallRules = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { withAnimation(Motion.settle) { proxy.scrollTo("firewall-rules", anchor: .center) } }
+        if ArrivalCueStore.shared.isFresh(.firewallRules) {
+            showCustomFirewallRules = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { withAnimation(Motion.settle) { proxy.scrollTo("firewall-rules", anchor: .center) } }
+        } else if ArrivalCueStore.shared.isFresh(.hermesRemoteMCP) {
+            showHermesOptions = true
+            showHermesRemoteMCP = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { withAnimation(Motion.settle) { proxy.scrollTo(ArrivalTarget.hermesRemoteMCP, anchor: .center) } }
+        }
     }
 
     private func openPendingRequestIfNeeded() {

@@ -20,6 +20,7 @@ private struct PaneVisibilityHost: View {
 
     var body: some View {
         content
+            .textSelection(.enabled)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
             .environment(\.cloakPaneActive, visibility.isActive)
     }

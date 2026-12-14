@@ -58,7 +58,7 @@ struct ActionSheetChrome<HeaderTrailing: View, Content: View, Footer: View>: Vie
             HStack(spacing: 10) { footer() }.padding(.horizontal, 18).padding(.vertical, 12)
         }
         .frame(minWidth: minWidth ?? min(width, 320), idealWidth: width, maxWidth: width, minHeight: minHeight ?? height.map { min($0, 440) }, idealHeight: height)
-        .frame(maxHeight: maxHeight).buttonStyle(.cloakPush).dismissOnSheetRequest(onDismissRequest)
+        .frame(maxHeight: maxHeight).textSelection(.enabled).buttonStyle(.cloakPush).dismissOnSheetRequest(onDismissRequest)
     }
 }
 
@@ -119,7 +119,24 @@ struct ExternalBrowserConfirmSheet: View {
                 Button("Cancel", action: onClose).fixedSize()
                 Button("Open in Browser") { onConfirm(); onClose() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).accessibilityIdentifier("cloak.externalLink.yes").fixedSize()
             }
-        }.padding(20).frame(minWidth: 300, idealWidth: 440, maxWidth: 480).onExitCommand { onClose() }.dismissOnSheetRequest(onClose)
+        }.padding(20).frame(minWidth: 300, idealWidth: 440, maxWidth: 480).textSelection(.enabled).onExitCommand { onClose() }.dismissOnSheetRequest(onClose)
+    }
+}
+
+/// Concise external/web action label with a trailing diagonal arrow (`↗`).
+struct ExternalLinkLabel: View {
+    let title: String
+    var font: Font? = nil
+    init(_ title: String, font: Font? = nil) { self.title = title; self.font = font }
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(title)
+            Image(systemName: "arrow.up.right")
+                .flipsForRightToLeftLayoutDirection(true)
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+        }
+        .font(font)
     }
 }
 
@@ -332,7 +349,7 @@ struct BannerBox<Trailing: View>: View {
                 if let title { Text(title).font(.callout.weight(.medium)) }
                 Text(detail).font(.caption).foregroundStyle(title == nil ? .primary : .secondary).fixedSize(horizontal: false, vertical: true)
             }; Spacer(minLength: 4); trailing()
-        }.padding(.vertical, 2)
+        }.padding(.vertical, 2).textSelection(.enabled)
     }
 }
 
@@ -360,7 +377,7 @@ struct ActionRow<Trailing: View>: View {
             if let symbol { Image(systemName: symbol).foregroundStyle(symbolTint).accessibilityHidden(true) }
             VStack(alignment: .leading, spacing: 2) { Text(title).font(.callout.weight(.medium)); if let subtitle, !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
             Spacer(minLength: 8); trailing()
-        }.padding(.vertical, 2)
+        }.padding(.vertical, 2).textSelection(.enabled)
     }
 }
 

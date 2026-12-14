@@ -350,13 +350,15 @@ struct PrivateCloudPane: View {
                 }
                 if let signupURL = URL(string: "https://api.malibu.tech/auth/github/start") {
                     LabeledContent("Free API key") {
-                        Button("Get Malibu Key (GitHub)…") {
+                        Button {
                             pendingExternalURL = signupURL
+                        } label: {
+                            ExternalLinkLabel("Get Malibu Key")
                         }
                         .controlSize(.small)
                     }
                 }
-                Toggle("Send Cloak attribution headers (optional)", isOn: $settings.malibuAttribution)
+                Toggle("Send Cloak attribution headers", isOn: $settings.malibuAttribution)
             } header: {
                 Text("Default Model & Attribution")
             } footer: {
@@ -377,7 +379,7 @@ struct PrivateCloudPane: View {
                         AppDelegate.current?.mainSelection.localWorkTab = .pearl
                         AppDelegate.current?.mainSelection.navigate(to: .localWork)
                     }.buttonStyle(.cloakProminent).controlSize(.small)
-                    Button("Top Up Credits…") { pendingExternalURL = PearlConstants.dashboardURL }.controlSize(.small)
+                    Button { pendingExternalURL = PearlConstants.dashboardURL } label: { ExternalLinkLabel("Top Up Credits") }.controlSize(.small)
                 }
             } header: { Text("Residency & Workspace") }
             footer: { Text(verbatim: "\(posture.honestyLabel). Prepaid USD billing via platform.pearlresearch.ai (no crypto wallet).") }

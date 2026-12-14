@@ -28,7 +28,7 @@ struct WorkBlockedBanner: View {
             if !compact { Spacer(minLength: 8) }
             TMFlowLayout(spacing: 8) {
                 if disallowed {
-                    Button("Open Settings…") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
+                    Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
                 }
                 if offline {
                     Button("Open Local Models…") { AppDelegate.current?.openLocalModels() }.controlSize(.small).fixedSize()

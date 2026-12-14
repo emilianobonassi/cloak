@@ -43,8 +43,10 @@ extension AppDelegate {
     func showFirewallRules() { ArrivalCueStore.shared.pulse(.firewallRules); mainSelection.connectedAppsTab = .apps; showMain(sphere: .connectedApps) }
     func showPermissions() { mainSelection.connectedAppsTab = .permissions; showMain(sphere: .connectedApps) }
     func showActivityDashboard() { mainSelection.connectedAppsTab = .activity; showMain(sphere: .connectedApps) }
-    func showAdvancedPortSettings() { ArrivalCueStore.shared.pulse(.advancedPort); showGeneralSettings(.developer) }
+    func showAdvancedPortSettings() { showGeneralSettings(.developer, focus: .advancedPort) }
+    func showHermesRemoteMCP() { ArrivalCueStore.shared.pulse(.hermesRemoteMCP); showAgents() }
     func showDetails() { showGeneralSettings(.status) }
+    func showStatusDownload() { showGeneralSettings(.status, focus: .settingsStatusDownload) }
     func openLocalModels(returnTo: CloakReturnLink? = nil) { localWorkspaceSelection.page = .models; showMain(sphere: .local, returnTo: returnTo) }
     func showLocalWorkspace() { showMain(sphere: .local) }
     func showLocalWorkspace(page: LocalWorkspaceView.Page, returnTo: CloakReturnLink? = nil) { localWorkspaceSelection.page = page; showMain(sphere: .local, returnTo: returnTo) }
@@ -102,8 +104,15 @@ extension AppDelegate {
         }
     }
     func showVoiceNotes() { showLocalWorkspace(page: .voiceNotes) }
-    func showGeneralSettings(_ tab: SettingsView.GeneralSubTab) { settingsSelection.generalTab = tab; settings.show() }
-    func showUpdatesInSettings() { showGeneralSettings(.preferences); updates.checkInline() }
+    func showGeneralSettings(_ tab: SettingsView.GeneralSubTab) { showGeneralSettings(tab, focus: nil) }
+    func showGeneralSettings(_ tab: SettingsView.GeneralSubTab, focus: ArrivalTarget?) {
+        settingsSelection.generalTab = tab
+        settings.show()
+        if let focus { ArrivalCueStore.shared.pulse(focus) }
+    }
+    func showSettingsConnections() { showGeneralSettings(.preferences, focus: .settingsConnections) }
+    func showSettingsRegentsAccount() { showGeneralSettings(.preferences, focus: .settingsRegentsAccount) }
+    func showUpdatesInSettings() { showGeneralSettings(.preferences, focus: .settingsUpdates); updates.checkInline() }
     func showLocalModelsSettings(_ tab: SettingsView.LocalSubTab) {
         switch tab {
         case .models: openLocalModels(); case .voiceNotes: showLocalWorkspace(page: .voiceNotes)

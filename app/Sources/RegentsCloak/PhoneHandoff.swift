@@ -384,11 +384,11 @@ struct PhoneHandoffView: View {
     private var phone: PhoneHandoff { chat.phone }
     private var peerDisplayName: String {
         let trimmed = phone.state.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "iPhone" : trimmed
+        return trimmed.isEmpty ? "Phone" : trimmed
     }
 
     var body: some View {
-        ActionSheetChrome(title: "iPhone companion", symbol: "iphone", width: 540, minWidth: 320, minHeight: 360, height: 500, onDismissRequest: { if !phone.working { dismiss() } }) {
+        ActionSheetChrome(title: "Phone Companion", symbol: "iphone", width: 540, minWidth: 320, minHeight: 360, height: 500, onDismissRequest: { if !phone.working { dismiss() } }) {
             if phone.working { ProgressView().controlSize(.small) }
         } content: {
             ScrollView {
@@ -398,7 +398,7 @@ struct PhoneHandoffView: View {
                         transcript(snap)
                         TMFlowLayout(spacing: 8) {
                             Button("Back") { outgoing = nil }.fixedSize()
-                            Button("Send reviewed chat") { action { try await phone.perform(.init("send", id: destinationID, transfer: snap)); outgoing = nil; note = "Waiting for your iPhone to receive this chat." } }
+                            Button("Send reviewed chat") { action { try await phone.perform(.init("send", id: destinationID, transfer: snap)); outgoing = nil; note = "Waiting for your phone to receive this chat." } }
                                 .buttonStyle(.cloakProminent)
                                 .disabled(destinationID != phone.state.requestID || phone.state.name == nil)
                                 .fixedSize()
@@ -423,7 +423,7 @@ struct PhoneHandoffView: View {
                         }
                         companionSecuritySection
                         if let pair = phone.state.requestID {
-                            Text("Share folders with iPhone").font(.headline)
+                            Text("Share folders with phone").font(.headline)
                             let folders = PhoneHandoff.collections(chat.settings)
                             let allFolderPaths = folders.map(\.url.path)
                             if folders.isEmpty { Text("Choose a folder in Library first.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -436,9 +436,9 @@ struct PhoneHandoffView: View {
                         }
                         if let selected = chat.selected, selected.isLlama, let complete = PhoneTranscript(reviewing: selected, compareLast: false) {
                             Button("Review chat to send") { destinationID = phone.state.requestID; outgoing = complete }
-                            if let q = PhoneTranscript(reviewing: selected, compareLast: true) { Button("Compare last question on iPhone") { destinationID = phone.state.requestID; outgoing = q } }
+                            if let q = PhoneTranscript(reviewing: selected, compareLast: true) { Button("Compare last question on phone") { destinationID = phone.state.requestID; outgoing = q } }
                         }
-                        if phone.state.outbox > 0 { Text("Waiting for iPhone · \(phone.state.outbox.formatted())").font(.caption.monospacedDigit()) }
+                        if phone.state.outbox > 0 { Text("Waiting for phone · \(phone.state.outbox.formatted())").font(.caption.monospacedDigit()) }
                         ForEach(phone.state.inbox ?? []) { snap in
                             let cleanTitle = snap.title.trimmingCharacters(in: .whitespacesAndNewlines)
                             let label = cleanTitle.isEmpty ? "Review received chat" : "Review received chat · \(cleanTitle)"
@@ -447,19 +447,19 @@ struct PhoneHandoffView: View {
                             }.help(label)
                         }
                         comparisons
-                        Button("Disconnect iPhone", role: .destructive) { confirmDisconnect = true }.fixedSize()
+                        Button("Disconnect Phone", role: .destructive) { confirmDisconnect = true }.fixedSize()
                     } else if let pending = phone.state.pending, let id = phone.state.requestID {
                         Text("Allow \(pending) to connect as your Cloak companion?").fixedSize(horizontal: false, vertical: true)
                         TMFlowLayout(spacing: 8) {
                             Button("Decline") { action { try await phone.perform(.init("revoke")) } }.fixedSize()
-                            Button("Allow iPhone") { action { try await phone.perform(.init("approve", id: id)) } }.buttonStyle(.cloakProminent).fixedSize()
+                            Button("Allow") { action { try await phone.perform(.init("approve", id: id)) } }.buttonStyle(.cloakProminent).fixedSize()
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Connect Mac + iPhone + regents.sh").font(.headline).fixedSize(horizontal: false, vertical: true)
-                            Text("1. Open Regents Mobile on your iPhone on the same Wi-Fi (or add your Mac’s Tailscale HTTPS address below for away-from-home access).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text("Pair Regents Mobile").font(.headline).fixedSize(horizontal: false, vertical: true)
+                            Text("1. Open Regents Mobile on your phone on the same Wi-Fi (or add your Mac’s Tailscale HTTPS address below for away-from-home access).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             Text("2. Click Create five-minute pairing QR below.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Text("3. Tap Scan QR in Regents Mobile, then click Allow iPhone here.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text("3. Tap Scan QR in Regents Mobile, then click Allow here.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         if let lan = phone.detectedLANOrigin {
                             Label { Text("LAN Bonjour ready · \(lan)").lineLimit(1).truncationMode(.middle).help(lan) } icon: { Image(systemName: "wifi") }
@@ -481,10 +481,10 @@ struct PhoneHandoffView: View {
                             } label: { Label(copiedPairingLink ? "Copied Link" : "Copy pairing link", systemImage: copiedPairingLink ? "checkmark" : "doc.on.doc") }.fixedSize()
                         }
                         Divider().padding(.top, 4)
-                        HStack(alignment: .top, spacing: 8) {
-                            Label("Also link regents.sh Web (optional)", systemImage: "globe").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .center, spacing: 8) {
+                            Label("Link Regents Account", systemImage: "globe").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 8)
-                            Button("Regents Account…") { dismiss(); AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
+                            Button { dismiss(); AppDelegate.current?.showSettingsRegentsAccount() } label: { ExternalLinkLabel("Manage on Web") }.controlSize(.small).fixedSize()
                         }
                     }
                     if let problem = phone.problem { InlineNoticeBanner(problem, tone: .blocked) }
@@ -497,11 +497,11 @@ struct PhoneHandoffView: View {
             Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(phone.working).fixedSize()
         }
         .modalEditingGuard(phone.working)
-        .confirmationDialog("Disconnect this iPhone and remove waiting transfers?", isPresented: $confirmDisconnect) { Button("Disconnect", role: .destructive) { action { try await phone.perform(.init("revoke")) } } }
+        .confirmationDialog("Disconnect this phone and remove waiting transfers?", isPresented: $confirmDisconnect) { Button("Disconnect", role: .destructive) { action { try await phone.perform(.init("revoke")) } } }
         .sheet(isPresented: $showingGuardianBackup) {
             WalletRecoverySheet(wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode) { sealedData, addresses in
                 try await phone.stageGuardianVault(encryptedVaultData: sealedData, walletAddresses: addresses)
-                note = "Encrypted .cloakvault recovery envelope synced to iPhone Guardian."
+                note = "Encrypted .cloakvault recovery envelope synced to Phone Guardian."
             }
         }
         .task { while !Task.isCancelled { await phone.refresh(); do { try await Task.sleep(for: .seconds(2)) } catch { return } } }
@@ -511,14 +511,14 @@ struct PhoneHandoffView: View {
         let synced = phone.state.hasGuardianBundle == true
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
-                Label(synced ? "iPhone Guardian backup synced" : "iPhone Guardian backup not synced", systemImage: synced ? "lock.shield.fill" : "lock.shield")
+                Label(synced ? "Phone Guardian backup synced" : "Phone Guardian backup not synced", systemImage: synced ? "lock.shield.fill" : "lock.shield")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Button(synced ? "Update Guardian…" : "Sync .cloakvault…") { showingGuardianBackup = true }.controlSize(.small).fixedSize()
             }
             let pending = (phone.state.approvals ?? []).filter { $0.status == .pending }
             if !pending.isEmpty {
-                Text("Waiting for Face ID on iPhone").font(.headline)
+                Text("Waiting for approval on your phone").font(.headline)
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(pending.prefix(approvalsLimit)) { req in
                         let meta = [req.formattedAmount, req.reason].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " · ")

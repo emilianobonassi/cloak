@@ -49,7 +49,7 @@ struct AntseedView: View {
                         Label { Text(verbatim: msg) } icon: { Image(systemName: icon) }
                             .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     } trailing: {
-                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }
                             .controlSize(.small).fixedSize()
                     }
                 }

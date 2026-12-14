@@ -106,7 +106,7 @@ struct YukonView: View {
 
     private func externalLink(_ title: String, url: URL) -> some View {
         Button { onExternalURL(url) } label: {
-            Label(title, systemImage: "arrow.up.right.square").font(.callout)
+            ExternalLinkLabel(title, font: .callout)
         }.buttonStyle(.link)
     }
 
@@ -123,8 +123,8 @@ struct YukonView: View {
 
     @ViewBuilder private func access(at now: Date) -> some View {
         if let blocked = policy.blockedMessage {
-            banner(icon: "network.slash", text: blocked, button: "Open Settings…") {
-                AppDelegate.current?.showSettings(on: .general)
+            banner(icon: "network.slash", text: blocked, button: "Connections…") {
+                AppDelegate.current?.showSettingsConnections()
             }
         } else if policy.needsTor {
             Section { InlineStartTorBanner(message: "Start Tor to read public Yukon data.", supervisor: supervisor, settings: settings) }

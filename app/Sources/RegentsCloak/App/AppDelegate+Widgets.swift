@@ -38,7 +38,7 @@ extension AppDelegate {
         case .newTokenChat: openNewChat(mode: .token)
         case .newAnonChat: openNewChat(mode: .v)
         case .openFunds:
-            guard profile.allowsAnyCloud else { showSettings(on: .general); return }
+            guard profile.allowsAnyCloud else { showSettingsConnections(); return }
             showFunds()
         case .openTour: showTour()
         case .openSettings: showSettings()

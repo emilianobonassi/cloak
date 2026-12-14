@@ -12,6 +12,7 @@ struct DarkbloomServingSection: View {
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var showSendToPrivate = false
     #endif
+    @State private var confirmExternalURL: URL?
 
     private var networkServingAllowed: Bool {
         settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced
@@ -46,11 +47,19 @@ struct DarkbloomServingSection: View {
                 }
                 Text(servingModeSubtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if settings.offlineSessionEnforced {
-                    Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
+                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.mini).fixedSize()
+                    }
                 } else if !settings.securityProfile.allowsNetworkServing {
-                    Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
+                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.mini).fixedSize()
+                    }
                 }
             }.padding(.vertical, 2)
 
@@ -92,7 +101,7 @@ struct DarkbloomServingSection: View {
             if let snapshot = mode.snapshot {
                 if let link = mode.linking {
                     LabeledContent("Sign-in Code") { Text(verbatim: link.code).font(.title3.monospaced()).textSelection(.enabled) }
-                    HStack { Spacer(); Button("Continue in Browser") { mode.continueInBrowser() }.buttonStyle(.cloakProminent).controlSize(.small) }
+                    HStack { Spacer(); Button { mode.continueInBrowser() } label: { ExternalLinkLabel("Continue in Browser") }.buttonStyle(.cloakProminent).controlSize(.small) }
                 }
                 LabeledContent("Earning As") {
                     if let identity = snapshot.account?.identity {
@@ -156,7 +165,7 @@ struct DarkbloomServingSection: View {
                     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                     Button { showSendToPrivate = true } label: { Label("Deposit into Private Funds", systemImage: "lock.shield") }.buttonStyle(.cloakProminent).controlSize(.small)
                     #endif
-                    Button { NSWorkspace.shared.open(Self.dashboard) } label: { Label("Dashboard & Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                    Button { confirmExternalURL = Self.dashboard } label: { ExternalLinkLabel("Dashboard & Payouts") }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
@@ -172,6 +181,7 @@ struct DarkbloomServingSection: View {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom) }
         #endif
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     @ViewBuilder private var status: some View {

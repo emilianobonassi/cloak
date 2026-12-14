@@ -11,6 +11,7 @@ struct DiagnosticReportSheet: View {
     var negotiatedCryptoSummary: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var report: DiagnosticReport.Result?
+    @State private var confirmExternalURL: URL?
 
     private static let githubNewIssueURL = URL(string: "https://github.com/regents-ai/cloak/issues/new")!
     private static let patchbayURL = URL(string: "https://regents.sh/patchbay/cloak")!
@@ -120,6 +121,8 @@ struct DiagnosticReportSheet: View {
                 lastCheckSummary: checkSummary, statusDetail: status.detail,
                 negotiatedCryptoSummary: negotiatedCryptoSummary, capabilitiesSummary: capabilities)
         }
+        .textSelection(.enabled)
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     private var headerIdentity: some View {
@@ -144,8 +147,8 @@ struct DiagnosticReportSheet: View {
     }
 
     @ViewBuilder private var linkButtons: some View {
-        Button { NSWorkspace.shared.open(Self.githubNewIssueURL) } label: { Label("GitHub Issue", systemImage: "arrow.up.right.square").fixedSize() }.controlSize(.small).fixedSize()
-        Button { NSWorkspace.shared.open(Self.patchbayURL) } label: { Label("Patchbay", systemImage: "arrow.up.right.square").fixedSize() }.controlSize(.small).fixedSize()
+        Button { confirmExternalURL = Self.githubNewIssueURL } label: { ExternalLinkLabel("GitHub Issue").fixedSize() }.controlSize(.small).fixedSize()
+        Button { confirmExternalURL = Self.patchbayURL } label: { ExternalLinkLabel("Patchbay").fixedSize() }.controlSize(.small).fixedSize()
     }
 
     @ViewBuilder private var actionButtons: some View {

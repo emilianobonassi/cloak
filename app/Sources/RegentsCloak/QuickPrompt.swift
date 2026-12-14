@@ -531,7 +531,7 @@ private struct QuickBarView: View {
                 }.padding(.horizontal, 16)
             }
         }
-        .padding(.bottom, 12).frame(width: 640)
+        .padding(.bottom, 12).frame(width: 640).textSelection(.enabled)
         .background(reduceTransparency ? Color(nsColor: .windowBackgroundColor) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .onChange(of: state.focusRequestID, initial: true) { inputFocused = true }

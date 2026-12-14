@@ -44,8 +44,7 @@ extension AppDelegate {
                 let title = settings.offlineSessionEnforced ? "Cloud Chat Off in Offline Session" : "Cloud Chat Off in Local Only"
                 let detail = settings.offlineSessionEnforced ? "Turn off Offline Session to use cloud providers." : "Switch Connections to Anon only or All modes below."
                 CommandActionHUD.shared.show(symbol: "lock.laptopcomputer", tint: .orange, title: title, detail: detail)
-                ArrivalCueStore.shared.pulse(.settingsConnections)
-                showSettings(on: .general)
+                showSettingsConnections()
                 return
             }
             ArrivalCueStore.shared.pulse(.cloudChatComposer)
@@ -89,7 +88,6 @@ extension AppDelegate {
             ArrivalCueStore.shared.pulse(.libraryAddOrSearch)
             showLocalWorkspace(page: .library)
         case .settings:
-            ArrivalCueStore.shared.pulse(.settingsConnections)
             showSettings(on: .general)
         }
     }

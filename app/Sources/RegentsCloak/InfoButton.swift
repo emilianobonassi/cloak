@@ -29,7 +29,7 @@ struct InfoButton<Mark: View, Note: View>: View {
             }
         }
         .onDisappear { opening?.cancel() }
-        .popover(isPresented: $showing, arrowEdge: arrowEdge) { note }
+        .popover(isPresented: $showing, arrowEdge: arrowEdge) { note.textSelection(.enabled) }
         .padding(.vertical, -6)
     }
 }

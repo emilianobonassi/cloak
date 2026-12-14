@@ -326,7 +326,7 @@ struct MainWorkspaceView: View {
         case .local:
             LocalWorkspaceView(chat: chat, supervisor: supervisor, downloads: downloads, adapterDownloads: adapterDownloads, door: door, showChat: { AppDelegate.current?.showChat() }, selection: localSelection)
         case .cloudAndCredits:
-            CloudAndCreditsView(settings: settings, selection: settingsSelection, wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode, payer: chat.payer, near: near, supervisor: supervisor, download: download, showFunds: { AppDelegate.current?.showCloudAndFunds() }, showGeneral: showSettings, showStatus: showDetails)
+            CloudAndCreditsView(settings: settings, selection: settingsSelection, wallet: chat.wallet, veniceMode: chat.veniceMode, surplusMode: chat.surplusMode, arcMode: chat.arcMode, payer: chat.payer, near: near, supervisor: supervisor, download: download, showFunds: { AppDelegate.current?.showCloudAndFunds() }, showGeneral: { AppDelegate.current?.showSettingsConnections() }, showStatus: showDetails)
         case .connectedApps:
             ConnectedAppsWorkspaceView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showAdvancedSettings, showFunds: { AppDelegate.current?.showCloudAndFunds() }, selection: selection, settingsSelection: settingsSelection)
         case .privateFunds:
@@ -405,7 +405,7 @@ private struct CompactAppRail: View {
             }
             Spacer(minLength: 4)
             VStack(spacing: compact ? 5 : 8) {
-                Button(action: showSettings) {
+                Button { AppDelegate.current?.showSettingsConnections() } label: {
                     HStack(spacing: 4) { Circle().fill(profileDotColor).frame(width: 6, height: 6); Text(profileShortLabel).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary).lineLimit(1) }
                         .padding(.horizontal, 7).padding(.vertical, 3).background(Color.primary.opacity(0.06), in: Capsule())
                 }.buttonStyle(.tactile(Capsule(), pressScale: 0.95, hoverOpacity: 0.08)).tip("Security Profile: \(settings.offlineSessionEnforced ? "Offline Session" : settings.effectiveSecurityProfile.title) — click to change in Settings").accessibilityLabel("Security Profile: \(settings.offlineSessionEnforced ? "Offline Session" : settings.effectiveSecurityProfile.title)")

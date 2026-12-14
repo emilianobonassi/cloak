@@ -279,7 +279,7 @@ struct TaskmarketTourSheet: View {
                     Label("Taskmarket requires All modes in Settings → General (currently \(store.settings.effectiveSecurityProfile.title)).", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small).fixedSize()
+                    Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
                 }.padding(10).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             SubtitledSwitchRow(title: "Enable Taskmarket", subtitle: "Allows live browsing, supervised claims, and local agent MCP tool proposals.", isOn: Binding(get: { store.snap?.config.enabled == true }, set: { v in Task { await store.patchConfig(enabled: v) } }), mediumTitle: true).disabled(store.isBusy)

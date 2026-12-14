@@ -180,7 +180,9 @@ struct RegentsWorkspaceView: View {
         Text(product.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         if !online && slug != "today" {
             let actions = slug == "mobile" ? "Phone setup and web links" : "Public lookups and web links"
-            InlineNoticeBanner("\(actions) require All modes with Offline Session off.", tone: .off)
+            InlineNoticeBanner(text: "\(actions) require All modes with Offline Session off.", tone: .off) {
+                Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
+            }
         } else if torNeeded {
             InlineNoticeBanner("Tor routing is on, but Tor isn’t running. Start Tor before running public lookups.", tone: .off)
         }
@@ -239,8 +241,8 @@ struct RegentsWorkspaceView: View {
             }
             Text("No account required. Choose what to share before going online.").font(.caption).foregroundStyle(.secondary)
         case "mobile":
-            KeyValueRow("iPhone", value: chat.phone.state.name != nil ? "Paired" : chat.phone.state.pending != nil ? "Awaiting approval" : "No pairing shown")
-            Button("Open iPhone setup") { sheet = .phone }.disabled(!online).accessibilityIdentifier("cloak.regents.action.mobile")
+            KeyValueRow("Phone", value: chat.phone.state.name != nil ? "Paired" : chat.phone.state.pending != nil ? "Awaiting approval" : "Not paired")
+            Button("Pair Phone") { sheet = .phone }.disabled(!online).accessibilityIdentifier("cloak.regents.action.mobile")
         case "cloak":
             KeyValueRow("Profile", value: settings.offlineSessionEnforced ? "Offline" : settings.securityProfile.title)
             KeyValueRow("Built-in models", value: "\(AppDelegate.current.downloads.filter { $0.state == .installed }.count) installed")
@@ -286,7 +288,7 @@ struct RegentsWorkspaceView: View {
 
     @ViewBuilder private func web(_ link: String, _ title: String) -> some View {
         if !link.isEmpty, let url = URL(string: link) {
-            Button { sheet = .browser(url) } label: { Label(title, systemImage: "arrow.up.right") }
+            Button { sheet = .browser(url) } label: { ExternalLinkLabel(title) }
                 .disabled(!online).accessibilityIdentifier("cloak.regents.action.open")
         }
     }
@@ -295,7 +297,7 @@ struct RegentsWorkspaceView: View {
         let query = session.search.trimmingCharacters(in: .whitespacesAndNewlines)
         let valid = (1...120).contains(query.unicodeScalars.count)
         if slug != "patchbay" && slug != "siwa" {
-            Text(slug == "chainagent" ? "Public lookup · chainagent.ai is a separate service." : "Public lookup · regents.sh · No account details sent.").font(.caption).foregroundStyle(.secondary)
+            Text(slug == "chainagent" ? "Public lookup · chainagent.ai is a separate service." : "Public lookup · Regents · No account details sent.").font(.caption).foregroundStyle(.secondary)
         }
         switch slug {
         case "patchbay":
@@ -303,7 +305,7 @@ struct RegentsWorkspaceView: View {
                 .textFieldStyle(.roundedBorder).accessibilityIdentifier("cloak.regents.search")
                 .onSubmit { if valid && online && !torNeeded && loading == nil { load(product.op, query) } }
                 .onChange(of: session.search) { clearResults() }
-            Text(query.unicodeScalars.count > 120 ? "Shorten the phrase to 120 characters." : "Search sends only this phrase to regents.sh. Leave out personal details.").font(.caption).foregroundStyle(.secondary)
+            Text(query.unicodeScalars.count > 120 ? "Shorten the phrase to 120 characters." : "Search sends only this phrase to Regents. Leave out personal details.").font(.caption).foregroundStyle(.secondary)
             TMFlowLayout(spacing: 8) { action("Search fixes", product.op, query); action("Search threads", "threads", query) }.disabled(!valid)
         case "techtree":
             Picker("Lane", selection: $session.lane) {

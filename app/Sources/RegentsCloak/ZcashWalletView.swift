@@ -97,7 +97,13 @@ struct ZcashWalletView: View {
                 ViewThatFits(in: .horizontal) { HStack(spacing: 8) { statusPills(wallet); Spacer(minLength: 8); headerActions(wallet) }; TMFlowLayout(spacing: 6, lineSpacing: 6) { statusPills(wallet); headerActions(wallet) } }
                 Text("Shielded-only Zcash on Testnet Beta with isolated 24-word custody and Tor-first routing. Mainnet stays locked until Phase 4 audit.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if !wallet.online { Section { InlineNoticeBanner("Local only blocks Zcash network access. Saved SQLCipher balances stay readable offline; switch Connections to Anon only or All modes to sync or send.", title: "Offline (Local Only)", tone: .off, symbol: "lock.fill") } }
+            if !wallet.online {
+                Section {
+                    InlineNoticeBanner(text: "Local only blocks Zcash network access. Saved balances stay readable offline; switch Connections to Anon only or All modes to sync or send.", title: "Offline (Local Only)", tone: .off, symbol: "lock.fill") {
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.small).fixedSize()
+                    }
+                }
+            }
             if helperMissing || packState.isBusy || showPackInstalledBanner {
                 Section("Step 1 · Zcash Runtime Pack (anon_funds_zcash)") {
                     ZcashRuntimePackInstallView(wallet: wallet, onDismiss: showPackInstalledBanner && !helperMissing ? { showPackInstalledBanner = false } : nil)

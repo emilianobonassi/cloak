@@ -87,7 +87,8 @@ struct WalletView: View {
                         message: settings.offlineSessionEnforced
                             ? "Strict Offline Session is active — cloud wallet reads, crypto deposits, and cloud API keys are paused until you end the offline session."
                             : "\(settings.effectiveSecurityProfile.title) allows no cloud wallet reads, crypto deposits or cloud API keys. Choose \(SecurityProfile.anonCloud.title) or \(SecurityProfile.privateCloud.title) in Settings → General.",
-                        profile: settings.effectiveSecurityProfile, showOffPill: false
+                        profile: settings.effectiveSecurityProfile, showOffPill: false,
+                        showGeneral: { dismiss(); AppDelegate.current?.showSettingsConnections() }
                     ).formStyle(.grouped).scrollContentBackground(.hidden)
                 } footer: {
                     Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -601,13 +602,17 @@ struct StartRow: View {
                 }
                 Spacer(minLength: 8)
                 if needsRewriter {
-                    Button(download.isUnderWay ? "Downloading…" : "Download Model…", action: showDetails).buttonStyle(.cloakProminent)
+                    Button(download.isUnderWay ? "Downloading…" : "Download Model…") {
+                        if let app = AppDelegate.current { app.showStatusDownload() } else { showDetails() }
+                    }.buttonStyle(.cloakProminent)
                 } else {
                     switch phase {
                     case .needsAttention:
                         switch fix {
                         case .start?: Button(Fix.start.title) { supervisor.send(.start) }
-                        case .download(let u)?: Button(Fix.download(underWay: u).title, action: showDetails)
+                        case .download(let u)?: Button(Fix.download(underWay: u).title) {
+                            if let app = AppDelegate.current { app.showStatusDownload() } else { showDetails() }
+                        }
                         case .repair?: Button(Fix.repair.title) { download.repair() }
                         case .showModel?: Button(Fix.showModel.title, action: Fix.showModel)
                         case nil: EmptyView()

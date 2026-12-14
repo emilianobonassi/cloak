@@ -41,7 +41,7 @@ struct WalletRecoverySheet: View {
                 if mode == .export { exportSections } else { restoreSections }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         } footer: {
-            Text(onVaultSealed != nil ? "Saved on this Mac & synced encrypted to iPhone Guardian" : "Stored on this Mac only")
+            Text(onVaultSealed != nil ? "Saved on this Mac & synced encrypted to Phone Guardian" : "Stored on this Mac only")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy).fixedSize()
@@ -178,7 +178,7 @@ struct WalletRecoverySheet: View {
             do {
                 if let onVaultSealed { try await onVaultSealed(sealedData, Dictionary(uniqueKeysWithValues: targets.map { ($0.kind, $0.address) })) }
                 passphrase = ""; confirmPassphrase = ""
-                let syncNote = onVaultSealed != nil ? " and synced to iPhone Guardian" : ""
+                let syncNote = onVaultSealed != nil ? " and synced to Phone Guardian" : ""
                 successMessage = "Saved encrypted backup (\(targets.count.formatted()) \(targets.count == 1 ? "wallet" : "wallets")) to \(dest.lastPathComponent)\(syncNote), readable only by you."
             } catch {
                 errorMessage = "Saved \(dest.lastPathComponent) on this Mac, but Guardian sync failed: \(error.localizedDescription)"

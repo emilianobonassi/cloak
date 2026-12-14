@@ -8,8 +8,8 @@ enum Motion {
     static let settle = Animation.smooth(duration: 0.25)
 }
 
-/// Destination cues fired by the 16 Command Wheel actions and deep-link buttons
-/// so the resulting screen highlights the matching CTA once on arrival.
+/// Destination cues fired by Command Wheel actions, Settings search hits, and deep-link buttons
+/// so the resulting screen scrolls to the anchor and sweeps a calm 1-second lightwave onto the CTA.
 enum ArrivalTarget: String, CaseIterable, Hashable, Sendable {
     case quickBarInput
     case localChatComposer
@@ -20,12 +20,38 @@ enum ArrivalTarget: String, CaseIterable, Hashable, Sendable {
     case connectedAppsPrimary
     case cloudAndFundsOverview
     case libraryAddOrSearch
+    case settingsUpdates
     case settingsConnections
+    case settingsTor
+    case settingsFirewall
+    case settingsDeviceLabel
+    case settingsRemoteControl
+    case settingsAppIcon
+    case settingsRegentsAccount
+    case settingsWalletBackups
+    case settingsLaunchHistory
+    case settingsVoice
+    case settingsRemoteHosts
+    case settingsOtherDevices
+    case settingsAppearance
+    case settingsInterfaceStyle
+    case settingsSidebar
+    case settingsPaneDensity
+    case settingsThemes
+    case settingsQuickBar
+    case settingsNotifications
+    case settingsStatusDownload
+    case settingsCoverTraffic
+    case settingsMemoryCache
+    case settingsRestoreDefaults
+    case settingsSessionLog
+    case settingsFeedback
     case firewallRules
+    case hermesRemoteMCP
     case advancedPort
 }
 
-/// Coordinates 1-time arrival glow pulses and direct sheet launches across windows.
+/// Coordinates 1-time arrival lightwaves, anchored scrolling, and direct sheet launches across windows.
 @MainActor
 @Observable
 final class ArrivalCueStore {
@@ -45,7 +71,7 @@ final class ArrivalCueStore {
         let token = activeToken
         clearTask?.cancel()
         clearTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.4))
+            try? await Task.sleep(for: .seconds(3.2))
             guard let self, self.activeToken == token else { return }
             self.activeTarget = nil
         }
@@ -56,7 +82,7 @@ final class ArrivalCueStore {
         firewallTestFiredAt = .now
     }
 
-    func isFresh(_ target: ArrivalTarget, maxAge: TimeInterval = 2.0) -> Bool {
+    func isFresh(_ target: ArrivalTarget, maxAge: TimeInterval = 2.6) -> Bool {
         activeTarget == target && Date.now.timeIntervalSince(activeFiredAt) <= maxAge
     }
 
@@ -65,42 +91,188 @@ final class ArrivalCueStore {
     }
 }
 
-/// Renders a single, restrained 1-time accent halo pulse on arrival so the user
-/// immediately spots the matching CTA without looping or shifting layout.
+/// Renders a slow 1-second luminous lightwave sweeping across the target button/control
+/// and settling into a brief accent ring before fading out cleanly.
 private struct ArrivalPulseModifier: ViewModifier {
     let target: ArrivalTarget
     let cornerRadius: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.cloakPaneActive) private var isPaneActive
     @State private var handledToken: UInt64 = 0
-    @State private var intensity: Double = 0
+    @State private var waveProgress: CGFloat = -0.55
+    @State private var waveOpacity: Double = 0
+    @State private var ringIntensity: Double = 0
     @State private var pulseTask: Task<Void, Never>?
 
     func body(content: Content) -> some View {
         let store = ArrivalCueStore.shared
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
-            .scaleEffect(reduceMotion ? 1.0 : (1.0 + 0.018 * intensity))
             .overlay {
-                shape.strokeBorder(Color.accentColor.opacity(0.92 * intensity), lineWidth: 2)
-                    .shadow(color: Color.accentColor.opacity(reduceMotion ? 0 : 0.45 * intensity), radius: 9)
-                    .allowsHitTesting(false)
+                ZStack {
+                    if !reduceMotion && waveOpacity > 0.001 {
+                        GeometryReader { geo in
+                            let w = max(geo.size.width, 44)
+                            let bandW = max(w * 0.72, 56)
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: Color.accentColor.opacity(0.24), location: 0.25),
+                                    .init(color: Color.white.opacity(0.62), location: 0.50),
+                                    .init(color: Color.accentColor.opacity(0.32), location: 0.75),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: bandW, height: geo.size.height * 2.2)
+                            .rotationEffect(.degrees(-16))
+                            .offset(x: (w + bandW) * waveProgress - bandW * 0.5, y: -geo.size.height * 0.6)
+                            .opacity(waveOpacity)
+                        }
+                        .clipShape(shape)
+                    }
+                    shape
+                        .fill(Color.accentColor.opacity(0.11 * ringIntensity))
+                    shape
+                        .strokeBorder(Color.accentColor.opacity(0.92 * ringIntensity), lineWidth: 2)
+                        .shadow(color: Color.accentColor.opacity(reduceMotion ? 0 : 0.45 * ringIntensity), radius: 8)
+                }
+                .allowsHitTesting(false)
             }
             .onAppear { triggerIfNeeded(store) }
             .onChange(of: store.activeToken) { _, _ in triggerIfNeeded(store) }
-            .onDisappear { pulseTask?.cancel(); intensity = 0 }
+            .onChange(of: isPaneActive) { _, active in if active { triggerIfNeeded(store) } }
+            .onDisappear { reset() }
+    }
+
+    private func reset() {
+        pulseTask?.cancel(); pulseTask = nil
+        waveProgress = -0.55; waveOpacity = 0; ringIntensity = 0
     }
 
     private func triggerIfNeeded(_ store: ArrivalCueStore) {
-        guard store.isFresh(target), store.activeToken != handledToken else { return }
+        guard isPaneActive, store.isFresh(target), store.activeToken != handledToken else { return }
         handledToken = store.activeToken
         pulseTask?.cancel()
+        waveProgress = -0.55; waveOpacity = 0; ringIntensity = 0
         pulseTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(70))
+            try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .snappy(duration: 0.22)) { intensity = 1 }
+            if reduceMotion {
+                withAnimation(.easeOut(duration: 0.28)) { ringIntensity = 1 }
+                try? await Task.sleep(for: .milliseconds(820))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.5)) { ringIntensity = 0 }
+                return
+            }
+            waveOpacity = 1
+            withAnimation(.timingCurve(0.22, 0.08, 0.22, 1.0, duration: 1.0)) {
+                waveProgress = 1.35
+                ringIntensity = 1
+            }
+            try? await Task.sleep(for: .milliseconds(1000))
+            guard !Task.isCancelled else { return }
+            waveOpacity = 0
             try? await Task.sleep(for: .milliseconds(420))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.65)) { intensity = 0 }
+            withAnimation(.easeOut(duration: 0.55)) { ringIntensity = 0 }
+        }
+    }
+}
+
+/// Sweeps a gentle horizontal lightwave across a Settings row toward its trailing CTA button.
+private struct ArrivalRowGuideModifier: ViewModifier {
+    let target: ArrivalTarget
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.cloakPaneActive) private var isPaneActive
+    @State private var handledToken: UInt64 = 0
+    @State private var progress: CGFloat = -0.35
+    @State private var opacity: Double = 0
+    @State private var task: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        let store = ArrivalCueStore.shared
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .overlay {
+                if !reduceMotion && opacity > 0.001 {
+                    GeometryReader { geo in
+                        let w = max(geo.size.width, 120)
+                        let bandW = max(w * 0.42, 90)
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Color.accentColor.opacity(0.14), location: 0.35),
+                                .init(color: Color.accentColor.opacity(0.24), location: 0.65),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: bandW, height: geo.size.height)
+                        .offset(x: (w + bandW) * progress - bandW)
+                        .opacity(opacity)
+                    }
+                    .clipShape(shape)
+                    .allowsHitTesting(false)
+                }
+            }
+            .onAppear { triggerIfNeeded(store) }
+            .onChange(of: store.activeToken) { _, _ in triggerIfNeeded(store) }
+            .onChange(of: isPaneActive) { _, active in if active { triggerIfNeeded(store) } }
+            .onDisappear { task?.cancel(); opacity = 0; progress = -0.35 }
+    }
+
+    private func triggerIfNeeded(_ store: ArrivalCueStore) {
+        guard !reduceMotion, isPaneActive, store.isFresh(target), store.activeToken != handledToken else { return }
+        handledToken = store.activeToken
+        task?.cancel()
+        progress = -0.35; opacity = 0
+        task = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled else { return }
+            opacity = 1
+            withAnimation(.easeInOut(duration: 0.78)) { progress = 1.15 }
+            try? await Task.sleep(for: .milliseconds(640))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.24)) { opacity = 0 }
+        }
+    }
+}
+
+/// Wraps a scrollable pane in `ScrollViewReader` so deep-linking to any matching `ArrivalTarget`
+/// scrolls its anchored row cleanly to center before the 1-second lightwave plays.
+private struct ArrivalScrollModifier: ViewModifier {
+    let targets: Set<ArrivalTarget>
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.cloakPaneActive) private var isPaneActive
+    @State private var handledToken: UInt64 = 0
+    @State private var scrollTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        let store = ArrivalCueStore.shared
+        ScrollViewReader { proxy in
+            content
+                .onAppear { scrollIfNeeded(store, proxy: proxy) }
+                .onChange(of: store.activeToken) { _, _ in scrollIfNeeded(store, proxy: proxy) }
+                .onChange(of: isPaneActive) { _, active in if active { scrollIfNeeded(store, proxy: proxy) } }
+                .onDisappear { scrollTask?.cancel(); scrollTask = nil }
+        }
+    }
+
+    private func scrollIfNeeded(_ store: ArrivalCueStore, proxy: ScrollViewProxy) {
+        guard isPaneActive, let target = store.activeTarget, targets.contains(target),
+              store.isFresh(target), store.activeToken != handledToken else { return }
+        handledToken = store.activeToken
+        scrollTask?.cancel()
+        scrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : Motion.settle) {
+                proxy.scrollTo(target, anchor: .center)
+            }
         }
     }
 }
@@ -108,6 +280,14 @@ private struct ArrivalPulseModifier: ViewModifier {
 extension View {
     func arrivalPulse(_ target: ArrivalTarget, cornerRadius: CGFloat = 10) -> some View {
         modifier(ArrivalPulseModifier(target: target, cornerRadius: cornerRadius))
+    }
+
+    func arrivalRowGuide(_ target: ArrivalTarget, cornerRadius: CGFloat = 8) -> some View {
+        self.id(target).modifier(ArrivalRowGuideModifier(target: target, cornerRadius: cornerRadius))
+    }
+
+    func arrivalScrollContainer(targets: Set<ArrivalTarget>) -> some View {
+        modifier(ArrivalScrollModifier(targets: targets))
     }
 }
 

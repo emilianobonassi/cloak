@@ -86,6 +86,7 @@ struct FeedbackBugReportSheet: View {
     @State private var screenshotSentReceipt: FeedbackSubmissionReceipt?
     @State private var copiedKey: String?
     @State private var showingDiagnostics = false
+    @State private var confirmExternalURL: URL?
 
     private var totalAttachmentBytes: Int { attachments.reduce(0) { $0 + $1.data.count } }
     private var hasScreenAttached: Bool { attachments.contains(where: \.isCurrentScreen) }
@@ -113,15 +114,15 @@ struct FeedbackBugReportSheet: View {
 
     var body: some View {
         ActionSheetChrome(title: "Feedback & Bug Report", subtitle: "Cloak \(Self.release) · Nothing leaves your Mac without your action.", symbol: "ladybug.fill", symbolTint: .orange, width: 650, height: 600, onDismissRequest: onClose) {
-            Button { NSWorkspace.shared.open(Self.xURL) } label: {
-                HStack(spacing: 5) { XBrandIcon(size: 12); Text("@regents_sh").font(.caption.weight(.medium)) }
+            Button { confirmExternalURL = Self.xURL } label: {
+                HStack(spacing: 5) { XBrandIcon(size: 12); ExternalLinkLabel("@regents_sh", font: .caption.weight(.medium)) }
                     .padding(.horizontal, 9).padding(.vertical, 5).background(Color.primary.opacity(0.08), in: Capsule())
             }
             .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).fixedSize().accessibilityLabel("Follow Regents on X").tip("Open x.com/regents_sh")
         } content: {
             Form { feedbackSection; bugReportSection }.formStyle(.grouped)
         } footer: {
-            Button { NSWorkspace.shared.open(Self.xURL) } label: { HStack(spacing: 5) { XBrandIcon(size: 12); Text("x.com/regents_sh").font(.caption) }.padding(.horizontal, 6).padding(.vertical, 3) }
+            Button { confirmExternalURL = Self.xURL } label: { HStack(spacing: 5) { XBrandIcon(size: 12); ExternalLinkLabel("x.com/regents_sh", font: .caption) }.padding(.horizontal, 6).padding(.vertical, 3) }
                 .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).foregroundStyle(.secondary).fixedSize().accessibilityLabel("Open x.com/regents_sh")
             Spacer(minLength: 8)
             if let statusMessage {
@@ -129,6 +130,7 @@ struct FeedbackBugReportSheet: View {
             }
             Button("Done", action: onClose).buttonStyle(.cloakProminent).keyboardShortcut(.cancelAction).fixedSize().layoutPriority(1)
         }
+        .cloakExternalBrowserSheet($confirmExternalURL)
         .onAppear { if screenCapture == nil { screenCapture = initialScreenCapture } }
         .modalEditingGuard(isSendingAny || !trimmedFeedback.isEmpty || !attachments.isEmpty)
         .sheet(isPresented: $showingDiagnostics) {
@@ -309,7 +311,7 @@ struct FeedbackBugReportSheet: View {
 
     private var patchbayLabels: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("Post on regents.sh/patchbay board").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            Text("Patchbay Board").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             Text("regents.sh/patchbay/cloak").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -326,7 +328,7 @@ struct FeedbackBugReportSheet: View {
             Clipboard.copy(agentPrompt); markCopied("agent", "Copied agent prompt for Patchbay")
         } label: { Label(copiedKey == "agent" ? "Copied" : "Agent copy", systemImage: copiedKey == "agent" ? "checkmark" : "doc.on.doc").fixedSize() }
             .controlSize(.small).fixedSize().tip("Copy a prompt for your AI agent to post this on Patchbay")
-        Button("Open Board…") { NSWorkspace.shared.open(Self.patchbayURL) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+        Button { confirmExternalURL = Self.patchbayURL } label: { ExternalLinkLabel("Open Board") }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
     }
 
     private func toggleAttachScreen(_ shot: (image: NSImage, pngData: Data)) {

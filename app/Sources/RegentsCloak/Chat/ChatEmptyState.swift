@@ -57,7 +57,7 @@ struct EmptyChat: View {
             if !chat.settings.trioOnboardingClosed, chat.phone.state.name == nil {
                 ConnectTrioCard(
                     hasPendingPhone: chat.phone.state.pending != nil, onPairPhone: showPhonePairing,
-                    onConnectWeb: { AppDelegate.current?.showSettings(on: .general) }, onDismiss: { chat.settings.trioOnboardingClosed = true }
+                    onConnectWeb: { AppDelegate.current?.showSettingsRegentsAccount() }, onDismiss: { chat.settings.trioOnboardingClosed = true }
                 ).transition(.opacity)
             }
             if let notes = ReleaseNotes.current, chat.settings.releaseNotesSeen != notes.version {
@@ -249,13 +249,13 @@ private struct ConnectTrioCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "laptopcomputer.and.iphone").font(.callout.weight(.semibold)).foregroundStyle(Color.accentColor).accessibilityHidden(true)
-                    Text("Connect iPhone & regents.sh").font(.headline); StatusPill("Optional", .off); Spacer(minLength: 8); CloseXButton(action: onDismiss)
+                    Text("Pair Phone & Account").font(.headline); Spacer(minLength: 8); CloseXButton(action: onDismiss)
                 }
-                Text("Pair Regents Mobile on iPhone and optionally link your regents.sh account to hand off local chats, stream this Mac’s models away from home, and co-sign with Face ID.")
+                Text("Pair Regents Mobile and link your Regents Account to hand off local chats, stream this Mac’s models away from home, and approve actions from your phone.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button(hasPendingPhone ? "Approve iPhone…" : "Pair iPhone…", action: onPairPhone).buttonStyle(.cloakProminent)
-                    Button("Connect regents.sh…", action: onConnectWeb).buttonStyle(.cloakPush); Spacer(minLength: 0)
+                    Button(hasPendingPhone ? "Approve Phone…" : "Pair…", action: onPairPhone).buttonStyle(.cloakProminent)
+                    Button("Link Regents Account…", action: onConnectWeb).buttonStyle(.cloakPush); Spacer(minLength: 0)
                 }
             }
         }

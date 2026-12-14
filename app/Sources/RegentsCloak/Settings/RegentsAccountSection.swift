@@ -21,19 +21,30 @@ struct RegentsAccountSection: View {
     }
 
     var body: some View {
-        Section("Regents Account (Optional)") {
+        Section("Regents Account") {
             if let status, status.connected, let account = status.account {
                 let paused = status.suspendedByProfile || offline
                 let pausedNote = offline ? "Offline Session is active — Regents Account paused (zero background requests)."
                     : (status.profileNotice ?? "Paused under \(profile.title). Zero background requests.")
-                Row(account.primaryLabel, note: paused ? pausedNote : "Connected via Privy (All modes only). Never accesses Shielded Wallet, zkAPI, or local Library keys.") {
+                Row(account.primaryLabel, note: paused ? pausedNote : "Connected in All modes only. Never accesses Shielded Wallet, zkAPI, or local Library keys.") {
                     HStack(spacing: 6) {
                         StatusPill(paused ? "Paused" : "Linked", paused ? .attention : .ready)
                         if busy { ProgressView().controlSize(.mini) }
-                        if !paused { Button("Refresh") { Task { await refreshAccount() } }.controlSize(.small).disabled(busy) }
-                        Button("Disconnect") { confirmingDisconnect = true }.controlSize(.small).disabled(busy)
+                        if !paused {
+                            Button("Refresh") { Task { await refreshAccount() } }
+                                .controlSize(.small).disabled(busy)
+                                .arrivalPulse(.settingsRegentsAccount, cornerRadius: 6)
+                        }
+                        if paused {
+                            Button("Disconnect") { confirmingDisconnect = true }
+                                .controlSize(.small).disabled(busy)
+                                .arrivalPulse(.settingsRegentsAccount, cornerRadius: 6)
+                        } else {
+                            Button("Disconnect") { confirmingDisconnect = true }.controlSize(.small).disabled(busy)
+                        }
                     }
                 }
+                .arrivalRowGuide(.settingsRegentsAccount)
                 if !account.linkedDevices.isEmpty {
                     Row("Linked devices", note: account.linkedDevices.map { "\($0.label) (\($0.platform))" }.joined(separator: ", ")) {
                         Text("\(account.linkedDevices.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -46,11 +57,14 @@ struct RegentsAccountSection: View {
                 }
             } else {
                 Row("Connect Regents Account", note: isAllowed
-                    ? "Optional Privy link connecting Regents Web, iOS, and this Mac via QR code or browser. Cloak works completely without an account."
+                    ? "Link Regents Web, Mobile, and this Mac via QR code or browser. Cloak works completely without an account."
                     : (offline ? "Paused while Offline Session is on. Turn off Offline Session to link a Regents account."
                         : "Off under \(profile.title). Cloak needs no Regents account — switch Connections to All modes if you ever want to link one.")) {
-                    Button("Connect via QR Code…") { showingLinkSheet = true }.controlSize(.small).disabled(!isAllowed)
+                    Button("Connect via QR Code…") { showingLinkSheet = true }
+                        .controlSize(.small).disabled(!isAllowed)
+                        .arrivalPulse(.settingsRegentsAccount, cornerRadius: 6)
                 }
+                .arrivalRowGuide(.settingsRegentsAccount)
             }
             if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
         }
@@ -123,7 +137,7 @@ private struct RegentsAccountLinkSheet: View {
     var body: some View {
         ActionSheetChrome(
             title: "Connect Regents Account",
-            subtitle: "Scan with Regents iOS or approve in your browser using Privy.",
+            subtitle: "Scan with Regents Mobile or approve in your browser.",
             width: 480, minWidth: 320, minHeight: 340, maxHeight: 560,
             onDismissRequest: { pollTask?.cancel(); dismiss() }
         ) {
@@ -146,7 +160,7 @@ private struct RegentsAccountLinkSheet: View {
                             Text("Verification code").font(.caption).foregroundStyle(.secondary)
                             Text(pending.shortCode).font(.title2.monospaced().weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75).textSelection(.enabled)
                             Text(expiryText).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Button { if canConnectOnline { NSWorkspace.shared.open(pending.qrUrl) } } label: { Label("Open in Browser", systemImage: "arrow.up.right.square") }
+                            Button { if canConnectOnline { NSWorkspace.shared.open(pending.qrUrl) } } label: { ExternalLinkLabel("Open in Browser") }
                                 .fixedSize()
                                 .disabled(!canConnectOnline)
                             Text(statusText).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -171,7 +185,7 @@ private struct RegentsAccountLinkSheet: View {
                     }
                     Divider()
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("Scopes: identity, paired iOS/Web device discovery, and read-only linked Privy wallet display.", systemImage: "checkmark.shield").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Label("Scopes: identity, paired Mobile/Web device discovery, and read-only linked wallet display.", systemImage: "checkmark.shield").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Label("Never accesses Cloak Private Funds Wallet, zkAPI Sealed VM, or local Library keys. Pauses automatically outside All modes.", systemImage: "lock.shield").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
@@ -206,14 +220,14 @@ private struct RegentsAccountLinkSheet: View {
                 guard canConnectOnline else { return }
                 pending = started; qrCGImage = QRCode.image(for: started.qrUrl.absoluteString)
                 remainingSeconds = Int(max(0, started.expiresAtUnix - Int64(Date().timeIntervalSince1970)))
-                statusText = "Waiting for approval on Regents iOS or browser…"
+                statusText = "Waiting for approval on Regents Mobile or browser…"
                 while !Task.isCancelled {
                     try await Task.sleep(for: .seconds(started.pollIntervalSeconds))
                     guard canConnectOnline else { pending = nil; errorText = settings.offlineSessionEnforced ? "Paused while Offline Session is on." : "Paused under \(liveProfile.title)."; return }
                     remainingSeconds = Int(max(0, started.expiresAtUnix - Int64(Date().timeIntervalSince1970)))
                     do {
                         switch try await client.pollDeviceLink(profile: liveProfile, pending: started, currentProfile: { AppSettings.effectiveSecurityProfile(in: .standard) }) {
-                        case .pending: statusText = "Waiting for approval on Regents iOS or browser…"; continue
+                        case .pending: statusText = "Waiting for approval on Regents Mobile or browser…"; continue
                         case .approved:
                             guard canConnectOnline else { pending = nil; return }
                             onFinish(); return

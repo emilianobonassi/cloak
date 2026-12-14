@@ -22,9 +22,11 @@ struct RemoteHostsPane: View {
                         message: "Add a Cloak, Ollama, or OpenAI-compatible HTTP, HTTPS, or SSH-tunneled host to share models across machines.",
                         actionTitle: "Add Remote Host…"
                     ) { addingHost = true }
+                    .id(ArrivalTarget.settingsRemoteHosts).arrivalPulse(.settingsRemoteHosts, cornerRadius: 12)
                 } else {
                     ForEach(settings.remoteHosts) { RemoteHostRow(settings: settings, host: $0) }
-                    HStack { Spacer(); Button("Add Remote Host…") { addingHost = true }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()) }
+                    HStack { Spacer(); Button("Add Remote Host…") { addingHost = true }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()).arrivalPulse(.settingsRemoteHosts, cornerRadius: 12) }
+                        .arrivalRowGuide(.settingsRemoteHosts)
                 }
             }
             Section("Install Cloak on Other Devices") {
@@ -34,17 +36,19 @@ struct RemoteHostsPane: View {
                             .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         Text("Use on iOS & Android").font(.callout.weight(.semibold))
                         Button("Pair / Install…") { showingPhonePairing = true }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule())
+                            .arrivalPulse(.settingsOtherDevices, cornerRadius: 12)
                     }.frame(maxWidth: .infinity).padding(.vertical, 14)
                     Divider().frame(height: 86)
                     VStack(spacing: 10) {
                         HStack(spacing: 14) { Image(systemName: "apple.logo"); Image(systemName: "terminal"); Image(systemName: "square.grid.2x2") }
                             .font(.system(size: 20, weight: .medium)).foregroundStyle(.secondary).frame(height: 44)
                         Text("Set up another machine").font(.callout.weight(.semibold))
-                        Button("Installation Guide") { confirmExternalURL = Self.installGuideURL }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule())
+                        Button { confirmExternalURL = Self.installGuideURL } label: { ExternalLinkLabel("Install Guide") }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule())
                     }.frame(maxWidth: .infinity).padding(.vertical, 14)
-                }
+                }.id(ArrivalTarget.settingsOtherDevices)
             }
         }
+        .arrivalScrollContainer(targets: [.settingsRemoteHosts, .settingsOtherDevices])
         .sheet(isPresented: $addingHost) { AddRemoteHostSheet(existingHosts: settings.remoteHosts) { host in var list = settings.remoteHosts; list.append(host); settings.remoteHosts = list } }
         .sheet(isPresented: $showingPhonePairing) { if let chat = AppDelegate.current?.conversations { PhoneHandoffView(chat: chat).frame(minWidth: 480, minHeight: 440) } }
         .cloakExternalBrowserSheet($confirmExternalURL)
@@ -90,7 +94,15 @@ private struct RemoteHostRow: View {
                 }
                 Button(role: .destructive) { settings.remoteHosts = settings.remoteHosts.filter { $0.id != host.id } } label: { Image(systemName: "trash").font(.caption) }.buttonStyle(.borderless).help("Remove host")
             }
-            if let note { Text(note.text).font(.caption).foregroundStyle(note.color).textSelection(.enabled) }
+            if let note {
+                HStack(spacing: 8) {
+                    Text(note.text).font(.caption).foregroundStyle(note.color).textSelection(.enabled)
+                    if note.color == .orange, (settings.securityProfile != .privateCloud || settings.offlineSessionEnforced) {
+                        Spacer(minLength: 4)
+                        Button("Connections…") { AppDelegate.current?.showSettingsConnections() }.controlSize(.mini).fixedSize()
+                    }
+                }
+            }
             else if let count = host.lastModelCount { Text("\(count) \(count == 1 ? "model" : "models") detected\(host.lastModelID.map { " · \($0)" } ?? "")").font(.caption).foregroundStyle(.secondary) }
         }.padding(.vertical, 2)
         .task(id: probing) { if probing { await probe() } }
@@ -236,7 +248,7 @@ struct InterfacePane: View {
                                     Text(mode.title).font(.caption.weight(settings.colorSchemePreference == mode ? .semibold : .regular)).foregroundStyle(settings.colorSchemePreference == mode ? .primary : .secondary)
                                 }
                             }
-                        }
+                        }.id(ArrivalTarget.settingsAppearance).arrivalPulse(.settingsAppearance, cornerRadius: 11)
                     }
                     Divider().frame(height: 68).padding(.top, 18)
                     VStack(alignment: .leading, spacing: 8) {
@@ -248,7 +260,7 @@ struct InterfacePane: View {
                                     Text(style.title).font(.caption.weight(settings.interfaceStyle == style ? .semibold : .regular)).foregroundStyle(settings.interfaceStyle == style ? .primary : .secondary)
                                 }
                             }
-                        }
+                        }.id(ArrivalTarget.settingsInterfaceStyle).arrivalPulse(.settingsInterfaceStyle, cornerRadius: 11)
                     }
                 }.padding(.vertical, 4)
                 Row("Tint with theme", note: "Applies your active Light or Dark theme accent to controls and subtle surfaces.") { Switch("Tint with theme", isOn: $settings.tintWithTheme) }
@@ -263,7 +275,7 @@ struct InterfacePane: View {
                         Text("\(CloakSphere.allCases.filter { settings.isSphereVisible($0) }.count) of \(CloakSphere.allCases.count) visible").font(.caption).foregroundStyle(.secondary)
                         Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).id(ArrivalTarget.settingsSidebar).arrivalPulse(.settingsSidebar, cornerRadius: 7)
             }
             Section("Panes") {
                 LabeledContent("Pane style") {
@@ -275,10 +287,12 @@ struct InterfacePane: View {
                                     .padding(.horizontal, 10).padding(.vertical, 5).background(on ? Color.primary.opacity(0.14) : Color.clear, in: Capsule())
                             }.buttonStyle(.plain)
                         }
-                    }.padding(3).background(Color.primary.opacity(0.06), in: Capsule())
-                }
+                    }.padding(3).background(Color.primary.opacity(0.06), in: Capsule()).arrivalPulse(.settingsPaneDensity, cornerRadius: 16)
+                }.arrivalRowGuide(.settingsPaneDensity)
             }
-        }.sheet(isPresented: $customizingSidebar) { CustomizeSidebarSheet(settings: settings) }
+        }
+        .arrivalScrollContainer(targets: [.settingsAppearance, .settingsInterfaceStyle, .settingsSidebar, .settingsPaneDensity])
+        .sheet(isPresented: $customizingSidebar) { CustomizeSidebarSheet(settings: settings) }
     }
 
     private func colorSchemeThumb(_ mode: ColorSchemePreference, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -346,32 +360,34 @@ struct ThemesPane: View {
             themeSection(title: "Light Mode", active: colorScheme == .light, options: CloakSurfaceTheme.lightOptions, isDark: false, selection: $settings.lightTheme)
             themeSection(title: "Dark Mode", active: colorScheme == .dark, options: CloakSurfaceTheme.darkOptions, isDark: true, selection: $settings.darkTheme)
         }
+        .arrivalScrollContainer(targets: [.settingsThemes])
     }
 
     @ViewBuilder private func themeSection(title: String, active: Bool, options: [CloakSurfaceTheme], isDark: Bool, selection: Binding<CloakSurfaceTheme>) -> some View {
+        let strip = ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                ForEach(options) { theme in
+                    let selected = selection.wrappedValue == theme, bg = theme.canvasColor(for: isDark ? .dark : .light)
+                    Button { selection.wrappedValue = theme } label: {
+                        VStack(spacing: 6) {
+                            VStack(spacing: 7) {
+                                HStack(spacing: 6) {
+                                    Text("Aa").font(.system(size: 16, weight: .semibold)).foregroundStyle(isDark ? .white : .black)
+                                    Text("~/").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(isDark ? .black : .white)
+                                        .padding(.horizontal, 5).padding(.vertical, 2).background((isDark ? Color.white : Color.black).opacity(0.85), in: RoundedRectangle(cornerRadius: 4))
+                                    RoundedRectangle(cornerRadius: 3).fill(theme.accentColor).frame(width: 10, height: 18)
+                                }
+                                HStack(spacing: -2) { ForEach(Array(theme.dotPalette.enumerated()), id: \.offset) { _, dot in Circle().fill(dot).frame(width: 11, height: 11) } }
+                            }.frame(width: 108, height: 64).background(bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: selected ? 2.5 : 0.75))
+                            Text(theme.title).font(.caption.weight(selected ? .semibold : .regular)).foregroundStyle(selected ? .primary : .secondary)
+                        }
+                    }.buttonStyle(.plain)
+                }
+            }.padding(.vertical, 4)
+        }
         Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(options) { theme in
-                        let selected = selection.wrappedValue == theme, bg = theme.canvasColor(for: isDark ? .dark : .light)
-                        Button { selection.wrappedValue = theme } label: {
-                            VStack(spacing: 6) {
-                                VStack(spacing: 7) {
-                                    HStack(spacing: 6) {
-                                        Text("Aa").font(.system(size: 16, weight: .semibold)).foregroundStyle(isDark ? .white : .black)
-                                        Text("~/").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(isDark ? .black : .white)
-                                            .padding(.horizontal, 5).padding(.vertical, 2).background((isDark ? Color.white : Color.black).opacity(0.85), in: RoundedRectangle(cornerRadius: 4))
-                                        RoundedRectangle(cornerRadius: 3).fill(theme.accentColor).frame(width: 10, height: 18)
-                                    }
-                                    HStack(spacing: -2) { ForEach(Array(theme.dotPalette.enumerated()), id: \.offset) { _, dot in Circle().fill(dot).frame(width: 11, height: 11) } }
-                                }.frame(width: 108, height: 64).background(bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: selected ? 2.5 : 0.75))
-                                Text(theme.title).font(.caption.weight(selected ? .semibold : .regular)).foregroundStyle(selected ? .primary : .secondary)
-                            }
-                        }.buttonStyle(.plain)
-                    }
-                }.padding(.vertical, 4)
-            }
+            if active { strip.id(ArrivalTarget.settingsThemes).arrivalPulse(.settingsThemes, cornerRadius: 12) } else { strip }
             Row("Tint controls with active theme", note: "Matches buttons and highlights to your selected \(title.lowercased()) palette.") { Switch("Tint controls", isOn: $settings.tintWithTheme) }
         } header: { HStack(spacing: 6) { Text(title); if active { Text("— Active").foregroundStyle(.secondary) } } }
     }
@@ -389,10 +405,10 @@ struct ShortcutsPane: View {
                         HStack(spacing: 6) {
                             ShortcutRecorder(shortcut: settings.shortcut, refusal: prompt.refusal, choose: prompt.choose)
                             Button("Open") { prompt.toggle() }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule())
-                        }
+                        }.arrivalPulse(.settingsQuickBar, cornerRadius: 10)
                         if settings.shortcut == nil { HStack(spacing: 6) { Button("Use ⌥Space") { prompt.choose(.optionSpace) }.controlSize(.mini); Button("Use ⌘⇧K") { prompt.choose(.commandShiftK) }.controlSize(.mini) } }
                     }
-                }
+                }.arrivalRowGuide(.settingsQuickBar)
                 Row("Radial Command Wheel", note: "Hold or tap anywhere on macOS to flick between privacy postures, clipboard scrub, and quick actions.") {
                     HStack(spacing: 8) { keycap("⌥⇧Space"); Button("Open") { AppDelegate.current?.presentCommandWheel() }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()) }
                 }
@@ -409,6 +425,7 @@ struct ShortcutsPane: View {
                 }
             }
         }
+        .arrivalScrollContainer(targets: [.settingsQuickBar])
     }
     private func shortcutRow(_ title: String, keys: String) -> some View { LabeledContent(title) { keycap(keys) } }
     private func keycap(_ text: String) -> some View {
@@ -434,8 +451,8 @@ struct NotificationsPane: View {
                 Row("Allow Notifications", note: "Master switch for all Cloak macOS banners.") {
                     Switch("Allow Notifications", isOn: Binding(get: { settings.notifyWhenReady }, set: { on in
                         settings.notifyWhenReady = on; if on, Notifier.shared.permission == .undecided { Task { await Notifier.shared.ask() } }
-                    }))
-                }
+                    })).arrivalPulse(.settingsNotifications, cornerRadius: 12)
+                }.arrivalRowGuide(.settingsNotifications)
                 Row("Play notification sound", note: "Use the system alert chime when Cloak delivers a banner.") { Switch("Play notification sound", isOn: $settings.notifySound).disabled(!settings.notifyWhenReady) }
             }
             Section("Categories") {
@@ -457,6 +474,7 @@ struct NotificationsPane: View {
                 }
             }
         }
+        .arrivalScrollContainer(targets: [.settingsNotifications])
         .task { await Notifier.shared.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await Notifier.shared.refresh() } }
     }
@@ -470,38 +488,33 @@ struct DeveloperPane: View {
 
     var body: some View {
         let commands = supervisor.commands.map(AdvancedPane.line).joined(separator: "\n")
-        ScrollViewReader { proxy in
-            Form {
-                Section("Connected Apps Server") { PortRow(settings: settings, door: door).id("door-port").arrivalPulse(.advancedPort, cornerRadius: 8) }
-                Section("Spawned Commands") {
-                    if commands.isEmpty { RexEmptyStateCard(symbol: "terminal", title: "No Active Subprocesses", message: "When Tor or a local inference worker starts, its exact launch command appears here.") }
-                    else {
-                        ScrollView(.horizontal) { Text(commands).font(.system(.caption, design: .monospaced)).textSelection(.enabled).fixedSize().padding(.vertical, 2) }
-                        HStack { Spacer(); CopyButton("Copy Commands", side: 28, text: commands) }
-                    }
-                }
-                Section("Session Log") {
-                    let lines = switch log { case .success(let l)?: l.isEmpty ? "Nothing logged yet." : l.joined(separator: "\n"); case .failure?: "Cloak couldn't read its log."; case nil: "" }
-                    ScrollView { Text(lines).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.defaultScrollAnchor(.bottom).frame(height: 180)
-                    HStack(spacing: 6) {
-                        if let logUpdatedAt, !readingLog { Text("Updated \(logUpdatedAt.formatted(date: .omitted, time: .standard))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
-                        Spacer(); if readingLog { ProgressView().controlSize(.mini) }
-                        SymbolButton("Refresh Log", symbol: "arrow.clockwise") { Task { await readLog() } }.disabled(readingLog)
-                        if case .success(let logged)? = log, !logged.isEmpty { CopyButton("Copy Log", side: 28, text: logged.joined(separator: "\n")) }
-                    }
-                }
-                Section("Diagnostics") {
-                    Row("Feedback & Diagnostic Report", note: "Export redacted runtime diagnostics or file an issue.") { Button("Open Feedback…", action: openFeedback).controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()) }
+        Form {
+            Section("Connected Apps Server") { PortRow(settings: settings, door: door).id(ArrivalTarget.advancedPort).arrivalPulse(.advancedPort, cornerRadius: 8) }
+            Section("Spawned Commands") {
+                if commands.isEmpty { RexEmptyStateCard(symbol: "terminal", title: "No Active Subprocesses", message: "When Tor or a local inference worker starts, its exact launch command appears here.") }
+                else {
+                    ScrollView(.horizontal) { Text(commands).font(.system(.caption, design: .monospaced)).textSelection(.enabled).fixedSize().padding(.vertical, 2) }
+                    HStack { Spacer(); CopyButton("Copy Commands", side: 28, text: commands) }
                 }
             }
-            .onAppear { scrollToPortIfNeeded(proxy: proxy) }
-            .onChange(of: ArrivalCueStore.shared.activeToken) { _, _ in scrollToPortIfNeeded(proxy: proxy) }
-        }.task { await readLog() }
+            Section("Session Log") {
+                let lines = switch log { case .success(let l)?: l.isEmpty ? "Nothing logged yet." : l.joined(separator: "\n"); case .failure?: "Cloak couldn't read its log."; case nil: "" }
+                ScrollView { Text(lines).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.defaultScrollAnchor(.bottom).frame(height: 180)
+                    .id(ArrivalTarget.settingsSessionLog).arrivalPulse(.settingsSessionLog, cornerRadius: 8)
+                HStack(spacing: 6) {
+                    if let logUpdatedAt, !readingLog { Text("Updated \(logUpdatedAt.formatted(date: .omitted, time: .standard))").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                    Spacer(); if readingLog { ProgressView().controlSize(.mini) }
+                    SymbolButton("Refresh Log", symbol: "arrow.clockwise") { Task { await readLog() } }.disabled(readingLog)
+                    if case .success(let logged)? = log, !logged.isEmpty { CopyButton("Copy Log", side: 28, text: logged.joined(separator: "\n")) }
+                }
+            }
+            Section("Diagnostics") {
+                Row("Feedback & Diagnostic Report", note: "Export redacted runtime diagnostics or file an issue.") { Button("Open Feedback…", action: openFeedback).controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()) }
+            }
+        }
+        .arrivalScrollContainer(targets: [.advancedPort, .settingsSessionLog])
+        .task { await readLog() }
     }
 
-    private func scrollToPortIfNeeded(proxy: ScrollViewProxy) {
-        guard ArrivalCueStore.shared.isFresh(.advancedPort) else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { withAnimation(Motion.settle) { proxy.scrollTo("door-port", anchor: .center) } }
-    }
     private func readLog() async { readingLog = true; defer { readingLog = false }; do { log = .success(try await SessionLog.read()); logUpdatedAt = .now } catch { log = .failure(error) } }
 }

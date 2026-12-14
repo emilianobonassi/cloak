@@ -46,7 +46,8 @@ struct AdvancedPane: View {
                 Row("Cover traffic", note: "Periodically fetches random public web pages over isolated Tor circuits (~3 requests/min) to blur when your real prompts leave this Mac. Toggles live with no restart.") {
                     Switch("Cover traffic", isOn: $settings.cover)
                         .disabled(!settings.securityProfile.allowsAnyCloud || settings.securityProfile.enforcesTorAndCover)
-                }
+                        .arrivalPulse(.settingsCoverTraffic, cornerRadius: 12)
+                }.arrivalRowGuide(.settingsCoverTraffic)
                 if settings.securityProfile.enforcesTorAndCover {
                     Label("Always on under \(settings.securityProfile.title).", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 } else if !settings.securityProfile.allowsAnyCloud {
@@ -72,7 +73,7 @@ struct AdvancedPane: View {
             Section("Models") {
                 SettingsMenuRow("Free memory", value: settings.freeMemory.title, selection: $settings.freeMemory, note: "Unloads the local model after idle time to free RAM.") {
                     ForEach(FreeMemory.allCases) { Text($0.title).tag($0) }
-                }
+                }.arrivalRowGuide(.settingsMemoryCache).arrivalPulse(.settingsMemoryCache, cornerRadius: 8)
                 SettingsMenuRow("NEAR hardware check", value: settings.proofFreshness.title, selection: $settings.proofFreshness, note: "How long NEAR's hardware check stays valid before Cloak checks again.", enabled: settings.securityProfile.allowsNear) {
                     ForEach(ProofFreshness.allCases) { Text($0.title).tag($0) }
                 }
@@ -88,9 +89,11 @@ struct AdvancedPane: View {
             }
             Section {
                 let note = "Puts every setting in this window back. Your wallet, NEAR key, chats and downloaded models stay as they are."
-                HStack(spacing: 2) { Spacer(); Button("Restore Defaults…") { restoring = true }.accessibilityHint(note); InfoButton("About Restore Defaults", note: note) }
+                HStack(spacing: 2) { Spacer(); Button("Restore Defaults…") { restoring = true }.accessibilityHint(note).arrivalPulse(.settingsRestoreDefaults, cornerRadius: 6); InfoButton("About Restore Defaults", note: note) }
+                    .arrivalRowGuide(.settingsRestoreDefaults)
             }
         }
+        .arrivalScrollContainer(targets: [.settingsCoverTraffic, .settingsMemoryCache, .settingsRestoreDefaults])
         .alert("Restore Defaults", isPresented: $restoring) {
             Button("Restore Defaults", role: .destructive, action: restore); Button("Cancel", role: .cancel) {}
         } message: { Text("Resets all preferences, shortcuts, and port back to defaults. Your wallets, keys, chats, and downloaded models stay intact.") }

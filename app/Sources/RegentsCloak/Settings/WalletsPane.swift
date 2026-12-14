@@ -270,7 +270,7 @@ struct WalletsPane: View {
                     Button {
                         let isAnon = settings.effectiveSecurityProfile == .anonCloud
                         ShieldedWallet.shared.pendingPrivateFund = .init(network: isAnon ? .ethereum : .base, target: isAnon ? "zkapi" : "venice")
-                        AppDelegate.current?.showShieldedWallet()
+                        AppDelegate.current?.showShieldedWallet(rail: .evm)
                     } label: { Label("Fund Privately…", systemImage: "lock.shield") }
                         .controlSize(.small).tip("Top up Venice, Surplus, OpenGradient, or zkAPI from Privacy Pools Wallet via a fresh zero-ETH ephemeral address over Tor.")
                     Button { activeSheet = .recovery } label: { Label("Encrypted Backup…", systemImage: "lock.shield") }
