@@ -8,11 +8,17 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case overview = "Overview"
     case evm = "EVM Shielded"
     case zcash = "Zcash (ZEC)"
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    case aztec = "Aztec (Dev)"
+    #endif
     case tacit = "Tacit & STARFISH"
     static let defaultRail: Self = .overview
     #else
     case evm = "EVM Shielded"
     case zcash = "Zcash (ZEC)"
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    case aztec = "Aztec (Dev)"
+    #endif
     static let defaultRail: Self = .evm
     #endif
 
@@ -22,6 +28,9 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .evm: "evm"
         case .zcash: "zcash"
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .aztec: "aztec"
+        #endif
         #if CLOAK_DEV_PRIVATE_FUNDS
         case .overview: nil
         case .tacit: "tacit"
@@ -69,6 +78,20 @@ enum PrivateFundsLifecycle {
                 ZcashWallet.ifInitialized?.stopForQuit()
             }
         ))
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        coordinator.registerAdapter(.init(
+            id: "aztec",
+            deactivate: { _ in
+                AztecWallet.ifInitialized?.lock()
+            },
+            profileChanged: { _ in
+                AztecWallet.ifInitialized?.securityProfileChanged()
+            },
+            stopForQuit: {
+                AztecWallet.ifInitialized?.stopForQuit()
+            }
+        ))
+        #endif
         return coordinator
     }()
 }

@@ -112,6 +112,10 @@ struct ShieldedWalletView: View {
         case .evm:
             WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt)
                 .id(ShieldedWallet.shared.visit)
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .aztec:
+            AztecWalletView()
+        #endif
         #if CLOAK_DEV_PRIVATE_FUNDS
         case .overview:
             PrivateFundsOverviewView(
@@ -207,6 +211,9 @@ private struct PrivateFundsSidebar: View {
                     .padding(.top, 12)
                 sidebarButton(.evm, symbol: "lock.shield.fill")
                 sidebarButton(.zcash, symbol: "shield.lefthalf.filled")
+                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                sidebarButton(.aztec, symbol: "eye.slash.circle")
+                #endif
                 sidebarButton(.tacit, symbol: "sparkles.rectangle.stack")
             }
             .padding(10)
@@ -257,32 +264,47 @@ private struct PrivateFundsOverviewView: View {
     let onExternalURL: (URL) -> Void
     @State private var searchQuery = ""
 
-    private static let cards: [PrivateRailCatalogItem] = [
-        PrivateRailCatalogItem(
-            rail: .evm,
-            symbol: "lock.shield.fill",
-            badge: "Over Tor",
-            badgeColor: .green,
-            subtitle: "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon).",
-            websiteURL: URL(string: "https://privacypools.com")
-        ),
-        PrivateRailCatalogItem(
-            rail: .zcash,
-            symbol: "shield.lefthalf.filled",
-            badge: "Isolated Vault",
-            badgeColor: .blue,
-            subtitle: "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault over Tor.",
-            websiteURL: URL(string: "https://z.cash")
-        ),
-        PrivateRailCatalogItem(
-            rail: .tacit,
-            symbol: "sparkles.rectangle.stack",
-            badge: "Dev Preview · Offline",
-            badgeColor: .orange,
-            subtitle: "Tacit V2 STARFISH dual-leg archive verifier, Swarm prover, and ERC-8810 PQ.",
-            websiteURL: URL(string: "https://tacit.finance/starfish/")
-        ),
-    ]
+    private static let cards: [PrivateRailCatalogItem] = {
+        var items: [PrivateRailCatalogItem] = [
+            PrivateRailCatalogItem(
+                rail: .evm,
+                symbol: "lock.shield.fill",
+                badge: "Over Tor",
+                badgeColor: .green,
+                subtitle: "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon).",
+                websiteURL: URL(string: "https://privacypools.com")
+            ),
+            PrivateRailCatalogItem(
+                rail: .zcash,
+                symbol: "shield.lefthalf.filled",
+                badge: "Isolated Vault",
+                badgeColor: .blue,
+                subtitle: "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault over Tor.",
+                websiteURL: URL(string: "https://z.cash")
+            ),
+            PrivateRailCatalogItem(
+                rail: .tacit,
+                symbol: "sparkles.rectangle.stack",
+                badge: "Dev Preview · Offline",
+                badgeColor: .orange,
+                subtitle: "Tacit V2 STARFISH dual-leg archive verifier, Swarm prover, and ERC-8810 PQ.",
+                websiteURL: URL(string: "https://tacit.finance/starfish/")
+            ),
+        ]
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        items.append(
+            PrivateRailCatalogItem(
+                rail: .aztec,
+                symbol: "eye.slash.circle",
+                badge: "Dev Alpha · Tor",
+                badgeColor: .purple,
+                subtitle: "Sandboxed Aztec v6 private notes, BN254 UltraHonk, and single-use receive requests over Tor.",
+                websiteURL: URL(string: "https://docs.aztec.network")
+            )
+        )
+        #endif
+        return items
+    }()
 
     private static let grid = [
         GridItem(.adaptive(minimum: 250), spacing: 12, alignment: .top)

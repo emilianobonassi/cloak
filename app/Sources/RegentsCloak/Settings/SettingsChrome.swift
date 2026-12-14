@@ -263,18 +263,28 @@ enum SettingsSearchIndex {
             .init(id: "priv.stealth", title: "ERC-5564 Stealth Addresses", subtitle: "Generate one-time stealth addresses for unlinkable EVM transfers", destination: .privateFunds, keywords: ["stealth", "erc5564", "fluidkey", "address"]),
             .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),
         ]
+        var privateFunds = privateFundsBase
         #if CLOAK_DEV_PRIVATE_FUNDS
-        let privateFunds = privateFundsBase + [
+        privateFunds.append(
             .init(
                 id: "priv.tacit",
                 title: "Tacit & STARFISH V2",
                 subtitle: "Dev Preview: Dual-leg Ziren + SP1 archive verifier, Swarm prover, and ERC-8810 PQ in Private Funds",
                 destination: .privateFunds,
                 keywords: ["tacit", "starfish", "ziren", "sp1", "pq", "erc8810", "swarm", "prove"]
-            ),
-        ]
-        #else
-        let privateFunds = privateFundsBase
+            )
+        )
+        #endif
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        privateFunds.append(
+            .init(
+                id: "priv.aztec",
+                title: "Aztec Private (Dev Alpha)",
+                subtitle: "Sandboxed Aztec v6 private notes and single-use receive requests over Tor in Private Funds",
+                destination: .privateFunds,
+                keywords: ["aztec", "private", "bn254", "ultrahonk", "shielded"]
+            )
+        )
         #endif
         let local: [SettingsSearchEntry] = [
             .init(
