@@ -6,7 +6,7 @@ use std::{
 };
 
 use cloak_core::{
-    PaymentNetworkId, SecurityProfile, WalletKind, WalletSigningKey,
+    PaymentNetworkId, WalletKind, WalletSigningKey,
     opengradient::{
         OpenGradientError,
         service::{OpenGradientDispatchCtx, OpenGradientService},
@@ -47,14 +47,6 @@ pub(crate) fn opengradient_wallet(
         .map(|(a, k)| (a.to_string(), WalletSigningKey::new(k.to_string()))))
 }
 
-fn resolve_via_tor(cfg_tor: bool, p: &Value) -> Result<bool, AppError> {
-    let req = p.get("viaTor").and_then(Value::as_bool);
-    if cfg_tor && req == Some(false) {
-        return Err(AppError::SecurityProfileBlocked("Tor routing is enabled for cloud requests; refusing to downgrade to Direct HTTPS.".into()));
-    }
-    Ok(req.unwrap_or(cfg_tor))
-}
-
 fn parse_callback_port(p: &Value) -> Result<u16, AppError> {
     match p.get("callbackPort") {
         None | Some(Value::Null) => Ok(17661),
@@ -82,7 +74,11 @@ pub async fn opengradient_action(
     let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
     let cfg = rt.door_state.config();
     let profile = cfg.security_profile();
-    let via_tor = resolve_via_tor(cfg.firewall_snapshot.token_tor, &params)?;
+    let via_tor = platform_io::resolve_via_tor(
+        cfg.firewall_snapshot.token_tor,
+        &params,
+        "Tor routing is enabled for cloud requests; refusing to downgrade to Direct HTTPS.",
+    )?;
     let svc = opengradient_service(&rt);
     let wallet_addr = lock_state(&rt.credentials)?
         .wallet_address_for_kind(WalletKind::OpenGradient)
@@ -108,9 +104,6 @@ pub async fn opengradient_action(
             Ok(json!({ "disconnected": true }))
         }
         "start_cli_auth" => {
-            if profile != SecurityProfile::PrivateCloud {
-                return Err(AppError::SecurityProfileBlocked(profile.refusal_message("OpenGradient")));
-            }
             let port = parse_callback_port(&params)?;
             let prev = CLI_AUTH_LISTENER_TASK.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(prev) = prev {
@@ -188,8 +181,10 @@ mod tests {
     use super::*;
     #[test]
     fn opengradient_ipc_guards_reject_tor_downgrade_bad_port_and_bad_cap() {
-        assert!(matches!(resolve_via_tor(true, &json!({ "viaTor": false })), Err(AppError::SecurityProfileBlocked(_))));
-        assert!(resolve_via_tor(true, &json!({})).unwrap());
+        let check = |cfg_tor, p| platform_io::resolve_via_tor(cfg_tor, &p, "Tor routing is enabled for cloud requests; refusing to downgrade to Direct HTTPS.");
+        assert!(matches!(check(true, json!({ "viaTor": false })), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(matches!(check(true, json!({ "via_tor": false })), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(check(true, json!({})).unwrap());
         assert_eq!(parse_callback_port(&json!({})).unwrap(), 17661);
         assert!(parse_callback_port(&json!({ "callbackPort": 0 })).is_err() && parse_callback_port(&json!({ "callbackPort": 70000 })).is_err());
         assert!(validate_opg_cap("0").is_err() && validate_opg_cap("-1").is_err() && validate_opg_cap("1000001").is_err() && validate_opg_cap("5.0").is_ok());

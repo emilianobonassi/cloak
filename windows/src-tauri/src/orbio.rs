@@ -34,13 +34,6 @@ fn oauth_listener_task() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> 
     &TASK
 }
 
-fn resolve_via_tor(cfg_tor: bool, p: &Value) -> Result<bool, AppError> {
-    let req = p.get("viaTor").or_else(|| p.get("via_tor")).and_then(Value::as_bool);
-    if cfg_tor && req == Some(false) {
-        return Err(AppError::SecurityProfileBlocked("Orbio Tor routing is enabled; refusing to downgrade to Direct HTTPS.".into()));
-    }
-    Ok(req.unwrap_or(cfg_tor))
-}
 fn map_err(e: OrbioError) -> AppError {
     match e {
         OrbioError::ProfileBlocked(msg) => AppError::SecurityProfileBlocked(msg),
@@ -60,10 +53,14 @@ pub async fn orbio_action(
     let cfg = rt.door_state.config();
     let profile = cfg.security_profile();
     let tor_proxy = platform_io::tor_socks5h_proxy(&rt);
-    let via_tor = resolve_via_tor(cfg.orbio_tor, &p)?;
+    let via_tor = platform_io::resolve_via_tor(
+        cfg.orbio_tor,
+        &p,
+        "Orbio Tor routing is enabled; refusing to downgrade to Direct HTTPS.",
+    )?;
     let svc = shared_orbio(rt.data_dir.clone(), tor_proxy);
 
-    if matches!(action.as_str(), "start_oauth" | "complete_oauth" | "refresh_key_info" | "revoke_upstream" | "list_private_models" | "list_gateway_models" | "doctor" | "run_private_text" | "list_tools" | "call_tool" | "list_infra_tools" | "call_infra") {
+    if !matches!(action.as_str(), "status" | "disconnect_local" | "cancel") {
         crate::require_clearnet_session(&cfg, "Orbio")?;
     }
     match action.as_str() {
@@ -77,9 +74,6 @@ pub async fn orbio_action(
             Ok(val)
         }
         "start_oauth" => {
-            if profile != cloak_core::SecurityProfile::PrivateCloud {
-                return Err(AppError::SecurityProfileBlocked(profile.refusal_message("Orbio")));
-            }
             set_last_oauth_error(None);
             let redirect_uri = p
                 .get("redirectUri")
@@ -165,10 +159,11 @@ mod tests {
     use super::*;
     #[test]
     fn orbio_tor_setting_cannot_be_downgraded_by_ipc_param() {
-        assert!(matches!(resolve_via_tor(true, &json!({ "viaTor": false })), Err(AppError::SecurityProfileBlocked(_))));
-        assert!(matches!(resolve_via_tor(true, &json!({ "via_tor": false })), Err(AppError::SecurityProfileBlocked(_))));
-        assert!(resolve_via_tor(true, &json!({})).unwrap());
-        assert!(resolve_via_tor(false, &json!({ "viaTor": true })).unwrap());
-        assert!(!resolve_via_tor(false, &json!({})).unwrap());
+        let check = |cfg_tor, p| platform_io::resolve_via_tor(cfg_tor, &p, "Orbio Tor routing is enabled; refusing to downgrade to Direct HTTPS.");
+        assert!(matches!(check(true, json!({ "viaTor": false })), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(matches!(check(true, json!({ "via_tor": false })), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(check(true, json!({})).unwrap());
+        assert!(check(false, json!({ "viaTor": true })).unwrap());
+        assert!(!check(false, json!({})).unwrap());
     }
 }

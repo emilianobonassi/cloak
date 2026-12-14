@@ -276,12 +276,13 @@ pub fn global_share_runtime() -> Arc<ShareRuntimeManager> {
     GLOBAL_SHARE_RUNTIME.get_or_init(|| Arc::new(ShareRuntimeManager::default())).clone()
 }
 
-fn available_volume_bytes(path: &Path) -> Option<u64> {
+pub fn available_volume_bytes(path: &Path) -> Option<u64> {
+    let target = path.ancestors().find(|p| p.exists()).unwrap_or(path);
     #[cfg(unix)]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let c = CString::new(target.as_os_str().as_bytes()).ok()?;
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
             #[allow(clippy::unnecessary_cast)]
@@ -289,9 +290,18 @@ fn available_volume_bytes(path: &Path) -> Option<u64> {
         }
         None
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_avail: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(free_avail)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
         None
     }
 }

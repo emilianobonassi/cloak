@@ -295,10 +295,9 @@ impl PhoneCompanionRuntime {
         self.run_cmd(payload).await?; Ok(self.status(runtime, start_if_unpaired, sync_wallets).await)
     }
     pub async fn status(self: &Arc<Self>, runtime: &Arc<CloakRuntime>, start_if_unpaired: bool, sync_wallets: bool) -> PhoneCompanionStatusDto {
-        self.ensure_drain_loop(Arc::clone(runtime));
-        let (avail, dev, lan, ts, fp) = (locate_handoff_sidecar().is_some(), device_display_name(), detect_primary_lan_origin(HANDOFF_DEFAULT_PORT), self.saved_tailscale_origin(), self.public_fingerprint());
-        let build = |p: GoStatus, available, problem| PhoneCompanionStatusDto {
-            available, device_name: dev.clone(), detected_lan_origin: lan.clone(), saved_tailscale_origin: p.tailscale_origin.or_else(|| ts.clone()),
+        let (dev, ts, fp) = (device_display_name(), self.saved_tailscale_origin(), self.public_fingerprint());
+        let build = |p: GoStatus, available, lan, problem| PhoneCompanionStatusDto {
+            available, device_name: dev.clone(), detected_lan_origin: lan, saved_tailscale_origin: p.tailscale_origin.or_else(|| ts.clone()),
             fingerprint: fp.clone(), paired_device_name: p.name, pending_device_name: p.pending, request_id: p.request_id, inviting: p.inviting,
             has_guardian_bundle: p.has_guardian_bundle, outbox_count: p.outbox, approvals: p.approvals, devices: p.devices, problem,
             inbox: p.inbox.into_iter().map(|t| PhoneTransferDto {
@@ -306,9 +305,15 @@ impl PhoneCompanionRuntime {
                 preview: t.messages.last().map(|m| m.text.chars().take(160).collect()).unwrap_or_default(),
             }).collect(),
         };
+        if let Err(blocked) = check_companion_allowed(&runtime.door_state.config()) {
+            self.shutdown();
+            return build(GoStatus::default(), false, None, Some(blocked.to_string()));
+        }
+        self.ensure_drain_loop(Arc::clone(runtime));
+        let (avail, lan) = (locate_handoff_sidecar().is_some(), detect_primary_lan_origin(HANDOFF_DEFAULT_PORT));
         let running = self.is_helper_running();
         if !avail || (!start_if_unpaired && !running && !self.has_persisted_pairing()) {
-            return build(GoStatus::default(), avail, (!avail).then(|| "iPhone companion helper (`cloak-handoff`) is not bundled in this build.".into()));
+            return build(GoStatus::default(), avail, lan, (!avail).then(|| "iPhone companion helper (`cloak-handoff`) is not bundled in this build.".into()));
         }
         let this = Arc::clone(self);
         match tokio::task::spawn_blocking(move || this.helper_command(json!({ "command": "status" }))).await.unwrap_or_else(|e| Err(e.to_string())) {
@@ -317,9 +322,9 @@ impl PhoneCompanionRuntime {
                 if sync_wallets && parsed.name.is_some() && let Ok(summary) = build_redacted_wallet_summary(runtime).await {
                     let _ = self.run_cmd(json!({ "command": "wallets-summary-set", "walletSummary": summary })).await;
                 }
-                build(parsed, true, None)
+                build(parsed, true, lan, None)
             }
-            Err(err) => build(GoStatus::default(), avail, Some(err)),
+            Err(err) => build(GoStatus::default(), avail, lan, Some(err)),
         }
     }
 }
@@ -661,14 +666,22 @@ fn build_guardian_bundle_value(entries: &[VaultEntry], passphrase: &str, device_
     Ok(bundle)
 }
 
+pub(crate) fn check_companion_allowed(cfg: &cloak_core::CloakConfig) -> Result<(), AppError> {
+    crate::require_clearnet_session(cfg, "iPhone companion")
+}
+
 // Tauri v2 IPC Commands (Shared Windows + Linux)
 macro_rules! companion_status_cmd {
     ($name:ident ($($arg:ident : $ty:ty),*) => ($start:expr, $sync:expr) $payload:expr) => {
-        tauri_rt_cmd!(pub $name($($arg: $ty),*) -> PhoneCompanionStatusDto, |rt| rt.phone_companion.run_cmd_and_status(rt, $payload, $start, $sync).await);
+        tauri_rt_cmd!(pub $name($($arg: $ty),*) -> PhoneCompanionStatusDto, |rt| {
+            check_companion_allowed(&rt.door_state.config())?;
+            rt.phone_companion.run_cmd_and_status(rt, $payload, $start, $sync).await
+        });
     };
 }
 tauri_rt_cmd!(pub get_phone_companion_status(sync_wallets: Option<bool>) -> PhoneCompanionStatusDto, |rt| Ok(rt.phone_companion.status(rt, false, sync_wallets.unwrap_or(false)).await));
 tauri_rt_cmd!(pub create_phone_pairing_invite(tailscale_origin: Option<String>) -> PhonePairingInviteDto, |rt| {
+    check_companion_allowed(&rt.door_state.config())?;
     rt.phone_companion.ensure_drain_loop(Arc::clone(rt));
     let clean_ts = match tailscale_origin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) if is_valid_tailscale_origin(raw) => Some(raw.trim_end_matches('/').to_string()),
@@ -692,11 +705,19 @@ tauri_rt_cmd!(pub create_phone_pairing_invite(tailscale_origin: Option<String>) 
     })
 });
 companion_status_cmd!(approve_phone_pairing(request_id: String) => (true, true) json!({ "command": "approve", "id": request_id }));
-companion_status_cmd!(revoke_phone_pairing() => (false, false) json!({ "command": "revoke" }));
+tauri_rt_cmd!(pub revoke_phone_pairing() -> PhoneCompanionStatusDto, |rt| {
+    let restricted = check_companion_allowed(&rt.door_state.config()).is_err();
+    if !restricted || rt.phone_companion.is_helper_running() || rt.phone_companion.has_persisted_pairing() {
+        let _ = rt.phone_companion.run_cmd(json!({ "command": "revoke" })).await;
+    }
+    if restricted { rt.phone_companion.shutdown(); }
+    Ok(rt.phone_companion.status(rt, false, false).await)
+});
 companion_status_cmd!(clear_phone_guardian_vault() => (true, false) json!({ "command": "vault-guardian-clear" }));
 companion_status_cmd!(cancel_phone_approval(approval_id: String) => (true, false) json!({ "command": "approval-cancel", "id": approval_id }));
 companion_status_cmd!(ack_phone_transfer(transfer_id: String) => (true, false) json!({ "command": "ack", "id": transfer_id }));
 tauri_rt_cmd!(pub stage_phone_guardian_vault(passphrase: String) -> PhoneCompanionStatusDto, |rt| {
+    check_companion_allowed(&rt.door_state.config())?;
     if passphrase.trim().chars().count() < WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH {
         return Err(AppError::InvalidInput(format!("Use a recovery passphrase of at least {} characters.", WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH)));
     }
@@ -761,5 +782,42 @@ mod tests {
         companion.inflight_tasks.lock().unwrap().insert("ticket-1".into(), handle);
         companion.cancel_inflight_tasks();
         assert!(companion.inflight_tasks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn companion_policy_blocks_local_only_anon_cloud_and_offline_session() {
+        let mut cfg = cloak_core::CloakConfig::default();
+        cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        cfg.offline_session_enforced = false;
+        assert!(check_companion_allowed(&cfg).is_ok());
+
+        cfg.offline_session_enforced = true;
+        assert!(matches!(check_companion_allowed(&cfg), Err(AppError::SecurityProfileBlocked(_))));
+
+        cfg.offline_session_enforced = false;
+        for blocked in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud] {
+            cfg.set_security_profile(blocked);
+            assert!(matches!(check_companion_allowed(&cfg), Err(AppError::SecurityProfileBlocked(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn companion_status_skips_lan_probe_and_fails_closed_when_restricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(CloakRuntime::open_in_dir(dir.path().to_path_buf(), dir.path().to_path_buf()));
+        for (profile, offline) in [
+            (SecurityProfile::LocalOnly, false),
+            (SecurityProfile::AnonCloud, false),
+            (SecurityProfile::PrivateCloud, true),
+        ] {
+            rt.door_state.update_config(|c| {
+                c.set_security_profile(profile);
+                c.offline_session_enforced = offline;
+            });
+            let st = rt.phone_companion.status(&rt, true, false).await;
+            assert!(!st.available, "companion must report unavailable for ({profile:?}, offline={offline})");
+            assert!(st.detected_lan_origin.is_none(), "must skip LAN UDP probe when restricted");
+            assert!(st.problem.is_some(), "must surface actionable policy notice");
+        }
     }
 }
