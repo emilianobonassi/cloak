@@ -464,6 +464,7 @@ fn job_journal_crash_recovery_and_honest_stop_lifecycle() {
         project_id: None,
         op_id: "local_ai.lora.run".into(),
         state,
+        owner_session_id: Some("prior-session-before-crash".into()),
         spend_reservation_ids: vec![],
         device_reservation_id: None,
         output_resource_ids: vec![],
@@ -484,8 +485,15 @@ fn job_journal_crash_recovery_and_honest_stop_lifecycle() {
     assert_eq!(req_stop.state, JobState::StopRequested);
     assert!(req_stop.stop_requested_at.is_some());
 
-    // Simulate process crash and restart: both Running and StopRequested MUST become Reconciling!
+    // Ordinary open() MUST be side-effect free (never mutating active Running / StopRequested jobs).
     let mut recovered = JobJournal::open(tmp.path()).unwrap();
+    let pre_reconcile = recovered.list().unwrap();
+    assert_eq!(pre_reconcile.iter().find(|j| j.job_id == running_id).unwrap().state, JobState::Running);
+    assert_eq!(pre_reconcile.iter().find(|j| j.job_id == stopping_id).unwrap().state, JobState::StopRequested);
+
+    // Explicit startup crash recovery for a new runtime session transitions abandoned jobs -> Reconciling!
+    let reconciled = recovered.reconcile_abandoned_jobs("new-session-after-crash", now).unwrap();
+    assert_eq!(reconciled.len(), 2);
     let list = recovered.list().unwrap();
     assert_eq!(list.iter().find(|j| j.job_id == running_id).unwrap().state, JobState::Reconciling);
     assert_eq!(list.iter().find(|j| j.job_id == stopping_id).unwrap().state, JobState::Reconciling);

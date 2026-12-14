@@ -118,8 +118,8 @@ pub use agent_home::{
     PolicyDimensions, PolicyEpochStore, PolicySnapshot, Principal, PrincipalKind,
     ProjectContextPack, ProjectContextPackStore, Proposal, ProposalStatus, Resource, ResourceKind,
     ReversibilityClass, RiskTier, StagedHandoffPreview, VerifiedHandoffReadResult,
-    VerifiedReceiptEntry, agent_home_mcp_tool_definitions, dispatch_agent_home_mcp_tool,
-    evaluate_authority, local_ai_operation_descriptors,
+    VerifiedReceiptEntry, agent_home_mcp_tool_definitions, current_runtime_session_id,
+    dispatch_agent_home_mcp_tool, evaluate_authority, local_ai_operation_descriptors,
 };
 pub use agent_task::{
     AgentStep, PiEvent, RUNNER_MAX_FRAME_BYTES, RunnerExit, RunnerRequest, RunnerStop, TaskEnd,

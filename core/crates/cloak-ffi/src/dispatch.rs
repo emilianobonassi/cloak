@@ -1969,11 +1969,19 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, proposer: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot, title: String, content: String);
             val(packs()?.commit_handoff_from_approved_proposal(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.proposer, &p.live_policy, &p.title, &p.content, now).map_err(err)?)
         }
+        "agent_home.handoff_recover" => {
+            let p = ffi_params!(params; proposal_id: Uuid, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot);
+            val(packs()?.recover_handoff_commit_authorized(p.proposal_id, &p.approver, &p.live_policy, now).map_err(err)?)
+        }
         "agent_home.handoff_read_verified" => {
             let p = ffi_params!(params; project_id: Uuid, artifact_id: Uuid);
             val(packs()?.read_verified_handoff(p.project_id, p.artifact_id).map_err(err)?)
         }
         "agent_home.job_list" => val(jobs()?.list().map_err(err)?),
+        "agent_home.job_reconcile_startup" => {
+            let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or_else(cloak_core::current_runtime_session_id);
+            val(jobs()?.reconcile_abandoned_jobs(session_id, now).map_err(err)?)
+        }
         "agent_home.job_upsert" => val(jobs()?.upsert(ffi_params!(params; job: cloak_core::DurableJob).job).map_err(err)?),
         "agent_home.job_request_stop" => val(jobs()?.request_stop(ffi_params!(params; job_id: Uuid).job_id, now).map_err(err)?),
         "agent_home.job_confirm_stop" => val(jobs()?.confirm_stop(ffi_params!(params; job_id: Uuid).job_id, now).map_err(err)?),

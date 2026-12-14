@@ -878,6 +878,16 @@ public enum PersonalAgentHomeClient {
         try await CloakFFI.invokeDetached("agent_home.handoff_commit", params: request)
     }
 
+    public static func recoverHandoff(dataDir: String, proposalId: UUID, approver: AgentPrincipal, livePolicy: PolicySnapshot) async throws -> HandoffCommitOutcome {
+        struct Req: Encodable, Sendable { let dataDir: String; let proposalId: UUID; let approver: AgentPrincipal; let livePolicy: PolicySnapshot }
+        return try await CloakFFI.invokeDetached("agent_home.handoff_recover", params: Req(dataDir: dataDir, proposalId: proposalId, approver: approver, livePolicy: livePolicy))
+    }
+
+    public static func reconcileJobsOnStartup(dataDir: String, sessionId: String? = nil) async throws -> [DurableJob] {
+        struct Req: Encodable, Sendable { let dataDir: String; let sessionId: String? }
+        return try await CloakFFI.invokeDetached("agent_home.job_reconcile_startup", params: Req(dataDir: dataDir, sessionId: sessionId))
+    }
+
     public static func listJobs(dataDir: String) async throws -> [DurableJob] {
         try await CloakFFI.invokeDetached("agent_home.job_list", params: CloakFFIDataDirParams(dataDir: dataDir))
     }
