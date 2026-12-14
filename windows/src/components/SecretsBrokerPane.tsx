@@ -1,7 +1,7 @@
 // Cloak Secrets & SSH Broker UI (Windows & Linux), built on nearai/op-broker (MIT): https://github.com/nearai/op-broker.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, KeyRound, RefreshCw, Signature, Trash2, X } from "lucide-react";
-import type { AppStateSnapshot, SecretsBrokerPolicyDto, SecretsBrokerSnapshotDto } from "../types/cloak";
+import { normalizeHostLabelCommit, secretsBrokerRemoteAccess, type AppStateSnapshot, type SecretsBrokerPolicyDto, type SecretsBrokerSnapshotDto } from "../types/cloak";
 import { errText } from "../lib/format";
 import { useCopyText, usePolling } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
@@ -30,7 +30,7 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
   const writes = useRef(Promise.resolve()), revision = useRef(0), pending = useRef(0);
   const announce = useRef(onAnnounce);
   announce.current = onAnnounce;
-  const remoteAllowed = state.securityProfile !== "localOnly", dev = deviceNoun(state.platform);
+  const { allowed: remoteAllowed, blockedReason: remoteBlockedReason } = secretsBrokerRemoteAccess(state), dev = deviceNoun(state.platform);
   const run = useCallback(async (action: string, params: Record<string, unknown> = {}, busyLabel?: string, background = false, clearDraft = false) => {
     pending.current++;
     if (!background) { setErrMsg(null); setStatusMsg(null); }
@@ -117,13 +117,13 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
           <div className="flex flex-wrap items-center gap-2">
             <input value={hostDraft} onChange={(e) => setHostDraft(e.target.value)} onBlur={() => { if (!hostInvalid) void run("set_remote_host", { host: hostDraft }); }} placeholder="SSH host alias (e.g. devbox)" aria-label="Remote SSH host alias" className="cloak-input min-w-[180px] flex-1" />
             {tm.active ? <button type="button" onClick={() => void run("stop_tunnel")} className="cloak-btn-secondary">Stop Tunnel</button>
-              : <button type="button" disabled={!remoteAllowed || !trimmedHost || hostInvalid || missing1Password} title={hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : missing1Password ? "Install 1Password CLI or enable 1Password SSH Agent first." : undefined} onClick={() => void run("start_tunnel", { host: trimmedHost })} className="cloak-btn-primary">Start Tunnel</button>}
-            <button type="button" disabled={!remoteAllowed || busy !== null || !trimmedHost || hostInvalid} title={hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : undefined} onClick={() => void run("install_remote_cli", { host: trimmedHost }, `Installing op-remote on ${trimmedHost}…`)} className="cloak-btn-secondary">Install Remote CLI…</button>
+              : <button type="button" disabled={!remoteAllowed || !trimmedHost || hostInvalid || missing1Password} title={remoteBlockedReason ?? (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : missing1Password ? "Install 1Password CLI or enable 1Password SSH Agent first." : undefined)} onClick={() => void run("start_tunnel", { host: trimmedHost })} className="cloak-btn-primary">Start Tunnel</button>}
+            <button type="button" disabled={!remoteAllowed || busy !== null || !trimmedHost || hostInvalid} title={remoteBlockedReason ?? (hostInvalid ? "Host alias cannot start with '-' or contain whitespace." : undefined)} onClick={() => void run("install_remote_cli", { host: trimmedHost }, `Installing op-remote on ${trimmedHost}…`)} className="cloak-btn-secondary">Install Remote CLI…</button>
           </div>
           {hostInvalid && <p role="alert" className="text-[11.5px] text-warn">SSH host alias cannot start with &quot;-&quot; or contain spaces.</p>}
           {snap?.tunnelState.state === "running" && <p className="text-[11.5px] text-sec">SSH started for {snap.tunnelState.host}. Cloak hasn’t verified the connection.</p>}
           {(snap?.tunnelState.state === "retrying" || snap?.tunnelState.state === "error") && <p className="text-[11.5px] text-warn">{snap.tunnelState.host ? `${snap.tunnelState.host}: ` : ""}{snap.tunnelState.detail}</p>}
-          {!remoteAllowed && snap?.tunnelState.state === "stopped" && <p className="text-[11.5px] text-sec">Remote SSH tunnels pause in Local-only mode. Local agents on this {dev} remain available.</p>}
+          {remoteBlockedReason && snap?.tunnelState.state === "stopped" && <p className="text-[11.5px] text-sec">{remoteBlockedReason} Local agents on this {dev} remain available.</p>}
         </div>
       </SectionCard>
 
@@ -135,7 +135,12 @@ export function SecretsBrokerPane({ state, onAnnounce }: { state: AppStateSnapsh
                 <button type="button" className="cloak-btn-secondary" onClick={() => savePolicy(draft)}>Retry Save</button>
               </div>
             : <p role="status" className="text-[12px] text-sec">Saving policy…</p>)}
-          <div className="flex flex-wrap items-center justify-between gap-2"><label htmlFor="sb-host-label" className="text-[12.5px] font-medium">Host label in prompts</label><input id="sb-host-label" key={policy.host_label} defaultValue={policy.host_label} onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== policy.host_label) savePolicy({ ...policy, host_label: v }); }} className="cloak-input w-[180px]" /></div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="sb-host-label" className="text-[12.5px] font-medium">Host label in prompts</label>
+            <input id="sb-host-label" key={policy.host_label} defaultValue={policy.host_label} className="cloak-input w-[180px]"
+              onBlur={(e) => { const { next, resetValue } = normalizeHostLabelCommit(e.currentTarget.value, policy.host_label); e.currentTarget.value = resetValue; if (next) savePolicy({ ...policy, host_label: next }); }}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
+          </div>
           <div className="space-y-1.5 border-t border-hairline pt-3">
             <p className="text-[12.5px] font-medium">Allowed 1Password vaults</p>
             {!policy.allowed_vaults.length ? <p className="text-[11.5px] text-sec">None (fail-closed). Add a vault name such as Agents.</p>

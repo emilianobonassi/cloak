@@ -6,11 +6,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use chrono::{DateTime, Utc};
 use cloak_core::{
     CloakConfig, MAX_RECEIPT_FILE_BYTES, ProofFreshness, ReceiptBundle, ReceiptBundleCheck, ReceiptId, ReceiptTime,
-    TrustAttestationSummary as AttestationSummary, TrustBuildPosture as BuildPosture, TrustReceiptEntry as ReceiptEntry,
-    TrustSignatureSummary as SignatureSummary, TrustUsageSummary, format_diem, format_micro_usd,
-    read_capped, sha256_file_hex, sha256_hex, verify_receipt_bundle_bytes,
+    TrustAttestationSummary as AttestationSummary, TrustBuildPosture as BuildPosture, TrustPhalaSummary,
+    TrustReceiptEntry as ReceiptEntry, TrustSignatureSummary as SignatureSummary, TrustUsageSummary, format_diem,
+    format_micro_usd, read_capped, sha256_file_hex, sha256_hex, verify_receipt_bundle_bytes,
 };
-use cloak_door::{NearAttestationProof, VeniceCost, locate_near_sidecar};
+use cloak_door::{NearAttestationProof, PhalaProof, PhalaReceipt, VeniceCost, locate_near_sidecar};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use crate::contract::{DoorRoute, NearSignatureDto, NearSignedDto, SecurityProfile, SentRequestDto, VenicePays};
@@ -92,6 +92,26 @@ fn signature_summary(signature: &NearSignatureDto) -> SignatureSummary {
         NearSignatureDto::InvalidBlocked | NearSignatureDto::UnavailableBlocked => unverified(None),
     }
 }
+pub fn phala_summary(proof: &PhalaProof, receipt: &PhalaReceipt) -> Option<TrustPhalaSummary> {
+    let passed_at = DateTime::from_timestamp(i64::try_from(proof.passed_at).ok()?, 0)?;
+    let served_at = DateTime::from_timestamp(i64::try_from(receipt.served_at).ok()?, 0)?;
+    Some(TrustPhalaSummary {
+        app_id: proof.app_id.clone(),
+        compose_sha256: proof.compose_sha256.clone(),
+        key_id: receipt.key_id.clone(),
+        keyset_digest: proof.keyset_digest.clone(),
+        passed_at: ReceiptTime::new(passed_at),
+        receipt_id: receipt.id.clone(),
+        repo_commit: proof.repo_commit.clone(),
+        repo_url: proof.repo_url.clone(),
+        request_sha256: receipt.request_sha256.clone(),
+        response_sha256: receipt.response_sha256.clone(),
+        served_at: ReceiptTime::new(served_at),
+        tls_key_exchange: proof.tls_key_exchange.clone(),
+        tls_protocol: proof.tls_protocol.clone(),
+        upstream_hosts: receipt.upstream.iter().map(|u| u.host.clone()).collect(),
+    })
+}
 pub fn receipt_entry_from_sent(sent: &SentRequestDto, signature: Option<&NearSignatureDto>, restored: u32) -> Result<ReceiptEntry, AppError> {
     receipt_entry_from_sent_with_usage(sent, signature, restored, None)
 }
@@ -105,7 +125,7 @@ pub fn receipt_entry_from_sent_with_usage(
     Ok(ReceiptEntry {
         degraded_notice: None, destination: sent.destination.clone(), model_name: sent.model.clone(),
         near_signature: signature.map(signature_summary), outgoing_text_sha256: sha256_hex(sent.message.as_bytes()),
-        prior_turn_count: i64::from(sent.earlier_messages / 2), provider_name: sent.route.display_name().into(),
+        phala: None, prior_turn_count: i64::from(sent.earlier_messages / 2), provider_name: sent.route.display_name().into(),
         receipt_id, replaced_kinds, replacement_count: i64::from(sent.masked_count),
         restored_placeholder_count: i64::from(restored), rewritten_locally: sent.rewritten_locally, sent_at,
         spending_detail: sent.spending_detail.clone(), spending_method: sent.spending_method.clone(),
@@ -192,7 +212,7 @@ camel_struct!(@ser pub struct HardwareCheckDto {
 });
 camel_struct!(@ser_eq pub struct CryptoSessionDto { recorded_at: DateTime<Utc>, via_tor: bool, tls_protocol: String, tls_key_exchange: String });
 camel_struct!(@ser pub struct HardwareDto {
-    allows_near: bool, model: String, near_tor: bool, tor_running: bool, helper_installed: bool,
+    allows_near: bool, offline_session_enforced: bool, model: String, near_tor: bool, tor_running: bool, helper_installed: bool,
     require_signature: bool, freshness: ProofFreshness, check: Option<HardwareCheckDto>, check_stop: Option<&'static str>, sessions: Vec<CryptoSessionDto>,
 });
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "camelCase")]
@@ -369,7 +389,7 @@ pub async fn get_trust_proofs_snapshot(app: AppHandle, runtime: State<'_, Arc<Cl
     let (check, check_stop, mut receipts) = runtime.trust_state.view(&model);
     receipts.sort_by_key(|a| std::cmp::Reverse(a.sent_at));
     let hardware = HardwareDto {
-        allows_near: profile.allows_near(), model, near_tor: cfg.firewall_snapshot.near_tor,
+        allows_near: profile.allows_near(), offline_session_enforced: cfg.offline_session_enforced, model, near_tor: cfg.firewall_snapshot.near_tor,
         tor_running: runtime.tor_manager.socks_addr().is_some(), helper_installed: locate_near_sidecar().is_some(),
         require_signature: cfg.firewall_snapshot.near_require_signature, freshness: cfg.proof_freshness,
         check: check.as_ref().and_then(PassedCheck::details), check_stop, sessions: runtime.trust_state.sessions(),

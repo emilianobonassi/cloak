@@ -3,7 +3,7 @@ import { Bell, CheckCircle2, Cpu, FileCheck2, FileDown, FileSearch, FunctionSqua
 import { cloakIpc, plural } from "../lib/ipc";
 import { errText, formatDateTime, shortMiddle } from "../lib/format";
 import { useKeyedAsync, useTauriEvent } from "../lib/hooks";
-import { SECURITY_PROFILE_META, formatRelativeTime, type CloudReceipt, type ExpiryCareDto, type ExpiryScheduleStatus, type ExpiryTrust, type ProofFreshness, type RegentsAccountStatusDto, type SignatureStatus, type TrustProofsSnapshotDto, type VerifyReceiptBundleResultDto } from "../types/cloak";
+import { SECURITY_PROFILE_META, formatRelativeTime, phalaReceiptBadge, type CloudReceipt, type ExpiryCareDto, type ExpiryScheduleStatus, type ExpiryTrust, type ProofFreshness, type RegentsAccountStatusDto, type SignatureStatus, type TrustProofsSnapshotDto, type VerifyReceiptBundleResultDto } from "../types/cloak";
 import { Disclosure, Modal, StatusPill } from "./Controls";
 import { CopyButton, KvList, SectionCard, SubtlePanel } from "./primitives";
 import { OutsideLink } from "./Feedback";
@@ -84,13 +84,14 @@ export default function TrustProofsDialog({ platform, onClose, onAnnounce }: { p
     <Modal open title="Trust & Proofs" subtitle="Proof of what Cloak runs and sends." onClose={onClose} maxWidth="max-w-2xl">
       {snapshot ? (() => {
         const title = SECURITY_PROFILE_META[snapshot.profile].title, hw = snapshot.hardware, rel = snapshot.release, care = snapshot.expiryCare;
-        const torStopped = hw.nearTor && !hw.torRunning, check = hw.check, hwHint: Note | null = !hw.helperInstalled ? { tone: "neutral", text: HELPER_MISSING } : torStopped ? { tone: "neutral", text: "Start Tor to check NEAR's hardware through Tor." } : null;
+        const offlineBlocked = Boolean(hw.offlineSessionEnforced);
+        const torStopped = hw.nearTor && !hw.torRunning, check = hw.check, hwHint: Note | null = offlineBlocked ? { tone: "neutral", text: "Offline Session is active. Hardware checks are paused." } : !hw.helperInstalled ? { tone: "neutral", text: HELPER_MISSING } : torStopped ? { tone: "neutral", text: "Start Tor to check NEAR's hardware through Tor." } : null;
         const [sigLabel, sigTone] = SIG_PILL[rel.signature.status], [expPill, expTone, expText] = expiryState(snapshot.expiry, title), [schedLabel, schedTone] = EXP_PILL[care.status], hidden = snapshot.receipts.length - RECEIPTS_SHOWN;
         return (
           <div className="space-y-3.5">
             <div className="flex justify-end"><StatusPill tone={snapshot.profile === "localOnly" ? "green" : "neutral"} icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>{title}</StatusPill></div>
             <SectionCard title="Hardware" icon={<Cpu aria-hidden="true" className="h-3.5 w-3.5 text-sec" />} className="space-y-2.5"
-              actions={hw.allowsNear && (<>{torStopped && <ActionBtn busy={act.isBusy("tor")} label="Start Tor" busyLabel="Starting…" onClick={() => runSlot("tor", "hw", async () => { await cloakIpc.startTorDaemon(); await refresh(); })} />}<ActionBtn busy={act.isBusy("check")} disabled={!hw.helperInstalled || torStopped} icon={<RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />} label="Check" busyLabel="Checking…" onClick={() => runSlot("check", "hw", async () => { await cloakIpc.verifyNearTee(hw.model); await refresh(); })} /></>)}>
+              actions={hw.allowsNear && (<>{torStopped && !offlineBlocked && <ActionBtn busy={act.isBusy("tor")} label="Start Tor" busyLabel="Starting…" onClick={() => runSlot("tor", "hw", async () => { await cloakIpc.startTorDaemon(); await refresh(); })} />}<ActionBtn busy={act.isBusy("check")} disabled={offlineBlocked || !hw.helperInstalled || torStopped} icon={<RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />} label="Check" busyLabel="Checking…" onClick={() => runSlot("check", "hw", async () => { await cloakIpc.verifyNearTee(hw.model); await refresh(); })} /></>)}>
               {!hw.allowsNear ? <p className="text-[12px] text-sec">{title} turns off NEAR AI, so Cloak makes no hardware checks.</p> : (<>
                 <div className="flex flex-wrap items-center gap-2">{check ? <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Verified</StatusPill> : hw.helperInstalled ? <StatusPill tone="neutral">Not checked</StatusPill> : <StatusPill tone="amber">Helper missing</StatusPill>}<span className="min-w-0 truncate text-[12px] text-sec" title={check ? `${hw.model} · ${plural(check.modelServers, "server", "servers")}, ${plural(check.gpus, "GPU", "GPUs")} · checked ${formatRelativeTime(check.checkedAt)}` : hw.model}>{check ? `${hw.model} · ${plural(check.modelServers, "server", "servers")}, ${plural(check.gpus, "GPU", "GPUs")} · checked ${formatRelativeTime(check.checkedAt)}` : hw.model}</span></div>
                 <NoteLine note={notes.hw ?? (hw.checkStop ? { tone: "amber", text: hw.checkStop } : hwHint)} />
@@ -148,10 +149,10 @@ export default function TrustProofsDialog({ platform, onClose, onAnnounce }: { p
               <div><p className="text-[13px] font-medium">{plural(snapshot.receipts.length, "cloud receipt", "cloud receipts")} since Cloak started</p><p className="text-[12px] text-sec">Each receipt says where a message went and how, with an unkeyed SHA-256 integrity digest (not cryptographically signed). Never the message, secrets or masked details. Receipts are kept until Cloak quits.</p></div>
               {snapshot.receipts.length > 0 && (
                 <ul className="space-y-1.5 pt-1">
-                  {snapshot.receipts.slice(0, RECEIPTS_SHOWN).map((r) => { const sig = r.nearSignature?.kind ? RECEIPT_SIG[r.nearSignature.kind] : null; return (
+                  {snapshot.receipts.slice(0, RECEIPTS_SHOWN).map((r) => { const sig = r.nearSignature?.kind ? RECEIPT_SIG[r.nearSignature.kind] : null; const phala = phalaReceiptBadge(r.phala); return (
                     <li key={r.receiptID} className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] bg-subtle border border-hairline px-2.5 py-2">
                       <div className="min-w-0"><p className="truncate text-[12px] font-medium" title={`${r.providerName} · ${r.modelName}`}>{r.providerName} · {r.modelName}</p><p className="truncate text-[11.5px] text-sec" title={r.destination}>{r.destination}</p><p className="text-[11px] tabular-nums text-muted">{[r.transport, formatRelativeTime(r.sentAt), r.rewrittenLocally && "Rewritten", r.replacementCount > 0 && `${r.replacementCount} masked`, receiptUsage(r.usage)].filter(Boolean).join(" · ")}</p></div>
-                      {sig && <StatusPill tone={sig[1]}>{sig[0]}</StatusPill>}
+                      {(sig || phala) && <div className="flex flex-wrap items-center gap-1.5">{sig && <StatusPill tone={sig[1]}>{sig[0]}</StatusPill>}{phala && <span title={phala.title}><StatusPill tone="green">{phala.label}</StatusPill></span>}</div>}
                     </li>
                   ); })}
                   {hidden > 0 && <li className="text-[11.5px] text-muted">{plural(hidden, "earlier receipt", "earlier receipts")} also go in the export.</li>}
