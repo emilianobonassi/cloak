@@ -92,6 +92,10 @@ func TestAllSharedJcsVectorsMatchGoJcsImplementation(t *testing.T) {
 	if hashes["absent_vs_null_absent"] == hashes["absent_vs_null_explicit_null"] {
 		t.Fatal("absent and explicit null vectors must produce distinct digests")
 	}
+	sciCanon, err := canonicalJCSBytes([]byte(`{"b":1000000.0,"a":1e6,"c":-0.0}`))
+	if err != nil || string(sciCanon) != `{"a":1000000,"b":1000000,"c":0}` {
+		t.Fatalf("scientific integral normalization mismatch: got %q err=%v", string(sciCanon), err)
+	}
 	if len(doc.InvalidPayloads) < 4 {
 		t.Fatalf("expected >= 4 invalidPayloads, got %d", len(doc.InvalidPayloads))
 	}
