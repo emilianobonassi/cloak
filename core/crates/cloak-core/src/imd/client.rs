@@ -20,14 +20,15 @@ use crate::imd::models::{
     DeliveryTrack, IMD_API_BASE_URL, IMD_PROTOCOL_VERSION, ImdCapabilityMatrix, ImdFactRow,
     ImdListRow, ImdPageSection, ImdPageView, ImdProgress, ImdRoute, ImdTone,
     MAX_RESPONSE_BODY_BYTES, MAX_RETRY_AFTER_SECS, WorkerState, clean_single_line, fmt_bytes,
-    fmt_u64, is_outdated_daemon, normalize_enrollment_status, normalize_evm_address,
-    normalize_status, parse_valid_epoch_ms, parse_valid_rfc3339,
+    fmt_u64, is_outdated_daemon, network_block_reason, normalize_enrollment_status,
+    normalize_evm_address, normalize_status, parse_valid_epoch_ms, parse_valid_rfc3339,
 };
+use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 use crate::storage::{make_owner_only_dir, write_owner_only_atomically};
 use crate::taskmarket::{BriefSafetyReport, scan_submission_bytes_for_safety, sha256_hex_bytes};
 use crate::taskmarket_tempo::TorSocksResolver;
-use crate::work_http::{CancelGuard, InFlightRegistry};
+use crate::work_http::{BoundedReadError, CancelGuard, InFlightRegistry, read_bounded_bytes};
 
 #[derive(Debug, Error)]
 pub enum ImdClientError {
@@ -127,20 +128,14 @@ impl ImdHttpTransport for ReqwestImdTransport {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            if resp.content_length().is_some_and(|n| n > MAX_RESPONSE_BODY_BYTES as u64) {
-                return Err(bad("response exceeds 4 MiB cap"));
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
+            let body = read_bounded_bytes(&mut resp, MAX_RESPONSE_BODY_BYTES)
                 .await
-                .map_err(|e| ImdClientError::Unreachable(e.to_string()))?
-            {
-                if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
-                    return Err(bad("response exceeds 4 MiB cap"));
-                }
-                body.extend_from_slice(&chunk);
-            }
+                .map_err(|e| match e {
+                    BoundedReadError::Oversized => bad("response exceeds 4 MiB cap"),
+                    BoundedReadError::Transport => {
+                        ImdClientError::Unreachable("failed reading IMD response body".into())
+                    }
+                })?;
             Ok(ImdRawResponse { status, retry_after, body })
         })
     }
@@ -155,21 +150,21 @@ pub struct ImdNetworkPolicy {
 }
 
 impl ImdNetworkPolicy {
+    pub fn capabilities(
+        &self,
+        protocol: Option<u64>,
+        advertised: &[(String, String)],
+    ) -> ImdCapabilityMatrix {
+        ImdCapabilityMatrix::evaluate(
+            self.profile, self.offline, self.via_tor, self.tor_ready, protocol, advertised,
+        )
+    }
+
     pub fn check_allowed(&self) -> Result<(), ImdClientError> {
-        if self.offline {
-            return Err(ImdClientError::Blocked("Offline Session is on. IMD reads are paused.".into()));
+        match network_block_reason(self.profile, self.offline, self.via_tor, self.tor_ready) {
+            Some(msg) => Err(ImdClientError::Blocked(msg.into())),
+            None => Ok(()),
         }
-        if self.profile != SecurityProfile::PrivateCloud {
-            return Err(ImdClientError::Blocked(
-                "Public IMD reads require All modes in Settings → General → Connections.".into(),
-            ));
-        }
-        if self.via_tor && !self.tor_ready {
-            return Err(ImdClientError::Blocked(
-                "Start Tor to read public IMD data (no direct HTTPS fallback).".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -296,14 +291,7 @@ where
             .into_iter()
             .filter_map(|a| Some((opt_str(&a, "action")?.into(), opt_str(&a, "version")?.into())))
             .collect();
-    let capabilities = ImdCapabilityMatrix::evaluate(
-        initial_policy.profile,
-        initial_policy.offline,
-        initial_policy.via_tor,
-        initial_policy.tor_ready,
-        Some(protocol_version),
-        &advertised,
-    );
+    let capabilities = initial_policy.capabilities(Some(protocol_version), &advertised);
 
     let page = match route {
         ImdRoute::Workers => build_workers(&get_json(transport, "/swarm", &check, now).await?)?,
@@ -609,7 +597,7 @@ fn build_worker(
             facts.push(fact("Last heartbeat", fmt_utc(hb)));
         }
         facts.extend([
-            fact("Worker version", daemon.unwrap_or("Unknown")),
+            fact("Worker version", clean_single_line(daemon, "Unknown")),
             fact("Reported runtimes", if runtimes.is_empty() { "None reported".into() } else { runtimes.join(", ") }),
             fact("Enrollment", normalize_enrollment_status(enr_raw)),
             fact("Reported contract eligibility", match qualifies {
@@ -767,19 +755,16 @@ fn build_job(
                     ),
                     pill_fact("Delivery", del.label(), del.tone()),
                 ]);
-                match &del {
-                    DeliveryTrack::Failed { reason, reported_at } => {
-                        res_facts.push(fact("Delivery failure", reason.clone()));
-                        if let Some(at) = reported_at.as_deref().and_then(parse_valid_rfc3339) {
-                            res_facts.push(fact("Reported delivery time", fmt_utc(at)));
-                        }
-                    }
-                    DeliveryTrack::Reported { reported_at } => {
-                        if let Some(at) = parse_valid_rfc3339(reported_at) {
-                            res_facts.push(fact("Reported delivery time", fmt_utc(at)));
-                        }
-                    }
-                    _ => {}
+                if let DeliveryTrack::Failed { reason, .. } = &del {
+                    res_facts.push(fact("Delivery failure", reason.clone()));
+                }
+                let reported_at = match &del {
+                    DeliveryTrack::Failed { reported_at, .. } => reported_at.as_deref(),
+                    DeliveryTrack::Reported { reported_at } => Some(reported_at.as_str()),
+                    _ => None,
+                };
+                if let Some(at) = reported_at.and_then(parse_valid_rfc3339) {
+                    res_facts.push(fact("Reported delivery time", fmt_utc(at)));
                 }
                 let files = rv.get("files").and_then(Value::as_array);
                 for f in files.into_iter().flatten() {
@@ -843,8 +828,9 @@ fn build_job(
         copy_fact("Job ID", Some(&expected_id.hyphenated().to_string())),
         fact("Updated", fmt_opt_time(job, "updatedAt", "", "Time unknown")),
     ];
-    if let Some(reason) = opt_str(job, "blockedReason") {
-        exec_facts.push(fact("Blocked reason", reason));
+    let blocked_reason = clean_single_line(opt_str(job, "blockedReason"), "");
+    if !blocked_reason.is_empty() {
+        exec_facts.push(fact("Blocked reason", blocked_reason));
     }
     let mut sections = vec![
         ImdPageSection::with_facts(
@@ -977,7 +963,8 @@ pub fn quarantine_deliverable_bytes(
     if bytes.len() > MAX_RESPONSE_BODY_BYTES {
         return Err("deliverable exceeds 4 MiB preview cap".into());
     }
-    let sanitized: String = file_name
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let sanitized: String = base
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
         .take(96)
@@ -1002,7 +989,14 @@ pub fn quarantine_deliverable_bytes(
     let preview_text = if safety.reasons.iter().any(|r| r.contains("executable binary")) {
         None
     } else {
-        std::str::from_utf8(bytes).ok().map(|s| s.chars().take(4_000).collect())
+        std::str::from_utf8(bytes).ok().map(|s| {
+            let clean = PrivacyShield::strip_invisible_smuggling_chars(s);
+            clean
+                .chars()
+                .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                .take(4_000)
+                .collect()
+        })
     };
     Ok(ImdQuarantinedPreview {
         quarantined_path: path,

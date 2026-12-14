@@ -12,8 +12,6 @@ enum IMDSection: String, CaseIterable, Identifiable, Sendable {
         case .settings: "Wallet & Settings"
         }
     }
-
-    var shortTitle: String { self == .settings ? "Settings" : title }
 }
 
 enum IMDActivityFilter: String, CaseIterable, Identifiable, Sendable {
@@ -53,6 +51,13 @@ enum IMDRoute: Hashable, Codable, Sendable {
         case .activity: "Activity"
         case .job: "Job"
         case .goal: "Goal"
+        }
+    }
+
+    var isWatchTarget: Bool {
+        switch self {
+        case .wallet, .worker: true
+        default: false
         }
     }
 

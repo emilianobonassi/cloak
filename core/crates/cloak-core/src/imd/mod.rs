@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::imd::client::{
     ImdClientError, ImdHttpTransport, ImdNetworkPolicy, ReqwestImdTransport, cancel_imd_request,
@@ -21,7 +21,9 @@ use crate::imd::models::{
     normalize_evm_address, parse_imd_lookup,
 };
 use crate::security_profile::SecurityProfile;
-use crate::storage::{read_json_opt, with_file_lock, write_owner_only_atomically};
+use crate::storage::{
+    quarantine_corrupt_file, remove_file_if_exists, with_file_lock, write_json_pretty_atomically,
+};
 use crate::taskmarket::{ArtifactLeakScan, scan_for_disclosure, sha256_hex_bytes};
 
 pub use mcp::{
@@ -41,9 +43,7 @@ pub struct ImdPolicyInput {
     pub tor_socks_proxy: Option<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
 impl ImdPolicyInput {
     pub fn to_network_policy(&self) -> ImdNetworkPolicy {
@@ -110,38 +110,48 @@ pub struct ImdDraftCheckReply {
     pub boundary_notice: String,
 }
 
+fn read_json_recover<T: DeserializeOwned + Default>(path: &Path, backup_stem: Option<&str>) -> T {
+    let Ok(bytes) = std::fs::read(path) else {
+        return T::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        if let Some(stem) = backup_stem {
+            let _ = quarantine_corrupt_file(path, &bytes, stem);
+        }
+        let _ = remove_file_if_exists(path);
+        T::default()
+    })
+}
+
 pub struct ImdController;
 
 impl ImdController {
-    fn watchlist_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("imd").join("watchlist.json")
-    }
+    fn watchlist_path(data_dir: &Path) -> PathBuf { data_dir.join("imd").join("watchlist.json") }
+    fn cache_path(data_dir: &Path) -> PathBuf { data_dir.join("imd").join("cache.json") }
 
-    fn cache_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("imd").join("cache.json")
-    }
-
-    fn save_cache_entry(data_dir: &Path, snap: CachedImdSnapshot) {
+    fn upsert_cache_entry(data_dir: &Path, mut snap: CachedImdSnapshot) -> Option<String> {
         let path = Self::cache_path(data_dir);
-        let _ = with_file_lock::<(), std::io::Error>(&path, || {
-            let mut cache: PersistedImdCache = read_json_opt(&path).unwrap_or_default();
-            cache.pages.insert(snap.route.cache_key(), snap);
+        let key = snap.route.cache_key();
+        with_file_lock::<Option<String>, std::io::Error>(&path, || {
+            let mut cache: PersistedImdCache = read_json_recover(&path, None);
+            let prev = cache
+                .pages
+                .get(&key)
+                .map(|c| c.page.summary.clone())
+                .filter(|p| p != &snap.page.summary);
+            snap.previous_summary = prev.clone();
+            cache.pages.insert(key, snap);
             while cache.pages.len() > 64 {
-                if let Some(first) = cache.pages.keys().next().cloned() {
-                    cache.pages.remove(&first);
-                } else {
-                    break;
-                }
+                cache.pages.pop_first();
             }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
-                write_owner_only_atomically(&path, &bytes)?;
-            }
-            Ok(())
-        });
+            write_json_pretty_atomically(&path, &cache)?;
+            Ok(prev)
+        })
+        .unwrap_or(None)
     }
 
     pub fn load_watchlist(data_dir: &Path) -> Vec<ImdWatchEntry> {
-        read_json_opt(&Self::watchlist_path(data_dir)).unwrap_or_default()
+        read_json_recover(&Self::watchlist_path(data_dir), Some("watchlist"))
     }
 
     fn update_watchlist(
@@ -150,11 +160,9 @@ impl ImdController {
     ) -> Result<Vec<ImdWatchEntry>, String> {
         let path = Self::watchlist_path(data_dir);
         with_file_lock::<Vec<ImdWatchEntry>, std::io::Error>(&path, || {
-            let mut list: Vec<ImdWatchEntry> = read_json_opt(&path).unwrap_or_default();
+            let mut list: Vec<ImdWatchEntry> = read_json_recover(&path, Some("watchlist"));
             mutate(&mut list);
-            if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
-                write_owner_only_atomically(&path, &bytes)?;
-            }
+            write_json_pretty_atomically(&path, &list)?;
             Ok(list)
         })
         .map_err(|e| format!("failed to persist IMD watchlist: {e}"))
@@ -162,13 +170,11 @@ impl ImdController {
 
     pub fn load_state(data_dir: &Path, policy: &ImdPolicyInput) -> ImdWorkspaceState {
         let watchlist = Self::load_watchlist(data_dir);
-        let cache: PersistedImdCache = read_json_opt(&Self::cache_path(data_dir)).unwrap_or_default();
+        let cache: PersistedImdCache = read_json_recover(&Self::cache_path(data_dir), None);
         let net = policy.to_network_policy();
         ImdWorkspaceState {
             watched_count: watchlist.len(),
-            capabilities: ImdCapabilityMatrix::evaluate(
-                net.profile, net.offline, net.via_tor, net.tor_ready, None, &[],
-            ),
+            capabilities: net.capabilities(None, &[]),
             watchlist,
             cached_routes: cache.pages.keys().cloned().collect(),
         }
@@ -237,28 +243,21 @@ impl ImdController {
             res = fetch_imd_route(transport, route, &net, live_policy, Utc::now()) => res?,
         };
         let summary = fetched.page.summary.clone();
-        let prev_cache: PersistedImdCache =
-            read_json_opt(&Self::cache_path(data_dir)).unwrap_or_default();
-        let previous_summary = prev_cache
-            .pages
-            .get(&route.cache_key())
-            .map(|c| c.page.summary.clone())
-            .filter(|prev| prev != &summary);
-        let safe_fresh =
-            fetched.page.safe_chat_draft(route, &fetched.as_of, false, previous_summary.as_deref());
-        let safe_stale =
-            fetched.page.safe_chat_draft(route, &fetched.as_of, true, previous_summary.as_deref());
-        Self::save_cache_entry(
+        let previous_summary = Self::upsert_cache_entry(
             data_dir,
             CachedImdSnapshot {
                 route: route.clone(),
                 page: fetched.page.clone(),
-                previous_summary: previous_summary.clone(),
+                previous_summary: None,
                 received_at: fetched.received_at.clone(),
                 as_of: fetched.as_of.clone(),
                 version_commit: fetched.version_commit.clone(),
             },
         );
+        let safe_fresh =
+            fetched.page.safe_chat_draft(route, &fetched.as_of, false, previous_summary.as_deref());
+        let safe_stale =
+            fetched.page.safe_chat_draft(route, &fetched.as_of, true, previous_summary.as_deref());
         Ok(ImdInspectReply {
             route: route.clone(),
             page: fetched.page,
@@ -298,10 +297,10 @@ impl ImdController {
     {
         let net = policy.to_network_policy();
         if let Err(err) = net.check_allowed() {
-            let mut cache: PersistedImdCache =
-                read_json_opt(&Self::cache_path(data_dir)).unwrap_or_default();
-            if (net.offline || net.profile != SecurityProfile::PrivateCloud)
-                && let Some(c) = cache.pages.remove(&route.cache_key())
+            let mut cache: PersistedImdCache = read_json_recover(&Self::cache_path(data_dir), None);
+            if let Some(c) = cache.pages.remove(&route.cache_key())
+                && c.route == *route
+                && !c.page.summary.trim().is_empty()
             {
                 let safe_stale =
                     c.page.safe_chat_draft(&c.route, &c.as_of, true, c.previous_summary.as_deref());
@@ -316,9 +315,7 @@ impl ImdController {
                     from_cache: true,
                     version_protocol: 1,
                     version_commit: c.version_commit,
-                    capabilities: ImdCapabilityMatrix::evaluate(
-                        net.profile, net.offline, net.via_tor, net.tor_ready, Some(1), &[],
-                    ),
+                    capabilities: net.capabilities(Some(1), &[]),
                     safe_chat_draft_fresh: safe_stale.clone(),
                     safe_chat_draft_stale: safe_stale,
                 });
