@@ -277,4 +277,45 @@ struct SwarmReviewRegressionTests {
         #expect(singleSplitRepo.count == 1)
         #expect(singleSplitRepo[0].shardCount == 3)
     }
+
+    @Test("Wave B2: Official orgs filter change invalidates active browse state and 0-seeder clarity highlights WebSeed")
+    func officialOnlyQueryKeyAndDay1WebSeedClarity() {
+        var state = SwarmBrowseState<MockBrowseItem>()
+        let allOrgsKey = SwarmBrowseQueryKey(
+            mirrorURL: "https://openface.co",
+            useTorControlPlane: false,
+            offlineSnapshotOnly: false,
+            searchQuery: "qwen",
+            healthFilter: "all",
+            safeOnly: true,
+            officialOnly: false
+        )
+        let officialOnlyKey = SwarmBrowseQueryKey(
+            mirrorURL: "https://openface.co",
+            useTorControlPlane: false,
+            offlineSnapshotOnly: false,
+            searchQuery: "qwen",
+            healthFilter: "all",
+            safeOnly: true,
+            officialOnly: true
+        )
+        #expect(allOrgsKey != officialOnlyKey)
+
+        let req = state.beginInitialLoad(for: allOrgsKey)
+        let applied = state.applyPage(seq: req.seq, append: false, pageItems: [MockBrowseItem(id: "1", repoId: "community/qwen-fork")], total: 1, backendNextOffset: 1, backendHasMore: false)
+        #expect(applied)
+        #expect(state.items.count == 1)
+
+        let unchanged = state.invalidateIfQueryChanged(current: allOrgsKey)
+        #expect(!unchanged)
+        #expect(state.items.count == 1)
+
+        let invalidated = state.invalidateIfQueryChanged(current: officialOnlyKey)
+        #expect(invalidated)
+        #expect(state.items.isEmpty)
+
+        #expect(SwarmClientLogic.seederClarityLabel(0) == "0 P2P · Verified HTTPS WebSeed active")
+        #expect(SwarmClientLogic.seederClarityLabel(1) == "1 seeder")
+        #expect(SwarmClientLogic.seederClarityLabel(113) == "113 seeders")
+    }
 }

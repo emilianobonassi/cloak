@@ -1148,6 +1148,7 @@ fn run_models(action: ModelsAction) -> CliRes {
                 mirror_url: mirror, query, repo_type: Some("model".into()), health,
                 sort_by: Some("seeders_desc".into()), limit: Some(limit), offset: None,
                 max_size_bytes: max_gb.map(|g| g.saturating_mul(1_000_000_000)), safe_only,
+                official_only: false,
             };
             let res = block_on_current_thread("cloak models openface-search", cloak_model_share::openface::fetch_openface_browse(&q, cfg.security_profile(), cfg.offline_session_enforced))?
                 .ctx("cloak models openface-search")?;

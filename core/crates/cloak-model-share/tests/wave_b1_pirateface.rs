@@ -527,6 +527,8 @@ fn pirateface_trust_badge_requires_cryptographic_snapshot_equivalence() {
         // Even if caller flips this bool to true, `build_pirateface_verified_package_from_parts`
         // MUST verify against `verified_snapshot_manifests` cryptographically!
         openface_witness_verified: true,
+        is_official_org: false,
+        typosquat_of: None,
         manifest_fingerprint: String::new(),
         note: String::new(),
     };
@@ -955,6 +957,8 @@ fn finding_20_pirateface_download_binds_inspected_revision_and_fingerprint() {
         python_warning_files: Vec::new(),
         seeding_eligible: true,
         openface_witness_verified: false,
+        is_official_org: false,
+        typosquat_of: None,
         manifest_fingerprint: fp.clone(),
         note: String::new(),
     };

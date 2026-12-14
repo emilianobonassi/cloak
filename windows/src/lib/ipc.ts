@@ -192,13 +192,30 @@ export const cloakIpc = {
   getModelShareStatus: (): Promise<T.ModelShareStatusDto> => rpc("get_model_share_status"),
   showModelShareInstall: (installId: string): Promise<void> => rpc("show_model_share_install", { installId }),
   inspectLocalTorrent: (input: string): Promise<T.LocalTorrentInspectDto> => rpc("inspect_local_torrent", { input }),
-  browseOpenFaceCatalog: (opts: { mirrorUrl?: string | null; query?: string; health?: string | null; maxSizeBytes?: number | null; safeOnly?: boolean } = {}): Promise<T.OpenFaceBrowseResponseDto> =>
-    rpc("browse_openface_catalog", { mirrorUrl: opts.mirrorUrl ?? null, query: opts.query ?? "", health: opts.health ?? null, maxSizeBytes: opts.maxSizeBytes ?? null, safeOnly: Boolean(opts.safeOnly) }),
-  startOpenFaceDownload: (opts: { selection: T.OpenFaceSelectionDto; useP2p: boolean; allowDht?: boolean; explicitP2pConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
-    rpc("start_openface_download", { selection: opts.selection, useP2p: opts.useP2p, allowDht: opts.allowDht ?? true, explicitP2pConsent: opts.explicitP2pConsent }),
+  browseOpenFaceCatalog: (opts: { mirrorUrl?: string | null; query?: string; health?: string | null; limit?: number | null; offset?: number | null; maxSizeBytes?: number | null; safeOnly?: boolean; officialOnly?: boolean; viaTor?: boolean; offlineSnapshotOnly?: boolean } = {}): Promise<T.OpenFaceBrowseResponseDto> =>
+    rpc("browse_openface_catalog", { mirrorUrl: opts.mirrorUrl ?? null, query: opts.query ?? "", health: opts.health ?? null, limit: opts.limit ?? 25, offset: opts.offset ?? 0, maxSizeBytes: opts.maxSizeBytes ?? null, safeOnly: Boolean(opts.safeOnly), officialOnly: Boolean(opts.officialOnly), viaTor: Boolean(opts.viaTor), offlineSnapshotOnly: Boolean(opts.offlineSnapshotOnly) }),
+  syncOpenFaceSnapshot: (opts: { mirrorUrl?: string | null; viaTor?: boolean; forceRefresh?: boolean; offlineOnly?: boolean } = {}): Promise<T.OpenFaceSnapshotSyncDto> =>
+    rpc("sync_openface_snapshot", { mirrorUrl: opts.mirrorUrl ?? null, viaTor: Boolean(opts.viaTor), forceRefresh: Boolean(opts.forceRefresh), offlineOnly: Boolean(opts.offlineOnly) }),
+  findOpenFaceSha256: (opts: { sha256: string; includePirateface?: boolean; piratefaceApiBase?: string | null; viaTor?: boolean }): Promise<T.Sha256ProvenanceResponseDto> =>
+    rpc("find_openface_sha256", { sha256: opts.sha256, includePirateface: Boolean(opts.includePirateface), piratefaceApiBase: opts.piratefaceApiBase ?? null, viaTor: Boolean(opts.viaTor) }),
+  getPirateFaceHome: (opts: { apiBase?: string | null; viaTor?: boolean } = {}): Promise<T.PirateFaceHomeDto> =>
+    rpc("get_pirateface_home", { apiBase: opts.apiBase ?? null, viaTor: Boolean(opts.viaTor) }),
+  lookupPirateFaceRepo: (opts: { repoId: string; quant?: string | null; apiBase?: string | null; viaTor?: boolean }): Promise<T.PirateFaceLookupDto> =>
+    rpc("lookup_pirateface_repo", { repoId: opts.repoId, quant: opts.quant ?? null, apiBase: opts.apiBase ?? null, viaTor: Boolean(opts.viaTor) }),
+  startPirateFaceDownload: (opts: { repoId: string; quant?: string | null; includePatterns?: string[]; licenseHint?: string | null; expectedRevision?: string | null; expectedInfohash?: string | null; expectedManifestFingerprint?: string | null; apiBase?: string | null; useP2p: boolean; allowDht?: boolean; viaTor?: boolean; explicitP2pConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
+    rpc("start_pirateface_download", { repoId: opts.repoId, quant: opts.quant ?? null, includePatterns: opts.includePatterns ?? [], licenseHint: opts.licenseHint ?? null, expectedRevision: opts.expectedRevision ?? null, expectedInfohash: opts.expectedInfohash ?? null, expectedManifestFingerprint: opts.expectedManifestFingerprint ?? null, apiBase: opts.apiBase ?? null, useP2p: opts.useP2p, allowDht: opts.allowDht ?? true, viaTor: Boolean(opts.viaTor), explicitP2pConsent: opts.explicitP2pConsent }),
+  startOpenFaceDownload: (opts: { selection: T.OpenFaceSelectionDto; includePatterns?: string[]; useP2p: boolean; allowDht?: boolean; viaTor?: boolean; explicitP2pConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
+    rpc("start_openface_download", { selection: opts.selection, includePatterns: opts.includePatterns ?? [], useP2p: opts.useP2p, allowDht: opts.allowDht ?? true, viaTor: Boolean(opts.viaTor), explicitP2pConsent: opts.explicitP2pConsent }),
   startModelShareSeed: (opts: { installId: string; uploadCapBps?: number | null; allowDht?: boolean; explicitSeedConsent: boolean }): Promise<T.LiveModelShareTransferDto> =>
     rpc("start_model_share_seed", { installId: opts.installId, uploadCapBps: opts.uploadCapBps ?? null, allowDht: opts.allowDht ?? true, explicitSeedConsent: opts.explicitSeedConsent }),
   stopModelShare: (id?: string | null): Promise<{ stopped: number }> => rpc("stop_model_share", { id: id ?? null }),
+  exportModelShareHfCache: (opts: { installId: string; hubDir?: string | null; preserveExistingRef?: boolean }): Promise<T.HfCacheExportResultDto> =>
+    rpc("export_model_share_hf_cache", { installId: opts.installId, hubDir: opts.hubDir ?? null, preserveExistingRef: Boolean(opts.preserveExistingRef) }),
+  listCrossSeedRoots: (): Promise<T.DiscoveredModelRootDto[]> => rpc("list_cross_seed_roots"),
+  scanCrossSeedDirs: (opts: { dirs: string[]; minAnchorBytes?: number | null }): Promise<T.CrossSeedScanResultDto> =>
+    rpc("scan_cross_seed_dirs", { dirs: opts.dirs, minAnchorBytes: opts.minAnchorBytes ?? null }),
+  ingestCrossSeedMatch: (opts: { infohashV2: string; matchedFiles: T.CrossSeedMatchedFileDto[] }): Promise<T.CrossSeedIngestResultDto> =>
+    rpc("ingest_cross_seed_match", { infohashV2: opts.infohashV2, matchedFiles: opts.matchedFiles }),
   runLocalModelSmokeCheck: (baseUrl: string, modelId: string, artifactId: string, runJsonFixture = true): Promise<T.EvaluationRunDto> => rpc("run_local_model_smoke_check", { baseUrl, modelId, artifactId, runJsonFixture }),
   runLocalModelExtendedEval: (baseUrl: string, modelId: string, artifactId: string): Promise<T.ExtendedEvalSummaryDto> => rpc("run_local_model_extended_eval", { baseUrl, modelId, artifactId }),
   compareLocalModelProfiles: (prompt: string, baselineArtifactId: string, baselineBaseUrl: string, baselineModelId: string, candidateArtifactId: string, candidateBaseUrl: string, candidateModelId: string): Promise<T.ProfileComparisonReportDto> => rpc("compare_local_model_profiles", { prompt, baselineArtifactId, baselineBaseUrl, baselineModelId, candidateArtifactId, candidateBaseUrl, candidateModelId }),

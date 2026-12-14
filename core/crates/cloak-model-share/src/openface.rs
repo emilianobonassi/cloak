@@ -299,6 +299,10 @@ pub struct OpenFaceAuditedItem {
     pub python_warning_files: Vec<String>,
     #[serde(default)]
     pub verified_witness_labels: Vec<String>,
+    #[serde(default)]
+    pub is_official_org: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typosquat_of: Option<String>,
     pub seeding_eligible: bool,
     pub seeding_denial_reason: Option<String>,
     pub summary: String,
@@ -317,6 +321,7 @@ pub struct OpenFaceBrowseQuery {
     #[serde(default)] pub offset: Option<u32>,
     #[serde(default)] pub max_size_bytes: Option<u64>,
     #[serde(default)] pub safe_only: bool,
+    #[serde(default)] pub official_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +835,8 @@ pub fn audit_openface_entry_for_transport(
         has_python_code,
         python_warning_files,
         verified_witness_labels,
+        is_official_org: crate::orgs::is_official_org(&m.repo_id),
+        typosquat_of: crate::orgs::typosquat_target(&m.repo_id),
         seeding_eligible,
         seeding_denial_reason,
         summary: m.summary.clone(),
@@ -1083,7 +1090,8 @@ pub(crate) fn mirror_candidates(primary: &str, via_tor: bool) -> Vec<String> {
     OPENFACE_HTTPS_MIRRORS.iter().map(|m| (*m).to_string()).collect()
 }
 
-/// Sends a GET request across candidate mirrors in order, failing over on transport errors, 5xx, or 429.
+/// Sends a GET request across candidate mirrors in order, failing over on transport errors,
+/// 5xx, 429, 403, or 451 (`openface` `v0.4.0` regional/legal block failover).
 pub(crate) async fn get_with_mirror_failover(
     client: &reqwest::Client,
     candidates: &[String],
@@ -1100,7 +1108,10 @@ pub(crate) async fn get_with_mirror_failover(
         match req.send().await {
             Ok(resp) => {
                 let st = resp.status();
-                let retryable = st.is_server_error() || st == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                let retryable = st.is_server_error()
+                    || st == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || st == reqwest::StatusCode::FORBIDDEN
+                    || st == reqwest::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS;
                 if !retryable || idx + 1 == candidates.len() {
                     return Ok((resp, base.clone()));
                 }
@@ -1301,6 +1312,7 @@ pub async fn fetch_openface_browse_with_options(
         if !rtype.is_empty() && rtype != "all" { qp.append_pair("type", rtype); }
         if !query.query.trim().is_empty() { qp.append_pair("q", query.query.trim()); }
         if let Some(h) = query.health.as_deref().filter(|s| !s.is_empty() && *s != "all") { qp.append_pair("health", h); }
+        if query.official_only { qp.append_pair("official", "1"); }
         let sort = query.sort_by.as_deref().unwrap_or("seeders_desc");
         qp.append_pair("sort", sort);
         let lim = query.limit.unwrap_or(20).clamp(1, 50);
@@ -1329,6 +1341,7 @@ pub async fn fetch_openface_browse_with_options(
         if !seen.insert(selection.id.clone()) || query.max_size_bytes.is_some_and(|limit| entry.manifest.total_size_bytes > limit) { continue; }
         let item = audit_openface_entry_for_transport(&winner, &entry, tor_routed);
         if query.safe_only && (!item.pickle_warning_files.is_empty() || entry.manifest.security.has_pickle_files || item.has_python_code) { continue; }
+        if query.official_only && !item.is_official_org { continue; }
         let files = if download_issue.is_some() { Vec::new() } else {
             entry.manifest.files.iter().map(|f| {
                 let spec = entry.manifest.file_spec(f);

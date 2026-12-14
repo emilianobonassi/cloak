@@ -621,6 +621,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 offset: Option<u32>,
                 max_size_bytes: Option<u64>,
                 #[serde(default)] safe_only: bool,
+                #[serde(default)] official_only: bool,
                 security_profile: Option<SecurityProfile>,
                 #[serde(default)] offline_session_enforced: bool,
                 tor_socks_proxy: Option<String>,
@@ -629,7 +630,8 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             );
             let q = cloak_model_share::openface::OpenFaceBrowseQuery {
                 mirror_url: p.mirror_url.clone(), query: p.query, repo_type: p.repo_type, health: p.health,
-                sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes, safe_only: p.safe_only,
+                sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes,
+                safe_only: p.safe_only, official_only: p.official_only,
             };
             if p.offline_snapshot_only {
                 let dir = p.data_dir.unwrap_or_else(default_data_dir);
@@ -959,6 +961,48 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             let inst = rt.pack_local_dir_for_sharing(&dir, &p.source_dir, &p.repo_id, &p.revision_sha, &p.license_spdx)
                 .map_err(|e| FfiError::new("share_pack_error", e))?;
             val(inst)
+        }
+        "models.share_export_hf_cache" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                install_id: String,
+                hub_dir: Option<PathBuf>,
+                #[serde(default)] preserve_existing_ref: bool
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_model_share::storage_interop::export_install_to_hf_cache(
+                &dir,
+                &p.install_id,
+                p.hub_dir.as_deref(),
+                p.preserve_existing_ref,
+            ).map_err(|e| FfiError::failed("hf_cache_export_error", e))?)
+        }
+        "models.cross_seed_roots" => {
+            val(cloak_model_share::storage_interop::discover_default_model_dirs())
+        }
+        "models.cross_seed_scan" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                dirs: Vec<PathBuf>,
+                min_anchor_bytes: Option<u64>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            val(cloak_model_share::storage_interop::scan_local_dirs_for_cross_seed(
+                &dir,
+                &p.dirs,
+                p.min_anchor_bytes,
+            ).map_err(|e| FfiError::failed("cross_seed_scan_error", e))?)
+        }
+        "models.cross_seed_ingest" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>,
+                infohash_v2: String,
+                matched_files: Vec<cloak_model_share::storage_interop::CrossSeedMatchedFile>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let rt = cloak_model_share::runtime::global_share_runtime();
+            val(rt.ingest_cross_seed_repo(&dir, &p.infohash_v2, &p.matched_files)
+                .map_err(|e| FfiError::failed("cross_seed_ingest_error", e))?)
         }
         "models.share_stop" => {
             let p = ffi_params!(default params; data_dir: Option<PathBuf>, share_id: Option<String>, id: Option<String>);

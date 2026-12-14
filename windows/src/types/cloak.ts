@@ -545,6 +545,7 @@ export interface LiveModelShareTransferDto {
   downloadedBytes: number; uploadedBytes: number; totalBytes: number;
   livePeers: number; downloadSpeedBps: number; uploadSpeedBps: number; uploadCapBps: number | null;
   error: string | null; updatedAt: string;
+  includePatterns?: string[];
 }
 export interface CommittedShareInstallDto {
   installId: string; artifactId: string; groupId: string; repoId?: string | null; licenseSpdx?: string | null; totalBytes: number; runtimeViewDir: string;
@@ -570,11 +571,85 @@ export interface OpenFaceAuditedItemDto {
   seederCount: number; trackerSeeders: number; trackerLeechers: number; health: string; hasTorrentBlob: boolean;
   locallyVerifiedWitnesses: number; validSignatureCount: number; trustBadge: string; pickleWarningFiles: string[];
   hasPythonCode?: boolean; pythonWarningFiles?: string[]; verifiedWitnessLabels?: string[];
+  isOfficialOrg?: boolean; typosquatOf?: string | null;
   seedingEligible: boolean; seedingDenialReason: string | null; summary: string; torrentUrl: string;
 }
 export interface OpenFaceBrowseResponseDto {
   mirrorUrl: string; total: number; items: OpenFaceAuditedItemDto[]; note: string;
+  nextOffset?: number; hasMore?: boolean;
   stats?: { total_repos: number; verified_repos: number; endangered_count: number; active_swarm_seeders: number; active_swarm_leechers: number } | null;
+}
+export interface OpenFaceSnapshotSyncDto {
+  fromCache: boolean; notModified: boolean; staleFallback: boolean;
+  sourceUrl: string; viaTor: boolean; cachePath: string; fetchedAt: string;
+  totalEntries: number; verifiedEntries: number; rejectedEntries: number;
+}
+export interface OpenFaceSha256HitDto {
+  source: string; repoId: string; repoType: string; revision: string; filePath: string;
+  sizeBytes: number; sha256: string; infohashV1: string; infohashV2: string;
+  license: string | null; locallyVerifiedWitnesses: number;
+}
+export interface PirateFaceSha256HitDto {
+  sha256: string; repoId: string; path: string; revision: string | null; infohash: string | null;
+}
+export interface Sha256ProvenanceResponseDto {
+  openfaceHits: OpenFaceSha256HitDto[];
+  piratefaceHits: PirateFaceSha256HitDto[];
+  piratefaceStatus?: "skipped" | "ok" | "unavailable" | "policyDenied" | string;
+  piratefaceError?: string | null;
+}
+export interface PirateFaceSpotlightDto {
+  repoId: string; infohash: string; magnet: string; license: string | null;
+  seeders: number; targetSeeders: number; progressPct: number; sizeBytes: number;
+  seedingEligible: boolean; openfaceWitnessVerified: boolean;
+  isOfficialOrg?: boolean; typosquatOf?: string | null;
+}
+export interface PirateFaceNeedsSeederDto { repoId: string; requestCount: number; }
+export interface PirateFaceMakerDto {
+  repoId: string; author: string; name: string; license: string | null;
+  paramLabel: string; sizeBytes: number; sizeLabel: string; format: string; revision: string;
+  seeders: number; leechers: number; trackerSeeders: number; dhtSeeders: number;
+  hfBacked: boolean; openfaceWitnessVerified: boolean;
+  isOfficialOrg?: boolean; typosquatOf?: string | null;
+}
+export interface PirateFaceHomeDto {
+  apiBase: string; viaTor: boolean;
+  spotlights: PirateFaceSpotlightDto[]; needsSeeders: PirateFaceNeedsSeederDto[]; makers: PirateFaceMakerDto[];
+  note: string;
+}
+export interface PirateFaceLookupDto {
+  apiBase: string; repoId: string; revision: string; source: string; status: string;
+  license: string | null; seeders: number; leechers: number; infohash: string; magnet: string;
+  torrentUrl: string | null; hfBacked: boolean; activeQuant: string | null;
+  files: { path: string; sha256: string }[];
+  quants: { quantId: string; label: string; revision: string; fileCount: number; weightFiles: string[]; pickleWarningFiles: string[]; hasPythonCode: boolean }[];
+  pickleWarningFiles: string[]; hasPythonCode: boolean; pythonWarningFiles: string[];
+  seedingEligible: boolean; openfaceWitnessVerified: boolean;
+  isOfficialOrg?: boolean; typosquatOf?: string | null;
+  manifestFingerprint?: string | null; note: string;
+}
+export interface HfCacheExportResultDto {
+  hubDir: string; repoCacheDir: string; blobsDir: string; snapshotPath: string;
+  repoId: string; revision: string; filesWritten: number; totalBytes: number;
+  cowClones: number; atomicCopies: number; refUpdated: boolean;
+}
+export interface DiscoveredModelRootDto { label: string; path: string; }
+export interface CrossSeedMatchedFileDto { manifestPath: string; localPath: string; sizeBytes: number; sha256: string; }
+export interface CrossSeedRepoMatchDto {
+  repoId: string; repoType: string; revision: string; infohashV1: string; infohashV2: string;
+  license: string | null; isOfficialOrg: boolean; typosquatOf?: string | null;
+  seedingEligible: boolean; seedingDenialReason: string | null;
+  fullMatch: boolean; alreadyInstalled: boolean;
+  matchedFiles: CrossSeedMatchedFileDto[]; matchedBytes: number; totalFiles: number; totalBytes: number;
+}
+export interface CrossSeedScanResultDto {
+  matches: CrossSeedRepoMatchDto[];
+  stats: { filesVisited: number; sizeCandidates: number; filesHashed: number; cacheHits: number; bytesHashed: number; matchedRepos: number; fullRepos: number; matchedBytes: number };
+  scannedDirs: string[];
+}
+export interface CrossSeedIngestResultDto {
+  installId: string; repoId: string; revision: string; infohashV1: string;
+  filesIngested: number; totalBytes: number; cowClones: number; atomicCopies: number; seedingEligible: boolean;
 }
 export interface LocalTorrentInspectDto {
   kind: "torrent" | "magnet";

@@ -3100,12 +3100,13 @@ rt_cmds! {
     async
     browse_openface_catalog(
         mirror_url: Option<String>, query: Option<String>, health: Option<String>, limit: Option<u32>, offset: Option<u32>,
-        max_size_bytes: Option<u64>, safe_only: Option<bool>, via_tor: Option<bool>, offline_snapshot_only: Option<bool>
+        max_size_bytes: Option<u64>, safe_only: Option<bool>, official_only: Option<bool>, via_tor: Option<bool>, offline_snapshot_only: Option<bool>
     ) -> Value, |rt| {
         let cfg = rt.door_state.config();
         let q = cloak_model_share::openface::OpenFaceBrowseQuery {
             mirror_url: mirror_url.clone(), query: query.unwrap_or_default(), repo_type: Some("model".into()), health,
-            sort_by: Some("seeders_desc".into()), limit: Some(limit.unwrap_or(25).clamp(1, 50)), offset, max_size_bytes, safe_only: safe_only.unwrap_or(false),
+            sort_by: Some("seeders_desc".into()), limit: Some(limit.unwrap_or(25).clamp(1, 50)), offset, max_size_bytes,
+            safe_only: safe_only.unwrap_or(false), official_only: official_only.unwrap_or(false),
         };
         if offline_snapshot_only.unwrap_or(false) {
             let data_dir = rt.data_dir.clone();
@@ -3121,7 +3122,17 @@ rt_cmds! {
     };
     sync_openface_snapshot(mirror_url: Option<String>, via_tor: Option<bool>, force_refresh: Option<bool>, offline_only: Option<bool>) -> Value, |rt| {
         let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
-        let res = cloak_model_share::snapshot::sync_openface_snapshot(&rt.data_dir, mirror_url.as_deref(), force_refresh.unwrap_or(false), offline_only.unwrap_or(false), share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor))
+        let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
+        let res = cloak_model_share::snapshot::sync_openface_snapshot(&rt.data_dir, mirror_url.as_deref(), force_refresh.unwrap_or(false), offline_only.unwrap_or(false), share_control_ctx(&cfg, tor_proxy.as_deref(), Some(tor_routed)))
+            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
+    };
+    find_openface_sha256(sha256: String, include_pirateface: Option<bool>, pirateface_api_base: Option<String>, via_tor: Option<bool>) -> Value, |rt| {
+        let cfg = rt.door_state.config();
+        let include_pf = include_pirateface.unwrap_or(false);
+        let tor_proxy = if include_pf { platform_io::tor_socks5h_proxy(rt) } else { None };
+        let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), Some(include_pf && via_tor.unwrap_or(false)));
+        let res = cloak_model_share::pirateface::find_sha256_provenance(&rt.data_dir, &sha256, include_pf, pirateface_api_base.as_deref(), ctx)
             .await.map_err(|e| AppError::Runtime(e.to_string()))?;
         platform_io::to_json_value(res)
     };
@@ -3154,10 +3165,11 @@ rt_cmds! {
     };
     start_openface_download(selection: cloak_model_share::openface::OpenFaceSelection, include_patterns: Option<Vec<String>>, use_p2p: bool, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool) -> Value, |rt| {
         let cfg = rt.door_state.config();
+        let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(Some(&selection.mirror_url));
         let st = cloak_model_share::runtime::global_share_runtime()
             .start_openface_download_with_options(cloak_model_share::runtime::OpenFaceDownloadRequest {
                 data_dir: rt.data_dir.clone(), selection, include_patterns: include_patterns.unwrap_or_default(), use_p2p,
-                allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: via_tor.unwrap_or(false),
+                allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: tor_routed,
                 profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
             }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
         platform_io::to_json_value(st)
@@ -3174,6 +3186,34 @@ rt_cmds! {
             .stop_transfers(&rt.data_dir, id.as_deref()).await.map_err(AppError::Runtime)?;
         Ok(json!({ "stopped": stopped }))
     };
+}
+
+rt_cmds! {
+    blocking
+    export_model_share_hf_cache(install_id: String, hub_dir: Option<String>, preserve_existing_ref: Option<bool>) -> Value, |rt| {
+        let hub = hub_dir.map(PathBuf::from);
+        let res = cloak_model_share::storage_interop::export_install_to_hf_cache(&rt.data_dir, &install_id, hub.as_deref(), preserve_existing_ref.unwrap_or(false))
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
+    };
+    scan_cross_seed_dirs(dirs: Vec<String>, min_anchor_bytes: Option<u64>) -> Value, |rt| {
+        let paths: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
+        let res = cloak_model_share::storage_interop::scan_local_dirs_for_cross_seed(&rt.data_dir, &paths, min_anchor_bytes)
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
+    };
+    ingest_cross_seed_match(infohash_v2: String, matched_files: Vec<cloak_model_share::storage_interop::CrossSeedMatchedFile>) -> Value, |rt| {
+        let res = cloak_model_share::runtime::global_share_runtime()
+            .ingest_cross_seed_repo(&rt.data_dir, &infohash_v2, &matched_files)
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
+        platform_io::to_json_value(res)
+    };
+}
+
+#[tauri::command]
+async fn list_cross_seed_roots() -> Result<Value, AppError> {
+    let res = tokio::task::spawn_blocking(cloak_model_share::storage_interop::discover_default_model_dirs).await?;
+    platform_io::to_json_value(res)
 }
 
 #[tauri::command]
@@ -4420,7 +4460,7 @@ pub fn run() {
             list_vault_wallets, create_local_wallet, export_cloakvault, inspect_cloakvault, import_cloakvault, get_wallet_balances, quote_chain_bridge, execute_chain_bridge, list_bridge_transfers, refresh_bridge_transfer_status,
             list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
             list_pinned_model_artifacts, pin_model_artifact, remove_pinned_model_artifact, set_active_pinned_model_artifact, inspect_local_gguf, inspect_hf_gguf_repo, search_hf_gguf_repos, run_local_model_smoke_check, install_hf_model_artifact,
-            get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, sync_openface_snapshot, get_pirateface_home, lookup_pirateface_repo, start_pirateface_download, start_openface_download, start_model_share_seed, stop_model_share,
+            get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, sync_openface_snapshot, find_openface_sha256, get_pirateface_home, lookup_pirateface_repo, start_pirateface_download, start_openface_download, start_model_share_seed, stop_model_share, export_model_share_hf_cache, list_cross_seed_roots, scan_cross_seed_dirs, ingest_cross_seed_match,
             get_platform_isolation_posture, run_local_model_extended_eval, compare_local_model_profiles, check_local_offline_readiness, export_model_recipe_bundle, import_model_recipe_bundle, build_owned_device_scope,
             download_gguf_model, pause_gguf_download, cancel_gguf_download, download_unfiltered_adapter, delete_gguf_model, started_commands, show_gguf_model,
             get_managed_llama_status, start_managed_llama, stop_managed_llama, get_phase3_runtime_status, start_tor_daemon, stop_tor_daemon, start_zkapi_vm, stop_zkapi_vm,

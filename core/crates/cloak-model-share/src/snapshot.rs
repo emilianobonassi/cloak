@@ -16,11 +16,11 @@ use url::Url;
 
 use crate::openface::{
     ControlPlaneContext, DEFAULT_OPENFACE_MIRROR, OPENFACE_TOR_ONION_HOST, OpenFaceBrowseQuery,
-    OpenFaceBrowseResponse, OpenFaceBrowseRow, OpenFaceDownloadFile, OpenFaceError, OpenFaceStats,
-    approved_openface_witness_keys_for_transport, audit_openface_entry_for_transport,
-    build_control_plane_client, check_control_plane_policy, count_openface_witnesses,
-    get_with_mirror_failover, has_invalid_attestation, is_valid_tor_v3_onion_host,
-    mirror_candidates, read_bounded_bytes, read_listing_for_transport,
+    OpenFaceBrowseResponse, OpenFaceBrowseRow, OpenFaceCatalogEntry, OpenFaceDownloadFile,
+    OpenFaceError, OpenFaceStats, approved_openface_witness_keys_for_transport,
+    audit_openface_entry_for_transport, build_control_plane_client, check_control_plane_policy,
+    count_openface_witnesses, get_with_mirror_failover, has_invalid_attestation,
+    is_valid_tor_v3_onion_host, mirror_candidates, read_bounded_bytes, read_listing_for_transport,
     validate_openface_mirror_url_with_tor,
 };
 
@@ -409,6 +409,60 @@ pub async fn sync_openface_snapshot(
     })
 }
 
+/// Loads all verified `OpenFaceCatalogEntry` objects from the local snapshot cache,
+/// enforcing pinned Ed25519 witness verification for official mirrors (`storage_interop`).
+pub(crate) fn load_verified_snapshot_entries(
+    data_dir: &Path,
+) -> Result<(Vec<OpenFaceCatalogEntry>, String, bool), OpenFaceError> {
+    let (_, snap_path, meta_path) = cache_paths(data_dir);
+    let raw = fs::read(&snap_path).map_err(|_| {
+        OpenFaceError::Io("No cached OpenFace snapshot on disk yet. Click Sync Snapshot once first.".into())
+    })?;
+    let meta: Option<SnapshotMeta> = fs::read(&meta_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let source_url = meta
+        .as_ref()
+        .map(|m| m.source_url.clone())
+        .unwrap_or_else(|| DEFAULT_OPENFACE_MIRROR.into());
+    let via_tor = meta.as_ref().is_some_and(|m| m.via_tor);
+    let approved = approved_openface_witness_keys_for_transport(&source_url, via_tor);
+    let enforce_witness = !approved.is_empty();
+
+    let mut entries = Vec::new();
+    let mut seen_v2 = BTreeSet::new();
+    let (mut verified, mut rejected) = (0usize, 0usize);
+    for line in raw.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_bytes(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(listing) = read_listing_for_transport(&source_url, trimmed, via_tor) else {
+            rejected += 1;
+            continue;
+        };
+        if has_invalid_attestation(&listing.entry.manifest) {
+            rejected += 1;
+            continue;
+        }
+        if enforce_witness && count_openface_witnesses(&listing.entry.manifest, approved).trusted_witnesses == 0 {
+            rejected += 1;
+            continue;
+        }
+        verified += 1;
+        let key = listing.entry.manifest.infohash_v2.to_ascii_lowercase();
+        if seen_v2.insert(key) {
+            entries.push(listing.entry);
+        }
+    }
+    if enforce_witness && verified == 0 && rejected > 0 {
+        return Err(OpenFaceError::VerificationFailed(format!(
+            "snapshot failed Ed25519 witness verification ({rejected} entries rejected)"
+        )));
+    }
+    Ok((entries, source_url, via_tor))
+}
+
 /// Zero-network, zero-query-leak local search across the verified cached OpenFace snapshot.
 pub fn search_local_snapshot(
     data_dir: &Path,
@@ -462,14 +516,33 @@ pub fn search_local_snapshot(
         if query.safe_only && (!row.item.pickle_warning_files.is_empty() || row.item.has_python_code) {
             continue;
         }
+        if query.official_only && !row.item.is_official_org {
+            continue;
+        }
         filtered.push(row);
     }
-    filtered.sort_by(|a, b| {
-        b.item
-            .seeder_count
-            .cmp(&a.item.seeder_count)
-            .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-    });
+    // OpenFace v0.4.0 relevance ranking when a search query is active: boost exact org matches,
+    // curated Official Orgs, and clean non-pickle/non-Python repos above unverified/risky forks.
+    if q_lower.is_empty() {
+        filtered.sort_by(|a, b| {
+            b.item
+                .seeder_count
+                .cmp(&a.item.seeder_count)
+                .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
+        });
+    } else {
+        filtered.sort_by(|a, b| {
+            let score = |row: &OpenFaceBrowseRow| -> (u8, u8, u8, u64) {
+                let exact_org = u8::from(
+                    crate::orgs::repo_org_prefix(&row.item.repo_id).eq_ignore_ascii_case(&q_lower),
+                );
+                let official = u8::from(row.item.is_official_org);
+                let clean = u8::from(row.item.pickle_warning_files.is_empty() && !row.item.has_python_code);
+                (exact_org, official, clean, row.item.seeder_count)
+            };
+            score(b).cmp(&score(a)).then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
+        });
+    }
     let total = filtered.len() as u64;
     let offset = query.offset.unwrap_or(0) as usize;
     let limit = query.limit.unwrap_or(25).clamp(1, 100) as usize;
