@@ -186,6 +186,8 @@ pub struct ReceiptEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phala: Option<PhalaSummary>,
     pub prior_turn_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_evidence_note: Option<String>,
     pub provider_name: String,
     #[serde(rename = "receiptID")]
     pub receipt_id: ReceiptId,
@@ -566,7 +568,7 @@ mod tests {
         ReceiptEntry {
             degraded_notice: None, destination: "Venice AI · llama-3.3-70b".into(), model_name: "llama-3.3-70b".into(),
             near_signature: None, observation_bounds: None, outgoing_text_sha256: sha256_hex(b"Summarize [PERSON 1]'s draft"), phala: None, prior_turn_count: 1,
-            provider_name: "Venice AI".into(), receipt_id: ReceiptId::parse("11111111-2222-4333-8444-55555555aaaa").unwrap(),
+            provider_evidence_note: None, provider_name: "Venice AI".into(), receipt_id: ReceiptId::parse("11111111-2222-4333-8444-55555555aaaa").unwrap(),
             replaced_kinds: vec!["PERSON".into()], replacement_count: 1, restored_placeholder_count: 1, rewritten_locally: true,
             sent_at: ReceiptTime::parse("2026-12-06T15:30:00Z").unwrap(), spending_detail: "0.0125 DIEM · Venice account".into(),
             spending_method: "Venice API key".into(), transport: "Tor · Venice AI".into(),

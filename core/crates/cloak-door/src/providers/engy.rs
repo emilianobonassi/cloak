@@ -52,12 +52,27 @@ impl OpenAiCompatHooks for EngyHooks {
     }
 }
 
+fn is_non_empty_proof_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.chars().any(char::is_control)
+        && !matches!(trimmed.to_ascii_lowercase().as_str(), "false" | "none" | "null" | "0")
+}
+
 /// Extracts TOPLOC proof receipt metadata from response headers or completion JSON.
-/// ALWAYS returns `EvidenceStatus::ProofReceivedUnverified` when a proof is present.
+/// ALWAYS returns `EvidenceStatus::ProofReceivedUnverified` when a non-empty proof is present.
 pub fn extract_toploc_evidence(headers: &BTreeMap<String, String>, body: &[u8]) -> EvidenceStatus {
-    let has_hdr = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-engy-toploc-proof") && !v.trim().is_empty());
-    let has_body = serde_json::from_slice::<Value>(body).ok()
-        .is_some_and(|v| v.get("toploc_proof").or_else(|| v.pointer("/engy/toploc_proof")).is_some_and(|p| !p.is_null()));
+    let has_hdr = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("x-engy-toploc-proof") && is_non_empty_proof_str(v)
+    });
+    let has_body = serde_json::from_slice::<Value>(body).ok().is_some_and(|v| {
+        v.get("toploc_proof").or_else(|| v.pointer("/engy/toploc_proof")).is_some_and(|p| match p {
+            Value::String(s) => is_non_empty_proof_str(s),
+            Value::Object(m) => !m.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            _ => false,
+        })
+    });
     if has_hdr || has_body {
         EvidenceStatus::ProofReceivedUnverified { kind: "toploc".into(), note: TOPLOC_UNVERIFIED_NOTE.into() }
     } else {

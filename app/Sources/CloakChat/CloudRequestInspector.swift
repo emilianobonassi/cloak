@@ -303,6 +303,17 @@ public enum CloudRequestInspector {
         return cleaned.count == 1 ? "Possible \(first) detected. Nothing sent." : "Possible \(cleaned.joined(separator: ", ")) detected. Nothing sent."
     }
 
+    public static func parseCompatEvidenceNote(from postprocessJSON: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: postprocessJSON) as? [String: Any],
+              let ev = root["evidenceStatus"] as? [String: Any],
+              (ev["status"] as? String) == "proofReceivedUnverified" else { return nil }
+        let kind = ((ev["kind"] as? String) ?? "proof").uppercased()
+        let note = (ev["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return note.isEmpty
+            ? "\(kind) proof received (not locally verified)."
+            : "\(kind) proof received (not locally verified) — \(note)"
+    }
+
     public static func buildLinkedContinuation(question: String, localAnswerExcerpt: String? = nil, sourceConversation: Conversation, sourceTurn: Turn) -> (conversation: Conversation, draft: String, includedContext: CloudIncludedContext) {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines), ex = localAnswerExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let draft = ex.isEmpty ? q : "\(q)\n\nFor comparison, here is an earlier draft answer I want you to improve or check:\n\(ex)"

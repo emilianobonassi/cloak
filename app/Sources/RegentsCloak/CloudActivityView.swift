@@ -157,14 +157,10 @@ struct CloudActivityView: View {
     }
     @ViewBuilder
     private func providerIcon(for id: String, size: CGFloat) -> some View {
-        switch id.lowercased() {
-        case "boundless": CloudProviderLogo(provider: .boundless, size: size)
-        case "near": CloudProviderLogo(provider: .near, size: size)
-        case "pearl": CloudProviderLogo(provider: .pearl, size: size)
-        case "surplus": CloudProviderLogo(provider: .surplus, size: size)
-        case "venice": CloudProviderLogo(provider: .venice, size: size)
-        case "zkapi": CloudProviderLogo(provider: .zkapi, size: size)
-        default: Image(systemName: "cloud").font(.caption).foregroundStyle(tint(for: id)).frame(width: size).accessibilityHidden(true)
+        if let tab = SettingsView.CloudProviderTab.allProviders.first(where: { $0.taxonomyID == id.lowercased() }) {
+            CloudProviderLogo(provider: tab, size: size)
+        } else {
+            Image(systemName: "cloud").font(.caption).foregroundStyle(tint(for: id)).frame(width: size).accessibilityHidden(true)
         }
     }
     private func tint(for id: String) -> Color { switch id { case "venice": .purple; case "boundless": .blue; case "near": .teal; case "pearl": .mint; case "zkapi": .indigo; default: .secondary } }

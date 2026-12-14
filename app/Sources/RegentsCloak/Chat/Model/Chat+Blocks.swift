@@ -80,7 +80,7 @@ extension Chat {
                     return "Orbio Incognito accepts a single prompt per chat. Start a new chat or switch to Orbio Gateway."
                 }
                 if provider == .chutes && settings.chutesE2EEEnabled {
-                    return "Chutes Attested E2EE is not yet available (blocked 501). Turn off E2EE in Cloud AI → Chutes to use Standard HTTPS."
+                    return "Chutes encrypted sessions aren't available yet, so sending is paused. Turn off Require encrypted enclave in Cloud → Chutes to use Standard HTTPS."
                 }
                 if !compatIsReady(provider) {
                     return switch provider {

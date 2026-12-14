@@ -192,10 +192,15 @@ extension Chat {
                 runSendTask(turn) {
                     do {
                         let reqData = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: false)
-                        let resData = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
+                        let (resData, evidenceNote) = try await AppDelegate.compatDoorHTTPWithEvidence(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
                         guard !Task.isCancelled else {
                             self.sent(turn, in: id, answer: nil, tokens: nil)
                             return
+                        }
+                        if let evidenceNote {
+                            self.sentCloudReceipts[turn]?.providerEvidenceNote = evidenceNote
+                        } else if provider == .engy && self.settings.engyRequestTOPLOC {
+                            self.sentCloudReceipts[turn]?.providerEvidenceNote = "TOPLOC proof was requested, but none was returned by Engy."
                         }
                         let (rawText, tokens, cachedTokens) = Self.parseCompatCompletion(resData)
                         guard !rawText.isEmpty else {

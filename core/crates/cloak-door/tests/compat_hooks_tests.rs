@@ -37,6 +37,40 @@ fn compat_hooks_enforce_openrouter_engy_prime_and_chutes_fail_closed() {
     let err503 = compat_postprocess(DoorRoute::Engy, &engy_cfg, 503, false, b"no worker").unwrap_err();
     assert_eq!(err503.code, "engy_no_eligible_worker");
 
+    // Engy TOPLOC rejects empty, whitespace, boolean false, control-char, and empty object/array payloads.
+    for bogus_hdr in ["", "   ", "false", "null", "none", "0", "bad\x07ctrl"] {
+        let hdrs = BTreeMap::from([("x-engy-toploc-proof".into(), bogus_hdr.into())]);
+        let (_, ev) = compat_postprocess_with_evidence(DoorRoute::Engy, &engy_cfg, 200, false, &hdrs, br#"{"toploc_proof":false}"#).unwrap();
+        assert_eq!(ev, EvidenceStatus::None, "bogus header {bogus_hdr:?} must not trigger ProofReceivedUnverified");
+    }
+    for bogus_body in [br#"{"toploc_proof":""}"#.as_slice(), br#"{"toploc_proof":"   "}"#, br#"{"toploc_proof":{}}"#, br#"{"engy":{"toploc_proof":[]}}"#] {
+        let (_, ev) = compat_postprocess_with_evidence(DoorRoute::Engy, &engy_cfg, 200, false, &BTreeMap::new(), bogus_body).unwrap();
+        assert_eq!(ev, EvidenceStatus::None);
+    }
+    let (_, obj_ev) = compat_postprocess_with_evidence(DoorRoute::Engy, &engy_cfg, 200, false, &BTreeMap::new(), br#"{"engy":{"toploc_proof":{"hash":"0xdeadbeef"}}}"#).unwrap();
+    assert!(matches!(obj_ev, EvidenceStatus::ProofReceivedUnverified { ref kind, .. } if kind == "toploc"));
+
+    // DeepInfra annotates third-party routed models honestly while preserving direct models.
+    let di_raw = br#"{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V3","owned_by":"deepinfra"},{"id":"openai/gpt-5","owned_by":"openai"},{"id":"anthropic/claude-sonnet-4","owned_by":"anthropic"}]}"#;
+    let di_norm: serde_json::Value = serde_json::from_slice(&compat_postprocess(DoorRoute::DeepInfra, &CloudRouteSettings::default(), 200, true, di_raw).unwrap()).unwrap();
+    assert_eq!(di_norm["data"].as_array().unwrap().len(), 3);
+    assert!(di_norm["data"][0].get("thirdPartyRouted").is_none());
+    assert_eq!(di_norm["data"][1]["thirdPartyRouted"], json!(true));
+    assert_eq!(di_norm["data"][2]["hostBadge"], json!("Third-party (not direct ZDR)"));
+    assert!(compat_postprocess(DoorRoute::DeepInfra, &CloudRouteSettings::default(), 200, true, b"not-json").is_err());
+
+    // All 5 long-tail routes refuse HTTP 302 redirects fail-closed with redirect_refused.
+    for route in [DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::PrimeInference, DoorRoute::Chutes, DoorRoute::Engy] {
+        let redir = compat_postprocess(route, &CloudRouteSettings::default(), 302, false, b"").unwrap_err();
+        assert_eq!(redir.code, "redirect_refused");
+        let unauth = compat_postprocess(route, &CloudRouteSettings::default(), 401, false, br#"{"error":{"message":"bad key"}}"#).unwrap_err();
+        assert_eq!(unauth.code, "provider_unauthorized");
+        let limited = compat_postprocess(route, &CloudRouteSettings::default(), 429, false, b"").unwrap_err();
+        assert_eq!(limited.code, "rate_limited");
+        let srv = compat_postprocess(route, &CloudRouteSettings::default(), 500, false, b"boom").unwrap_err();
+        assert_eq!(srv.code, "provider_upstream_error");
+    }
+
     // Prime forwards x-prime-team-id and filters out Prime Gateway models when show_gateway=false.
     let prime_cfg = CloudRouteSettings { prime_team_id: Some("team-9".into()), prime_show_gateway_models: false, ..Default::default() };
     let prime_req = compat_prepare_request(DoorRoute::PrimeInference, &prime_cfg, "/models", "GET", None).unwrap();

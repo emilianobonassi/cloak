@@ -259,6 +259,7 @@ extension Chat {
                 }
             }
             var tags: [String] = []
+            if let badge = (obj["hostBadge"] as? String), !badge.isEmpty { tags.append(badge) }
             if let ctx, ctx > 0 { tags.append(ctx >= 1_000_000 ? "\(ctx / 1_000_000)M ctx" : "\(ctx / 1_000)K ctx") }
             if (obj["supports_tools"] as? Bool) == true { tags.append("Tools") }
             if let owner = (obj["owned_by"] as? String)?.split(separator: ":").last.map(String.init), !owner.isEmpty, tags.isEmpty { tags.append(owner) }

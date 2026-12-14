@@ -170,6 +170,14 @@ struct SentCloudReceiptSheet: View {
                         }
                     }
 
+                    if let evidenceNote = receipt.providerEvidenceNote, !evidenceNote.isEmpty {
+                        let missing = evidenceNote.localizedCaseInsensitiveContains("none was returned")
+                        InspectorCard("Provider Proof", symbol: "doc.badge.ellipsis") {
+                            StatusPill(missing ? "Not returned" : "Received · Not verified", .attention).fixedSize()
+                            Text(verbatim: evidenceNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
                     InspectorCard("Outgoing message", symbol: "arrow.up.doc") { OutgoingMessageBox(text: receipt.outgoingText) }
                     InspectorReplacementsCard(count: receipt.replacementCount, replacements: receipt.replacements, disclaimer: nil, memoryNote: nil, isExpanded: $showAliasMap)
                     InspectorContextCard(context: receipt.includedContext, wireMessages: receipt.wireMessages, showPrivateTerms: false, isExpanded: $showIncludedMessages)

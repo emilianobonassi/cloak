@@ -43,6 +43,7 @@ fn sample_phala_entry() -> TrustReceiptEntry {
         outgoing_text_sha256: sha256_hex(b"Explain [ORG 1] enclave proof"),
         phala: Some(sample_phala_summary()),
         prior_turn_count: 0,
+        provider_evidence_note: None,
         provider_name: "Phala".into(),
         receipt_id: ReceiptId::parse("33333333-4444-4555-8666-77777777cccc").unwrap(),
         replaced_kinds: vec!["ORG".into()],
@@ -155,4 +156,53 @@ fn phala_receipt_bundle_verifies_intact_and_detects_phala_tampering() {
             ReceiptBundleCheck::Altered
         );
     }
+}
+
+#[test]
+fn provider_evidence_note_serializes_in_sorted_keys_order_and_detects_tampering() {
+    let mut entry = sample_phala_entry();
+    entry.phala = None;
+    entry.provider_name = "Engy".into();
+    entry.destination = "Engy · Llama-3.3-70B-Instruct".into();
+    entry.provider_evidence_note = Some(
+        "TOPLOC proof received (not locally verified) — Verifying TOPLOC requires rerunning the model on suitable hardware.".into(),
+    );
+
+    let raw = serde_json::to_string(&entry).unwrap();
+    let p_prior = raw.find("\"priorTurnCount\":").unwrap();
+    let p_note = raw.find("\"providerEvidenceNote\":").unwrap();
+    let p_name = raw.find("\"providerName\":").unwrap();
+    assert!(
+        p_prior < p_note && p_note < p_name,
+        "providerEvidenceNote must serialize strictly between priorTurnCount and providerName: {raw}"
+    );
+
+    let bundle = ReceiptBundle::build(
+        vec![entry],
+        sample_build(),
+        None,
+        ReceiptTime::parse("2026-12-14T18:00:00Z").unwrap().as_datetime(),
+    )
+    .unwrap();
+    let bytes = bundle.to_mac_pretty_json().unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert_eq!(
+        verify_receipt_bundle_bytes(&bytes),
+        ReceiptBundleCheck::Intact {
+            entry_count: 1,
+            release: "0.11.0".into(),
+            security_profile: "Cloud allowed".into(),
+            bundle_sha256: bundle.bundle_sha256.clone(),
+            verified_near_signatures: 0,
+            tee_attested_model: None,
+            usage_totals: Default::default(),
+        }
+    );
+
+    let tampered = text.replacen("not locally verified", "locally verified", 1);
+    assert_ne!(tampered, text);
+    assert_eq!(
+        verify_receipt_bundle_bytes(tampered.as_bytes()),
+        ReceiptBundleCheck::Altered
+    );
 }

@@ -254,11 +254,11 @@ struct PrivateCloudPane: View {
     private static let compatMeta: [SettingsView.CloudProviderTab: (id: String, kc: ProviderKeychain, route: Door.MacRoute, note: String)] = [
         .primeInference: ("prime_inference", .prime, .primeInference, "Prime Hosted vs Prime Gateway provenance is kept separate. Local spend caps apply on this Mac only."),
         .openRouter: ("openrouter", .openrouter, .openRouter, "Hard provider allowlist (allow_fallbacks: false), plugins disabled by default, zero attribution headers by default."),
-        .engy: ("engy", .engy, .engy, "Independent Certified ZDR, region, and TOPLOC proof toggles. Fails closed on 503; TOPLOC checks model math, not TEE privacy."),
-        .deepInfra: ("deepinfra", .deepinfra, .deepInfra, "Direct OpenAI-compatible serving host. Direct-host ZDR excludes third-party models."),
+        .engy: ("engy", .engy, .engy, "Independent zero-retention, region, and TOPLOC proof toggles. Stops instead of relaxing constraints if no matching worker is available; TOPLOC checks model math, not hardware privacy."),
+        .deepInfra: ("deepinfra", .deepinfra, .deepInfra, "Direct OpenAI-compatible serving host. Direct-host zero retention excludes third-party routed models (tagged in the model picker)."),
         .akashMl: ("akashml", .akashml, .akashMl, "Direct AkashML host. Transient inputs with up to 30-day error-log exception; verification status: none."),
         .malibu: ("malibu", .malibu, .malibu, "Apple Silicon provider network (1M free tokens/day on GLM 5.3 Flash Uncensored). Serving hosts see plaintext; weight hashes are verified, not compute integrity or TEE proofs."),
-        .chutes: ("chutes", .chutes, .chutes, "Standard HTTPS is active — selecting a TEE model here does NOT enable client-side encryption. Enabling E2EE fails closed with zero fallback."),
+        .chutes: ("chutes", .chutes, .chutes, "Standard HTTPS is active — selecting a TEE model here does not enable client-side encryption. Requiring encrypted enclaves pauses chat instead of falling back."),
         .pearl: ("pearl", .pearl, .pearl, "Prepaid USD credits (HTTP 402 on exhaustion). Store prompts: Unknown / user declared — verify in platform.pearlresearch.ai. Dynamic GET /models with zero silent fallback."),
     ]
 
@@ -284,7 +284,7 @@ struct PrivateCloudPane: View {
         Section { PrivacyFactMatrixView(providerID: providerID, context: ctx) }
         Section {
             CloudAPIKeyRow(ops: .forCompat(id: providerID, keychain: keychain, route: route, label: activeProvider.title, allowNetwork: settings.effectiveSecurityProfile.allowsTokenInference, torBlocked: (providerID == "prime_inference" && settings.primeTor && !running) || (providerID == "pearl" && settings.pearlTor && !running), chutesE2EE: providerID == "chutes" && settings.chutesE2EEEnabled))
-        } footer: { Text(providerID == "chutes" && settings.chutesE2EEEnabled ? "Attested ML-KEM-768 E2EE is required — chat sends fail closed with HTTP 501 until E2EE session negotiation is wired." : note) }
+        } footer: { Text(providerID == "chutes" && settings.chutesE2EEEnabled ? "Encrypted enclave sessions aren't available yet — Chutes chat stays paused instead of falling back to Standard HTTPS." : note) }
         compatRoutingSection(providerID: providerID)
     }
 
@@ -319,7 +319,8 @@ struct PrivateCloudPane: View {
             } header: { Text("Routing & ZDR") } footer: { Text("Always disables plugins by default. Verify Safety Retention is off at [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy) for strict ZDR.") }
         case "engy":
             Section {
-                Toggle("Require Certified ZDR (fail-closed 503)", isOn: $settings.engyRequireZDR); Toggle("Request TOPLOC proof (unverified)", isOn: $settings.engyRequestTOPLOC)
+                Toggle("Require Certified Zero Retention", isOn: $settings.engyRequireZDR).tip("Sends provider.zdr = true and fails closed on HTTP 503 if no eligible worker exists.")
+                Toggle("Request TOPLOC proof (unverified)", isOn: $settings.engyRequestTOPLOC).tip("Requests a TOPLOC proof receipt. Cloak records it as received (not locally verified).")
                 LabeledContent("Allowed regions") {
                     TextField("", text: Binding(get: { engyRegionsDraft }, set: { raw in
                         engyRegionsDraft = raw
@@ -334,10 +335,13 @@ struct PrivateCloudPane: View {
                     }), prompt: Text("e.g. eu, us")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220)
                 }
                 if let routingWarning { Text(verbatim: routingWarning).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-            } header: { Text("Routing & ZDR") } footer: { Text("Sends provider.{zdr, regions, require_proof} and fails closed on HTTP 503 if no eligible worker exists.") }
-        case "akashml":
+            } header: { Text("Routing & Zero Retention") } footer: { Text("If no Engy worker matches your retention or region settings, Cloak stops instead of relaxing them. TOPLOC proofs are recorded as unverified.") }
+        case "deepinfra", "akashml":
             Section("Default Model") {
-                LabeledContent("Chat model") { Text(verbatim: settings.compatModel(for: .akashMl)).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+                LabeledContent("Chat model") {
+                    Text(verbatim: settings.compatModel(for: providerID == "deepinfra" ? .deepInfra : .akashMl))
+                        .font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
             }
         case "malibu":
             Section {
@@ -363,8 +367,12 @@ struct PrivateCloudPane: View {
                 Text("New Malibu accounts include 1M free tokens/day on GLM 5.3 Flash Uncensored. Attribution headers are off by default and disabled outside All modes.")
             }
         case "chutes":
-            Section { Toggle("Require Attested ML-KEM-768 E2EE (fail-closed)", isOn: $settings.chutesE2EEEnabled) }
-                header: { Text("Transport") } footer: { Text("Live E2EE session negotiation is not yet wired; turning this on blocks Standard HTTPS fallback with HTTP 501.") }
+            Section {
+                Toggle("Require encrypted enclave (E2EE)", isOn: $settings.chutesE2EEEnabled)
+                    .tip("Requires attested ML-KEM-768 E2EE. Fails closed with HTTP 501 until live session negotiation ships.")
+            } header: { Text("Transport") } footer: {
+                Text("End-to-end encrypted sessions aren't available yet. Turning this on pauses Chutes chat instead of falling back to Standard HTTPS.")
+            }
         case "pearl":
             let residency = PearlResidency(rawValue: settings.pearlResidency) ?? .global
             let posture = PearlStorePromptsPosture(rawValue: settings.pearlStorePrompts) ?? .unknownUserDeclared
@@ -562,7 +570,7 @@ private struct CloudAPIKeyRow: View {
                 }
                 let preview = firstModel.map { " · e.g. \($0)" } ?? ""
                 if ops.chutesE2EE {
-                    testStatus = (false, "E2EE required (chat blocked 501) · HTTPS catalog only (\(PearlFormatting.formatLatencyMs(ms)) · \(countLabel))")
+                    testStatus = (false, "Catalog reachable over HTTPS (\(PearlFormatting.formatLatencyMs(ms)) · \(countLabel)) · Chat stays paused while E2EE is required.")
                 } else if count == 0 {
                     testStatus = (false, "Catalog reachable · \(PearlFormatting.formatLatencyMs(ms)) · 0 models returned")
                 } else {
@@ -581,12 +589,11 @@ private struct CloudAPIKeyRow: View {
         VStack(alignment: .trailing, spacing: 4) {
             if !loaded {
                 ProgressView().controlSize(.small).accessibilityLabel("Checking")
-            } else if readFailed && !ops.inlineLabel {
-                HStack(spacing: 4) {
-                    StatusPill("Couldn't check", .attention)
-                    SymbolButton("Try Again", symbol: "arrow.clockwise") {
-                        Task { await loadStatus() }
-                    }.overhanging()
+            } else if readFailed {
+                HStack(spacing: 6) {
+                    if ops.inlineLabel { Text(verbatim: "\(ops.label) API Key").lineLimit(1); Spacer(minLength: 8) }
+                    StatusPill("Couldn't check", .attention).fixedSize()
+                    SymbolButton("Try Again", symbol: "arrow.clockwise") { Task { await loadStatus() } }.overhanging()
                 }
             } else if hasKey && !replacing && draft.isEmpty {
                 let titleRow = HStack(spacing: 8) {
@@ -594,7 +601,7 @@ private struct CloudAPIKeyRow: View {
                         Text(verbatim: "\(ops.label) API Key").lineLimit(1)
                     }
                     StatusPill(
-                        ops.chutesE2EE ? "E2EE blocked (501)" : "Saved",
+                        ops.chutesE2EE ? "E2EE unavailable" : "Saved",
                         ops.chutesE2EE ? .attention : .ready
                     ).fixedSize()
                 }

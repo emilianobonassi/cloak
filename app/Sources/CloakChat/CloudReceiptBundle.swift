@@ -90,7 +90,7 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
         public let replacementCount: Int; public let replacedKinds: [String]; public let restoredPlaceholderCount: Int
         public let outgoingTextSHA256: String; public let priorTurnCount: Int
         public let spendingMethod, spendingDetail: String; public let degradedNotice: String?
-        public let nearSignature: SignatureSummary?; public let phala: PhalaSummary?; public let usage: CloudUsageReceipt?
+        public let nearSignature: SignatureSummary?; public let phala: PhalaSummary?; public let providerEvidenceNote: String?; public let usage: CloudUsageReceipt?
         public let observationBounds: ObservationBounds?
 
         public init(from receipt: SentCloudReceipt) {
@@ -105,6 +105,7 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
             degradedNotice = receipt.degradedNotice
             nearSignature = receipt.nearSignature.map(SignatureSummary.init(from:))
             phala = receipt.phala.map(PhalaSummary.init(from:))
+            providerEvidenceNote = receipt.providerEvidenceNote
             usage = receipt.usage
             let execScope: String? = if receipt.nearSignature?.isVerified == true {
                 "Verified NEAR response signature (see provider attestation scope)."

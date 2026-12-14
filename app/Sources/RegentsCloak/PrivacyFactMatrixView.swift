@@ -68,7 +68,7 @@ struct PrivacyFactMatrixView: View {
         if let info {
             let m = info.privacyMatrix
             VStack(alignment: .leading, spacing: 6) {
-                Text("Privacy Fact Matrix · \(info.displayName)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(verbatim: "Privacy Fact Matrix · \(info.displayName)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 fact("Execution", formatCamel(m.executionLocation))
                 fact("Account linkage", formatCamel(m.accountLinkage))
                 fact("Retention", m.retentionPolicy.kind.label)
@@ -128,7 +128,7 @@ struct ProviderPrivacyModesView: View {
             ForEach(modes) { mode in
                 VStack(alignment: .leading, spacing: 4) {
                     TMFlowLayout(spacing: 5) {
-                        Text(mode.label).font(.caption.weight(.medium)).foregroundStyle(mode.runnable ? .primary : .secondary)
+                        Text(verbatim: mode.label).font(.caption.weight(.medium)).foregroundStyle(mode.runnable ? .primary : .secondary)
                         if !mode.runnable && mode.enforcedTags.isEmpty && mode.upstreamTags.isEmpty { Text("Off").font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule()) }
                         ForEach(mode.enforcedTags) { tag in let c = tag.color(for: colorScheme)
                             HStack(spacing: 4) { Circle().fill(c).frame(width: 6, height: 6); Text(tag.title).font(.caption2.weight(.semibold)) }
@@ -139,9 +139,9 @@ struct ProviderPrivacyModesView: View {
                                 .overlay(Capsule().strokeBorder(c.opacity(0.55), style: StrokeStyle(lineWidth: 0.9, dash: [3, 2])))
                                 .tip("Supported upstream by the provider, but not yet verified or enforced by Cloak (never satisfies filters).")
                         }
-                        if let badge = mode.nonPrivacyBadge { Text(badge).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule()) }
+                        if let badge = mode.nonPrivacyBadge { Text(verbatim: badge).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule()) }
                     }
-                    if let caveat = mode.caveat { Text(caveat).font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true) }
+                    if let caveat = mode.caveat { Text(verbatim: caveat).font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true) }
                 }
             }
         }

@@ -1,15 +1,39 @@
 //! DeepInfra (`https://api.deepinfra.com/v1/openai`) direct host provider adapter.
 
-use crate::openai_compat::OpenAiCompatHooks;
+use serde_json::{Value, json};
+use crate::{error::DoorFailure, openai_compat::OpenAiCompatHooks};
 
 pub const DEEPINFRA_API_BASE: &str = "https://api.deepinfra.com/v1/openai";
+pub const DEEPINFRA_THIRD_PARTY_BADGE: &str = "Third-party (not direct ZDR)";
 
 #[derive(Debug, Clone, Default)]
 pub struct DeepInfraHooks;
 
+fn is_third_party_model(id: &str, owner: Option<&str>) -> bool {
+    let id_l = id.trim().to_ascii_lowercase();
+    let owner_l = owner.map(|o| o.trim().to_ascii_lowercase());
+    ["openai/", "anthropic/", "google/gemini", "x-ai/", "cohere/", "perplexity/"]
+        .iter().any(|p| id_l.starts_with(p))
+        || matches!(owner_l.as_deref(), Some("openai" | "anthropic" | "google" | "x-ai" | "xai" | "cohere" | "perplexity"))
+}
+
 impl OpenAiCompatHooks for DeepInfraHooks {
     fn provider_id(&self) -> &'static str { "deepinfra" }
     fn base_url(&self) -> String { DEEPINFRA_API_BASE.into() }
+    fn normalize_models(&self, body: Vec<u8>) -> Result<Vec<u8>, DoorFailure> {
+        let mut root: Value = serde_json::from_slice(&body).map_err(|_| DoorFailure::invalid_upstream())?;
+        if let Some(items) = root.get_mut("data").and_then(Value::as_array_mut) {
+            for item in items.iter_mut() {
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let owner = item.get("owned_by").and_then(Value::as_str);
+                if is_third_party_model(id, owner) && let Some(obj) = item.as_object_mut() {
+                    obj.insert("thirdPartyRouted".into(), json!(true));
+                    obj.insert("hostBadge".into(), json!(DEEPINFRA_THIRD_PARTY_BADGE));
+                }
+            }
+        }
+        serde_json::to_vec(&root).map_err(|_| DoorFailure::invalid_upstream())
+    }
 }
 
 #[cfg(test)]

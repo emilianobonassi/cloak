@@ -315,7 +315,11 @@ private struct TurnCard: View {
         let originalBlock = turn.reworded == nil ? nil : chat.originalBlock(in: mode)
         if let words = originalBlock ?? block { Text(words).font(.callout).foregroundStyle(.secondary) }
         if near, chat.nearMode.hasKey == false { Button("Settings…", action: showNearSettings) }
-        else if !near, chat.walletBlocks(in: mode) { Button("Funds…") { chat.showingWallet = true } }
+        else if !near, chat.walletBlocks(in: mode) {
+            let pay = chat.activePayProvider(for: chat.conversations.first { $0.id == conversation })
+            if mode == .token, pay.isCompat || pay == .phala { Button("Configure…") { AppDelegate.current?.showPrivateCloudSettings(pay.cloudTab) } }
+            else { Button("Funds…") { chat.showingWallet = true } }
+        }
         if mayHaveBeenSent || stopped != nil {
             Button(mayHaveBeenSent ? "Send Again" : "Retry") { chat.send(turn.id, in: conversation) }
                 .controlSize(.small).disabled(block != nil)

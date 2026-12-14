@@ -14,18 +14,9 @@ public enum CloudSpendAnalytics {
 
     public enum ProviderFilter: String, CaseIterable, Identifiable, Codable, Sendable {
         case all, boundless, near, pearl, surplus, venice, zkapi
+        case primeInference = "prime_inference", engy, deepInfra = "deepinfra", akashMl = "akashml", chutes
         public var id: Self { self }
-        public var title: String {
-            switch self {
-            case .all: "All Providers"
-            case .boundless: "Boundless"
-            case .near: "NEAR AI"
-            case .pearl: "Pearl"
-            case .surplus: "Surplus"
-            case .venice: "Venice"
-            case .zkapi: "Anon Inference"
-            }
-        }
+        public var title: String { self == .all ? "All Providers" : CloudSpendAnalytics.displayName(for: rawValue) }
         public func matches(providerID: String) -> Bool { self == .all || providerID == rawValue }
     }
 

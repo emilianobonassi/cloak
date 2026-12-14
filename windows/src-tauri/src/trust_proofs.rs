@@ -125,7 +125,7 @@ pub fn receipt_entry_from_sent_with_usage(
     Ok(ReceiptEntry {
         degraded_notice: None, destination: sent.destination.clone(), model_name: sent.model.clone(),
         near_signature: signature.map(signature_summary), observation_bounds: None, outgoing_text_sha256: sha256_hex(sent.message.as_bytes()),
-        phala: None, prior_turn_count: i64::from(sent.earlier_messages / 2), provider_name: sent.route.display_name().into(),
+        phala: None, prior_turn_count: i64::from(sent.earlier_messages / 2), provider_evidence_note: None, provider_name: sent.route.display_name().into(),
         receipt_id, replaced_kinds, replacement_count: i64::from(sent.masked_count),
         restored_placeholder_count: i64::from(restored), rewritten_locally: sent.rewritten_locally, sent_at,
         spending_detail: sent.spending_detail.clone(), spending_method: sent.spending_method.clone(),

@@ -304,7 +304,7 @@ struct WalletsPane: View {
         case .boundless: "Pay per message · Tempo USDC.e"
         case .venice: settings.venicePays == .key ? "DIEM / credits · Private ZDR" : "Base USDC · Private ZDR"
         case .surplus: settings.surplusPays == .key ? "500+ models · Surplus API key" : "500+ models · Base USDC x402"
-        case .chutes: settings.chutesE2EEEnabled ? "Attested E2EE required (501)" : "Standard HTTPS · API key"; case .orbio: "Attested Incognito & Gateway"
+        case .chutes: settings.chutesE2EEEnabled ? "Encrypted enclave required · Unavailable" : "Standard HTTPS · API key"; case .orbio: "Attested Incognito & Gateway"
         case .openGradient: "OHTTP Relay & Base $OPG x402"; case .primeInference: "Prime Hosted & Gateway · API key"
         case .openRouter: settings.openrouterRequireZDR ? "ZDR pinned · API key" : "Multi-host router · API key"
         case .engy: settings.engyRequireZDR ? "Certified ZDR · API key" : "Worker pool · API key"
@@ -326,7 +326,7 @@ struct WalletsPane: View {
             let og = AppDelegate.current?.madeOpenGradientMode
             if og?.status?.paymentUncertainPending == true { return .state("Payment pending", .attention) }
             return (og?.isPrivateConfigured == true || og?.walletAddress != nil) ? .state("Configured", .ready) : .state("Not set up", .off)
-        case .chutes: return settings.chutesE2EEEnabled ? .state("E2EE blocked (501)", .attention) : compatStatus(.chutes)
+        case .chutes: return settings.chutesE2EEEnabled ? .state("E2EE unavailable", .attention) : compatStatus(.chutes)
         case .phala:
             if AppDelegate.current?.phalaMode.proof != nil { return .state("Verified", .ready) }
             if AppDelegate.current?.phalaMode.checkStop != nil { return .state("Check failed", .attention) }
