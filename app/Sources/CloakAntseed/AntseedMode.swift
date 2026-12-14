@@ -28,8 +28,8 @@ public final class AntseedMode {
         public var openURL: @MainActor @Sendable (URL) -> Void
         public var loadProcesses: @MainActor @Sendable () -> [String: AntseedProcess]
         public var saveProcesses: @MainActor @Sendable ([String: AntseedProcess]) -> Void
-        public var acquireWorkLease: @MainActor @Sendable (UInt64) -> String?
-        public var releaseWorkLease: @MainActor @Sendable () -> Void
+        public var acquireWorkLease: @MainActor @Sendable (UInt64) -> Result<UInt64, String>
+        public var releaseWorkLease: @MainActor @Sendable (UInt64) -> Void
 
         var colonyDirectories: [URL] = []
 
@@ -49,8 +49,8 @@ public final class AntseedMode {
             openURL: @escaping @MainActor @Sendable (URL) -> Void = { _ in },
             loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess] = { [:] },
             saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void = { _ in },
-            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> String? = { _ in nil },
-            releaseWorkLease: @escaping @MainActor @Sendable () -> Void = {},
+            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> Result<UInt64, String> = { _ in .success(0) },
+            releaseWorkLease: @escaping @MainActor @Sendable (UInt64) -> Void = { _ in },
             colonyDirectories: [URL] = []
         ) {
             self.find = find; self.run = run; self.perform = perform; self.startNode = startNode
@@ -70,8 +70,8 @@ public final class AntseedMode {
             torSocket: @escaping @MainActor @Sendable () -> String? = { nil },
             localModels: @escaping @Sendable () async -> [AntseedLocalModel], openURL: @escaping @MainActor @Sendable (URL) -> Void,
             loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess], saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void,
-            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> String? = { _ in nil },
-            releaseWorkLease: @escaping @MainActor @Sendable () -> Void = {}
+            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) -> Result<UInt64, String> = { _ in .success(0) },
+            releaseWorkLease: @escaping @MainActor @Sendable (UInt64) -> Void = { _ in }
         ) -> Parts {
             Parts(
                 find: { () async throws(AntseedFailure) in try await Antseed.find(searchDirectories: searchDirectories) },

@@ -185,17 +185,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             acquireWorkLease: { bytes in
                 switch Launch.supervisor.acquireWorkLease(.antseed, estimatedBytes: bytes) {
-                case .acquired: nil
-                case .denied(let reason): reason
+                case .acquired(let leaseId, _): .success(leaseId)
+                case .denied(let reason): .failure("Insufficient memory: \(reason)")
+                case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
                 }
             },
-            releaseWorkLease: {
-                Launch.supervisor.releaseWorkLease(.antseed)
+            releaseWorkLease: { leaseId in
+                _ = Launch.supervisor.releaseWorkLease(.antseed, leaseId: leaseId)
             }
         ), colonyDefaults: .standard)
-        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .antseed) { [weak mode] in
-            guard let mode else { return }
-            Task { await mode.colony.stop(reason: "Paused Antseed Colony to free unified memory for local AI.") }
+        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .antseed) { [weak mode] leaseId in
+            guard let mode else { return false }
+            return await mode.colony.stopAndConfirm(
+                reason: "Paused Antseed Colony to free unified memory for local AI.",
+                expectedLeaseId: leaseId
+            )
         }
         madeAntseedMode = mode
         return mode
@@ -210,16 +214,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // non-preemptible: MemoryGovernor enforces single-GPU mutual exclusion & accounts for
                 // its RAM honestly without falsely claiming foreground AI paused the Malibu process.
                 switch Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes, preemptibility: "nonPreemptible") {
-                case .acquired: nil
-                case .denied(let reason): reason
+                case .acquired(let leaseId, _): .success(leaseId)
+                case .denied(let reason): .failure("Insufficient memory: \(reason)")
+                case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
                 }
             },
-            releaseWorkLease: {
-                Launch.supervisor.releaseWorkLease(.malibu)
+            releaseWorkLease: { leaseId in
+                _ = Launch.supervisor.releaseWorkLease(.malibu, leaseId: leaseId)
             }
         )
-        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .malibu) { [weak store] in
+        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .malibu) { [weak store] _ in
             store?.handleWorkLeasePreempted()
+            return false
         }
         madeMalibuStore = store
         return store
@@ -245,16 +251,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hostCondition: { AppDelegate.liveServingHostCondition() },
             acquireWorkLease: { bytes in
                 switch Launch.supervisor.acquireWorkLease(.darkbloom, estimatedBytes: bytes) {
-                case .acquired: nil
-                case .denied(let reason): reason
+                case .acquired(let leaseId, _): .success(leaseId)
+                case .denied(let reason): .failure("Insufficient memory: \(reason)")
+                case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
                 }
             },
-            releaseWorkLease: {
-                Launch.supervisor.releaseWorkLease(.darkbloom)
+            releaseWorkLease: { leaseId in
+                _ = Launch.supervisor.releaseWorkLease(.darkbloom, leaseId: leaseId)
             }
         ))
-        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .darkbloom) { [weak mode] in
-            mode?.stop()
+        Launch.supervisor.registerWorkLeasePreemptionHandler(for: .darkbloom) { [weak mode] leaseId in
+            guard let mode else { return false }
+            return await mode.stopAndConfirm(expectedLeaseId: leaseId)
         }
         madeDarkbloomMode = mode
         darkbloomQoSMonitor.start(mode: mode, settings: settings)

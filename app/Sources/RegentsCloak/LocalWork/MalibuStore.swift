@@ -58,16 +58,16 @@ final class MalibuStore {
 
     private var refreshTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
-    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) -> String?
-    @ObservationIgnored private let releaseWorkLease: @MainActor () -> Void
-    private var holdsWorkLease = false
+    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) -> Result<UInt64, String>
+    @ObservationIgnored private let releaseWorkLease: @MainActor (UInt64) -> Void
+    private var activeWorkLeaseId: UInt64?
     private var workLeaseDeniedDuringProbe = false
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     init(breakUIFixture: Bool) {
         self.isBreakUIFixture = breakUIFixture
-        self.acquireWorkLease = { _ in nil }
-        self.releaseWorkLease = {}
+        self.acquireWorkLease = { _ in .success(0) }
+        self.releaseWorkLease = { _ in }
     }
     func applyBreakUIFixture(
         status: MalibuStatusResponse?, statsByModel: [String: MalibuModelStatRow],
@@ -99,36 +99,40 @@ final class MalibuStore {
     }
 
     init(
-        acquireWorkLease: @escaping @MainActor (UInt64) -> String? = { _ in nil },
-        releaseWorkLease: @escaping @MainActor () -> Void = {}
+        acquireWorkLease: @escaping @MainActor (UInt64) -> Result<UInt64, String> = { _ in .success(0) },
+        releaseWorkLease: @escaping @MainActor (UInt64) -> Void = { _ in }
     ) {
         self.acquireWorkLease = acquireWorkLease
         self.releaseWorkLease = releaseWorkLease
     }
 
     func handleWorkLeasePreempted() {
-        holdsWorkLease = false
         workLeaseDeniedDuringProbe = true
         installerMessage = "Malibu host cannot be auto-paused by Cloak yet; stop the Malibu host manually to free unified memory for local AI."
     }
 
+    private func releaseWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
+        guard let leaseId = activeWorkLeaseId else { return }
+        if let expectedLeaseId, expectedLeaseId != leaseId { return }
+        activeWorkLeaseId = nil
+        releaseWorkLease(leaseId)
+    }
+
     private func syncWorkLease(running: Bool, fromStatusProbe: Bool = false) {
         if running {
-            guard !holdsWorkLease else { return }
+            guard activeWorkLeaseId == nil else { return }
             if fromStatusProbe && workLeaseDeniedDuringProbe { return }
-            if let denial = acquireWorkLease(4 * 1_073_741_824) {
+            switch acquireWorkLease(4 * 1_073_741_824) {
+            case .success(let leaseId):
+                activeWorkLeaseId = leaseId
+                workLeaseDeniedDuringProbe = false
+            case .failure(let denial):
                 workLeaseDeniedDuringProbe = true
                 installerMessage = "Malibu host is running outside Cloak's memory budget (\(denial)); stop Malibu manually to free unified memory."
-            } else {
-                holdsWorkLease = true
-                workLeaseDeniedDuringProbe = false
             }
         } else {
             workLeaseDeniedDuringProbe = false
-            if holdsWorkLease {
-                holdsWorkLease = false
-                releaseWorkLease()
-            }
+            releaseWorkLeaseIfHeld()
         }
     }
 
@@ -460,14 +464,16 @@ final class MalibuStore {
             discardStagedScript()
             return
         }
-        var acquiredForInstall = false
-        if script.kind == .install, !holdsWorkLease {
-            if let denial = acquireWorkLease(4 * 1_073_741_824) {
+        var acquiredLeaseForInstall: UInt64?
+        if script.kind == .install, activeWorkLeaseId == nil {
+            switch acquireWorkLease(4 * 1_073_741_824) {
+            case .success(let leaseId):
+                activeWorkLeaseId = leaseId
+                acquiredLeaseForInstall = leaseId
+            case .failure(let denial):
                 installerMessage = "Cannot start Malibu host right now: \(denial)"
                 return
             }
-            holdsWorkLease = true
-            acquiredForInstall = true
         }
 
         isExecutingScript = true
@@ -488,8 +494,8 @@ final class MalibuStore {
                     )
                 }.value
             } catch {
-                if acquiredForInstall {
-                    syncWorkLease(running: false)
+                if let leaseId = acquiredLeaseForInstall {
+                    releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 }
                 installerMessage = "Could not stage saved Keychain invite safely: \(error.localizedDescription)"
                 return
@@ -516,8 +522,8 @@ final class MalibuStore {
         lastCLIExitCode = result.exitCode
         lastCLIOutput = result.combinedOutput
         if script.kind == .install {
-            if result.exitCode != 0 && acquiredForInstall {
-                syncWorkLease(running: false)
+            if result.exitCode != 0, let leaseId = acquiredLeaseForInstall {
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
             }
             let classified = MalibuInstallExitClassifier.classify(
                 exitCode: result.exitCode,
@@ -526,6 +532,10 @@ final class MalibuStore {
             lastInstallClassification = classified
             installerMessage = classified?.userMessage ?? "\(script.kind.title) finished (exit 0)."
         } else {
+            if result.exitCode == 0 {
+                hostDaemonRunning = false
+                syncWorkLease(running: false)
+            }
             installerMessage = result.exitCode == 0
                 ? "\(script.kind.title) finished (exit 0)."
                 : "\(script.kind.title) exited with status \(result.exitCode)."
@@ -546,7 +556,8 @@ final class MalibuStore {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
-        syncWorkLease(running: false)
+        // Do NOT release an active Malibu work lease here: changing settings or clearing view
+        // telemetry does not stop an external Malibu host daemon.
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false
