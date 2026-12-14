@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -152,9 +153,38 @@ extension View {
             )
         )
     }
+    func cloakExternalBrowserSheet(
+        _ url: Binding<URL?>,
+        onConfirm: ((URL) -> Void)? = nil
+    ) -> some View {
+        sheet(item: Binding<ExternalBrowserSheetItem?>(
+            get: {
+                guard let candidate = url.wrappedValue, isSafeExternalWebURL(candidate) else { return nil }
+                return ExternalBrowserSheetItem(url: candidate)
+            },
+            set: { url.wrappedValue = $0?.url }
+        )) { item in
+            ExternalBrowserConfirmSheet(
+                url: item.url,
+                onConfirm: {
+                    guard isSafeExternalWebURL(item.url) else { return }
+                    if let onConfirm { onConfirm(item.url) } else { NSWorkspace.shared.open(item.url) }
+                },
+                onClose: { url.wrappedValue = nil }
+            )
+        }
+    }
 }
 
-/// Shared file-URL drag-and-drop extractor for SwiftUI `.onDrop(of: [.fileURL], ...)`.
+private func isSafeExternalWebURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased() else { return false }
+    return scheme == "https" || scheme == "http"
+}
+
+private struct ExternalBrowserSheetItem: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
 @MainActor
 enum FileDropHelper {
     static func handleFileURLs(

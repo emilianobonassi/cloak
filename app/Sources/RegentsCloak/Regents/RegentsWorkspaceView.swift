@@ -7,7 +7,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension AppSettings {
-    var regentsOnline: Bool { securityProfile == .privateCloud && !offlineSessionEnforced }
+    var regentsOnline: Bool { effectiveSecurityProfile == .privateCloud && !offlineSessionEnforced }
     var regentsTorNeeded: Bool { regentsOnline && tokenTor && Launch.supervisor.torSocket == nil }
 }
 
@@ -28,7 +28,7 @@ struct RegentsWorkCall: Encodable, Sendable {
     let dataDir, securityProfile: String; let offlineSessionEnforced, viaTor: Bool; let torSocksProxy: String?; let request: [String: String]
 
     @MainActor init(_ settings: AppSettings, request: [String: String]) {
-        dataDir = Launch.layout.support.path; securityProfile = settings.securityProfile.rawValue
+        dataDir = Launch.layout.support.path; securityProfile = settings.effectiveSecurityProfile.rawValue
         offlineSessionEnforced = settings.offlineSessionEnforced; viaTor = settings.tokenTor
         torSocksProxy = Launch.supervisor.torSocket; self.request = request
     }
@@ -71,6 +71,7 @@ struct RegentsWorkspaceView: View {
     @State private var loadSeq = 0
     @State private var activeRequestID: String?
     @State private var problem: String?
+    @State private var catalogFilter = ""
     @FocusState private var focused: String?
     private var slug: String { session.slug }
     private var chosen: RegentsItem? { session.detail[slug]?.item }
@@ -90,7 +91,7 @@ struct RegentsWorkspaceView: View {
                             ForEach(session.catalog, id: \.kind) { entry in
                                 Text(entry.title).tag(entry.kind).accessibilityIdentifier("cloak.regents.product.\(entry.kind)")
                             }
-                        } label: { Label("Regents", systemImage: CloakSphere.regents.symbol).foregroundStyle(.secondary) }
+                        } label: { HStack(spacing: 7) { RegentsMarkGlyph(width: 15); Text("Regents") }.foregroundStyle(.secondary) }
                         .pickerStyle(.menu).padding(12)
                         Divider()
                     }
@@ -106,7 +107,7 @@ struct RegentsWorkspaceView: View {
         .onAppear { if session.catalog.isEmpty { catalog() } }
         .onDisappear(perform: leave)
         .onChange(of: selection.sphere) { if selection.sphere != .regents { leave() } }
-        .onChange(of: settings.activeProjectProfileID) { leave(); sheet = nil; prompt = ""; note = Note(); session = RegentsSession(); catalog() }
+        .onChange(of: settings.activeProjectProfileID) { leave(); sheet = nil; prompt = ""; note = Note(); catalogFilter = ""; session = RegentsSession(); catalog() }
         .onChange(of: selection.activeSheet) { previous, _ in
             if case .agents = previous, selection.sphere == .regents, slug == "siwa", session.pages[slug] != nil { load("identities", "") }
         }
@@ -127,29 +128,43 @@ struct RegentsWorkspaceView: View {
     }
 
     private var sidebar: some View {
-        ScrollView {
+        let pinnedEntries = session.catalog.filter { $0.kind != "today" && settings.isSphereAppPinned("regents.\($0.kind)") }
+        let focusOrder = pinnedEntries.map { "pinned:\($0.kind)" } + session.catalog.map(\.kind)
+        return ScrollView {
             VStack(alignment: .leading, spacing: 3) {
-                Label("Regents", systemImage: CloakSphere.regents.symbol).foregroundStyle(.secondary).padding(10)
+                HStack(spacing: 7) { RegentsMarkGlyph(width: 16); Text("Regents").font(.callout.weight(.medium)) }
+                    .foregroundStyle(.secondary).padding(10)
+                if !pinnedEntries.isEmpty {
+                    Text("Pinned").font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 4)
+                    ForEach(pinnedEntries, id: \.kind) { entry in sidebarRow(entry, pinnedSection: true, focusOrder: focusOrder) }
+                }
                 ForEach(session.catalog, id: \.kind) { entry in
                     if let group = ["techtree": "Apps", "siwa": "Account", "mobile": "On your devices"][entry.kind] {
                         Text(group).font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 14)
                     }
-                    let active = entry.kind == slug
-                    Button { session.slug = entry.kind } label: {
-                        Label(entry.title, systemImage: entry.icon).frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10).padding(.vertical, 7).contentShape(Rectangle())
-                            .foregroundStyle(active ? Color.accentColor : .primary)
-                            .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                    }.buttonStyle(.tactile(cornerRadius: 7)).focused($focused, equals: entry.kind)
-                    .accessibilityIdentifier("cloak.regents.product.\(entry.kind)").accessibilityAddTraits(active ? .isSelected : [])
-                    .onKeyPress(.return) { session.slug = entry.kind; return .handled }
-                    .onKeyPress(keys: [.upArrow, .downArrow]) { key in
-                        let entries = session.catalog, i = entries.firstIndex { $0.kind == entry.kind } ?? 0
-                        focused = entries[(i + (key.key == .upArrow ? -1 : 1) + entries.count) % entries.count].kind
-                        return .handled
-                    }
+                    sidebarRow(entry, pinnedSection: false, focusOrder: focusOrder)
                 }
             }.padding(10)
+        }
+    }
+
+    private func sidebarRow(_ entry: RegentsItem, pinnedSection: Bool, focusOrder: [String]) -> some View {
+        let active = entry.kind == slug
+        let focusTag = pinnedSection ? "pinned:\(entry.kind)" : entry.kind
+        let axID = pinnedSection ? "cloak.regents.pinned.\(entry.kind)" : "cloak.regents.product.\(entry.kind)"
+        return Button { session.slug = entry.kind } label: {
+            Label(entry.title, systemImage: entry.icon).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10).padding(.vertical, 7).contentShape(Rectangle())
+                .foregroundStyle(active ? Color.accentColor : .primary)
+                .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        }.buttonStyle(.tactile(cornerRadius: 7)).focused($focused, equals: focusTag)
+        .accessibilityIdentifier(axID).accessibilityAddTraits(active ? .isSelected : [])
+        .onKeyPress(.return) { session.slug = entry.kind; return .handled }
+        .onKeyPress(keys: [.upArrow, .downArrow]) { key in
+            guard !focusOrder.isEmpty else { return .ignored }
+            let i = focusOrder.firstIndex(of: focusTag) ?? 0
+            focused = focusOrder[(i + (key.key == .upArrow ? -1 : 1) + focusOrder.count) % focusOrder.count]
+            return .handled
         }
     }
 
@@ -177,10 +192,50 @@ struct RegentsWorkspaceView: View {
                     ForEach(saved, id: \.kind) { entry in row(entry.title, session.notes[entry.kind]?.title, "doc.text") { edit(entry.kind) } }
                 }
             }
-            SectionGroup("What would you like to do?") {
-                row("Find a fix", "Search Patchbay for fixes and discussions.", "bubble.left.and.bubble.right") { session.slug = "patchbay" }
-                row("Compare a result", "See what changed in a Techtree experiment.", "point.3.connected.trianglepath.dotted") { session.slug = "techtree" }
-                row("Explore a fleet", "Check public activity in Keyfleet.", "person.3") { session.slug = "keyfleet" }
+            let q = catalogFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let galleryApps = session.catalog
+                .filter { $0.kind != "today" && (q.isEmpty || $0.title.lowercased().contains(q) || $0.detail.lowercased().contains(q) || $0.kind.lowercased().contains(q)) }
+                .sorted { settings.isSphereAppPinned("regents.\($0.kind)") && !settings.isSphereAppPinned("regents.\($1.kind)") }
+            AdaptiveSplitRow(trailingWrap: .trailing) {
+                HStack(spacing: 8) {
+                    Text("Regents Apps").font(.headline)
+                    StatusPill("2 MCP", .off, symbol: "cpu")
+                }
+            } trailing: {
+                SphereGallerySearchBar(placeholder: "Filter Regents", text: $catalogFilter)
+            }
+            if galleryApps.isEmpty {
+                RexEmptyStateCard(
+                    symbol: "magnifyingglass",
+                    title: "No Matching Regents Apps",
+                    message: "Clear the search filter to see all Regents apps.",
+                    actionTitle: "Clear search"
+                ) {
+                    catalogFilter = ""
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 360), spacing: 10)], spacing: 10) {
+                    ForEach(galleryApps, id: \.kind) { entry in
+                        let pinKey = "regents.\(entry.kind)"
+                        let posture: AppPostureSupport = ["siwa", "defend", "cloak"].contains(entry.kind) ? .localFirst : .privateCloudOnly
+                        let badge = posture.badge(for: settings.effectiveSecurityProfile, offline: settings.offlineSessionEnforced)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: entry.icon).font(.callout.weight(.semibold)).foregroundStyle(Color.accentColor)
+                                    .frame(width: 26, height: 26).background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                Text(verbatim: entry.title).font(.callout.weight(.semibold)).lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let badge { StatusPill(badge.title, badge.tone) }
+                                PinToggleButton(pinned: settings.isSphereAppPinned(pinKey), title: entry.title) { settings.toggleSphereAppPin(pinKey) }
+                            }
+                            Text(verbatim: entry.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .cloakSurfaceCard(cornerRadius: 10)
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .onTapGesture { session.slug = entry.kind }
+                    }
+                }
             }
             Text("No account required. Choose what to share before going online.").font(.caption).foregroundStyle(.secondary)
         case "mobile":

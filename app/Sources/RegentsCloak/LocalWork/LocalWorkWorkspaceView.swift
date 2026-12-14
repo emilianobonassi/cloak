@@ -91,6 +91,7 @@ struct LocalWorkWorkspaceView: View {
             HStack(spacing: 0) {
                 if showSidebar {
                     LocalWorkSidebar(
+                        settings: settings,
                         selection: $selection.localWorkTab,
                         darkbloomRunning: darkbloomRunning,
                         antseedRunning: antseedRunning
@@ -126,16 +127,7 @@ struct LocalWorkWorkspaceView: View {
             let keep = Set(ids)
             antseedNavByProject = antseedNavByProject.filter { $0.key == nil || keep.contains($0.key!) }
         }
-        .sheet(item: Binding<IdentifiableURL?>(
-            get: { confirmExternalURL.map(IdentifiableURL.init) },
-            set: { confirmExternalURL = $0?.url }
-        )) { item in
-            ExternalBrowserConfirmSheet(
-                url: item.url,
-                onConfirm: { NSWorkspace.shared.open(item.url) },
-                onClose: { confirmExternalURL = nil }
-            )
-        }
+        .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     @ViewBuilder
@@ -222,50 +214,87 @@ struct LocalWorkWorkspaceView: View {
     }
 }
 
-private struct IdentifiableURL: Identifiable {
-    let url: URL
-    var id: String { url.absoluteString }
-}
-
 private struct LocalWorkSidebar: View {
+    let settings: AppSettings
     @Binding var selection: LocalWorkTab
     let darkbloomRunning: Bool
     let antseedRunning: Bool
+    @State private var showAllApps = true
+    @State private var proposals = UnifiedAgentProposalsStore.shared
+
+    private func isLive(_ tab: LocalWorkTab) -> Bool {
+        (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
+    }
+
+    private func pendingCount(_ tab: LocalWorkTab) -> Int {
+        tab.proposalDomainID.map { proposals.count(forDomain: $0) } ?? 0
+    }
 
     var body: some View {
+        let highlighted = LocalWorkTab.integrations.filter {
+            settings.isSphereAppPinned($0.pinKey) || isLive($0) || pendingCount($0) > 0
+        }
         ScrollView {
             VStack(alignment: .leading, spacing: 3) {
-                sidebarButton(.overview, isLive: false)
-                ForEach(LocalWorkCategory.allCases) { category in
-                    let group = LocalWorkTab.integrations.filter { $0.category == category }
-                    if !group.isEmpty {
-                        Text(category.rawValue)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 10)
-                            .padding(.top, 12)
-                        ForEach(group) { tab in
-                            let live = (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
-                            sidebarButton(tab, isLive: live)
-                        }
+                sidebarButton(.overview, isLive: false, pending: 0)
+                if !highlighted.isEmpty {
+                    Text("Pinned & Active")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 10)
+                        .padding(.top, 10)
+                    ForEach(highlighted) { tab in
+                        sidebarButton(tab, isLive: isLive(tab), pending: pendingCount(tab), pinnedSection: true)
                     }
                 }
+                DisclosureGroup(isExpanded: $showAllApps) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(LocalWorkCategory.allCases) { category in
+                            let group = LocalWorkTab.integrations.filter { $0.category == category }
+                            if !group.isEmpty {
+                                Text(category.rawValue)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.leading, 10)
+                                    .padding(.top, 8)
+                                ForEach(group) { tab in
+                                    sidebarButton(tab, isLive: isLive(tab), pending: pendingCount(tab))
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Text("All Work (\(LocalWorkTab.integrations.count))")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 10)
+                .padding(.horizontal, 4)
             }
             .padding(10)
         }
     }
 
-    private func sidebarButton(_ tab: LocalWorkTab, isLive: Bool) -> some View {
+    private func sidebarButton(_ tab: LocalWorkTab, isLive: Bool, pending: Int, pinnedSection: Bool = false) -> some View {
         let (symbol, axID) = tab.button
+        let resolvedAxID = pinnedSection ? "cloak.localWork.pinned.\(tab.id)" : axID
         let active = selection == tab
         return Button { selection = tab } label: {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .frame(width: 16)
-                Text(tab.rawValue)
+                Text(verbatim: tab.rawValue)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if isLive {
+                if pending > 0 {
+                    Text("\(min(pending, 99))")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange, in: Capsule())
+                        .accessibilityLabel("\(pending) pending")
+                } else if isLive {
                     Circle()
                         .fill(Color.green)
                         .frame(width: 6, height: 6)
@@ -281,7 +310,7 @@ private struct LocalWorkSidebar: View {
             .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.tactile(cornerRadius: 7))
-        .accessibilityIdentifier(axID)
+        .accessibilityIdentifier(resolvedAxID)
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
@@ -365,17 +394,25 @@ private struct WorkCatalogGalleryView: View {
     let onOpen: (LocalWorkTab) -> Void
     let onExternalURL: (URL) -> Void
     @State private var selectedCategory: LocalWorkCategory?
+    @State private var onlyAgentDrivable = false
     @State private var query = ""
+    @State private var proposals = UnifiedAgentProposalsStore.shared
 
     private var filteredIntegrations: [LocalWorkTab] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return LocalWorkTab.integrations.filter { tab in
+        let matches = LocalWorkTab.integrations.filter { tab in
             if let selectedCategory, tab.category != selectedCategory { return false }
+            if onlyAgentDrivable && tab.mcpToolCount == 0 { return false }
             guard !q.isEmpty else { return true }
             return tab.rawValue.lowercased().contains(q)
                 || tab.subtitle.lowercased().contains(q)
                 || tab.category.rawValue.lowercased().contains(q)
                 || tab.searchKeywords.contains { $0.contains(q) }
+        }
+        return matches.sorted { a, b in
+            let ap = settings.isSphereAppPinned(a.pinKey)
+            let bp = settings.isSphereAppPinned(b.pinKey)
+            return ap && !bp
         }
     }
 
@@ -390,44 +427,48 @@ private struct WorkCatalogGalleryView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 10) {
+                AdaptiveSplitRow(trailingWrap: .trailing) {
                     TMFlowLayout(spacing: 6) {
-                        filterPill("All", active: selectedCategory == nil) { selectedCategory = nil }
+                        SphereFilterPill(title: "All", active: selectedCategory == nil && !onlyAgentDrivable) {
+                            selectedCategory = nil
+                            onlyAgentDrivable = false
+                        }
                         ForEach(LocalWorkCategory.allCases) { category in
-                            filterPill(category.rawValue, active: selectedCategory == category) {
+                            SphereFilterPill(title: category.rawValue, active: selectedCategory == category) {
                                 selectedCategory = selectedCategory == category ? nil : category
                             }
                         }
-                    }
-                    Spacer(minLength: 8)
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
-                        TextField("Filter Work", text: $query).textFieldStyle(.plain).font(.callout).frame(width: 150)
-                        if !query.isEmpty {
-                            Button { query = "" } label: {
-                                Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
-                            }.buttonStyle(.plain)
+                        SphereFilterPill(title: "Agent-drivable", active: onlyAgentDrivable, symbol: "cpu") {
+                            onlyAgentDrivable.toggle()
                         }
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+                } trailing: {
+                    SphereGallerySearchBar(placeholder: "Filter Work", text: $query)
                 }
 
                 if filteredIntegrations.isEmpty {
                     RexEmptyStateCard(
                         symbol: "magnifyingglass",
                         title: "No Matching Integrations",
-                        message: "No Work integrations matched “\(query)”. Clear the filter to browse all Work modules."
-                    )
+                        message: "No Work integrations matched your active filters. Clear the filter to browse all Work modules.",
+                        actionTitle: "Clear filters"
+                    ) {
+                        selectedCategory = nil
+                        onlyAgentDrivable = false
+                        query = ""
+                    }
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 420), spacing: 12)], spacing: 12) {
                         ForEach(filteredIntegrations) { tab in
                             let live = (tab == .darkbloom && darkbloomRunning) || (tab == .antseed && antseedRunning)
+                            let pending = tab.proposalDomainID.map { proposals.count(forDomain: $0) } ?? 0
                             WorkIntegrationCard(
                                 tab: tab,
                                 isLive: live,
-                                requiresAllModesNotice: tab != .bio && settings.effectiveSecurityProfile != .privateCloud,
+                                pendingCount: pending,
+                                postureBadge: tab.postureSupport.badge(for: settings.effectiveSecurityProfile, offline: settings.offlineSessionEnforced),
+                                isPinned: settings.isSphereAppPinned(tab.pinKey),
+                                onTogglePin: { settings.toggleSphereAppPin(tab.pinKey) },
                                 onOpen: { onOpen(tab) },
                                 onExternalURL: onExternalURL
                             )
@@ -440,24 +481,15 @@ private struct WorkCatalogGalleryView: View {
             .frame(maxWidth: .infinity)
         }
     }
-
-    private func filterPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(active ? .semibold : .medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(active ? Color.accentColor : Color.primary.opacity(0.07), in: Capsule())
-                .foregroundStyle(active ? Color.white : Color.primary)
-        }
-        .buttonStyle(.plain)
-    }
 }
 
 private struct WorkIntegrationCard: View {
     let tab: LocalWorkTab
     let isLive: Bool
-    let requiresAllModesNotice: Bool
+    let pendingCount: Int
+    let postureBadge: (title: String, tone: Tone)?
+    let isPinned: Bool
+    let onTogglePin: () -> Void
     let onOpen: () -> Void
     let onExternalURL: (URL) -> Void
     @State private var isHovered = false
@@ -471,15 +503,18 @@ private struct WorkIntegrationCard: View {
                     .frame(width: 30, height: 30)
                     .background((isLive ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tab.rawValue).font(.headline).lineLimit(1)
-                    Text(tab.category.rawValue).font(.caption2).foregroundStyle(.secondary)
+                    Text(verbatim: tab.rawValue).font(.headline).lineLimit(1)
+                    Text(verbatim: tab.category.rawValue).font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
-                if isLive {
+                if pendingCount > 0 {
+                    StatusPill("\(pendingCount) pending", .attention)
+                } else if isLive {
                     StatusPill("Running", .ready)
-                } else if requiresAllModesNotice {
-                    StatusPill("All modes", .attention)
+                } else if let postureBadge {
+                    StatusPill(postureBadge.title, postureBadge.tone)
                 }
+                PinToggleButton(pinned: isPinned, title: tab.rawValue, action: onTogglePin)
                 if let url = tab.websiteURL {
                     Button { onExternalURL(url) } label: {
                         Image(systemName: "arrow.up.right")
@@ -492,11 +527,14 @@ private struct WorkIntegrationCard: View {
                     .accessibilityLabel("Open \(tab.rawValue) website")
                 }
             }
-            Text(tab.subtitle)
+            Text(verbatim: tab.subtitle)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack {
+            HStack(spacing: 6) {
+                if tab.mcpToolCount > 0 {
+                    StatusPill("\(tab.mcpToolCount) MCP", .off, symbol: "cpu")
+                }
                 Spacer()
                 Button("Open", action: onOpen)
                     .buttonStyle(.cloakPush)

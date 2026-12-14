@@ -1,9 +1,10 @@
 //! Harness-agnostic Permissioned Remote-to-Desktop MCP Leases for Cloud & Remote Agents,
 //! plus loopback-safe stdio-to-HTTP JSON-RPC forwarding (`cloak mcp-bridge`).
+use std::collections::BTreeMap;
 use std::fs; use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, Utc}; use rand::RngCore; use serde::{Deserialize, Serialize};
 use serde_json::json; use uuid::Uuid;
-use crate::agents::AgentError; use crate::privacy_shield::PrivacyShield;
+use crate::agents::AgentError; use crate::app_platform::{DomainGrant, domain_mcp_registry, is_registered_remote_safe_tool}; use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile; use crate::state::{constant_time_eq, hash_api_key}; use crate::storage;
 
 pub const CLOAK_SESSION_AFFINITY_HEADER: &str = "X-Cloak-Session-Id";
@@ -28,15 +29,7 @@ pub const REMOTE_MCP_NOTEBOOK_READ_TOOLS: &[&str] = &["cloak_notebook_list", "cl
 pub const REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS: &[&str] = &["cloak_notebook_create", "cloak_notebook_propose_cell_edit", "cloak_notebook_export"];
 
 pub fn is_remote_mcp_safe_tool(name: &str) -> bool {
-    REMOTE_MCP_CONTEXT_TOOLS.contains(&name)
-        || REMOTE_MCP_TASKMARKET_READ_TOOLS.contains(&name)
-        || REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS.contains(&name)
-        || REMOTE_MCP_SCIENCE_READ_TOOLS.contains(&name)
-        || REMOTE_MCP_SCIENCE_PROPOSE_TOOLS.contains(&name)
-        || REMOTE_MCP_NOTEBOOK_READ_TOOLS.contains(&name)
-        || REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS.contains(&name)
-        || crate::imd::REMOTE_MCP_IMD_READ_TOOLS.contains(&name)
-        || crate::imd::REMOTE_MCP_IMD_PROPOSE_TOOLS.contains(&name)
+    is_registered_remote_safe_tool(name)
 }
 fn default_ttl_minutes() -> u32 { 60 }
 fn default_true() -> bool { true }
@@ -47,9 +40,10 @@ pub struct RemoteMcpLeaseOptions {
     #[serde(default)] pub allow_taskmarket_read: bool, #[serde(default)] pub allow_taskmarket_propose: bool,
     #[serde(default)] pub allow_bio_read: bool, #[serde(default)] pub allow_bio_propose: bool,
     #[serde(default)] pub allow_notebook_read: bool, #[serde(default)] pub allow_notebook_propose: bool,
+    #[serde(default)] pub domain_grants: BTreeMap<String, DomainGrant>,
 }
 impl Default for RemoteMcpLeaseOptions {
-    fn default() -> Self { Self { label: "Remote Agent".into(), ttl_minutes: 60, allow_context_read: true, allow_memory: false, allow_write_draft: false, allow_taskmarket_read: false, allow_taskmarket_propose: false, allow_bio_read: false, allow_bio_propose: false, allow_notebook_read: false, allow_notebook_propose: false } }
+    fn default() -> Self { Self { label: "Remote Agent".into(), ttl_minutes: 60, allow_context_read: true, allow_memory: false, allow_write_draft: false, allow_taskmarket_read: false, allow_taskmarket_propose: false, allow_bio_read: false, allow_bio_propose: false, allow_notebook_read: false, allow_notebook_propose: false, domain_grants: BTreeMap::new() } }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 struct StoredRemoteMcpLease {
@@ -116,12 +110,29 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
     }
     if opts.allow_memory { allowed_tools.push("cloak_get_memory".into()); }
     if opts.allow_write_draft { allowed_tools.push("cloak_write_draft".into()); }
-    if opts.allow_taskmarket_read || opts.allow_taskmarket_propose { allowed_tools.extend(REMOTE_MCP_TASKMARKET_READ_TOOLS.iter().map(|s| (*s).to_string())); }
-    if opts.allow_taskmarket_propose { allowed_tools.extend(REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS.iter().map(|s| (*s).to_string())); }
-    if opts.allow_bio_read || opts.allow_bio_propose { allowed_tools.extend(REMOTE_MCP_SCIENCE_READ_TOOLS.iter().map(|s| (*s).to_string())); }
-    if opts.allow_bio_propose { allowed_tools.extend(REMOTE_MCP_SCIENCE_PROPOSE_TOOLS.iter().map(|s| (*s).to_string())); }
-    if opts.allow_notebook_read || opts.allow_notebook_propose { allowed_tools.extend(REMOTE_MCP_NOTEBOOK_READ_TOOLS.iter().map(|s| (*s).to_string())); }
-    if opts.allow_notebook_propose { allowed_tools.extend(REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS.iter().map(|s| (*s).to_string())); }
+    let mut effective_grants = opts.domain_grants.clone();
+    let legacy_pairs = [
+        ("taskmarket", opts.allow_taskmarket_read, opts.allow_taskmarket_propose),
+        ("science", opts.allow_bio_read, opts.allow_bio_propose),
+        ("notebooks", opts.allow_notebook_read, opts.allow_notebook_propose),
+    ];
+    for (domain, read, propose) in legacy_pairs {
+        if read || propose {
+            let entry = effective_grants.entry(domain.into()).or_default();
+            entry.read |= read;
+            entry.propose |= propose;
+        }
+    }
+    for desc in domain_mcp_registry().iter().filter(|d| d.remote_safe) {
+        if let Some(grant) = effective_grants.get(desc.domain_id) {
+            if grant.read || grant.propose {
+                allowed_tools.extend(desc.read_tools.iter().map(|s| (*s).to_string()));
+            }
+            if grant.propose {
+                allowed_tools.extend(desc.propose_tools.iter().map(|s| (*s).to_string()));
+            }
+        }
+    }
     if allowed_tools.is_empty() { return Err(AgentError::Policy("Remote MCP lease must enable at least one safe capability (context read, Taskmarket, Bio, or Notebooks).".into())); }
     let mut raw = [0u8; 32]; rand::thread_rng().fill_bytes(&mut raw);
     let one_time_token = format!("{REMOTE_MCP_TOKEN_PREFIX}{}", hex::encode(raw));

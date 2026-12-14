@@ -99,9 +99,7 @@ struct PrivateCloudPane: View {
         .alert("Remove \(traces.exportedCount) exported \(traces.exportedCount == 1 ? "trace" : "traces")", isPresented: $confirmingDisableTraces) {
             Button("Remove Traces", role: .destructive) { traces.setEnabled(false, deleteFiles: true) }; Button("Cancel", role: .cancel) {}
         } message: { Text("The copies in Cloak's Traces folder are deleted. Traces already sent stay with Trace Commons until you withdraw them there.") }
-        .sheet(item: Binding<CompatExternalURL?>(get: { pendingExternalURL.map(CompatExternalURL.init) }, set: { pendingExternalURL = $0?.url })) { item in
-            ExternalBrowserConfirmSheet(url: item.url, onConfirm: { NSWorkspace.shared.open(item.url) }, onClose: { pendingExternalURL = nil })
-        }
+        .cloakExternalBrowserSheet($pendingExternalURL)
     }
 
     @ViewBuilder private func tokenRail<Content: View>(_ spec: IntegrationCardSpec, ready: Bool, requiresWalletTerms: Bool = true, @ViewBuilder content: () -> Content) -> some View {
@@ -344,7 +342,6 @@ struct PrivateCloudPane: View {
     }
 }
 
-private struct CompatExternalURL: Identifiable { let url: URL; var id: String { url.absoluteString } }
 
 @MainActor private protocol KeyMode: AnyObject {
     var hasKey: Bool? { get }

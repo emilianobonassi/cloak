@@ -73,6 +73,31 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .yukon: URL(string: "https://www.yukon.org")
         }
     }
+    var postureSupport: AppPostureSupport {
+        switch self {
+        case .overview, .bio: .localFirst
+        case .yukon, .imd: .torSupported
+        case .darkbloom, .antseed, .taskmarket, .poidh, .arkhai: .privateCloudOnly
+        }
+    }
+    var mcpToolCount: Int {
+        switch self {
+        case .taskmarket: 19
+        case .bio: 12
+        case .imd: 6
+        default: 0
+        }
+    }
+    var proposalDomainID: String? {
+        switch self {
+        case .taskmarket: "taskmarket"
+        case .bio: "science"
+        case .arkhai: "arkhai"
+        case .yukon: "yukon"
+        default: nil
+        }
+    }
+    var pinKey: String { "work.\(rawValue.lowercased())" }
     var searchKeywords: [String] {
         switch self {
         case .overview: ["work", "earn", "catalog", "overview"]
@@ -312,22 +337,33 @@ private struct CompactAppRail: View {
     var onPickSphere: () -> Void = {}
     @Namespace private var railNS; @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var enteredChatOnFirstClick = false
+    @State private var proposals = UnifiedAgentProposalsStore.shared
     private var compact: Bool { settings.paneDensity == .compact }
-    private var profileShortLabel: String { switch settings.securityProfile { case .localOnly: "Local"; case .anonCloud: "Anon"; case .privateCloud: "All" } }
-    private var profileDotColor: Color { switch settings.securityProfile { case .localOnly: .green; case .anonCloud: .purple; case .privateCloud: .accentColor } }
+    private var profileShortLabel: String {
+        if settings.offlineSessionEnforced { return "Offline" }
+        return switch settings.effectiveSecurityProfile { case .localOnly: "Local"; case .anonCloud: "Anon"; case .privateCloud: "All" }
+    }
+    private var profileDotColor: Color {
+        if settings.offlineSessionEnforced { return .orange }
+        return switch settings.effectiveSecurityProfile { case .localOnly: .green; case .anonCloud: .purple; case .privateCloud: .accentColor }
+    }
 
     var body: some View {
         let visibleSpheres = CloakSphere.allCases.filter { settings.isSphereVisible($0) }
+        let pendingProposals = proposals.totalNeedingAttention
         VStack(spacing: compact ? 3 : 4) {
             Spacer().frame(height: 36)
             ForEach(visibleSpheres) { sphere in
+                let appsBadgeCount = pendingProposals > 0 ? pendingProposals : (settings.doorPaused ? 0 : door.liveActiveGrants.count)
+                let appsBadgeColor: Color = pendingProposals > 0 ? .orange : .green
                 RailButton(
                     title: sphere.railLabel, fullTitle: sphere.fullTitle, symbol: sphere.symbol,
+                    useRegentsLogo: sphere == .regents,
                     shortcutHint: "⌘⌥\(sphere.shortcutDigit)",
-                    tooltipExtra: sphere == .chat ? " · Double-click to toggle threads" : nil,
+                    tooltipExtra: sphere == .chat ? " · Double-click to toggle threads" : (sphere == .connectedApps && pendingProposals > 0 ? " · \(pendingProposals) proposal\(pendingProposals == 1 ? "" : "s") awaiting review" : nil),
                     selected: selection.sphere == sphere,
-                    badgeCount: sphere == .connectedApps ? (settings.doorPaused ? 0 : door.liveActiveGrants.count) : 0,
-                    badgeColor: sphere == .connectedApps ? .green : .accentColor,
+                    badgeCount: sphere == .connectedApps ? appsBadgeCount : 0,
+                    badgeColor: sphere == .connectedApps ? appsBadgeColor : .accentColor,
                     hasUnreadDot: sphere == .chat && indicator.hasUnreadAnswer,
                     isPoppedOut: sphere == .chat && selection.poppedOutConversationID != nil,
                     selectionNS: railNS,
@@ -355,16 +391,20 @@ private struct CompactAppRail: View {
                 Button(action: showSettings) {
                     HStack(spacing: 4) { Circle().fill(profileDotColor).frame(width: 6, height: 6); Text(profileShortLabel).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary).lineLimit(1) }
                         .padding(.horizontal, 7).padding(.vertical, 3).background(Color.primary.opacity(0.06), in: Capsule())
-                }.buttonStyle(.tactile(Capsule(), pressScale: 0.95, hoverOpacity: 0.08)).tip("Security Profile: \(settings.securityProfile.title) — click to change in Settings").accessibilityLabel("Security Profile: \(settings.securityProfile.title)")
+                }.buttonStyle(.tactile(Capsule(), pressScale: 0.95, hoverOpacity: 0.08)).tip("Security Profile: \(settings.offlineSessionEnforced ? "Offline Session" : settings.effectiveSecurityProfile.title) — click to change in Settings").accessibilityLabel("Security Profile: \(settings.offlineSessionEnforced ? "Offline Session" : settings.effectiveSecurityProfile.title)")
                 RailButton(title: "Settings", fullTitle: "Settings", symbol: "gearshape", shortcutHint: "⌘,", selected: false, badgeCount: 0, badgeColor: .secondary, hasUnreadDot: false, isPoppedOut: false, selectionNS: nil, action: showSettings)
             }.padding(.bottom, 12)
         }.padding(.horizontal, compact ? 4 : 6).frame(width: compact ? 64 : 72).frame(maxHeight: .infinity)
             .background { if settings.interfaceStyle == .glass { Rectangle().fill(.ultraThinMaterial) } else { Color(nsColor: .windowBackgroundColor) } }
+            .task(id: "\(settings.effectiveSecurityProfile.rawValue)-\(settings.offlineSessionEnforced)-\(selection.sphere.rawValue)-\(selection.localWorkTab.rawValue)") {
+                await proposals.refresh(settings: settings)
+            }
+            .onReturn { Task { await proposals.refresh(settings: settings) } }
     }
 }
 
 private struct RailButton: View {
-    let title, fullTitle, symbol, shortcutHint: String; var tooltipExtra: String? = nil; let selected: Bool; let badgeCount: Int; let badgeColor: Color; let hasUnreadDot, isPoppedOut: Bool; let selectionNS: Namespace.ID?; var onDoubleClick: (() -> Void)? = nil; let action: () -> Void
+    let title, fullTitle, symbol: String; var useRegentsLogo = false; let shortcutHint: String; var tooltipExtra: String? = nil; let selected: Bool; let badgeCount: Int; let badgeColor: Color; let hasUnreadDot, isPoppedOut: Bool; let selectionNS: Namespace.ID?; var onDoubleClick: (() -> Void)? = nil; let action: () -> Void
     @State private var hovering = false; @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Button {
@@ -378,7 +418,14 @@ private struct RailButton: View {
         } label: {
             VStack(spacing: 3) {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: symbol).font(.system(size: 16, weight: selected ? .semibold : .regular)).foregroundStyle(selected ? Color.accentColor : (hovering ? .primary : .secondary))
+                    Group {
+                        if useRegentsLogo {
+                            RegentsMarkGlyph(width: 19)
+                        } else {
+                            Image(systemName: symbol).font(.system(size: 16, weight: selected ? .semibold : .regular))
+                        }
+                    }
+                    .foregroundStyle(selected ? Color.accentColor : (hovering ? .primary : .secondary))
                         .scaleEffect(hovering && !reduceMotion ? 1.06 : 1.0).animation(reduceMotion ? nil : .hover, value: hovering).frame(width: 26, height: 22).accessibilityHidden(true)
                     if badgeCount > 0 {
                         Text("\(min(badgeCount, 99))").font(.system(size: 9, weight: .bold).monospacedDigit()).foregroundStyle(.white).padding(.horizontal, 4).padding(.vertical, 0.5).background(badgeColor, in: Capsule()).offset(x: 6, y: -3)
@@ -421,7 +468,7 @@ struct ConnectedAppsWorkspaceView: View {
     @ViewBuilder private func content(for tab: ConnectedAppsTab) -> some View {
         switch tab {
         case .apps:
-            AgentsView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showDoorSettings, showFunds: showFunds, pendingInspectRequestID: $settingsSelection.pendingInspectRequestID)
+            AgentsView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showDoorSettings, showFunds: showFunds, pendingInspectRequestID: $settingsSelection.pendingInspectRequestID, selection: selection)
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .activity: ActivityDashboardView(door: door, settings: settings, openPermissions: { selection.connectedAppsTab = .permissions }, openConnectedApps: { selection.connectedAppsTab = .apps })
         case .permissions: PermissionsView(door: door, settings: settings, openConnectedApps: { selection.connectedAppsTab = .apps })

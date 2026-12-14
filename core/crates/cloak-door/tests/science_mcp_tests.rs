@@ -99,19 +99,26 @@ async fn cloak_door_registers_and_enforces_12_science_and_12_notebook_mcp_tools(
     }), None, false).await;
     assert_eq!(run_err["error"]["data"]["code"], json!("approval_required"));
 
-    // 5. Remote MCP lease with Bio propose enabled blocks host sourcePath & allows bounded inlineContent.
+    // 5. Remote MCP lease fails closed under LocalOnly, and under PrivateCloud blocks host sourcePath.
     let lease_out = create_remote_mcp_lease(dir.path(), 8742, &RemoteMcpLeaseOptions {
         label: "Cloud Sci".into(), allow_bio_propose: true, allow_notebook_read: true, ..Default::default()
     }, SecurityProfile::PrivateCloud, false).unwrap();
     let valid = validate_remote_mcp_token(dir.path(), &lease_out.one_time_token, SecurityProfile::PrivateCloud, false).unwrap();
-    let remote_path_err = call_mcp(&allow_b, json!({
+    let local_remote_blocked = call_mcp(&allow_b, json!({
+        "jsonrpc":"2.0","id":60,"method":"tools/call",
+        "params":{"name":"cloak_mol_stage_upload","arguments":{"labId":"mol-local-draft-lab","fileName":"x.txt","sourcePath":"/etc/hosts"}}
+    }), Some(&valid.allowed_tools), true).await;
+    assert_eq!(local_remote_blocked["error"]["data"]["code"], json!("network_gate_blocked"));
+
+    let cloud_b: Arc<dyn ContextBackend> = Arc::new(TestBackend { dir: dir.path().to_path_buf(), allow: true, profile: SecurityProfile::PrivateCloud, offline: false });
+    let remote_path_err = call_mcp(&cloud_b, json!({
         "jsonrpc":"2.0","id":6,"method":"tools/call",
         "params":{"name":"cloak_mol_stage_upload","arguments":{"labId":"mol-local-draft-lab","fileName":"x.txt","sourcePath":"/etc/hosts"}}
     }), Some(&valid.allowed_tools), true).await;
     assert_eq!(remote_path_err["error"]["data"]["code"], json!("remote_host_path_forbidden"));
 
     // Remote lease with allow_notebook_read ONLY cannot call cloak_notebook_create.
-    let remote_nb_forbidden = call_mcp(&allow_b, json!({
+    let remote_nb_forbidden = call_mcp(&cloud_b, json!({
         "jsonrpc":"2.0","id":7,"method":"tools/call",
         "params":{"name":"cloak_notebook_create","arguments":{"title":"Blocked"}}
     }), Some(&valid.allowed_tools), true).await;

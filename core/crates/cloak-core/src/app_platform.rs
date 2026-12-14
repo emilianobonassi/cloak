@@ -1,0 +1,1160 @@
+//! Generic cross-sphere app platform primitives shared across Cloud, Private, Work, Regents, and Connected Apps.
+//!
+//! Centralizes six invariants so adding new apps stays O(1) without duplicating security, storage,
+//! egress, disclosure, MCP routing, or approval-queue plumbing:
+//! 1. [`OwnerOnlyJournal`] — symlink-safe, size-bounded, `0600` atomic JSON journal (zero writes on clean read).
+//! 2. [`evaluate_egress_policy`] — single fail-closed posture × transport evaluator.
+//! 3. [`guard_untrusted_text`] — unified byte-cap, prompt-injection, disclosure, and secret-scrub gate.
+//! 4. [`mint_two_step_jcs_digests`] — RFC 8785 JCS Step A (plan) + Step B (funding) approval binding.
+//! 5. [`domain_mcp_registry`] & [`dispatch_domain_mcp_tool_sync`] — descriptor-driven MCP catalog & dispatcher.
+//! 6. [`collect_pending_proposals`] — read-only cross-sphere approval queue aligned with Personal Agent Home.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::marker::PhantomData;
+use std::path::{Component, Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::imd::{
+    REMOTE_MCP_IMD_PROPOSE_TOOLS, REMOTE_MCP_IMD_READ_TOOLS, imd_mcp_tool_definitions,
+};
+use crate::jcs::{JcsError, sha256_prefixed_jcs};
+use crate::local_ai_wave2::{
+    LoraTrainingJob, dispatch_local_ai_mcp_tool, local_ai_mcp_tool_definitions,
+};
+use crate::notebooks::{
+    NotebookDocument, NotebookMcpContext, dispatch_notebook_mcp_tool_with_context,
+    notebook_mcp_tool_definitions,
+};
+use crate::regents_work::validate_tor_socks_proxy;
+use crate::remote_mcp::{
+    REMOTE_MCP_CONTEXT_TOOLS, REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS, REMOTE_MCP_NOTEBOOK_READ_TOOLS,
+    REMOTE_MCP_SCIENCE_PROPOSE_TOOLS, REMOTE_MCP_SCIENCE_READ_TOOLS,
+    REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS, REMOTE_MCP_TASKMARKET_READ_TOOLS,
+};
+use crate::science::{
+    ScienceMcpContext, ScienceOpKind, ScienceOpPhase, ScienceOperation,
+    dispatch_science_mcp_tool_with_context, science_mcp_tool_definitions,
+};
+use crate::scrub_engine::ScrubEngine;
+use crate::security_profile::SecurityProfile;
+use crate::storage;
+use crate::taskmarket::{
+    ArtifactLeakScan, BriefSafetyReport, OpPhase, TaskmarketOperation,
+    scan_brief_for_prompt_injection, scan_for_disclosure, taskmarket_mcp_tool_definitions,
+};
+
+pub const DEFAULT_JOURNAL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_GUARD_MAX_BYTES: usize = 256 * 1024;
+pub const MAX_GUARD_FINDINGS: usize = 128;
+
+// ---------------------------------------------------------------------------
+// 1. OwnerOnlyJournal<T> — symlink-safe, size-bounded, 0600 atomic JSON store
+// ---------------------------------------------------------------------------
+
+/// Rejects `..` traversal and symlinks on `path` and every existing component
+/// (allowing only macOS's standard `/var -> private/var` and `/tmp -> private/tmp` system links).
+pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing parent traversal in path: {}", path.display()),
+            ));
+        }
+        acc.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&acc) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                #[cfg(target_os = "macos")]
+                if matches!(acc.to_str(), Some("/var") | Some("/tmp"))
+                    && fs::read_link(&acc)
+                        .ok()
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .is_some_and(|t| t == "private/var" || t == "private/tmp")
+                {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink path: {}", acc.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Reads and parses a bounded, non-symlink JSON file without ever mutating disk.
+/// Uses `O_NOFOLLOW` on Unix and validates open-fd metadata to prevent symlink-swap TOCTOU.
+pub fn read_bounded_json<T: DeserializeOwned>(path: &Path, max_bytes: u64) -> io::Result<Option<T>> {
+    reject_symlink_path(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "journal path must be a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("journal exceeds {max_bytes}-byte cap ({} bytes)", meta.len()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "journal exceeded size cap during read"));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Reusable owner-only (`0600`) atomic JSON journal with symlink rejection and bounded reads.
+#[derive(Debug, Clone)]
+pub struct OwnerOnlyJournal<T> {
+    path: PathBuf,
+    max_bytes: u64,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Serialize + DeserializeOwned + Default> OwnerOnlyJournal<T> {
+    pub fn new(path: PathBuf) -> Self {
+        Self::with_max_bytes(path, DEFAULT_JOURNAL_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
+        Self { path, max_bytes, _marker: PhantomData }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Pure read-only load: never creates directories or writes disk.
+    pub fn load_read_only(&self) -> io::Result<T> {
+        Ok(read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default())
+    }
+
+    /// Reads without creating directories or lock files when clean; acquires lock and persists
+    /// atomically (`0600`) ONLY when `reconcile` reports `dirty == true`.
+    pub fn read_or_reconcile(&self, mut reconcile: impl FnMut(&mut T) -> bool) -> io::Result<(T, bool)> {
+        let mut preview: T = read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default();
+        if !reconcile(&mut preview) {
+            return Ok((preview, false));
+        }
+        reject_symlink_path(&self.path)?;
+        if let Some(parent) = self.path.parent() {
+            storage::make_owner_only_dir(parent)?;
+        }
+        storage::with_file_lock(&self.path, || {
+            let mut value: T = read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default();
+            let dirty = reconcile(&mut value);
+            if dirty {
+                let encoded = serde_json::to_vec_pretty(&value)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if encoded.len() as u64 > self.max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("journal write exceeds {}-byte cap ({} bytes)", self.max_bytes, encoded.len()),
+                    ));
+                }
+                reject_symlink_path(&self.path)?;
+                storage::write_owner_only_atomically(&self.path, &encoded)?;
+            }
+            Ok((value, dirty))
+        })
+    }
+
+    /// Atomically mutates and persists the journal under file lock with `0600` permissions.
+    pub fn mutate<R>(&self, f: impl FnOnce(&mut T) -> io::Result<R>) -> io::Result<R> {
+        reject_symlink_path(&self.path)?;
+        if let Some(parent) = self.path.parent() {
+            storage::make_owner_only_dir(parent)?;
+        }
+        storage::with_file_lock(&self.path, || {
+            let mut value: T = read_bounded_json(&self.path, self.max_bytes)?.unwrap_or_default();
+            let out = f(&mut value)?;
+            let encoded = serde_json::to_vec_pretty(&value)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if encoded.len() as u64 > self.max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("journal write exceeds {}-byte cap ({} bytes)", self.max_bytes, encoded.len()),
+                ));
+            }
+            reject_symlink_path(&self.path)?;
+            storage::write_owner_only_atomically(&self.path, &encoded)?;
+            Ok(out)
+        })
+    }
+}
+
+/// Version-safe saved-record reconciliation (e.g. Yukon #26 saved receipts, Taskmarket/Arkhai records).
+/// Prevents silent overwrites when an upstream row mutates after the owner pinned/saved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SavedRecordDrift {
+    Unchanged,
+    MutatedUpstream,
+    RemovedUpstream,
+}
+
+pub fn reconcile_saved_record_digest(
+    saved_digest: &str,
+    live_digest: Option<&str>,
+) -> SavedRecordDrift {
+    let saved = saved_digest.trim();
+    match live_digest.map(str::trim) {
+        Some(live) if !saved.is_empty() && live == saved => SavedRecordDrift::Unchanged,
+        Some(_) => SavedRecordDrift::MutatedUpstream,
+        None => SavedRecordDrift::RemovedUpstream,
+    }
+}
+
+/// Strips CR/LF, control characters, and Unicode bidi overrides from copy-only guarded shell comments.
+pub fn sanitize_shell_comment(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 2. EgressPolicy — single fail-closed SecurityProfile × Transport evaluator
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EgressTransport {
+    LocalOnly,
+    HttpsTorCapable,
+    TorOnionRequired,
+    P2pClearnetUdp,
+    DirectPrivateCloudOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressDecision {
+    pub allowed: bool,
+    pub use_tor: bool,
+    pub code: String,
+    pub reason: Option<String>,
+}
+
+/// Evaluates whether an app integration may make network egress under live Cloak posture.
+pub fn evaluate_egress_policy(
+    profile: SecurityProfile,
+    offline_enforced: bool,
+    prefer_tor: bool,
+    has_tor_socket: bool,
+    transport: EgressTransport,
+) -> EgressDecision {
+    let allow = |use_tor: bool| EgressDecision {
+        allowed: true,
+        use_tor,
+        code: if use_tor { "allowed_tor" } else { "allowed_direct" }.into(),
+        reason: None,
+    };
+    let deny = |code: &str, msg: &str| EgressDecision {
+        allowed: false,
+        use_tor: false,
+        code: code.into(),
+        reason: Some(msg.into()),
+    };
+
+    if transport == EgressTransport::LocalOnly {
+        return EgressDecision { allowed: true, use_tor: false, code: "allowed_local".into(), reason: None };
+    }
+    if offline_enforced {
+        return deny("offline_session_active", "Strict Offline Session is active — all external network egress is blocked.");
+    }
+    match profile {
+        SecurityProfile::LocalOnly => {
+            deny("local_only_profile", "Local only Security Profile blocks external network connections.")
+        }
+        SecurityProfile::AnonCloud => match transport {
+            EgressTransport::P2pClearnetUdp => deny(
+                "tor_required",
+                "Clearnet P2P/UDP transports are blocked under Anon only (Tor-only posture).",
+            ),
+            EgressTransport::DirectPrivateCloudOnly => deny(
+                "profile_blocked",
+                "This integration requires All modes (Private Cloud) and is disabled under Anon only.",
+            ),
+            EgressTransport::HttpsTorCapable | EgressTransport::TorOnionRequired => {
+                if has_tor_socket {
+                    allow(true)
+                } else {
+                    deny("tor_not_running", "Start Tor before connecting under Anon only.")
+                }
+            }
+            EgressTransport::LocalOnly => allow(false),
+        },
+        SecurityProfile::PrivateCloud => match transport {
+            EgressTransport::TorOnionRequired => {
+                if has_tor_socket {
+                    allow(true)
+                } else {
+                    deny("tor_not_running", "This service requires an active Tor circuit.")
+                }
+            }
+            EgressTransport::HttpsTorCapable => {
+                if prefer_tor {
+                    if has_tor_socket {
+                        allow(true)
+                    } else {
+                        deny("tor_not_running", "Tor routing is enabled, but Tor is not running.")
+                    }
+                } else {
+                    allow(false)
+                }
+            }
+            EgressTransport::P2pClearnetUdp | EgressTransport::DirectPrivateCloudOnly => allow(false),
+            EgressTransport::LocalOnly => allow(false),
+        },
+    }
+}
+
+/// Evaluates egress policy and validates any Tor SOCKS proxy string when Tor routing is required.
+pub fn evaluate_egress_policy_with_proxy(
+    profile: SecurityProfile,
+    offline_enforced: bool,
+    prefer_tor: bool,
+    tor_socks_proxy: Option<&str>,
+    transport: EgressTransport,
+) -> EgressDecision {
+    let valid_proxy = tor_socks_proxy
+        .map(|raw| validate_tor_socks_proxy(true, Some(raw), "invalid_tor_proxy").is_ok())
+        .unwrap_or(false);
+    let decision = evaluate_egress_policy(profile, offline_enforced, prefer_tor, valid_proxy, transport);
+    if !decision.allowed && decision.code == "tor_not_running" && tor_socks_proxy.is_some_and(|s| !s.trim().is_empty()) {
+        return EgressDecision {
+            allowed: false,
+            use_tor: false,
+            code: "invalid_tor_proxy".into(),
+            reason: Some("Tor SOCKS proxy must be a loopback socks5/socks5h URL or safe unix socket path.".into()),
+        };
+    }
+    decision
+}
+
+// ---------------------------------------------------------------------------
+// 3. DisclosureAndInjectionGuard — unified untrusted-text & secret gate
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisclosureGuardVerdict {
+    pub allowed: bool,
+    pub disclosure_blocked: bool,
+    pub byte_len: usize,
+    pub max_bytes: usize,
+    pub scrubbed_secret_count: usize,
+    pub scrubbed_entity_count: usize,
+    pub scrubbed_text: String,
+    pub prompt_injection: BriefSafetyReport,
+    pub leak_scan: ArtifactLeakScan,
+    pub findings: Vec<String>,
+}
+
+/// Runs byte-cap, prompt-injection scan, private-corpus disclosure scan, and PrivacyShield + ScrubEngine scrubbing.
+/// Fails closed whenever any secret is detected or scrubbed (`scrubbed_secret_count > 0`), retains zero raw secrets,
+/// and caps findings at [`MAX_GUARD_FINDINGS`].
+pub fn guard_untrusted_text(
+    text: &str,
+    max_bytes: usize,
+    private_terms: &[String],
+    private_corpus: &[(String, String)],
+) -> DisclosureGuardVerdict {
+    let byte_len = text.len();
+    let mut findings = Vec::new();
+    if byte_len > max_bytes {
+        findings.push(format!("Input exceeds {max_bytes}-byte limit ({byte_len} bytes)."));
+        return DisclosureGuardVerdict {
+            allowed: false,
+            disclosure_blocked: true,
+            byte_len,
+            max_bytes,
+            scrubbed_secret_count: 0,
+            scrubbed_entity_count: 0,
+            scrubbed_text: String::new(),
+            prompt_injection: BriefSafetyReport::default(),
+            leak_scan: ArtifactLeakScan { passed: false, findings: findings.clone(), ..Default::default() },
+            findings,
+        };
+    }
+    let prompt_injection = scan_brief_for_prompt_injection(text);
+    let mut leak_scan = scan_for_disclosure(text.as_bytes(), private_terms, private_corpus);
+    let scrub_res = ScrubEngine::scrub_text(text, true, private_terms);
+    let scrubbed_secret_count = scrub_res.secret_count;
+
+    if scrubbed_secret_count > 0 {
+        leak_scan.passed = false;
+        if leak_scan.secret_count < scrubbed_secret_count {
+            leak_scan.secret_count = scrubbed_secret_count;
+        }
+        let msg = format!(
+            "Privacy Shield detected {scrubbed_secret_count} credential/secret pattern(s) — blocked fail-closed."
+        );
+        if !leak_scan.findings.iter().any(|f| f == &msg) {
+            leak_scan.findings.push(msg);
+        }
+    }
+    leak_scan.findings.truncate(MAX_GUARD_FINDINGS);
+    findings.extend(leak_scan.findings.iter().cloned());
+    if prompt_injection.flagged {
+        findings.extend(prompt_injection.reasons.iter().cloned());
+    }
+    findings.truncate(MAX_GUARD_FINDINGS);
+    let disclosure_blocked = !leak_scan.passed || scrubbed_secret_count > 0;
+    let allowed = !disclosure_blocked && !prompt_injection.flagged;
+    DisclosureGuardVerdict {
+        allowed,
+        disclosure_blocked,
+        byte_len,
+        max_bytes,
+        scrubbed_secret_count,
+        scrubbed_entity_count: scrub_res.entity_count,
+        scrubbed_text: scrub_res.scrubbed,
+        prompt_injection,
+        leak_scan,
+        findings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. TwoStepApprovalDigests — RFC 8785 JCS Step A (plan) + Step B (funding)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoStepApprovalDigests {
+    pub step_a_digest: String,
+    pub step_b_digest: String,
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+}
+
+/// Deterministic RFC 8785 JCS posture fingerprint for `Proposal` stale-plan detection.
+pub fn compute_posture_hash(
+    profile: SecurityProfile,
+    offline_enforced: bool,
+    policy_epoch: u64,
+) -> String {
+    sha256_prefixed_jcs(&json!({
+        "offlineSessionEnforced": offline_enforced,
+        "policyEpoch": policy_epoch,
+        "securityProfile": profile,
+    }))
+    .unwrap_or_else(|_| format!("sha256:fallback-{policy_epoch}"))
+}
+
+/// Mints cryptographically chained Step A (`authorizesFunds: false`) and Step B (`authorizesFunds: true`) JCS digests.
+pub fn mint_two_step_jcs_digests(
+    domain: &str,
+    action: &str,
+    policy_epoch: u64,
+    posture_hash: &str,
+    plan_payload: &Value,
+    funding_envelope: &Value,
+) -> Result<TwoStepApprovalDigests, JcsError> {
+    let step_a_digest = sha256_prefixed_jcs(&json!({
+        "action": action,
+        "authorizesFunds": false,
+        "domain": domain,
+        "plan": plan_payload,
+        "policyEpoch": policy_epoch,
+        "postureHash": posture_hash,
+        "schema": "cloak.approval.step-a.v1",
+    }))?;
+    let step_b_digest = sha256_prefixed_jcs(&json!({
+        "action": action,
+        "authorizesFunds": true,
+        "domain": domain,
+        "funding": funding_envelope,
+        "policyEpoch": policy_epoch,
+        "postureHash": posture_hash,
+        "schema": "cloak.approval.step-b.v1",
+        "stepADigest": step_a_digest,
+    }))?;
+    Ok(TwoStepApprovalDigests {
+        step_a_digest,
+        step_b_digest,
+        policy_epoch,
+        posture_hash: posture_hash.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. DomainMcpRegistry — single source of truth for MCP tools & remote grants
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainGrant {
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub propose: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainMcpDescriptor {
+    pub domain_id: &'static str,
+    pub display_name: &'static str,
+    pub sphere: &'static str,
+    pub tab_id: &'static str,
+    pub posture_support: &'static str,
+    pub prefixes: &'static [&'static str],
+    pub read_tools: &'static [&'static str],
+    pub propose_tools: &'static [&'static str],
+    pub corpus_tools: &'static [&'static str],
+    pub remote_safe: bool,
+    pub remote_private_cloud_only: bool,
+}
+
+const LOCAL_AI_READ_TOOLS: &[&str] = &[
+    "cloak_models_matrix",
+    "cloak_sessions_import_scrub",
+    "cloak_kv_cache_inspect",
+    "cloak_speculative_check",
+];
+const LOCAL_AI_PROPOSE_TOOLS: &[&str] = &[
+    "cloak_models_adopt_scan",
+    "cloak_lora_plan_or_propose",
+    "cloak_routines_manage",
+];
+const REGENTS_READ_TOOLS: &[&str] = &["cloak_regents_describe", "cloak_regents_prepare"];
+
+const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
+    DomainMcpDescriptor {
+        domain_id: "taskmarket",
+        display_name: "Taskmarket",
+        sphere: "localWork",
+        tab_id: "taskmarket",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_tm_"],
+        read_tools: REMOTE_MCP_TASKMARKET_READ_TOOLS,
+        propose_tools: REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS,
+        corpus_tools: &[
+            "cloak_tm_abstract_task",
+            "cloak_tm_draft_task_request",
+            "cloak_tm_stage_and_check",
+        ],
+        remote_safe: true,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
+        domain_id: "science",
+        display_name: "Bio & Molecule",
+        sphere: "localWork",
+        tab_id: "bio",
+        posture_support: "localFirst",
+        prefixes: &["cloak_bio_", "cloak_mol_", "cloak_science_"],
+        read_tools: REMOTE_MCP_SCIENCE_READ_TOOLS,
+        propose_tools: REMOTE_MCP_SCIENCE_PROPOSE_TOOLS,
+        corpus_tools: &["cloak_mol_stage_upload", "cloak_bio_stage_openlabs_post"],
+        remote_safe: true,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
+        domain_id: "notebooks",
+        display_name: "Notebooks",
+        sphere: "local",
+        tab_id: "notebooks",
+        posture_support: "localFirst",
+        prefixes: &["cloak_notebook_"],
+        read_tools: REMOTE_MCP_NOTEBOOK_READ_TOOLS,
+        propose_tools: REMOTE_MCP_NOTEBOOK_PROPOSE_TOOLS,
+        corpus_tools: &[],
+        remote_safe: true,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
+        domain_id: "local_ai",
+        display_name: "Local AI",
+        sphere: "local",
+        tab_id: "models",
+        posture_support: "localFirst",
+        prefixes: &[
+            "cloak_models_",
+            "cloak_sessions_",
+            "cloak_kv_cache_",
+            "cloak_lora_",
+            "cloak_speculative_",
+            "cloak_routines_",
+        ],
+        read_tools: LOCAL_AI_READ_TOOLS,
+        propose_tools: LOCAL_AI_PROPOSE_TOOLS,
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_private_cloud_only: false,
+    },
+    DomainMcpDescriptor {
+        domain_id: "imd",
+        display_name: "IMD Swarm",
+        sphere: "localWork",
+        tab_id: "imd",
+        posture_support: "torSupported",
+        prefixes: &["cloak_imd_"],
+        read_tools: REMOTE_MCP_IMD_READ_TOOLS,
+        propose_tools: REMOTE_MCP_IMD_PROPOSE_TOOLS,
+        corpus_tools: &["cloak_imd_draft_request"],
+        remote_safe: true,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
+        domain_id: "regents",
+        display_name: "Regents",
+        sphere: "regents",
+        tab_id: "today",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_regents_"],
+        read_tools: REGENTS_READ_TOOLS,
+        propose_tools: &[],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_private_cloud_only: true,
+    },
+];
+
+pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
+    DOMAIN_REGISTRY
+}
+
+pub fn find_domain_for_tool(name: &str) -> Option<&'static DomainMcpDescriptor> {
+    DOMAIN_REGISTRY.iter().find(|d| {
+        d.read_tools.contains(&name)
+            || d.propose_tools.contains(&name)
+            || d.prefixes.iter().any(|p| name.starts_with(p))
+    })
+}
+
+pub fn is_registered_remote_safe_tool(name: &str) -> bool {
+    if REMOTE_MCP_CONTEXT_TOOLS.contains(&name) {
+        return true;
+    }
+    DOMAIN_REGISTRY.iter().any(|d| {
+        d.remote_safe && (d.read_tools.contains(&name) || d.propose_tools.contains(&name))
+    })
+}
+
+pub fn domain_needs_private_corpus(name: &str) -> bool {
+    DOMAIN_REGISTRY.iter().any(|d| d.corpus_tools.contains(&name))
+}
+
+/// Returns every domain MCP tool definition once so `capabilities` and `tools/list` stay in 1:1 parity.
+pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
+    let mut out = taskmarket_mcp_tool_definitions();
+    out.extend(imd_mcp_tool_definitions());
+    out.extend(local_ai_mcp_tool_definitions());
+    out.extend(science_mcp_tool_definitions());
+    out.extend(notebook_mcp_tool_definitions());
+    out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
+    out
+}
+
+pub fn domain_catalog_json() -> Value {
+    json!({
+        "domains": DOMAIN_REGISTRY.iter().map(|d| json!({
+            "domainId": d.domain_id,
+            "displayName": d.display_name,
+            "sphere": d.sphere,
+            "tabId": d.tab_id,
+            "postureSupport": d.posture_support,
+            "toolCount": d.read_tools.len() + d.propose_tools.len(),
+            "readToolCount": d.read_tools.len(),
+            "proposeToolCount": d.propose_tools.len(),
+            "remoteSafe": d.remote_safe,
+        })).collect::<Vec<_>>()
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DomainMcpCallContext {
+    pub caller_label: Option<String>,
+    pub is_remote: bool,
+    pub security_profile: Option<SecurityProfile>,
+    pub offline_session_enforced: bool,
+    pub tor_socks_port: Option<u16>,
+    pub tor_socks_unix_path: Option<String>,
+    pub private_corpus: Vec<(String, String)>,
+}
+
+/// Shared fail-closed remote MCP domain security gate enforced across ALL domains
+/// (including `cloak_tm_*` async dispatch and synchronous domain dispatchers).
+pub fn validate_remote_domain_mcp_call(
+    name: &str,
+    is_remote: bool,
+    security_profile: Option<SecurityProfile>,
+    offline_session_enforced: bool,
+) -> Result<&'static DomainMcpDescriptor, (u16, &'static str, String)> {
+    let desc = find_domain_for_tool(name)
+        .ok_or_else(|| (404, "unknown_tool", format!("Unknown domain MCP tool '{name}'.")))?;
+    if is_remote {
+        if !desc.remote_safe || !is_registered_remote_safe_tool(name) {
+            return Err((
+                403,
+                "remote_mcp_tool_forbidden",
+                format!("Tool '{name}' is not permitted over Remote MCP Bridge."),
+            ));
+        }
+        if desc.remote_private_cloud_only
+            && (offline_session_enforced || security_profile != Some(SecurityProfile::PrivateCloud))
+        {
+            return Err((
+                403,
+                "network_gate_blocked",
+                "Remote MCP domain tools require All modes (PrivateCloud) with Offline Session off.".into(),
+            ));
+        }
+    }
+    Ok(desc)
+}
+
+/// Dispatches synchronous domain MCP tools (`science`, `notebooks`, `local_ai`, `regents`)
+/// with uniform fail-closed remote posture enforcement.
+pub fn dispatch_domain_mcp_tool_sync(
+    data_dir: &Path,
+    home_dir: &Path,
+    name: &str,
+    args: &Value,
+    ctx: &DomainMcpCallContext,
+) -> Result<Value, (u16, &'static str, String)> {
+    let desc = validate_remote_domain_mcp_call(
+        name,
+        ctx.is_remote,
+        ctx.security_profile,
+        ctx.offline_session_enforced,
+    )?;
+    match desc.domain_id {
+        "science" => {
+            let sctx = ScienceMcpContext {
+                caller_label: ctx.caller_label.clone(),
+                is_remote: ctx.is_remote,
+                security_profile: ctx.security_profile,
+                offline_session_enforced: Some(ctx.offline_session_enforced),
+                tor_socks_port: ctx.tor_socks_port,
+                tor_socks_unix_path: ctx.tor_socks_unix_path.clone(),
+                private_corpus: ctx.private_corpus.clone(),
+            };
+            dispatch_science_mcp_tool_with_context(data_dir, name, args, &sctx)
+        }
+        "notebooks" => {
+            let nctx = NotebookMcpContext {
+                caller_label: ctx.caller_label.clone(),
+                is_remote: ctx.is_remote,
+                security_profile: ctx.security_profile,
+                offline_session_enforced: Some(ctx.offline_session_enforced),
+            };
+            dispatch_notebook_mcp_tool_with_context(data_dir, name, args, &nctx)
+        }
+        "local_ai" | "regents" => {
+            let eff_profile = if ctx.offline_session_enforced || desc.domain_id == "regents" {
+                SecurityProfile::LocalOnly
+            } else {
+                ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly)
+            };
+            dispatch_local_ai_mcp_tool(data_dir, home_dir, name, args, eff_profile)
+                .map_err(|msg| (400, "local_ai_mcp_error", msg))
+        }
+        other => Err((
+            400,
+            "async_domain_required",
+            format!("Domain '{other}' must be dispatched through the async MCP path."),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. UnifiedProposalQueue — read-only cross-sphere pending approval inbox
+// ---------------------------------------------------------------------------
+
+/// Proposal status aligned with `cloak-personal-agent-home-architecture.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PendingProposalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProposalItem {
+    pub id: String,
+    pub domain_id: String,
+    pub domain_title: String,
+    pub sphere: String,
+    pub tab_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub title: String,
+    pub exact_effect: String,
+    pub proposed_by: String,
+    pub status: PendingProposalStatus,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProposalsSnapshot {
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+    pub pending_count: usize,
+    pub stale_count: usize,
+    pub counts_by_domain: BTreeMap<String, usize>,
+    pub items: Vec<PendingProposalItem>,
+}
+
+/// Scans all local domain journals read-only (symlink-safe, 4 MiB-bounded) for proposals awaiting owner review.
+pub fn collect_pending_proposals(
+    data_dir: &Path,
+    profile: SecurityProfile,
+    offline_enforced: bool,
+    policy_epoch: u64,
+) -> PendingProposalsSnapshot {
+    let now = Utc::now();
+    let posture_hash = compute_posture_hash(profile, offline_enforced, policy_epoch);
+    let mut items: Vec<PendingProposalItem> = Vec::new();
+
+    // 1. Taskmarket prepared operations
+    let tm_path = data_dir.join("taskmarket").join("journal.json");
+    if let Ok(Some(ops)) = read_bounded_json::<Vec<TaskmarketOperation>>(&tm_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        for op in ops.into_iter().filter(|o| o.phase == OpPhase::Prepared) {
+            let expired = op.approval_expires_at.is_some_and(|exp| exp <= now);
+            let blocked_by_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
+            let (status, stale_reason) = if expired {
+                (PendingProposalStatus::Stale, Some("Approval window expired — re-prepare before executing.".into()))
+            } else if blocked_by_posture {
+                (PendingProposalStatus::Stale, Some("Taskmarket requires All modes (PrivateCloud) with Offline Session off.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(PendingProposalItem {
+                id: op.op_id.to_string(),
+                domain_id: "taskmarket".into(),
+                domain_title: "Taskmarket".into(),
+                sphere: "localWork".into(),
+                tab_id: "taskmarket".into(),
+                target_id: op.task_id.clone(),
+                title: if op.approval_summary.trim().is_empty() {
+                    format!("Taskmarket {:?}", op.kind)
+                } else {
+                    op.approval_summary.clone()
+                },
+                exact_effect: op.exact_effect.clone(),
+                proposed_by: op.proposed_by.unwrap_or_else(|| "Agent".into()),
+                status,
+                created_at: op.created_at.to_rfc3339(),
+                cost_micro_usd: (op.approved_max_micro_usd > 0).then_some(op.approved_max_micro_usd),
+                stale_reason,
+            });
+        }
+    }
+
+    // 2. Bio / Molecule prepared science operations
+    let sci_path = data_dir.join("science").join("ops-journal.json");
+    if let Ok(Some(ops)) = read_bounded_json::<Vec<ScienceOperation>>(&sci_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        for op in ops.into_iter().filter(|o| o.phase == ScienceOpPhase::Prepared) {
+            let requires_private_cloud = matches!(
+                op.kind,
+                ScienceOpKind::MoleculeStageUpload | ScienceOpKind::MoleculeRoleChange
+            );
+            let blocked_by_posture = offline_enforced
+                || profile == SecurityProfile::LocalOnly
+                || (requires_private_cloud && profile != SecurityProfile::PrivateCloud);
+            let reason = if requires_private_cloud && profile != SecurityProfile::PrivateCloud && !offline_enforced {
+                "Bio & Molecule writes require All modes (PrivateCloud) with Offline Session off."
+            } else {
+                "Blocked by Local only / Offline posture."
+            };
+            items.push(PendingProposalItem {
+                id: op.op_id.to_string(),
+                domain_id: "science".into(),
+                domain_title: "Bio & Molecule".into(),
+                sphere: "localWork".into(),
+                tab_id: "bio".into(),
+                target_id: None,
+                title: op.summary.clone(),
+                exact_effect: op.exact_effect.clone(),
+                proposed_by: "Connected Agent".into(),
+                status: if blocked_by_posture { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
+                created_at: op.updated_at.to_rfc3339(),
+                cost_micro_usd: None,
+                stale_reason: blocked_by_posture.then(|| reason.into()),
+            });
+        }
+    }
+
+    // 3. Marimo Notebook uncommitted proposed cell edits
+    let nb_path = data_dir.join("notebooks").join("index.json");
+    if let Ok(Some(docs)) = read_bounded_json::<Vec<NotebookDocument>>(&nb_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        for doc in docs {
+            for edit in doc.proposed_edits.into_iter().filter(|e| !e.committed) {
+                items.push(PendingProposalItem {
+                    id: edit.proposal_id,
+                    domain_id: "notebooks".into(),
+                    domain_title: "Notebooks".into(),
+                    sphere: "local".into(),
+                    tab_id: "notebooks".into(),
+                    target_id: Some(doc.document_id.clone()),
+                    title: format!("Cell edit in {}", doc.title),
+                    exact_effect: if edit.rationale.trim().is_empty() {
+                        format!("Update cell {} (local reversible edit)", edit.cell_id)
+                    } else {
+                        edit.rationale
+                    },
+                    proposed_by: edit.proposed_by,
+                    status: PendingProposalStatus::Pending,
+                    created_at: String::new(),
+                    cost_micro_usd: None,
+                    stale_reason: None,
+                });
+            }
+        }
+    }
+
+    // 4. Local AI MLX LoRA training plans awaiting approval
+    let lora_path = data_dir.join("lora-jobs.json");
+    if let Ok(Some(jobs)) = read_bounded_json::<Vec<LoraTrainingJob>>(&lora_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        for job in jobs.into_iter().filter(|j| j.status == "awaiting_approval") {
+            items.push(PendingProposalItem {
+                id: job.job_id,
+                domain_id: "local_ai".into(),
+                domain_title: "Local AI".into(),
+                sphere: "local".into(),
+                tab_id: "models".into(),
+                target_id: None,
+                title: format!("LoRA training ({} iters, rank {})", job.spec.iters, job.spec.lora_rank),
+                exact_effect: format!("Train local adapter from {} on this Mac", job.spec.model_repo_or_path),
+                proposed_by: "Connected Agent".into(),
+                status: PendingProposalStatus::Pending,
+                created_at: job.created_at,
+                cost_micro_usd: None,
+                stale_reason: None,
+            });
+        }
+    }
+
+    // 5. Arkhai SCM agent proposals (`arkhai_deals.json` -> `proposals[]`) and pending deals/drafts
+    let mut seen_arkhai_ids: BTreeSet<String> = BTreeSet::new();
+    for rel in ["arkhai_deals.json", "arkhai/deals.json"] {
+        let p = data_dir.join(rel);
+        let Ok(Some(val)) = read_bounded_json::<Value>(&p, DEFAULT_JOURNAL_MAX_BYTES) else { continue };
+        let blocked_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
+
+        // 5a. Native ArkhaiJournal `proposals` array (`status == "pendingOwnerApproval"`).
+        if let Some(proposals) = val.get("proposals").and_then(Value::as_array) {
+            for prop in proposals {
+                let st_raw = prop.get("status").and_then(Value::as_str).unwrap_or("");
+                if st_raw != "pendingOwnerApproval" {
+                    continue;
+                }
+                let id = prop.get("proposalId").or_else(|| prop.get("id")).and_then(Value::as_str).unwrap_or("arkhai-proposal").to_string();
+                if !seen_arkhai_ids.insert(id.clone()) {
+                    continue;
+                }
+                let reference = prop.get("reference").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let gpu = prop.get("gpu").and_then(Value::as_str).unwrap_or("GPU");
+                let count = prop.get("gpuCount").and_then(Value::as_u64).unwrap_or(1);
+                let hours = prop.get("hours").and_then(Value::as_u64).unwrap_or(1);
+                let title = reference
+                    .map(|r| format!("Arkhai · {r} ({count} × {gpu}, {hours} h)"))
+                    .unwrap_or_else(|| format!("Arkhai SCM · {count} × {gpu} ({hours} h)"));
+                let rationale = prop.get("rationale").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let effect = rationale
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Review escrowed Arkhai SCM compute terms before owner approval.".into());
+                let deadline_expired = prop
+                    .get("reclaimDeadlineUtc")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dl| dl.with_timezone(&Utc) <= now);
+                let prop_epoch = prop.get("policyEpoch").and_then(Value::as_u64);
+                let stale_epoch = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
+                let (status, stale_reason) = if deadline_expired {
+                    (PendingProposalStatus::Stale, Some("Proposal reclaim deadline expired — request a fresh quote.".into()))
+                } else if stale_epoch {
+                    (PendingProposalStatus::Stale, Some("Security posture changed after rehearsal — re-prepare.".into()))
+                } else if blocked_posture {
+                    (PendingProposalStatus::Stale, Some("Arkhai SCM requires All modes with Offline Session off.".into()))
+                } else {
+                    (PendingProposalStatus::Pending, None)
+                };
+                let cost_micro_usd = prop
+                    .get("escrowMicroUsd")
+                    .and_then(Value::as_u64)
+                    .or_else(|| prop.get("totalCents").and_then(Value::as_u64).and_then(|c| c.checked_mul(10_000)));
+                items.push(PendingProposalItem {
+                    id,
+                    domain_id: "arkhai".into(),
+                    domain_title: "Arkhai SCM".into(),
+                    sphere: "localWork".into(),
+                    tab_id: "arkhai".into(),
+                    target_id: None,
+                    title,
+                    exact_effect: effect,
+                    proposed_by: prop.get("callerLabel").or_else(|| prop.get("proposedBy")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("Connected Agent").into(),
+                    status,
+                    created_at: prop.get("createdAt").or_else(|| prop.get("createdAtUtc")).and_then(Value::as_str).unwrap_or("").into(),
+                    cost_micro_usd,
+                    stale_reason,
+                });
+            }
+        }
+
+        // 5b. Pending deals / generic array entries.
+        let entries = val.as_array().or_else(|| val.get("deals").and_then(Value::as_array));
+        let Some(entries) = entries else { continue };
+        for entry in entries {
+            let phase = entry.get("status").or_else(|| entry.get("phase")).or_else(|| entry.get("stage")).and_then(Value::as_str).unwrap_or("");
+            let needs_review = entry.get("pendingApproval").and_then(Value::as_bool).unwrap_or(false)
+                || matches!(phase, "proposed" | "prepared" | "pendingApproval" | "awaitingApproval");
+            if !needs_review {
+                continue;
+            }
+            let id = entry.get("id").or_else(|| entry.get("dealId")).and_then(Value::as_str).unwrap_or("arkhai-proposal").to_string();
+            if !seen_arkhai_ids.insert(id.clone()) {
+                continue;
+            }
+            let title = entry.get("title").or_else(|| entry.get("reference")).and_then(Value::as_str).unwrap_or("Arkhai SCM Proposal").to_string();
+            let effect = entry.get("exactEffect").or_else(|| entry.get("summary")).and_then(Value::as_str).unwrap_or("Review escrowed contract terms before approval.").to_string();
+            let prop_epoch = entry.get("policyEpoch").and_then(Value::as_u64);
+            let stale_epoch = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
+            let (status, stale_reason) = if stale_epoch {
+                (PendingProposalStatus::Stale, Some("Security posture changed after rehearsal — re-prepare.".into()))
+            } else if blocked_posture {
+                (PendingProposalStatus::Stale, Some("Arkhai SCM requires All modes with Offline Session off.".into()))
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            items.push(PendingProposalItem {
+                id,
+                domain_id: "arkhai".into(),
+                domain_title: "Arkhai SCM".into(),
+                sphere: "localWork".into(),
+                tab_id: "arkhai".into(),
+                target_id: None,
+                title,
+                exact_effect: effect,
+                proposed_by: entry.get("proposedBy").or_else(|| entry.get("proposalSource")).and_then(Value::as_str).unwrap_or("Connected Agent").into(),
+                status,
+                created_at: entry.get("updatedAt").or_else(|| entry.get("createdAt")).and_then(Value::as_str).unwrap_or("").into(),
+                cost_micro_usd: entry.get("escrowMicroUsd").and_then(Value::as_u64).or_else(|| entry.get("totalCents").and_then(Value::as_u64).and_then(|c| c.checked_mul(10_000))),
+                stale_reason,
+            });
+        }
+    }
+
+    // 6. Optional forward-compatible Personal Agent Home proposals & Yukon pending receipt drift
+    let ah_path = data_dir.join("agent-home").join("proposals.json");
+    if let Ok(Some(Value::Array(props))) = read_bounded_json::<Value>(&ah_path, DEFAULT_JOURNAL_MAX_BYTES) {
+        for p in props {
+            let st_raw = p.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(st_raw, "pending" | "stale") {
+                continue;
+            }
+            let prop_epoch = p.get("policyEpoch").and_then(Value::as_u64);
+            let drifted = policy_epoch > 0 && prop_epoch.is_some_and(|e| e != policy_epoch);
+            let status = if st_raw == "stale" || drifted { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending };
+            items.push(PendingProposalItem {
+                id: p.get("proposalId").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("proposal").into(),
+                domain_id: p.get("domain").and_then(Value::as_str).unwrap_or("agent_home").into(),
+                domain_title: "Agent Home".into(),
+                sphere: "connectedApps".into(),
+                tab_id: "permissions".into(),
+                target_id: None,
+                title: p.get("plainEnglishSummary").or_else(|| p.get("title")).and_then(Value::as_str).unwrap_or("Agent Proposal").into(),
+                exact_effect: p.get("exactEffect").and_then(Value::as_str).unwrap_or("Review proposed agent action.").into(),
+                proposed_by: p.get("principalLabel").and_then(Value::as_str).unwrap_or("Connected Agent").into(),
+                status,
+                created_at: p.get("createdAt").and_then(Value::as_str).unwrap_or("").into(),
+                cost_micro_usd: p.get("costCeilingMicroUsd").and_then(Value::as_u64),
+                stale_reason: (status == PendingProposalStatus::Stale).then(|| "Security posture changed after rehearsal — re-prepare.".into()),
+            });
+        }
+    }
+
+    let yukon_path = data_dir.join("yukon").join("state.json");
+    if let Ok(Some(val)) = read_bounded_json::<Value>(&yukon_path, DEFAULT_JOURNAL_MAX_BYTES)
+        && let Some(pending) = val.get("pendingReceipts").and_then(Value::as_object)
+    {
+        for (track_id, row) in pending {
+            items.push(PendingProposalItem {
+                id: format!("yukon-receipt-{track_id}"),
+                domain_id: "yukon".into(),
+                domain_title: "Yukon".into(),
+                sphere: "localWork".into(),
+                tab_id: "yukon".into(),
+                target_id: Some(track_id.clone()),
+                title: row.get("trackName").and_then(Value::as_str).map(|n| format!("Saved receipt update ({n})")).unwrap_or_else(|| "Yukon receipt pending review".into()),
+                exact_effect: "Review changed or unsaved Yukon benchmark receipt before committing.".into(),
+                proposed_by: "Yukon Workbench".into(),
+                status: PendingProposalStatus::Pending,
+                created_at: row.get("savedAt").and_then(Value::as_str).unwrap_or("").into(),
+                cost_micro_usd: None,
+                stale_reason: None,
+            });
+        }
+    }
+
+    let mut counts_by_domain: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pending_count = 0usize;
+    let mut stale_count = 0usize;
+    for item in &items {
+        *counts_by_domain.entry(item.domain_id.clone()).or_insert(0) += 1;
+        match item.status {
+            PendingProposalStatus::Pending => pending_count += 1,
+            PendingProposalStatus::Stale => stale_count += 1,
+            PendingProposalStatus::Approved | PendingProposalStatus::Denied => {}
+        }
+    }
+
+    PendingProposalsSnapshot {
+        policy_epoch,
+        posture_hash,
+        pending_count,
+        stale_count,
+        counts_by_domain,
+        items,
+    }
+}
