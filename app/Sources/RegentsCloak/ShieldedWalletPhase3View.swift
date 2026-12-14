@@ -453,7 +453,7 @@ struct ShieldedFundPrivateAIView: View {
                 return
             }
             guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Private AI funding quote failed verification."; return }
-            func releaseReservation() async {
+            @MainActor func releaseReservation() async {
                 await ledger.releaseQuoteHash(sha)
                 if let eph = preCheck.normalizedEphemeralAddress { await ledger.releaseEphemeralAddress(eph) }
                 consumedHashesSnapshot = await ledger.snapshotConsumedHashes(); usedEphemeralsSnapshot = await ledger.snapshotUsedEphemeralAddresses()

@@ -206,6 +206,12 @@ pub async fn check_broadcaster_fee_sanity(
     let (fair_fee_units, floor_units, source_label) = if fee_token == weth {
         (gas_ceiling_wei.try_into().unwrap_or(u128::MAX), MIN_WETH_FEE_FLOOR, "native-weth-1:1")
     } else if fee_token == usdc {
+        if feeds.usdc_usd.is_none() {
+            return Err(Failure::rejected(
+                "No on-chain Chainlink USDC/USD oracle is configured for this chain.",
+                "chainlink usdc missing",
+            ));
+        }
         let (eth, usdc_r, _) = read_eth_usdc_feeds(rpc, feeds).await?;
         if eth.decimals > 36 || usdc_r.decimals > 36 {
             return Err(Failure::rejected("Chainlink feed returned unsupported decimals.", "chainlink decimals"));

@@ -115,7 +115,7 @@ export function ShieldedWalletView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null), [notesOpen, setNotesOpen] = useState(false), [modal, setModal] = useState<ActiveModal>(null);
   const [actionModal, setActionModal] = useState<{ kind: ShieldedActionKind; initialAmount?: string } | null>(null);
   const [create, setCreate] = useState<{ active: boolean; phrase: string | null; confirmed: boolean }>({ active: false, phrase: null, confirmed: false });
-  const [revealedPhrase, setRevealedPhrase] = useState<string | null>(null), [activityFilter, setActivityFilter] = useState<"all" | "deposit" | "send" | "withdraw">("all"), [activityLimit, setActivityLimit] = useState(50);
+  const [revealedPhrase, setRevealedPhrase] = useState<string | null>(null), [revealedViewingKey, setRevealedViewingKey] = useState<string | null>(null), [activityFilter, setActivityFilter] = useState<"all" | "deposit" | "send" | "withdraw">("all"), [activityLimit, setActivityLimit] = useState(50);
   const [fundedWallets, setFundedWallets] = useState<CloakBaseWalletDto[]>([]), [depositModalKind, setDepositModalKind] = useState<CloakBaseWalletDto["kind"] | null>(null);
   const loadFundedWallets = useCallback(() => { void cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).then((r) => setFundedWallets((r.wallets ?? []).filter((w) => w.stableMicroUsd > 0 || (w.nativeWei && w.nativeWei !== "0"))), () => {}); }, []);
   useEffect(() => { if (termsAccepted && status?.transportMode === "tor") loadFundedWallets(); }, [termsAccepted, status?.transportMode, loadFundedWallets]);
@@ -157,11 +157,11 @@ export function ShieldedWalletView({
     } catch (err) { if (statusSeq.isCurrent(seq)) setErrorMsg(errText(err)); }
   }, [termsAccepted, openAndSync, statusSeq]);
 
-  useEffect(() => { if (termsAccepted) void refreshStatus(); return () => { setRevealedPhrase(null); void shieldedWalletIpc.clearClipboard().catch(() => {}); }; }, [termsAccepted, refreshStatus]);
+  useEffect(() => { if (termsAccepted) void refreshStatus(); return () => { setRevealedPhrase(null); setRevealedViewingKey(null); void shieldedWalletIpc.clearClipboard().catch(() => {}); }; }, [termsAccepted, refreshStatus]);
   useTauriEvent(shieldedWalletIpc.onProgress, (e) => {
     if (e.kind === "block") setSyncProg({ block: e.block, target: e.target });
     if (e.kind === "artifact") setArtifactProg({ circuit: e.circuit, done: e.done, total: e.total });
-    if (e.kind === "locked") { setRevealedPhrase(null); setSyncing(false); setSyncProg(null); setArtifactProg(null); void refreshStatus(false); }
+    if (e.kind === "locked") { setRevealedPhrase(null); setRevealedViewingKey(null); setSyncing(false); setSyncProg(null); setArtifactProg(null); void refreshStatus(false); }
   });
   const unlockAct = useAsyncAction(async () => { const seq = statusSeq.next(); const n = await shieldedWalletIpc.unlock(); if (!statusSeq.isCurrent(seq)) return; setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); onAnnounce("Cloak Private Funds unlocked"); }, setErrorMsg);
 
@@ -181,12 +181,13 @@ export function ShieldedWalletView({
     setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); onAnnounce(`Wallet saved to ${vaultName}`);
   }, setErrorMsg);
   const phraseAct = useAsyncAction(async () => { setRevealedPhrase(await shieldedWalletIpc.revealPhrase()); }, setErrorMsg);
+  const viewingKeyAct = useAsyncAction(async () => { setRevealedViewingKey((await shieldedWalletIpc.exportViewingKey()).viewingKey); }, setErrorMsg);
 
   const handleSelectNet = (net: ShieldedWalletNetwork) => {
     if (netSwitchRef.current) return;
     netSwitchRef.current = true; setSwitchingNet(true);
     const seq = statusSeq.next(); phase2Seq.invalidate();
-    setRevealedPhrase(null); setStealth(null); setSyncing(false); setSyncProg(null); setArtifactProg(null);
+    setRevealedPhrase(null); setRevealedViewingKey(null); setStealth(null); setSyncing(false); setSyncProg(null); setArtifactProg(null);
     void runSafe(async () => {
       try {
         const next = await shieldedWalletIpc.setNetwork(net);
@@ -363,8 +364,18 @@ export function ShieldedWalletView({
                   <a href="https://github.com/kassandraoftroy/kohaku-artifacts/tree/98e6a5255ae4a12bcc1fdaa8ba3bfcf2e805166d/artifacts" target="_blank" rel="noreferrer" className="mt-1.5 block font-mono-cloak text-[11px] text-sec underline break-all hover:text-ink">https://github.com/kassandraoftroy/kohaku-artifacts/tree/98e6a5255ae4a12bcc1fdaa8ba3bfcf2e805166d/artifacts</a>
                 </SectionCard>
                 <SectionCard title="Recovery phrase & vault" icon={<KeyRound aria-hidden="true" className="h-4 w-4" />} subtitle={platform === "windows" ? "Hidden by default. Copied secrets are excluded from Windows Clipboard History and cleared after 30 seconds." : "Hidden by default. Copied secrets are automatically cleared from your clipboard after 30 seconds."}
-                  actions={<>{status.opened?.canSend && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={phraseAct.busy} onClick={() => revealedPhrase ? setRevealedPhrase(null) : void phraseAct.run()}>{revealedPhrase ? <><EyeOff aria-hidden="true" className="h-3.5 w-3.5" /><span>Hide phrase</span></> : <><Eye aria-hidden="true" className="h-3.5 w-3.5" /><span>{phraseAct.busy ? "Unlocking…" : "Reveal phrase"}</span></>}</button>}<button type="button" className="cloak-btn-danger inline-flex items-center gap-1.5" onClick={() => setModal("forget")}><Trash2 aria-hidden="true" className="h-3.5 w-3.5" /><span>Forget wallet</span></button></>}>
+                  actions={<>{status.opened?.canSend && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={phraseAct.busy} onClick={() => revealedPhrase ? setRevealedPhrase(null) : void phraseAct.run()}>{revealedPhrase ? <><EyeOff aria-hidden="true" className="h-3.5 w-3.5" /><span>Hide phrase</span></> : <><Eye aria-hidden="true" className="h-3.5 w-3.5" /><span>{phraseAct.busy ? "Unlocking…" : "Reveal phrase"}</span></>}</button>}{status.opened && <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={viewingKeyAct.busy} onClick={() => revealedViewingKey ? setRevealedViewingKey(null) : void viewingKeyAct.run()}>{revealedViewingKey ? <><EyeOff aria-hidden="true" className="h-3.5 w-3.5" /><span>Hide viewing key</span></> : <><Eye aria-hidden="true" className="h-3.5 w-3.5" /><span>{viewingKeyAct.busy ? "Exporting…" : "Viewing key"}</span></>}</button>}<button type="button" className="cloak-btn-danger inline-flex items-center gap-1.5" onClick={() => setModal("forget")}><Trash2 aria-hidden="true" className="h-3.5 w-3.5" /><span>Forget wallet</span></button></>}>
                   {revealedPhrase && <div className="pt-1"><PhraseBlock phrase={revealedPhrase} copyLabel="Copy phrase (clears in 30s)" onCopy={() => copySecret(revealedPhrase, "Recovery phrase", true)} extra={<button type="button" className="cloak-btn-secondary" onClick={async () => { await shieldedWalletIpc.clearClipboard(); onAnnounce("Cleared wallet clipboard entry"); }}>Clear clipboard now</button>} /></div>}
+                  {revealedViewingKey && (
+                    <div className="pt-1 space-y-2 rounded-[8px] border border-hairline bg-subtle p-3">
+                      <p className="text-[12px] font-medium">Read-only viewing key (cannot spend funds)</p>
+                      <code className="block font-mono-cloak text-[11.5px] leading-relaxed [overflow-wrap:anywhere] select-all">{revealedViewingKey}</code>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button type="button" className="cloak-btn-secondary" onClick={() => copySecret(revealedViewingKey, "Viewing key", true)}>Copy viewing key (clears in 30s)</button>
+                        <button type="button" className="cloak-btn-secondary" onClick={async () => { await shieldedWalletIpc.clearClipboard(); onAnnounce("Cleared wallet clipboard entry"); }}>Clear clipboard now</button>
+                      </div>
+                    </div>
+                  )}
                 </SectionCard>
                 <ShieldedHardwareCustodyCard platform={platform} hasWallet sidecarVerified={status.sidecarVerified} onCopyText={copySecret} onDerived={() => void refreshStatus()} onAnnounce={onAnnounce} />
               </>}
@@ -397,7 +408,7 @@ export function ShieldedWalletView({
         {notesOpen && <ShieldedNotesDrawer open data={phase2.notes} loading={loadingPhase2} onRefresh={() => void refreshPhase2()} onClose={() => setNotesOpen(false)} />}
       </Suspense>
 
-      {modal && modal !== "terms" && <WalletModals key={modal} modal={modal} vaultName={vaultName} dev={dev} entries={phase2.activity?.entries ?? []} onClose={() => setModal(null)} onImported={(n) => { statusSeq.invalidate(); setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); }} onForget={() => { const seq = statusSeq.next(); phase2Seq.invalidate(); setModal(null); setRevealedPhrase(null); setStealth(null); setSyncing(false); setSyncProg(null); return runSafe(async () => { const next = await shieldedWalletIpc.forget(); if (!statusSeq.isCurrent(seq)) return; setStatus(next); setPhase2((p) => ({ ...p, pool: null, notes: null, activity: null })); onAnnounce(`Wallet removed from this ${dev}`); }); }} onError={setErrorMsg} onAnnounce={onAnnounce} />}
+      {modal && modal !== "terms" && <WalletModals key={modal} modal={modal} vaultName={vaultName} dev={dev} entries={phase2.activity?.entries ?? []} onClose={() => setModal(null)} onImported={(n) => { statusSeq.invalidate(); setStatus(n); if (n.isOpen && !n.locked) void refreshPhase2(); }} onForget={() => { const seq = statusSeq.next(); phase2Seq.invalidate(); setModal(null); setRevealedPhrase(null); setRevealedViewingKey(null); setStealth(null); setSyncing(false); setSyncProg(null); return runSafe(async () => { const next = await shieldedWalletIpc.forget(); if (!statusSeq.isCurrent(seq)) return; setStatus(next); setPhase2((p) => ({ ...p, pool: null, notes: null, activity: null })); onAnnounce(`Wallet removed from this ${dev}`); }); }} onError={setErrorMsg} onAnnounce={onAnnounce} />}
       <AnonFundsTermsModal open={modal === "terms"} platform={platform} acceptedAt={termsAcceptedAt} onClose={() => setModal(null)} />
       <SendToPrivateModal open={depositModalKind !== null} initialSourceKind={depositModalKind ?? "taskmarket"} initialDest={status.opened?.publicAddress} torRunning={status.transportMode === "tor"} securityProfile={status.transportMode === "offline" ? "localOnly" : "privateCloud"} onClose={() => setDepositModalKind(null)} onStartTor={onOpenPrivateCloud} onOpenGeneral={onOpenGeneral} onCompleted={({ rail, network, amount }) => { loadFundedWallets(); void handleSelectNet(network); if (rail === "ppv2") setSubTab("privacyPools"); else setActionModal({ kind: "deposit", initialAmount: amount }); }} onAnnounce={onAnnounce} />
     </div>

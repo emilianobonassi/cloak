@@ -13,7 +13,7 @@ const bind1 = <M extends Record<string, [unknown, unknown]>>(s: M) => Object.fro
 export const shieldedWalletIpc = {
   ...bind0({
     status: t0<SW.ShieldedWalletStatusDto>(), newPhrase: t0<string>(), open: t0<SW.ShieldedWalletStatusDto>(), unlock: t0<SW.ShieldedWalletStatusDto>(), close: t0<SW.ShieldedWalletStatusDto>(), sync: t0<SW.ShieldedWalletStatusDto>(), faucet: t0<SW.ShieldedWalletStatusDto>(),
-    revealPhrase: t0<string>(), forget: t0<SW.ShieldedWalletStatusDto>(), prewarmArtifacts: t0<{ ready: boolean; cachedCircuits?: string[]; missingCircuits?: string[] }>(), stealthAddress: t0<SW.StealthAddressInfoDto>(),
+    revealPhrase: t0<string>(), exportViewingKey: t0<{ viewingKey: string }>(), forget: t0<SW.ShieldedWalletStatusDto>(), prewarmArtifacts: t0<{ ready: boolean; cachedCircuits?: string[]; missingCircuits?: string[] }>(), stealthAddress: t0<SW.StealthAddressInfoDto>(),
     bn254Advisory: t0<SW.Bn254AdvisoryDto & { status?: string; advisory?: null }>(), privacyPoolsState: t0<SW.PrivacyPoolsLiveStateDto>(), privacyPoolsSync: t0<SW.PrivacyPoolsLiveStateDto>(),
     notesAndUtxos: t0<SW.NotesAndUtxosResponseDto>(), activityHistory: t0<SW.ActivityHistoryResponseDto>(), supportedChains: t0<SW.SupportedChainsResponseDto>(), ephemeralVaults: t0<SW.EphemeralVaultsResponseDto>(), privacyAudit: t0<SW.PrivacyAuditResponseDto>(),
   }),
