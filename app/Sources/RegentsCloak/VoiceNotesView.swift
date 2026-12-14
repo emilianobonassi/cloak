@@ -37,7 +37,7 @@ struct VoiceNotesView: View {
         .textSelection(.enabled)
         .onAppear {
             let checked = VoiceNotesStore.shared.loadChecked()
-            notes = checked.notes; if let corruption = checked.corruption { errorMessage = corruption.message }
+            notes = checked.notes; if let corruption = checked.corruption { errorMessage = corruption.reason }
         }
         .onDisappear {
             if voice.isListening { stopAndSaveRecording() }
@@ -76,7 +76,7 @@ struct VoiceNotesView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     if voice.isListening {
-                        Button(action: stopAndSaveRecording) { Label("Stop & Save", systemImage: "stop.circle.fill") }.buttonStyle(.cloakProminent).tint(.red)
+                        Button { stopAndSaveRecording() } label: { Label("Stop & Save", systemImage: "stop.circle.fill") }.buttonStyle(.cloakProminent).tint(.red)
                         VoiceLevelBars(level: voice.level)
                         if let started = recordingStartedAt {
                             Text(timerInterval: started...Date.distantFuture, countsDown: false).font(.callout.monospacedDigit()).foregroundStyle(.secondary)

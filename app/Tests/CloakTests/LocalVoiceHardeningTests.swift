@@ -197,7 +197,7 @@ struct LocalVoiceHardeningTests {
         #expect(checked.notes.isEmpty)
         let corruption = try #require(checked.corruption)
         #expect(corruption.quarantinedFile != nil)
-        #expect(!corruption.message.isEmpty)
+        #expect(!corruption.reason.isEmpty)
 
         // Every mutating operation must fail closed without overwriting the corrupt ledger.
         let sample = VoiceNote(title: "New Note", durationSeconds: 12, source: .liveMic, transcript: "hello")
@@ -224,12 +224,12 @@ struct LocalVoiceHardeningTests {
             actionItems: [
                 "Ship Microphone Settings CTA",
                 "  ship   microphone   settings   cta  ",
-                "Verify Supertonic SHA-256 pins",
+                "Rotate audit badge",
             ],
             modelUsed: "Inkling 2 Mini",
             sources: [
                 "Ship Microphone Settings CTA": "ship the microphone settings button",
-                "Verify Supertonic SHA-256 pins": "hallucinated non-verbatim quote",
+                "Rotate audit badge": "hallucinated non-verbatim quote",
             ]
         )
         let savedNote = try #require(withSummary.first)
@@ -238,6 +238,7 @@ struct LocalVoiceHardeningTests {
         // Only verbatim quotes from the transcript are retained in actionSources.
         #expect(savedNote.actionSources?[savedNote.suggestions[0].id] == "ship the microphone settings button")
         #expect(savedNote.actionSources?[savedNote.suggestions[1].id] == nil)
+        #expect(savedNote.matches(query: "audit badge"))
 
         // Saving a blank edited suggestion must throw validation error.
         #expect(throws: CocoaError.self) {
@@ -248,8 +249,8 @@ struct LocalVoiceHardeningTests {
         let afterDismiss = try cleanStore.review(noteID: note.id, suggestionID: savedNote.suggestions[1].id, text: "", state: .dismissed)
         let updated = try #require(afterDismiss.first)
         #expect(updated.matches(query: "microphone settings"))
-        #expect(!updated.matches(query: "verify supertonic"))
-        #expect(cleanStore.search("verify supertonic").isEmpty)
+        #expect(!updated.matches(query: "audit badge"))
+        #expect(cleanStore.search("audit badge").isEmpty)
     }
 
     // MARK: - 6. Worst-Case /break-ui Inputs (NaN/Infinity, Long Strings, Unicode, RTL, Markdown)
@@ -310,6 +311,7 @@ struct LocalVoiceHardeningTests {
         #expect(spoken.contains("Heading"))
         #expect(spoken.contains("bold"))
         #expect(VoiceText.spoken(from: "   \n  ").isEmpty)
+        #expect(VoiceText.spoken(from: "<think>only thought</think>\n\n").isEmpty)
 
         // VoiceText.merge handles rapid incremental dictation merges cleanly.
         #expect(VoiceText.merge(prefix: "", transcript: "  hello  ") == "hello")
