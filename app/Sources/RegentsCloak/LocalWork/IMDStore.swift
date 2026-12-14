@@ -49,13 +49,22 @@ final class IMDStore {
     private(set) var listLimits: [ListLimitKey: Int] = [:]
     private(set) var draftCheck: IMDDraftCheckReply?
     private(set) var draftError: String?
+    private(set) var watchError: String?
     private(set) var loading = false
 
     private var connection: IMDConnection = .hidden
     private var policy: PolicyContext?
     private var activeTask: Task<Void, Never>?
     private var activeRequestID: String?
+    private var draftCheckGen: UInt64 = 0
     private var lastCompletedPath: [IMDRoute] = [.workers]
+
+    private struct InspectReq: Encodable, Sendable {
+        let dataDir, securityProfile: String
+        let route: IMDRoute?
+        let offlineSessionEnforced, viaTor: Bool
+        let torSocksProxy, requestId: String?
+    }
 
     var route: IMDRoute { path.last ?? .workers }
     var snapshot: IMDSnapshot? { snapshots[route] }
@@ -67,7 +76,28 @@ final class IMDStore {
     func canInspect(at now: Date) -> Bool { canRead(at: now) && protocolFailure == nil }
     func limit(for route: IMDRoute, section: String = "") -> Int { listLimits[ListLimitKey(route: route, section: section)] ?? 25 }
     func setLimit(_ value: Int, for route: IMDRoute, section: String = "") { listLimits[ListLimitKey(route: route, section: section)] = max(25, value) }
-    func showMore(for route: IMDRoute, section: String = "") { setLimit(limit(for: route, section: section) + 25, for: route, section: section) }
+
+    func clearDraftCheck() {
+        draftCheckGen &+= 1
+        draftCheck = nil
+        draftError = nil
+    }
+
+    private func inspectReq(_ p: PolicyContext, route: IMDRoute? = nil, requestId: String? = nil) -> InspectReq {
+        InspectReq(
+            dataDir: p.dataDir, securityProfile: p.securityProfile, route: route,
+            offlineSessionEnforced: p.offline, viaTor: p.viaTor, torSocksProxy: p.torProxy,
+            requestId: requestId
+        )
+    }
+
+    private func makeSnapshot(_ reply: IMDInspectReply, previous: String?, fromCache: Bool) -> IMDSnapshot {
+        IMDSnapshot(
+            page: reply.page, summary: reply.summary, previous: previous,
+            asOf: imdDate(reply.asOf) ?? imdDate(reply.receivedAt) ?? .now, fromCache: fromCache,
+            draftFresh: reply.safeChatDraftFresh, draftStale: reply.safeChatDraftStale
+        )
+    }
 
     /// Silent cancellation without stamping false `"Refresh cancelled."` error (SM-2).
     private func abortPending(markInterruptedRefresh: Bool) {
@@ -156,21 +186,7 @@ final class IMDStore {
         let requestID = UUID().uuidString.lowercased()
         activeRequestID = requestID
         loading = true
-        struct InspectReq: Encodable, Sendable {
-            let dataDir, securityProfile: String
-            let route: IMDRoute
-            let offlineSessionEnforced, viaTor: Bool
-            let torSocksProxy, requestId: String?
-        }
-        let req = InspectReq(
-            dataDir: policy.dataDir,
-            securityProfile: policy.securityProfile,
-            route: target,
-            offlineSessionEnforced: policy.offline,
-            viaTor: policy.viaTor,
-            torSocksProxy: policy.torProxy,
-            requestId: requestID
-        )
+        let req = inspectReq(policy, route: target, requestId: requestID)
         activeTask = Task {
             defer {
                 if activeRequestID == requestID {
@@ -182,21 +198,13 @@ final class IMDStore {
             do {
                 let reply: IMDInspectReply = try await CloakFFI.invokeDetached("imd.inspect", params: req)
                 guard !Task.isCancelled, activeRequestID == requestID else { return }
-                let asOf = imdDate(reply.asOf) ?? imdDate(reply.receivedAt) ?? .now
                 // Atomic publication after all sub-reads complete (SM-7).
                 protocolFailure = nil
                 versionProtocol = reply.versionProtocol
                 versionCommit = reply.versionCommit
                 capabilities = reply.capabilities
-                snapshots[target] = IMDSnapshot(
-                    page: reply.page,
-                    summary: reply.summary,
-                    previous: reply.previousSummary ?? (prevSummary == reply.summary ? nil : prevSummary),
-                    asOf: asOf,
-                    fromCache: reply.fromCache,
-                    draftFresh: reply.safeChatDraftFresh,
-                    draftStale: reply.safeChatDraftStale
-                )
+                let previous = reply.previousSummary ?? (prevSummary == reply.summary ? nil : prevSummary)
+                snapshots[target] = makeSnapshot(reply, previous: previous, fromCache: reply.fromCache)
                 failures[target] = nil
                 if route == target { lastCompletedPath = path }
             } catch let err as CloakFFIError {
@@ -235,9 +243,14 @@ final class IMDStore {
     }
 
     private func updateWatchlist<P: Encodable & Sendable>(_ op: String, params: P) {
+        watchError = nil
         Task {
-            if let list: [IMDWatchEntry] = try? await CloakFFI.invokeDetached(op, params: params) {
-                watchlist = list
+            do {
+                watchlist = try await CloakFFI.invokeDetached(op, params: params)
+            } catch let err as CloakFFIError {
+                watchError = err.message
+            } catch {
+                watchError = error.localizedDescription
             }
         }
     }
@@ -250,6 +263,9 @@ final class IMDStore {
         publicSourceURL: String,
         settings: AppSettings
     ) {
+        draftCheckGen &+= 1
+        let gen = draftCheckGen
+        draftCheck = nil
         draftError = nil
         struct CheckReq: Encodable, Sendable {
             let outputKind, brief: String
@@ -283,6 +299,7 @@ final class IMDStore {
                         folders: folders
                     )
                 }.value
+                guard gen == draftCheckGen else { return }
                 let req = CheckReq(
                     outputKind: outputKind,
                     brief: brief,
@@ -290,11 +307,15 @@ final class IMDStore {
                     privateTerms: privateTerms,
                     privateCorpus: corpus
                 )
-                draftCheck = try await CloakFFI.invokeDetached("imd.check_draft", params: req)
+                let reply: IMDDraftCheckReply = try await CloakFFI.invokeDetached("imd.check_draft", params: req)
+                guard gen == draftCheckGen else { return }
+                draftCheck = reply
             } catch let err as CloakFFIError {
+                guard gen == draftCheckGen else { return }
                 draftCheck = nil
                 draftError = err.message
             } catch {
+                guard gen == draftCheckGen else { return }
                 draftCheck = nil
                 draftError = error.localizedDescription
             }
@@ -303,18 +324,7 @@ final class IMDStore {
 
     private func loadPersistedState() {
         guard let policy else { return }
-        struct StateReq: Encodable, Sendable {
-            let dataDir, securityProfile: String
-            let offlineSessionEnforced, viaTor: Bool
-            let torSocksProxy: String?
-        }
-        let req = StateReq(
-            dataDir: policy.dataDir,
-            securityProfile: policy.securityProfile,
-            offlineSessionEnforced: policy.offline,
-            viaTor: policy.viaTor,
-            torSocksProxy: policy.torProxy
-        )
+        let req = inspectReq(policy)
         Task {
             if let st: IMDWorkspaceState = try? await CloakFFI.invokeDetached("imd.state", params: req) {
                 capabilities = st.capabilities
@@ -325,34 +335,11 @@ final class IMDStore {
 
     private func loadCachedSnapshot(for target: IMDRoute) {
         guard let policy else { return }
-        struct CacheReq: Encodable, Sendable {
-            let dataDir, securityProfile: String
-            let route: IMDRoute
-            let offlineSessionEnforced, viaTor: Bool
-            let torSocksProxy, requestId: String?
-        }
-        let req = CacheReq(
-            dataDir: policy.dataDir,
-            securityProfile: policy.securityProfile,
-            route: target,
-            offlineSessionEnforced: policy.offline,
-            viaTor: policy.viaTor,
-            torSocksProxy: policy.torProxy,
-            requestId: nil
-        )
+        let req = inspectReq(policy, route: target, requestId: nil)
         Task {
             if let reply: IMDInspectReply = try? await CloakFFI.invokeDetached("imd.inspect", params: req),
-               reply.fromCache {
-                let asOf = imdDate(reply.asOf) ?? imdDate(reply.receivedAt) ?? .now
-                snapshots[target] = IMDSnapshot(
-                    page: reply.page,
-                    summary: reply.summary,
-                    previous: reply.previousSummary,
-                    asOf: asOf,
-                    fromCache: true,
-                    draftFresh: reply.safeChatDraftFresh,
-                    draftStale: reply.safeChatDraftStale
-                )
+               reply.fromCache, !available, snapshots[target] == nil {
+                snapshots[target] = makeSnapshot(reply, previous: reply.previousSummary, fromCache: true)
             }
         }
     }

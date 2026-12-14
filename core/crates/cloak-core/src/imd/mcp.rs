@@ -106,15 +106,19 @@ async fn read_route(
             let st = if matches!(e, ImdClientError::Blocked(_)) { 403 } else { 400 };
             (st, e.code(), e.to_string())
         })?;
+    let mut page = reply.page;
+    if let Some(lim) = limit {
+        for sec in &mut page.sections {
+            sec.rows.truncate(lim);
+        }
+    }
+    let notice = "Untrusted public IMD data — ownership, admission, payment, and finality are not verified.";
     let mut obj = json!({
-        "untrustedDataNotice": concat!(
-            "Untrusted public IMD data — ownership, admission, payment, ",
-            "and finality are not verified on public reads."
-        ),
+        "untrustedDataNotice": notice,
         "fromCache": reply.from_cache,
         "asOf": reply.as_of,
         "summary": reply.summary,
-        "page": reply.page,
+        "page": page,
     });
     if let Some(lim) = limit {
         obj["limit"] = json!(lim);
@@ -136,11 +140,9 @@ pub async fn dispatch_imd_mcp_tool(
     match name {
         "cloak_imd_status" => {
             let state = ImdController::load_state(ctx.data_dir, &policy);
+            let notice = "Cached or public IMD posture only; no owner key, payer wallet, or worker connected.";
             Ok(json!({
-                "untrustedDataNotice": concat!(
-                    "Cached or public IMD posture only; no owner key, payer wallet, ",
-                    "or local worker is connected."
-                ),
+                "untrustedDataNotice": notice,
                 "capabilities": state.capabilities,
                 "watchlistCount": state.watched_count,
                 "cachedRoutes": state.cached_routes,

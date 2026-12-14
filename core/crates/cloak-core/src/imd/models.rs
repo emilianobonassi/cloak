@@ -5,6 +5,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 
 pub const IMD_PROTOCOL_VERSION: u64 = 1;
@@ -69,6 +70,23 @@ pub struct ImdCapabilityMatrix {
     pub blocked_reason: Option<String>,
 }
 
+pub fn network_block_reason(
+    profile: SecurityProfile,
+    offline: bool,
+    via_tor: bool,
+    tor_ready: bool,
+) -> Option<&'static str> {
+    if offline {
+        Some("Offline Session is on. Public IMD reads are paused.")
+    } else if profile != SecurityProfile::PrivateCloud {
+        Some("Public IMD reads require All modes in Settings → General → Connections.")
+    } else if via_tor && !tor_ready {
+        Some("Start Tor to read public IMD data (no direct HTTPS fallback).")
+    } else {
+        None
+    }
+}
+
 impl ImdCapabilityMatrix {
     pub fn evaluate(
         profile: SecurityProfile,
@@ -78,21 +96,9 @@ impl ImdCapabilityMatrix {
         protocol_version: Option<u64>,
         advertised: &[(String, String)],
     ) -> Self {
-        let blocked_reason = if offline {
-            Some("Offline Session is on. Public IMD reads are paused.".into())
-        } else if profile != SecurityProfile::PrivateCloud {
-            Some("Public IMD reads require All modes in Settings → General → Connections.".into())
-        } else if via_tor && !tor_ready {
-            Some("Start Tor to read public IMD data (no direct HTTPS fallback).".into())
-        } else {
-            None
-        };
+        let blocked_reason = network_block_reason(profile, offline, via_tor, tor_ready).map(str::to_string);
         let proto_ok = protocol_version.is_none_or(|v| v == IMD_PROTOCOL_VERSION);
-        let known = [
-            ("job.open", "job-1"),
-            ("job.continue", "job-1"),
-            ("goal.start", "goal-start-1"),
-        ];
+        let known = [("job.open", "job-1"), ("job.continue", "job-1"), ("goal.start", "goal-start-1")];
         let matched = known
             .iter()
             .filter(|(name, exp)| {
@@ -190,8 +196,9 @@ impl DeliveryTrack {
         failure: Option<&str>,
     ) -> Self {
         let valid_time = delivered_at.and_then(parse_valid_rfc3339).map(|dt| dt.to_rfc3339());
-        if let Some(reason) = failure.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::Failed { reason: reason.into(), reported_at: valid_time };
+        let reason = clean_single_line(failure, "");
+        if !reason.is_empty() {
+            return Self::Failed { reason, reported_at: valid_time };
         }
         if let Some(at) = valid_time {
             return Self::Reported { reported_at: at };
@@ -426,7 +433,7 @@ pub fn normalize_status(raw: &str) -> (String, ImdTone) {
 }
 
 pub fn normalize_enrollment_status(raw: Option<&str>) -> String {
-    let clean = raw.map(str::trim).unwrap_or("").replace('_', " ");
+    let clean = clean_single_line(raw, "").replace('_', " ");
     if clean.is_empty() { "Unknown".into() } else { capitalize(&clean) }
 }
 
@@ -453,8 +460,16 @@ pub fn parse_valid_epoch_ms(ms: i64) -> Option<DateTime<Utc>> {
 }
 
 pub fn clean_single_line(raw: Option<&str>, fallback: &str) -> String {
-    let joined: String = raw.unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() { fallback.into() } else { joined }
+    let stripped = PrivacyShield::strip_invisible_smuggling_chars(raw.unwrap_or(""));
+    let safe: String = stripped.chars().filter(|c| !c.is_control() || c.is_whitespace()).collect();
+    let joined: String = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        fallback.into()
+    } else if joined.chars().count() > 280 {
+        format!("{}…", joined.chars().take(279).collect::<String>())
+    } else {
+        joined
+    }
 }
 
 pub fn fmt_u64(n: u64) -> String {
