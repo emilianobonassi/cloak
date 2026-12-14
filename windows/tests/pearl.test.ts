@@ -65,6 +65,9 @@ test("Pearl Windows/Linux IPC & UI enforce main-window, Linux Unix-socket Tor, T
   assert.match(pearlRs, /window\.label\(\)\s*!=\s*"main"/);
   assert.match(pearlRs, /unix_socks_path\.is_some\(\)/);
   assert.match(libRs, /crate::pearl::sync_pearl_tor_setting/);
+  assert.match(libRs, /crate::pearl::precheck_pearl_chat_turn/);
+  assert.match(libRs, /crate::pearl::record_pearl_chat_receipt/);
+  assert.match(libRs, /crate::pearl::is_pearl_pre_charge_code/);
   assert.match(pearlView, /disabled=\{!allowed \|\| refreshModelsAct\.busy \|\| \(Boolean\(profile\?\.viaTor\) && !torRunning\)\}[^\n]*>Test \/models</);
   assert.match(pearlView, /Confirm Clear/);
 });

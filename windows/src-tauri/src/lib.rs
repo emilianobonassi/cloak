@@ -2264,38 +2264,79 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
             if route == DoorRoute::Malibu { base.push("Apple Silicon pool · weight hashes only (no compute proof)"); }
+            if route == DoorRoute::Pearl {
+                base.push(cfg.pearl_residency.label());
+                base.push(cfg.pearl_store_prompts.honesty_label());
+            }
             let g = ctx.chips(&base);
             match key {
                 None => ctx.not_sent(&if route == DoorRoute::OrbioGateway { "Connect your Orbio account in Private Cloud → Orbio.".into() } else { format!("Add your {} API key in Private Cloud.", route.display_name()) }, g, &format!("No {} key", route.display_name())),
                 Some(_) if via_tor && rt.vm_sender().is_none() => ctx.not_sent(START_CLOAK_WORDS, g, "Cloak isn't running"),
-                Some(key) => match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
-                    Err(_) => ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name())),
-                    Ok(tr) => {
-                        let settings = CloudRouteSettings::from_config(cfg);
-                        match unless_stopped(ctx.stopped, async {
-                            ctx.announce();
-                            let mut rx = cloak_door::compat_stream(route, &settings, &key, ctx.body.to_vec(), ctx.restores.then(|| ctx.redaction_map.clone()), tr).await?;
-                            let (mut text, mut tokens) = (String::new(), None);
-                            while let Some(ev) = rx.recv().await {
-                                match ev {
-                                    cloak_door::StreamEvent::TextDelta { text: d } => { text.push_str(&d); let _ = on_reply.send(d); }
-                                    cloak_door::StreamEvent::Completed { usage, .. } => { tokens = usage.and_then(|u| Some(Tokens { input: u.prompt_tokens?, output: u.completion_tokens? })); }
-                                    cloak_door::StreamEvent::Failed { code, message } => return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "provider_stream_failed", format!("{code}: {message}"))),
-                                    _ => {}
+                Some(key) => {
+                    if route == DoorRoute::Pearl
+                        && let Err(reason) = crate::pearl::precheck_pearl_chat_turn(&rt.data_dir, model, ctx.body.len())
+                    {
+                        return Ok(ctx.not_sent(&reason, g, "Pearl spend cap reached"));
+                    }
+                    match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
+                        Err(_) => ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name())),
+                        Ok(tr) => {
+                            let settings = CloudRouteSettings::from_config(cfg);
+                            match unless_stopped(ctx.stopped, async {
+                                ctx.announce();
+                                let mut rx = cloak_door::compat_stream(route, &settings, &key, ctx.body.to_vec(), ctx.restores.then(|| ctx.redaction_map.clone()), tr).await?;
+                                let (mut text, mut tokens, mut served_host, mut request_id, mut norm_usage) = (String::new(), None, None, None, None);
+                                while let Some(ev) = rx.recv().await {
+                                    match ev {
+                                        cloak_door::StreamEvent::Started { upstream_request_id, served_host: h, .. } => {
+                                            if !h.is_empty() { served_host = Some(h); }
+                                            if upstream_request_id.is_some() { request_id = upstream_request_id; }
+                                        }
+                                        cloak_door::StreamEvent::TextDelta { text: d } => { text.push_str(&d); let _ = on_reply.send(d); }
+                                        cloak_door::StreamEvent::UsageUpdate { usage, .. } => {
+                                            tokens = usage.prompt_tokens.zip(usage.completion_tokens).map(|(input, output)| Tokens { input, output });
+                                            norm_usage = Some(usage);
+                                        }
+                                        cloak_door::StreamEvent::Completed { usage, .. } => {
+                                            if let Some(u) = usage {
+                                                tokens = u.prompt_tokens.zip(u.completion_tokens).map(|(input, output)| Tokens { input, output });
+                                                norm_usage = Some(u);
+                                            }
+                                        }
+                                        cloak_door::StreamEvent::Failed { code, message } => {
+                                            if route == DoorRoute::Pearl && !text.is_empty() {
+                                                crate::pearl::record_pearl_chat_receipt(&rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "partial_stream", true, false, &format!("Partial stream via Pearl: {message}"));
+                                            }
+                                            return Err(cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "provider_stream_failed", format!("{code}: {message}")));
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                            }
-                            Ok((text, tokens))
-                        }).await {
-                            None => ctx.stopped(route.display_name(), g),
-                            Some(Ok((ans, tokens))) => CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) },
-                            Some(Err(err)) => {
-                                note_failure(pid, &err);
-                                let f = if matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured") { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
-                                CloudReply::failed(f, format!("{} stopped before it answered. {}", route.display_name(), err.message), g, format!("{} didn't answer", route.display_name()))
+                                Ok((text, tokens, served_host, request_id, norm_usage))
+                            }).await {
+                                None => {
+                                    if route == DoorRoute::Pearl {
+                                        crate::pearl::record_pearl_chat_receipt(&rt.data_dir, model, None, None, None, "client_stopped", false, true, "Client stream stopped via Pearl");
+                                    }
+                                    ctx.stopped(route.display_name(), g)
+                                }
+                                Some(Ok((ans, tokens, served_host, request_id, norm_usage))) => {
+                                    if route == DoorRoute::Pearl {
+                                        crate::pearl::record_pearl_chat_receipt(&rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "completed", false, false, &format!("Completed via Pearl {}", cfg.pearl_residency.label()));
+                                    }
+                                    CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) }
+                                }
+                                Some(Err(err)) => {
+                                    note_failure(pid, &err);
+                                    let pre_charge = matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured")
+                                        || (route == DoorRoute::Pearl && crate::pearl::is_pearl_pre_charge_code(err.code));
+                                    let f = if pre_charge { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
+                                    CloudReply::failed(f, format!("{} stopped before it answered. {}", route.display_name(), err.message), g, format!("{} didn't answer", route.display_name()))
+                                }
                             }
                         }
                     }
-                },
+                }
             }
         }
         route @ (DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified) => {

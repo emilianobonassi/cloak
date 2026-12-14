@@ -7,10 +7,12 @@ use std::time::Instant;
 
 use chrono::Utc;
 use cloak_core::{
-    AgentAutoWirer, DoorRoute, PEARL_DASHBOARD_URL, PearlConnectionProfile, PearlResidency,
-    PearlUsageReceipt, canonicalize_and_gate_tool_call, enforce_pearl_profile,
-    key_fingerprint_prefix, load_pearl_state, parse_models_response, save_pearl_state,
-    validate_custom_base_url, validate_json_against_schema,
+    AgentAutoWirer, DoorRoute, NormalizedTokenUsage, PEARL_DASHBOARD_URL, PEARL_MAX_RECEIPTS,
+    PearlConnectionProfile, PearlPersistedState, PearlReceiptInput, PearlResidency,
+    PearlSpendCapDecision, PearlUsageReceipt, canonicalize_and_gate_tool_call,
+    check_pearl_spend_cap, enforce_pearl_profile, key_fingerprint_prefix, load_pearl_state,
+    parse_models_response, save_pearl_state, validate_custom_base_url,
+    validate_json_against_schema,
 };
 use cloak_door::CloudRouteSettings;
 use serde_json::{Value, json};
@@ -60,6 +62,119 @@ fn spent_today_micro_usd(receipts: &[PearlUsageReceipt]) -> u64 {
 
 fn is_tor_running(rt: &CloakRuntime) -> bool {
     rt.tor_manager.socks_addr().is_some() || rt.tor_manager.status().unix_socks_path.is_some()
+}
+
+pub(crate) fn is_pearl_pre_charge_code(code: &str) -> bool {
+    matches!(
+        code,
+        "pearl_not_configured"
+            | "pearl_unauthorized"
+            | "pearl_credit_exhausted"
+            | "pearl_residency_mismatch"
+            | "pearl_profile_blocked"
+            | "pearl_model_not_found"
+            | "pearl_bad_request"
+            | "pearl_spend_cap_exceeded"
+            | "pearl_tor_required"
+            | "pearl_redirect_refused"
+            | "pearl_schema_invalid"
+            | "pearl_unsupported_control"
+            | "network_gate_blocked"
+    )
+}
+
+fn estimate_turn_micro_usd(
+    state: &PearlPersistedState,
+    model_id: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> Option<u64> {
+    let model = state
+        .cached_catalog
+        .as_ref()?
+        .models
+        .iter()
+        .find(|m| m.id == model_id)?;
+    let (in_rate, out_rate) = (model.input_usd_per_mtok?, model.output_usd_per_mtok?);
+    if !in_rate.is_finite() || !out_rate.is_finite() || in_rate < 0.0 || out_rate < 0.0 {
+        return None;
+    }
+    // USD per 1M tokens numerically equals micro-USD per single token (1e6 / 1e6 cancels).
+    let micro_usd = (prompt_tokens as f64) * in_rate + (completion_tokens as f64) * out_rate;
+    if !micro_usd.is_finite() || micro_usd < 0.0 {
+        return None;
+    }
+    let micro = micro_usd.round();
+    if micro >= (u64::MAX as f64) {
+        Some(u64::MAX)
+    } else {
+        let total = micro as u64;
+        (total > 0).then_some(total)
+    }
+}
+
+pub(crate) fn precheck_pearl_chat_turn(
+    data_dir: &std::path::Path,
+    model_id: &str,
+    body_bytes: usize,
+) -> Result<(), String> {
+    let state = load_pearl_state(data_dir);
+    let est_prompt = ((body_bytes / 4).max(1)) as u64;
+    let estimated = estimate_turn_micro_usd(&state, model_id, est_prompt, 1_024).unwrap_or(50_000);
+    let spent_today = spent_today_micro_usd(&state.recent_receipts);
+    match check_pearl_spend_cap(&state.profile, spent_today, estimated) {
+        PearlSpendCapDecision::Blocked { reason } => Err(reason),
+        PearlSpendCapDecision::Allowed { .. } | PearlSpendCapDecision::NearCap { .. } => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_pearl_chat_receipt(
+    data_dir: &std::path::Path,
+    model_id: &str,
+    served_host: Option<&str>,
+    upstream_request_id: Option<&str>,
+    usage: Option<&NormalizedTokenUsage>,
+    status: &str,
+    partial_stream: bool,
+    client_stopped: bool,
+    raw_summary: &str,
+) {
+    let mut state = load_pearl_state(data_dir);
+    let fallback_host = state
+        .profile
+        .resolved_base_url()
+        .map(|u| https_host_of(&u))
+        .unwrap_or_else(|_| "inference.pearlresearch.ai".into());
+    let endpoint_host = served_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_host.as_str());
+    let estimated_micro_usd = usage.and_then(|u| {
+        estimate_turn_micro_usd(
+            &state,
+            model_id,
+            u.prompt_tokens.unwrap_or(0),
+            u.completion_tokens.unwrap_or(0),
+        )
+    });
+    let receipt = PearlUsageReceipt::new_redacted(
+        &state.profile,
+        PearlReceiptInput {
+            endpoint_host,
+            model_id,
+            upstream_request_id,
+            usage,
+            estimated_micro_usd,
+            status,
+            partial_stream,
+            client_stopped,
+            raw_summary,
+        },
+    );
+    state.recent_receipts.insert(0, receipt);
+    state.recent_receipts.truncate(PEARL_MAX_RECEIPTS);
+    let _ = save_pearl_state(data_dir, &state);
 }
 
 pub(crate) fn sync_pearl_tor_setting(
@@ -326,7 +441,7 @@ pub async fn pearl_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloak_core::{PearlPersistedState, SecurityProfile};
+    use cloak_core::SecurityProfile;
 
     #[test]
     fn pearl_snapshot_reports_honest_posture_and_validates_custom_urls() {
@@ -358,5 +473,41 @@ mod tests {
         sync_pearl_tor_setting(&rt.data_dir, false).unwrap();
         assert!(!load_pearl_state(&rt.data_dir).profile.via_tor);
         assert!(!is_tor_running(&rt));
+        assert!(is_pearl_pre_charge_code("pearl_credit_exhausted"));
+        assert!(is_pearl_pre_charge_code("pearl_spend_cap_exceeded"));
+        assert!(!is_pearl_pre_charge_code("pearl_upstream_error"));
+
+        let mut capped = load_pearl_state(&rt.data_dir);
+        capped.profile.per_request_cap_micro_usd = 10_000;
+        save_pearl_state(&rt.data_dir, &capped).unwrap();
+        assert!(precheck_pearl_chat_turn(&rt.data_dir, "demo-model", 256).is_err());
+
+        capped.profile.per_request_cap_micro_usd = 2_000_000;
+        capped.profile.daily_spend_cap_micro_usd = 25_000_000;
+        save_pearl_state(&rt.data_dir, &capped).unwrap();
+        assert!(precheck_pearl_chat_turn(&rt.data_dir, "demo-model", 256).is_ok());
+
+        record_pearl_chat_receipt(
+            &rt.data_dir,
+            "demo-model",
+            Some("inference-eu.pearlresearch.ai"),
+            Some("req_123"),
+            Some(&NormalizedTokenUsage {
+                prompt_tokens: Some(120),
+                completion_tokens: Some(80),
+                ..Default::default()
+            }),
+            "completed",
+            false,
+            false,
+            "Completed with leaked sk-prl-infapi-secret1234567890",
+        );
+        let after = load_pearl_state(&rt.data_dir);
+        assert_eq!(after.recent_receipts.len(), 1);
+        assert!(
+            !after.recent_receipts[0]
+                .redacted_summary
+                .contains("sk-prl-infapi-")
+        );
     }
 }
