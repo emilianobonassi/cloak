@@ -6,7 +6,7 @@ import {
   type DoorConnectionCheck, type DoorRefusal, type DoorRoute, type DoorState, type FirewallPreset, type FirewallRewriteMode, type FirewallRulePatch,
   type HermesCloudAuditReportDto, type HermesCloudBundleExportDto, type HermesInstallationStatusDto, type HermesRemoteMcpCreateOutcomeDto, type HermesRemoteMcpStatusDto, type NeuralPiiStatusSnapshot, type PermissionGrant, type Phase3RuntimeStatusDto, type SpendPolicyPatch, type WireOutcome,
 } from "../types/cloak";
-import { errText, formatInt, shortMiddle } from "../lib/format";
+import { errText, formatInt, humanizeToken, shortMiddle } from "../lib/format";
 import { useAsyncAction, useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
 import { deviceNoun, supportsWsl2 } from "../lib/platform";
@@ -37,7 +37,6 @@ const RECEIPT_STATUS_LABELS: Record<string, string> = { settled: "Paid", reserve
 const COST_SOURCE_LABELS: Record<string, string> = { reported: "Reported by provider", estimated: "Estimated", unknown: "Amount unknown" };
 const PRIVACY_MODE_LABELS: Record<string, string> = { "degraded-regex-only": "Basic secret check only", degraded_regex_only: "Basic secret check only", degradedRegexOnly: "Basic secret check only", tee: "Verified private enclave", local: "On this device", local_only: "On this device", e2ee: "End-to-end encrypted", e2ee_v4: "End-to-end encrypted", "e2ee v4": "End-to-end encrypted", "gasless eip-3009 permit": "Gasless authorization" };
 const SIGNATURE_LABELS: Record<string, string> = { signed: "Signed", unsigned: "Unsigned", altered: "Altered", untrusted: "Untrusted", unverified: "Unverified", modelVerified: "Verified by model", gatewayVerified: "Verified by gateway", unavailable: "Unavailable", invalidBlocked: "Invalid (blocked)", unavailableBlocked: "Missing (blocked)" };
-const humanizeToken = (raw: string, map: Record<string, string>) => map[raw] ?? map[raw.toLowerCase()] ?? raw.replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (c) => c.toUpperCase());
 const formatPrivacyMode = (raw: string) => { const k = raw.trim().toLowerCase(); return k in PRIVACY_MODE_LABELS ? PRIVACY_MODE_LABELS[k] : /\s/.test(raw) ? raw.replace(/\bE2EE v4\b/g, "End-to-end encrypted") : humanizeToken(raw, PRIVACY_MODE_LABELS); };
 
 const matchedToolFor = (app: ConnectedAppDto, tools: DetectedCodingTool[]) =>

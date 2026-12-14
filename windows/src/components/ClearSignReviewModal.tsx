@@ -2,13 +2,13 @@ import { useState } from "react";
 import { AlertTriangle, CheckCircle2, Copy, ShieldCheck, XCircle } from "lucide-react";
 import { Disclosure, Modal } from "./Controls";
 import { AlertBanner, ConfirmActionBar, SubtlePanel } from "./primitives";
+import { useAsyncAction } from "../lib/hooks";
 import {
   HARDWARE_TX_SIGNING_DISCLOSURE,
   evaluateClearSignApprovalGate,
   isMainnetChainId,
   shortShieldedAddress,
 } from "../lib/shieldedWallet";
-import { errText } from "../lib/format";
 import type { ClearSignPreviewResponseDto } from "../types/shieldedWallet";
 
 export interface ClearSignReviewModalProps {
@@ -23,6 +23,31 @@ export interface ClearSignReviewModalProps {
   onCopy: (text: string, label: string) => void;
   onClose: () => void;
   onConfirm: (opts: { allowMainnet: boolean; riskAcknowledged: boolean }) => Promise<void>;
+}
+
+function AckCheckbox({
+  checked,
+  disabled,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  disabled: boolean;
+  label: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer">
+      <input
+        type="checkbox"
+        className="mt-0.5"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>{label}</span>
+    </label>
+  );
 }
 
 export function ClearSignReviewModal({
@@ -41,8 +66,10 @@ export function ClearSignReviewModal({
   const [allowMainnet, setAllowMainnet] = useState(false);
   const [riskAck, setRiskAck] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
+  const submitAct = useAsyncAction(async () => {
+    await onConfirm({ allowMainnet, riskAcknowledged: riskAck });
+    onClose();
+  });
 
   const disabledReason = evaluateClearSignApprovalGate({
     chainId,
@@ -56,25 +83,12 @@ export function ClearSignReviewModal({
   const destination = preview.decoded.spenderOrRecipient ?? preview.decoded.target;
   const isMainnet = isMainnetChainId(chainId);
   const needsRiskAck = preview.requiresExplicitRiskAck || preview.binding.requiresExplicitRiskAck === true;
-
-  async function submit() {
-    if (disabledReason || busy) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      await onConfirm({ allowMainnet, riskAcknowledged: riskAck });
-      onClose();
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const sim = preview.simulation;
 
   return (
     <Modal
       open={open}
-      onClose={() => !busy && onClose()}
+      onClose={() => !submitAct.busy && onClose()}
       title={preview.decoded.action}
       subtitle={`${preview.decoded.protocol} · Clear-Signing review`}
       maxWidth="max-w-lg"
@@ -91,16 +105,12 @@ export function ClearSignReviewModal({
             <AlertBanner tone="warn" title="Mainnet opt-in required">
               Local test chain and Sepolia broadcast by default. Mainnet (Chain {chainId}) spends real funds and requires explicit opt-in.
             </AlertBanner>
-            <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={allowMainnet}
-                disabled={busy || mutated}
-                onChange={(e) => setAllowMainnet(e.target.checked)}
-              />
-              <span>Enable live mainnet broadcast on Chain {chainId}</span>
-            </label>
+            <AckCheckbox
+              checked={allowMainnet}
+              disabled={submitAct.busy || mutated}
+              label={`Enable live mainnet broadcast on Chain ${chainId}`}
+              onChange={setAllowMainnet}
+            />
           </div>
         )}
 
@@ -132,21 +142,19 @@ export function ClearSignReviewModal({
               </button>
             </span>
           </div>
-          {preview.simulation && (
+          {sim && (
             <div className="flex items-center justify-between gap-2 text-[12px]">
               <span className="text-sec">Simulation</span>
-              <span className={`inline-flex items-center gap-1 ${preview.simulation.status === "ok" ? "text-ok" : "text-err"}`}>
-                {preview.simulation.status === "ok" ? (
+              <span className={`inline-flex items-center gap-1 ${sim.status === "ok" ? "text-ok" : "text-err"}`}>
+                {sim.status === "ok" ? (
                   <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
                 ) : (
                   <XCircle aria-hidden="true" className="h-3.5 w-3.5" />
                 )}
                 <span>
-                  {preview.simulation.status === "ok"
-                    ? preview.simulation.routedViaTor
-                      ? "Checked over Tor"
-                      : "Simulated on local test chain"
-                    : preview.simulation.revertReason ?? "Simulation reverted"}
+                  {sim.status === "ok"
+                    ? sim.routedViaTor ? "Checked over Tor" : "Simulated on local test chain"
+                    : sim.revertReason ?? "Simulation reverted"}
                 </span>
               </span>
             </div>
@@ -156,9 +164,7 @@ export function ClearSignReviewModal({
         {(preview.risks.length > 0 || Boolean(policyNotice) || needsRiskAck) && (
           <div className="space-y-2">
             {policyNotice && (
-              <AlertBanner tone="warn" title="Safe policy escalation">
-                {policyNotice}
-              </AlertBanner>
+              <AlertBanner tone="warn" title="Safe policy escalation">{policyNotice}</AlertBanner>
             )}
             {preview.risks.map((flag) => (
               <AlertBanner
@@ -175,16 +181,12 @@ export function ClearSignReviewModal({
               </AlertBanner>
             )}
             {needsRiskAck && (
-              <label className="flex items-start gap-2.5 text-[12.5px] cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={riskAck}
-                  disabled={busy || mutated}
-                  onChange={(e) => setRiskAck(e.target.checked)}
-                />
-                <span>I understand this safety warning and still want to continue.</span>
-              </label>
+              <AckCheckbox
+                checked={riskAck}
+                disabled={submitAct.busy || mutated}
+                label="I understand this safety warning and still want to continue."
+                onChange={setRiskAck}
+              />
             )}
           </div>
         )}
@@ -209,25 +211,23 @@ export function ClearSignReviewModal({
               </button>
             </div>
             {preview.decoded.subcalls?.map((sub, i) => (
-              <p key={i}>
-                {i + 1}. {sub.summary}
-              </p>
+              <p key={i}>{i + 1}. {sub.summary}</p>
             ))}
             <p className="pt-1 text-[11px]">{HARDWARE_TX_SIGNING_DISCLOSURE}</p>
           </div>
         </Disclosure>
 
-        {err && <AlertBanner tone="err" role="alert">{err}</AlertBanner>}
+        {submitAct.error && <AlertBanner tone="err" role="alert">{submitAct.error}</AlertBanner>}
 
         <ConfirmActionBar
           confirmLabel={isSafeMode ? "Execute Safe Tx" : "Sign & Broadcast"}
           busyLabel="Broadcasting…"
-          busy={busy}
+          busy={submitAct.busy}
           disabled={disabledReason !== null}
           onCancel={onClose}
-          onConfirm={() => void submit()}
+          onConfirm={() => { if (!disabledReason && !submitAct.busy) void submitAct.run(); }}
         />
-        {disabledReason && !busy && <p className="text-[11.5px] text-sec text-right">{disabledReason}</p>}
+        {disabledReason && !submitAct.busy && <p className="text-[11.5px] text-sec text-right">{disabledReason}</p>}
       </div>
     </Modal>
   );

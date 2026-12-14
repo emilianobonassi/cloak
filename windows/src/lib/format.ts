@@ -77,6 +77,9 @@ export const lastCheckText = (c: { passed: boolean; at: string } | null) => {
   const d = safeDate(c.at), prefix = c.passed ? "Passed" : "Failed";
   return d ? `${prefix} at ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : prefix;
 };
+export const humanizeToken = (raw: string, map?: Record<string, string>): string =>
+  map?.[raw] ?? map?.[raw.toLowerCase()] ?? raw.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+
 export function parsePolicySource(raw: string): { url: string | null; host: string | null; note: string } {
   const trimmed = raw.trim(), match = trimmed.match(/^(https?:\/\/[^\s]+)(?:\s+([\s\S]+))?$/i);
   if (!match) return { url: null, host: null, note: trimmed };

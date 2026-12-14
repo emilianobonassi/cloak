@@ -3,7 +3,7 @@ import { Copy, RefreshCw, ShieldCheck, Vault } from "lucide-react";
 import { SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, SectionCard, SubtlePanel } from "./primitives";
 import { ClearSignReviewModal } from "./ClearSignReviewModal";
-import { errText } from "../lib/format";
+import { useKeyedAsync } from "../lib/hooks";
 import { isMainnetChainId, shortShieldedAddress } from "../lib/shieldedWallet";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import type {
@@ -19,6 +19,8 @@ import type {
 
 type SubSection = "allowances" | "safe" | "defi";
 type DefiModuleKey = "morpho" | "stake_eth" | "cow_orders" | "ens";
+type DefiFieldKey = "target" | "tokenA" | "tokenB" | "amount" | "minOut" | "parts" | "freq" | "ens";
+type DefiForm = Record<DefiFieldKey, string>;
 
 interface OutcomeState {
   status: "confirmed" | "reverted" | "submitted";
@@ -28,9 +30,92 @@ interface OutcomeState {
 }
 
 type ReviewPayload =
-  | { kind: "revoke"; tx: ClearSignUnsignedTxDto; preview: ClearSignPreviewResponseDto }
-  | { kind: "eoa"; tx: ClearSignUnsignedTxDto; preview: ClearSignPreviewResponseDto }
+  | { kind: "revoke" | "eoa"; tx: ClearSignUnsignedTxDto; preview: ClearSignPreviewResponseDto }
   | { kind: "safe"; safeTx: SafeTxInputDto; safePreview: SafeTxPreviewResponseDto };
+
+interface DefiFieldSpec {
+  key: DefiFieldKey;
+  placeholder: string;
+  mono?: boolean;
+  show?: (action: string) => boolean;
+}
+
+const DEFI_MODULES: Record<DefiModuleKey, {
+  label: string;
+  actions: ReadonlyArray<readonly [string, string]>;
+  fields: readonly DefiFieldSpec[];
+}> = {
+  morpho: {
+    label: "Morpho",
+    actions: [
+      ["earn_deposit", "Vault Deposit (Earn)"],
+      ["earn_withdraw", "Vault Withdraw"],
+    ],
+    fields: [
+      { key: "target", placeholder: "Vault address (0x…)", mono: true },
+      { key: "tokenA", placeholder: "Asset token for Safe batch (optional 0x…)", mono: true },
+      { key: "amount", placeholder: "Exact amount (raw units)", mono: true },
+    ],
+  },
+  stake_eth: {
+    label: "Stake ETH",
+    actions: [
+      ["lido_stake", "Lido Stake ETH → stETH"],
+      ["lido_wrap", "Lido Wrap stETH → wstETH"],
+      ["lido_unwrap", "Lido Unwrap wstETH → stETH"],
+      ["rocketpool_stake", "Rocket Pool Stake ETH → rETH"],
+    ],
+    fields: [{ key: "amount", placeholder: "Exact amount (wei)", mono: true }],
+  },
+  cow_orders: {
+    label: "CoW Orders",
+    actions: [
+      ["create_twap", "Create TWAP / Daily DCA"],
+      ["cancel_order", "Cancel Standing Order"],
+    ],
+    fields: [
+      { key: "tokenA", placeholder: "Sell token (0x…)", mono: true, show: (a) => a === "create_twap" },
+      { key: "tokenB", placeholder: "Buy token (0x…)", mono: true, show: (a) => a === "create_twap" },
+      { key: "amount", placeholder: "Part sell amount (raw)", mono: true, show: (a) => a === "create_twap" },
+      { key: "minOut", placeholder: "Min buy per part (raw)", mono: true, show: (a) => a === "create_twap" },
+      { key: "parts", placeholder: "Parts (1–365)", mono: true, show: (a) => a === "create_twap" },
+      { key: "freq", placeholder: "Interval (sec)", mono: true, show: (a) => a === "create_twap" },
+      { key: "target", placeholder: "Order hash (0x…)", mono: true, show: (a) => a !== "create_twap" },
+    ],
+  },
+  ens: {
+    label: "ENS",
+    actions: [
+      ["set_primary_name", "Set Primary Reverse Name"],
+      ["set_addr", "Set Forward Address"],
+      ["set_text", "Set Text Record"],
+    ],
+    fields: [
+      { key: "ens", placeholder: "ENS name (e.g. alice.eth)" },
+      { key: "target", placeholder: "Resolver contract (0x…)", mono: true, show: (a) => a !== "set_primary_name" },
+      { key: "tokenA", placeholder: "Target address (0x…)", mono: true, show: (a) => a === "set_addr" },
+      { key: "tokenA", placeholder: "Record key (e.g. url)", show: (a) => a === "set_text" },
+      { key: "tokenB", placeholder: "Record value", show: (a) => a === "set_text" },
+    ],
+  },
+};
+
+const INITIAL_DEFI_FORM: DefiForm = {
+  target: "",
+  tokenA: "",
+  tokenB: "",
+  amount: "",
+  minOut: "",
+  parts: "7",
+  freq: "86400",
+  ens: "",
+};
+
+const OUTCOME_META = {
+  confirmed: { tone: "neutral", title: "Confirmed on-chain" },
+  reverted: { tone: "err", title: "Transaction reverted on-chain" },
+  submitted: { tone: "warn", title: "Broadcast submitted (confirmation pending)" },
+} as const;
 
 export function WalletSignerToolsPanel({
   activeChainId,
@@ -52,55 +137,37 @@ export function WalletSignerToolsPanel({
   const [section, setSection] = useState<SubSection>("allowances");
   const [allowances, setAllowances] = useState<WalletAllowanceEntryDto[]>([]);
   const [scanned, setScanned] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<OutcomeState | null>(null);
   const [review, setReview] = useState<ReviewPayload | null>(null);
+  const act = useKeyedAsync();
 
-  // Safe Vault state
   const [safeAddress, setSafeAddress] = useState("");
   const [safeUseMode, setSafeUseMode] = useState(false);
   const [safeState, setSafeState] = useState<SafeStateResponseDto | null>(null);
 
-  // Local DeFi state
   const [defiMod, setDefiMod] = useState<DefiModuleKey>("stake_eth");
   const [defiAction, setDefiAction] = useState("lido_stake");
-  const [defiTarget, setDefiTarget] = useState("");
-  const [defiTokenA, setDefiTokenA] = useState("");
-  const [defiTokenB, setDefiTokenB] = useState("");
-  const [defiAmount, setDefiAmount] = useState("");
-  const [defiMinOut, setDefiMinOut] = useState("");
-  const [defiParts, setDefiParts] = useState("7");
-  const [defiFreq, setDefiFreq] = useState("86400");
-  const [defiEns, setDefiEns] = useState("");
+  const [form, setForm] = useState<DefiForm>(INITIAL_DEFI_FORM);
   const [defiState, setDefiState] = useState<DefiReadStateResponseDto | null>(null);
 
   const canRunTor = onlineAllowed && (activeChainId === 31337 || transportMode === "tor");
+  const safeAddr = safeAddress.trim();
   const defiBlockedReason =
     defiMod === "stake_eth" && activeChainId !== 1 && activeChainId !== 31337
       ? "Lido and Rocket Pool staking is only available on Ethereum Mainnet (Chain 1) or Local Test Chain (31337)."
-      : defiMod === "cow_orders" && (!safeUseMode || !safeAddress.trim())
+      : defiMod === "cow_orders" && (!safeUseMode || !safeAddr)
         ? "CoW standing orders require Gnosis Safe Vault mode (ERC-1271). Enable Safe Vault mode and enter your Safe address first."
         : null;
 
-  async function scanAllowances() {
-    setBusy("scan");
-    setErr(null);
-    try {
+  const scanAllowances = () =>
+    act.run("scan", async () => {
       const res = await shieldedWalletIpc.allowanceScan({ owner: publicAddress ?? undefined });
       setAllowances(res.allowances);
       setScanned(true);
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function prepareRevoke(entry: WalletAllowanceEntryDto) {
-    setBusy(`revoke:${entry.token}:${entry.spender}`);
-    setErr(null);
-    try {
+  const prepareRevoke = (entry: WalletAllowanceEntryDto) =>
+    act.run(`revoke:${entry.token}:${entry.spender}`, async () => {
       const built = await shieldedWalletIpc.allowanceRevokeBuild({
         chainId: activeChainId,
         token: entry.token,
@@ -110,51 +177,34 @@ export function WalletSignerToolsPanel({
         populateLiveParams: canRunTor,
       });
       setReview({ kind: "revoke", tx: built.tx, preview: built.preview });
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function inspectSafe() {
-    setBusy("safe");
-    setErr(null);
-    try {
-      setSafeState(await shieldedWalletIpc.safeState({ safeAddress: safeAddress.trim() }));
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+  const inspectSafe = () =>
+    act.run("safe", async () => {
+      setSafeState(await shieldedWalletIpc.safeState({ safeAddress: safeAddr }));
+    });
 
-  async function readDefi() {
-    setBusy("defi-read");
-    setErr(null);
-    try {
-      const t = defiTarget.trim();
+  const readDefi = () =>
+    act.run("defi-read", async () => {
+      const target = form.target.trim();
       setDefiState(
         await shieldedWalletIpc.defiReadState({
           module: defiMod,
-          owner: (safeUseMode && safeAddress.trim()) || publicAddress || undefined,
-          vaultAddress: defiMod === "morpho" && t.length === 42 ? t : undefined,
-          morphoMarketIdHex: defiMod === "morpho" && t.length === 66 ? t : undefined,
-          ensName: defiMod === "ens" && defiEns.trim() ? defiEns.trim() : undefined,
+          owner: (safeUseMode && safeAddr) || publicAddress || undefined,
+          vaultAddress: defiMod === "morpho" && target.length === 42 ? target : undefined,
+          morphoMarketIdHex: defiMod === "morpho" && target.length === 66 ? target : undefined,
+          ensName: defiMod === "ens" && form.ens.trim() ? form.ens.trim() : undefined,
         }),
       );
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function buildDefi() {
-    setBusy("defi-build");
-    setErr(null);
-    try {
-      const safe = safeUseMode ? safeAddress.trim() : "";
+  const buildDefi = () =>
+    act.run("defi-build", async () => {
+      const safe = safeUseMode ? safeAddr : "";
+      const target = form.target.trim();
+      const tokenA = form.tokenA.trim();
+      const tokenB = form.tokenB.trim();
+      const amount = form.amount.trim();
       const plan = await shieldedWalletIpc.defiBuildPlan({
         module: defiMod,
         action: defiAction,
@@ -163,21 +213,21 @@ export function WalletSignerToolsPanel({
         safeAddress: safe || undefined,
         safeNonce: safeState?.nonce ?? 0,
         resetApprovalAfter: true,
-        vaultAddress: defiMod === "morpho" ? defiTarget.trim() || undefined : undefined,
-        assetToken: defiMod === "morpho" ? defiTokenA.trim() || undefined : undefined,
-        amountRaw: defiMod !== "cow_orders" && defiMod !== "ens" ? defiAmount.trim() : undefined,
-        sellToken: defiMod === "cow_orders" ? defiTokenA.trim() || undefined : undefined,
-        buyToken: defiMod === "cow_orders" ? defiTokenB.trim() || undefined : undefined,
-        partSellAmountRaw: defiMod === "cow_orders" ? defiAmount.trim() : undefined,
-        minPartLimitRaw: defiMod === "cow_orders" ? defiMinOut.trim() : undefined,
-        numParts: defiMod === "cow_orders" ? Number(defiParts) : undefined,
-        frequencySeconds: defiMod === "cow_orders" ? Number(defiFreq) : undefined,
-        orderHashHex: defiMod === "cow_orders" && defiAction === "cancel_order" ? defiTarget.trim() : undefined,
-        ensName: defiMod === "ens" ? defiEns.trim() : undefined,
-        ensResolver: defiMod === "ens" ? defiTarget.trim() || undefined : undefined,
-        ensTargetAddress: defiMod === "ens" && defiAction === "set_addr" ? defiTokenA.trim() : undefined,
-        ensTextKey: defiMod === "ens" && defiAction === "set_text" ? defiTokenA.trim() : undefined,
-        ensTextValue: defiMod === "ens" && defiAction === "set_text" ? defiTokenB.trim() : undefined,
+        vaultAddress: defiMod === "morpho" ? target || undefined : undefined,
+        assetToken: defiMod === "morpho" ? tokenA || undefined : undefined,
+        amountRaw: defiMod !== "cow_orders" && defiMod !== "ens" ? amount : undefined,
+        sellToken: defiMod === "cow_orders" ? tokenA || undefined : undefined,
+        buyToken: defiMod === "cow_orders" ? tokenB || undefined : undefined,
+        partSellAmountRaw: defiMod === "cow_orders" ? amount : undefined,
+        minPartLimitRaw: defiMod === "cow_orders" ? form.minOut.trim() : undefined,
+        numParts: defiMod === "cow_orders" ? Number(form.parts) : undefined,
+        frequencySeconds: defiMod === "cow_orders" ? Number(form.freq) : undefined,
+        orderHashHex: defiMod === "cow_orders" && defiAction === "cancel_order" ? target : undefined,
+        ensName: defiMod === "ens" ? form.ens.trim() : undefined,
+        ensResolver: defiMod === "ens" ? target || undefined : undefined,
+        ensTargetAddress: defiMod === "ens" && defiAction === "set_addr" ? tokenA : undefined,
+        ensTextKey: defiMod === "ens" && defiAction === "set_text" ? tokenA : undefined,
+        ensTextValue: defiMod === "ens" && defiAction === "set_text" ? tokenB : undefined,
         simulate: canRunTor && !safe,
         populateLiveParams: canRunTor && !safe,
       });
@@ -186,12 +236,9 @@ export function WalletSignerToolsPanel({
       } else if (plan.safeTx && plan.safePreview) {
         setReview({ kind: "safe", safeTx: plan.safeTx, safePreview: plan.safePreview });
       }
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
+
+  const activeDefiSpec = DEFI_MODULES[defiMod];
 
   return (
     <div className="space-y-4">
@@ -220,20 +267,9 @@ export function WalletSignerToolsPanel({
       )}
 
       {outcome && (
-        <AlertBanner
-          tone={outcome.status === "confirmed" ? "neutral" : outcome.status === "reverted" ? "err" : "warn"}
-          title={
-            outcome.status === "confirmed"
-              ? "Confirmed on-chain"
-              : outcome.status === "reverted"
-                ? "Transaction reverted on-chain"
-                : "Broadcast submitted (confirmation pending)"
-          }
-        >
+        <AlertBanner tone={OUTCOME_META[outcome.status].tone} title={OUTCOME_META[outcome.status].title}>
           <div className="space-y-1.5">
-            <p>
-              {outcome.summary} ({outcome.viaTor ? "via Tor" : "local test chain"}).
-            </p>
+            <p>{outcome.summary} ({outcome.viaTor ? "via Tor" : "local test chain"}).</p>
             <div className="flex items-center gap-2">
               <code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(outcome.txHash)}</code>
               <button
@@ -249,7 +285,7 @@ export function WalletSignerToolsPanel({
         </AlertBanner>
       )}
 
-      {err && <AlertBanner tone="err" role="alert">{err}</AlertBanner>}
+      {act.error && <AlertBanner tone="err" role="alert">{act.error}</AlertBanner>}
 
       {section === "allowances" && (
         <SectionCard
@@ -260,11 +296,11 @@ export function WalletSignerToolsPanel({
             <button
               type="button"
               className="cloak-btn-secondary inline-flex items-center gap-1.5"
-              disabled={!canRunTor || busy !== null}
+              disabled={!canRunTor || act.busy}
               onClick={() => void scanAllowances()}
             >
-              <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${busy === "scan" ? "animate-spin" : ""}`} />
-              <span>{busy === "scan" ? "Scanning…" : "Scan Allowances"}</span>
+              <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${act.isBusy("scan") ? "animate-spin" : ""}`} />
+              <span>{act.isBusy("scan") ? "Scanning…" : "Scan Allowances"}</span>
             </button>
           }
         >
@@ -288,7 +324,7 @@ export function WalletSignerToolsPanel({
                   <button
                     type="button"
                     className="cloak-btn-primary text-[12px]"
-                    disabled={!canRunTor || !canSend || busy !== null}
+                    disabled={!canRunTor || !canSend || act.busy}
                     onClick={() => void prepareRevoke(a)}
                   >
                     Revoke Access…
@@ -318,17 +354,17 @@ export function WalletSignerToolsPanel({
               <button
                 type="button"
                 className="cloak-btn-secondary"
-                disabled={!canRunTor || !safeAddress.trim() || busy !== null}
+                disabled={!canRunTor || !safeAddr || act.busy}
                 onClick={() => void inspectSafe()}
               >
-                {busy === "safe" ? "Loading…" : "Inspect Safe"}
+                {act.isBusy("safe") ? "Loading…" : "Inspect Safe"}
               </button>
             </div>
             <label className="flex items-center gap-2 text-[12.5px] cursor-pointer">
               <input
                 type="checkbox"
                 checked={safeUseMode}
-                disabled={!safeAddress.trim()}
+                disabled={!safeAddr}
                 onChange={(e) => setSafeUseMode(e.target.checked)}
               />
               <span>Route Local DeFi plans through this Safe (atomic MultiSendCallOnly batching)</span>
@@ -340,9 +376,7 @@ export function WalletSignerToolsPanel({
                   {safeState.owners.length}
                 </p>
                 {safeState.owners.map((o, i) => (
-                  <p key={o} className="font-mono-cloak text-sec">
-                    Owner {i + 1}: {o}
-                  </p>
+                  <p key={o} className="font-mono-cloak text-sec">Owner {i + 1}: {o}</p>
                 ))}
               </SubtlePanel>
             )}
@@ -362,83 +396,31 @@ export function WalletSignerToolsPanel({
               onChange={(m) => {
                 setDefiMod(m);
                 setDefiState(null);
-                setDefiAction(
-                  m === "morpho" ? "earn_deposit" : m === "stake_eth" ? "lido_stake" : m === "cow_orders" ? "create_twap" : "set_primary_name",
-                );
+                setDefiAction(DEFI_MODULES[m].actions[0][0]);
               }}
-              options={[
-                { value: "morpho", label: "Morpho" },
-                { value: "stake_eth", label: "Stake ETH" },
-                { value: "cow_orders", label: "CoW Orders" },
-                { value: "ens", label: "ENS" },
-              ]}
+              options={(Object.keys(DEFI_MODULES) as DefiModuleKey[]).map((value) => ({
+                value,
+                label: DEFI_MODULES[value].label,
+              }))}
             />
 
             <div className="grid gap-2 sm:grid-cols-2">
-              {defiMod === "morpho" && (
-                <>
-                  <select className="cloak-input" value={defiAction} onChange={(e) => setDefiAction(e.target.value)}>
-                    <option value="earn_deposit">Vault Deposit (Earn)</option>
-                    <option value="earn_withdraw">Vault Withdraw</option>
-                  </select>
-                  <input className="cloak-input font-mono-cloak" placeholder="Vault address (0x…)" value={defiTarget} onChange={(e) => setDefiTarget(e.target.value)} />
-                  <input className="cloak-input font-mono-cloak" placeholder="Asset token for Safe batch (optional 0x…)" value={defiTokenA} onChange={(e) => setDefiTokenA(e.target.value)} />
-                  <input className="cloak-input font-mono-cloak" placeholder="Exact amount (raw units)" value={defiAmount} onChange={(e) => setDefiAmount(e.target.value)} />
-                </>
-              )}
-              {defiMod === "stake_eth" && (
-                <>
-                  <select className="cloak-input" value={defiAction} onChange={(e) => setDefiAction(e.target.value)}>
-                    <option value="lido_stake">Lido Stake ETH → stETH</option>
-                    <option value="lido_wrap">Lido Wrap stETH → wstETH</option>
-                    <option value="lido_unwrap">Lido Unwrap wstETH → stETH</option>
-                    <option value="rocketpool_stake">Rocket Pool Stake ETH → rETH</option>
-                  </select>
-                  <input className="cloak-input font-mono-cloak" placeholder="Exact amount (wei)" value={defiAmount} onChange={(e) => setDefiAmount(e.target.value)} />
-                </>
-              )}
-              {defiMod === "cow_orders" && (
-                <>
-                  <select className="cloak-input" value={defiAction} onChange={(e) => setDefiAction(e.target.value)}>
-                    <option value="create_twap">Create TWAP / Daily DCA</option>
-                    <option value="cancel_order">Cancel Standing Order</option>
-                  </select>
-                  {defiAction === "create_twap" ? (
-                    <>
-                      <input className="cloak-input font-mono-cloak" placeholder="Sell token (0x…)" value={defiTokenA} onChange={(e) => setDefiTokenA(e.target.value)} />
-                      <input className="cloak-input font-mono-cloak" placeholder="Buy token (0x…)" value={defiTokenB} onChange={(e) => setDefiTokenB(e.target.value)} />
-                      <input className="cloak-input font-mono-cloak" placeholder="Part sell amount (raw)" value={defiAmount} onChange={(e) => setDefiAmount(e.target.value)} />
-                      <input className="cloak-input font-mono-cloak" placeholder="Min buy per part (raw)" value={defiMinOut} onChange={(e) => setDefiMinOut(e.target.value)} />
-                      <input className="cloak-input font-mono-cloak" placeholder="Parts (1–365)" value={defiParts} onChange={(e) => setDefiParts(e.target.value)} />
-                      <input className="cloak-input font-mono-cloak" placeholder="Interval (sec)" value={defiFreq} onChange={(e) => setDefiFreq(e.target.value)} />
-                    </>
-                  ) : (
-                    <input className="cloak-input font-mono-cloak" placeholder="Order hash (0x…)" value={defiTarget} onChange={(e) => setDefiTarget(e.target.value)} />
-                  )}
-                </>
-              )}
-              {defiMod === "ens" && (
-                <>
-                  <select className="cloak-input" value={defiAction} onChange={(e) => setDefiAction(e.target.value)}>
-                    <option value="set_primary_name">Set Primary Reverse Name</option>
-                    <option value="set_addr">Set Forward Address</option>
-                    <option value="set_text">Set Text Record</option>
-                  </select>
-                  <input className="cloak-input" placeholder="ENS name (e.g. alice.eth)" value={defiEns} onChange={(e) => setDefiEns(e.target.value)} />
-                  {defiAction !== "set_primary_name" && (
-                    <input className="cloak-input font-mono-cloak" placeholder="Resolver contract (0x…)" value={defiTarget} onChange={(e) => setDefiTarget(e.target.value)} />
-                  )}
-                  {defiAction === "set_addr" && (
-                    <input className="cloak-input font-mono-cloak" placeholder="Target address (0x…)" value={defiTokenA} onChange={(e) => setDefiTokenA(e.target.value)} />
-                  )}
-                  {defiAction === "set_text" && (
-                    <>
-                      <input className="cloak-input" placeholder="Record key (e.g. url)" value={defiTokenA} onChange={(e) => setDefiTokenA(e.target.value)} />
-                      <input className="cloak-input" placeholder="Record value" value={defiTokenB} onChange={(e) => setDefiTokenB(e.target.value)} />
-                    </>
-                  )}
-                </>
-              )}
+              <select className="cloak-input" value={defiAction} onChange={(e) => setDefiAction(e.target.value)}>
+                {activeDefiSpec.actions.map(([val, label]) => (
+                  <option key={val} value={val}>{label}</option>
+                ))}
+              </select>
+              {activeDefiSpec.fields
+                .filter((field) => !field.show || field.show(defiAction))
+                .map((field) => (
+                  <input
+                    key={`${defiMod}:${defiAction}:${field.key}:${field.placeholder}`}
+                    className={`cloak-input${field.mono ? " font-mono-cloak" : ""}`}
+                    placeholder={field.placeholder}
+                    value={form[field.key]}
+                    onChange={(e) => setForm((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                  />
+                ))}
             </div>
 
             {defiBlockedReason && (
@@ -448,11 +430,11 @@ export function WalletSignerToolsPanel({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <button type="button" className="cloak-btn-secondary" disabled={!canRunTor || busy !== null} onClick={() => void readDefi()}>
-                {busy === "defi-read" ? "Checking…" : "Check Live State"}
+              <button type="button" className="cloak-btn-secondary" disabled={!canRunTor || act.busy} onClick={() => void readDefi()}>
+                {act.isBusy("defi-read") ? "Checking…" : "Check Live State"}
               </button>
-              <button type="button" className="cloak-btn-primary" disabled={busy !== null || defiBlockedReason !== null} onClick={() => void buildDefi()}>
-                {busy === "defi-build" ? "Building…" : "Review Clear-Sign Plan…"}
+              <button type="button" className="cloak-btn-primary" disabled={act.busy || defiBlockedReason !== null} onClick={() => void buildDefi()}>
+                {act.isBusy("defi-build") ? "Building…" : "Review Clear-Sign Plan…"}
               </button>
             </div>
 
@@ -492,32 +474,27 @@ export function WalletSignerToolsPanel({
           onCopy={(t, l) => onCopyText(t, l, false)}
           onClose={() => setReview(null)}
           onConfirm={async ({ allowMainnet, riskAcknowledged }) => {
-            if (review.kind === "safe") {
-              const res = await shieldedWalletIpc.safeTxExecute({
-                safeTx: review.safeTx,
-                binding: review.safePreview.binding,
-                signatures: [{ kind: "local_wallet" }],
-                allowMainnet,
-                riskAcknowledged,
-              });
-              setOutcome({ status: res.status, summary: res.actionSummary, txHash: res.txHash, viaTor: res.routedViaTor });
-              onAnnounce(`Safe transaction ${res.status}`);
-            } else {
-              const req = {
-                tx: review.tx,
-                binding: review.preview.binding,
-                allowMainnet,
-                riskAcknowledged,
-              };
-              const res =
-                review.kind === "revoke"
-                  ? await shieldedWalletIpc.allowanceRevokeBroadcast(req)
-                  : await shieldedWalletIpc.eip1559SignAndBroadcast(req);
-              setOutcome({ status: res.status, summary: res.actionSummary, txHash: res.txHash, viaTor: res.routedViaTor });
-              onAnnounce(`Transaction ${res.status}`);
-              if (review.kind === "revoke" && res.status === "confirmed") {
-                void scanAllowances();
-              }
+            const res =
+              review.kind === "safe"
+                ? await shieldedWalletIpc.safeTxExecute({
+                    safeTx: review.safeTx,
+                    binding: review.safePreview.binding,
+                    signatures: [{ kind: "local_wallet" }],
+                    allowMainnet,
+                    riskAcknowledged,
+                  })
+                : await (review.kind === "revoke"
+                    ? shieldedWalletIpc.allowanceRevokeBroadcast
+                    : shieldedWalletIpc.eip1559SignAndBroadcast)({
+                    tx: review.tx,
+                    binding: review.preview.binding,
+                    allowMainnet,
+                    riskAcknowledged,
+                  });
+            setOutcome({ status: res.status, summary: res.actionSummary, txHash: res.txHash, viaTor: res.routedViaTor });
+            onAnnounce(`${review.kind === "safe" ? "Safe transaction" : "Transaction"} ${res.status}`);
+            if (review.kind === "revoke" && res.status === "confirmed") {
+              void scanAllowances();
             }
           }}
         />

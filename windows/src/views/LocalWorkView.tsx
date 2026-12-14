@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Briefcase, CheckCircle2, Copy, Download, FileCheck2, MessageSquare, RefreshCw, Scale, ShieldAlert, ShieldCheck, Wallet, XCircle } from "lucide-react";
 import { cloakIpc, pickFolderDialog, pickLocalFile, plural } from "../lib/ipc";
-import { errText, formatBytes, formatCountdown, formatDateTime, shortMiddle } from "../lib/format";
+import { errText, formatBytes, formatCountdown, formatDateTime, humanizeToken, shortMiddle } from "../lib/format";
 import { useAsyncAction, useCopyText, useKeyedAsync, usePolling, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
@@ -43,8 +43,7 @@ const VERIFY_LEVEL_LABEL: Record<string, string> = { localBytesChecked: "Checked
 const ERROR_CLASS_LABEL: Record<string, string> = { approvalRequired: "Approval needed", grantExpired: "Permission expired", policyBlocked: "Blocked by settings", walletLocked: "Wallet locked", budgetExceeded: "Limit reached", runtimeUnavailable: "Service unavailable", unsupportedCapability: "Not supported", stateChanged: "Task changed", rateLimited: "Rate limited", networkUnavailable: "Network unavailable", definitivelyRefused: "Refused", outcomeUnknown: "Status needs check", recordedPending: "Pending confirmation", compatibilityBlocked: "Incompatible", integrityFailure: "Verification failed", legalAcceptanceRequired: "Legal terms required" };
 const PENDING_ACTION_LABEL: Record<string, string> = { settleTask: "Ready to settle", refundExpired: "Refund available", cancelTask: "Can cancel", claimTask: "Can claim", submitWork: "Submit work", acceptSubmission: "Review submission", unknown: "Unknown action" };
 const SAFETY_LABEL: Record<string, string> = { low: "Low risk", medium: "Caution", high: "High risk" };
-const humanizeToken = (raw: string) => raw.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/^./, (c) => c.toUpperCase());
-const lbl = (map: Record<string, string>, v: string) => map[v] ?? humanizeToken(v);
+const lbl = (map: Record<string, string>, v: string) => humanizeToken(v, map);
 const FINANCIAL_OPS = new Set<TaskmarketOpKind>(["createTask", "claimTask", "submitWork", "acceptSubmission", "acceptSubmissions", "settleTask", "rejectDelivery", "rejectSubmission", "cancelTask", "refundExpired", "requesterTimeout", "rateTask", "setWithdrawalAddress", "withdraw"]);
 const RECOVERABLE_PHASES = new Set<TaskmarketOpPhase>(["challengeRequested", "paymentSigned", "dispatched", "reconciling"]);
 const CANCELABLE_PHASES = new Set<TaskmarketOpPhase>(["prepared", "approved", "failed", "challengeRequested"]);
