@@ -144,7 +144,19 @@ print("Doctor verified:", ", ".join(f"{k}=PASS" for k in req))
 
 SECRET_SERVICE_OK=false
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-  eval "$(printf 'cloak-ci-keyring\n' | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null || gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)"
+  mkdir -p "${XDG_DATA_HOME}/keyrings"
+  chmod 700 "${XDG_DATA_HOME}/keyrings"
+  printf 'login' > "${XDG_DATA_HOME}/keyrings/default"
+  cat > "${XDG_DATA_HOME}/keyrings/login.keyring" <<'KFILE'
+[keyring]
+display-name=Login
+ctime=1700000000
+mtime=1700000000
+lock-on-idle=false
+lock-after=false
+KFILE
+  chmod 600 "${XDG_DATA_HOME}/keyrings/login.keyring"
+  eval "$(printf 'cloak-ci-keyring\n' | gnome-keyring-daemon --daemonize --replace --unlock --components=secrets 2>/dev/null || gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)"
   if command -v gdbus >/dev/null 2>&1 && gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then SECRET_SERVICE_OK=true; fi
   [[ "${SECRET_SERVICE_OK}" == "true" ]] || fail "gnome-keyring-daemon is installed but org.freedesktop.secrets D-Bus ping failed"
   if command -v secret-tool >/dev/null 2>&1; then
@@ -236,5 +248,5 @@ EOF
 
 chmod +x "${INNER_SCRIPT}"
 export APPIMAGE_PATH REPORT_PATH RESOURCE_ROOT TOR_VER MAX_GLIBC WORK_ROOT APPARMOR_PROFILE_LOADED HOST_BWRAP_OK HOST_BWRAP_DETAIL SHARE_JSON
-dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" "${INNER_SCRIPT}"
+xvfb-run -a -s "-screen 0 1280x800x24" -- dbus-run-session -- "${INNER_SCRIPT}"
 log "ALL real-Linux installed runtime checks PASSED."
