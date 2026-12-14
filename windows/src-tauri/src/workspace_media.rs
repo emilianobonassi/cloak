@@ -14,10 +14,28 @@ const UNCOPIED: &str = "Cloak couldn't copy the media pack to this PC. Check the
 const UNREAD: &str = "Cloak couldn't read the files in that folder. Try again.";
 const INTERRUPTED: &str = "Cloak was interrupted. Try again.";
 #[cfg(windows)] const UNSTAGED: &str = "Cloak couldn't prepare the media search. Check there's free space, then try again.";
+const MAX_PACK_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(windows)] const MAX_WORKER_RESULT_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(windows)] const MAX_STAGED_MEDIA_FILES: usize = 1_024;
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let f = fs::File::open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(std::io::Error::other("file exceeded safety limit"));
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::other("file exceeded safety limit"));
+    }
+    Ok(buf)
+}
 
 fn verify_pack(pack: &Path) -> Result<()> {
     let bad = || BAD_PACK.to_string();
-    let contents = fs::read(pack.join("files.sha256")).map_err(|_| "Select the Windows offline media pack to use this feature.")?;
+    let contents = read_bounded_file(&pack.join("files.sha256"), MAX_PACK_MANIFEST_BYTES).map_err(|_| "Select the Windows offline media pack to use this feature.")?;
     if digest(&contents) != PIN.trim() { return Err(bad()); }
     let mut expected = BTreeSet::from(["files.sha256".to_owned()]);
     for line in std::str::from_utf8(&contents).map_err(|_| bad())?.lines() {
@@ -32,7 +50,8 @@ fn verify_pack(pack: &Path) -> Result<()> {
             #[cfg(windows)] if std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0 { return Err(bad()); }
             if m.is_dir() { dirs.push(p); continue; }
             if !m.is_file() { return Err(bad()); }
-            found.insert(p.strip_prefix(pack).map_err(|_| bad())?.to_string_lossy().replace('\\', "/"));
+            let rel = p.strip_prefix(pack).map_err(|_| bad())?.to_string_lossy().replace('\\', "/");
+            if !expected.contains(&rel) || !found.insert(rel) || found.len() > expected.len() { return Err(bad()); }
         }
     }
     (found == expected).then_some(()).ok_or_else(bad)
@@ -48,7 +67,8 @@ pub async fn choose_windows_media_pack(app: AppHandle, runtime: State<'_, Arc<Cl
         let installed = root.join("qvac-media-v1");
         if installed.exists() { verify_pack(&installed)?; return Ok(true); }
         let temporary = tempfile::Builder::new().prefix("media-setup-").tempdir_in(&root).map_err(noted("media", UNCOPIED))?;
-        let manifest = fs::read_to_string(path.join("files.sha256")).map_err(noted("media", UNCOPIED))?;
+        let manifest_bytes = read_bounded_file(&path.join("files.sha256"), MAX_PACK_MANIFEST_BYTES).map_err(noted("media", UNCOPIED))?;
+        let manifest = String::from_utf8(manifest_bytes).map_err(noted("media", UNCOPIED))?;
         if digest(manifest.as_bytes()) != PIN.trim() { return Err("The selected pack changed during import.".into()); }
         for line in manifest.lines() {
             let (_, filename) = line.split_once("  ").ok_or(BAD_PACK)?;
@@ -95,6 +115,7 @@ pub async fn search_windows_media(runtime: State<'_, Arc<CloakRuntime>>, folder_
             let mut sources = BTreeMap::new();
             for path in paths {
                 if *valid.borrow() { return Err("The selected collection changed.".into()); }
+                if sources.len() >= MAX_STAGED_MEDIA_FILES { skipped += 1; continue; }
                 let Ok(bytes) = directory.source(&path) else { skipped += 1; continue; };
                 let id = sources.len().to_string();
                 fs::write(scratch.path().join(&id), &bytes).map_err(noted("media", UNSTAGED))?;
@@ -150,7 +171,7 @@ pub async fn search_windows_media(runtime: State<'_, Arc<CloakRuntime>>, folder_
             }.into());
         }
         ensure_same_collection(&runtime, &folder_id, &root, &revoked)?;
-        let ranked = serde_json::from_slice::<WorkerOutput>(&fs::read(scratch.path().join("result.json")).map_err(|_| "Media search produced no result.")?).map_err(|_| "Unreadable media results.")?.into_ranked();
+        let ranked = serde_json::from_slice::<WorkerOutput>(&read_bounded_file(&scratch.path().join("result.json"), MAX_WORKER_RESULT_BYTES).map_err(|_| "Media search produced no result.")?).map_err(|_| "Unreadable media results.")?.into_ranked();
         let (mut remaining, mut matches) = (sources, Vec::new());
         for item in ranked {
             let source = remaining.remove(&item.id).ok_or("Media search returned an unexpected result.")?;

@@ -659,15 +659,24 @@ struct CachedFileHash {
     sha256: String,
 }
 
+const MAX_HASH_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CROSS_SEED_DEPTH: usize = 24;
+const MAX_CROSS_SEED_FILES: usize = 100_000;
+
 fn hash_cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("model-share/openface-cache/cross-seed-hash-cache.json")
 }
 
 fn load_hash_cache(path: &Path) -> HashMap<String, CachedFileHash> {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let Ok(f) = File::open(path) else { return HashMap::new(); };
+    if f.metadata().is_ok_and(|m| m.len() > MAX_HASH_CACHE_BYTES) {
+        return HashMap::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(MAX_HASH_CACHE_BYTES + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > MAX_HASH_CACHE_BYTES {
+        return HashMap::new();
+    }
+    serde_json::from_slice(&buf).unwrap_or_default()
 }
 
 fn infer_local_repo_root(local_path: &Path, manifest_rel: &str) -> Option<PathBuf> {
@@ -689,10 +698,18 @@ fn infer_local_repo_root(local_path: &Path, manifest_rel: &str) -> Option<PathBu
 }
 
 fn walk_regular_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= MAX_CROSS_SEED_FILES || visited >= MAX_CROSS_SEED_FILES * 2 {
+            break;
+        }
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
+            visited += 1;
+            if out.len() >= MAX_CROSS_SEED_FILES || visited > MAX_CROSS_SEED_FILES * 2 {
+                return;
+            }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             let Ok(ft) = entry.file_type() else { continue };
@@ -701,10 +718,12 @@ fn walk_regular_files(root: &Path, out: &mut Vec<PathBuf>) {
             }
             let path = entry.path();
             if ft.is_dir() {
-                if matches!(name_str.as_ref(), ".openface" | "seed-links" | ".git" | "model-share") {
+                if depth >= MAX_CROSS_SEED_DEPTH
+                    || matches!(name_str.as_ref(), ".openface" | "seed-links" | ".git" | "model-share")
+                {
                     continue;
                 }
-                stack.push(path);
+                stack.push((path, depth + 1));
             } else if ft.is_file() {
                 out.push(path);
             }

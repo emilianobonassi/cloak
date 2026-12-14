@@ -2,7 +2,7 @@
 //! into `<data dir>/offline-data/<dataset id>`, with resumable `.part` downloads and safe `.tar.gz` extraction.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet}, fs::{self, File, OpenOptions}, io::{self, Write},
+    collections::{BTreeSet, HashMap, HashSet}, fs::{self, File, OpenOptions}, io::{self, Read, Write},
     path::{Component, Path, PathBuf}, sync::{Arc, LazyLock, Mutex, MutexGuard, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant},
 };
 use cloak_core::{make_owner_only_dir, models::OFFLINE_DATASETS_JSON, set_owner_only_file_permissions};
@@ -16,6 +16,8 @@ use crate::{AppError, CloakRuntime, lock_state, platform_io, session_log};
 const EVENT_OFFLINE_DATA_CHANGED: &str = "cloak://offline-data-changed";
 const EMIT_EVERY: Duration = Duration::from_millis(200);
 const REPORT_EVERY_BYTES: u64 = 128 * 1024;
+const MAX_TAR_ENTRIES: usize = 16_384;
+const MAX_TAR_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize)] #[serde(rename_all = "camelCase")]
 struct Dataset {
@@ -238,21 +240,36 @@ async fn fetch(client: &reqwest::Client, file: &DataFile, destination: &Path, mu
     Ok(())
 }
 fn extract_tar_gz(archive: &Path, dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    extract_tar_gz_with_limits(archive, dir, cancel, MAX_TAR_ENTRIES, MAX_TAR_UNPACKED_BYTES)
+}
+fn extract_tar_gz_with_limits(archive: &Path, dir: &Path, cancel: &AtomicBool, max_entries: usize, max_unpacked_bytes: u64) -> Result<(), String> {
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let open = || File::open(archive).map(|f| tar::Archive::new(GzDecoder::new(f)));
+    let max_stream_bytes = max_unpacked_bytes.saturating_add((max_entries as u64).saturating_add(4).saturating_mul(2048));
+    let open = || File::open(archive).map(|f| tar::Archive::new(GzDecoder::new(f).take(max_stream_bytes)));
     let inspect_err = |_| format!("Couldn't inspect {name}.");
+    let (mut inspected_entries, mut inspected_bytes) = (0usize, 0u64);
     for entry in open().map_err(inspect_err)?.entries().map_err(inspect_err)? {
         if cancel.load(Ordering::SeqCst) { return Err("Cancelled.".into()); }
+        inspected_entries += 1;
+        if inspected_entries > max_entries { return Err(format!("Refused {name}: exceeds archive entry limit ({max_entries}).")); }
         let entry = entry.map_err(inspect_err)?;
         let ty = entry.header().entry_type();
         if (!ty.is_file() && !ty.is_dir()) || entry.path().map_err(inspect_err)?.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_) | Component::ParentDir)) {
             return Err(format!("Refused unsafe archive path in {name}."));
         }
+        inspected_bytes = inspected_bytes.saturating_add(entry.size());
+        if inspected_bytes > max_unpacked_bytes { return Err(format!("Refused {name}: exceeds unpacked archive size limit.")); }
     }
     let mut arch = open().map_err(|e| format!("Couldn't unpack {name}: {e}"))?;
+    let (mut unpacked_entries, mut unpacked_bytes) = (0usize, 0u64);
     for entry in arch.entries().map_err(|e| format!("Couldn't unpack {name}: {e}"))? {
         if cancel.load(Ordering::SeqCst) { return Err("Cancelled.".into()); }
-        entry.map_err(|e| format!("Couldn't unpack {name}: {e}"))?.unpack_in(dir).map_err(|e| format!("Couldn't unpack {name}: {e}"))?;
+        unpacked_entries += 1;
+        if unpacked_entries > max_entries { return Err(format!("Refused {name}: exceeds archive entry limit ({max_entries}).")); }
+        let mut entry = entry.map_err(|e| format!("Couldn't unpack {name}: {e}"))?;
+        unpacked_bytes = unpacked_bytes.saturating_add(entry.size());
+        if unpacked_bytes > max_unpacked_bytes { return Err(format!("Refused {name}: exceeds unpacked archive size limit.")); }
+        entry.unpack_in(dir).map_err(|e| format!("Couldn't unpack {name}: {e}"))?;
     }
     Ok(())
 }
@@ -295,5 +312,13 @@ mod tests {
             b.append_link(&mut link, "TinfoilKit/dangling", &outside).unwrap();
         });
         assert_eq!(extract_tar_gz(&archive, &dir, &no_cancel), Err("Refused unsafe archive path in kit.tar.gz.".into()));
+        // Exceeding entry-count or unpacked-byte limits fails closed before unpacking any file.
+        tar_gz(&archive, |b| {
+            raw_file(b, b"TinfoilKit/a.txt", b"12345");
+            raw_file(b, b"TinfoilKit/b.txt", b"67890");
+        });
+        assert!(extract_tar_gz_with_limits(&archive, &dir, &no_cancel, 1, 1024).unwrap_err().contains("entry limit"));
+        assert!(extract_tar_gz_with_limits(&archive, &dir, &no_cancel, 16, 8).unwrap_err().contains("size limit"));
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
     }
 }

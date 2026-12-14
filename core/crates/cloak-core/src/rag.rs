@@ -2,7 +2,7 @@ use cap_std::fs::Dir;
 pub mod media; use std::collections::{BTreeSet, HashMap, HashSet}; use std::fs; use std::io::Read; use std::path::{Component, Path, PathBuf}; use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH; use chrono::{SecondsFormat, Utc}; use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher}; use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize}; use thiserror::Error; use uuid::Uuid; use crate::storage; const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_FILES_PER_FOLDER: usize = 4_000; const CHUNK_LINES: usize = 40; const CHUNK_OVERLAP_LINES: usize = 6; const MAX_CHUNKS_PER_FILE: usize = 128;
+const MAX_FILES_PER_FOLDER: usize = 4_000; const MAX_WALK_DEPTH: usize = 32; const MAX_WALK_ENTRIES: usize = 40_000; const CHUNK_LINES: usize = 40; const CHUNK_OVERLAP_LINES: usize = 6; const MAX_CHUNKS_PER_FILE: usize = 128;
 const EXCLUDED_DIRS: &[&str] = &[".git", ".hg", ".svn", ".obsidian", ".trash", "node_modules", ".build", "build", "target",
     "dist", ".next", ".nuxt", ".venv", "venv", "__pycache__", ".cache",]; const SECRET_EXTENSIONS: &[&str] = &[
     "pem", "key", "p12", "pfx", "jks", "keystore", "cloakvault", "secret", "gpg", "asc", "kdbx", "age", "env",]; const SECRET_FILENAMES: &[&str] = &[
@@ -243,20 +243,27 @@ pub fn read_source(directory: &Dir, path: &str) -> std::io::Result<Vec<u8>> { le
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "This source is not a text document.")); } Ok(bytes) }
 fn document_chunks(path: &Path, bytes: &[u8]) -> (MarkdownNoteMetadata, Vec<(usize, usize, String)>) {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase(); if ext == "pdf" { let mut chunks = Vec::new();
-        if let Ok(doc) = crate::attachments::safe_load_pdf(bytes) { for (page, _) in doc.get_pages().into_iter().take(200) { if let Ok(text) = doc.extract_text(&[page]) {
-                    let chars: Vec<char> = text.trim().chars().collect();
-                    for passage in chars.chunks(1600) { chunks.push((page as usize, page as usize, passage.iter().collect())); } } } }
+        if let Ok(doc) = crate::attachments::safe_load_pdf(bytes) { for (page, _) in doc.get_pages().into_iter().take(200) {
+            if chunks.len() >= MAX_CHUNKS_PER_FILE { break; }
+            if let Ok(text) = doc.extract_text(&[page]) {
+                let chars: Vec<char> = text.trim().chars().collect();
+                for passage in chars.chunks(1600) {
+                    if chunks.len() >= MAX_CHUNKS_PER_FILE { break; }
+                    chunks.push((page as usize, page as usize, passage.iter().collect()));
+                }
+            }
+        } }
         return (MarkdownNoteMetadata::default(), chunks); } let text = std::str::from_utf8(bytes).ok().filter(|s| !s.contains('\0')).unwrap_or("");
     let meta = if matches!(ext.as_str(), "markdown" | "md") { MarkdownNoteMetadata::parse(text) } else { MarkdownNoteMetadata::default() }; (meta, chunk_text_lines(text)) }
 pub fn verify_passage(root: &Path, path: &str, citation: &str, text: &str) -> Result<bool, RagError> { if !is_allowed_rag_file(Path::new(path)) { return Ok(false); }
     let dir = open_approved_folder(root)?; let bytes = read_source(&dir, path)?; let (_, chunks) = document_chunks(Path::new(path), &bytes);
     Ok(chunks.into_iter().any(|(s, e, content)| content == text && document_citation(path, s, e) == citation)) }
-fn walk_safe_files(root: &Dir) -> Vec<(String, i64, i64)> { let (mut results, mut stack) = (Vec::new(), vec![PathBuf::from(".")]); while let Some(dir) = stack.pop() {
-        let Ok(entries) = root.read_dir(&dir) else { continue }; for entry in entries.flatten() { if results.len() >= MAX_FILES_PER_FOLDER { return results; }
+fn walk_safe_files(root: &Dir) -> Vec<(String, i64, i64)> { let (mut results, mut stack, mut visited) = (Vec::new(), vec![(PathBuf::from("."), 0usize)], 0usize); while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = root.read_dir(&dir) else { continue }; for entry in entries.flatten() { visited += 1; if visited > MAX_WALK_ENTRIES || results.len() >= MAX_FILES_PER_FOLDER { results.sort_by(|a, b| a.0.cmp(&b.0)); return results; }
             let path = dir.join(entry.file_name()); let Ok(meta) = root.symlink_metadata(&path) else { continue };
             #[cfg(windows)] if cap_std::fs::MetadataExt::file_attributes(&meta) & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 { continue; }
             if meta.file_type().is_symlink() { continue; }
-            if meta.is_dir() { if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| !is_excluded_dir_name(n)) { stack.push(path); } continue; } let size = meta.len();
+            if meta.is_dir() { if depth < MAX_WALK_DEPTH && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| !is_excluded_dir_name(n)) { stack.push((path, depth + 1)); } continue; } let size = meta.len();
             if !meta.is_file() || !is_allowed_rag_file(&path) || size == 0 || size > MAX_FILE_BYTES { continue; } let mtime = meta.modified().ok()
                 .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
             let rel = path.strip_prefix(".").unwrap_or(&path).to_string_lossy().replace('\\', "/"); results.push((rel, mtime, size as i64)); } }

@@ -7,6 +7,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const MAX_MEDIA_FILES: usize = 4_000;
+const MAX_MEDIA_ENTRIES: usize = 40_000;
+const MAX_MEDIA_DEPTH: usize = 32;
+
 pub struct MediaCollection {
     root: Dir,
 }
@@ -16,12 +20,41 @@ impl MediaCollection {
             root: open_approved_folder(root)?,
         })
     }
+    fn open_subdir(&self, relative: &Path) -> io::Result<Dir> {
+        let mut parent = self.root.try_clone()?;
+        for n in relative.components() {
+            let Component::Normal(seg) = n else {
+                return Err(io::Error::other("Unsupported media path."));
+            };
+            parent = Dir::from_std_file(open_dir_nofollow(
+                &parent.into_std_file(),
+                Path::new(seg),
+            )?);
+        }
+        Ok(parent)
+    }
     pub fn paths(&self) -> io::Result<(Vec<String>, usize)> {
-        let mut pending = vec![(self.root.try_clone()?, PathBuf::new())];
+        let mut pending = vec![(PathBuf::new(), 0usize)];
         let mut files = vec![];
-        let mut skipped = 0;
-        while let Some((parent, relative)) = pending.pop() {
-            for entry in parent.entries()? {
+        let mut skipped = 0usize;
+        let mut visited = 0usize;
+        while let Some((relative, depth)) = pending.pop() {
+            if visited >= MAX_MEDIA_ENTRIES || files.len() >= MAX_MEDIA_FILES {
+                break;
+            }
+            let Ok(parent) = self.open_subdir(&relative) else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(entries) = parent.entries() else {
+                skipped += 1;
+                continue;
+            };
+            for entry in entries {
+                visited += 1;
+                if visited > MAX_MEDIA_ENTRIES || files.len() >= MAX_MEDIA_FILES {
+                    break;
+                }
                 let Ok(entry) = entry else {
                     skipped += 1;
                     continue;
@@ -35,7 +68,10 @@ impl MediaCollection {
                     continue;
                 }
                 let path = relative.join(name);
-                let meta = parent.symlink_metadata(name)?;
+                let Ok(meta) = parent.symlink_metadata(name) else {
+                    skipped += 1;
+                    continue;
+                };
                 if meta.file_type().is_symlink() {
                     continue;
                 }
@@ -44,9 +80,11 @@ impl MediaCollection {
                     continue;
                 }
                 if meta.is_dir() {
-                    let child =
-                        open_dir_nofollow(&parent.try_clone()?.into_std_file(), Path::new(name))?;
-                    pending.push((Dir::from_std_file(child), path));
+                    if depth < MAX_MEDIA_DEPTH {
+                        pending.push((path, depth + 1));
+                    } else {
+                        skipped += 1;
+                    }
                 } else if meta.is_file() && supported(&path) {
                     files.push(path.to_string_lossy().replace('\\', "/"));
                 }
@@ -60,15 +98,10 @@ impl MediaCollection {
         if !supported(path) || relative.contains(':') || !path.components().all(|p|matches!(p,Component::Normal(n) if n.to_str().is_some_and(|v|!is_excluded_dir_name(v)))){
             return Err(io::Error::other("Unsupported media source."));
         }
-        let mut parent = self.root.try_clone()?;
-        if let Some(ancestor) = path.parent() {
-            for n in ancestor.components() {
-                parent = Dir::from_std_file(open_dir_nofollow(
-                    &parent.into_std_file(),
-                    Path::new(n.as_os_str()),
-                )?);
-            }
-        }
+        let parent = match path.parent() {
+            Some(ancestor) if !ancestor.as_os_str().is_empty() => self.open_subdir(ancestor)?,
+            _ => self.root.try_clone()?,
+        };
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -142,7 +175,7 @@ fn valid_media(path: &Path, b: &[u8]) -> bool {
             rate = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap());
         }
         if tag == b"data" {
-            data += len;
+            data = data.saturating_add(len);
         }
         pos += len + (len % 2);
     }
@@ -161,4 +194,25 @@ pub fn file_digest(path: &Path) -> io::Result<String> {
         hash.update(&block[..n]);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_walk_enforces_depth_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut deep = tmp.path().to_path_buf();
+        for i in 0..=(MAX_MEDIA_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(tmp.path().join("top.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(deep.join("too-deep.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let col = MediaCollection::open(tmp.path()).unwrap();
+        let (paths, skipped) = col.paths().unwrap();
+        assert_eq!(paths, vec!["top.png"]);
+        assert!(skipped >= 1);
+    }
 }

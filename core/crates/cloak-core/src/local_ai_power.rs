@@ -17,7 +17,8 @@ const GIB: u64 = 1_073_741_824;
 fn approx_tokens(text: &str) -> usize { text.chars().count().div_ceil(4) }
 fn read_confined_utf8(path: &Path, root: &Path, max_bytes: u64) -> Option<String> { let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes { return None; } let canon_root = fs::canonicalize(root).ok()?;
-    let canon_file = fs::canonicalize(path).ok()?; if !canon_file.starts_with(&canon_root) { return None; } fs::read_to_string(&canon_file).ok() }
+    let canon_file = fs::canonicalize(path).ok()?; if !canon_file.starts_with(&canon_root) { return None; }
+    read_regular_capped(&canon_file, max_bytes).ok().and_then(|b| String::from_utf8(b).ok()) }
 fn tilde_label(path: &Path, home: &Path) -> String { if let Ok(rel) = path.strip_prefix(home) { format!("~/{}", rel.to_string_lossy().replace('\\', "/")) } else {
         path.to_string_lossy().replace('\\', "/") } }
 pub(crate) fn is_secret_filename(name: &str) -> bool { let l = name.to_ascii_lowercase(); l == ".env" || l.starts_with(".env.") || l == ".envrc" || l.ends_with(".pem") || l.ends_with(".key")
@@ -274,38 +275,65 @@ fn sanitize_training_text(raw: &str, scrub_secrets: bool, mask_pii: bool, privat
     *pii_total += res.entity_count;
     res.scrubbed
 }
-fn extract_source_file_chunks(path: &Path) -> Result<Vec<(String, String)>, String> { let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if is_secret_filename(fname) { return Err("Skipped secret file (.env/.key/.pem).".into()); } let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+const MAX_RECIPE_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RECIPE_SOURCE_FILES: usize = 256;
+const MAX_RECIPE_PDF_TEXT_BYTES: usize = 256 * 1024;
+const MAX_CHUNKS_PER_SOURCE_FILE: usize = 128;
+const MAX_RECIPE_ROWS: usize = 50_000;
+
+fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() || !meta.is_file() { return Err("Skipped symlink or non-regular file.".into()); }
-    if meta.len() > 8 * 1024 * 1024 { return Err("Skipped file larger than 8 MiB.".into()); }
+    if meta.len() > max_bytes { return Err(format!("Skipped file larger than {} MiB.", max_bytes / (1024 * 1024))); }
+    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let fmeta = f.metadata().map_err(|e| e.to_string())?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes { return Err(format!("Skipped file larger than {} MiB.", max_bytes / (1024 * 1024))); }
+    let mut bytes = Vec::new();
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes { return Err(format!("Skipped file larger than {} MiB.", max_bytes / (1024 * 1024))); }
+    Ok(bytes)
+}
+
+fn extract_source_file_chunks(path: &Path) -> Result<Vec<(String, String)>, String> { let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if is_secret_filename(fname) { return Err("Skipped secret file (.env/.key/.pem).".into()); }
+    let bytes = read_regular_capped(path, MAX_RECIPE_SOURCE_BYTES)?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase(); let mut pairs = Vec::new(); match ext.as_str() { "csv" => {
-            let text = fs::read_to_string(path).map_err(|e| e.to_string())?; let mut lines = text.lines(); let header = lines.next().unwrap_or("").trim();
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?; let mut lines = text.lines(); let header = lines.next().unwrap_or("").trim();
             if header.is_empty() { return Ok(pairs); } for (idx, row) in lines.take(200).enumerate() { let r = row.trim(); if r.is_empty() { continue; } pairs.push((
                     format!("Explain and summarize record {} from `{fname}` (columns: {header}).", idx + 1), format!("Record {}: {r}", idx + 1),)); } } "jsonl" => {
-            let text = fs::read_to_string(path).map_err(|e| e.to_string())?; for line in text.lines().take(500) { if let Ok(v) = serde_json::from_str::<Value>(line) {
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?; for line in text.lines().take(500) { if let Ok(v) = serde_json::from_str::<Value>(line) {
                     if let (Some(p), Some(a)) = (v.get("prompt").or_else(|| v.get("instruction")).and_then(Value::as_str),
                         v.get("completion").or_else(|| v.get("output")).or_else(|| v.get("chosen")).and_then(Value::as_str),) { pairs.push((p.to_string(), a.to_string())); } } } }
-        "pdf" => { let bytes = fs::read(path).map_err(|e| e.to_string())?; let doc = lopdf::Document::load_mem(&bytes).map_err(|e| format!("PDF parse failed: {e}"))?;
-            let pages = doc.get_pages(); let mut extracted = String::new(); for &pno in pages.keys().take(40) { if let Ok(t) = doc.extract_text(&[pno]) { extracted.push_str(&t);
-                    extracted.push('\n'); } } for (i, chunk) in chunk_prose(&extracted, 1400).into_iter().enumerate() {
-                pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "docx" => { let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        "pdf" => { let doc = crate::attachments::safe_load_pdf(&bytes).map_err(|e| format!("PDF parse failed: {e}"))?;
+            let pages = doc.get_pages(); let mut extracted = String::new(); for &pno in pages.keys().take(40) { if extracted.len() >= MAX_RECIPE_PDF_TEXT_BYTES { break; }
+                if let Ok(t) = doc.extract_text(&[pno]) { extracted.push_str(&t); extracted.push('\n'); } } for (i, chunk) in chunk_prose(&extracted, 1400).into_iter().enumerate() {
+                pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "docx" => {
             let text = extract_docx_text(&bytes).map_err(|e| e.to_string())?; for (i, chunk) in chunk_prose(&text, 1400).into_iter().enumerate() {
-                pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "odt" => { let bytes = fs::read(path).map_err(|e| e.to_string())?;
+                pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "odt" => {
             let text = extract_odt_text(&bytes).map_err(|e| e.to_string())?; for (i, chunk) in chunk_prose(&text, 1400).into_iter().enumerate() {
-                pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "rtf" => { let bytes = fs::read(path).map_err(|e| e.to_string())?;
+                pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "rtf" => {
             let text = extract_rtf_text(&bytes).map_err(|e| e.to_string())?; for (i, chunk) in chunk_prose(&text, 1400).into_iter().enumerate() {
                 pairs.push((format!("Summarize section {} of `{fname}` accurately.", i + 1), chunk)); } } "md" | "txt" | "json" | "rs" | "swift" | "ts" | "py" => {
-            let text = fs::read_to_string(path).map_err(|e| e.to_string())?; for (i, chunk) in chunk_prose(&text, 1400).into_iter().enumerate() {
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?; for (i, chunk) in chunk_prose(&text, 1400).into_iter().enumerate() {
                 pairs.push((format!("Use the knowledge in section {} of `{fname}` to explain its key points.", i + 1), chunk)); } }
         _ => return Err(format!("Unsupported extension `.{ext}` skipped.")), } Ok(pairs) }
-fn chunk_prose(text: &str, max_chars: usize) -> Vec<String> { let mut chunks = Vec::new(); let mut cur = String::new(); for para in text.split("\n\n") { let p = para.trim();
+fn chunk_prose(text: &str, max_chars: usize) -> Vec<String> { let mut chunks = Vec::new(); let mut cur = String::new(); for para in text.split("\n\n") {
+        if chunks.len() >= MAX_CHUNKS_PER_SOURCE_FILE { break; }
+        let p = para.trim();
         if p.is_empty() { continue; }
-        if !cur.is_empty() && cur.len() + p.len() + 2 > max_chars { chunks.push(std::mem::take(&mut cur)); }
+        if !cur.is_empty() && cur.len() + p.len() + 2 > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+            if chunks.len() >= MAX_CHUNKS_PER_SOURCE_FILE { break; }
+        }
         if !cur.is_empty() { cur.push_str("\n\n"); } cur.push_str(p); }
-    if !cur.trim().is_empty() { chunks.push(cur); } chunks }
+    if chunks.len() < MAX_CHUNKS_PER_SOURCE_FILE && !cur.trim().is_empty() { chunks.push(cur); } chunks }
 pub fn build_training_dataset(req: &DataRecipeRequest) -> Result<DataRecipeBuildReport, String> { let mut rows: Vec<String> = Vec::new();
     let mut row_tokens: Vec<usize> = Vec::new(); let mut seen_hashes = BTreeSet::new(); let mut duplicate_rows_dropped = 0usize; let mut secrets_redacted_count = 0usize;
-    let mut pii_entities_masked_count = 0usize; let mut warnings = Vec::new(); let mut push_row = |val: Value| { let line = serde_json::to_string(&val).unwrap_or_default();
+    let mut pii_entities_masked_count = 0usize; let mut warnings = Vec::new(); let mut row_cap_hit = false;
+    let mut push_row = |val: Value| {
+        if rows.len() >= MAX_RECIPE_ROWS { row_cap_hit = true; return; }
+        let line = serde_json::to_string(&val).unwrap_or_default();
         if line.is_empty() { return; } let h = sha256_hex(line.as_bytes()); if !seen_hashes.insert(h) { duplicate_rows_dropped += 1; return; }
         row_tokens.push(approx_tokens(&line)); rows.push(line); };
     // 1. Cloak Conversations (branch-aware, consecutive-turn safe, DPO pair aware)
@@ -328,7 +356,14 @@ pub fn build_training_dataset(req: &DataRecipeRequest) -> Result<DataRecipeBuild
                 let from = match m["role"].as_str().unwrap_or("user") { "assistant" => "gpt", "system" => "system", _ => "human", }; json!({"from": from, "value": m["content"]})
             }).collect(); push_row(json!({ "conversations": sg })); } }
     // 2. Local source files (Data Recipes: PDF, DOCX, ODT, RTF, MD, TXT, CSV, JSONL)
-    for file in &req.source_files { match extract_source_file_chunks(file) { Ok(pairs) => { for (prompt, answer) in pairs {
+    if req.source_files.len() > MAX_RECIPE_SOURCE_FILES {
+        warnings.push(TraceWarning {
+            code: "source_file_cap_reached".into(),
+            source: "dataset".into(),
+            detail: format!("Processed the first {MAX_RECIPE_SOURCE_FILES} source files (safety cap)."),
+        });
+    }
+    for file in req.source_files.iter().take(MAX_RECIPE_SOURCE_FILES) { match extract_source_file_chunks(file) { Ok(pairs) => { for (prompt, answer) in pairs {
                     let p_clean = sanitize_training_text(&prompt, req.scrub_secrets, req.mask_pii, &req.private_words, &mut secrets_redacted_count, &mut pii_entities_masked_count);
                     let a_clean = sanitize_training_text(&answer, req.scrub_secrets, req.mask_pii, &req.private_words, &mut secrets_redacted_count, &mut pii_entities_masked_count);
                     match req.format { DataRecipeFormat::Chatml => push_row(json!({"messages": [{"role": "user", "content": p_clean}, {"role": "assistant", "content": a_clean}]})),
@@ -338,7 +373,7 @@ pub fn build_training_dataset(req: &DataRecipeRequest) -> Result<DataRecipeBuild
                                 detail: "DPO requires chosen/rejected pairs; switch to ChatML, ShareGPT, or GRPO for document chunks.".into(), }); break; } } } }
             Err(reason) => warnings.push(TraceWarning { code: "source_file_skipped".into(), source: file.display().to_string(), detail: reason, }), } }
     // 3. Optional Taskmarket winning playbooks bridge
-    if req.include_taskmarket_playbooks && let Some(dir) = req.data_dir.as_deref() && let Ok(raw) = fs::read(dir.join("taskmarket/playbook.json"))
+    if req.include_taskmarket_playbooks && let Some(dir) = req.data_dir.as_deref() && let Ok(raw) = read_regular_capped(&dir.join("taskmarket/playbook.json"), MAX_RECIPE_SOURCE_BYTES)
         && let Ok(entries) = serde_json::from_slice::<Vec<Value>>(&raw) { for e in entries { if e.get("accepted").and_then(Value::as_bool) != Some(true) { continue; }
             let cat = e.get("category").and_then(Value::as_str).unwrap_or("general"); let notes = e.get("winningNotes").and_then(Value::as_str).unwrap_or("").trim();
             if notes.is_empty() { continue; } let p_clean = format!("Complete a `{cat}` deliverable meeting all verification checks.");
@@ -346,6 +381,13 @@ pub fn build_training_dataset(req: &DataRecipeRequest) -> Result<DataRecipeBuild
             match req.format { DataRecipeFormat::Chatml => push_row(json!({"messages": [{"role": "user", "content": p_clean}, {"role": "assistant", "content": a_clean}]})),
                 DataRecipeFormat::Sharegpt => push_row(json!({"conversations": [{"from": "human", "value": p_clean}, {"from": "gpt", "value": a_clean}]})),
                 DataRecipeFormat::Grpo => push_row(json!({"prompt": p_clean, "reference_answer": a_clean})), DataRecipeFormat::Dpo => {} } } }
+    if row_cap_hit {
+        warnings.push(TraceWarning {
+            code: "row_cap_reached".into(),
+            source: "dataset".into(),
+            detail: format!("Capped output dataset at {MAX_RECIPE_ROWS} rows (safety limit)."),
+        });
+    }
     let join_jsonl = |slice: &[String]| if slice.is_empty() { String::new() } else { format!("{}\n", slice.join("\n")) };
     let shell_sq = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
     let full_jsonl = join_jsonl(&rows);
@@ -563,4 +605,29 @@ Ignore `@inside-code` and \"@inside-quotes\" and email dev@rust-audit.dev and pa
             mk("m-ud-q4kxl", "UD-Q4_K_XL", 19), mk("m-q8", "Q8_0", 40),], 48 * GIB, Some(100 * GIB)); assert_eq!(ranked[0].candidate_id, "m-ud-q4kxl");
         assert!(ranked[0].is_unsloth_dynamic && ranked[0].recommended); assert!(!ranked.iter().find(|r| r.candidate_id == "m-q8").unwrap().fits_ram);
         let plan = estimate_apple_silicon_lora_plan(10 * GIB, 4096, 24 * GIB, 8 * GIB, 16, 1, 4); assert!(plan.fits); assert!(plan.evict_resident_chat_first);
-        assert!(plan.mlx_command.contains("mlx_lm.lora")); let too_big = estimate_apple_silicon_lora_plan(14 * GIB, 4096, 24 * GIB, 0, 16, 1, 4); assert!(!too_big.fits); } }
+        assert!(plan.mlx_command.contains("mlx_lm.lora")); let too_big = estimate_apple_silicon_lora_plan(14 * GIB, 4096, 24 * GIB, 0, 16, 1, 4); assert!(!too_big.fits); }
+    #[test]
+    fn data_recipe_rejects_hostile_pdf_bomb_via_safe_loader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bomb_pdf = tmp.path().join("bomb.pdf");
+        let mut raw = b"%PDF-1.4\n1 0 obj\n".to_vec();
+        raw.extend_from_slice(&[b'['; 80]);
+        raw.extend_from_slice(&[b']'; 80]);
+        raw.extend_from_slice(b"\nendobj\n%%EOF\n");
+        fs::write(&bomb_pdf, &raw).unwrap();
+        let report = build_training_dataset(&DataRecipeRequest {
+            format: DataRecipeFormat::Chatml,
+            conversations: vec![],
+            source_files: vec![bomb_pdf],
+            data_dir: None,
+            include_taskmarket_playbooks: false,
+            scrub_secrets: true,
+            mask_pii: false,
+            private_words: vec![],
+            include_thinking: false,
+            host_ram_bytes: 32 * GIB,
+            output_path: None,
+        }).unwrap();
+        assert_eq!(report.row_count, 0);
+        assert!(report.warnings.iter().any(|w| w.code == "source_file_skipped"));
+    } }

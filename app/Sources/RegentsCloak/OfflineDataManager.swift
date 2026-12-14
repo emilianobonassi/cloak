@@ -36,18 +36,39 @@ final class OfflineDataManager {
     private final class ProcessTracker: @unchecked Sendable {
         private let lock = NSLock()
         private var cancelled = false
+        private var timedOut = false
         private var active: Process?
-        func set(_ proc: Process?) -> Bool {
+        private var activeRunID: UUID?
+        func set(_ proc: Process?) -> UUID? {
             lock.lock(); defer { lock.unlock() }
-            if cancelled { if let proc, proc.isRunning { proc.terminate() }; return false }
+            if cancelled { if let proc, proc.isRunning { proc.terminate() }; return nil }
             active = proc
-            return true
+            if proc != nil {
+                timedOut = false
+                let id = UUID()
+                activeRunID = id
+                return id
+            }
+            activeRunID = nil
+            return nil
         }
         func cancel() {
-            let proc: Process? = lock.withLock { cancelled = true; let p = active; active = nil; return p }
+            let proc: Process? = lock.withLock { cancelled = true; let p = active; active = nil; activeRunID = nil; return p }
+            if let proc, proc.isRunning { proc.terminate() }
+        }
+        func timeout(runID: UUID) {
+            let proc: Process? = lock.withLock {
+                guard activeRunID == runID else { return nil }
+                timedOut = true
+                let p = active
+                active = nil
+                activeRunID = nil
+                return p
+            }
             if let proc, proc.isRunning { proc.terminate() }
         }
         var isCancelled: Bool { lock.withLock { cancelled } }
+        var didTimeOut: Bool { lock.withLock { timedOut } }
     }
 
     init(rootFolder: URL = OfflineDataManager.defaultRootFolder, defaults: UserDefaults = .standard) {
@@ -210,6 +231,21 @@ final class OfflineDataManager {
         NSError(domain: "sh.regents.cloak.offline", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    nonisolated private static let maxTarOutputBytes = 8 * 1024 * 1024
+    nonisolated private static let maxTarEntries = 16_384
+    nonisolated private static let maxTarUnpackedBytes: Int64 = 2 * 1024 * 1024 * 1024
+    nonisolated private static let tarTimeoutSeconds: TimeInterval = 300.0
+    nonisolated private static let tarMonths: Set<Substring> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    nonisolated private static func parseTarVerboseEntrySize(_ line: Substring) -> Int64? {
+        let cols = line.split(whereSeparator: \.isWhitespace)
+        if cols.count >= 5, let direct = Int64(cols[4]), direct >= 0 { return direct }
+        for idx in 1..<cols.count where tarMonths.contains(cols[idx]) {
+            if let sz = Int64(cols[idx - 1]), sz >= 0 { return sz }
+        }
+        return nil
+    }
+
     nonisolated private static func extractTarGz(archive: URL, into directory: URL, tracker: ProcessTracker) throws {
         func runTar(_ arguments: [String], captureStderr: Bool = false) throws -> (status: Int32, text: String) {
             if tracker.isCancelled { throw CancellationError() }
@@ -218,28 +254,63 @@ final class OfflineDataManager {
             proc.standardInput = FileHandle.nullDevice
             if captureStderr { proc.standardOutput = FileHandle.nullDevice; proc.standardError = pipe }
             else { proc.standardOutput = pipe; proc.standardError = FileHandle.nullDevice }
-            guard tracker.set(proc) else { throw CancellationError() }
-            defer { _ = tracker.set(nil) }
+            guard let runID = tracker.set(proc) else { throw CancellationError() }
+            let watchdog = DispatchWorkItem { tracker.timeout(runID: runID) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + tarTimeoutSeconds, execute: watchdog)
+            defer { watchdog.cancel(); _ = tracker.set(nil) }
             try proc.run()
-            let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            var data = Data()
+            while let chunk = try pipe.fileHandleForReading.read(upToCount: 65_536), !chunk.isEmpty {
+                if tracker.isCancelled {
+                    try? pipe.fileHandleForReading.close(); proc.terminate(); proc.waitUntilExit()
+                    throw CancellationError()
+                }
+                if data.count + chunk.count > maxTarOutputBytes {
+                    try? pipe.fileHandleForReading.close(); proc.terminate(); proc.waitUntilExit()
+                    throw offlineError(1, "Archive listing exceeded safety limit for \(archive.lastPathComponent).")
+                }
+                data.append(chunk)
+            }
             proc.waitUntilExit()
             if tracker.isCancelled { throw CancellationError() }
-            return (proc.terminationStatus, text)
+            if tracker.didTimeOut { throw offlineError(1, "Timed out unpacking \(archive.lastPathComponent).") }
+            return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         }
         let modeRes = try runTar(["-tvzf", archive.path])
         guard modeRes.status == 0 else { throw offlineError(Int(modeRes.status), "Couldn't inspect \(archive.lastPathComponent).") }
+        var entryCount = 0
+        var totalUnpacked: Int64 = 0
         for line in modeRes.text.split(whereSeparator: \.isNewline) {
+            entryCount += 1
+            if entryCount > maxTarEntries {
+                throw offlineError(1, "Refused archive \(archive.lastPathComponent): exceeds \(maxTarEntries) entries.")
+            }
             guard let first = line.first, first == "-" || first == "d" else {
                 throw offlineError(1, "Refused a link or special entry in \(archive.lastPathComponent).")
+            }
+            if first == "-" {
+                guard let size = parseTarVerboseEntrySize(line) else {
+                    throw offlineError(1, "Couldn't verify entry size in \(archive.lastPathComponent).")
+                }
+                let (next, overflow) = totalUnpacked.addingReportingOverflow(size)
+                if overflow || next > maxTarUnpackedBytes {
+                    throw offlineError(1, "Refused archive \(archive.lastPathComponent): unpacked size exceeds 2 GB safety limit.")
+                }
+                totalUnpacked = next
             }
         }
         let listRes = try runTar(["-tzf", archive.path])
         guard listRes.status == 0 else { throw offlineError(Int(listRes.status), "Couldn't inspect \(archive.lastPathComponent).") }
+        var listCount = 0
         for entry in listRes.text.split(whereSeparator: \.isNewline) {
+            listCount += 1
+            if listCount > maxTarEntries {
+                throw offlineError(1, "Refused archive \(archive.lastPathComponent): exceeds \(maxTarEntries) entries.")
+            }
             let p = String(entry)
             if p.hasPrefix("/") || p.split(separator: "/").contains("..") { throw offlineError(1, "Refused an unsafe file path in \(archive.lastPathComponent).") }
         }
-        let unpack = try runTar(["-xzf", archive.path, "-C", directory.path], captureStderr: true)
+        let unpack = try runTar(["-xzf", archive.path, "-C", directory.path, "--no-same-owner", "--no-same-permissions"], captureStderr: true)
         guard unpack.status == 0 else {
             throw offlineError(Int(unpack.status), "Couldn't unpack \(archive.lastPathComponent): \(unpack.text.trimmingCharacters(in: .whitespacesAndNewlines))")
         }

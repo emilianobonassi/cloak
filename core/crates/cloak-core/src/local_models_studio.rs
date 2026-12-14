@@ -19,6 +19,10 @@ const EXPERIMENTAL_GGUF_ARCHITECTURES: &[&str] = &["mamba", "rwkv6", "rwkv7", "j
     "cohere", "internlm2", "starcoder2", "smollm3", "gpt_oss", "olmo2", "granite",]; const EXPERIMENTAL_MLX_MODEL_TYPES: &[&str] = &[
     "mamba", "jamba", "lfm2", "minicpm", "glm4", "llava", "paligemma", "pixtral", "idefics3",]; const MAX_MLX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_MLX_INDEX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SPLIT_GGUF_SHARDS: u32 = 512;
+const MAX_HF_API_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MLX_DIR_ENTRIES: usize = 8_192;
+const MAX_OVERLAY_BYTES: u64 = 64 * 1024 * 1024;
 pub const fn is_apple_silicon_host() -> bool { cfg!(all(target_os = "macos", target_arch = "aarch64")) }
 #[derive(Debug, Error)] pub enum StudioError { #[error("{0}")] PolicyBlocked(String), #[error("Invalid model reference: {0}")] InvalidRef(String), #[error("Local file error: {0}")]
     Io(#[from] io::Error), #[error("GGUF parse error: {0}")] Gguf(#[from] GgufError), #[error("Remote metadata inspection error: {0}")] RemoteRange(#[from] RemoteRangeError),
@@ -527,7 +531,7 @@ pub fn detect_split_gguf_shard(filename: &str) -> Option<(String, u32, u32)> { l
     let stem = &filename[..filename.len() - 5]; let of_pos = stem.rfind("-of-")?; let total_str = &stem[of_pos + 4..];
     if total_str.len() != 5 || !total_str.chars().all(|c| c.is_ascii_digit()) { return None; } let before_of = &stem[..of_pos]; let dash = before_of.rfind('-')?;
     let idx_str = &before_of[dash + 1..]; if idx_str.len() != 5 || !idx_str.chars().all(|c| c.is_ascii_digit()) { return None; } let idx: u32 = idx_str.parse().ok()?;
-    let total: u32 = total_str.parse().ok()?; if total < 2 || idx == 0 || idx > total { return None; } Some((before_of[..dash].to_string(), idx, total)) }
+    let total: u32 = total_str.parse().ok()?; if !(2..=MAX_SPLIT_GGUF_SHARDS).contains(&total) || idx == 0 || idx > total { return None; } Some((before_of[..dash].to_string(), idx, total)) }
 #[allow(clippy::too_many_arguments)] pub fn estimate_gguf_memory_range(files: &[ArtifactFileEntry], meta: Option<&GgufMetadata>, context_tokens: u32, kv_quant: &str, backend: &str,
     concurrency: u32, host_ram_bytes: u64, host_free_disk_bytes: Option<u64>,) -> EstimatedMemoryRange { let has_missing_file_sizes = files.iter().any(|f| f.size_bytes.is_none());
     let known_sum: u64 = files.iter().filter_map(|f| f.size_bytes).sum(); let download_bytes_known = (known_sum > 0 || files.is_empty()).then_some(known_sum);
@@ -603,7 +607,7 @@ pub fn inspect_local_gguf_file(path: &Path, host_ram_bytes: u64, host_free_disk_
                 let sha = if shard_name == fname { Some(digest.clone()) } else { resolved.as_ref().and_then(|(p, _)| sha256_file_streaming(p).ok()) };
                 files.push(ArtifactFileEntry { path: shard_name, size_bytes: sz, sha256: sha, role: "shard".into() }); } } } else {
         files.push(ArtifactFileEntry { path: fname.into(), size_bytes: Some(file_size), sha256: Some(digest.clone()), role: "weights".into() }); }
-    let mut has_mmproj_sibling = false; if let Some(dir) = parent && let Ok(entries) = fs::read_dir(dir) { for e in entries.flatten() {
+    let mut has_mmproj_sibling = false; if let Some(dir) = parent && let Ok(entries) = fs::read_dir(dir) { for e in entries.take(4_096).flatten() {
             let n = e.file_name().to_string_lossy().to_string(); if n.to_ascii_lowercase().contains("mmproj") && n.to_ascii_lowercase().ends_with(".gguf") {
                 if let Some((ep, meta_mm)) = resolve_cache_entry_file(&e.path(), hf_root.as_deref()) {
                     has_mmproj_sibling = true;
@@ -684,7 +688,8 @@ async fn fetch_hf_model_metadata(repo_ref: &str, config: &HfInspectConfig, label
     let resp = req.send().await.map_err(|e| StudioError::Network(e.to_string()))?; let status = resp.status().as_u16();
     if status == 401 || status == 403 { return Ok(HfMetaFetch::Gated { repo_id, browser_url }); }
     if status != 200 { return Err(StudioError::Network(format!("Hugging Face API returned HTTP {status} for {repo_id}"))); }
-    let api: HfApiModelResponse = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?;
+    let body = read_bounded_bytes_strict(resp, MAX_HF_API_JSON_BYTES).await.map_err(StudioError::Network)?;
+    let api: HfApiModelResponse = serde_json::from_slice(&body)?;
     let commit_sha = api.sha.clone().unwrap_or_default().trim().to_string();
     if commit_sha.is_empty() { return Err(StudioError::Network("Hugging Face API response omitted immutable commit SHA".into())); }
     let gated = match &api.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
@@ -773,7 +778,8 @@ async fn search_hf_repos(query: &str, limit: usize, config: &HfInspectConfig, fi
         .query(&[("search", trimmed), ("filter", filter), ("sort", "downloads"), ("direction", "-1"), ("limit", &capped.to_string())])
         .header(ACCEPT, "application/json").send().await.map_err(|e| StudioError::Network(e.to_string()))?;
     if !resp.status().is_success() { return Err(StudioError::Network(format!("{err_label} returned HTTP {}", resp.status().as_u16()))); }
-    let rows: Vec<HfApiSearchRow> = resp.json().await.map_err(|e| StudioError::Network(e.to_string()))?;
+    let body = read_bounded_bytes_strict(resp, MAX_HF_API_JSON_BYTES).await.map_err(StudioError::Network)?;
+    let rows: Vec<HfApiSearchRow> = serde_json::from_slice(&body)?;
     let hits = rows.into_iter().map(|r| {
         let gated = match &r.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
         let author = r.author.unwrap_or_else(|| r.id.split('/').next().unwrap_or("").to_string());
@@ -845,6 +851,28 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
         if out.len() >= max_bytes { break; }
     }
     Ok(out)
+}
+
+async fn read_bounded_bytes_strict(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeded bounded metadata limit ({max_bytes} bytes)"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let f = File::open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() { return Ok(None); }
+    if meta.len() > max_bytes as u64 { return Ok(None); }
+    let mut out = Vec::new();
+    f.take(max_bytes as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > max_bytes { return Ok(None); }
+    Ok(Some(out))
 }
 
 /// Bounded `<= 64 KiB` loopback `/health` probe distinguishing `mlx-serve` `503 warming`/`loading`
@@ -1181,6 +1209,7 @@ fn detect_mlx_tensor_encoding(
     meta: &MlxSnapshotMetadata,
     present_names: &BTreeSet<String>,
     local_dir: Option<&Path>,
+    allowed_root: Option<&Path>,
 ) -> TensorEncoding {
     let v = serde_json::from_slice::<serde_json::Value>(cfg_raw).ok();
     let oqh_block = v.as_ref().and_then(|root| {
@@ -1204,11 +1233,13 @@ fn detect_mlx_tensor_encoding(
         let had = oqh.get("hadamard_block").or_else(|| oqh.get("block_size")).and_then(|n| n.as_u64()).map(|n| n as u32);
         return TensorEncoding::OqhHadamardV1 { avg_bits_x100: avg_x100, hadamard_block: had };
     }
-    if local_dir.is_some_and(|d| d.join("packed/experts/codebook.safetensors").is_file()) {
+    if local_dir.is_some_and(|d| resolve_cache_entry_file(&d.join("packed/experts/codebook.safetensors"), allowed_root).is_some()) {
         return TensorEncoding::OqhTrellisV2 { variant: "inkling_packed_v1".into(), trellis_bits: Some(2) };
     }
     if present_names.contains("jang_config.json") {
-        let jang = local_dir.and_then(|d| fs::read(d.join("jang_config.json")).ok())
+        let jang = local_dir
+            .and_then(|d| resolve_cache_entry_file(&d.join("jang_config.json"), allowed_root))
+            .and_then(|(p, _)| read_file_bounded(&p, MAX_MLX_CONFIG_BYTES).ok().flatten())
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         let avg_x100 = jang.as_ref().and_then(|j| j.get("avg_bits").or_else(|| j.get("bpw"))).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
         let had = jang.as_ref().and_then(|j| j.get("hadamard_block").or_else(|| j.get("block_size"))).and_then(|n| n.as_u64()).map(|n| n as u32);
@@ -1216,16 +1247,18 @@ fn detect_mlx_tensor_encoding(
     }
     let has_exl3_v2 = present_names.contains("mlx-exl3-v2.json") || present_names.contains("q6_overlay.safetensors");
     if has_exl3_v2 {
-        let manifest = local_dir.and_then(|d| fs::read(d.join("mlx-exl3-v2.json")).ok())
+        let manifest = local_dir
+            .and_then(|d| resolve_cache_entry_file(&d.join("mlx-exl3-v2.json"), allowed_root))
+            .and_then(|(p, _)| read_file_bounded(&p, MAX_MLX_CONFIG_BYTES).ok().flatten())
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         let avg_bpw_x100 = manifest.as_ref().and_then(|m| m.get("avg_bpw").or_else(|| m.get("bpw"))).and_then(|n| n.as_f64()).map(|f| (f * 100.0).round() as u32);
         let mut overlay_sha256 = manifest.as_ref().and_then(|m| m.get("overlay_sha256")).and_then(|s| s.as_str()).unwrap_or("").to_string();
         if overlay_sha256.is_empty()
-            && let Some(overlay_path) = local_dir.map(|d| d.join("q6_overlay.safetensors")).filter(|p| p.is_file())
-            && fs::metadata(&overlay_path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
-            && let Ok(bytes) = fs::read(&overlay_path)
+            && let Some((overlay_path, meta_ov)) = local_dir.and_then(|d| resolve_cache_entry_file(&d.join("q6_overlay.safetensors"), allowed_root))
+            && meta_ov.len() <= MAX_OVERLAY_BYTES
+            && let Ok(digest) = sha256_file_streaming(&overlay_path)
         {
-            overlay_sha256 = hex::encode(Sha256::digest(&bytes));
+            overlay_sha256 = digest;
         }
         let overlay_tensor_count = manifest.as_ref().and_then(|m| m.get("overlay_tensor_count")).and_then(|n| n.as_u64()).unwrap_or(160) as u32;
         let total_tensor_count = manifest.as_ref().and_then(|m| m.get("total_tensor_count")).and_then(|n| n.as_u64()).unwrap_or(480) as u32;
@@ -1257,11 +1290,12 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
     let Some((cfg_resolved, _)) = resolve_cache_entry_file(&dir.join("config.json"), allowed_root.as_deref()) else {
         return Err(StudioError::InvalidRef("directory does not contain config.json (not an MLX snapshot)".into()));
     };
-    let cfg_bytes = fs::read(&cfg_resolved)?;
-    if cfg_bytes.len() > MAX_MLX_CONFIG_BYTES { return Err(StudioError::InvalidRef("config.json exceeds bounded inspection limit (256 KiB)".into())); }
+    let Some(cfg_bytes) = read_file_bounded(&cfg_resolved, MAX_MLX_CONFIG_BYTES)? else {
+        return Err(StudioError::InvalidRef("config.json exceeds bounded inspection limit (256 KiB)".into()));
+    };
     let mut meta = parse_mlx_config_json(&cfg_bytes)?; let cfg_sha = hex::encode(Sha256::digest(&cfg_bytes)); let mut present_names = BTreeSet::new(); let mut files = Vec::new();
     let mut shard_count = 0u32;
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(dir)?.take(MAX_MLX_DIR_ENTRIES) {
         let entry = entry?;
         let Some((_, meta_f)) = resolve_cache_entry_file(&entry.path(), allowed_root.as_deref()) else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1274,7 +1308,7 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let idx_bytes = resolve_cache_entry_file(&dir.join("model.safetensors.index.json"), allowed_root.as_deref())
-        .and_then(|(p, _)| fs::read(p).ok()).filter(|b| b.len() <= MAX_MLX_INDEX_BYTES);
+        .and_then(|(p, _)| read_file_bounded(&p, MAX_MLX_INDEX_BYTES).ok().flatten());
     let (missing_shards, compatibility, resource_estimate) = finalize_mlx_inspection(
         &mut meta,
         &present_names,
@@ -1290,7 +1324,7 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
     let badge_text = if files_verified { PINNED_VERIFIED_BADGE.into() } else if !missing_shards.is_empty() {
         format!("Incomplete local MLX snapshot — {} missing shard(s)", missing_shards.len())
     } else { "Local MLX snapshot inspected · Full shard SHA-256 not yet verified".into() };
-    let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, Some(dir));
+    let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, Some(dir), allowed_root.as_deref());
     Ok(ModelArtifact { artifact_id, display_name: folder_name, format: ArtifactFormat::MlxSnapshot,
         container_format: Some(ContainerFormat::SafetensorsDirectory), tensor_encoding: Some(tensor_encoding),
         provenance: ArtifactProvenance::LocalFile { path: dir.to_string_lossy().into_owned() }, files, gguf_metadata: None, mlx_metadata: Some(meta),
@@ -1347,7 +1381,7 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
     );
     let artifact_id = make_hf_artifact_id("mlx", &repo_id, &format!("mlx:{repo_id}@{commit_sha}"));
     let quant_note = meta.quantization_bits.map(|b| format!(" ({b}-bit MLX)")).unwrap_or_else(|| " (MLX)".into());
-    let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, None);
+    let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, None, None);
     let display_name = format!("{}{}", repo_id.split('/').next_back().unwrap_or(&repo_id), quant_note); let artifact = ModelArtifact {
         artifact_id, display_name, format: ArtifactFormat::MlxSnapshot,
         container_format: Some(ContainerFormat::SafetensorsDirectory), tensor_encoding: Some(tensor_encoding),
@@ -1402,6 +1436,7 @@ mod tests { use super::*; use axum::{Router, http::{HeaderMap, StatusCode, Uri},
     #[test]
     fn local_import_split_detection_side_by_side_pinning_and_profile_invalidation() {
         assert_eq!(detect_split_gguf_shard("Qwen3-32B-Q4_K_M-00001-of-00003.gguf"), Some(("Qwen3-32B-Q4_K_M".into(), 1, 3)));
+        assert_eq!(detect_split_gguf_shard("evil-00001-of-99999.gguf"), None);
         assert_eq!(detect_split_gguf_shard("single-Q4_K_M.gguf"), None);
         assert_eq!(normalize_hf_repo_id("https://huggingface.co/Qwen/Qwen3-8B-GGUF/tree/main").unwrap(), "Qwen/Qwen3-8B-GGUF");
         assert!(normalize_hf_repo_id("https://evil.example/Qwen/Qwen3").is_err()); assert!(normalize_hf_repo_id("../etc/passwd").is_err()); let tmp = tempfile::tempdir().unwrap();

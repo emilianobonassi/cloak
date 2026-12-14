@@ -130,25 +130,26 @@ fn format_sections(entries: &[AiProfileEntry]) -> Vec<String> {
 }
 
 fn extract_candidates_from_export(raw: &[u8]) -> Vec<(AiProfileCategory, String)> {
+    const MAX_CANDIDATES: usize = 40;
     if let Ok(val) = serde_json::from_slice::<Value>(raw) {
         if let Some(entries) = val.get("entries").and_then(Value::as_array) {
             return entries.iter().filter_map(|item| {
                 let text = item.get("text")?.as_str()?.to_string();
                 let cat = item.get("category").and_then(|c| serde_json::from_value(c.clone()).ok()).unwrap_or(AiProfileCategory::WhatIveLearned);
                 Some((cat, text))
-            }).collect();
+            }).take(MAX_CANDIDATES).collect();
         }
         if let Some(arr) = val.as_array() {
-            return arr.iter().take(40).filter_map(|conv| {
+            return arr.iter().filter_map(|conv| {
                 let title = conv.get("title").or_else(|| conv.get("name"))?.as_str()?.trim();
                 (!title.is_empty() && title != "New chat").then(|| (AiProfileCategory::MyProjects, format!("Imported conversation topic: {title}")))
-            }).collect();
+            }).take(MAX_CANDIDATES).collect();
         }
     }
     String::from_utf8_lossy(raw).lines().filter_map(|line| {
         let clean = line.trim().trim_start_matches(['-', '*', '•', '#']).trim();
         (clean.len() >= 8).then(|| (AiProfileCategory::WhatIveLearned, clean.to_string()))
-    }).collect()
+    }).take(MAX_CANDIDATES).collect()
 }
 
 #[cfg(test)]
