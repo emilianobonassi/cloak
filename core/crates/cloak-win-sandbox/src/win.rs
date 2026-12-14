@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows_sys::Win32::{
@@ -99,13 +100,21 @@ impl Drop for AttrListGuard {
     fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.as_ptr()) }; }
 }
 
-struct RwAclGuard<'a> { dirs: &'a [PathBuf], sid: PSID, armed: bool }
-impl Drop for RwAclGuard<'_> {
-    fn drop(&mut self) { if self.armed { revoke_all_rw(self.dirs, self.sid); } }
+static ACL_LOCK: Mutex<()> = Mutex::new(());
+
+struct RwAclGuard { dirs: Vec<PathBuf>, sid: PSID, armed: bool }
+impl RwAclGuard {
+    fn disarm(mut self) -> Vec<PathBuf> {
+        self.armed = false;
+        std::mem::take(&mut self.dirs)
+    }
+}
+impl Drop for RwAclGuard {
+    fn drop(&mut self) { if self.armed { revoke_all_rw(&self.dirs, self.sid); } }
 }
 
 fn revoke_all_rw(dirs: &[PathBuf], sid: PSID) {
-    for dir in dirs.iter().filter(|d| d.exists()) {
+    for dir in dirs {
         let _ = update_dir_ace(dir, sid, 0, REVOKE_ACCESS);
     }
 }
@@ -203,11 +212,35 @@ fn canonical_safe_path(path: &Path, must_be_dir: bool) -> Result<PathBuf, Sandbo
 }
 
 fn update_dir_ace(dir: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), SandboxError> {
+    let _acl_guard = ACL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let wide = wide_os(dir.as_os_str());
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(os_err("CreateFileW(acl)"));
+    }
+    let handle = SendHandle(raw);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    win_ok(unsafe { GetFileInformationByHandle(handle.0, &raw mut info) }, "GetFileInformationByHandle")?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(SandboxError::InvalidSpec(format!("refusing reparse point/symlink: {}", dir.display())));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(SandboxError::InvalidSpec(format!("not a directory: {}", dir.display())));
+    }
     let (mut existing, mut sd): (*mut ACL, PSECURITY_DESCRIPTOR) = (ptr::null_mut(), ptr::null_mut());
     win_rc(
-        unsafe { GetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), &raw mut existing, ptr::null_mut(), &raw mut sd) },
-        "GetNamedSecurityInfoW",
+        unsafe { GetSecurityInfo(handle.0, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), &raw mut existing, ptr::null_mut(), &raw mut sd) },
+        "GetSecurityInfo",
     )?;
     let _sd = LocalGuard(sd);
     let ea = EXPLICIT_ACCESS_W {
@@ -226,8 +259,8 @@ fn update_dir_ace(dir: &Path, sid: PSID, rights: u32, mode: i32) -> Result<(), S
     win_rc(unsafe { SetEntriesInAclW(1, &raw const ea, existing, &raw mut new_dacl) }, "SetEntriesInAclW")?;
     let _dacl = LocalGuard(new_dacl.cast());
     win_rc(
-        unsafe { SetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), new_dacl, ptr::null()) },
-        "SetNamedSecurityInfoW",
+        unsafe { SetSecurityInfo(handle.0, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut(), new_dacl, ptr::null()) },
+        "SetSecurityInfo",
     )
 }
 
@@ -276,13 +309,13 @@ fn build_capability_sids(policy: NetworkCapabilityPolicy) -> Result<CapabilityBu
     Ok(out)
 }
 
-fn query_token_buf(token: HANDLE, class: i32) -> Result<Vec<usize>, SandboxError> {
+fn query_token_buf(token: HANDLE, class: i32) -> Result<(Vec<usize>, usize), SandboxError> {
     let mut needed: u32 = 0;
     unsafe { GetTokenInformation(token, class, ptr::null_mut(), 0, &raw mut needed) };
     if needed == 0 { return Err(os_err("GetTokenInformation(size)")); }
     let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
     win_ok(unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), needed, &raw mut needed) }, "GetTokenInformation")?;
-    Ok(buf)
+    Ok((buf, needed as usize))
 }
 
 fn verify_process_token(
@@ -294,11 +327,14 @@ fn verify_process_token(
     win_ok(unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }, "OpenProcessToken")?;
     let _token = SendHandle(token);
 
-    let is_ac_buf = query_token_buf(token, TokenIsAppContainer)?;
-    if unsafe { *is_ac_buf.as_ptr().cast::<u32>() } != 1 {
+    let (is_ac_buf, is_ac_len) = query_token_buf(token, TokenIsAppContainer)?;
+    if is_ac_len < size_of::<u32>() || unsafe { *is_ac_buf.as_ptr().cast::<u32>() } != 1 {
         return Err(SandboxError::VerificationFailed("process token is not an AppContainer".into()));
     }
-    let ac_buf = query_token_buf(token, TokenAppContainerSid)?;
+    let (ac_buf, ac_len) = query_token_buf(token, TokenAppContainerSid)?;
+    if ac_len < size_of::<TOKEN_APPCONTAINER_INFORMATION>() {
+        return Err(SandboxError::VerificationFailed("truncated TokenAppContainerSid buffer".into()));
+    }
     let ac_sid = unsafe { (*ac_buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
     if ac_sid.is_null() {
         return Err(SandboxError::VerificationFailed("TokenAppContainerSid is null".into()));
@@ -307,17 +343,25 @@ fn verify_process_token(
         return Err(SandboxError::VerificationFailed("AppContainer SID mismatch".into()));
     }
     let expected_caps = build_capability_sids(expected_net)?;
-    let grp_buf = query_token_buf(token, TokenCapabilities)?;
+    let (grp_buf, grp_len) = query_token_buf(token, TokenCapabilities)?;
+    if grp_len < size_of::<TOKEN_GROUPS>() {
+        return Err(SandboxError::VerificationFailed("truncated TokenCapabilities buffer".into()));
+    }
     let tg = unsafe { &*grp_buf.as_ptr().cast::<TOKEN_GROUPS>() };
     let actual_count = tg.GroupCount as usize;
     if actual_count != expected_caps.count {
         return Err(SandboxError::VerificationFailed(format!("expected {} capabilities, got {actual_count}", expected_caps.count)));
     }
     if actual_count > 0 {
+        let min_bytes = size_of::<TOKEN_GROUPS>()
+            .saturating_add((actual_count - 1).saturating_mul(size_of::<SID_AND_ATTRIBUTES>()));
+        if grp_len < min_bytes {
+            return Err(SandboxError::VerificationFailed("truncated TokenCapabilities entries".into()));
+        }
         let groups = unsafe { std::slice::from_raw_parts(tg.Groups.as_ptr(), actual_count) };
         for i in 0..expected_caps.count {
             let exp_sid: PSID = expected_caps.sids[i].as_ptr().cast_mut().cast();
-            if !groups.iter().any(|g| unsafe { EqualSid(g.Sid, exp_sid) } != 0) {
+            if !groups.iter().any(|g| (g.Attributes & (SE_GROUP_ENABLED as u32)) != 0 && unsafe { EqualSid(g.Sid, exp_sid) } != 0) {
                 return Err(SandboxError::VerificationFailed("token capability SID mismatch".into()));
             }
         }
@@ -348,17 +392,16 @@ fn create_confined_job(spec: &AppContainerSpawnSpec) -> Result<SendHandle, Sandb
     Ok(guard)
 }
 
-fn prepare_acl_dirs(spec: &AppContainerSpawnSpec, exe: &Path, sid: PSID) -> Result<Vec<PathBuf>, SandboxError> {
+fn prepare_acl_dirs(spec: &AppContainerSpawnSpec, exe: &Path, sid: PSID) -> Result<RwAclGuard, SandboxError> {
+    // Validate ALL readonly and readwrite paths BEFORE mutating any NTFS ACL.
     let mut ro_dirs: Vec<PathBuf> = spec.readonly_dirs.iter().map(|d| canonical_safe_path(d, true)).collect::<Result<_, _>>()?;
     if let Some(exe_dir) = exe.parent() && !ro_dirs.iter().any(|d| d == exe_dir) {
         ro_dirs.push(exe_dir.to_path_buf());
     }
     for dir in &ro_dirs {
-        if is_system_readonly_dir(dir) { continue; }
-        if is_forbidden_broad_root(dir) {
+        if !is_system_readonly_dir(dir) && is_forbidden_broad_root(dir) {
             return Err(SandboxError::InvalidSpec(format!("refusing read-only grant on {}", dir.display())));
         }
-        update_dir_ace(dir, sid, RO_RIGHTS, GRANT_ACCESS)?;
     }
     let mut rw_dirs = Vec::with_capacity(spec.readwrite_dirs.len());
     for d in &spec.readwrite_dirs {
@@ -366,20 +409,28 @@ fn prepare_acl_dirs(spec: &AppContainerSpawnSpec, exe: &Path, sid: PSID) -> Resu
         if is_forbidden_broad_root(&clean) || is_system_readonly_dir(&clean) {
             return Err(SandboxError::InvalidSpec(format!("refusing read-write grant on {}", clean.display())));
         }
-        update_dir_ace(&clean, sid, RW_MODIFY_RIGHTS, GRANT_ACCESS)?;
         rw_dirs.push(clean);
     }
-    Ok(rw_dirs)
+    for dir in &ro_dirs {
+        if !is_system_readonly_dir(dir) {
+            update_dir_ace(dir, sid, RO_RIGHTS, GRANT_ACCESS)?;
+        }
+    }
+    let mut rw_guard = RwAclGuard { dirs: Vec::with_capacity(rw_dirs.len()), sid, armed: true };
+    for dir in rw_dirs {
+        update_dir_ace(&dir, sid, RW_MODIFY_RIGHTS, GRANT_ACCESS)?;
+        rw_guard.dirs.push(dir);
+    }
+    Ok(rw_guard)
 }
 
 pub(crate) fn spawn(spec: &AppContainerSpawnSpec) -> Result<ConfinedWinChild, SandboxError> {
     let (exe, cwd) = (canonical_safe_path(&spec.executable, false)?, canonical_safe_path(&spec.working_dir, true)?);
     let profile_sid = ensure_profile_sid(spec.profile)?;
-    let granted_rw = prepare_acl_dirs(spec, &exe, profile_sid.0)?;
-    let mut rw_guard = RwAclGuard { dirs: &granted_rw, sid: profile_sid.0, armed: true };
+    let rw_guard = prepare_acl_dirs(spec, &exe, profile_sid.0)?;
 
     let mut cmdline = build_windows_command_line(&exe, &spec.args)?;
-    let env_block = build_unicode_env_block(&default_minimal_env(&granted_rw), &spec.env)?;
+    let env_block = build_unicode_env_block(&default_minimal_env(&rw_guard.dirs), &spec.env)?;
     let (exe_w, cwd_w) = (wide_os(exe.as_os_str()), wide_os(cwd.as_os_str()));
 
     let (parent_in, parent_out, child_handles, h_in, h_out, h_err) = match spec.stdio {
@@ -449,8 +500,7 @@ pub(crate) fn spawn(spec: &AppContainerSpawnSpec) -> Result<ConfinedWinChild, Sa
         Err(err) => { unsafe { TerminateProcess(proc_guard.0, 1) }; return Err(err); }
     };
     drop(thread_guard);
-    rw_guard.armed = false;
-    drop(rw_guard);
+    let granted_rw = rw_guard.disarm();
 
     Ok(ConfinedWinChild {
         pid: pi.dwProcessId,

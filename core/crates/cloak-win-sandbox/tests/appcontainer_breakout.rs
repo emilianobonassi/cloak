@@ -10,7 +10,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,8 +122,8 @@ fn appcontainer_child_probe_entry() {
     let udp_blocked = match UdpSocket::bind("0.0.0.0:0") {
         Err(_) => true,
         Ok(sock) => {
-            sock.send_to(b"probe", ([1, 1, 1, 1], 53)).is_err()
-                && sock.send_to(b"probe", ([127, 0, 0, 1], port)).is_err()
+            sock.send_to(b"probe", (Ipv4Addr::new(1, 1, 1, 1), 53)).is_err()
+                && sock.send_to(b"probe", (Ipv4Addr::LOCALHOST, port)).is_err()
         }
     };
     emit(&mut out, "udp_blocked", udp_blocked, "");

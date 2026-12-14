@@ -260,7 +260,8 @@ pub fn is_forbidden_broad_root(path: &Path) -> bool {
     }
     let vars = ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"];
     env_roots(&vars).iter().any(|r| norm == *r)
-        || env_roots(&["LOCALAPPDATA"]).iter().any(|r| norm == format!(r"{r}\regents\cloak"))
+        || env_roots(&["LOCALAPPDATA", "APPDATA"]).iter().any(|r| norm == format!(r"{r}\regents\cloak"))
+        || env_roots(&["USERPROFILE"]).iter().any(|r| norm == format!(r"{r}\.cloak"))
 }
 
 /// Returns true when `path` lies inside a Windows system/Program Files tree already readable by AppContainer.
@@ -406,6 +407,12 @@ mod tests {
         assert!(strip_verbatim_and_reject_unc(Path::new(r"\\evil\share")).is_err());
         for bad in [r"C:\", r"C:\Users", r"C:\Windows", r"C:\Program Files"] {
             assert!(is_forbidden_broad_root(Path::new(bad)), "{bad} must be rejected");
+        }
+        for (var, suffix) in [("LOCALAPPDATA", r"Regents\Cloak"), ("APPDATA", r"Regents\Cloak"), ("USERPROFILE", ".cloak")] {
+            if let Some(root) = std::env::var_os(var) {
+                let p = PathBuf::from(root).join(suffix);
+                assert!(is_forbidden_broad_root(&p), "{} must be rejected", p.display());
+            }
         }
         assert!(!is_forbidden_broad_root(Path::new(r"C:\CloakWorkers\staging\job-1")));
         assert!(is_system_readonly_dir(Path::new(r"C:\Program Files\nodejs")));

@@ -37,6 +37,9 @@ mod clap_free_args {
                     other => return Err(format!("unknown argument '{other}'")),
                 }
             }
+            if staging_dir.is_some() && seed_dir.is_some() {
+                return Err("cannot specify both --staging-dir and --seed-dir".into());
+            }
             Ok(Self {
                 job_id: job_id.ok_or("missing --job-id")?,
                 staging_dir,
@@ -47,6 +50,13 @@ mod clap_free_args {
 }
 
 fn main() -> ExitCode {
+    let args = match Args::parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("cloak-share-worker: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Single-threaded here: OS confinement checks cover every thread started later.
     #[cfg(target_os = "linux")]
     if let Err(e) = cloak_model_share::linux_confine::lock_worker_before_threads() {
@@ -54,23 +64,16 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     #[cfg(windows)]
-    {
-        let seed_mode = std::env::args().any(|a| a == "--seed-dir");
-        if let Err(e) = cloak_model_share::sandbox::lock_windows_worker_before_threads(seed_mode) {
-            eprintln!("cloak-share-worker: refusing to run outside AppContainer confinement: {e}");
-            return ExitCode::FAILURE;
-        }
+    if let Err(e) = cloak_model_share::sandbox::lock_windows_worker_before_threads(args.seed_dir.is_some()) {
+        eprintln!("cloak-share-worker: refusing to run outside AppContainer confinement: {e}");
+        return ExitCode::FAILURE;
     }
-    serve()
+    serve(args)
 }
 
 // 4 workers keep Stats/Stop IPC responsive if `librqbit` blocks on non-sparse `set_len` (HFS+/exFAT/SMB).
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn serve() -> ExitCode {
-    let args = match Args::parse() {
-        Ok(a) => a,
-        Err(e) => { eprintln!("cloak-share-worker: {e}"); return ExitCode::FAILURE; }
-    };
+async fn serve(args: Args) -> ExitCode {
     let expected_nonce = match std::env::var("CLOAK_WORKER_NONCE") {
         Ok(n) if n.len() >= 32 => n,
         _ => { eprintln!("cloak-share-worker: missing valid CLOAK_WORKER_NONCE"); return ExitCode::FAILURE; }
