@@ -644,7 +644,7 @@ pub use tor::{build_tor_args_with_unix_socket, default_tor_unix_socket_path};
 pub use tor_relay::{GuestSocket, TorRelay};
 pub use trust_bundle::{
     AttestationSummary as TrustAttestationSummary, BuildPosture as TrustBuildPosture,
-    FormalSpecItem, FormalVerificationCatalog, MAX_RECEIPT_FILE_BYTES,
+    FormalSpecItem, FormalStatusLegend, FormalVerificationCatalog, MAX_RECEIPT_FILE_BYTES,
     ObservationBoundsSummary as TrustObservationBoundsSummary, PINNED_TAURI_UPDATER_PUBKEY,
     PhalaSummary as TrustPhalaSummary, RECEIPT_SCHEMA_VERSION, REDACTION_POLICY, ReceiptBundle,
     ReceiptBundleCheck, ReceiptEntry as TrustReceiptEntry, ReceiptId, ReceiptTime,

@@ -214,18 +214,45 @@ public enum CloudReceiptBundleExporter {
 
 public enum FormalVerificationCatalog {
     public struct SpecItem: Identifiable, Equatable, Decodable, Sendable {
-        public let id, name, engine, mappedCode: String; public let invariants: [String]
+        public let id, name, engine, mappedCode: String
+        public let title: String?
+        public let scope: String?
+        public let platforms: [String]?
+        public let configCount: Int?
+        public let evidenceStatus: String?
+        public let traceConformanceChecked: Bool?
+        public let devOnly: Bool?
+        public let summary: String?
+        public let invariants: [String]
+    }
+    public struct StatusLegend: Equatable, Decodable, Sendable {
+        public let modeled, checked, implemented: String
     }
     private struct WireCatalog: Decodable {
+        let tlaModelCount: Int?
         let tlaConfigCount, z3EvaluatedCount, z3UnsupportedCount: Int
-        let z3SummaryNote: String; let stateMachines, containmentPolicies: [SpecItem]
+        let lean4TheoremCount: Int?
+        let lean4Toolchain: String?
+        let z3SummaryNote: String
+        let scopeDisclaimer: String?
+        let statusLegend: StatusLegend?
+        let stateMachines, containmentPolicies: [SpecItem]
+        let lean4Models: [SpecItem]?
     }
     private static let wire: WireCatalog? = try? CloakFFI.invoke("trust_bundle.formal_catalog")
-    public static var tlaConfigCount: Int { wire?.tlaConfigCount ?? 205 }
-    public static var z3EvaluatedCount: Int { wire?.z3EvaluatedCount ?? 6 }
+    public static var isAvailable: Bool { wire != nil }
+    public static var tlaModelCount: Int { wire?.tlaModelCount ?? stateMachines.count }
+    public static var tlaConfigCount: Int { wire?.tlaConfigCount ?? 0 }
+    public static var z3EvaluatedCount: Int { wire?.z3EvaluatedCount ?? 0 }
     public static var z3UnsupportedCount: Int { wire?.z3UnsupportedCount ?? 0 }
+    public static var lean4TheoremCount: Int { wire?.lean4TheoremCount ?? 0 }
+    public static var lean4Toolchain: String { wire?.lean4Toolchain ?? "" }
     public static var z3SummaryNote: String { wire?.z3SummaryNote ?? "" }
-    public static let scopeDisclaimer = "These Everystate TLA+ and OpenShell Z3 specs are verified in the repository's formal/ suite at build/review time, not executed inside the Mac app at runtime. Bounded checks verify stated invariants inside each spec's model bounds; they do not prove the Swift/Rust/Linux code bug-free or replace a security audit."
+    public static var statusLegend: StatusLegend? { wire?.statusLegend }
+    public static var scopeDisclaimer: String {
+        wire?.scopeDisclaimer ?? "These Everystate TLA+, OpenShell Z3, and Lean 4 specs are checked in the repository's formal/ suite at build/review time, not executed inside the installed app at runtime. Modeled != checked != implemented; bounded models do not prove shipped code bug-free or replace an independent security audit."
+    }
     public static var stateMachines: [SpecItem] { wire?.stateMachines ?? [] }
     public static var containmentPolicies: [SpecItem] { wire?.containmentPolicies ?? [] }
+    public static var lean4Models: [SpecItem] { wire?.lean4Models ?? [] }
 }

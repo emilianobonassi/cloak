@@ -5,9 +5,9 @@ use std::{collections::{HashMap, VecDeque}, path::Path, sync::{Arc, Mutex, Mutex
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use chrono::{DateTime, Utc};
 use cloak_core::{
-    CloakConfig, MAX_RECEIPT_FILE_BYTES, ProofFreshness, ReceiptBundle, ReceiptBundleCheck, ReceiptId, ReceiptTime,
+    CloakConfig, FormalVerificationCatalog, MAX_RECEIPT_FILE_BYTES, ProofFreshness, ReceiptBundle, ReceiptBundleCheck, ReceiptId, ReceiptTime,
     TrustAttestationSummary as AttestationSummary, TrustBuildPosture as BuildPosture, TrustPhalaSummary,
-    TrustReceiptEntry as ReceiptEntry, TrustSignatureSummary as SignatureSummary, TrustUsageSummary, format_diem,
+    TrustReceiptEntry as ReceiptEntry, TrustSignatureSummary as SignatureSummary, TrustUsageSummary, formal_verification_catalog, format_diem,
     format_micro_usd, read_capped, sha256_file_hex, sha256_hex, verify_receipt_bundle_bytes,
 };
 use cloak_door::{NearAttestationProof, PhalaProof, PhalaReceipt, VeniceCost, locate_near_sidecar};
@@ -229,6 +229,7 @@ pub enum ExpiryDto { Off, NotRunning, NoDeposit, Deposit { expires_at: DateTime<
 camel_struct!(@ser pub struct TrustProofsSnapshotDto {
     profile: SecurityProfile, hardware: HardwareDto, release: ReleaseDto,
     expiry: ExpiryDto, expiry_care: crate::expiry_care::ExpiryCareDto, receipts: Vec<ReceiptEntry>,
+    formal_catalog: FormalVerificationCatalog,
 });
 camel_struct!(@ser pub struct ExportTrustBundleResultDto { file_name: String, bundle_sha256: String, entry_count: usize });
 camel_struct!(@ser pub struct VerifyReceiptBundleResultDto {
@@ -402,7 +403,10 @@ pub async fn get_trust_proofs_snapshot(app: AppHandle, runtime: State<'_, Arc<Cl
         ExpiryDto::NoDeposit => { crate::expiry_care::sync_observed_expiry(&runtime, None); None }
         _ => None,
     };
-    Ok(TrustProofsSnapshotDto { profile, hardware, release, expiry, expiry_care: crate::expiry_care::care_snapshot(&runtime, observed), receipts })
+    Ok(TrustProofsSnapshotDto {
+        profile, hardware, release, expiry, expiry_care: crate::expiry_care::care_snapshot(&runtime, observed), receipts,
+        formal_catalog: formal_verification_catalog(),
+    })
 }
 #[tauri::command]
 pub async fn export_trust_receipt_bundle(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Option<ExportTrustBundleResultDto>, AppError> {

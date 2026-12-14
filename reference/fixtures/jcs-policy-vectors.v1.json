@@ -86,7 +86,106 @@
         "stage": "claimOrFund"
       },
       "canonicalJson": "{\"approvalId\":\"00000000-0000-4000-8000-000000000001\",\"approvingDeviceId\":\"iphone-se-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000aa\",\"artifactOrArgsSha256\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"challengeNonce\":\"nonce-fixed-01\",\"currency\":\"USDC\",\"destination\":\"base:0x1111111111111111111111111111111111111111\",\"expiresAtRfc3339\":\"2026-12-14T12:00:00Z\",\"maxCostMicroUsd\":2500000,\"operationKind\":\"tm.claim\",\"policyEpoch\":7,\"postureHash\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"schemaVersion\":3,\"stage\":\"claimOrFund\"}",
-      "sha256": "sha256:4edd8703876f50b83b65d36c347744eadb615c9fb54486a8558c36e889b4ad8c"
+      "sha256": "sha256:4edd8703876f50b83b65d36c347744eadb615c9fb54486a8558c36e889b4ad8c",
+      "decisionSigningPayloads": {
+        "approved": {
+          "payload": "v3|approved|{\"approvalId\":\"00000000-0000-4000-8000-000000000001\",\"approvingDeviceId\":\"iphone-se-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000aa\",\"artifactOrArgsSha256\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"challengeNonce\":\"nonce-fixed-01\",\"currency\":\"USDC\",\"destination\":\"base:0x1111111111111111111111111111111111111111\",\"expiresAtRfc3339\":\"2026-12-14T12:00:00Z\",\"maxCostMicroUsd\":2500000,\"operationKind\":\"tm.claim\",\"policyEpoch\":7,\"postureHash\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"schemaVersion\":3,\"stage\":\"claimOrFund\"}",
+          "sha256": "sha256:459049d0a2c2ba62fd4871c38649e594270518f87555f84aa951c1c1b103a6ae"
+        },
+        "rejected": {
+          "payload": "v3|rejected|{\"approvalId\":\"00000000-0000-4000-8000-000000000001\",\"approvingDeviceId\":\"iphone-se-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000aa\",\"artifactOrArgsSha256\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"challengeNonce\":\"nonce-fixed-01\",\"currency\":\"USDC\",\"destination\":\"base:0x1111111111111111111111111111111111111111\",\"expiresAtRfc3339\":\"2026-12-14T12:00:00Z\",\"maxCostMicroUsd\":2500000,\"operationKind\":\"tm.claim\",\"policyEpoch\":7,\"postureHash\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"schemaVersion\":3,\"stage\":\"claimOrFund\"}",
+          "sha256": "sha256:ce2e7046fa7e3f7dc6bca092aed382c729b536f4356987ed3405a3e84e704e0b"
+        }
+      }
+    },
+    {
+      "name": "unicode_utf16be_key_ordering",
+      "payload": {
+        "דּ": 1,
+        "𝄞": 2,
+        "": 3,
+        "🔒": 4,
+        "a": 5,
+        "Z": 6,
+        "café": 7
+      },
+      "canonicalJson": "{\"Z\":6,\"a\":5,\"café\":7,\"𝄞\":2,\"🔒\":4,\"\":3,\"דּ\":1}",
+      "sha256": "sha256:4d9e6c355fdc91807314565fc0f02769faa84720e538c832a0f16b1ebc08ff13"
+    },
+    {
+      "name": "nested_containers_and_control_escapes",
+      "payload": {
+        "emptyObj": {},
+        "emptyArr": [],
+        "nested": {
+          "explicitNull": null,
+          "bools": [
+            true,
+            false
+          ],
+          "ints": [
+            0,
+            -1,
+            1
+          ]
+        },
+        "controls": "\u0000\b\f\n\r\t\u001f"
+      },
+      "canonicalJson": "{\"controls\":\"\\u0000\\b\\f\\n\\r\\t\\u001f\",\"emptyArr\":[],\"emptyObj\":{},\"nested\":{\"bools\":[true,false],\"explicitNull\":null,\"ints\":[0,-1,1]}}",
+      "sha256": "sha256:f53e70ea123cbd9002ca37ef5caa28d5362cf4428954cf9afe30eacc527e888f"
+    },
+    {
+      "name": "approval_binding_v3_final_publish_unicode",
+      "payload": {
+        "schemaVersion": 3,
+        "approvalId": "00000000-0000-4000-8000-000000000002",
+        "operationKind": "tm.submit_work",
+        "stage": "finalPublish",
+        "destination": "https://taskmarket.dev/tasks/café-🔒/submit",
+        "artifactOrArgsSha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "maxCostMicroUsd": 0,
+        "currency": "USDC",
+        "expiresAtRfc3339": "2026-12-14T18:30:00Z",
+        "policyEpoch": 12,
+        "postureHash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "challengeNonce": "nonce-café-02",
+        "approvingPrincipalId": "00000000-0000-4000-8000-0000000000bb",
+        "approvingDeviceId": "pixel-9-pro-01"
+      },
+      "canonicalJson": "{\"approvalId\":\"00000000-0000-4000-8000-000000000002\",\"approvingDeviceId\":\"pixel-9-pro-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000bb\",\"artifactOrArgsSha256\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"challengeNonce\":\"nonce-café-02\",\"currency\":\"USDC\",\"destination\":\"https://taskmarket.dev/tasks/café-🔒/submit\",\"expiresAtRfc3339\":\"2026-12-14T18:30:00Z\",\"maxCostMicroUsd\":0,\"operationKind\":\"tm.submit_work\",\"policyEpoch\":12,\"postureHash\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"schemaVersion\":3,\"stage\":\"finalPublish\"}",
+      "sha256": "sha256:6d5e42ed54caee293180cce18fc06675163f4c9d3818ed78d37af67233959e69",
+      "decisionSigningPayloads": {
+        "approved": {
+          "payload": "v3|approved|{\"approvalId\":\"00000000-0000-4000-8000-000000000002\",\"approvingDeviceId\":\"pixel-9-pro-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000bb\",\"artifactOrArgsSha256\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"challengeNonce\":\"nonce-café-02\",\"currency\":\"USDC\",\"destination\":\"https://taskmarket.dev/tasks/café-🔒/submit\",\"expiresAtRfc3339\":\"2026-12-14T18:30:00Z\",\"maxCostMicroUsd\":0,\"operationKind\":\"tm.submit_work\",\"policyEpoch\":12,\"postureHash\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"schemaVersion\":3,\"stage\":\"finalPublish\"}",
+          "sha256": "sha256:7254f200bd8b574509578ec42b5facfc1364c59cf4003db964d56d61998741ec"
+        },
+        "rejected": {
+          "payload": "v3|rejected|{\"approvalId\":\"00000000-0000-4000-8000-000000000002\",\"approvingDeviceId\":\"pixel-9-pro-01\",\"approvingPrincipalId\":\"00000000-0000-4000-8000-0000000000bb\",\"artifactOrArgsSha256\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"challengeNonce\":\"nonce-café-02\",\"currency\":\"USDC\",\"destination\":\"https://taskmarket.dev/tasks/café-🔒/submit\",\"expiresAtRfc3339\":\"2026-12-14T18:30:00Z\",\"maxCostMicroUsd\":0,\"operationKind\":\"tm.submit_work\",\"policyEpoch\":12,\"postureHash\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"schemaVersion\":3,\"stage\":\"finalPublish\"}",
+          "sha256": "sha256:81b541b7a1051f2ec8897c4268fb1bf2b70a2b07f2149a3cefeac74a6cd060f5"
+        }
+      }
+    }
+  ],
+  "invalidPayloads": [
+    {
+      "name": "duplicate_root_key",
+      "rawJson": "{\"a\":1,\"a\":2}",
+      "expectedError": "duplicateKey"
+    },
+    {
+      "name": "duplicate_nested_key",
+      "rawJson": "{\"o\":{\"k\":1,\"k\":2}}",
+      "expectedError": "duplicateKey"
+    },
+    {
+      "name": "unsafe_positive_integer",
+      "rawJson": "{\"big\":9007199254740992}",
+      "expectedError": "unsupportedNumber"
+    },
+    {
+      "name": "unsafe_negative_integer",
+      "rawJson": "{\"big\":-9007199254740992}",
+      "expectedError": "unsupportedNumber"
     }
   ]
 }

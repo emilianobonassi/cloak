@@ -1,5 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "validationScope": "metadata_validation_plus_selected_runtime_conformance",
+  "verificationBoundary": "Manifest metadata checks file/schema alignment only and does NOT by itself prove cross-language runtime wire equivalence. Runtime equivalence requires executing each language's conformance suite in canonicalHashAuthority.conformanceSuites against sharedFixtureFile.",
   "abi": {
     "kind": "json_c_abi_synchronized_stateful_handles",
     "entrypoints": [
@@ -15,12 +17,47 @@
     "spec": "RFC 8785 JCS",
     "authoritativeProducer": "core/crates/cloak-core/src/agent_home.rs:PolicyDimensions::canonical_hash",
     "sharedFixtureFile": "reference/fixtures/jcs-policy-vectors.v1.json",
-    "vectorCount": 6
+    "vectorCount": 9,
+    "invalidPayloadCount": 4,
+    "implementations": {
+      "rust": "core/crates/cloak-core/src/jcs.rs",
+      "typescript": "windows/src/lib/jcs.ts",
+      "go": "handoff/jcs.go",
+      "swift": "consumes_rust_ffi_authoritative_hash (app/Sources/CloakControl/PersonalAgentHome.swift)"
+    },
+    "conformanceSuites": {
+      "rust": {
+        "testFile": "core/crates/cloak-core/src/approval_contract.rs",
+        "command": "cargo test --manifest-path core/Cargo.toml -p cloak-core shared_cross_language_jcs_vectors_match_rust_jcs_exactly"
+      },
+      "typescript": {
+        "testFile": "windows/tests/jcsConformance.test.ts",
+        "command": "node --test windows/tests/jcsConformance.test.ts"
+      },
+      "go": {
+        "testFile": "handoff/companion_v3_test.go",
+        "command": "go test -run TestAllSharedJcsVectorsMatchGoJcsImplementation ./handoff"
+      },
+      "pythonReference": {
+        "testFile": "scripts/test_codegen_contracts.py",
+        "command": "python3 scripts/codegen_contracts.py --check"
+      },
+      "swift": {
+        "mode": "consumes_rust_ffi_authoritative_hash",
+        "note": "Swift never forges authoritative PolicySnapshot hashes; it consumes Rust FFI PolicyDimensions::canonical_hash."
+      },
+      "mobileSiblingRepos": {
+        "ios": "Packages/RegentsKit/Sources/RegentsCore/CloakCompanionModels.swift",
+        "android": "core/src/main/kotlin/com/regentslabs/mobile/core/model/CloakCompanionModels.kt",
+        "note": "Verified in sibling regents-ai/ios and regents-ai/android repositories; not executed by this repo's script."
+      }
+    }
   },
   "contracts": {
     "ApprovalBindingV3": {
       "schemaVersion": 3,
       "rustSource": "core/crates/cloak-core/src/approval_contract.rs",
+      "typescriptSource": "windows/src/lib/jcs.ts",
       "swiftSource": "app/Sources/CloakControl/PersonalAgentHome.swift",
       "goSource": "handoff/companion.go",
       "iosSource": "Packages/RegentsKit/Sources/RegentsCore/CloakCompanionModels.swift",

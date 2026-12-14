@@ -365,13 +365,7 @@ type approvalBindingV3 struct {
 }
 
 func canonicalApprovalBindingV3Bytes(b approvalBindingV3) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(b); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+	return canonicalJCSFromStruct(b)
 }
 
 func verifyPayloadWithPublicKey(pubKeyStr, sigStr string, payloads [][]byte) bool {

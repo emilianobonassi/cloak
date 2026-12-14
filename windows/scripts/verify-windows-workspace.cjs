@@ -287,16 +287,18 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   await page().screenshot({ path: path.join(proofDir, "trust-proofs.png") });
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.waitFor({ state: "detached" });
-  record("Trust & Proofs ran Windows PowerShell signature/alert checks and reported 19 formal models and 6 decisive VM checks");
+  record("Trust & Proofs ran Windows PowerShell signature/alert checks and reported authoritative formal models and 6 decisive VM checks");
 
+  const expectedFormal = JSON.parse(await fs.readFile(path.join(__dirname, "..", "..", "reference", "formal-catalog.json"), "utf8"));
   const trustStatus = JSON.parse((await runProcess(cloak, ["trust", "status", "--json"])).stdout);
   assert.match(trustStatus.executableSha256 || "", /^[0-9a-f]{64}$/, "cloak trust status missing 64-hex binary SHA-256");
   assert.equal(trustStatus.regentsAccountConnected, false);
   assert.match(trustStatus.regentsAccountSummary || "", /needs no Regents account/i);
-  assert.equal(trustStatus.formalVerification.tlaModelCount, 19);
-  assert.equal(trustStatus.formalVerification.tlaConfigCount, 89);
-  assert.equal(trustStatus.formalVerification.z3EvaluatedCount, 6);
-  assert.equal(trustStatus.formalVerification.z3UnsupportedCount, 0);
+  assert.equal(trustStatus.formalVerification.tlaModelCount, expectedFormal.tlaModelCount);
+  assert.equal(trustStatus.formalVerification.tlaConfigCount, expectedFormal.tlaConfigCount);
+  assert.equal(trustStatus.formalVerification.z3EvaluatedCount, expectedFormal.z3EvaluatedCount);
+  assert.equal(trustStatus.formalVerification.z3UnsupportedCount, expectedFormal.z3UnsupportedCount);
+  assert.equal(trustStatus.formalVerification.lean4TheoremCount, expectedFormal.lean4TheoremCount);
 
   const validReceipt = path.join(proofDir, "mac-070-receipt.json");
   const tamperedReceipt = path.join(proofDir, "mac-070-receipt-tampered.json");

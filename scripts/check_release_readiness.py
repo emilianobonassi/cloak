@@ -224,6 +224,20 @@ def check_capability_manifest() -> list[str]:
     return []
 
 
+def check_formal_catalog() -> list[str]:
+    catalog_path = ROOT / "reference/formal-catalog.json"
+    if not catalog_path.is_file():
+        return ["reference/formal-catalog.json is missing; run `python3 scripts/generate_formal_catalog.py`."]
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import generate_formal_catalog as gfc  # noqa: PLC0415
+
+    expected = gfc.render_catalog()
+    actual = catalog_path.read_text("utf-8")
+    if actual != expected:
+        return ["reference/formal-catalog.json drifted from formal/CLAIMS.json + formal/check.py; run `python3 scripts/generate_formal_catalog.py`."]
+    return []
+
+
 def print_audit_checklist(version: str, date_str: str | None, bullets: list[str], regents_dir: Path | None) -> None:
     print(f"\n=== Changelog -> Docs Audit Checklist (v{version}, {date_str or 'MISSING'}) ===")
     print("Verify EVERY changelog bullet below against both cloak and regents /docs/cloak docs")
@@ -271,6 +285,7 @@ def main() -> int:
 
     errors.extend(check_cloak_docs_and_formal(version))
     errors.extend(check_capability_manifest())
+    errors.extend(check_formal_catalog())
 
     regents_path = Path(args.regents_dir).expanduser().resolve() if args.regents_dir else None
     if regents_path:

@@ -1,6 +1,16 @@
-# Regents Cloak for Windows & Linux — 1:1 Architecture Plan & Parity Status
+# Regents Cloak for Windows & Linux — Historical Architecture Snapshot (2026-12-07)
 
-> **Current Parity Status (`main` @ `0.9.3-553`, `2026-12-07`):**
+> **HISTORICAL SNAPSHOT (`2026-12-07`, originally targeting `v0.6.3`–`v0.9.3`) — NOT current installed release state.**
+>
+> This document is preserved for Phase 1–4 architectural and IPC-design traceability only. For today's published releases, current platform capabilities, and active verification counts, see:
+> - **[README.md](../README.md)** and **[CHANGELOG.md](../CHANGELOG.md)** (live builds: macOS Stable `0.10.10 (919)`, macOS Beta `0.11.0 (1188)`, Windows `windows-0.11.0-beta.1`, Linux `linux-0.11.0-beta.1`)
+> - **[reference/capability-manifest.v1.json](../reference/capability-manifest.v1.json)** (machine-verified per-OS capability & status tiers)
+> - **[reference/formal-catalog.json](../reference/formal-catalog.json)** (authoritative formal suite counts and platform applicability)
+> - **[GitHub Releases](https://github.com/regents-ai/cloak/releases)** (current installers and checksums)
+>
+> ---
+>
+> **Archived Parity Snapshot (`main` @ `0.9.3-553`, `2026-12-07`):**
 > - **Merged & CI-verified on `main` (`8d287edc` + `abbb5525`):** Shared Rust core (`core/crates/{cloak-core,cloak-door,cloak-cli,cloak-ffi}`), consolidated Windows/Linux Tauri v2 shell (`windows/`, `-42.34%` total repo LOC at `216,312 / <= 225,097`), Wave 2B 10× Local AI & Cloak Mesh, Home Base + v2 `.cloaklibrary` macOS ↔ Windows/Linux interop, Surplus Intelligence, Venice DIEM parity, Command Wheel, Direct Sentinel Feedback, `NewmeanPII`, offline Supertonic 3 voice, and `Majorana-1` catalog tracking.
 > - **Windows 11 Hyper-V & packaging (`windows-hyperv-boot.yml`):** `amd64` x86-64 guest build (`guest/build.sh amd64`), `2048 MiB` overcommit boot RAM (`GUEST_MEMORY_MIB = 2048`, `GUEST_MEMORY_IDLE_MIB = 512`, `GUEST_MEMORY_MIN_MIB = 256` — fixing `/init` `tmpfs` `ENOSPC` during `switch_root`), `NSIS`/`.msi` installers, and Windows 11 Hyper-V QA scripts.
 > - **Linux desktop parity & packaging (`linux-ci.yml`, `linux-release.yml`):** `x64` `.deb`/`.rpm`/`.AppImage` and `arm64` `.deb`/`.rpm` with Vulkan+CPU `llama-server` (`libllama-server-impl.so` staged & `--version` verified), `GLIBC <= 2.39` floor check on real Ubuntu 24.04, `bubblewrap` + Landlock containment, `systemd --user` expiry timers + Freedesktop D-Bus alerts, Linux Trust Proofs, and `/proc` + `coredumpctl` diagnostics.

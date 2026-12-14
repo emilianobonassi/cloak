@@ -133,10 +133,14 @@ struct TrustProofsTests {
         #expect(!tamperedResult.digestMatches)
     }
     @Test func formalCatalogReflectsRealRepoSpecsAndZ3Coverage() {
-        #expect(FormalVerificationCatalog.stateMachines.count == 19)
-        #expect(FormalVerificationCatalog.tlaConfigCount == 89)
+        #expect(FormalVerificationCatalog.isAvailable)
+        #expect(FormalVerificationCatalog.tlaModelCount == 47)
+        #expect(FormalVerificationCatalog.stateMachines.count == 47)
+        #expect(FormalVerificationCatalog.tlaConfigCount == 219)
         #expect(FormalVerificationCatalog.z3EvaluatedCount == 6)
         #expect(FormalVerificationCatalog.z3UnsupportedCount == 0)
+        #expect(FormalVerificationCatalog.lean4TheoremCount == 13)
+        #expect(FormalVerificationCatalog.lean4Models.count == 2)
         #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "GuestFilesystemIsolation" })
         #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "SpendLedger" })
         #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "ArcBridgeJournal" })
@@ -151,12 +155,15 @@ struct TrustProofsTests {
         #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "ShieldedWalletLeanPcs" })
         #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "SurplusPaymentAndPrivacy" })
         #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "KeychainKeySafety" })
+        #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "AgentHomeAuthority" })
+        #expect(FormalVerificationCatalog.stateMachines.contains { $0.id == "PoidhReadAndIsolation" })
         #expect(FormalVerificationCatalog.containmentPolicies.count == 2)
         for spec in FormalVerificationCatalog.containmentPolicies {
             #expect(!spec.mappedCode.contains("guest/init "))
             #expect(spec.mappedCode.contains("guest/image/init"))
         }
-        #expect(FormalVerificationCatalog.scopeDisclaimer.contains("not executed inside the Mac app"))
+        #expect(FormalVerificationCatalog.scopeDisclaimer.contains("not executed inside the installed app at runtime"))
+        #expect(FormalVerificationCatalog.scopeDisclaimer.contains("Modeled != checked != implemented"))
         #expect(UnifiedBalanceSummary.formatUSD(.max).hasPrefix("$"))
         #expect(UnifiedBalanceSummary.formatUSD(4_999) == "<$0.01")
     }
