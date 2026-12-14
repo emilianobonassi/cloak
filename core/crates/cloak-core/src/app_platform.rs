@@ -747,6 +747,21 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    #[cfg(feature = "dev-private-funds")]
+    DomainMcpDescriptor {
+        domain_id: "zama",
+        display_name: "Zama Confidential Tokens",
+        sphere: "privateFunds",
+        tab_id: "zama",
+        posture_support: "privateCloudOnly",
+        prefixes: &[],
+        read_tools: crate::zama::ZAMA_MCP_READ_TOOLS,
+        propose_tools: crate::zama::ZAMA_MCP_PROPOSE_TOOLS,
+        corpus_tools: &["cloak_zama_propose_payment"],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -788,6 +803,8 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(malibu_mcp_tool_definitions());
     out.extend(crate::yukon::yukon_mcp_tool_definitions());
     out.extend(poidh_mcp_tool_definitions());
+    #[cfg(feature = "dev-private-funds")]
+    out.extend(crate::zama::zama_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
 }
@@ -1083,6 +1100,8 @@ pub fn dispatch_domain_mcp_tool_sync(
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
         "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),
+        #[cfg(feature = "dev-private-funds")]
+        "zama" => crate::zama::dispatch_zama_mcp_tool(data_dir, name, args, ctx),
         "agent_home" => {
             let actx = crate::agent_home::AgentHomeMcpContext {
                 principal_id: None,
@@ -1539,6 +1558,51 @@ pub fn collect_pending_proposals(
                 cost_micro_usd: None,
                 stale_reason,
             });
+        }
+    }
+
+    #[cfg(feature = "dev-private-funds")]
+    {
+        let zama_path = crate::zama::default_zama_journal_path(data_dir);
+        if let Ok(Some(zama_journal)) = read_bounded_json::<crate::zama::ZamaJournal>(&zama_path, DEFAULT_JOURNAL_MAX_BYTES) {
+            let blocked_posture = offline_enforced || profile != SecurityProfile::PrivateCloud;
+            for prop in zama_journal
+                .proposals
+                .into_iter()
+                .filter(|p| matches!(p.status, crate::zama::ZamaProposalStatus::PendingOwnerApproval | crate::zama::ZamaProposalStatus::Stale))
+            {
+                let expired = DateTime::parse_from_rfc3339(&prop.expires_at)
+                    .map(|exp| exp.with_timezone(&Utc) <= now)
+                    .unwrap_or(true);
+                let epoch_drifted = policy_epoch > 0 && prop.policy_epoch > 0 && prop.policy_epoch != policy_epoch;
+                let (status, stale_reason) = if expired {
+                    (PendingProposalStatus::Stale, Some("Zama payment proposal expired — ask the agent to prepare a fresh proposal.".into()))
+                } else if blocked_posture {
+                    (PendingProposalStatus::Stale, Some("Zama requires All modes (PrivateCloud) with Offline Session off.".into()))
+                } else if prop.status == crate::zama::ZamaProposalStatus::Stale || epoch_drifted {
+                    (PendingProposalStatus::Stale, Some("Security posture changed after preparation — re-prepare before signing.".into()))
+                } else {
+                    (PendingProposalStatus::Pending, None)
+                };
+                items.push(PendingProposalItem {
+                    id: prop.proposal_id,
+                    domain_id: "zama".into(),
+                    domain_title: "Zama Confidential Tokens".into(),
+                    sphere: "privateFunds".into(),
+                    tab_id: "zama".into(),
+                    target_id: Some(prop.wrapper_address.clone()),
+                    title: format!("Confidential transfer of {} ({})", prop.asset_symbol, prop.network.display_name()),
+                    exact_effect: format!(
+                        "Send {} atomic units of {} to {} (max fee {} wei)",
+                        prop.amount_atomic, prop.asset_symbol, prop.recipient, prop.max_fee_wei
+                    ),
+                    proposed_by: prop.proposed_by,
+                    status,
+                    created_at: prop.created_at,
+                    cost_micro_usd: (prop.max_cost_micro_usd > 0).then_some(prop.max_cost_micro_usd),
+                    stale_reason,
+                });
+            }
         }
     }
 

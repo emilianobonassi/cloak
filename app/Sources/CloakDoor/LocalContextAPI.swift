@@ -347,6 +347,23 @@ enum LocalContextAPI {
                         message: "Choose Pay, STARFISH, Prove, or PQ."
                     ))
                 }
+            case let zamaTool where (
+                zamaTool == "cloak_zama_status"
+                    || zamaTool == "cloak_zama_list_activity"
+                    || zamaTool == "cloak_zama_propose_payment"
+                    || zamaTool == "cloak_zama_read_balance_status"
+            ) && remoteLease == nil && allowedTools == nil:
+                outcome = await domainToolData(
+                    op: "zama.mcp_call",
+                    name: zamaTool,
+                    args: args,
+                    isRemote: false,
+                    purpose: purpose,
+                    endpoint: endpoint,
+                    app: app,
+                    pc: pc,
+                    snapshot: snapshot
+                )
             #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -573,6 +590,9 @@ enum LocalContextAPI {
         case "cloak_notebook_attach_file": .readLibraryFiles
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): .readLibraryFiles
         case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal": .writeDrafts
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        case "cloak_zama_propose_payment": .writeDrafts
+        #endif
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
         }
@@ -610,6 +630,13 @@ enum LocalContextAPI {
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
+                #if CLOAK_DEV_PRIVATE_FUNDS
+                if name == "cloak_zama_propose_payment" {
+                    let probe = (args["rationale"] as? String) ?? ""
+                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
+                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
+                }
+                #endif
             }
             guard let reqData = try? JSONSerialization.data(withJSONObject: payload), let reqJSON = String(data: reqData, encoding: .utf8) else {
                 return .failure(APIError(status: 400, code: "invalid_request", message: "Could not encode MCP arguments for \(name)."))

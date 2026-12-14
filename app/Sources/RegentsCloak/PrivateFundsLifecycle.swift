@@ -13,6 +13,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     #endif
     case tacit = "Tacit & STARFISH"
     case seal = "SEAL (Sepolia)"
+    case zama = "Zama"
     static let defaultRail: Self = .overview
     #else
     case evm = "EVM Shielded"
@@ -36,6 +37,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .overview: nil
         case .tacit: "tacit"
         case .seal: "seal"
+        case .zama: "zama"
         #endif
         }
     }
@@ -91,6 +93,20 @@ enum PrivateFundsLifecycle {
             },
             stopForQuit: {
                 AztecWallet.ifInitialized?.stopForQuit()
+            }
+        ))
+        #endif
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        coordinator.registerAdapter(.init(
+            id: "zama",
+            deactivate: { _ in
+                ZamaWallet.ifInitialized?.lock()
+            },
+            profileChanged: { _ in
+                ZamaWallet.ifInitialized?.securityProfileChanged()
+            },
+            stopForQuit: {
+                ZamaWallet.ifInitialized?.stopForQuit()
             }
         ))
         #endif
