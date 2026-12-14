@@ -199,7 +199,7 @@ export function AppsFirewallView({
         <div className="max-w-[440px]"><SegmentedControl<AppsViewTab> ariaLabel="Connected Apps section" value={activeTab} onChange={setActiveTab} options={[{ value: "apps", label: "Apps & Rules" }, { value: "activity", label: "Live Activity" }, { value: "permissions", label: "Permissions" }]} /></div>
       </header>
       <Suspense fallback={null}>
-        {activeTab === "activity" && <UnifiedActivityPanel />}
+        {activeTab === "activity" && <UnifiedActivityPanel platform={state.platform} onAnnounce={onAnnounce} />}
         {activeTab === "permissions" && <PermissionsCenterPanel doorPort={state.doorPort} apps={apps} doorPaused={state.doorPaused} onPreviewHud={onPreviewPermissionHud ?? (async () => {})} onGrantsChanged={onGrantsChanged} onAnnounce={onAnnounce} />}
       </Suspense>
       {activeTab === "apps" && (

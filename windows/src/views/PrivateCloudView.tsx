@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertCircle, ArrowLeftRight, CheckCircle2, Download, FolderOpen, KeyRound, Lock, Plus, QrCode, RefreshCw, ShieldCheck, Slash, Upload, Wallet, XCircle } from "lucide-react";
+import { AlertCircle, ArrowLeftRight, CheckCircle2, Download, FolderOpen, KeyRound, Lock, Plus, QrCode, RefreshCw, Share2, ShieldCheck, Slash, Upload, Wallet, XCircle } from "lucide-react";
 import { PROOF_FRESHNESS_OPTS, SECURITY_PROFILE_META, VAULT_WALLET_KIND_META, dollarsToCents, firstStop, formatMicroUsd, formatRelativeTime, secretsBrokerRemoteAccess, type AppStateSnapshot, type ChainBalanceSummaryDto, type CloudPrivacyTag, type EvaluatedPrivacyTaxonomyDto, type FirewallRulePatch, type MemoryDto, type NearAttestationResultDto, type PhalaCheckResultDto, type Phase3RuntimeStatusDto, type ProofFreshness, type ProviderCredentialsStatusDto, type ProviderDefinitionDto, type SecretsBrokerSnapshotDto, type SecurityProfile, type VaultExportResultDto, type VaultImportResultDto, type VaultInspectResultDto, type VaultWalletDto, type VaultWalletKind, type VeniceConnectionCheckDto, type VeniceCreditBalanceDto, type VenicePays } from "../types/cloak";
 import type { Chat } from "../lib/chatHistory";
 import { errText, formatBytes, formatInt, lastCheckText, memoryDetail, shortMiddle } from "../lib/format";
@@ -19,9 +19,11 @@ import { CloudProviderLogo } from "../components/ProviderLogos";
 import { ProviderApiKeyForm, SurplusProviderSection } from "../components/SurplusProviderSection";
 import { OpenGradientSection } from "../components/OpenGradientSection";
 import { VeniceAccountCreditSection } from "../components/VeniceAccountCreditSection";
+import { LOCAL_TOKEN_LEDGER_TOOLTIP, buildCloudProviderShareArtifact, formatCompactTokens, syncLocalTokenLedger, type CloakShareArtifact } from "../lib/cloakShare";
 import { WalletTermsGateCard, WalletTermsModal } from "../components/TermsGate";
 
 const loadFunds = () => import("../components/FundsModals");
+const CloakShareModal = lazy(() => import("../components/CloakShareModal").then((m) => ({ default: m.CloakShareModal })));
 const BridgeModal = lazy(() => import("../components/BridgeModal").then((m) => ({ default: m.BridgeModal })));
 const NearTracesModal = lazy(() => import("../components/NearTracesModal").then((m) => ({ default: m.NearTracesModal })));
 const ArcTransfersModal = lazy(() => loadFunds().then((m) => ({ default: m.ArcTransfersModal })));
@@ -140,6 +142,8 @@ export function PrivateCloudView({
   const [modal, setModal] = useState<null | "bridge" | "arc" | "traces" | "terms" | "veniceTopUp" | "createWallet" | "exportVault" | "importVault">(null);
   const [createSeed, setCreateSeed] = useState<{ kind: VaultWalletKind; label: string }>({ kind: "venice", label: "" }), [veniceTopUpSeen, setVeniceTopUpSeen] = useState(false);
   const [qrTarget, setQrTarget] = useState<{ title: string; address: string; assetHint: string } | null>(null), [revealKeyWallet, setRevealKeyWallet] = useState<VaultWalletDto | null>(null);
+  const [shareArtifact, setShareArtifact] = useState<CloakShareArtifact | null>(null);
+  const tokenLedger = useMemo(() => syncLocalTokenLedger(chats), [chats]);
   const [boundlessNote, setBoundlessNote] = useState<{ text: string; error: boolean } | null>(null), [phase3Error, setPhase3Error] = useState<string | null>(null), [memory, setMemory] = useState<MemoryDto | null>(null);
   const [nearModel, setNearModel] = useState(NEAR_DEFAULT_MODEL), [nearModels, setNearModels] = useState<{ ids: string[]; loading: boolean; error: string | null }>({ ids: [], loading: false, error: null }), [nearProof, setNearProof] = useState<NearAttestationResultDto | null>(null), [veniceCheck, setVeniceCheck] = useState<VeniceConnectionCheckDto | null>(null);
   const [orPkceUrl, setOrPkceUrl] = useState<string | null>(null);
@@ -283,6 +287,19 @@ export function PrivateCloudView({
   const visibleProviderGroups = useMemo(() => CLOUD_PROVIDER_GROUPS.map((g) => ({ ...g, providers: g.providers.filter((id) => allowedTabs.includes(id)) })).filter((g) => g.providers.length > 0), [allowedTabs]);
   const galleryProviders = useMemo(() => visibleProviderGroups.flatMap((g) => g.providers), [visibleProviderGroups]);
   const filteredGalleryProviders = useMemo(() => galleryProviders.filter((id) => selectedTags.length === 0 || (taxonomy?.providers.find((p) => p.providerId === id)?.modes ?? []).some((m) => m.runnable && selectedTags.every((t) => m.enforcedTags.includes(t)))), [galleryProviders, selectedTags, taxonomy]);
+  const openProviderShare = (tab: Exclude<CloudProviderTab, "wallets">) => {
+    const row = providerRowsByTab[tab];
+    const dm = displayModeFor(tab);
+    const privacyLabels = (dm?.enforcedTags ?? []).map((t) => PRIVACY_TAG_FALLBACK[t].label);
+    setShareArtifact(buildCloudProviderShareArtifact({
+      providerId: tab,
+      providerName: row.title,
+      railSummary: row.rail,
+      privacyLabels,
+      totals: tokenLedger[tab],
+      platform: state.platform,
+    }));
+  };
   const tabLabel = (id: CloudProviderTab) => CLOUD_PROVIDER_TABS.find((t) => t.id === id)?.label ?? id;
   const termsPrompt = <SubtlePanel className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-[12.5px]"><span className="text-sec">Accept the Beta Wallet Terms in Overview to pay from a wallet.</span><button type="button" className="cloak-btn-primary shrink-0" onClick={() => setSelectedTab("wallets")}>Review Terms…</button></SubtlePanel>;
   const tokenTorToggle = <ToggleRow title="Route through Tor" description="Hides your IP from the cloud provider, but causes slower requests." disabled={profile !== "privateCloud"} checked={fw.tokenTor} onChange={(tokenTor) => void onUpdateRule({ tokenTor })} />;
@@ -350,7 +367,16 @@ export function PrivateCloudView({
                             <div className="min-w-0 space-y-0.5"><div className="flex items-center justify-between gap-1.5"><p className="text-[13px] font-semibold truncate">{r.title}</p>{r.status}</div>
                               <p className="text-[11px] text-sec line-clamp-2">{selectedTags.length > 0 && dm && modesFor(tab).filter((x) => x.runnable).length > 1 ? `Via ${dm.label}` : r.rail}</p>
                             </div>
-                            <div className="flex items-center justify-between gap-1.5 pt-1"><button type="button" onClick={(e) => { e.stopPropagation(); setSelectedTab(tab); }} className="cloak-btn-secondary text-[11px] py-0.5 px-2">Configure…</button><span onClick={(e) => e.stopPropagation()}><OutsideLink href={siteUrl} label="Site" name={`Open ${r.title} website`} /></span></div>
+                            <div className="flex items-center justify-between gap-1.5 pt-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <button type="button" onClick={(e) => { e.stopPropagation(); setSelectedTab(tab); }} className="cloak-btn-secondary text-[11px] py-0.5 px-2">Configure…</button>
+                                {(() => { const tot = tokenLedger[tab].inputTokens + tokenLedger[tab].outputTokens; return tot > 0 ? <span title={LOCAL_TOKEN_LEDGER_TOOLTIP} className="truncate font-mono-cloak text-[10.5px] tabular-nums text-muted">{formatCompactTokens(tot)} tok</span> : null; })()}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                <button type="button" onClick={() => openProviderShare(tab)} aria-label={`Share ${r.title} film`} title={`Share ${r.title} card — ${LOCAL_TOKEN_LEDGER_TOOLTIP}`} className="inline-flex h-6 w-6 items-center justify-center rounded-[6px] border border-hairline text-sec transition-colors hover:border-[var(--accent)] hover:text-ink"><Share2 aria-hidden="true" className="h-3 w-3" /></button>
+                                <OutsideLink href={siteUrl} label="Site" name={`Open ${r.title} website`} />
+                              </div>
+                            </div>
                           </div>);
                       })}</div>
                     )}
@@ -619,10 +645,30 @@ export function PrivateCloudView({
               </>}
             </ProviderCard>
           )}
+          {activeTab !== "wallets" && (() => {
+            const row = providerRowsByTab[activeTab];
+            const totals = tokenLedger[activeTab];
+            const totalTokens = totals.inputTokens + totals.outputTokens;
+            return (
+              <SubtlePanel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2.5" title={LOCAL_TOKEN_LEDGER_TOOLTIP}>
+                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-hairline bg-card text-ink"><CloudProviderLogo id={activeTab} className="h-4 w-4" /></span>
+                  <div className="min-w-0">
+                    <p className="text-[12.5px] font-medium truncate">{row.title} · <span className="tabular-nums font-semibold">{formatCompactTokens(totalTokens)} lifetime tokens</span></p>
+                    <p className="text-[11px] text-sec">Saved locally on this device only — never shared unless you post.</p>
+                  </div>
+                </div>
+                <button type="button" onClick={() => openProviderShare(activeTab)} className="cloak-btn-secondary inline-flex shrink-0 items-center gap-1.5 text-[12px]">
+                  <Share2 aria-hidden="true" className="h-3.5 w-3.5" />Share Film…
+                </button>
+              </SubtlePanel>
+            );
+          })()}
         </>
       )}
 
       <Suspense fallback={null}>
+        {shareArtifact && <CloakShareModal artifact={shareArtifact} onClose={() => setShareArtifact(null)} onAnnounce={onAnnounce} />}
         {modal === "bridge" && <BridgeModal open securityProfile={profile} balances={balances} torRequired={fw.tokenTor} torRunning={torRunning} torStarting={torBusy} onStartTor={() => toggleDaemon("tor")} onOpenConnections={onOpenGeneral} onClose={() => setModal(null)} onBalancesChanged={async () => { await refreshBalances(); }} onAnnounce={onAnnounce} />}
         {modal === "arc" && <ArcTransfersModal open veniceAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} balances={balances} onBalancesChanged={refreshBalances} onAnnounce={onAnnounce} onClose={() => setModal(null)} />}
         {veniceTopUpSeen && <VeniceTopUpModal open={modal === "veniceTopUp"} credit={veniceCredit} uncertainTopUp={state.veniceUncertainTopUp ?? null} onStateUpdated={onStateUpdated} onRefresh={refreshBalances} onAnnounce={onAnnounce} onClose={() => setModal(null)} />}

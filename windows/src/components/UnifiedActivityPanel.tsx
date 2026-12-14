@@ -1,10 +1,14 @@
-import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { RefreshCw, Share2 } from "lucide-react";
 import { formatRelativeTime, type UnifiedActivityEntryDto } from "../types/cloak";
+import { buildPrivacyShieldShareArtifact, type CloakShareArtifact } from "../lib/cloakShare";
+import type { CloakPlatform } from "../lib/platform";
 import { useAsyncAction } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { SegmentedControl, StatusPill } from "./Controls";
 import { SectionCard, ShowMoreFooter } from "./primitives";
+
+const CloakShareModal = lazy(() => import("./CloakShareModal").then((m) => ({ default: m.CloakShareModal })));
 
 type SourceFilter = "all" | "door" | "permission" | "spend";
 const statusTone = (s: string): "amber" | "red" | null => ["blocked", "hard_blocked", "denied", "timed_out"].includes(s.toLowerCase()) ? "red" : ["scrubbed", "unresolved", "revoked"].includes(s.toLowerCase()) ? "amber" : null;
@@ -15,15 +19,27 @@ const STATUS_LABELS: Record<string, string> = {
 };
 const statusLabel = (s: string) => STATUS_LABELS[s.toLowerCase()] ?? s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
 
-export function UnifiedActivityPanel() {
+export function UnifiedActivityPanel({ platform = "windows", onAnnounce }: { platform?: CloakPlatform; onAnnounce?: (msg: string) => void } = {}) {
   const [filter, setFilter] = useState<SourceFilter>("all"), [entries, setEntries] = useState<UnifiedActivityEntryDto[]>([]), [visibleLimit, setVisibleLimit] = useState(50);
+  const [shareArtifact, setShareArtifact] = useState<CloakShareArtifact | null>(null);
   const load = useAsyncAction(async (src: SourceFilter) => { setEntries(await cloakIpc.listUnifiedActivity(src)); setVisibleLimit(50); });
   useEffect(() => { void load.run(filter); }, [filter, load.run]);
+
+  const openShieldShare = async () => {
+    let allEntries = entries;
+    if (filter !== "all") {
+      try { allEntries = await cloakIpc.listUnifiedActivity("all"); } catch { allEntries = entries; }
+    }
+    const blockedCount = allEntries.filter((e) => ["blocked", "hard_blocked", "denied"].includes(e.status.toLowerCase())).length;
+    const redactedCount = allEntries.filter((e) => e.status.toLowerCase() === "scrubbed").length;
+    setShareArtifact(buildPrivacyShieldShareArtifact({ blockedCount, redactedCount, totalCount: allEntries.length, platform }));
+  };
 
   return (
     <SectionCard headingId="unified-activity-heading" title="Activity" subtitle="Requests from connected apps, permission decisions, and cloud spend receipts. Prompts and secrets are not stored." className="p-5 space-y-4"
       actions={<>
         <SegmentedControl ariaLabel="Filter unified activity source" value={filter} onChange={setFilter} options={[{ value: "all", label: "All" }, { value: "door", label: "Apps" }, { value: "permission", label: "Permissions" }, { value: "spend", label: "Spend" }]} />
+        <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => void openShieldShare()}><Share2 aria-hidden="true" className="h-3.5 w-3.5" />Share Shield…</button>
         <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" disabled={load.busy} onClick={() => void load.run(filter)}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${load.busy ? "animate-spin" : ""}`} />Refresh</button>
       </>}>
       {!entries.length ? <p className="py-6 text-center text-[12.5px] text-muted">No activity recorded in this category yet.</p> : (
@@ -41,6 +57,9 @@ export function UnifiedActivityPanel() {
           <ShowMoreFooter shown={visibleLimit} total={entries.length} onMore={() => setVisibleLimit((n) => n + 50)} />
         </>
       )}
+      <Suspense fallback={null}>
+        {shareArtifact && <CloakShareModal artifact={shareArtifact} onClose={() => setShareArtifact(null)} onAnnounce={(m) => onAnnounce?.(m)} />}
+      </Suspense>
     </SectionCard>
   );
 }

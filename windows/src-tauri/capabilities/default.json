@@ -25,6 +25,7 @@
         { "url": "https://regents.sh/cloak" },
         { "url": "https://regents.sh/account/agents" },
         { "url": "https://x.com/regents_sh" },
+        { "url": "https://x.com/intent/tweet*" },
         { "url": "https://github.com/regents-ai/cloak" },
         { "url": "https://github.com/regents-ai/cloak/releases" },
         { "url": "https://github.com/regents-ai/cloak/issues/new" },
