@@ -200,6 +200,23 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
     [state.privateWords],
   );
 
+  useEffect(() => () => {
+    const reqId = activeReqId.current;
+    opToken.current += 1;
+    activeReqId.current = null;
+    if (reqId) void cloakIpc.yukonRead({ op: "cancel", requestId: reqId }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (online || !activeReqId.current) return;
+    const reqId = activeReqId.current;
+    opToken.current += 1;
+    activeReqId.current = null;
+    setBusyLabel(null);
+    void cloakIpc.yukonRead({ op: "cancel", requestId: reqId }).catch(() => {});
+    setNotice("Cancelled in-flight Yukon request because online reads are paused.");
+  }, [online]);
+
   useEffect(() => {
     if (retryUntil === null) return;
     const ms = retryUntil - Date.now();
@@ -682,7 +699,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
             <div className="pt-2 border-t border-hairline flex flex-wrap items-center gap-2">
               {confirmClear ? (
                 <>
-                  <button type="button" className="cloak-btn-primary bg-err text-white text-[12px]" onClick={() => { localStorage.removeItem(YUKON_CACHE_KEY); setCache(emptyCache()); setConfirmClear(false); setNotice("Saved Yukon data cleared."); }}>Confirm clear</button>
+                  <button type="button" className="cloak-btn-primary bg-err text-white text-[12px]" onClick={() => { const reqId = activeReqId.current; opToken.current += 1; activeReqId.current = null; setBusyLabel(null); if (reqId) void cloakIpc.yukonRead({ op: "cancel", requestId: reqId }).catch(() => {}); localStorage.removeItem(YUKON_CACHE_KEY); setCache(emptyCache()); setConfirmClear(false); setNotice("Saved Yukon data cleared."); }}>Confirm clear</button>
                   <button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setConfirmClear(false)}>Keep data</button>
                 </>
               ) : (

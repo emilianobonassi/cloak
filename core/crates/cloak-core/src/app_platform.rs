@@ -1052,7 +1052,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 .map_err(|msg| (400, "local_ai_mcp_error", msg))
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
-        "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, name, args, ctx),
+        "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),
         other => Err((
             400,
             "async_domain_required",

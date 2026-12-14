@@ -557,4 +557,53 @@ fn yukon_app_platform_mcp_tools_enforce_remote_denial_secret_guard_and_ledger_ro
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["entries"][0]["medianMs"], 220.0);
     assert_eq!(listed["entries"][0]["recordedBy"], "Claude Code");
+
+    // MCP checkout inspection MUST confine rootDir inside a user workspace below home_dir,
+    // blocking Cloak data_dir, ~/.ssh, Keychains, home root itself, and system paths.
+    let ssh_dir = home.join(".ssh");
+    let keychain_dir = home.join("Library/Keychains");
+    let nested_data = home.join("Library/Application Support/RegentsCloak");
+    let in_home_data = home.join("cloak-data");
+    let workspace = home.join("projects/mlx-fast");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::create_dir_all(&keychain_dir).unwrap();
+    std::fs::create_dir_all(&nested_data).unwrap();
+    std::fs::create_dir_all(&in_home_data).unwrap();
+    std::fs::create_dir_all(workspace.join("Sources")).unwrap();
+    std::fs::write(ssh_dir.join("id_ed25519"), "fake").unwrap();
+    std::fs::write(data.join("vault.json"), "{}").unwrap();
+    std::fs::write(in_home_data.join("vault.json"), "{}").unwrap();
+    std::fs::write(workspace.join("Sources/kernel.swift"), "// ok\n").unwrap();
+
+    for (label, cur_data, bad_root, eps) in [
+        ("data_dir_outside_home", data.as_path(), data.as_path(), vec!["vault.json"]),
+        ("data_dir_inside_home", in_home_data.as_path(), in_home_data.as_path(), vec!["vault.json"]),
+        ("ssh_dir", data.as_path(), ssh_dir.as_path(), vec!["id_ed25519"]),
+        ("keychain_dir", data.as_path(), keychain_dir.as_path(), vec!["login.keychain-db"]),
+        ("app_support", data.as_path(), nested_data.as_path(), vec!["vault.json"]),
+        ("home_root", data.as_path(), home.as_path(), vec!["projects"]),
+        ("outside_home", data.as_path(), tmp.path(), vec!["data"]),
+    ] {
+        let err = dispatch_domain_mcp_tool_sync(
+            cur_data,
+            &home,
+            "cloak_yukon_inspect_checkout",
+            &json!({ "rootDir": bad_root, "editablePaths": eps }),
+            &local_ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err.1, "yukon_path_forbidden", "expected confinement block for {label}");
+    }
+
+    // Legitimate workspace subdirectory inside home_dir succeeds.
+    let ok = dispatch_domain_mcp_tool_sync(
+        &data,
+        &home,
+        "cloak_yukon_inspect_checkout",
+        &json!({ "rootDir": workspace, "editablePaths": ["Sources"] }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(ok["manifestVerified"], false);
+    assert_eq!(ok["files"][0]["id"], "Sources/kernel.swift");
 }

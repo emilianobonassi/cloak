@@ -771,7 +771,7 @@ fn visit_checkout_target(
     }
     if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with(".env") || lower == ".git" || name.chars().any(char::is_control) {
+        if lower.starts_with(".env") || matches!(lower.as_str(), ".git" | ".ssh" | ".gnupg" | ".aws" | ".kube") || name.chars().any(char::is_control) {
             return Err(err());
         }
     }
@@ -840,6 +840,11 @@ pub fn inspect_checkout(req: YukonCheckoutInspectRequest) -> Result<YukonCheckou
         }
         let folder = if is_arm { "solution-arm" } else { "solution" };
         let target = req.root_dir.join(folder);
+        let target_meta = fs::symlink_metadata(&target)
+            .map_err(|_| YukonError::new("yukon_inspect_failed", format!("Pinned folder '{folder}' not found.")))?;
+        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+            return Err(YukonError::new("yukon_inspect_failed", format!("Pinned '{folder}' must be a real directory.")));
+        }
         visit_checkout_target(&req.root_dir, &target, &mut remaining, &mut entries, &mut seen_ids, &mut files, &mut scan_inputs)?;
         (folder.to_owned(), Some(hash), true)
     } else {
@@ -1004,8 +1009,69 @@ fn guard_ledger_text(raw: &str, max_chars: usize) -> Result<String, (u16, &'stat
     Ok(trimmed.chars().take(max_chars).collect())
 }
 
+fn has_denied_prefix_ci(rel: &Path, denied: &[&[&str]]) -> bool {
+    let segs: Vec<String> = rel.components().filter_map(|c| match c {
+        Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+        _ => None,
+    }).collect();
+    if segs.iter().any(|s| matches!(s.as_str(), ".ssh" | ".gnupg" | ".aws" | ".kube" | ".git") || s.starts_with(".env")) {
+        return true;
+    }
+    denied.iter().any(|prefix| {
+        segs.len() >= prefix.len() && prefix.iter().enumerate().all(|(i, p)| segs[i] == *p)
+    })
+}
+
+fn confine_mcp_checkout_root(
+    root_dir: &Path,
+    editable_paths: &[String],
+    data_dir: &Path,
+    home_dir: &Path,
+) -> Result<PathBuf, (u16, &'static str, String)> {
+    const DENIED_HOME_PREFIXES: &[&[&str]] = &[
+        &[".ssh"], &[".gnupg"], &[".aws"], &[".kube"], &[".docker"], &[".npm"],
+        &[".password-store"], &[".cloak"], &[".config", "gh"], &[".config", "gcloud"],
+        &[".config", "regents-cloak"], &[".config", "cloak"], &[".local", "share", "keyrings"],
+        &["library", "keychains"], &["library", "application support"], &["library", "cookies"],
+        &["library", "preferences"], &["appdata"],
+    ];
+    let deny = |msg: &str| (403, "yukon_path_forbidden", msg.to_owned());
+    let raw = root_dir.to_string_lossy();
+    if raw.trim().is_empty() || !root_dir.is_absolute() || raw.chars().any(char::is_control) {
+        return Err(deny("Checkout rootDir must be an absolute path inside a user workspace directory."));
+    }
+    reject_symlink_path(root_dir).map_err(|_| deny("Checkout rootDir cannot contain symlinks or parent traversal."))?;
+    let meta = fs::symlink_metadata(root_dir).map_err(|_| deny("Checkout rootDir does not exist or is outside permitted user workspaces."))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(deny("Checkout rootDir must be a real directory."));
+    }
+    let canon_root = fs::canonicalize(root_dir).map_err(|_| deny("Could not resolve checkout rootDir."))?;
+    let canon_home = fs::canonicalize(home_dir).map_err(|_| deny("Could not resolve user home directory."))?;
+    if !canon_root.starts_with(&canon_home) || canon_root == canon_home {
+        return Err(deny("Checkout rootDir must be a workspace subdirectory inside the user's home directory."));
+    }
+    if let Ok(canon_data) = fs::canonicalize(data_dir)
+        && (canon_root.starts_with(&canon_data) || canon_data.starts_with(&canon_root))
+    {
+        return Err(deny("Cloak application data directory is blocked from checkout inspection."));
+    }
+    let rel_home = canon_root.strip_prefix(&canon_home).map_err(|_| deny("Checkout rootDir escaped user home."))?;
+    if has_denied_prefix_ci(rel_home, DENIED_HOME_PREFIXES) {
+        return Err(deny("Sensitive credential, keychain, and system directories are blocked from checkout inspection."));
+    }
+    for ep in editable_paths {
+        let rel = validate_relative_scope_path(ep).map_err(|e| (400, e.code(), e.to_string()))?;
+        let combined = rel_home.join(&rel);
+        if has_denied_prefix_ci(&combined, DENIED_HOME_PREFIXES) {
+            return Err(deny("Editable path targets a sensitive credential or system directory."));
+        }
+    }
+    Ok(canon_root)
+}
+
 pub fn dispatch_yukon_mcp_tool(
     data_dir: &Path,
+    home_dir: &Path,
     name: &str,
     args: &Value,
     ctx: &DomainMcpCallContext,
@@ -1042,8 +1108,9 @@ pub fn dispatch_yukon_mcp_tool(
             serde_json::to_value(reply).map_err(|e| (500, "serialize_error", e.to_string()))
         }
         "cloak_yukon_inspect_checkout" => {
-            let req: YukonCheckoutInspectRequest = serde_json::from_value(args.clone())
+            let mut req: YukonCheckoutInspectRequest = serde_json::from_value(args.clone())
                 .map_err(|e| (400, "invalid_params", format!("Invalid checkout inspect parameters: {e}")))?;
+            req.root_dir = confine_mcp_checkout_root(&req.root_dir, &req.editable_paths, data_dir, home_dir)?;
             let reply = inspect_checkout(req).map_err(|e| (400, e.code(), e.to_string()))?;
             serde_json::to_value(reply).map_err(|e| (500, "serialize_error", e.to_string()))
         }
