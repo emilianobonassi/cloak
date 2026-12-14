@@ -646,7 +646,7 @@ mod tests {
         assert!(matches!(verify_receipt_bundle_bytes(&pretty), ReceiptBundleCheck::Intact { entry_count: 1, usage_totals: ReceiptUsageTotals { usage_entry_count: 0, .. }, .. }));
         assert_eq!((verify_receipt_bundle_bytes(b""), verify_receipt_bundle_bytes(b"null")), (ReceiptBundleCheck::Unreadable, ReceiptBundleCheck::Unreadable));
         let text = String::from_utf8(build_at(vec![sample_entry_with_usage()], "2026-12-06T15:35:00Z").to_mac_pretty_json().unwrap()).unwrap();
-        assert_eq!(verify_receipt_bundle_bytes(text.replace("\"schemaVersion\" : 1", "\"schemaVersion\" : 2").as_bytes()), ReceiptBundleCheck::Unsupported { schema_version: 2 });
+        assert_eq!(verify_receipt_bundle_bytes(text.replace("\"schemaVersion\" : 1", "\"schemaVersion\" : 3").as_bytes()), ReceiptBundleCheck::Unsupported { schema_version: 3 });
         let deep = "[".repeat(10_000) + &"]".repeat(10_000);
         assert_eq!(verify_receipt_bundle_bytes(text.replace("\"usage\" : {", &format!("\"usage\" : {deep}, \"x\" : {{")).as_bytes()), ReceiptBundleCheck::Unreadable);
         let c = formal_verification_catalog();

@@ -560,7 +560,7 @@ mod tests {
             ("\"receiptID\" : \"0BADF00D-0000-4000-8000-00000000BEEF\"", "\"receiptID\" : \"0BADF00D000040008000-00000000BEEF\""),
             ("\"release\" : \"0.6.11\",", "\"release\" : \"0.6.11\", \"release\" : \"9\","), ("\"bundleSHA256\" : \"4ae8", "\"bundleSHA256\" : null, \"x\" : \""),
         ] { assert_eq!(check_bytes(file.replace(from, to).as_bytes()), ReceiptCheck::Unreadable, "{from}"); }
-        assert_eq!(check_bytes(file.replace("\"schemaVersion\" : 1", "\"schemaVersion\" : 2").as_bytes()), ReceiptCheck::Unsupported);
+        assert_eq!(check_bytes(file.replace("\"schemaVersion\" : 1", "\"schemaVersion\" : 3").as_bytes()), ReceiptCheck::Unsupported);
         assert!(matches!(check_bytes(file.replacen("{\n", &format!("{{\n  \"extra\" : {deep},\n"), 1).as_bytes()), ReceiptCheck::Intact { .. }));
 
         let mut value: serde_json::Value = serde_json::from_str(&file.replace("C0FFEE00-1234-4ABC-8DEF-001122334455", "c0ffee00-1234-4abc-8def-001122334455")).unwrap();
