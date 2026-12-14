@@ -99,11 +99,15 @@
 
 ## Regression Test Coverage Added (0 Prod LOC)
 
-- **Go (`handoff/companion_v3_test.go`, +256 test LOC):**
-  - `TestApprovalBindingV3LivePolicyEpochDriftAndMonotonicLockdown` — live `policy-epoch-set` drift rejection (`409 policy_epoch_drift` + persisted `"rejected"` status/note), `mesh-lock` clearing active pairing invites, and fail-closed `403` on screenshots, unpause apps, Darkbloom start, and Taskmarket start/resume.
+- **Go (`handoff/companion_v3_test.go`, +302 test LOC):**
+  - `TestApprovalBindingV3LivePolicyEpochDriftAndMonotonicLockdown` — verifies `X-Cloak-Signature` HMAC signing on `GET /v1/approvals/pending`, P-256 `ApprovalBindingV3` signatures with both current (`p256-der-base64:`) and legacy (`ecdsa-p256-sha256=`) prefixes, live `policy-epoch-set` drift rejection (`409 policy_epoch_drift` + persisted `"rejected"` status/note), `mesh-lock` clearing active pairing invites, and fail-closed `403` on screenshots, unpause apps, Darkbloom start, and Taskmarket start/resume.
   - `TestStatusCommandResyncsLivePolicyEpochAfterRespawn` — verifies piggybacked `PolicyEpoch` on `"status"` restores `s.livePolicyEpoch` after helper respawn (`livePolicyEpoch == 0`) and rejects stale approvals (`409 policy_epoch_drift`).
   - `TestDeclinePendingPreservesExistingPairedDevices` — verifies `revoke` with `id: "pending"` clears pending Device 2 while keeping Device 1 paired and authenticated.
   - `TestOfflineAdminBindNoneRevokesWithoutSocketOrTLS` — compiles & spawns `cloak-handoff` with `CLOAK_HANDOFF_BIND=none`, verifies offline status + revoke succeed with zero `.tls.crt`/`.tls.key` artifacts and zero network bind.
+
+### Cross-Repo Wire Parity Verified (`regents-ai/ios @ 8180cd7` & `regents-ai/android @ fde9b03`)
+- Both iOS (`8180cd7`) and Android (`fde9b03`) now emit `p256-der-base64:` P-256 `ApprovalBindingV3` signatures, validate v3 fields fail-closed before biometrics, verify `X-Cloak-Signature` on `GET /v1/approvals/pending`, and confirm `localOnly` on emergency lockdown `200 OK`.
+- Desktop `handoff/companion.go` now signs `GET /v1/approvals/pending` via `writeSignedJSON` and strips legacy `ecdsa-p256-sha256=` alongside `p256-der-base64:` for seamless beta-client upgrades.
 - **Swift (`app/Tests/CloakTests/PhoneCompanionUXTests.swift`, new uncapped Swift Testing suite):**
   - Pairing payload dual LAN/Tailscale URL & JSON lifecycle, malformed origin/fingerprint rejections, Bonjour TXT 64-byte clamping, RFC 3339 variants.
   - `ApprovalBindingV3` wire round-trip (all 7 v3 fields + legacy v1/v2 compatibility), live expiry boundaries (sub-second floor, exact expiry, malformed expiry), stale `PolicyEpoch` drift detection (live + post-rejection) and calm non-jargon copy.
