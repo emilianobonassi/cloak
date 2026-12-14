@@ -24,19 +24,24 @@ impl Default for Rewording {
 }
 impl Rewording {
     pub fn with_governor(governor: Arc<MemoryGovernor>) -> Self { Self { governor: Some(governor), ..Self::default() } }
-    pub fn stop(&self) {
-        self.stop_tx.send_modify(|n| *n = n.wrapping_add(1)); stop_worker(&self.worker);
-        if let Some(gov) = &self.governor { gov.clear_heavy(Some(HeavyModelKind::Rewriter)); }
+    pub fn stop(&self) { let _ = self.stop_confirmed(); }
+    pub fn stop_confirmed(&self) -> bool {
+        self.stop_tx.send_modify(|n| *n = n.wrapping_add(1));
+        let stopped = stop_worker(&self.worker);
+        if stopped && let Some(gov) = &self.governor { gov.clear_heavy(Some(HeavyModelKind::Rewriter)); }
+        stopped
     }
     pub fn close(&self) { self.closed.store(true, Ordering::SeqCst); self.stop(); }
     async fn stop_unfinished_start(&self) {
         let Ok(_starting) = self.starting.try_lock() else { return; };
-        if self.worker.base_url().is_none() { let w = Arc::clone(&self.worker); let _ = tokio::task::spawn_blocking(move || stop_worker(&w)).await; }
+        if self.worker.base_url().is_none() { let w = Arc::clone(&self.worker); let _ = tokio::task::spawn_blocking(move || { let _ = stop_worker(&w); }).await; }
     }
 }
-fn stop_worker(worker: &ManagedLlamaRuntime) {
-    let running = worker.pid().is_some(); worker.stop();
-    if running { session_log::note("reword", "stopped the rewording model"); }
+fn stop_worker(worker: &ManagedLlamaRuntime) -> bool {
+    let was_running = worker.pid().is_some();
+    let stopped = !worker.stop().running;
+    if was_running && stopped { session_log::note("reword", "stopped the rewording model"); }
+    stopped
 }
 
 impl CloakRuntime {
@@ -46,10 +51,16 @@ impl CloakRuntime {
         let (characters, began) = (rewrite::characters(texts), Instant::now());
         let deadline = rewrite::deadline(characters);
         let (model_id, est_bytes) = rewording_model().map_or_else(|_| ("rewording-model".into(), 2_147_483_648), |p| (p.name, p.total_bytes.max(1_073_741_824)));
-        let (_lease, plan) = crate::HeavyLeaseGuard::acquire_with_plan(Arc::clone(&self.memory_governor), HeavyModelKind::Rewriter, &model_id, est_bytes);
-        if plan.evict_previous == Some(HeavyModelKind::LocalChat) || plan.evict_models.iter().any(|(k, _)| *k == HeavyModelKind::LocalChat) {
-            let _ = self.managed_llama.stop(); self.memory_governor.clear_heavy(Some(HeavyModelKind::LocalChat));
-            let _ = self.point_local_upstream();
+        let (_lease, plan) = match crate::HeavyLeaseGuard::try_acquire(Arc::clone(&self.memory_governor), HeavyModelKind::Rewriter, &model_id, est_bytes) {
+            crate::LeaseOutcome::Admitted(guard, plan) => (guard, plan),
+            crate::LeaseOutcome::Denied { reason } | crate::LeaseOutcome::Unavailable(reason) => {
+                session_log::note("reword", format!("memory governor refused rewriter: {reason}"));
+                return Err(RewriteStop::Stopped);
+            }
+        };
+        if let Err(reason) = self.apply_eviction_plan(&plan.evict_model_reservations, &plan.evict_auxiliary_reservations) {
+            session_log::note("reword", format!("could not confirm memory eviction for rewriter: {reason}"));
+            return Err(RewriteStop::Stopped);
         }
         if self.rewording.closed.load(Ordering::SeqCst) || stop_rx.has_changed().unwrap_or(true) { return Err(RewriteStop::Stopped); }
         let outcome = tokio::select! {

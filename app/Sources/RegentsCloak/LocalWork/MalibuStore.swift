@@ -2,6 +2,7 @@ import CloakChat
 import CloakControl
 import Foundation
 import Observation
+import Synchronization
 
 @MainActor
 @Observable
@@ -58,7 +59,7 @@ final class MalibuStore {
 
     private var refreshTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
-    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) -> Result<UInt64, String>
+    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) async -> Result<UInt64, String>
     @ObservationIgnored private let releaseWorkLease: @MainActor (UInt64) -> Void
     private var activeWorkLeaseId: UInt64?
     private var workLeaseDeniedDuringProbe = false
@@ -99,7 +100,7 @@ final class MalibuStore {
     }
 
     init(
-        acquireWorkLease: @escaping @MainActor (UInt64) -> Result<UInt64, String> = { _ in .success(0) },
+        acquireWorkLease: @escaping @MainActor (UInt64) async -> Result<UInt64, String> = { _ in .success(0) },
         releaseWorkLease: @escaping @MainActor (UInt64) -> Void = { _ in }
     ) {
         self.acquireWorkLease = acquireWorkLease
@@ -118,11 +119,11 @@ final class MalibuStore {
         releaseWorkLease(leaseId)
     }
 
-    private func syncWorkLease(running: Bool, fromStatusProbe: Bool = false) {
+    private func syncWorkLease(running: Bool, fromStatusProbe: Bool = false) async {
         if running {
             guard activeWorkLeaseId == nil else { return }
             if fromStatusProbe && workLeaseDeniedDuringProbe { return }
-            switch acquireWorkLease(4 * 1_073_741_824) {
+            switch await acquireWorkLease(4 * 1_073_741_824) {
             case .success(let leaseId):
                 activeWorkLeaseId = leaseId
                 workLeaseDeniedDuringProbe = false
@@ -323,7 +324,7 @@ final class MalibuStore {
                 || lower.contains("\"status\":\"ready\"")
                 || lower.contains("\"status\": \"ready\"")
             hostDaemonRunning = running
-            syncWorkLease(running: running, fromStatusProbe: true)
+            await syncWorkLease(running: running, fromStatusProbe: true)
         }
     }
 
@@ -466,7 +467,7 @@ final class MalibuStore {
         }
         var acquiredLeaseForInstall: UInt64?
         if script.kind == .install, activeWorkLeaseId == nil {
-            switch acquireWorkLease(4 * 1_073_741_824) {
+            switch await acquireWorkLease(4 * 1_073_741_824) {
             case .success(let leaseId):
                 activeWorkLeaseId = leaseId
                 acquiredLeaseForInstall = leaseId
@@ -534,7 +535,7 @@ final class MalibuStore {
         } else {
             if result.exitCode == 0 {
                 hostDaemonRunning = false
-                syncWorkLease(running: false)
+                await syncWorkLease(running: false)
             }
             installerMessage = result.exitCode == 0
                 ? "\(script.kind.title) finished (exit 0)."
@@ -579,183 +580,70 @@ final class MalibuStore {
     }
 
     private static func fetchJSON(url: URL, maxBytes: Int = 2_000_000) async throws -> FetchResult {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.setValue("application/json, text/plain;q=0.9", forHTTPHeaderField: "Accept")
+        var req = URLRequest(url: url); req.httpMethod = "GET"; req.setValue("application/json, text/plain;q=0.9", forHTTPHeaderField: "Accept")
         let (data, http) = try await directSession.cloakBoundedData(for: req, maxBytes: maxBytes)
-        return FetchResult(
-            statusCode: http.statusCode,
-            retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
-            data: data
-        )
+        return FetchResult(statusCode: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After"), data: data)
     }
 
-    private struct ProcessOutput: Sendable {
-        let exitCode: Int32
-        let combinedOutput: String
-    }
+    private struct ProcessOutput: Sendable { let exitCode: Int32; let combinedOutput: String }
 
-    private static func runProcess(
-        executablePath: String,
-        arguments: [String],
-        extraEnvironment: [String: String],
-        useCleanInstallerEnv: Bool = false,
-        stdinData: Data?,
-        timeoutSeconds: TimeInterval
-    ) async -> ProcessOutput {
+    private static func runProcess(executablePath: String, arguments: [String], extraEnvironment: [String: String], useCleanInstallerEnv: Bool = false, stdinData: Data?, timeoutSeconds: TimeInterval) async -> ProcessOutput {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let output = runProcessSync(
-                    executablePath: executablePath,
-                    arguments: arguments,
-                    extraEnvironment: extraEnvironment,
-                    useCleanInstallerEnv: useCleanInstallerEnv,
-                    stdinData: stdinData,
-                    timeoutSeconds: timeoutSeconds
-                )
-                continuation.resume(returning: output)
+                continuation.resume(returning: runProcessSync(executablePath: executablePath, arguments: arguments, extraEnvironment: extraEnvironment, useCleanInstallerEnv: useCleanInstallerEnv, stdinData: stdinData, timeoutSeconds: timeoutSeconds))
             }
         }
     }
 
-    /// Synchronous blocking subprocess helper executed strictly on a GCD worker thread (never in a Swift async task):
-    /// - Closes parent's write end of output pipe immediately after `run()`.
-    /// - Feeds `stdinData` asynchronously and closes stdin pipe so scripts >64 KiB never deadlock.
-    /// - Drains stdout/stderr to EOF under `NSLock`, discarding bytes past `512 KiB` so noisy children never deadlock.
-    private nonisolated static func runProcessSync(
-        executablePath: String,
-        arguments: [String],
-        extraEnvironment: [String: String],
-        useCleanInstallerEnv: Bool,
-        stdinData: Data?,
-        timeoutSeconds: TimeInterval
-    ) -> ProcessOutput {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-
-        let homeURL = FileManager.default.homeDirectoryForCurrentUser
-        let tempURL = FileManager.default.temporaryDirectory
-        let home = homeURL.path
+    private nonisolated static func runProcessSync(executablePath: String, arguments: [String], extraEnvironment: [String: String], useCleanInstallerEnv: Bool, stdinData: Data?, timeoutSeconds: TimeInterval) -> ProcessOutput {
+        let process = Process(); process.executableURL = URL(fileURLWithPath: executablePath); process.arguments = arguments
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser, tempURL = FileManager.default.temporaryDirectory, home = homeURL.path
         if useCleanInstallerEnv {
-            process.environment = VerifiedScriptEnvelope.cleanInstallerEnvironment(
-                homeDirectory: homeURL,
-                temporaryDirectory: tempURL,
-                extra: extraEnvironment
-            )
+            process.environment = VerifiedScriptEnvelope.cleanInstallerEnvironment(homeDirectory: homeURL, temporaryDirectory: tempURL, extra: extraEnvironment)
         } else {
-            var env: [String: String] = [
-                "HOME": home,
-                "TMPDIR": tempURL.path,
-                "PATH": "\(home)/macprovider:\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                "LANG": "en_US.UTF-8",
-            ]
+            var env = ["HOME": home, "TMPDIR": tempURL.path, "PATH": "\(home)/macprovider:\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "LANG": "en_US.UTF-8"]
             for (k, v) in extraEnvironment { env[k] = v }
             process.environment = env
         }
-
-        let outPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = outPipe
-
-        let inPipe: Pipe?
-        if stdinData != nil {
-            let p = Pipe()
-            process.standardInput = p
-            inPipe = p
-        } else {
-            process.standardInput = FileHandle.nullDevice
-            inPipe = nil
-        }
-
-        do {
-            try process.run()
-        } catch {
-            try? outPipe.fileHandleForReading.close()
-            try? outPipe.fileHandleForWriting.close()
-            if let inPipe {
-                try? inPipe.fileHandleForReading.close()
-                try? inPipe.fileHandleForWriting.close()
-            }
+        let outPipe = Pipe(); process.standardOutput = outPipe; process.standardError = outPipe
+        let inPipe: Pipe? = stdinData != nil ? Pipe() : nil
+        process.standardInput = inPipe ?? FileHandle.nullDevice
+        do { try process.run() } catch {
+            try? outPipe.fileHandleForReading.close(); try? outPipe.fileHandleForWriting.close()
+            try? inPipe?.fileHandleForReading.close(); try? inPipe?.fileHandleForWriting.close()
             return ProcessOutput(exitCode: -1, combinedOutput: "Failed to launch \(executablePath): \(error.localizedDescription)")
         }
-
-        // Close parent's unused pipe ends immediately so EOF propagates cleanly.
-        try? outPipe.fileHandleForWriting.close()
-        if let inPipe {
-            try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close(); try? inPipe?.fileHandleForReading.close()
+        if let stdinData, let writeHandle = inPipe?.fileHandleForWriting {
+            DispatchQueue.global(qos: .userInitiated).async { try? writeHandle.write(contentsOf: stdinData); try? writeHandle.close() }
         }
-
-        if let stdinData, let inPipe {
-            let writeHandle = inPipe.fileHandleForWriting
-            DispatchQueue.global(qos: .userInitiated).async {
-                try? writeHandle.write(contentsOf: stdinData)
-                try? writeHandle.close()
-            }
-        }
-
-        final class LockedBuffer: @unchecked Sendable {
-            private let lock = NSLock()
-            private var data = Data()
-            private var truncated = false
-            private let cap: Int
-
-            init(cap: Int) { self.cap = cap }
-
-            func append(_ chunk: Data) {
-                lock.lock()
-                defer { lock.unlock() }
-                if data.count < cap {
-                    let take = min(chunk.count, cap - data.count)
-                    data.append(chunk.prefix(take))
-                    if take < chunk.count { truncated = true }
-                } else {
-                    truncated = true
+        let maxOut = 512 * 1024
+        let buffer = Mutex<(data: Data, truncated: Bool)>((Data(), false))
+        let readHandle = outPipe.fileHandleForReading, readGroup = DispatchGroup(); readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { try? readHandle.close(); readGroup.leave() }
+            while let chunk = try? readHandle.read(upToCount: 16_384), !chunk.isEmpty {
+                buffer.withLock { st in
+                    if st.data.count < maxOut {
+                        let take = min(chunk.count, maxOut - st.data.count)
+                        st.data.append(chunk.prefix(take))
+                        if take < chunk.count { st.truncated = true }
+                    } else { st.truncated = true }
                 }
             }
-
-            func snapshot() -> (data: Data, truncated: Bool) {
-                lock.lock()
-                defer { lock.unlock() }
-                return (data, truncated)
-            }
         }
-
-        let maxOut = 512 * 1024
-        let buffer = LockedBuffer(cap: maxOut)
-        let readHandle = outPipe.fileHandleForReading
-        let readGroup = DispatchGroup()
-        readGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer {
-                try? readHandle.close()
-                readGroup.leave()
-            }
-            // Keep draining to true EOF even past `maxOut` so noisy children never deadlock on a full pipe.
-            while let chunk = try? readHandle.read(upToCount: 16_384), !chunk.isEmpty {
-                buffer.append(chunk)
-            }
-        }
-
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
+        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if process.isRunning {
-            process.terminate()
-            Thread.sleep(forTimeInterval: 0.15)
+            process.terminate(); Thread.sleep(forTimeInterval: 0.15)
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            try? readHandle.close()
-            _ = readGroup.wait(timeout: .now() + 0.5)
+            try? readHandle.close(); _ = readGroup.wait(timeout: .now() + 0.5)
             return ProcessOutput(exitCode: 124, combinedOutput: "Command timed out after \(Int(timeoutSeconds))s.")
         }
-
         _ = readGroup.wait(timeout: .now() + 1.0)
-        let snap = buffer.snapshot()
+        let snap = buffer.withLock { $0 }
         var text = String(decoding: snap.data, as: UTF8.self)
-        if snap.truncated {
-            text += "\n… (output truncated at 512 KiB)"
-        }
+        if snap.truncated { text += "\n… (output truncated at 512 KiB)" }
         return ProcessOutput(exitCode: process.terminationStatus, combinedOutput: text)
     }
 }

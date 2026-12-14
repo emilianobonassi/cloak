@@ -448,13 +448,26 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
         }
         (HandleInner::MemoryGovernor(gov), "acquire_heavy") => { let p = ffi_params!(params; kind: HeavyModelKind, model_id: String, estimated_bytes: u64); val(gov.acquire_heavy(p.kind, p.model_id, p.estimated_bytes, Instant::now())) }
         (HandleInner::MemoryGovernor(gov), "release_heavy") => {
-            let p = ffi_params!(params; kind: HeavyModelKind, #[serde(default)] model_id: Option<String>);
-            if let Some(mid) = p.model_id.as_deref().filter(|s| !s.is_empty()) {
+            let p = ffi_params!(params; kind: HeavyModelKind, #[serde(default)] model_id: Option<String>, #[serde(default)] lease_id: Option<u64>);
+            let released = if let (Some(mid), Some(lid)) = (p.model_id.as_deref().filter(|s| !s.is_empty()), p.lease_id) {
+                gov.release_heavy_with_token(p.kind, mid, lid, Instant::now())
+            } else if let Some(mid) = p.model_id.as_deref().filter(|s| !s.is_empty()) {
                 gov.release_heavy_model(p.kind, mid, Instant::now());
+                true
             } else {
                 gov.release_heavy(p.kind, Instant::now());
-            }
-            Ok(json!({ "released": true }))
+                true
+            };
+            Ok(json!({ "released": released }))
+        }
+        (HandleInner::MemoryGovernor(gov), "restore_unconfirmed_evictions") => {
+            let p = ffi_params!(
+                params;
+                #[serde(default)] heavy: Vec<cloak_core::EvictedModelReservation>,
+                #[serde(default)] auxiliaries: Vec<cloak_core::EvictedAuxiliaryReservation>
+            );
+            gov.restore_unconfirmed_evictions(&p.heavy, &p.auxiliaries, Instant::now());
+            Ok(json!({ "restored": true }))
         }
         (HandleInner::MemoryGovernor(gov), "clear_heavy") => { gov.clear_heavy(ffi_params!(params; kind: Option<HeavyModelKind>).kind); Ok(json!({ "cleared": true })) }
         (HandleInner::MemoryGovernor(gov), "acquire_auxiliary") => {
@@ -475,6 +488,8 @@ pub fn invoke(handle: u64, op: &str, params: Value) -> FfiResult {
                     "acquired": true,
                     "evictModels": plan.evict_models,
                     "evictAuxiliaries": plan.evict_auxiliaries,
+                    "evictModelReservations": plan.evict_model_reservations,
+                    "evictAuxiliaryReservations": plan.evict_auxiliary_reservations,
                     "preemptWorkLeases": plan.preempt_work_leases,
                     "preemptWorkLeaseTokens": plan.preempt_work_lease_tokens,
                 })),
@@ -719,13 +734,39 @@ mod work_lease_tests {
         .unwrap();
         assert!(fg["blockedByInFlight"].is_null());
         assert_eq!(fg["awaitingWorkPreemption"], json!(false));
+        let fg_lease_id = fg["leaseId"].as_u64().unwrap();
+        assert!(fg_lease_id > 0);
 
-        invoke(
+        // Stale lease token MUST NOT release active heavy slot.
+        let wrong_heavy_rel = invoke(
             h,
             "release_heavy",
-            json!({ "kind": "localChat", "modelId": "qwen-8b" }),
+            json!({ "kind": "localChat", "modelId": "qwen-8b", "leaseId": fg_lease_id + 1 }),
         )
         .unwrap();
+        assert_eq!(wrong_heavy_rel["released"], json!(false));
+
+        let ok_heavy_rel = invoke(
+            h,
+            "release_heavy",
+            json!({ "kind": "localChat", "modelId": "qwen-8b", "leaseId": fg_lease_id }),
+        )
+        .unwrap();
+        assert_eq!(ok_heavy_rel["released"], json!(true));
+
+        // Restoring an unconfirmed eviction retains conservative accounting in the snapshot.
+        invoke(
+            h,
+            "restore_unconfirmed_evictions",
+            json!({
+                "heavy": [],
+                "auxiliaries": [{ "kind": "supertonicVoice", "estimatedBytes": 2 * gib }]
+            }),
+        )
+        .unwrap();
+        let snap = invoke(h, "snapshot", json!({})).unwrap();
+        assert_eq!(snap["activeAuxiliaryBytes"], json!(2 * gib));
+
         let rel = invoke(h, "release_work_lease", json!({ "kind": "malibu" })).unwrap();
         assert_eq!(rel["released"], json!(false));
         assert!(close(h));

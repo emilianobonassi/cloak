@@ -184,7 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 else { UserDefaults.standard.set(try? JSONEncoder().encode($0), forKey: key) }
             },
             acquireWorkLease: { bytes in
-                switch Launch.supervisor.acquireWorkLease(.antseed, estimatedBytes: bytes) {
+                switch await Launch.supervisor.acquireWorkLease(.antseed, estimatedBytes: bytes) {
                 case .acquired(let leaseId, _): .success(leaseId)
                 case .denied(let reason): .failure("Insufficient memory: \(reason)")
                 case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
@@ -213,7 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Malibu CLI currently lacks an automated pause/stop command, so declare its lease
                 // non-preemptible: MemoryGovernor enforces single-GPU mutual exclusion & accounts for
                 // its RAM honestly without falsely claiming foreground AI paused the Malibu process.
-                switch Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes, preemptibility: "nonPreemptible") {
+                switch await Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes, preemptibility: "nonPreemptible") {
                 case .acquired(let leaseId, _): .success(leaseId)
                 case .denied(let reason): .failure("Insufficient memory: \(reason)")
                 case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
@@ -250,7 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             qosPolicy: { AppSettings.servingQoSPolicy(in: .standard) },
             hostCondition: { AppDelegate.liveServingHostCondition() },
             acquireWorkLease: { bytes in
-                switch Launch.supervisor.acquireWorkLease(.darkbloom, estimatedBytes: bytes) {
+                switch await Launch.supervisor.acquireWorkLease(.darkbloom, estimatedBytes: bytes) {
                 case .acquired(let leaseId, _): .success(leaseId)
                 case .denied(let reason): .failure("Insufficient memory: \(reason)")
                 case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")

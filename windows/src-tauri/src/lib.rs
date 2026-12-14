@@ -289,17 +289,55 @@ impl cloak_core::NeuralSpanDetector for AutoReloadNeuralPii {
     fn detect_spans(&self, text: &str) -> Result<Vec<cloak_core::NeuralSpan>, cloak_core::NeuralDetectionError> { self.ensure_loaded(); self.0.detect_spans(text) }
 }
 
-pub(crate) struct HeavyLeaseGuard { governor: Arc<cloak_core::MemoryGovernor>, kind: cloak_core::HeavyModelKind }
+pub(crate) enum LeaseOutcome<G, P> { Admitted(G, P), Denied { reason: String }, Unavailable(String) }
+
+pub(crate) struct HeavyLeaseGuard {
+    governor: Arc<cloak_core::MemoryGovernor>,
+    kind: cloak_core::HeavyModelKind,
+    model_id: String,
+    lease_id: u64,
+}
 impl HeavyLeaseGuard {
-    pub(crate) fn acquire(governor: Arc<cloak_core::MemoryGovernor>, kind: cloak_core::HeavyModelKind, model_id: &str, estimated_bytes: u64) -> Self {
-        Self::acquire_with_plan(governor, kind, model_id, estimated_bytes).0
-    }
-    pub(crate) fn acquire_with_plan(governor: Arc<cloak_core::MemoryGovernor>, kind: cloak_core::HeavyModelKind, model_id: &str, estimated_bytes: u64) -> (Self, cloak_core::AcquireHeavyPlan) {
+    pub(crate) fn try_acquire(
+        governor: Arc<cloak_core::MemoryGovernor>,
+        kind: cloak_core::HeavyModelKind,
+        model_id: &str,
+        estimated_bytes: u64,
+    ) -> LeaseOutcome<Self, cloak_core::AcquireHeavyPlan> {
         let plan = governor.acquire_heavy(kind, model_id, estimated_bytes, Instant::now());
-        (Self { governor, kind }, plan)
+        if plan.awaiting_work_preemption {
+            return LeaseOutcome::Denied { reason: "Another background workload must finish shutting down before loading this model.".into() };
+        }
+        if let Some(blocker) = plan.blocked_by_in_flight {
+            return LeaseOutcome::Denied { reason: format!("Insufficient memory: {blocker:?} is currently occupying the memory budget.") };
+        }
+        if plan.lease_id == 0 {
+            return LeaseOutcome::Unavailable("Memory coordinator returned an invalid heavy lease token.".into());
+        }
+        LeaseOutcome::Admitted(Self { governor, kind, model_id: model_id.into(), lease_id: plan.lease_id }, plan)
     }
 }
-impl Drop for HeavyLeaseGuard { fn drop(&mut self) { self.governor.release_heavy(self.kind, Instant::now()); } }
+impl Drop for HeavyLeaseGuard {
+    fn drop(&mut self) { self.governor.release_heavy_with_token(self.kind, &self.model_id, self.lease_id, Instant::now()); }
+}
+
+pub(crate) struct AuxiliaryLeaseGuard { governor: Arc<cloak_core::MemoryGovernor>, kind: cloak_core::AuxiliaryRuntimeKind }
+impl AuxiliaryLeaseGuard {
+    pub(crate) fn try_acquire(
+        governor: Arc<cloak_core::MemoryGovernor>,
+        kind: cloak_core::AuxiliaryRuntimeKind,
+        estimated_bytes: u64,
+        priority: cloak_core::LeasePriority,
+    ) -> LeaseOutcome<Self, cloak_core::AcquireAuxiliaryPlan> {
+        match governor.try_acquire_auxiliary(kind, estimated_bytes, priority, Instant::now()) {
+            Ok(plan) => LeaseOutcome::Admitted(Self { governor, kind }, plan),
+            Err(denied) => LeaseOutcome::Denied { reason: denied.reason },
+        }
+    }
+}
+impl Drop for AuxiliaryLeaseGuard {
+    fn drop(&mut self) { self.governor.release_auxiliary(self.kind, Instant::now()); }
+}
 
 pub(crate) fn open_kv_cache_for_dir(data_dir: &Path) -> EncryptedKvCache {
     let mode = if fs::read_to_string(data_dir.join("kv-cache-mode.txt")).unwrap_or_default().trim() == "sealed" {
@@ -496,6 +534,47 @@ impl CloakRuntime {
     }
 
     pub(crate) fn attach_app_handle(&self, app: AppHandle) { let _ = self.app_handle.set(app); }
+    pub(crate) fn apply_eviction_plan(
+        &self,
+        evict_models: &[cloak_core::EvictedModelReservation],
+        evict_auxiliaries: &[cloak_core::EvictedAuxiliaryReservation],
+    ) -> Result<(), String> {
+        let (mut unconfirmed_heavy, mut unconfirmed_aux) = (Vec::new(), Vec::new());
+        for m in evict_models {
+            match m.kind {
+                cloak_core::HeavyModelKind::LocalChat => {
+                    let st = self.managed_llama.stop();
+                    if !st.running {
+                        self.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
+                        let _ = self.point_local_upstream();
+                    } else { unconfirmed_heavy.push(m.clone()); }
+                }
+                cloak_core::HeavyModelKind::Rewriter => {
+                    if !self.rewording.stop_confirmed() { unconfirmed_heavy.push(m.clone()); }
+                }
+            }
+        }
+        for a in evict_auxiliaries {
+            let confirmed = match a.kind {
+                cloak_core::AuxiliaryRuntimeKind::SupertonicVoice => {
+                    let _ = self.supertonic_voice.unload_if_idle(Duration::ZERO);
+                    !self.supertonic_voice.status().loaded
+                }
+                cloak_core::AuxiliaryRuntimeKind::NeuralPii => {
+                    let _ = self.neural_pii.unload_if_idle(Duration::ZERO);
+                    !matches!(self.neural_pii.status(), cloak_core::NeuralPiiStatus::Ready)
+                }
+                cloak_core::AuxiliaryRuntimeKind::VisionProjector => !self.managed_llama.status().has_vision_mmproj,
+                _ => false,
+            };
+            if !confirmed { unconfirmed_aux.push(a.clone()); }
+        }
+        if !unconfirmed_heavy.is_empty() || !unconfirmed_aux.is_empty() {
+            self.memory_governor.restore_unconfirmed_evictions(&unconfirmed_heavy, &unconfirmed_aux, Instant::now());
+            return Err("Required memory eviction could not be confirmed; keeping existing reservation active.".into());
+        }
+        Ok(())
+    }
     pub(crate) fn emit_apps_changed(&self) { if let Some(app) = self.app_handle.get() { let _ = app.emit(EVENT_APPS_CHANGED, ()); } }
     pub(crate) fn emit_activity_changed(&self) { if let Some(app) = self.app_handle.get() { let _ = app.emit(EVENT_ACTIVITY_CHANGED, ()); } }
 
@@ -2565,7 +2644,13 @@ async fn answer_chat_turn(
             let st = runtime.managed_llama.status();
             if st.running && !st.has_vision_mmproj && let Some(mid) = st.model_id.as_deref()
                 && let Ok(spec) = find_curated_model(mid, None) && inspect_model_on_disk(&default_models_dir(&runtime.data_dir), spec).mmproj_path.is_some()
-            { let _ = start_managed_llama_internal(runtime, mid, true).await; }
+                && let Err(err) = start_managed_llama_internal(runtime, mid, true).await
+            {
+                return Ok(ChatTurnResponse {
+                    id: turn_id, route: DoorRoute::Local, model: request.model, timestamp: now, failure: Some(ChatTurnFailure::NotSent),
+                    reply: format!("Could not load vision support within memory limits: {err}"), ..Default::default()
+                });
+            }
         }
         let local_ctx = if request.omit_local_context { None } else { local_memory::build_local_context_prefix(&runtime.data_dir, &cfg) };
         let messages = local_chat_messages(local_ctx.as_deref(), turn.rag_context.as_deref(), turn.history, turn.prompt, &request.attachments);
@@ -2756,12 +2841,23 @@ async fn dispatch_local_loopback(runtime: &CloakRuntime, cfg: &CloakConfig, requ
         }
     };
     if let Some((kind, base_url, model, built_in)) = target && let Ok(client) = LocalLoopbackClient::new(&base_url) {
-        let _lease = built_in.then(|| {
+        let mut _lease = None;
+        if built_in {
             let st = runtime.managed_llama.status();
             let mid = st.model_id.as_deref().unwrap_or(&model);
             let est = find_curated_model(mid, None).map_or(4_294_967_296, |s| (s.memory_gib.max(1.0) * 1_073_741_824.0) as u64);
-            HeavyLeaseGuard::acquire(Arc::clone(&runtime.memory_governor), cloak_core::HeavyModelKind::LocalChat, mid, est)
-        });
+            match HeavyLeaseGuard::try_acquire(Arc::clone(&runtime.memory_governor), cloak_core::HeavyModelKind::LocalChat, mid, est) {
+                LeaseOutcome::Admitted(guard, plan) => {
+                    if let Err(reason) = runtime.apply_eviction_plan(&plan.evict_model_reservations, &plan.evict_auxiliary_reservations) {
+                        return LocalReply { reply: reason, model, guarantees: vec![STAYED_LOCAL.into(), kind, "$0.00".into()], failure: Some(ChatTurnFailure::NotSent), stopped: false };
+                    }
+                    _lease = Some(guard);
+                }
+                LeaseOutcome::Denied { reason } | LeaseOutcome::Unavailable(reason) => {
+                    return LocalReply { reply: reason, model, guarantees: vec![STAYED_LOCAL.into(), kind, "$0.00".into()], failure: Some(ChatTurnFailure::NotSent), stopped: false };
+                }
+            }
+        }
         let body = serde_json::to_vec(&local_request_body(&model, messages, cfg.response_effort, built_in)).unwrap_or_default();
         let location = if built_in { STAYED_LOCAL } else { "Location unverified" };
         let guarantees = vec![location.into(), kind.clone(), "$0.00".into()];
@@ -3979,20 +4075,41 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
     if let Some(draft) = user_ov.as_ref().and_then(|o| o.spec_draft_model.clone()).filter(|p| p.is_file()) { cfg.draft_model_path = Some(draft); cfg.draft_max = Some(8); }
     else if let Some(dp) = drafter_path { cfg.draft_model_path = Some(dp); cfg.draft_max = Some(8); cfg.spec_type = drafter_spec_type; }
     cfg.sleep_idle = runtime.door_state.config().free_memory.after();
-    let plan = runtime.memory_governor.acquire_heavy(cloak_core::HeavyModelKind::LocalChat, &resolved_id, est_bytes, Instant::now());
-    if plan.evict_previous == Some(cloak_core::HeavyModelKind::Rewriter) || plan.evict_models.iter().any(|(k, _)| *k == cloak_core::HeavyModelKind::Rewriter) { runtime.rewording.stop(); }
-    let has_mmproj = cfg.mmproj_path.is_some();
-    if has_mmproj { runtime.memory_governor.acquire_auxiliary(cloak_core::AuxiliaryRuntimeKind::VisionProjector, 512 << 20, Instant::now()); }
+    let (_heavy_guard, plan) = match HeavyLeaseGuard::try_acquire(Arc::clone(&runtime.memory_governor), cloak_core::HeavyModelKind::LocalChat, &resolved_id, est_bytes) {
+        LeaseOutcome::Admitted(guard, plan) => (guard, plan),
+        LeaseOutcome::Denied { reason } | LeaseOutcome::Unavailable(reason) => return Err(AppError::Model(reason)),
+    };
+    let clear_if_unstarted = || {
+        if !runtime.managed_llama.status().running {
+            runtime.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
+        }
+    };
+    if let Err(err) = runtime.apply_eviction_plan(&plan.evict_model_reservations, &plan.evict_auxiliary_reservations) {
+        clear_if_unstarted();
+        return Err(AppError::Model(err));
+    }
+    let _vision_guard = if cfg.mmproj_path.is_some() {
+        match AuxiliaryLeaseGuard::try_acquire(Arc::clone(&runtime.memory_governor), cloak_core::AuxiliaryRuntimeKind::VisionProjector, 512 << 20, cloak_core::LeasePriority::ForegroundUser) {
+            LeaseOutcome::Admitted(guard, aux_plan) => {
+                if let Err(err) = runtime.apply_eviction_plan(&aux_plan.evict_model_reservations, &aux_plan.evict_auxiliary_reservations) {
+                    clear_if_unstarted();
+                    return Err(AppError::Model(err));
+                }
+                Some(guard)
+            }
+            LeaseOutcome::Denied { reason } | LeaseOutcome::Unavailable(reason) => {
+                clear_if_unstarted();
+                return Err(AppError::Model(reason));
+            }
+        }
+    } else { None };
     let status = runtime.managed_llama.start(cfg).await.map_err(|e| {
         runtime.memory_governor.clear_heavy(Some(cloak_core::HeavyModelKind::LocalChat));
-        if has_mmproj { runtime.memory_governor.release_auxiliary(cloak_core::AuxiliaryRuntimeKind::VisionProjector, Instant::now()); }
         let _ = runtime.point_local_upstream();
         session_log::note("model", format!("could not start {display_name}: {e:?}"));
         AppError::Model(e.to_string())
     })?;
     let _ = runtime.point_local_upstream();
-    runtime.memory_governor.release_heavy(cloak_core::HeavyModelKind::LocalChat, Instant::now());
-    if has_mmproj { runtime.memory_governor.release_auxiliary(cloak_core::AuxiliaryRuntimeKind::VisionProjector, Instant::now()); }
     session_log::note("model", format!("started {display_name}{}", if load_vision_mmproj { " (vision mmproj)" } else { "" }));
     Ok((status, display_name))
 }
@@ -5420,8 +5537,13 @@ mod tests {
         let snap = rt.memory_governor.snapshot();
         assert_eq!((snap.active_heavy, snap.pressure_evictions), (None, 1));
         {
-            let _guard = HeavyLeaseGuard::acquire(Arc::clone(&rt.memory_governor), cloak_core::HeavyModelKind::Rewriter, "reword-2b", 2_000_000_000);
+            let LeaseOutcome::Admitted(_guard, _) = HeavyLeaseGuard::try_acquire(Arc::clone(&rt.memory_governor), cloak_core::HeavyModelKind::Rewriter, "reword-2b", 2_000_000_000) else { panic!("expected rewriter lease admission"); };
             assert_eq!((rt.memory_governor.snapshot().active_heavy, rt.memory_governor.sweep_idle(Instant::now() + Duration::from_secs(600)).0), (Some(cloak_core::HeavyModelKind::Rewriter), None));
+            // Oversized admission MUST fail closed and never construct a guard that drops the active lease.
+            rt.memory_governor.set_memory_budget(4_000_000_000, 0, 0, 0);
+            assert!(matches!(HeavyLeaseGuard::try_acquire(Arc::clone(&rt.memory_governor), cloak_core::HeavyModelKind::LocalChat, "huge-70b", 8_000_000_000), LeaseOutcome::Denied { .. }));
+            assert!(matches!(AuxiliaryLeaseGuard::try_acquire(Arc::clone(&rt.memory_governor), cloak_core::AuxiliaryRuntimeKind::VisionProjector, 3_000_000_000, cloak_core::LeasePriority::ForegroundUser), LeaseOutcome::Denied { .. }));
+            assert_eq!(rt.memory_governor.snapshot().active_heavy, Some(cloak_core::HeavyModelKind::Rewriter));
         }
         assert_eq!(rt.memory_governor.sweep_idle(Instant::now() + Duration::from_secs(600)).0, Some(cloak_core::HeavyModelKind::Rewriter));
     }
@@ -5623,7 +5745,6 @@ mod tests {
         let mut cfg = CloakConfig::default();
         cfg.set_security_profile(SecurityProfile::PrivateCloud);
         cfg.offline_session_enforced = true;
-
         // Offline session MUST coerce PolicySnapshot securityProfile to localOnly.
         let snap = run_agent_home_action(&rt.data_dir, &cfg, false, "policy_snapshot", json!({})).unwrap();
         assert_eq!(snap["policyEpoch"], json!(1));
