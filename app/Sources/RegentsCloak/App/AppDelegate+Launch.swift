@@ -345,6 +345,7 @@ extension AppDelegate {
                 let dimensions: PolicyDimensions
             }
             let dir = Launch.layout.support.path
+            _ = try? await PersonalAgentHomeClient.reconcileJobsOnStartup(dataDir: dir)
             for await snap in Observations({
                 PolicySyncSnapshot(
                     rawProfile: AppSettings.standard.securityProfile.rawValue,

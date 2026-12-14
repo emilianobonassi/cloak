@@ -60,7 +60,7 @@ macro_rules! rt_cmds {
     (emit $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$app:ident, $rt:ident| $b:expr;)*) => { $(tauri_emit_cmd!($n($($a: $t),*) -> $r, |$app, $rt| $b);)* };
 }
 
-mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
+mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod offline_data; mod orbio; mod parity_070; mod phone_companion; mod pins; mod platform_io;
@@ -513,6 +513,9 @@ impl CloakRuntime {
         let memory_governor = Arc::new(cloak_core::MemoryGovernor::default());
         memory_governor.set_heavy_idle_timeout(door_state.config().free_memory.after());
         if let Some(gib) = detect_system_memory_gib() { memory_governor.set_memory_budget(gib.saturating_mul(1_073_741_824), if gib >= 24 { 2u64 << 30 } else { 1u64 << 30 }, 0, 2u64 << 30); }
+        if let Ok(mut journal) = cloak_core::JobJournal::open(&data_dir) {
+            let _ = journal.reconcile_abandoned_jobs(cloak_core::current_runtime_session_id(), Utc::now());
+        }
         Self {
             bridge_journal: Mutex::new(BridgeTransferJournal::in_data_dir(&data_dir)), arc_bridge_journal: Mutex::new(ArcBridgeJournal::in_data_dir(&data_dir)),
             hyperv_supervisor: Arc::new(HyperVGuestSupervisor::new(&data_dir)), kv_cache: Mutex::new(Arc::new(open_kv_cache_for_dir(&data_dir))),
@@ -3302,9 +3305,11 @@ async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtim
 }
 #[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
-    if matches!(action.as_str(), "proposal_approve_handoff" | "siwa_grant_approve") {
+    if matches!(action.as_str(), "proposal_approve_handoff" | "handoff_recover" | "siwa_grant_approve") {
         let prompt = if action == "siwa_grant_approve" {
             "Confirm it's you to approve this SIWA agent access grant."
+        } else if action == "handoff_recover" {
+            "Confirm it's you to recover and finish this approved Agent Home proposal."
         } else {
             "Confirm it's you to approve and save this Agent Home proposal."
         };
@@ -3316,12 +3321,12 @@ async fn agent_home_action(action: String, params: Value, app: AppHandle, runtim
     }
     let dir = runtime.data_dir.clone();
     let cfg = runtime.door_state.config();
-    let tor_running = runtime.tor_manager.socks_addr().is_some();
-    tokio::task::spawn_blocking(move || run_agent_home_action(&dir, &cfg, tor_running, &action, params))
+    let ctx = agent_home_policy::host_policy_context(&runtime, &cfg);
+    tokio::task::spawn_blocking(move || run_agent_home_action(&dir, &cfg, &ctx, &action, params))
         .await
         .map_err(|e| AppError::InvalidInput(format!("agent_home join error: {e}")))?
 }
-fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, action: &str, params: Value) -> Result<Value, AppError> {
+fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy::HostPolicyContext, action: &str, params: Value) -> Result<Value, AppError> {
     let now = Utc::now();
     let map_err = |e: cloak_core::AgentHomeError| AppError::InvalidInput(format!("{}: {e}", e.code()));
     fn to_val(v: impl serde::Serialize) -> Result<Value, AppError> {
@@ -3332,16 +3337,6 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
         Uuid::parse_str(raw).map_err(|e| AppError::InvalidInput(format!("invalid {key}: {e}")))
     };
     let effective_profile = if cfg.offline_session_enforced { SecurityProfile::LocalOnly } else { cfg.security_profile() };
-    let live_dims = || cloak_core::PolicyDimensions {
-        security_profile: effective_profile,
-        apps_paused: cfg.door_paused,
-        offline_session_enforced: cfg.offline_session_enforced,
-        tor_running,
-        require_tor_for_cloud: cfg.firewall_snapshot.token_tor,
-        require_tor_for_work: cfg.firewall_snapshot.token_tor,
-        firewall_level: format!("{:?}", FirewallLevel::detect(&cfg.firewall_snapshot)).to_lowercase(),
-        ..Default::default()
-    };
     let owner = cloak_core::Principal {
         principal_id: Uuid::nil(),
         kind: cloak_core::PrincipalKind::Owner,
@@ -3350,7 +3345,7 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
         harness_id: None,
     };
     match action {
-        "policy_snapshot" => to_val(cloak_core::PolicyEpochStore::open(dir).observe(live_dims(), now).map_err(map_err)?),
+        "policy_snapshot" => to_val(agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?),
         "pack_list" => to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.list_packs().map_err(map_err)?),
         "pack_upsert" => {
             let pack: cloak_core::ProjectContextPack = serde_json::from_value(params.get("pack").cloned().unwrap_or(Value::Null)).map_err(|e| AppError::InvalidInput(format!("invalid pack: {e}")))?;
@@ -3362,13 +3357,23 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
         "proposal_approve_handoff" => {
             let pid = parse_uuid("proposalId")?;
             let hash = params.get("expectedProposalHash").and_then(Value::as_str).ok_or_else(|| AppError::InvalidInput("expectedProposalHash is required".into()))?;
-            let live = cloak_core::PolicyEpochStore::open(dir).observe(live_dims(), now).map_err(map_err)?;
+            let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
             if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
                 && live.policy_epoch != expected_epoch
             {
                 return Err(AppError::InvalidInput(format!("policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}", live.policy_epoch)));
             }
             to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.approve_staged_handoff_proposal(pid, hash, &owner, &live, now).map_err(map_err)?)
+        }
+        "handoff_recover" => {
+            let pid = parse_uuid("proposalId")?;
+            let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
+            if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
+                && live.policy_epoch != expected_epoch
+            {
+                return Err(AppError::InvalidInput(format!("policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}", live.policy_epoch)));
+            }
+            to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.recover_handoff_commit_authorized(pid, &owner, &live, now).map_err(map_err)?)
         }
         "proposal_deny" => {
             let pid = parse_uuid("proposalId")?;
@@ -3377,10 +3382,14 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
         }
         "handoff_read_verified" => to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.read_verified_handoff(parse_uuid("projectId")?, parse_uuid("artifactId")?).map_err(map_err)?),
         "pending_proposals" => {
-            let epoch = cloak_core::PolicyEpochStore::open(dir).current(now).map_err(map_err)?.map(|s| s.policy_epoch).unwrap_or(0);
-            to_val(cloak_core::collect_pending_proposals(dir, effective_profile, cfg.offline_session_enforced, epoch))
+            let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
+            to_val(cloak_core::collect_pending_proposals(dir, effective_profile, cfg.offline_session_enforced, live.policy_epoch))
         }
         "job_list" => to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.list().map_err(map_err)?),
+        "job_reconcile_startup" => {
+            let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or_else(cloak_core::current_runtime_session_id);
+            to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.reconcile_abandoned_jobs(session_id, now).map_err(map_err)?)
+        }
         "job_request_stop" => to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.request_stop(parse_uuid("jobId")?, now).map_err(map_err)?),
         "job_confirm_stop" => to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.confirm_stop(parse_uuid("jobId")?, now).map_err(map_err)?),
         "receipt_list" => {
@@ -3402,7 +3411,7 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
                 .get("expectedProposalHash")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::InvalidInput("expectedProposalHash is required".into()))?;
-            let live = cloak_core::PolicyEpochStore::open(dir).observe(live_dims(), now).map_err(map_err)?;
+            let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
             if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
                 && expected_epoch > 0
                 && live.policy_epoch != expected_epoch
@@ -5745,17 +5754,20 @@ mod tests {
         let mut cfg = CloakConfig::default();
         cfg.set_security_profile(SecurityProfile::PrivateCloud);
         cfg.offline_session_enforced = true;
+        let ctx = agent_home_policy::host_policy_context(&rt, &cfg);
+
         // Offline session MUST coerce PolicySnapshot securityProfile to localOnly.
-        let snap = run_agent_home_action(&rt.data_dir, &cfg, false, "policy_snapshot", json!({})).unwrap();
+        let snap = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "policy_snapshot", json!({})).unwrap();
         assert_eq!(snap["policyEpoch"], json!(1));
         assert_eq!(snap["securityProfile"], json!("localOnly"));
         assert_eq!(snap["offlineSessionEnforced"], json!(true));
+        assert_eq!(snap["servingEnabled"], json!(false));
 
         let project_id = Uuid::new_v4();
         let pack = run_agent_home_action(
             &rt.data_dir,
             &cfg,
-            false,
+            &ctx,
             "pack_upsert",
             json!({ "pack": { "projectId": project_id, "name": "Win Pack", "updatedAt": Utc::now().to_rfc3339() } }),
         )
@@ -5775,16 +5787,16 @@ mod tests {
             .rehearse_handoff(&agent, &live, project_id, "Win Handoff", "# Windows\nVerified.", Utc::now())
             .unwrap();
 
-        let pending = run_agent_home_action(&rt.data_dir, &cfg, false, "pending_proposals", json!({})).unwrap();
+        let pending = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "pending_proposals", json!({})).unwrap();
         assert_eq!(pending["pendingCount"], json!(1));
-        let draft = run_agent_home_action(&rt.data_dir, &cfg, false, "proposal_draft", json!({ "proposalId": prop.proposal_id })).unwrap();
+        let draft = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "proposal_draft", json!({ "proposalId": prop.proposal_id })).unwrap();
         assert_eq!(draft["verified"], json!(true));
 
         // Mismatched expectedPolicyEpoch MUST fail closed!
         assert!(run_agent_home_action(
             &rt.data_dir,
             &cfg,
-            false,
+            &ctx,
             "proposal_approve_handoff",
             json!({ "proposalId": prop.proposal_id, "expectedProposalHash": prop.proposal_hash, "expectedPolicyEpoch": 99 }),
         )
@@ -5794,13 +5806,23 @@ mod tests {
         let committed = run_agent_home_action(
             &rt.data_dir,
             &cfg,
-            false,
+            &ctx,
             "proposal_approve_handoff",
             json!({ "proposalId": prop.proposal_id, "expectedProposalHash": prop.proposal_hash, "expectedPolicyEpoch": 1 }),
         )
         .unwrap();
         assert_eq!(committed["job"]["state"], json!("completed"));
-        let receipts = run_agent_home_action(&rt.data_dir, &cfg, false, "receipt_list", json!({ "limit": 10 })).unwrap();
+        // B4: handoff_recover is reachable through Tauri action and idempotently returns the completed commit.
+        let recovered = run_agent_home_action(
+            &rt.data_dir,
+            &cfg,
+            &ctx,
+            "handoff_recover",
+            json!({ "proposalId": prop.proposal_id, "expectedPolicyEpoch": 1 }),
+        )
+        .unwrap();
+        assert_eq!(recovered["artifact"]["artifactId"], committed["artifact"]["artifactId"]);
+        let receipts = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "receipt_list", json!({ "limit": 10 })).unwrap();
         assert_eq!(receipts.as_array().map(|a| a.len()), Some(1));
         assert_eq!(receipts[0]["verified"], json!(true));
 
@@ -5819,13 +5841,13 @@ mod tests {
                 Some("Check status".into()),
             )
             .unwrap();
-        let unified = run_agent_home_action(&rt.data_dir, &cfg, false, "pending_proposals", json!({})).unwrap();
+        let unified = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "pending_proposals", json!({})).unwrap();
         assert_eq!(unified["countsByDomain"]["siwa"], json!(1));
         assert!(
             run_agent_home_action(
                 &rt.data_dir,
                 &cfg,
-                false,
+                &ctx,
                 "siwa_grant_approve",
                 json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": "sha256:bad", "expectedPolicyEpoch": 1 }),
             )
@@ -5834,12 +5856,31 @@ mod tests {
         let approved = run_agent_home_action(
             &rt.data_dir,
             &cfg,
-            false,
+            &ctx,
             "siwa_grant_approve",
             json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": siwa_prop.proposal_hash, "expectedPolicyEpoch": 1 }),
         )
         .unwrap();
         assert_eq!(approved["proposal"]["status"], json!("approved"));
         assert!(approved["grant"]["grantId"].is_string());
+
+        // B5: Public request_stop -> confirm_stop succeeds across separate JobJournal::open calls!
+        let live_job_id = Uuid::new_v4();
+        cloak_core::JobJournal::open(&rt.data_dir)
+            .unwrap()
+            .upsert(cloak_core::DurableJob {
+                job_id: live_job_id,
+                principal_id: agent.principal_id,
+                op_id: "win.test.stop".into(),
+                state: cloak_core::JobState::Running,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                ..Default::default()
+            })
+            .unwrap();
+        let req = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "job_request_stop", json!({ "jobId": live_job_id })).unwrap();
+        assert_eq!(req["state"], json!("stopRequested"));
+        let conf = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "job_confirm_stop", json!({ "jobId": live_job_id })).unwrap();
+        assert_eq!(conf["state"], json!("stopped"));
     }
 }

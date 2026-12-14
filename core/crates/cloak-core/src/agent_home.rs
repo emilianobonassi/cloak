@@ -608,6 +608,22 @@ pub enum JobState {
     Cancelled,
 }
 
+impl JobState {
+    /// Returns `true` only for completed/finalized history safe to prune when the journal reaches capacity.
+    /// Active, stopping, unconfirmed, suspended, reconciling, and partially completed jobs are NEVER pruned.
+    pub const fn is_terminal_prunable(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled | Self::Stopped)
+    }
+}
+
+/// Process-stable owner session identifier used to distinguish live jobs from crashed prior sessions.
+pub fn current_runtime_session_id() -> &'static str {
+    static SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION_ID.get_or_init(|| format!("pid:{}:{}", std::process::id(), Uuid::new_v4()))
+}
+
+const MAX_JOB_JOURNAL_ENTRIES: usize = 500;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DurableJob {
@@ -619,6 +635,8 @@ pub struct DurableJob {
     pub project_id: Option<Uuid>,
     pub op_id: String,
     pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session_id: Option<String>,
     #[serde(default)]
     pub spend_reservation_ids: Vec<Uuid>,
     pub device_reservation_id: Option<Uuid>,
@@ -638,25 +656,36 @@ pub struct JobJournal {
 }
 
 impl JobJournal {
+    /// Opens the durable job journal strictly read-only / side-effect free.
+    /// Crash reconciliation MUST be invoked explicitly at startup via [`Self::reconcile_abandoned_jobs`].
     pub fn open(data_dir: &Path) -> Result<Self, AgentHomeError> {
         let path = data_dir.join("jobs").join("journal.json");
-        let mut store = SyncedJsonStore::<Vec<DurableJob>>::open(path, "JobJournal", "jobs-journal");
+        let store = SyncedJsonStore::<Vec<DurableJob>>::open(path, "JobJournal", "jobs-journal");
         if let Some(reason) = store.corrupt_reason() {
             return Err(AgentHomeError::Storage(reason.to_string()));
         }
-        let now = Utc::now();
-        if store.data.iter().any(|j| matches!(j.state, JobState::Running | JobState::StopRequested)) {
-            store.mutate_locked(AgentHomeError::Storage, |jobs| {
-                for job in jobs.iter_mut() {
-                    if matches!(job.state, JobState::Running | JobState::StopRequested) {
-                        job.state = JobState::Reconciling;
-                        job.updated_at = now;
-                    }
-                }
-                Ok(())
-            })?;
-        }
         Ok(Self { store })
+    }
+
+    /// Explicit startup crash recovery: transitions only `Running` / `StopRequested` jobs owned by
+    /// a different (abandoned) session to `Reconciling`, leaving live work in `active_session_id` intact.
+    pub fn reconcile_abandoned_jobs(
+        &mut self,
+        active_session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DurableJob>, AgentHomeError> {
+        self.store.mutate_locked(AgentHomeError::Storage, |jobs| {
+            let mut transitioned = Vec::new();
+            for job in jobs.iter_mut() {
+                let abandoned = job.owner_session_id.as_deref() != Some(active_session_id);
+                if abandoned && matches!(job.state, JobState::Running | JobState::StopRequested) {
+                    job.state = JobState::Reconciling;
+                    job.updated_at = now;
+                    transitioned.push(job.clone());
+                }
+            }
+            Ok(transitioned)
+        })
     }
 
     pub fn list(&self) -> Result<Vec<DurableJob>, AgentHomeError> {
@@ -664,14 +693,26 @@ impl JobJournal {
         corrupt.map_or(Ok(jobs), |r| Err(AgentHomeError::Storage(r)))
     }
 
-    pub fn upsert(&mut self, job: DurableJob) -> Result<DurableJob, AgentHomeError> {
+    pub fn upsert(&mut self, mut job: DurableJob) -> Result<DurableJob, AgentHomeError> {
+        if matches!(job.state, JobState::Queued | JobState::Running | JobState::StopRequested)
+            && job.owner_session_id.is_none()
+        {
+            job.owner_session_id = Some(current_runtime_session_id().to_string());
+        }
         self.store.mutate_locked(AgentHomeError::Storage, |jobs| {
             if let Some(existing) = jobs.iter_mut().find(|j| j.job_id == job.job_id) {
                 *existing = job.clone();
-            } else {
-                jobs.insert(0, job.clone());
-                jobs.truncate(500);
+                return Ok(job);
             }
+            while jobs.len() >= MAX_JOB_JOURNAL_ENTRIES {
+                let Some(prune_idx) = jobs.iter().rposition(|j| j.state.is_terminal_prunable()) else {
+                    return Err(AgentHomeError::Storage(format!(
+                        "job_journal_capacity_full: all {MAX_JOB_JOURNAL_ENTRIES} durable job slots hold active or recoverable work."
+                    )));
+                };
+                jobs.remove(prune_idx);
+            }
+            jobs.insert(0, job.clone());
             Ok(job)
         })
     }
@@ -786,15 +827,20 @@ impl ExecutionReceiptRecord {
     }
 
     /// Lists and cryptographically verifies Ed25519 execution receipts from `<data_dir>/job-records/receipt-*.json`.
-    /// Read-only; rejects symlinks and bounds file size fail-closed.
+    /// Scans all matching receipt filenames regardless of directory order or unrelated files, returning the
+    /// deterministic newest `limit` receipts sorted by `(recorded_at DESC, receipt_id DESC)`.
     pub fn list_verified(data_dir: &Path, limit: usize) -> Result<Vec<VerifiedReceiptEntry>, AgentHomeError> {
         let dir = data_dir.join("job-records");
         if !dir.exists() {
             return Ok(Vec::new());
         }
         check_no_symlinks(&dir)?;
+        let cap = limit.clamp(1, 200);
+        let sort_entries = |v: &mut Vec<VerifiedReceiptEntry>| {
+            v.sort_by_key(|a| std::cmp::Reverse((a.receipt.payload.recorded_at, a.receipt.payload.receipt_id)));
+        };
         let mut entries = Vec::new();
-        for item in fs::read_dir(&dir)?.take(500) {
+        for item in fs::read_dir(&dir)? {
             let Ok(item) = item else { continue };
             let name = item.file_name();
             let Some(name_str) = name.to_str() else { continue };
@@ -806,9 +852,13 @@ impl ExecutionReceiptRecord {
             let Ok(receipt) = serde_json::from_slice::<ExecutionReceiptRecord>(&bytes) else { continue };
             let verified = receipt.verify();
             entries.push(VerifiedReceiptEntry { receipt, verified });
+            if entries.len() > cap.saturating_mul(4) {
+                sort_entries(&mut entries);
+                entries.truncate(cap);
+            }
         }
-        entries.sort_by_key(|a| std::cmp::Reverse(a.receipt.payload.recorded_at));
-        entries.truncate(limit.clamp(1, 200));
+        sort_entries(&mut entries);
+        entries.truncate(cap);
         Ok(entries)
     }
 }
@@ -1427,6 +1477,20 @@ impl ProjectContextPackStore {
         Ok(fresh)
     }
 
+    /// Owner-authorized recovery entry point exposed over FFI and Tauri.
+    pub fn recover_handoff_commit_authorized(
+        &mut self,
+        proposal_id: Uuid,
+        approver: &Principal,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<HandoffCommitOutcome, AgentHomeError> {
+        ensure(approver.kind == PrincipalKind::Owner, || {
+            AgentHomeError::denied("owner_required", "Only the Mac/PC owner may trigger handoff commit recovery.")
+        })?;
+        self.recover_handoff_commit(proposal_id, live_policy, now)
+    }
+
     /// Recovers or reconciles an approved handoff commit across filesystem errors or restarts.
     /// Uses stable `(proposal_id, artifact_id, job_id, receipt_id)` stored in `JobJournal`
     /// so repeated recovery attempts converge idempotently to one artifact, one receipt, and one pack entry.
@@ -1716,19 +1780,33 @@ impl ProjectContextPackStore {
             .as_ref()
             .is_some_and(|p| p.policy_epoch != live_policy.policy_epoch || p.posture_hash != live_policy.posture_hash);
 
-        let mut journal = JobJournal::open(&self.data_dir)?;
-        let (artifact_id, job_id, receipt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-
-        // Pre-record durable Queued intent with stable IDs BEFORE claiming Pending -> Approved
-        // so even a crash immediately after the proposal status flip is recoverable via JobJournal.
+        // Check Pending status BEFORE writing any durable intent to JobJournal so non-pending calls
+        // never create duplicate or orphaned jobs.
         let pre_proposal = self
             .list_proposals()?
             .into_iter()
             .find(|p| p.proposal_id == proposal_id)
             .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        ensure(pre_proposal.status == ProposalStatus::Pending, || {
+            AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", pre_proposal.status))
+        })?;
         let pre_pid = pre_proposal
             .project_id
             .ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+
+        // Reuse ONE durable intent (job_id, artifact_id, receipt_id) per proposal if an earlier
+        // attempt already recorded one, preventing duplicate intents across retries.
+        let mut journal = JobJournal::open(&self.data_dir)?;
+        let existing_intent = journal
+            .list()?
+            .into_iter()
+            .find(|j| j.proposal_id == Some(proposal_id) && j.op_id == pre_proposal.op_id);
+        let (artifact_id, job_id, receipt_id) = existing_intent
+            .as_ref()
+            .and_then(|j| j.checkpoint_json.as_ref().and_then(|v| serde_json::from_value::<HandoffCommitCheckpoint>(v.clone()).ok()))
+            .map(|cp| (cp.artifact_id, cp.job_id, cp.receipt_id))
+            .unwrap_or_else(|| (Uuid::new_v4(), existing_intent.as_ref().map_or_else(Uuid::new_v4, |j| j.job_id), Uuid::new_v4()));
+
         let checkpoint = HandoffCommitCheckpoint {
             proposal_id,
             project_id: pre_pid,
@@ -1759,53 +1837,55 @@ impl ProjectContextPackStore {
             project_id: Some(pre_pid),
             op_id: pre_proposal.op_id.clone(),
             state: JobState::Queued,
+            owner_session_id: Some(current_runtime_session_id().to_string()),
             checkpoint_json: Some(serde_json::to_value(&checkpoint).map_err(|e| AgentHomeError::Storage(e.to_string()))?),
-            created_at: now,
+            created_at: existing_intent.as_ref().map_or(now, |j| j.created_at),
             updated_at: now,
             ..Default::default()
         })?;
 
         // Atomically verify approval, exact title+content proposal_hash, and claim Pending -> Approved under lock.
-        // Return Ok(Err(err)) when marking Stale so SyncedJsonStore persists the Stale transition atomically!
-        let claimed: Result<(Proposal, ProjectContextPack), AgentHomeError> = self.store.mutate_locked(AgentHomeError::Storage, |s| {
-            let prop_idx = s.proposals.iter().position(|p| p.proposal_id == proposal_id).ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
-            if s.proposals[prop_idx].status != ProposalStatus::Pending {
-                return Err(AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", s.proposals[prop_idx].status)));
-            }
-            if persisted_drifted {
-                s.proposals[prop_idx].status = ProposalStatus::Stale;
-                return Ok(Err(AgentHomeError::integrity("policy_epoch_drift", "Caller PolicySnapshot is stale against persisted PolicyEpochStore.")));
-            }
-            let pid = s.proposals[prop_idx].project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
-            let pack = s.packs.iter().find(|p| p.project_id == pid).cloned().ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {pid}")))?;
-            if let Err(err) = s.proposals[prop_idx].verify_approval(live_policy, &pack.pack_sha256, expected_proposal_hash, approver, now) {
-                if matches!(err.code(), "policy_epoch_drift" | "state_snapshot_drift") {
-                    s.proposals[prop_idx].status = ProposalStatus::Stale;
-                    return Ok(Err(err));
+        // Every rejected claim path (whether marking Stale or returning Err) transitions intent_job -> Failed.
+        let claim_result: Result<Result<(Proposal, ProjectContextPack), AgentHomeError>, AgentHomeError> =
+            self.store.mutate_locked(AgentHomeError::Storage, |s| {
+                let prop_idx = s.proposals.iter().position(|p| p.proposal_id == proposal_id).ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+                if s.proposals[prop_idx].status != ProposalStatus::Pending {
+                    return Err(AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", s.proposals[prop_idx].status)));
                 }
-                return Err(err);
-            }
-            let expected_sha = s.proposals[prop_idx].touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
-            ensure(content_sha256 == expected_sha, || AgentHomeError::integrity("content_digest_mismatch", "Committed handoff bytes differ from rehearsed proposal."))?;
-            let live_prefixed_sha = format!("sha256:{content_sha256}");
-            s.proposals[prop_idx].verify_approval_binding_v3(
-                live_policy,
-                crate::approval_contract::ApprovalStage::FinalPublish,
-                &live_prefixed_sha,
-                0,
-                now,
-            )?;
-            let recomputed = handoff_proposal_hash(pack.project_id, &pack.pack_sha256, &slug, clean_title, &content_sha256, live_policy)?;
-            ensure(recomputed == s.proposals[prop_idx].proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Committed title or payload differs from rehearsed proposalHash."))?;
-            if let Some(binding) = s.proposals[prop_idx].approval_binding_v3.as_mut() {
-                binding.approving_principal_id = approver.principal_id;
-            }
-            s.proposals[prop_idx].status = ProposalStatus::Approved;
-            Ok(Ok((s.proposals[prop_idx].clone(), pack)))
-        })?;
-        let (_proposal, _pack) = match claimed {
-            Ok(pair) => pair,
-            Err(err) => {
+                if persisted_drifted {
+                    s.proposals[prop_idx].status = ProposalStatus::Stale;
+                    return Ok(Err(AgentHomeError::integrity("policy_epoch_drift", "Caller PolicySnapshot is stale against persisted PolicyEpochStore.")));
+                }
+                let pid = s.proposals[prop_idx].project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+                let pack = s.packs.iter().find(|p| p.project_id == pid).cloned().ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {pid}")))?;
+                if let Err(err) = s.proposals[prop_idx].verify_approval(live_policy, &pack.pack_sha256, expected_proposal_hash, approver, now) {
+                    if matches!(err.code(), "policy_epoch_drift" | "state_snapshot_drift") {
+                        s.proposals[prop_idx].status = ProposalStatus::Stale;
+                        return Ok(Err(err));
+                    }
+                    return Err(err);
+                }
+                let expected_sha = s.proposals[prop_idx].touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
+                ensure(content_sha256 == expected_sha, || AgentHomeError::integrity("content_digest_mismatch", "Committed handoff bytes differ from rehearsed proposal."))?;
+                let live_prefixed_sha = format!("sha256:{content_sha256}");
+                s.proposals[prop_idx].verify_approval_binding_v3(
+                    live_policy,
+                    crate::approval_contract::ApprovalStage::FinalPublish,
+                    &live_prefixed_sha,
+                    0,
+                    now,
+                )?;
+                let recomputed = handoff_proposal_hash(pack.project_id, &pack.pack_sha256, &slug, clean_title, &content_sha256, live_policy)?;
+                ensure(recomputed == s.proposals[prop_idx].proposal_hash, || AgentHomeError::integrity("proposal_hash_mismatch", "Committed title or payload differs from rehearsed proposalHash."))?;
+                if let Some(binding) = s.proposals[prop_idx].approval_binding_v3.as_mut() {
+                    binding.approving_principal_id = approver.principal_id;
+                }
+                s.proposals[prop_idx].status = ProposalStatus::Approved;
+                Ok(Ok((s.proposals[prop_idx].clone(), pack)))
+            });
+        let (_proposal, _pack) = match claim_result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) | Err(err) => {
                 intent_job.state = JobState::Failed;
                 intent_job.updated_at = now;
                 let _ = journal.upsert(intent_job);
@@ -2296,14 +2376,25 @@ mod approval_binding_v3_enforcement_tests {
                 ..Default::default()
             })
             .unwrap();
-        // Reopening JobJournal transitions interrupted Running -> Reconciling automatically.
+        // Explicit startup crash reconciliation transitions interrupted Running -> Reconciling.
+        let reconciled = JobJournal::open(dir.path())
+            .unwrap()
+            .reconcile_abandoned_jobs("restarted-session", now)
+            .unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].state, JobState::Reconciling);
         let r1 = store.recover_handoff_commit(rec_prop.proposal_id, &policy, now).unwrap();
         assert_eq!(r1.artifact.artifact_id, art_id);
         assert_eq!(r1.receipt.payload.receipt_id, rcpt_id);
         assert_eq!(r1.job.state, JobState::Completed);
         // Repeated recovery MUST NOT duplicate artifact, receipt, or pack entry.
-        let r2 = store.recover_handoff_commit(rec_prop.proposal_id, &policy, now).unwrap();
+        let r2 = store.recover_handoff_commit_authorized(rec_prop.proposal_id, &owner, &policy, now).unwrap();
         assert_eq!(r2.artifact.file_name, r1.artifact.file_name);
+        // Non-owner cannot trigger recovery.
+        assert_eq!(
+            store.recover_handoff_commit_authorized(rec_prop.proposal_id, &proposer, &policy, now).unwrap_err().code(),
+            "owner_required"
+        );
         let matching_entries = store
             .get_pack(pack.project_id)
             .unwrap()
@@ -2312,5 +2403,129 @@ mod approval_binding_v3_enforcement_tests {
             .filter(|a| a.artifact_id == art_id)
             .count();
         assert_eq!(matching_entries, 1);
+
+        // B4: Rejected claim (wrong hash) transitions single durable intent -> Failed (no orphan Queued),
+        // and retrying on same Pending proposal reuses the exact same job_id without creating duplicates.
+        let retry_prop = store
+            .rehearse_handoff(&proposer, &policy, pack.project_id, "Retry Note", "Retry body.", now)
+            .unwrap();
+        assert!(store.commit_handoff_from_approved_proposal(
+            retry_prop.proposal_id, "sha256:wrong", &owner, &proposer, &policy, "Retry Note", "Retry body.", now
+        ).is_err());
+        let jobs_after_fail: Vec<_> = JobJournal::open(dir.path()).unwrap().list().unwrap()
+            .into_iter().filter(|j| j.proposal_id == Some(retry_prop.proposal_id)).collect();
+        assert_eq!(jobs_after_fail.len(), 1);
+        assert_eq!(jobs_after_fail[0].state, JobState::Failed);
+        let first_job_id = jobs_after_fail[0].job_id;
+        let ok_retry = store.approve_staged_handoff_proposal(
+            retry_prop.proposal_id, &retry_prop.proposal_hash, &owner, &policy, now
+        ).unwrap();
+        assert_eq!(ok_retry.job.job_id, first_job_id);
+        let jobs_after_ok: Vec<_> = JobJournal::open(dir.path()).unwrap().list().unwrap()
+            .into_iter().filter(|j| j.proposal_id == Some(retry_prop.proposal_id)).collect();
+        assert_eq!(jobs_after_ok.len(), 1);
+        // Re-committing an already Approved proposal fails closed without inserting a duplicate job.
+        assert_eq!(
+            store.approve_staged_handoff_proposal(retry_prop.proposal_id, &retry_prop.proposal_hash, &owner, &policy, now).unwrap_err().code(),
+            "proposal_not_pending"
+        );
+        assert_eq!(
+            JobJournal::open(dir.path()).unwrap().list().unwrap().into_iter().filter(|j| j.proposal_id == Some(retry_prop.proposal_id)).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn b5_b6_b8_journal_open_retention_and_receipt_selection_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Utc::now();
+        let pid = Uuid::new_v4();
+
+        // B5: open() and list() MUST NOT mutate Running / StopRequested; request_stop -> reopen -> confirm_stop works!
+        let mut j = JobJournal::open(dir.path()).unwrap();
+        let active_id = Uuid::new_v4();
+        let old_session_id = Uuid::new_v4();
+        j.upsert(DurableJob {
+            job_id: active_id, principal_id: pid, op_id: "test.op".into(), state: JobState::Running,
+            owner_session_id: Some("session-live".into()), created_at: base, updated_at: base, ..Default::default()
+        }).unwrap();
+        j.upsert(DurableJob {
+            job_id: old_session_id, principal_id: pid, op_id: "test.op".into(), state: JobState::Running,
+            owner_session_id: Some("session-dead".into()), created_at: base, updated_at: base, ..Default::default()
+        }).unwrap();
+        // Plain open() leaves both Running!
+        let listed = JobJournal::open(dir.path()).unwrap().list().unwrap();
+        assert_eq!(listed.iter().find(|x| x.job_id == active_id).unwrap().state, JobState::Running);
+        assert_eq!(listed.iter().find(|x| x.job_id == old_session_id).unwrap().state, JobState::Running);
+        // request_stop -> fresh open() -> confirm_stop succeeds!
+        JobJournal::open(dir.path()).unwrap().request_stop(active_id, base).unwrap();
+        let confirmed = JobJournal::open(dir.path()).unwrap().confirm_stop(active_id, base).unwrap();
+        assert_eq!(confirmed.state, JobState::Stopped);
+        // Startup reconcile transitions ONLY abandoned session-dead job, never session-live!
+        let reconciled = JobJournal::open(dir.path()).unwrap().reconcile_abandoned_jobs("session-live", base).unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].job_id, old_session_id);
+        assert_eq!(reconciled[0].state, JobState::Reconciling);
+
+        // B6: Nonterminal / recoverable jobs survive >500 terminal inserts; >500 nonterminal fails closed.
+        let mut j6 = JobJournal::open(dir.path()).unwrap();
+        let protected_id = Uuid::new_v4();
+        j6.upsert(DurableJob {
+            job_id: protected_id, principal_id: pid, op_id: "protected.op".into(), state: JobState::PartialCompleted,
+            created_at: base, updated_at: base, ..Default::default()
+        }).unwrap();
+        for idx in 0..520 {
+            j6.upsert(DurableJob {
+                job_id: Uuid::new_v4(), principal_id: pid, op_id: format!("done.{idx}"), state: JobState::Completed,
+                created_at: base, updated_at: base, ..Default::default()
+            }).unwrap();
+        }
+        let all_jobs = j6.list().unwrap();
+        assert_eq!(all_jobs.len(), MAX_JOB_JOURNAL_ENTRIES);
+        assert!(all_jobs.iter().any(|x| x.job_id == protected_id), "PartialCompleted job must never be pruned");
+        assert!(all_jobs.iter().any(|x| x.job_id == old_session_id), "Reconciling job must never be pruned");
+
+        let full_dir = tempfile::tempdir().unwrap();
+        let mut jf = JobJournal::open(full_dir.path()).unwrap();
+        for idx in 0..MAX_JOB_JOURNAL_ENTRIES {
+            jf.upsert(DurableJob {
+                job_id: Uuid::new_v4(), principal_id: pid, op_id: format!("live.{idx}"), state: JobState::Running,
+                created_at: base, updated_at: base, ..Default::default()
+            }).unwrap();
+        }
+        assert!(jf.upsert(DurableJob {
+            job_id: Uuid::new_v4(), principal_id: pid, op_id: "overflow".into(), state: JobState::Running,
+            created_at: base, updated_at: base, ..Default::default()
+        }).is_err());
+
+        // B8: >500 receipts + unrelated files deterministically returns newest valid receipts.
+        let rdir = tempfile::tempdir().unwrap();
+        let jr = rdir.path().join("job-records");
+        fs::create_dir_all(&jr).unwrap();
+        for i in 0..100 {
+            fs::write(jr.join(format!("unrelated-{i:03}.txt")), b"noise").unwrap();
+        }
+        let mut newest_ids = Vec::new();
+        for i in 0..515i64 {
+            let rid = Uuid::new_v4();
+            let ts = base + chrono::Duration::seconds(i);
+            if i >= 510 { newest_ids.push(rid); }
+            ExecutionReceiptRecord::seal(
+                rdir.path(),
+                ExecutionReceiptPayload {
+                    receipt_id: rid, job_id: Uuid::new_v4(), proposal_id: None, principal_id: pid,
+                    project_id: None, op_id: "test.receipt".into(), policy_epoch: 1,
+                    posture_hash: "sha256:test".into(), secret_count: 0, redacted_term_count: 0,
+                    cost_micro_usd: 0, output_digests: vec![], visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly,
+                    recorded_at: ts,
+                },
+            ).unwrap();
+        }
+        let got = ExecutionReceiptRecord::list_verified(rdir.path(), 5).unwrap();
+        assert_eq!(got.len(), 5);
+        newest_ids.reverse();
+        let got_ids: Vec<Uuid> = got.iter().map(|e| e.receipt.payload.receipt_id).collect();
+        assert_eq!(got_ids, newest_ids);
+        assert!(got.iter().all(|e| e.verified));
     }
 }
