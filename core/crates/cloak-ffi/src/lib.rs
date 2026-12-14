@@ -615,9 +615,11 @@ mod tests {
         call_err("models.openface_browse", json!({ "securityProfile": "privateCloud", "offlineSessionEnforced": true }));
         call_err("models.openface_browse", json!({ "securityProfile": "anonCloud", "offlineSessionEnforced": false }));
 
-        // Policy sync enforces OfflineSession fail-closed on models.download_start.
+        // Policy sync enforces OfflineSession fail-closed on models.download_start & narrow-only benchmarks.prepare_submit.
         call_ok("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": true }));
         assert_eq!(call_err("models.download_start", json!({ "modelsDir": dir.path(), "modelId": "smollm2-360m-instruct", "securityProfile": "privateCloud", "offlineSessionEnforced": false }))["code"], "policy_blocked");
+        let dummy_env = json!({ "schema": "cloak-bench/1", "payload_canonical_json": "{}", "payload_sha256": "0", "signature": null });
+        assert_eq!(call_err("benchmarks.prepare_submit", json!({ "envelope": dummy_env, "securityProfile": "privateCloud", "offlineSessionEnforced": false }))["code"], "blocked_by_local_only_profile");
         // Restore online LocalOnly policy for any subsequent tests in the same process.
         let _ = call("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": false }));
     }
@@ -697,5 +699,113 @@ mod tests {
         assert_eq!(opened["ok"], true, "{opened}");
         assert_eq!(opened["result"]["version"], 2);
         assert_eq!(b64_decode(opened["result"]["plaintextBase64"].as_str().unwrap()).unwrap(), br#"{"hello":"world"}"#);
+    }
+
+    #[test]
+    fn benchmarks_ffi_constants_sanitize_sign_verify_store_and_tool_scoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = call_ok("benchmarks.constants", json!({}));
+        assert_eq!(c["schema"], "cloak-bench/1");
+        assert_eq!(c["toolCallCases"].as_array().unwrap().len(), 12);
+        assert_eq!(c["speedMemSuite"]["digest_sha256"].as_str().unwrap().len(), 64);
+
+        assert_eq!(call_ok("benchmarks.is_loopback_url", json!({ "url": "http://127.0.0.1:8742" }))["loopback"], true);
+        assert_eq!(call_ok("benchmarks.is_loopback_url", json!({ "url": "https://api.openai.com" }))["loopback"], false);
+        assert_eq!(call_err("benchmarks.run_start", json!({ "suite": "speed-mem-v1", "endpoint": "https://api.openai.com", "modelId": "gpt-5" }))["code"], "non_loopback_endpoint");
+
+        let payload = json!({
+            "recorded_at": "2026-12-13T19:30:00Z",
+            "machine_slug": "apple-m5-pro-64gb",
+            "hardware": { "chip": "Apple M5 Pro", "chip_family": "M5 Pro", "ram_gib": 64, "gpu_vram_gib": 48, "os": "macOS", "os_version": "26.2", "arch": "arm64", "form_factor": "Mac mini" },
+            "model": { "id": "mlx-community/Qwen4-35B-A3B-4bit", "display_name": "Qwen4-35B-A3B", "maker": "Alibaba", "quantization": "4-bit", "weights_sha256": null, "adapter_name": null, "draft_model": null },
+            "runtime": { "engine": "MLX", "engine_version": "0.24.0", "cloak_version": "0.11.0", "cloak_channel": "macos", "setup_label": "MLX 4-bit" },
+            "suite": c["speedMemSuite"],
+            "metrics": { "headline_value": "121.2 tok/s", "headline_numeric": 121.2, "headline_unit": "tok/s", "decode_tok_s": 121.2, "prefill_tok_s": 890.4, "ttft_ms": 210, "peak_ram_gb": 22.4, "context_tokens": 512, "duration_ms": 14820, "cases_ok": null, "cases_total": null, "tokens_used": 1024, "thermal_state": "nominal", "thinking_enabled": false },
+            "attribution": { "anonymous": true, "handle": null, "x_handle": null, "source_url": null }
+        });
+        assert_eq!(call_ok("benchmarks.validate_payload", json!({ "payload": &payload }))["valid"], true);
+
+        let mut dirty = payload.clone();
+        dirty["model"]["display_name"] = json!("Qwen4\u{001b}35B");
+        assert_eq!(call_err("benchmarks.validate_payload", json!({ "payload": dirty }))["code"], "privacy_violation");
+
+        let canonical = call_ok("benchmarks.canonical_json", json!({ "payload": &payload }))["canonicalJson"].as_str().unwrap().to_string();
+        assert_eq!(call_ok("benchmarks.validate_strict_json", json!({ "canonicalJson": &canonical }))["valid"], true);
+        let injected = format!("{},\"prompt\":\"secret\"}}", &canonical[..canonical.len() - 1]);
+        let unk = call_err("benchmarks.validate_strict_json", json!({ "canonicalJson": injected }));
+        assert_eq!((&unk["code"], &unk["message"]), (&json!("unknown_payload_fields"), &json!("prompt")));
+
+        let key_path = dir.path().join("bench-signing.key");
+        let env = call_ok("benchmarks.sign", json!({ "payload": &payload, "keyPath": &key_path }));
+        let ver = call_ok("benchmarks.verify", json!({ "envelope": &env }));
+        assert_eq!(ver["evidence_tier"], "cloak_signed");
+        let mut tampered = env.clone();
+        tampered["payload_canonical_json"] = json!(env["payload_canonical_json"].as_str().unwrap().replace("121.2", "999.9"));
+        assert_eq!(call_err("benchmarks.verify", json!({ "envelope": tampered }))["code"], "sha256_mismatch");
+
+        let saved = call_ok("benchmarks.store_save", json!({ "benchDir": dir.path(), "envelope": &env }));
+        assert_eq!(call_ok("benchmarks.store_list", json!({ "benchDir": dir.path() })).as_array().unwrap().len(), 1);
+        call_ok("benchmarks.store_record_submission", json!({
+            "benchDir": dir.path(),
+            "payloadSha256": saved["envelope"]["payload_sha256"],
+            "receipt": { "id": "b1", "permalink": "https://regents.sh/cloak/benchmarks/b1", "evidence_tier": "cloak_signed" }
+        }));
+        call_ok("benchmarks.store_delete", json!({ "benchDir": dir.path(), "payloadSha256": saved["envelope"]["payload_sha256"] }));
+        assert_eq!(call_ok("benchmarks.store_list", json!({ "benchDir": dir.path() })).as_array().unwrap().len(), 0);
+
+        assert_eq!(call_ok("benchmarks.score_tool_call", json!({
+            "caseId": "unit_conversion",
+            "response": { "tool_calls": [{ "name": "convert_units", "arguments_json": r#"{"value":42.5,"from_unit":"km","to_unit":"mi"}"# }], "assistant_text": "" }
+        }))["passed"], true);
+        assert_eq!(call_ok("benchmarks.score_tool_call", json!({
+            "caseId": "refusal_missing_arg",
+            "response": { "tool_calls": [], "assistant_text": "Please specify the repo and branch." }
+        }))["passed"], true);
+
+        let err_detail = call_ok("benchmarks.extract_server_error", json!({
+            "bodyBase64": b64_encode(br#"{"error":{"code":"invalid_field","message":"Nested Regents rejection"}}"#)
+        }));
+        assert_eq!(err_detail["detail"], "Nested Regents rejection");
+
+        assert_eq!(call_err("benchmarks.prepare_submit", json!({ "envelope": &env, "securityProfile": "localOnly" }))["code"], "blocked_by_local_only_profile");
+        assert_eq!(call_err("benchmarks.prepare_submit", json!({ "envelope": &env, "securityProfile": "anonCloud" }))["code"], "blocked_by_local_only_profile");
+
+        let req_plan = call_ok("benchmarks.suite_requests", json!({ "suite": "speed-mem-v1", "endpoint": "http://127.0.0.1:8742", "modelId": "mlx-community/Qwen4-35B-A3B-4bit" }));
+        assert_eq!(req_plan["url"], "http://127.0.0.1:8742/v1/chat/completions");
+        assert_eq!(req_plan["bodies"].as_array().unwrap().len(), 1);
+        let mock_env = call_ok("benchmarks.finalize_mock_run", json!({
+            "config": {
+                "suite": "speed-mem-v1", "endpoint": "http://127.0.0.1:8742", "modelId": "mlx-community/Qwen4-35B-A3B-4bit",
+                "runtimeEngine": "MLX", "adapterName": "pi-lora-v1", "cloakVersion": "0.11.0", "cloakChannel": "macos",
+                "thermalState": "nominal", "keyPath": &key_path, "saveBenchDir": dir.path(),
+                "hardwareOverride": payload["hardware"], "attribution": payload["attribution"]
+            },
+            "turns": [{
+                "lines": [
+                    r#"data: {"choices":[{"delta":{"content":"Torn writes "}}]}"#,
+                    r#"data: {"choices":[],"usage":{"prompt_tokens":512,"completion_tokens":64}}"#,
+                    "data: [DONE]"
+                ],
+                "durationMs": 500
+            }]
+        }));
+        let mock_ver = call_ok("benchmarks.verify", json!({ "envelope": &mock_env }));
+        assert_eq!((&mock_ver["evidence_tier"], &mock_ver["payload"]["metrics"]["tokens_used"]), (&json!("cloak_signed"), &json!(576)));
+        assert_eq!(call_ok("benchmarks.store_list", json!({ "benchDir": dir.path() })).as_array().unwrap().len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let decoy = dir.path().join("decoy.key");
+            std::fs::write(&decoy, [7u8; 32]).unwrap();
+            let symlink_key = dir.path().join("symlink.key");
+            std::os::unix::fs::symlink(&decoy, &symlink_key).unwrap();
+            assert_eq!(call_err("benchmarks.ensure_signing_key", json!({ "keyPath": &symlink_key }))["code"], "signing_key_error");
+            let loose_key = dir.path().join("loose.key");
+            std::fs::write(&loose_key, [9u8; 32]).unwrap();
+            std::fs::set_permissions(&loose_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!call_ok("benchmarks.ensure_signing_key", json!({ "keyPath": &loose_key }))["publicKeyB64"].as_str().unwrap().is_empty());
+            assert_eq!(std::fs::metadata(&loose_key).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 }
