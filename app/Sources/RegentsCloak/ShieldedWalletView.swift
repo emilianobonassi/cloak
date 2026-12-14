@@ -126,6 +126,8 @@ struct ShieldedWalletView: View {
             TacitWorkspaceView()
         case .seal:
             SealWorkspaceView()
+        case .zama:
+            ZamaWorkspaceView()
         #endif
         }
     }
@@ -218,6 +220,7 @@ private struct PrivateFundsSidebar: View {
                 #endif
                 sidebarButton(.tacit, symbol: "sparkles.rectangle.stack")
                 sidebarButton(.seal, symbol: "seal.fill")
+                sidebarButton(.zama, symbol: "lock.doc")
             }
             .padding(10)
         }
@@ -300,6 +303,14 @@ private struct PrivateFundsOverviewView: View {
                 badgeColor: .indigo,
                 subtitle: "Post-quantum hash-based SNARK pool (zero ASPs / viewing keys), Aave V3 earn, reclaimable/final sends, and RFQ quotes.",
                 websiteURL: URL(string: "https://sealpool.app")
+            ),
+            PrivateRailCatalogItem(
+                rail: .zama,
+                symbol: "lock.doc",
+                badge: "Sepolia Preview · All modes",
+                badgeColor: .teal,
+                subtitle: "Confidential tokens — encrypted amounts with Cloak review, Access view, and agent proposals (addresses stay public).",
+                websiteURL: URL(string: "https://docs.zama.org")
             ),
         ]
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV

@@ -245,7 +245,19 @@ public final class RuntimePackManager {
         states[id] = computeLocalState(for: id); logger.notice("removed on-demand runtime pack \(id.rawValue, privacy: .public)")
     }
     private func pinsForPack(_ id: Manifest.RuntimePackID) -> [Manifest.Pin] {
-        let fallback: [Manifest.Part] = switch id { case .vmlx: [.vmlxWorker, .vmlxMetallib]; case .linuxVM: [.kernel, .initrd]; case .privacyPoolsV2: [.privacyPoolsNode, .privacyPoolsWorker]; case .zcash: [.zcashWallet]; case .aztec: [.aztecHelper, .aztecProver, .aztecCrs]; case .orbioIncognito: [.orbioNode, .orbioWorker]; case .mlxServe: [.mlxServeBinary, .mlxServeMetallib] }
+        let fallback: [Manifest.Part]
+        switch id {
+        case .vmlx: fallback = [.vmlxWorker, .vmlxMetallib]
+        case .linuxVM: fallback = [.kernel, .initrd]
+        case .privacyPoolsV2: fallback = [.privacyPoolsNode, .privacyPoolsWorker]
+        case .zcash: fallback = [.zcashWallet]
+        case .aztec: fallback = [.aztecHelper, .aztecProver, .aztecCrs]
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        case .zama: fallback = [.zamaNode, .zamaWorker]
+        #endif
+        case .orbioIncognito: fallback = [.orbioNode, .orbioWorker]
+        case .mlxServe: fallback = [.mlxServeBinary, .mlxServeMetallib]
+        }
         return (manifest.pack(id)?.parts ?? fallback).compactMap { manifest.pin(for: $0) }
     }
     private func computeLocalState(for id: Manifest.RuntimePackID) -> PackState {

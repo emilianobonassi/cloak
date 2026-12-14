@@ -111,6 +111,8 @@ pub mod vault;
 pub(crate) mod work_http;
 pub use work_http::{build_https_download_client, build_strict_loopback_client};
 pub mod yukon;
+#[cfg(feature = "dev-private-funds")]
+pub mod zama;
 
 pub use agent_home::{
     AgentHomeError, AgentHomeMcpContext, AuthorityCheckRequest, AuthorityDecision, CapabilityScope,
@@ -129,6 +131,16 @@ pub use agent_task::{
 pub use approval_contract::{
     APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalRevalidationError, ApprovalStage,
     ExecutionRevalidationInput, verify_approval_binding_for_execution,
+};
+#[cfg(feature = "dev-private-funds")]
+pub use zama::{
+    ZAMA_MAINNET_AUDITED, ZAMA_MCP_PROPOSE_TOOLS, ZAMA_MCP_READ_TOOLS, ZamaAgentBalanceGrant,
+    ZamaAgentProposal, ZamaApprovalIntent, ZamaCuratedAsset, ZamaDecryptionGrant,
+    ZamaDecryptionScope, ZamaDeploymentSnapshot, ZamaDisclosureSummary, ZamaEgressDecision,
+    ZamaEndpointRole, ZamaError, ZamaGrantStatus, ZamaJournal, ZamaNetwork, ZamaOperationKind,
+    ZamaOperationPhase, ZamaOperationRecord, ZamaOperatorGrant, ZamaProposalStatus,
+    ZamaTokenObserverPolicy, ZamaWrapperVerificationStatus, dispatch_zama_mcp_tool,
+    evaluate_zama_egress, reviewed_zama_deployment, zama_mcp_tool_definitions,
 };
 pub use agents::{
     AgentAutoWirer, AgentError, ContextMcpWireOutcome, DetectedCodingTool, HarnessLaunchMode,
