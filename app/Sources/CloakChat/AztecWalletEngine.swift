@@ -71,15 +71,31 @@ public enum AztecBrokerPolicy {
         }
         var addr4 = in_addr()
         if inet_pton(AF_INET, host, &addr4) == 1 {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr4, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return true }
+            let canonical = String(decoding: buf.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
+            guard canonical == host else { return true }
             return isBlockedIPv4(hostOrder: UInt32(bigEndian: addr4.s_addr))
         }
-        if inet_aton(host, &addr4) == 1 { return true }
+        if inet_aton(host, &addr4) == 1 || isNonCanonicalNumericHost(host) { return true }
         if host.contains(":") {
             var addr6 = in6_addr()
             guard inet_pton(AF_INET6, host, &addr6) == 1 else { return true }
             return isBlockedIPv6(addr6)
         }
         return false
+    }
+
+    private static func isNonCanonicalNumericHost(_ host: String) -> Bool {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return true }
+        return labels.allSatisfy { label in
+            guard !label.isEmpty else { return false }
+            if label.hasPrefix("0x") {
+                return label.count > 2 && label.dropFirst(2).allSatisfy(\.isHexDigit)
+            }
+            return label.allSatisfy(\.isNumber)
+        }
     }
 
     private static func isBlockedIPv4(hostOrder v: UInt32) -> Bool {
@@ -239,6 +255,13 @@ public struct AztecTransport: Sendable {
         self.stop = stop
         self.isRunning = isRunning
     }
+    private static func canonicalPath(_ url: URL) -> String {
+        if let resolved = Darwin.realpath(url.path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        return url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
     static func prepareDataDirectories(_ dataDirectory: URL) throws(AztecWalletError) -> (data: URL, tmp: URL) {
         let tmpDir = dataDirectory.appending(path: "tmp")
         do {
@@ -247,10 +270,10 @@ public struct AztecTransport: Sendable {
         } catch {
             throw .stopped
         }
-        return (dataDirectory.resolvingSymlinksInPath().standardizedFileURL, tmpDir.resolvingSymlinksInPath().standardizedFileURL)
+        return (URL(filePath: canonicalPath(dataDirectory)), URL(filePath: canonicalPath(tmpDir)))
     }
     public static func sandboxPolicy(dataDirectory: URL) throws(AztecWalletError) -> String {
-        let canonical = dataDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonical = canonicalPath(dataDirectory)
         let unsafe = canonical.utf8.contains { $0 < 0x20 || $0 == 0x22 || $0 == 0x5C || $0 == 0x28 || $0 == 0x29 }
         guard canonical.hasPrefix("/"), !unsafe else { throw .stopped }
         return SandboxedWalletProcess.sandboxPolicy(tunnelPort: nil) + "(deny file-write*)(allow file-write* (literal \"/dev/null\"))(allow file-write* (subpath \"\(canonical)\"))"
@@ -273,34 +296,76 @@ public struct AztecTransport: Sendable {
         let process: Process
         let stdin: FileHandle
         let wakeWrite: FileHandle
-        let streamCont: AsyncStream<Data>.Continuation
-        private let closed = OSAllocatedUnfairLock(initialState: false)
-        init(process: Process, stdin: FileHandle, wakeWrite: FileHandle, streamCont: AsyncStream<Data>.Continuation) {
+        private struct QueueState {
+            var closed = false
+            var buffered: [Data] = []
+            var readers: [CheckedContinuation<Data?, Never>] = []
+        }
+        private let state = OSAllocatedUnfairLock(initialState: QueueState())
+        init(process: Process, stdin: FileHandle, wakeWrite: FileHandle) {
             self.process = process
             self.stdin = stdin
             self.wakeWrite = wakeWrite
-            self.streamCont = streamCont
         }
-        var isRunning: Bool { !closed.withLock { $0 } && process.isRunning }
-        func terminate() {
-            let first = closed.withLock { c -> Bool in
-                if c { return false }
-                c = true
-                return true
+        var isRunning: Bool { !state.withLock { $0.closed } && process.isRunning }
+        func yieldLine(_ line: Data) {
+            let reader: CheckedContinuation<Data?, Never>? = state.withLock { s in
+                guard !s.closed else { return nil }
+                if !s.readers.isEmpty { return s.readers.removeFirst() }
+                s.buffered.append(line)
+                return nil
             }
+            if let reader {
+                reader.resume(returning: line)
+            } else if !isRunning {
+                var copy = line
+                Places.zeroize(&copy)
+            }
+        }
+        func finishLines() {
+            let readers: [CheckedContinuation<Data?, Never>] = state.withLock { s in
+                s.closed = true
+                for i in s.buffered.indices { Places.zeroize(&s.buffered[i]) }
+                s.buffered.removeAll()
+                let pending = s.readers
+                s.readers.removeAll()
+                return pending
+            }
+            readers.forEach { $0.resume(returning: nil) }
+        }
+        func nextLine() async -> Data? {
+            await withCheckedContinuation { cont in
+                let immediate: (ready: Bool, value: Data?) = state.withLock { s in
+                    if !s.buffered.isEmpty { return (true, s.buffered.removeFirst()) }
+                    if s.closed { return (true, nil) }
+                    s.readers.append(cont)
+                    return (false, nil)
+                }
+                if immediate.ready { cont.resume(returning: immediate.value) }
+            }
+        }
+        func terminate() {
+            let (first, readers): (Bool, [CheckedContinuation<Data?, Never>]) = state.withLock { s in
+                if s.closed { return (false, []) }
+                s.closed = true
+                for i in s.buffered.indices { Places.zeroize(&s.buffered[i]) }
+                s.buffered.removeAll()
+                let pending = s.readers
+                s.readers.removeAll()
+                return (true, pending)
+            }
+            readers.forEach { $0.resume(returning: nil) }
             guard first else { return }
             var byte: UInt8 = 1
             _ = Darwin.write(wakeWrite.fileDescriptor, &byte, 1)
             try? wakeWrite.close()
             try? stdin.close()
             if process.isRunning { process.terminate() }
-            streamCont.finish()
         }
         deinit { terminate() }
     }
     private actor PipeActor {
         private let resources: PipeResources
-        private var linesIter: AsyncStream<Data>.AsyncIterator
         private var busy = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
         init(spawned: SandboxedWalletProcess.Spawned) throws(AztecWalletError) {
@@ -311,9 +376,8 @@ public struct AztecTransport: Sendable {
                 if spawned.process.isRunning { spawned.process.terminate() }
                 throw .stopped
             }
-            let (stream, cont) = AsyncStream<Data>.makeStream()
-            self.resources = PipeResources(process: spawned.process, stdin: spawned.stdin, wakeWrite: wake.fileHandleForWriting, streamCont: cont)
-            self.linesIter = stream.makeAsyncIterator()
+            let res = PipeResources(process: spawned.process, stdin: spawned.stdin, wakeWrite: wake.fileHandleForWriting)
+            self.resources = res
             let handles = OwnedReaderHandles(stdout: spawned.stdout, wakeRead: wake.fileHandleForReading)
             DispatchQueue(label: "sh.regents.cloak.aztec.transport.io").async {
                 var readBuf = [UInt8](repeating: 0, count: 65_536)
@@ -323,7 +387,7 @@ public struct AztecTransport: Sendable {
                     Places.zeroize(&readBuf)
                     try? handles.stdout.close()
                     try? handles.wakeRead.close()
-                    cont.finish()
+                    res.finishLines()
                 }
                 let outFD = handles.stdout.fileDescriptor
                 let wakeFD = handles.wakeRead.fileDescriptor
@@ -354,7 +418,7 @@ public struct AztecTransport: Sendable {
                                 }
                                 lineBuf.removeFirst(count + 1)
                                 if lineBuf.isEmpty { lineBuf = Data() }
-                                cont.yield(line)
+                                res.yieldLine(line)
                             }
                         } else if n == 0 || errno != EINTR {
                             break
@@ -388,12 +452,10 @@ public struct AztecTransport: Sendable {
             }
             try Task.checkCancellation()
             try writeLine(line)
-            var iter = linesIter
-            defer { linesIter = iter }
             let res = resources
             while true {
-                let nextLine: Data? = await withTaskCancellationHandler {
-                    await iter.next()
+                let nextLine = await withTaskCancellationHandler {
+                    await res.nextLine()
                 } onCancel: {
                     res.terminate()
                 }
@@ -403,7 +465,12 @@ public struct AztecTransport: Sendable {
                 }
                 if let req = try? JSONDecoder().decode(AztecBrokerRequest.self, from: buf), req.type == "broker_http" {
                     Places.zeroize(&buf)
-                    let reply = AztecBrokerPolicy.rejectDisallowedRequest(req, activeOpId: opId) ?? await broker(req)
+                    let reply: AztecBrokerReply
+                    if let rejected = AztecBrokerPolicy.rejectDisallowedRequest(req, activeOpId: opId) {
+                        reply = rejected
+                    } else {
+                        reply = await broker(req)
+                    }
                     var enc = try JSONEncoder().encode(reply)
                     defer { Places.zeroize(&enc) }
                     try writeLine(enc)
@@ -446,7 +513,12 @@ public actor AztecWalletEngine {
     var approvalKeyHex: String {
         approvalHmacKey.withLock { aztecHex($0) }
     }
-    public var isRunning: Bool { get async { !stopped && (await transport.isRunning()) } }
+    public var isRunning: Bool {
+        get async {
+            guard !stopped else { return false }
+            return await transport.isRunning()
+        }
+    }
     public func stop() async {
         stopped = true
         approvalHmacKey.withLock { key in
