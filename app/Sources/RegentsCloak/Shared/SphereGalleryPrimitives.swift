@@ -165,7 +165,12 @@ final class UnifiedAgentProposalsStore {
             selection.navigate(to: .regents, returnTo: back)
         default:
             ensureVisible(.connectedApps)
-            selection.connectedAppsTab = .permissions
+            if item.tabId == "agentHome" || item.domainId == "agent_home" {
+                selection.selectedAgentHomeProposalID = item.targetId ?? item.id
+                selection.connectedAppsTab = .agentHome
+            } else {
+                selection.connectedAppsTab = .permissions
+            }
             selection.navigate(to: .connectedApps)
         }
     }

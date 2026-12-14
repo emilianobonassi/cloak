@@ -588,6 +588,43 @@ public struct VerifiedHandoffReadResult: Codable, Equatable, Sendable {
     public let privateTermHits: Int
 }
 
+public struct StagedHandoffPreview: Codable, Equatable, Sendable {
+    public let proposal: WorkProposal
+    public let title: String
+    public let content: String
+    public let contentSha256: String
+    public let proposer: AgentPrincipal
+    public let verified: Bool
+}
+
+public struct VerifiedReceiptEntry: Codable, Equatable, Identifiable, Sendable {
+    public let receipt: ExecutionReceiptRecord
+    public let verified: Bool
+    public var id: UUID { receipt.payload.receiptId }
+}
+
+public struct StagedHandoffApproveRequest: Encodable, Sendable {
+    public let dataDir: String
+    public let proposalId: UUID
+    public let expectedProposalHash: String
+    public let approver: AgentPrincipal
+    public let livePolicy: PolicySnapshot
+
+    public init(
+        dataDir: String,
+        proposalId: UUID,
+        expectedProposalHash: String,
+        approver: AgentPrincipal,
+        livePolicy: PolicySnapshot
+    ) {
+        self.dataDir = dataDir
+        self.proposalId = proposalId
+        self.expectedProposalHash = expectedProposalHash
+        self.approver = approver
+        self.livePolicy = livePolicy
+    }
+}
+
 // MARK: - Provider & Work Inbox Interlock Protocols (Locked with Antseed Stage 5)
 
 public struct CapabilityContext: Sendable {
@@ -681,12 +718,69 @@ public enum PersonalAgentHomeClient {
         return try await CloakFFI.invokeDetached("agent_home.policy_snapshot", params: Req(dataDir: dataDir, dimensions: dimensions))
     }
 
+    public static func listPacks(dataDir: String) async throws -> [ProjectContextPack] {
+        try await CloakFFI.invokeDetached("agent_home.pack_list", params: CloakFFIDataDirParams(dataDir: dataDir))
+    }
+
+    public static func getPack(dataDir: String, projectId: UUID) async throws -> ProjectContextPack {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let projectId: UUID
+        }
+        return try await CloakFFI.invokeDetached("agent_home.pack_get", params: Req(dataDir: dataDir, projectId: projectId))
+    }
+
     public static func upsertPack(dataDir: String, pack: ProjectContextPack) async throws -> ProjectContextPack {
         struct Req: Encodable, Sendable {
             let dataDir: String
             let pack: ProjectContextPack
         }
         return try await CloakFFI.invokeDetached("agent_home.pack_upsert", params: Req(dataDir: dataDir, pack: pack))
+    }
+
+    public static func deletePack(dataDir: String, projectId: UUID) async throws -> Bool {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let projectId: UUID
+        }
+        struct Resp: Decodable, Sendable { let deleted: Bool }
+        let resp: Resp = try await CloakFFI.invokeDetached("agent_home.pack_delete", params: Req(dataDir: dataDir, projectId: projectId))
+        return resp.deleted
+    }
+
+    public static func readVerifiedHandoff(dataDir: String, projectId: UUID, artifactId: UUID) async throws -> VerifiedHandoffReadResult {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let projectId: UUID
+            let artifactId: UUID
+        }
+        return try await CloakFFI.invokeDetached("agent_home.handoff_read_verified", params: Req(dataDir: dataDir, projectId: projectId, artifactId: artifactId))
+    }
+
+    public static func listProposals(dataDir: String) async throws -> [WorkProposal] {
+        try await CloakFFI.invokeDetached("agent_home.proposal_list", params: CloakFFIDataDirParams(dataDir: dataDir))
+    }
+
+    public static func inspectStagedHandoff(dataDir: String, proposalId: UUID) async throws -> StagedHandoffPreview {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let proposalId: UUID
+        }
+        return try await CloakFFI.invokeDetached("agent_home.proposal_draft", params: Req(dataDir: dataDir, proposalId: proposalId))
+    }
+
+    public static func approveStagedHandoff(_ request: StagedHandoffApproveRequest) async throws -> HandoffCommitOutcome {
+        try await CloakFFI.invokeDetached("agent_home.proposal_approve_handoff", params: request)
+    }
+
+    public static func denyProposal(dataDir: String, proposalId: UUID, approver: AgentPrincipal, reason: String? = nil) async throws -> WorkProposal {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let proposalId: UUID
+            let approver: AgentPrincipal
+            let reason: String?
+        }
+        return try await CloakFFI.invokeDetached("agent_home.proposal_deny", params: Req(dataDir: dataDir, proposalId: proposalId, approver: approver, reason: reason))
     }
 
     public static func commitHandoff(_ request: HandoffCommitRequest) async throws -> HandoffCommitOutcome {
@@ -703,6 +797,30 @@ public enum PersonalAgentHomeClient {
             let job: DurableJob
         }
         return try await CloakFFI.invokeDetached("agent_home.job_upsert", params: Req(dataDir: dataDir, job: job))
+    }
+
+    public static func requestStopJob(dataDir: String, jobId: UUID) async throws -> DurableJob {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let jobId: UUID
+        }
+        return try await CloakFFI.invokeDetached("agent_home.job_request_stop", params: Req(dataDir: dataDir, jobId: jobId))
+    }
+
+    public static func confirmStopJob(dataDir: String, jobId: UUID) async throws -> DurableJob {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let jobId: UUID
+        }
+        return try await CloakFFI.invokeDetached("agent_home.job_confirm_stop", params: Req(dataDir: dataDir, jobId: jobId))
+    }
+
+    public static func listReceipts(dataDir: String, limit: Int = 50) async throws -> [VerifiedReceiptEntry] {
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let limit: Int
+        }
+        return try await CloakFFI.invokeDetached("agent_home.receipt_list", params: Req(dataDir: dataDir, limit: limit))
     }
 }
 

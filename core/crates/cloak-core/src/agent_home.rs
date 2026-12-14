@@ -709,6 +709,40 @@ impl ExecutionReceiptRecord {
                 && verify_digest_signature(&self.payload_digest, &self.signer_key_id, &self.public_key_b64, &self.signature_b64)
         })
     }
+
+    /// Lists and cryptographically verifies Ed25519 execution receipts from `<data_dir>/job-records/receipt-*.json`.
+    /// Read-only; rejects symlinks and bounds file size fail-closed.
+    pub fn list_verified(data_dir: &Path, limit: usize) -> Result<Vec<VerifiedReceiptEntry>, AgentHomeError> {
+        let dir = data_dir.join("job-records");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        check_no_symlinks(&dir)?;
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&dir)?.take(500) {
+            let Ok(item) = item else { continue };
+            let name = item.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if !name_str.starts_with("receipt-") || !name_str.ends_with(".json") {
+                continue;
+            }
+            let path = item.path();
+            let Ok(bytes) = read_file_no_follow(&path, MAX_HANDOFF_BYTES) else { continue };
+            let Ok(receipt) = serde_json::from_slice::<ExecutionReceiptRecord>(&bytes) else { continue };
+            let verified = receipt.verify();
+            entries.push(VerifiedReceiptEntry { receipt, verified });
+        }
+        entries.sort_by(|a, b| b.receipt.payload.recorded_at.cmp(&a.receipt.payload.recorded_at));
+        entries.truncate(limit.clamp(1, 200));
+        Ok(entries)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedReceiptEntry {
+    pub receipt: ExecutionReceiptRecord,
+    pub verified: bool,
 }
 
 // ---- 2. Lattice Intersection Authority ----
@@ -909,6 +943,30 @@ pub struct VerifiedHandoffReadResult {
     pub private_term_hits: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedHandoffPreview {
+    pub proposal: Proposal,
+    pub title: String,
+    pub content: String,
+    pub content_sha256: String,
+    pub proposer: Principal,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedHandoffDraft {
+    proposal_id: Uuid,
+    project_id: Uuid,
+    title: String,
+    content: String,
+    content_sha256: String,
+    proposal_hash: String,
+    proposer: Principal,
+    created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedPacksState {
@@ -945,6 +1003,26 @@ impl ProjectContextPackStore {
             .into_iter()
             .find(|p| p.project_id == project_id)
             .ok_or_else(|| AgentHomeError::NotFound(format!("ProjectContextPack {project_id}")))
+    }
+
+    pub fn delete_pack(&mut self, project_id: Uuid) -> Result<bool, AgentHomeError> {
+        self.store.mutate_locked(AgentHomeError::Storage, |state| {
+            let before = state.packs.len();
+            state.packs.retain(|p| p.project_id != project_id);
+            Ok(state.packs.len() < before)
+        })
+    }
+
+    pub fn list_proposals(&self) -> Result<Vec<Proposal>, AgentHomeError> {
+        Ok(self.snapshot()?.proposals)
+    }
+
+    fn staged_dir(&self) -> PathBuf {
+        self.data_dir.join("agent-home").join("staged-proposals")
+    }
+
+    fn staged_draft_path(&self, proposal_id: Uuid) -> PathBuf {
+        self.staged_dir().join(format!("{proposal_id}.json"))
     }
 
     pub fn upsert_pack(&mut self, mut pack: ProjectContextPack, now: DateTime<Utc>) -> Result<ProjectContextPack, AgentHomeError> {
@@ -1051,11 +1129,143 @@ impl ProjectContextPackStore {
             expires_at: now + Duration::seconds(MAX_PROPOSAL_TTL_SECS),
             status: ProposalStatus::Pending,
         };
-        self.store.mutate_locked(AgentHomeError::Storage, |state| {
+        // Persist owner-only 0600 staged draft BEFORE inserting proposal into packs.json so no Pending proposal
+        // exists without its cryptographically bound staged draft; clean up draft on store failure and prune evicted drafts.
+        let staged_dir = self.staged_dir();
+        make_owner_only_dir(&staged_dir)?;
+        check_no_symlinks(&staged_dir)?;
+        let draft = StagedHandoffDraft {
+            proposal_id: proposal.proposal_id,
+            project_id: pack.project_id,
+            title: clean_title.to_string(),
+            content: clean_content.to_string(),
+            content_sha256: proposal.touched_resources.first().and_then(|r| r.content_sha256.clone()).unwrap_or_default(),
+            proposal_hash: proposal.proposal_hash.clone(),
+            proposer: principal.clone(),
+            created_at: now,
+        };
+        let draft_path = self.staged_draft_path(proposal.proposal_id);
+        ensure(
+            fs::symlink_metadata(&draft_path).is_err(),
+            || AgentHomeError::integrity("unsafe_path", "Refused pre-existing or symlinked staged draft path."),
+        )?;
+        let raw_draft = serde_json::to_vec_pretty(&draft).map_err(|e| AgentHomeError::Storage(format!("staged draft encode: {e}")))?;
+        write_owner_only_atomically(&draft_path, &raw_draft)?;
+        check_no_symlinks(&draft_path)?;
+        let saved_res = self.store.mutate_locked(AgentHomeError::Storage, |state| {
             state.proposals.insert(0, proposal.clone());
-            state.proposals.truncate(200);
-            Ok(proposal)
+            let evicted: Vec<Uuid> = if state.proposals.len() > 200 {
+                state.proposals.drain(200..).map(|p| p.proposal_id).collect()
+            } else {
+                Vec::new()
+            };
+            Ok((proposal, evicted))
+        });
+        match saved_res {
+            Ok((saved, evicted)) => {
+                for old_id in evicted {
+                    let _ = fs::remove_file(self.staged_draft_path(old_id));
+                }
+                Ok(saved)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&draft_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Read-only verified inspection of a staged handoff draft bound to `proposal_id`.
+    /// Fails closed on symlink, missing draft, hash tamper, or secret injection.
+    pub fn inspect_staged_handoff(&self, proposal_id: Uuid) -> Result<StagedHandoffPreview, AgentHomeError> {
+        let proposal = self
+            .list_proposals()?
+            .into_iter()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let draft_path = self.staged_draft_path(proposal_id);
+        check_no_symlinks(&draft_path)?;
+        let bytes = read_file_no_follow(&draft_path, MAX_HANDOFF_BYTES.saturating_mul(2))?;
+        let draft: StagedHandoffDraft = serde_json::from_slice(&bytes)
+            .map_err(|e| AgentHomeError::integrity("staged_draft_corrupt", format!("Corrupt staged handoff draft: {e}")))?;
+        ensure(
+            draft.proposal_id == proposal.proposal_id
+                && draft.proposal_hash == proposal.proposal_hash
+                && proposal.project_id == Some(draft.project_id)
+                && draft.proposer.principal_id == proposal.principal_id,
+            || AgentHomeError::integrity("staged_draft_mismatch", "Staged handoff draft does not match proposal identity, proposer, project, or hash."),
+        )?;
+        let expected_sha = proposal.touched_resources.first().and_then(|r| r.content_sha256.as_deref()).unwrap_or("");
+        let live_sha = sha256_hex(draft.content.trim().as_bytes());
+        ensure(!expected_sha.is_empty() && live_sha == expected_sha && draft.content_sha256 == expected_sha, || {
+            AgentHomeError::integrity("staged_draft_tampered", "Staged handoff draft bytes failed live SHA-256 verification.")
+        })?;
+        let secrets = PrivacyShield::detect_secrets(draft.content.trim());
+        ensure(secrets.is_empty(), || {
+            AgentHomeError::denied("secret_detected", format!("Refused staged handoff draft containing {} detected credential(s).", secrets.len()))
+        })?;
+        Ok(StagedHandoffPreview {
+            proposal,
+            title: draft.title,
+            content: draft.content,
+            content_sha256: live_sha,
+            proposer: draft.proposer,
+            verified: true,
         })
+    }
+
+    /// Approves and commits a staged handoff proposal directly from its SHA-256-verified owner-only draft,
+    /// enforcing every PolicyEpoch, proposalHash, and non-self-escalation invariant via `commit_handoff_from_approved_proposal`.
+    pub fn approve_staged_handoff_proposal(
+        &mut self,
+        proposal_id: Uuid,
+        expected_proposal_hash: &str,
+        approver: &Principal,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<HandoffCommitOutcome, AgentHomeError> {
+        let preview = self.inspect_staged_handoff(proposal_id)?;
+        let outcome = self.commit_handoff_from_approved_proposal(
+            proposal_id,
+            expected_proposal_hash,
+            approver,
+            &preview.proposer,
+            live_policy,
+            &preview.title,
+            &preview.content,
+            now,
+        )?;
+        let _ = fs::remove_file(self.staged_draft_path(proposal_id));
+        Ok(outcome)
+    }
+
+    /// Owner-only denial / dismissal of a Pending or Stale proposal; removes any staged draft file.
+    pub fn deny_proposal(
+        &mut self,
+        proposal_id: Uuid,
+        approver: &Principal,
+        reason: Option<&str>,
+    ) -> Result<Proposal, AgentHomeError> {
+        ensure(approver.kind == PrincipalKind::Owner, || {
+            AgentHomeError::denied("self_escalation_forbidden", "Only the Owner principal may deny or dismiss a Proposal.")
+        })?;
+        let updated = self.store.mutate_locked(AgentHomeError::Storage, |s| {
+            let prop = s
+                .proposals
+                .iter_mut()
+                .find(|p| p.proposal_id == proposal_id)
+                .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+            ensure(matches!(prop.status, ProposalStatus::Pending | ProposalStatus::Stale), || {
+                AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?} and cannot be denied.", prop.status))
+            })?;
+            prop.status = ProposalStatus::Rejected;
+            if let Some(note) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+                prop.exact_effect = format!("Denied by Owner: {}", note.chars().take(120).collect::<String>());
+            }
+            Ok(prop.clone())
+        })?;
+        let _ = fs::remove_file(self.staged_draft_path(proposal_id));
+        Ok(updated)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1379,7 @@ impl ProjectContextPackStore {
             p.pack_sha256 = p.compute_digest()?;
             Ok(p.clone())
         })?;
+        let _ = fs::remove_file(self.staged_draft_path(proposal.proposal_id));
         Ok(HandoffCommitOutcome { pack: updated_pack, artifact, job, receipt })
     }
 

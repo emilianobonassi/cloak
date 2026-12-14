@@ -1,0 +1,870 @@
+import CloakChat
+import CloakControl
+import CloakDoor
+import CloakSupervisor
+import Foundation
+import Observation
+import SwiftUI
+
+/// Live @MainActor coordinator for Personal Agent Home (PolicyEpoch, Proposals Inbox, Project Context Packs, Jobs & Receipts).
+@MainActor @Observable
+final class AgentHomeStore {
+    static let shared = AgentHomeStore()
+
+    private(set) var livePolicy: PolicySnapshot?
+    private(set) var packs: [ProjectContextPack] = []
+    private(set) var proposals: [WorkProposal] = []
+    private(set) var jobs: [DurableJob] = []
+    private(set) var receipts: [VerifiedReceiptEntry] = []
+    private(set) var loading = false
+    var errorMessage: String?
+    var statusNotice: String?
+
+    private var refreshGen: UInt64 = 0
+
+    static func liveDimensions(settings: AppSettings, supervisor: Supervisor) -> PolicyDimensions {
+        var dims = PolicyDimensions(
+            securityProfile: settings.effectiveSecurityProfile.rawValue,
+            offlineSessionEnforced: settings.offlineSessionEnforced,
+            torRunning: supervisor.phase == .running,
+            appsPaused: settings.doorPaused,
+            servingEnabled: false,
+            requireTorForWork: settings.tokenTor
+        )
+        dims.requireTorForCloud = settings.tokenTor
+        dims.firewallLevel = settings.firewallLevel.rawValue
+        return dims
+    }
+
+    func refresh(settings: AppSettings, supervisor: Supervisor) async {
+        refreshGen &+= 1
+        let gen = refreshGen
+        loading = true
+        defer { if gen == refreshGen { loading = false } }
+        let dir = Launch.layout.support.path
+        let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
+        do {
+            async let policyTask = PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            async let packsTask = PersonalAgentHomeClient.listPacks(dataDir: dir)
+            async let propsTask = PersonalAgentHomeClient.listProposals(dataDir: dir)
+            async let jobsTask = PersonalAgentHomeClient.listJobs(dataDir: dir)
+            async let receiptsTask = PersonalAgentHomeClient.listReceipts(dataDir: dir, limit: 40)
+            let (p, pk, pr, jb, rc) = try await (policyTask, packsTask, propsTask, jobsTask, receiptsTask)
+            guard gen == refreshGen else { return }
+            livePolicy = p
+            packs = pk
+            proposals = pr
+            jobs = jb
+            receipts = rc
+            errorMessage = nil
+        } catch {
+            guard gen == refreshGen else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func upsertPack(_ pack: ProjectContextPack, settings: AppSettings, supervisor: Supervisor) async -> Bool {
+        let dir = Launch.layout.support.path
+        do {
+            let saved = try await PersonalAgentHomeClient.upsertPack(dataDir: dir, pack: pack)
+            statusNotice = "Saved context pack \"\(saved.name)\" (v\(saved.packVersion))."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func deletePack(_ projectId: UUID, name: String, settings: AppSettings, supervisor: Supervisor) async {
+        let dir = Launch.layout.support.path
+        do {
+            _ = try await PersonalAgentHomeClient.deletePack(dataDir: dir, projectId: projectId)
+            statusNotice = "Removed context pack \"\(name)\". Your workspace folders were not modified."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func approveStagedProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> HandoffCommitOutcome? {
+        let dir = Launch.layout.support.path
+        let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
+        do {
+            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
+            let outcome = try await PersonalAgentHomeClient.approveStagedHandoff(StagedHandoffApproveRequest(
+                dataDir: dir,
+                proposalId: proposal.proposalId,
+                expectedProposalHash: proposal.proposalHash,
+                approver: owner,
+                livePolicy: freshPolicy
+            ))
+            statusNotice = "Saved verified handoff \(outcome.artifact.fileName) (0600) with Ed25519 receipt."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return outcome
+        } catch {
+            errorMessage = error.localizedDescription
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return nil
+        }
+    }
+
+    func denyProposal(_ proposal: WorkProposal, reason: String?, settings: AppSettings, supervisor: Supervisor) async -> Bool {
+        let dir = Launch.layout.support.path
+        let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
+        do {
+            _ = try await PersonalAgentHomeClient.denyProposal(
+                dataDir: dir,
+                proposalId: proposal.proposalId,
+                approver: owner,
+                reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : reason
+            )
+            statusNotice = "Dismissed proposal."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func requestStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
+        let dir = Launch.layout.support.path
+        do {
+            _ = try await PersonalAgentHomeClient.requestStopJob(dataDir: dir, jobId: jobId)
+            statusNotice = "Stop requested. Waiting for confirmation."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func confirmStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
+        let dir = Launch.layout.support.path
+        do {
+            _ = try await PersonalAgentHomeClient.confirmStopJob(dataDir: dir, jobId: jobId)
+            statusNotice = "Confirmed job stopped."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Native macOS 26 Personal Agent Home workspace inside Connected Apps:
+/// live PolicyEpoch posture, Proposals Inbox with verified staged-draft approval, Project Context Packs, and Jobs/Receipts.
+struct AgentHomeView: View {
+    let door: Door
+    let supervisor: Supervisor
+    @Bindable var settings: AppSettings
+    @Bindable var selection: MainWindowSelection
+
+    @State private var store = AgentHomeStore.shared
+    @State private var activeSheet: ActiveSheet?
+    @State private var deletingPack: ProjectContextPack?
+    @State private var showResolvedProposals = false
+    @State private var copiedMCPSnippet = false
+    @State private var handoffError: String?
+
+    enum ActiveSheet: Identifiable {
+        case newPack
+        case editPack(ProjectContextPack)
+        case reviewProposal(WorkProposal)
+        case previewHandoff(VerifiedHandoffReadResult)
+
+        var id: String {
+            switch self {
+            case .newPack: "new-pack"
+            case .editPack(let p): "edit-\(p.projectId.uuidString)"
+            case .reviewProposal(let pr): "review-\(pr.proposalId.uuidString)"
+            case .previewHandoff(let h): "handoff-\(h.artifact.artifactId.uuidString)"
+            }
+        }
+    }
+
+    private var pendingOrStaleProposals: [WorkProposal] {
+        store.proposals.filter { $0.status == .pending || $0.status == .stale }
+    }
+
+    private var displayedProposals: [WorkProposal] {
+        showResolvedProposals ? store.proposals : pendingOrStaleProposals
+    }
+
+    var body: some View {
+        Form {
+            postureSection
+            if let err = store.errorMessage ?? handoffError {
+                Section {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(verbatim: err).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Dismiss") { store.errorMessage = nil; handoffError = nil }.buttonStyle(.borderless).font(.caption)
+                    }
+                }
+            } else if let notice = store.statusNotice {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text(verbatim: notice).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Dismiss") { store.statusNotice = nil }.buttonStyle(.borderless).font(.caption)
+                    }
+                }
+            }
+            proposalsSection
+            packsSection
+            jobsAndReceiptsSection
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.top, 8, for: .scrollContent)
+        .textSelection(.enabled)
+        .task {
+            await store.refresh(settings: settings, supervisor: supervisor)
+            openDeepLinkedProposalIfNeeded()
+        }
+        .onChange(of: selection.selectedAgentHomeProposalID) { _, _ in
+            openDeepLinkedProposalIfNeeded()
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .newPack:
+                ContextPackEditorSheet(
+                    existing: nil,
+                    approvedFolders: settings.localContextOptions.approvedFolders
+                ) { pack in
+                    await store.upsertPack(pack, settings: settings, supervisor: supervisor)
+                }
+            case .editPack(let pack):
+                ContextPackEditorSheet(
+                    existing: pack,
+                    approvedFolders: settings.localContextOptions.approvedFolders
+                ) { updated in
+                    await store.upsertPack(updated, settings: settings, supervisor: supervisor)
+                }
+            case .reviewProposal(let proposal):
+                ProposalReviewSheet(
+                    proposal: proposal,
+                    livePolicy: store.livePolicy,
+                    onApprove: { await store.approveStagedProposal(proposal, settings: settings, supervisor: supervisor) != nil },
+                    onDeny: { reason in await store.denyProposal(proposal, reason: reason, settings: settings, supervisor: supervisor) }
+                )
+            case .previewHandoff(let verified):
+                VerifiedHandoffSheet(result: verified)
+            }
+        }
+        .confirmationDialog(
+            "Remove context pack \"\(deletingPack?.name ?? "")\"?",
+            isPresented: Binding(get: { deletingPack != nil }, set: { if !$0 { deletingPack = nil } }),
+            presenting: deletingPack
+        ) { pack in
+            Button("Remove Pack", role: .destructive) {
+                Task { await store.deletePack(pack.projectId, name: pack.name, settings: settings, supervisor: supervisor) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Cloak removes only this pack metadata. Your local workspace folders and files are never deleted.")
+        }
+    }
+
+    private func openDeepLinkedProposalIfNeeded() {
+        guard let target = selection.selectedAgentHomeProposalID, !target.isEmpty else { return }
+        if let match = store.proposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(target) == .orderedSame }) {
+            activeSheet = .reviewProposal(match)
+            selection.selectedAgentHomeProposalID = nil
+        }
+    }
+
+    private var postureSection: some View {
+        Section {
+            AdaptiveSplitRow(trailingWrap: .trailing) {
+                VStack(alignment: .leading, spacing: 6) {
+                    TMFlowLayout(spacing: 6) {
+                        StatusPill(
+                            store.livePolicy.map { "Policy epoch #\($0.policyEpoch)" } ?? "Syncing posture…",
+                            .ready,
+                            symbol: "checkmark.shield"
+                        )
+                        StatusPill(settings.effectiveSecurityProfile.title, settings.effectiveSecurityProfile == .localOnly ? .ready : .attention)
+                        if settings.offlineSessionEnforced { StatusPill("Offline session", .blocked) }
+                        if supervisor.phase == .running { StatusPill("Tor active", .ready) }
+                        if settings.doorPaused { StatusPill("Apps paused", .blocked) }
+                    }
+                    if let hash = store.livePolicy?.postureHash, !hash.isEmpty {
+                        Text(verbatim: "Posture digest: \(String(hash.prefix(24)))…")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("Hard-blocked for every agent: modify security posture, private financial info, and external publication.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } trailing: {
+                HStack(spacing: 8) {
+                    Button {
+                        Clipboard.copy(mcpConfigSnippet)
+                        copiedMCPSnippet = true
+                        Task { try? await Task.sleep(for: .seconds(1.5)); copiedMCPSnippet = false }
+                    } label: {
+                        Label(copiedMCPSnippet ? "Copied MCP" : "Copy MCP", systemImage: copiedMCPSnippet ? "checkmark" : "doc.on.doc")
+                    }
+                    .controlSize(.small)
+                    Button("Refresh") {
+                        Task {
+                            await store.refresh(settings: settings, supervisor: supervisor)
+                            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.loading)
+                }
+            }
+        } header: {
+            Text("Personal Agent Home")
+        } footer: {
+            Text("Any security posture change bumps PolicyEpoch automatically and marks rehearsed proposals stale before execution.")
+        }
+    }
+
+    private var proposalsSection: some View {
+        Section {
+            if displayedProposals.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(showResolvedProposals ? "No proposals recorded yet." : "No pending handoff proposals.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Text("When Claude Code, Codex, or another connected agent calls cloak_pack_rehearse_handoff, the staged handoff appears here for owner review.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                ForEach(displayedProposals.prefix(30)) { prop in
+                    let drifted = isDrifted(prop)
+                    let expired = prop.expiresAt <= Date()
+                    AdaptiveSplitRow(trailingWrap: .trailing) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            TMFlowLayout(spacing: 6) {
+                                Text(verbatim: prop.plainEnglishSummary)
+                                    .font(.callout.weight(.semibold))
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                StatusPill(statusLabel(prop, drifted: drifted, expired: expired), statusTone(prop, drifted: drifted, expired: expired))
+                                StatusPill("Epoch #\(prop.policyEpoch)", .off)
+                            }
+                            Text(verbatim: prop.exactEffect)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if prop.redactedTermCount > 0 {
+                                Text(verbatim: "\(prop.redactedTermCount) private project term mention(s) flagged for review")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    } trailing: {
+                        if prop.status == .pending || prop.status == .stale {
+                            Button("Review…") { activeSheet = .reviewProposal(prop) }
+                                .buttonStyle(.cloakProminent)
+                                .controlSize(.small)
+                                .fixedSize()
+                        } else {
+                            Text(verbatim: prop.opId)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: {
+            HStack(spacing: 8) {
+                Text("Proposals Inbox")
+                if !pendingOrStaleProposals.isEmpty {
+                    StatusPill("\(pendingOrStaleProposals.count)", .attention)
+                }
+                Spacer()
+                if store.proposals.count > pendingOrStaleProposals.count {
+                    Toggle("Show resolved", isOn: $showResolvedProposals)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.caption)
+                }
+            }
+        }
+    }
+
+    private var packsSection: some View {
+        Section {
+            if store.packs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No Project Context Packs yet.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Text("Create a pack to define approved folders, private terms, and a verified 0600 handoff channel between local agents.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                ForEach(store.packs) { pack in
+                    VStack(alignment: .leading, spacing: 8) {
+                        AdaptiveSplitRow(trailingWrap: .trailing) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                TMFlowLayout(spacing: 6) {
+                                    Text(verbatim: pack.name).font(.callout.weight(.semibold))
+                                    StatusPill("v\(pack.packVersion)", .off)
+                                    StatusPill("\(pack.handoffArtifacts.count) handoff\(pack.handoffArtifacts.count == 1 ? "" : "s")", pack.handoffArtifacts.isEmpty ? .off : .ready)
+                                    if !pack.privateTerms.isEmpty {
+                                        StatusPill("\(pack.privateTerms.count) private term\(pack.privateTerms.count == 1 ? "" : "s")", .attention)
+                                    }
+                                }
+                                Text(verbatim: "ID: \(pack.projectId.uuidString.lowercased())")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                                if !pack.localNotes.isEmpty {
+                                    Text(verbatim: pack.localNotes)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                if !pack.approvedFolders.isEmpty {
+                                    TMFlowLayout(spacing: 4) {
+                                        ForEach(pack.approvedFolders, id: \.self) { folder in
+                                            StatusPill(CloakByteFormat.folderLabel(for: folder, among: settings.localContextOptions.approvedFolders), .off, symbol: "folder")
+                                        }
+                                    }
+                                }
+                            }
+                        } trailing: {
+                            HStack(spacing: 6) {
+                                Button("Edit") { activeSheet = .editPack(pack) }.controlSize(.small)
+                                Button(role: .destructive) { deletingPack = pack } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .controlSize(.small)
+                                .accessibilityLabel("Remove \(pack.name)")
+                            }
+                        }
+                        if !pack.handoffArtifacts.isEmpty {
+                            Divider()
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(pack.handoffArtifacts.prefix(5)) { art in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "doc.text.magnifyingglass").font(.caption).foregroundStyle(.secondary)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(verbatim: art.title).font(.caption.weight(.medium)).lineLimit(1)
+                                            Text(verbatim: "\(art.fileName) · \(art.createdByPrincipal) · sha256:\(String(art.sha256.prefix(12)))…")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        Spacer()
+                                        Button("Verify & Read") {
+                                            Task { await openVerifiedHandoff(projectId: pack.projectId, artifactId: art.artifactId) }
+                                        }
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        } header: {
+            HStack {
+                Text("Project Context Packs")
+                Spacer()
+                Button("New Pack…") { activeSheet = .newPack }
+                    .buttonStyle(.cloakProminent)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private var jobsAndReceiptsSection: some View {
+        Section {
+            if store.jobs.isEmpty && store.receipts.isEmpty {
+                Text("Durable jobs and Ed25519-signed execution receipts appear here after an approved action completes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(store.jobs.prefix(10)) { job in
+                    AdaptiveSplitRow(trailingWrap: .trailing) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            TMFlowLayout(spacing: 6) {
+                                Text(verbatim: job.opId).font(.caption.weight(.semibold).monospaced())
+                                StatusPill(jobStateLabel(job.state), jobStateTone(job.state))
+                            }
+                            if let reason = job.stopUnconfirmedReason, !reason.isEmpty {
+                                Text(verbatim: reason).font(.caption2).foregroundStyle(.orange)
+                            }
+                            Text(verbatim: "Updated \(job.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    } trailing: {
+                        if job.state == .running || job.state == .reconciling {
+                            Button("Request Stop") {
+                                Task { await store.requestStop(jobId: job.jobId, settings: settings, supervisor: supervisor) }
+                            }
+                            .controlSize(.mini)
+                        } else if job.state == .stopRequested || job.state == .stopUnconfirmed {
+                            Button("Confirm Stopped") {
+                                Task { await store.confirmStop(jobId: job.jobId, settings: settings, supervisor: supervisor) }
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                if !store.receipts.isEmpty {
+                    ForEach(store.receipts.prefix(10)) { entry in
+                        HStack(spacing: 8) {
+                            StatusPill(entry.verified ? "Ed25519 verified" : "Invalid signature", entry.verified ? .ready : .blocked, symbol: entry.verified ? "checkmark.seal" : "xmark.seal")
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(verbatim: entry.receipt.payload.opId).font(.caption.weight(.medium).monospaced())
+                                Text(verbatim: "Epoch #\(entry.receipt.payload.policyEpoch) · key \(String(entry.receipt.signerKeyId.prefix(12)))… · \(entry.receipt.payload.recordedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Durable Jobs & Signed Receipts")
+        }
+    }
+
+    private func openVerifiedHandoff(projectId: UUID, artifactId: UUID) async {
+        do {
+            let verified = try await PersonalAgentHomeClient.readVerifiedHandoff(
+                dataDir: Launch.layout.support.path,
+                projectId: projectId,
+                artifactId: artifactId
+            )
+            handoffError = nil
+            activeSheet = .previewHandoff(verified)
+        } catch {
+            handoffError = "Fail-closed read verification failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func isDrifted(_ prop: WorkProposal) -> Bool {
+        guard let live = store.livePolicy else { return false }
+        return prop.policyEpoch != live.policyEpoch || prop.postureHash != live.postureHash
+    }
+
+    private func statusLabel(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> String {
+        switch prop.status {
+        case .pending:
+            if expired { return "Expired" }
+            if drifted { return "Stale (posture drifted)" }
+            return "Needs approval"
+        case .stale: return "Stale"
+        case .approved: return "Approved"
+        case .rejected: return "Denied"
+        case .expired: return "Expired"
+        }
+    }
+
+    private func statusTone(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> Tone {
+        switch prop.status {
+        case .pending: (expired || drifted) ? .blocked : .attention
+        case .approved: .ready
+        case .stale, .expired: .blocked
+        case .rejected: .off
+        }
+    }
+
+    private func jobStateLabel(_ state: JobState) -> String {
+        switch state {
+        case .drafted: "Drafted"
+        case .rehearsing: "Rehearsing"
+        case .awaitingApproval: "Awaiting approval"
+        case .queued: "Queued"
+        case .running: "Running"
+        case .suspendedOnSleep: "Suspended"
+        case .reconciling: "Reconciling"
+        case .stopRequested: "Stop requested"
+        case .stopUnconfirmed: "Stop unconfirmed"
+        case .stopped: "Stopped"
+        case .completed: "Completed"
+        case .partialCompleted: "Partially completed"
+        case .failed: "Failed"
+        case .cancelled: "Cancelled"
+        }
+    }
+
+    private func jobStateTone(_ state: JobState) -> Tone {
+        switch state {
+        case .completed: .ready
+        case .rehearsing, .running, .queued, .reconciling, .stopRequested, .awaitingApproval, .partialCompleted: .attention
+        case .stopUnconfirmed, .failed: .blocked
+        case .drafted, .suspendedOnSleep, .stopped, .cancelled: .off
+        }
+    }
+
+    private var mcpConfigSnippet: String {
+        "{\n  \"mcpServers\": {\n    \"cloak-context\": {\n      \"type\": \"http\",\n      \"url\": \"\(door.contextMCPURL)\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <YOUR_CLOAK_APP_KEY>\"\n      }\n    }\n  }\n}"
+    }
+}
+
+private struct ProposalReviewSheet: View {
+    let proposal: WorkProposal
+    let livePolicy: PolicySnapshot?
+    let onApprove: () async -> Bool
+    let onDeny: (String?) async -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: StagedHandoffPreview?
+    @State private var loadError: String?
+    @State private var loading = true
+    @State private var busy = false
+    @State private var denyReason = ""
+
+    private var drifted: Bool {
+        guard let live = livePolicy else { return false }
+        return proposal.policyEpoch != live.policyEpoch || proposal.postureHash != live.postureHash
+    }
+    private var expired: Bool { proposal.expiresAt <= Date() }
+    private var canApprove: Bool {
+        proposal.status == .pending && !drifted && !expired && preview?.verified == true && !busy
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Review Handoff Proposal").font(.title3.weight(.semibold))
+                Spacer()
+                StatusPill("Rehearsed Epoch #\(proposal.policyEpoch)", .off)
+                if let live = livePolicy {
+                    StatusPill("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
+                }
+            }
+            Text(verbatim: proposal.plainEnglishSummary).font(.callout)
+            Text(verbatim: proposal.exactEffect).font(.caption).foregroundStyle(.secondary)
+            if drifted {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                    Text("Security posture changed after this handoff was rehearsed. Approval is blocked fail-closed; ask the agent to rehearse again.")
+                        .font(.caption)
+                }
+            } else if expired {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange)
+                    Text("This proposal expired before approval. Ask the agent to rehearse a fresh handoff.").font(.caption)
+                }
+            }
+
+            if loading {
+                ProgressView("Verifying staged handoff SHA-256 and scanning for secrets…")
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            } else if let err = loadError {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Staged draft failed fail-closed verification", systemImage: "xmark.shield.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.red)
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cloakSurfaceCard(cornerRadius: 8)
+            } else if let preview {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        StatusPill("SHA-256 verified", .ready, symbol: "checkmark.seal")
+                        StatusPill("0 secrets", .ready)
+                        if proposal.redactedTermCount > 0 {
+                            StatusPill("\(proposal.redactedTermCount) private term hit(s)", .attention)
+                        }
+                        Spacer()
+                        Text(verbatim: "By \(preview.proposer.label)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    ScrollView {
+                        Text(verbatim: preview.content)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .padding(10)
+                    .frame(minHeight: 180, maxHeight: 280)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                }
+            }
+
+            TextField("Optional denial note", text: $denyReason)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(drifted || expired || proposal.status == .stale ? "Dismiss" : "Deny", role: .destructive) {
+                    busy = true
+                    Task {
+                        let ok = await onDeny(denyReason)
+                        busy = false
+                        if ok { dismiss() }
+                    }
+                }
+                .disabled(busy)
+                Button("Approve & Save (0600)") {
+                    busy = true
+                    Task {
+                        let ok = await onApprove()
+                        busy = false
+                        if ok { dismiss() }
+                    }
+                }
+                .buttonStyle(.cloakProminent)
+                .disabled(!canApprove)
+            }
+        }
+        .padding(20)
+        .frame(width: 580)
+        .task {
+            loading = true
+            do {
+                preview = try await PersonalAgentHomeClient.inspectStagedHandoff(
+                    dataDir: Launch.layout.support.path,
+                    proposalId: proposal.proposalId
+                )
+            } catch {
+                loadError = error.localizedDescription
+            }
+            loading = false
+        }
+    }
+}
+
+private struct ContextPackEditorSheet: View {
+    let existing: ProjectContextPack?
+    let approvedFolders: [String]
+    let onSave: (ProjectContextPack) async -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var selectedFolders: Set<String>
+    @State private var privateTermsText: String
+    @State private var localNotes: String
+    @State private var saving = false
+
+    init(existing: ProjectContextPack?, approvedFolders: [String], onSave: @escaping (ProjectContextPack) async -> Bool) {
+        self.existing = existing
+        self.approvedFolders = approvedFolders
+        self.onSave = onSave
+        _name = State(initialValue: existing?.name ?? "")
+        _selectedFolders = State(initialValue: Set(existing?.approvedFolders ?? []))
+        _privateTermsText = State(initialValue: existing?.privateTerms.joined(separator: ", ") ?? "")
+        _localNotes = State(initialValue: existing?.localNotes ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(existing == nil ? "New Project Context Pack" : "Edit Project Context Pack")
+                .font(.title3.weight(.semibold))
+            TextField("Pack name (e.g. Regents API Review)", text: $name)
+                .textFieldStyle(.roundedBorder)
+            TextField("Private terms (comma-separated, flagged on handoffs)", text: $privateTermsText)
+                .textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Local notes shared with authorized agents").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $localNotes)
+                    .font(.callout)
+                    .frame(height: 84)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+            }
+            if !approvedFolders.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Scoped workspace folders (subset of Cloak approved folders)").font(.caption).foregroundStyle(.secondary)
+                    ForEach(approvedFolders, id: \.self) { folder in
+                        Toggle(isOn: Binding(
+                            get: { selectedFolders.contains(folder) },
+                            set: { on in if on { selectedFolders.insert(folder) } else { selectedFolders.remove(folder) } }
+                        )) {
+                            Text(verbatim: CloakByteFormat.folderLabel(for: folder, among: approvedFolders)).font(.callout)
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+            }
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(existing == nil ? "Create Pack" : "Save Changes") {
+                    saving = true
+                    let terms = privateTermsText
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let keptOutput = existing?.outputFolder.flatMap { selectedFolders.contains($0) ? $0 : nil }
+                    let pack = ProjectContextPack(
+                        projectId: existing?.projectId ?? UUID(),
+                        name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                        approvedFolders: Array(selectedFolders).sorted(),
+                        outputFolder: keptOutput,
+                        privateTerms: terms,
+                        localNotes: localNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    Task {
+                        let ok = await onSave(pack)
+                        saving = false
+                        if ok { dismiss() }
+                    }
+                }
+                .buttonStyle(.cloakProminent)
+                .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+}
+
+private struct VerifiedHandoffSheet: View {
+    let result: VerifiedHandoffReadResult
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(verbatim: result.artifact.title).font(.title3.weight(.semibold))
+                Spacer()
+                StatusPill("SHA-256 verified", .ready, symbol: "checkmark.seal")
+            }
+            Text(verbatim: "\(result.artifact.fileName) · \(result.artifact.bytes) bytes · sha256:\(result.verifiedSha256)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+            ScrollView {
+                Text(verbatim: result.content)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .padding(10)
+            .frame(minHeight: 220, maxHeight: 360)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+            HStack {
+                Button("Copy Content") { Clipboard.copy(result.content) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 580)
+    }
+}

@@ -108,8 +108,9 @@ pub use agent_home::{
     HandoffCommitOutcome, JobJournal, JobState, NetworkRequirement, OperationDescriptor,
     PolicyDimensions, PolicyEpochStore, PolicySnapshot, Principal, PrincipalKind,
     ProjectContextPack, ProjectContextPackStore, Proposal, ProposalStatus, Resource, ResourceKind,
-    ReversibilityClass, RiskTier, VerifiedHandoffReadResult, agent_home_mcp_tool_definitions,
-    dispatch_agent_home_mcp_tool, evaluate_authority, local_ai_operation_descriptors,
+    ReversibilityClass, RiskTier, StagedHandoffPreview, VerifiedHandoffReadResult,
+    VerifiedReceiptEntry, agent_home_mcp_tool_definitions, dispatch_agent_home_mcp_tool,
+    evaluate_authority, local_ai_operation_descriptors,
 };
 pub use agent_task::{
     AgentStep, PiEvent, RUNNER_MAX_FRAME_BYTES, RunnerExit, RunnerRequest, RunnerStop, TaskEnd,

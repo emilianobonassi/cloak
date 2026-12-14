@@ -335,20 +335,34 @@ extension AppDelegate {
                 }
             }
         }
-        Task {
-            struct PolicyPair: Equatable { let profileRaw: String; let offline: Bool }
+        Task { [supervisor] in
+            struct PolicySyncSnapshot: Equatable, Sendable {
+                let rawProfile: String
+                let offline: Bool
+                let dimensions: PolicyDimensions
+            }
             let dir = Launch.layout.support.path
-            for await pair in Observations({ PolicyPair(profileRaw: AppSettings.standard.securityProfile.rawValue, offline: AppSettings.standard.offlineSessionEnforced) }) {
-                // Both receivers apply changes in arrival order. Finish this pair before reading the next one.
+            for await snap in Observations({
+                PolicySyncSnapshot(
+                    rawProfile: AppSettings.standard.securityProfile.rawValue,
+                    offline: AppSettings.standard.offlineSessionEnforced,
+                    dimensions: AgentHomeStore.liveDimensions(settings: .standard, supervisor: supervisor)
+                )
+            }) {
+                // Receivers apply changes in arrival order; finish this snapshot before reading the next one.
                 await Task.detached(priority: .userInitiated) { [logger] in
                     struct MReq: Encodable { let securityProfile: String; let offlineSessionEnforced: Bool }
                     struct SReq: Encodable { let dataDir, securityProfile: String; let offlineSessionEnforced: Bool }
+                    struct PReq: Encodable { let dataDir: String; let dimensions: PolicyDimensions }
                     struct Ignored: Decodable {}
-                    do { let _: Ignored = try CloakFFI.invoke("models.sync_policy", params: MReq(securityProfile: pair.profileRaw, offlineSessionEnforced: pair.offline)) }
+                    do { let _: Ignored = try CloakFFI.invoke("models.sync_policy", params: MReq(securityProfile: snap.rawProfile, offlineSessionEnforced: snap.offline)) }
                     catch { logger.error("Could not apply model download settings: \(String(describing: error), privacy: .public)") }
-                    do { let _: Ignored = try CloakFFI.invoke("models.share_sync_policy", params: SReq(dataDir: dir, securityProfile: pair.profileRaw, offlineSessionEnforced: pair.offline)) }
+                    do { let _: Ignored = try CloakFFI.invoke("models.share_sync_policy", params: SReq(dataDir: dir, securityProfile: snap.rawProfile, offlineSessionEnforced: snap.offline)) }
                     catch { logger.error("Could not apply model sharing settings: \(String(describing: error), privacy: .public)") }
+                    do { let _: PolicySnapshot = try CloakFFI.invoke("agent_home.policy_snapshot", params: PReq(dataDir: dir, dimensions: snap.dimensions)) }
+                    catch { logger.error("Could not sync Personal Agent Home policy epoch: \(String(describing: error), privacy: .public)") }
                 }.value
+                await UnifiedAgentProposalsStore.shared.refresh(settings: .standard)
             }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self, supervisor] _ in
