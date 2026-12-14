@@ -863,11 +863,11 @@ private struct WalletForm: View {
         VStack(spacing: 0) {
             SettingsSubTabBar(tabs: mode.tabs, selection: $selectedTab, title: \.rawValue, showsTrafficSigil: false)
             switch selectedTab {
-            case .overview: overviewForm
+            case .overview: vaultForm(isRailgun: true)
             case .privacyPools:
                 ShieldedPrivacyPoolsTabView(wallet: wallet, opened: opened, networks: mode.networks)
             case .walletAndNodes:
-                privacyPoolsWalletAndNodesForm
+                vaultForm(isRailgun: false)
             case .poolAndNotes:
                 Form {
                     ShieldedNetworkSection(wallet: wallet, networks: mode.networks)
@@ -965,85 +965,75 @@ private struct WalletForm: View {
             }
         }
     }
-    private var overviewForm: some View {
+    private func vaultForm(isRailgun: Bool) -> some View {
         Form {
             ShieldedNetworkSection(wallet: wallet, networks: mode.networks)
             Section {
-                ShieldedVaultHeroCard(
-                    wallet: wallet,
-                    opened: opened,
-                    onAction: { activeSheet = .action(kind: $0, tokenSymbol: nil, amount: nil) },
-                    onOpenPrivacyPools: { onSwitchRail(.privacyPools) },
-                    onVerifyPrivacy: { activeSheet = .audit },
-                    onOpenAllowances: { activeSheet = .allowances }
-                )
+                if isRailgun {
+                    ShieldedVaultHeroCard(
+                        wallet: wallet,
+                        opened: opened,
+                        onAction: { activeSheet = .action(kind: $0, tokenSymbol: nil, amount: nil) },
+                        onOpenPrivacyPools: { onSwitchRail(.privacyPools) },
+                        onVerifyPrivacy: { activeSheet = .audit },
+                        onOpenAllowances: { activeSheet = .allowances }
+                    )
+                } else {
+                    AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 6, minSpacer: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Label("Privacy Pools v2 Vault", systemImage: "shield.lefthalf.filled")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                if !opened.canSend { ShieldedWalletPill(words: "View only", color: .gray) }
+                            }
+                            Text("Shared local EVM staging vault & Tor transport for Base, Ethereum, and Sepolia.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } trailing: {
+                        HStack(spacing: 6) {
+                            Button("Allowances…") { activeSheet = .allowances }
+                                .controlSize(.small)
+                                .buttonStyle(.cloakPush)
+                                .fixedSize()
+                            Button("Privacy Audit…") { activeSheet = .audit }
+                                .controlSize(.small)
+                                .buttonStyle(.cloakPush)
+                                .fixedSize()
+                        }
+                    }
+                    if let hw = wallet.custodyMetadata {
+                        ShieldedWalletPill(words: hw.badgeLabel, color: .blue, flexible: true)
+                            .tip("\(hw.badgeLabel) — \(ShieldedHardwareDisclosure.summary)")
+                    }
+                }
                 SyncRow(wallet: wallet); ProblemText(wallet: wallet, place: .sync)
-                if wallet.network == .testChain, opened.canSend {
+                if isRailgun, wallet.network == .testChain, opened.canSend {
                     HStack { Button("Test funds") { wallet.addTestFunds() }.disabled(!wallet.online); if wallet.faucets > 0 { ProgressView().controlSize(.small) } }
                     ProblemText(wallet: wallet, place: .testFunds)
                 }
             } footer: { ShieldedWalletOfflineNote(wallet: wallet) }
             Section { ShieldedBn254AdvisoryRow(advisory: wallet.bn254Advisory, isExpanded: $advisoryExpanded) }
             publicBalancesSection
-            if opened.canSend { FundedWorkCloudWalletsSection() }
-            PrivacyAndNodesSection(wallet: wallet, opened: opened, showRailgunArtifacts: true, onConfigureNodes: { activeSheet = .nodes })
+            if isRailgun, opened.canSend { FundedWorkCloudWalletsSection() }
+            PrivacyAndNodesSection(wallet: wallet, opened: opened, showRailgunArtifacts: isRailgun, onConfigureNodes: { activeSheet = .nodes })
             Section("Addresses") {
-                responsiveAddressRow("Private address (0zk)", address: opened.privateAddress, copyLabel: "Copy private address")
-                #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
-                if let stealth = wallet.stealthAddressInfo { responsiveAddressRow("Stealth address", address: stealth.stealthMetaAddressUri, copyLabel: "Copy stealth address") }
-                #endif
-                if let addr = opened.publicAddress { responsiveAddressRow("Public address", address: addr, copyLabel: "Copy public address") }
-            }
-            vaultRecoverySection(includeViewingKey: true)
-            Section { ForgetButton(wallet: wallet); ProblemText(wallet: wallet, place: .forget) }
-        }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).task(id: opened.walletID) { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded(); await wallet.loadHardeningMetadataQuietly() }
-    }
-
-    private var privacyPoolsWalletAndNodesForm: some View {
-        Form {
-            ShieldedNetworkSection(wallet: wallet, networks: mode.networks)
-            Section {
-                AdaptiveSplitRow(alignment: .firstTextBaseline, verticalSpacing: 6, minSpacer: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Label("Privacy Pools v2 Vault", systemImage: "shield.lefthalf.filled")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            if !opened.canSend { ShieldedWalletPill(words: "View only", color: .gray) }
-                        }
-                        Text("Shared local EVM staging vault & Tor transport for Base, Ethereum, and Sepolia.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } trailing: {
-                    HStack(spacing: 6) {
-                        Button("Allowances…") { activeSheet = .allowances }
-                            .controlSize(.small)
-                            .buttonStyle(.cloakPush)
-                            .fixedSize()
-                        Button("Privacy Audit…") { activeSheet = .audit }
-                            .controlSize(.small)
-                            .buttonStyle(.cloakPush)
-                            .fixedSize()
-                    }
+                if isRailgun {
+                    responsiveAddressRow("Private address (0zk)", address: opened.privateAddress, copyLabel: "Copy private address")
+                    #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
+                    if let stealth = wallet.stealthAddressInfo { responsiveAddressRow("Stealth address", address: stealth.stealthMetaAddressUri, copyLabel: "Copy stealth address") }
+                    #endif
+                    if let addr = opened.publicAddress { responsiveAddressRow("Public address", address: addr, copyLabel: "Copy public address") }
+                } else {
+                    if let addr = opened.publicAddress { responsiveAddressRow("Staging public address", address: addr, copyLabel: "Copy public address") }
+                    #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
+                    if let stealth = wallet.stealthAddressInfo { responsiveAddressRow("Stealth address", address: stealth.stealthMetaAddressUri, copyLabel: "Copy stealth address") }
+                    #endif
                 }
-                if let hw = wallet.custodyMetadata {
-                    ShieldedWalletPill(words: hw.badgeLabel, color: .blue, flexible: true)
-                        .tip("\(hw.badgeLabel) — \(ShieldedHardwareDisclosure.summary)")
-                }
-                SyncRow(wallet: wallet); ProblemText(wallet: wallet, place: .sync)
-            } footer: { ShieldedWalletOfflineNote(wallet: wallet) }
-            Section { ShieldedBn254AdvisoryRow(advisory: wallet.bn254Advisory, isExpanded: $advisoryExpanded) }
-            publicBalancesSection
-            PrivacyAndNodesSection(wallet: wallet, opened: opened, showRailgunArtifacts: false, onConfigureNodes: { activeSheet = .nodes })
-            Section("Addresses") {
-                if let addr = opened.publicAddress { responsiveAddressRow("Staging public address", address: addr, copyLabel: "Copy public address") }
-                #if CLOAK_SHIELDED_WALLET_DEV || CLOAK_DEV_PRIVATE_FUNDS
-                if let stealth = wallet.stealthAddressInfo { responsiveAddressRow("Stealth address", address: stealth.stealthMetaAddressUri, copyLabel: "Copy stealth address") }
-                #endif
             }
-            vaultRecoverySection(includeViewingKey: false)
+            vaultRecoverySection(includeViewingKey: isRailgun)
             Section { ForgetButton(wallet: wallet); ProblemText(wallet: wallet, place: .forget) }
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).task(id: opened.walletID) { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded(); await wallet.loadHardeningMetadataQuietly() }
     }
@@ -1058,12 +1048,9 @@ private struct WalletForm: View {
                     LabeledContent(t.symbol) { Text(a.formatted).monospacedDigit().tip(a.isSubMicroDust ? "\(a.entry) \(a.symbol)" : "") }
                 }
                 if snap.publicTokens.count > visiblePublicTokens {
-                    let remaining = snap.publicTokens.count - visiblePublicTokens
-                    Button("Show 25 more (\(remaining.formatted()) remaining)") {
+                    ShieldedShowMoreButton(remaining: snap.publicTokens.count - visiblePublicTokens) {
                         visiblePublicTokens += 25
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.cloakPush)
                 }
             }
         }
@@ -1450,12 +1437,9 @@ private struct ShieldedVaultHeroCard: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(shownRest, id: \.token) { PrivateRow(token: $0).font(.callout.weight(.medium)) }
                                 if rest.count > visibleExtraTokens {
-                                    let remaining = rest.count - visibleExtraTokens
-                                    Button("Show 25 more (\(remaining.formatted()) remaining)") {
+                                    ShieldedShowMoreButton(remaining: rest.count - visibleExtraTokens) {
                                         visibleExtraTokens += 25
                                     }
-                                    .controlSize(.small)
-                                    .buttonStyle(.cloakPush)
                                 }
                             }.padding(.top, 2)
                         }
@@ -1619,6 +1603,18 @@ struct ShieldedCopyButton: View {
         }.controlSize(.small).accessibilityLabel(accessibilityCopyLabel ?? label ?? "Copy").help(sensitive ? "Copy (this Mac only · clears automatically after 30s)" : "Copy (this Mac only)")
     }
 }
+struct ShieldedShowMoreButton: View {
+    let remaining: Int
+    var step: Int = 25
+    let action: () -> Void
+
+    var body: some View {
+        Button("Show \(step) more (\(remaining.formatted()) remaining)", action: action)
+            .controlSize(.small)
+            .buttonStyle(.cloakPush)
+    }
+}
+
 struct ShieldedWalletAddress: View {
     let address: String; var sensitive = true; var wrappedFull = false; var copyLabel: String? = nil
     var body: some View {

@@ -15,18 +15,7 @@ struct BreakUIPrivateCardOverride {
     let websiteURL: URL?
 }
 
-struct PqaiBreakUIOverride {
-    let capabilitiesState: PqaiEthereumSession.CapabilitiesState
-    let planPreviewState: PqaiEthereumSession.PlanPreviewState
-    let isEvmVaultReady: Bool
-    let whirLabState: PqaiEthereumSession.WhirLabState
-    let leanPcsStatus: LeanPcsStatusResponse?
-    let whirResult: LeanPcsWhirResponse?
-    let prototypeResult: LeanPcsProveResponse?
-    let advisory: ShieldedBn254Advisory
-    let advisoryState: PqaiEthereumSession.AdvisoryState
-    let syncCacheStatus: ShieldedSyncCacheStatus?
-}
+typealias PqaiBreakUIOverride = PqaiEthereumSession.Snapshot
 
 struct BreakUIArkhaiOverride {
     var storage: ArkhaiDraft.StorageState

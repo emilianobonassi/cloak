@@ -68,6 +68,19 @@ final class PqaiEthereumSession {
         case failed(String)
     }
 
+    struct Snapshot {
+        let capabilitiesState: CapabilitiesState
+        let planPreviewState: PlanPreviewState
+        let isEvmVaultReady: Bool
+        let whirLabState: WhirLabState
+        let leanPcsStatus: LeanPcsStatusResponse?
+        let whirResult: LeanPcsWhirResponse?
+        let prototypeResult: LeanPcsProveResponse?
+        let advisory: ShieldedBn254Advisory
+        let advisoryState: AdvisoryState
+        let syncCacheStatus: ShieldedSyncCacheStatus?
+    }
+
     static private(set) var ifInitialized: PqaiEthereumSession?
     static var shared: PqaiEthereumSession {
         if let existing = ifInitialized { return existing }
@@ -107,42 +120,39 @@ final class PqaiEthereumSession {
 
     private init() {}
 
+    var isEvmVaultReady: Bool {
+        guard let wallet = ShieldedWallet.ifInitialized else { return false }
+        if case .ready = wallet.phase { return true }
+        return false
+    }
+
+    var snapshot: Snapshot {
+        Snapshot(
+            capabilitiesState: capabilitiesState,
+            planPreviewState: planPreviewState,
+            isEvmVaultReady: isEvmVaultReady,
+            whirLabState: whirLabState,
+            leanPcsStatus: leanPcsStatus,
+            whirResult: whirResult,
+            prototypeResult: prototypeResult,
+            advisory: advisory,
+            advisoryState: advisoryState,
+            syncCacheStatus: ShieldedWallet.ifInitialized?.syncCacheStatus
+        )
+    }
+
     func checkCapabilities() {
         let chain = selectedProbeChain
-        cancelActiveTask()
-        let gen = opGen
         capabilitiesState = .checking(chainId: chain.rawValue)
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let engine = try await ShieldedWalletEngine.start(
-                    network: nil,
-                    allowArtifactLoopback: false
-                )
-                defer { engine.end() }
-                let reply = try await engine.pqFramesCapabilities(chainId: chain.rawValue)
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.capabilitiesState = .loaded(reply)
-            } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.capabilitiesState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
-        }
+        runStatelessEngine(
+            { try await $0.pqFramesCapabilities(chainId: chain.rawValue) },
+            onSuccess: { $0.capabilitiesState = .loaded($1) },
+            onError: { $0.capabilitiesState = .failed($1) }
+        )
     }
 
     func buildDryRunPlan() {
-        let chain = dryRunChain
-        let accountDeployed = dryRunAccountDeployed
-        let atomicBatch = dryRunAtomicBatch
-        let twoCall = dryRunTwoCallBatch
         let ownerAuth = dryRunOwnerAuthenticated
-
-        cancelActiveTask()
-        let gen = opGen
-        planPreviewState = .building
-
         var calls: [PqFramesActionCallInput] = [
             PqFramesActionCallInput(
                 target: "0x2222222222222222222222222222222222222222",
@@ -151,7 +161,7 @@ final class PqaiEthereumSession {
                 label: "Approve token spend (synthetic dry-run)"
             )
         ]
-        if twoCall {
+        if dryRunTwoCallBatch {
             calls.append(
                 PqFramesActionCallInput(
                     target: "0x3333333333333333333333333333333333333333",
@@ -163,149 +173,72 @@ final class PqaiEthereumSession {
         }
         let req = PqFramesPlanPreviewRequest(
             opId: "pqai-dryrun-\(UUID().uuidString.prefix(8))",
-            chainId: chain.rawValue,
+            chainId: dryRunChain.rawValue,
             framesProfile: .daisugiDemo,
             authorizedPqPubkeyHex: Self.syntheticDryRunPubkeyHex,
-            accountDeployed: accountDeployed,
+            accountDeployed: dryRunAccountDeployed,
             nonce: 0,
             maxFeePerGasWei: 1_100_000_000,
             maxPriorityFeePerGasWei: 100_000_000,
             maxFeeCeilingWei: 5_000_000_000_000_000,
-            atomicBatch: atomicBatch,
+            atomicBatch: dryRunAtomicBatch,
             calls: calls
         )
 
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let engine = try await ShieldedWalletEngine.start(
-                    network: nil,
-                    allowArtifactLoopback: false
-                )
-                defer { engine.end() }
-                let plan = try await engine.pqFramesPlanPreview(req)
-                guard !Task.isCancelled, self.opGen == gen else { return }
+        planPreviewState = .building
+        runStatelessEngine(
+            { try await $0.pqFramesPlanPreview(req) },
+            onSuccess: { session, plan in
                 let decision = PqFramesClientPolicy.evaluatePlanForSigning(
                     plan: plan,
                     ownerAuthenticated: ownerAuth,
                     reviewedIntentSha256: plan.approvedIntentSha256,
                     reviewedSenderFrameCount: plan.senderFrames.count
                 )
-                self.planPreviewState = .ready(plan: plan, decision: decision)
-            } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.planPreviewState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
-        }
-    }
-
-    var isEvmVaultReady: Bool {
-        guard let wallet = ShieldedWallet.ifInitialized else { return false }
-        if case .ready = wallet.phase { return true }
-        return false
+                session.planPreviewState = .ready(plan: plan, decision: decision)
+            },
+            onError: { $0.planPreviewState = .failed($1) }
+        )
     }
 
     func checkLeanPcsStatus() {
-        guard isEvmVaultReady, let wallet = ShieldedWallet.ifInitialized else {
-            whirLabState = .failed("Open Privacy Pools v2 or RAILGUN first to unlock the wallet engine for live leanPCS checks.")
-            return
-        }
-        cancelActiveTask()
-        let gen = opGen
-        whirLabState = .checkingStatus
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let status = try await wallet.leanPcsStatus()
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.leanPcsStatus = status
-                self.whirLabState = .idle
-            } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.whirLabState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
+        runWhirLab(.checkingStatus, lockedHint: "live leanPCS checks") { session, wallet, isCurrent in
+            let status = try await wallet.leanPcsStatus()
+            guard isCurrent() else { return }
+            session.leanPcsStatus = status
         }
     }
 
     func runWhirClaim() {
-        guard isEvmVaultReady, let wallet = ShieldedWallet.ifInitialized else {
-            whirLabState = .failed("Open Privacy Pools v2 or RAILGUN first to unlock the wallet engine for WHIR proofs.")
-            return
-        }
         let vars = whirNumVariables
-        cancelActiveTask()
-        let gen = opGen
-        whirLabState = .runningWhir
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let status = try await wallet.leanPcsStatus()
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.leanPcsStatus = status
-                let res = try await wallet.runLeanPcsWhirClaim(numVariables: vars)
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.whirResult = res
-                self.whirLabState = .idle
-            } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.whirLabState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
+        runWhirLab(.runningWhir, lockedHint: "WHIR proofs") { session, wallet, isCurrent in
+            let status = try await wallet.leanPcsStatus()
+            guard isCurrent() else { return }
+            session.leanPcsStatus = status
+            let res = try await wallet.runLeanPcsWhirClaim(numVariables: vars)
+            guard isCurrent() else { return }
+            session.whirResult = res
         }
     }
 
     func runPrototypeMembership() {
-        guard isEvmVaultReady, let wallet = ShieldedWallet.ifInitialized else {
-            whirLabState = .failed("Open Privacy Pools v2 or RAILGUN first to unlock the wallet engine for prototype checks.")
-            return
-        }
-        cancelActiveTask()
-        let gen = opGen
-        whirLabState = .runningPrototype
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let res = try await wallet.runLeanPcsPrototypeMembership()
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.prototypeResult = res
-                self.whirLabState = .idle
-            } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.whirLabState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
+        runWhirLab(.runningPrototype, lockedHint: "prototype checks") { session, wallet, isCurrent in
+            let res = try await wallet.runLeanPcsPrototypeMembership()
+            guard isCurrent() else { return }
+            session.prototypeResult = res
         }
     }
 
     func refreshBn254Advisory() {
-        cancelActiveTask()
-        let gen = opGen
         advisoryState = .refreshing
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let engine = try await ShieldedWalletEngine.start(
-                    network: nil,
-                    allowArtifactLoopback: false
-                )
-                defer { engine.end() }
-                let loaded = try await engine.bn254Advisory()
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.advisory = loaded
-                self.advisoryState = .loaded(loaded)
-            } catch {
-                guard !Task.isCancelled, self.opGen == gen else { return }
-                self.advisoryState = .failed(
-                    ShieldedWallet.message(for: error) ?? error.localizedDescription
-                )
-            }
-        }
+        runStatelessEngine(
+            { try await $0.bn254Advisory() },
+            onSuccess: { session, loaded in
+                session.advisory = loaded
+                session.advisoryState = .loaded(loaded)
+            },
+            onError: { $0.advisoryState = .failed($1) }
+        )
     }
 
     func deactivate(reason: PrivateFundsTeardownReason) {
@@ -329,6 +262,64 @@ final class PqaiEthereumSession {
 
     func stopForQuit() {
         deactivate(reason: .appQuit)
+    }
+
+    private func runStatelessEngine<T>(
+        _ work: @escaping @MainActor (ShieldedWalletEngine) async throws -> T,
+        onSuccess: @escaping @MainActor (PqaiEthereumSession, T) -> Void,
+        onError: @escaping @MainActor (PqaiEthereumSession, String) -> Void
+    ) {
+        cancelActiveTask()
+        let gen = opGen
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let engine = try await ShieldedWalletEngine.start(
+                    network: nil,
+                    allowArtifactLoopback: false
+                )
+                defer { engine.end() }
+                let value = try await work(engine)
+                guard !Task.isCancelled, self.opGen == gen else { return }
+                onSuccess(self, value)
+            } catch {
+                guard !Task.isCancelled, self.opGen == gen else { return }
+                onError(self, ShieldedWallet.message(for: error) ?? error.localizedDescription)
+            }
+        }
+    }
+
+    private func runWhirLab(
+        _ state: WhirLabState,
+        lockedHint: String,
+        _ work: @escaping @MainActor (PqaiEthereumSession, ShieldedWallet, @escaping @MainActor () -> Bool) async throws -> Void
+    ) {
+        guard isEvmVaultReady, let wallet = ShieldedWallet.ifInitialized else {
+            whirLabState = .failed(
+                "Open Privacy Pools v2 or RAILGUN first to unlock the wallet engine for \(lockedHint)."
+            )
+            return
+        }
+        cancelActiveTask()
+        let gen = opGen
+        whirLabState = state
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            let isCurrent: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return !Task.isCancelled && self.opGen == gen
+            }
+            do {
+                try await work(self, wallet, isCurrent)
+                guard isCurrent() else { return }
+                self.whirLabState = .idle
+            } catch {
+                guard isCurrent() else { return }
+                self.whirLabState = .failed(
+                    ShieldedWallet.message(for: error) ?? error.localizedDescription
+                )
+            }
+        }
     }
 
     private func cancelActiveTask() {
