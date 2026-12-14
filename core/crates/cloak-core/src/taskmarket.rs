@@ -3629,4 +3629,4 @@ pub use disclosure::*;
 pub use moats::*;
 #[path = "taskmarket_flywheel.rs"] mod flywheel;
 pub use flywheel::*;
-#[cfg(test)] #[path = "taskmarket_tests.rs"] mod tests;
+#[cfg(test)] #[path = "tests/taskmarket_tests.rs"] mod tests;

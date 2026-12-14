@@ -19,8 +19,8 @@ if (typeof document !== "undefined") {
 const DevBreakUiHarness = import.meta.env.DEV && !isTauriRuntime()
   ? lazy(async () => {
       const [{ BreakUiToggle }, { getUnifiedPreviewConfig, initialPreviewTargetScreen, setUnifiedPreviewConfig }, { emitDevTauriEvent }] = await Promise.all([
-        import("./dev/BreakUiToggle"),
-        import("./lib/previewFixtures"),
+        import("../tests/dev-fixtures/BreakUiToggle"),
+        import("../tests/dev-fixtures/previewFixtures"),
         import("./lib/rpc"),
       ]);
       function Harness() {

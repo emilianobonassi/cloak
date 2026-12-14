@@ -1,3 +1,4 @@
+#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
 import CloakControl
 import CryptoKit
 import Darwin
@@ -704,3 +705,4 @@ public actor AztecWalletEngine {
         return try await call(.SignAndPersist, params: SignP(reviewId: reviewId))
     }
 }
+#endif

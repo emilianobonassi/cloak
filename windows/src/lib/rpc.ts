@@ -9,7 +9,7 @@ export const isTauriRuntime = (): boolean => typeof window !== "undefined" && ty
 export async function rpc<T>(cmd: string, args?: Record<string, unknown>, devFallback?: () => T | Promise<T>): Promise<T> {
   if (isTauriRuntime()) return args !== undefined ? invoke<T>(cmd, args) : invoke<T>(cmd);
   if (devFallback) return devFallback();
-  if (import.meta.env.DEV) return (await import("./previewFixtures")).previewRpc<T>(cmd, args);
+  if (import.meta.env.DEV) return (await import("../../tests/dev-fixtures/previewFixtures")).previewRpc<T>(cmd, args);
   throw new Error("This action is only available in the Regents Cloak desktop app.");
 }
 
@@ -23,7 +23,7 @@ export function emitDevTauriEvent<T>(eventName: string, payload: T): void {
 export const onEvent = async <T>(eventName: string, handler: (payload: T) => void): Promise<UnlistenFn> => {
   if (isTauriRuntime()) return listen<T>(eventName, (e) => handler(e.payload));
   if (import.meta.env.DEV) {
-    const unsubPreview = (await import("./previewFixtures")).subscribePreviewEvent<T>(eventName, handler);
+    const unsubPreview = (await import("../../tests/dev-fixtures/previewFixtures")).subscribePreviewEvent<T>(eventName, handler);
     if (!DEV_BUS) return unsubPreview;
     const fn = (ev: Event) => handler((ev as CustomEvent<T>).detail);
     DEV_BUS.addEventListener(eventName, fn);

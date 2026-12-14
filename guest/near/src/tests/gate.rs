@@ -36,7 +36,7 @@ pub(crate) fn gateway_signing_key() -> Ed25519KeyPair { Ed25519KeyPair::from_see
 pub(crate) fn keypair_pub(kp: &Ed25519KeyPair) -> [u8; 32] { kp.public_key().as_ref().try_into().unwrap() }
 pub(crate) fn model_public() -> [u8; 32] { keypair_pub(&model_signing_key()) }
 pub(crate) fn gateway_public() -> [u8; 32] { keypair_pub(&gateway_signing_key()) }
-pub(crate) fn pinned() -> [u8; 32] { fixed_hex(include_str!("../tests/fixtures/stand-in/spki.hex")) }
+pub(crate) fn pinned() -> [u8; 32] { fixed_hex(include_str!("../../tests/fixtures/stand-in/spki.hex")) }
 
 pub(crate) fn proof_with_keys(gateway_key: [u8; 32], model_key: [u8; 32], pin: [u8; 32]) -> Proof {
     Proof {
@@ -78,8 +78,8 @@ pub(crate) fn build_server_config(
     provider: rustls::crypto::CryptoProvider,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ServerConfig> {
-    let cert = CertificateDer::from(include_bytes!("../tests/fixtures/stand-in/server.der").to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../tests/fixtures/stand-in/server-key.der").to_vec()));
+    let cert = CertificateDer::from(include_bytes!("../../tests/fixtures/stand-in/server.der").to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../../tests/fixtures/stand-in/server-key.der").to_vec()));
     let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions).unwrap()
         .with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
@@ -105,7 +105,7 @@ pub(crate) fn tls12_downgrade_config() -> Arc<ServerConfig> {
 
 pub(crate) fn roots() -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(include_bytes!("../tests/fixtures/stand-in/ca.der").to_vec())).unwrap();
+    roots.add(CertificateDer::from(include_bytes!("../../tests/fixtures/stand-in/ca.der").to_vec())).unwrap();
     roots
 }
 
@@ -348,7 +348,7 @@ fn run(answer: Option<Answer>, pin: [u8; 32]) -> (Result<Value, Stop>, Seen) {
 
 #[test]
 fn nears_version_4_vector_matches_the_request_and_opens_the_reply() {
-    let v: Value = serde_json::from_str(include_str!("../tests/fixtures/near-inference-sdk/e2ee-v4-ed25519.json")).unwrap();
+    let v: Value = serde_json::from_str(include_str!("../../tests/fixtures/near-inference-sdk/e2ee-v4-ed25519.json")).unwrap();
     let f = |k: &str| v[k].as_str().unwrap();
     assert_eq!(f("endpoint_path"), "/v1/chat/completions");
     let model = SealKey::from_ed25519(&fixed_hex(f("model_public_key_hex"))).unwrap();

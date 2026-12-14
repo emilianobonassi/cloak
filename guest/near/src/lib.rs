@@ -5,10 +5,12 @@
 
 mod chat;
 #[cfg(test)]
+#[path = "tests/chaos.rs"]
 mod chaos;
 mod e2ee;
 mod fetch;
 #[cfg(test)]
+#[path = "tests/gate.rs"]
 mod gate;
 mod gpu;
 mod helper;

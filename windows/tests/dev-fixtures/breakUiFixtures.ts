@@ -1,8 +1,8 @@
 // Dev-only `/break-ui` dataset engine (`pnpm dev` outside Tauri). Never imported in production builds.
-import type * as T from "../types/cloak";
-import type * as SW from "../types/shieldedWallet";
-import type { ChatMessage, SavedChats } from "./chatHistory";
-import { IDLE_NETWORK_TELEMETRY } from "./networkTelemetry";
+import type * as T from "../../src/types/cloak";
+import type * as SW from "../../src/types/shieldedWallet";
+import type { ChatMessage, SavedChats } from "../../src/lib/chatHistory";
+import { IDLE_NETWORK_TELEMETRY } from "../../src/lib/networkTelemetry";
 
 const datasets = ["demo", "worst", "empty", "one", "huge"] as const;
 export type BreakDataset = typeof datasets[number];

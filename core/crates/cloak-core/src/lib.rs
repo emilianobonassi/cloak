@@ -72,7 +72,6 @@ pub mod pin_updates;
 pub mod prime;
 pub mod privacy_guardrails;
 pub mod privacy_shield;
-pub mod privacy_watcher;
 pub mod private_inbox;
 pub mod projects;
 pub mod poidh;
@@ -414,9 +413,6 @@ pub use privacy_shield::{
 pub use pin_updates::{
     AcceptedMeasurementLogEntry, MeasurementEntry, PinBundleMetadata, PinUpdateError,
     PinUpdateState, validate_and_apply_pin_update,
-};
-pub use privacy_watcher::{
-    PrivacyEvidenceSnapshot, PrivacyWatchOutcome, evaluate_privacy_snapshot,
 };
 pub use route_eligibility::{
     AttestationScope, PlaintextBoundary, RetentionBasis, RetryPhase, RouteCandidate,

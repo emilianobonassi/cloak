@@ -2,12 +2,12 @@
 //! 4 MiB streaming cap, [1s, 900s] Retry-After clamping, per-subrequest
 //! mid-flight policy & cancellation checks, and strict wire validation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
-use std::time::{Duration, Instant};
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use crate::security_profile::SecurityProfile;
 use crate::storage::{make_owner_only_dir, write_owner_only_atomically};
 use crate::taskmarket::{BriefSafetyReport, scan_submission_bytes_for_safety, sha256_hex_bytes};
 use crate::taskmarket_tempo::TorSocksResolver;
+use crate::work_http::{CancelGuard, InFlightRegistry};
 
 #[derive(Debug, Error)]
 pub enum ImdClientError {
@@ -172,82 +173,19 @@ impl ImdNetworkPolicy {
     }
 }
 
-enum CancelSlot {
-    Active(u64, oneshot::Sender<()>),
-    Tombstone(Instant),
-}
-
-static IN_FLIGHT: LazyLock<Mutex<HashMap<String, CancelSlot>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn prune_tombstones(map: &mut HashMap<String, CancelSlot>, now: Instant) {
-    map.retain(|_, v| {
-        !matches!(v, CancelSlot::Tombstone(ts) if now.saturating_duration_since(*ts) > Duration::from_secs(30))
-    });
-}
-
-pub struct CancelGuard(String, u64);
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(g.get(&self.0), Some(CancelSlot::Active(tok, _)) if *tok == self.1) {
-            g.remove(&self.0);
-        }
-    }
-}
+static IN_FLIGHT: LazyLock<InFlightRegistry> = LazyLock::new(InFlightRegistry::new);
 
 pub fn cancel_imd_request(request_id: &str) {
-    let key = request_id.trim();
-    if key.is_empty() || key.len() > 128 {
-        return;
-    }
-    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(CancelSlot::Active(_, tx)) = g.remove(key) {
-        let _ = tx.send(());
-        return;
-    }
-    let now = Instant::now();
-    prune_tombstones(&mut g, now);
-    if g.len() >= 64
-        && let Some(oldest) = g
-            .iter()
-            .filter_map(|(k, v)| match v {
-                CancelSlot::Tombstone(ts) => Some((k.clone(), *ts)),
-                _ => None,
-            })
-            .min_by_key(|(_, ts)| *ts)
-            .map(|(k, _)| k)
-    {
-        g.remove(&oldest);
-    }
-    g.insert(key.into(), CancelSlot::Tombstone(now));
+    IN_FLIGHT.cancel(request_id);
 }
 
-pub fn register_imd_request(
+pub(crate) fn register_imd_request(
     request_id: Option<&str>,
-) -> Result<(oneshot::Receiver<()>, CancelGuard), ImdClientError> {
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let key = request_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("imd-anon-{token}"));
-    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-    prune_tombstones(&mut g, Instant::now());
-    match g.get(&key) {
-        Some(CancelSlot::Tombstone(_)) => {
-            g.remove(&key);
-            return Err(ImdClientError::Cancelled);
-        }
-        Some(CancelSlot::Active(_, _)) => {
-            return Err(ImdClientError::Blocked("Request already in progress.".into()));
-        }
-        None => {}
-    }
-    let (tx, rx) = oneshot::channel();
-    g.insert(key.clone(), CancelSlot::Active(token, tx));
-    Ok((rx, CancelGuard(key, token)))
+) -> Result<(oneshot::Receiver<()>, CancelGuard<'static>), ImdClientError> {
+    IN_FLIGHT.register(request_id, "canceled", "in_progress").map_err(|code| match code {
+        "canceled" => ImdClientError::Cancelled,
+        _ => ImdClientError::Blocked("Request already in progress.".into()),
+    })
 }
 
 /// Clamps `Retry-After` (numeric seconds or RFC 7231 HTTP-date) to `[1, 900]` seconds (SM-5).

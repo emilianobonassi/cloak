@@ -1433,6 +1433,132 @@ pub fn build_verified_package_from_parts(
     build_verified_package_with_includes(mirror_url, entry, torrent_bytes, &[], false)
 }
 
+pub(crate) struct VerifiedTorrentArtifacts {
+    pub is_partial: bool,
+    pub selected_indices: Vec<usize>,
+    pub notice_paths: Vec<String>,
+    pub artifact: ArtifactContentV1,
+    pub artifact_id: String,
+    pub binding: TransportBindingV1,
+    pub compat_files: Vec<ModelTorrentCompatFile>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_verified_torrent_artifacts(
+    parsed: &crate::bencode::ParsedTorrentV1,
+    real_files: &[&crate::bencode::TorrentFileInfo],
+    sha_for_path: impl Fn(&str) -> String,
+    include_patterns: &[String],
+    group_prefix: &str,
+    repo_id: &str,
+    revision: &str,
+    origin_url: &str,
+    torrent_url: &str,
+    fallback_trackers: Vec<String>,
+) -> Result<VerifiedTorrentArtifacts, OpenFaceError> {
+    let all_paths: Vec<String> = real_files.iter().map(|tf| tf.relative_path.clone()).collect();
+    let selected_paths = select_files_for_include_patterns(&all_paths, include_patterns)?;
+    let is_partial = selected_paths.len() < real_files.len();
+
+    let mut art_files = Vec::with_capacity(selected_paths.len());
+    let mut mappings = Vec::with_capacity(selected_paths.len());
+    let mut compat_files = Vec::with_capacity(selected_paths.len());
+    let mut required_paths = Vec::new();
+    let mut notice_paths = Vec::new();
+    let mut selected_indices = Vec::new();
+
+    for (raw_idx, tf) in parsed.files.iter().enumerate() {
+        if tf.is_padding || !selected_paths.contains(&tf.relative_path) {
+            continue;
+        }
+        selected_indices.push(raw_idx);
+        let sha = sha_for_path(tf.relative_path.as_str()).to_ascii_lowercase();
+        let lower = tf.relative_path.to_ascii_lowercase();
+        let is_notice = lower == "license" || lower.starts_with("license.") || lower == "notice" || lower == "readme.md";
+        if is_notice {
+            notice_paths.push(tf.relative_path.clone());
+        }
+        let role = if lower.ends_with(".gguf") || lower.ends_with(".safetensors") || lower.ends_with(".onnx") {
+            "weights"
+        } else if is_notice {
+            "notice"
+        } else {
+            "config"
+        };
+        required_paths.push(tf.relative_path.clone());
+        art_files.push(ArtifactFilePin {
+            path: tf.relative_path.clone(),
+            size_decimal: tf.length.to_string(),
+            sha256: sha.clone(),
+            role: role.into(),
+        });
+        mappings.push(TorrentPathMappingEntry {
+            torrent_path: tf.relative_path.clone(),
+            artifact_path: tf.relative_path.clone(),
+            length_decimal: tf.length.to_string(),
+        });
+        compat_files.push(ModelTorrentCompatFile {
+            path: tf.relative_path.clone(),
+            size: tf.length,
+            sha256: sha,
+        });
+    }
+    if notice_paths.is_empty() && let Some(first) = required_paths.first() {
+        notice_paths.push(first.clone());
+    }
+
+    let group_id = if is_partial {
+        let mut gh = Sha256::new();
+        for p in &required_paths {
+            gh.update(p.as_bytes());
+            gh.update([0]);
+        }
+        format!("{group_prefix}-selected-{}", &hex::encode(gh.finalize())[..8])
+    } else {
+        format!("{group_prefix}-snapshot")
+    };
+
+    let artifact = ArtifactContentV1 {
+        schema_version: 1,
+        immutable_sources: vec![ArtifactSourcePin {
+            kind: "huggingface".into(),
+            repo_id: repo_id.to_string(),
+            revision_sha: revision.to_ascii_lowercase(),
+        }],
+        files: art_files,
+        runtime_groups: vec![RuntimeGroupSpec { id: group_id.clone(), required_paths }],
+        declared_license_and_notice_paths: notice_paths.clone(),
+    };
+    let artifact_id = artifact.artifact_id().map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+    let trackers = if !parsed.announce_urls.is_empty() { parsed.announce_urls.clone() } else { fallback_trackers };
+    let binding = TransportBindingV1 {
+        schema_version: 1,
+        artifact_id: artifact_id.clone(),
+        group_id,
+        metainfo_sha256: parsed.metainfo_sha256.clone(),
+        metainfo_length_decimal: parsed.metainfo_length.to_string(),
+        raw_info_sha256: parsed.raw_info_sha256.clone(),
+        raw_info_length_decimal: parsed.raw_info_length.to_string(),
+        infohash_v1: parsed.infohash_v1.clone(),
+        torrent_to_artifact_path_mapping: mappings,
+        approved_metadata_urls: vec![torrent_url.to_string()],
+        approved_origin_policy: OriginPolicy {
+            allowed_https_origins: vec!["https://huggingface.co".into(), origin_url.to_string()],
+            allow_approved_cdn_redirects: true,
+        },
+        allowed_discovery_policy: DiscoveryPolicy {
+            approved_trackers: trackers,
+            allow_dht: true,
+            allow_pex: true,
+            allow_lsd: false,
+            allow_port_mapping: false,
+        },
+    };
+    validate_binding_against_torrent(&binding, &artifact, parsed)
+        .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+    Ok(VerifiedTorrentArtifacts { is_partial, selected_indices, notice_paths, artifact, artifact_id, binding, compat_files })
+}
+
 pub fn build_verified_package_with_includes(
     mirror_url: &str,
     entry: OpenFaceCatalogEntry,
@@ -1468,101 +1594,27 @@ pub fn build_verified_package_with_includes(
         }
     }
 
-    let all_paths: Vec<String> = real_files.iter().map(|tf| tf.relative_path.clone()).collect();
-    let selected_paths = select_files_for_include_patterns(&all_paths, include_patterns)?;
-    let is_partial = selected_paths.len() < real_files.len();
-
-    let mut art_files = Vec::with_capacity(selected_paths.len());
-    let mut mappings = Vec::with_capacity(selected_paths.len());
-    let mut compat_files = Vec::with_capacity(selected_paths.len());
-    let mut required_paths = Vec::new();
-    let mut notice_paths = Vec::new();
-    let mut selected_indices = Vec::new();
-
-    for (raw_idx, tf) in parsed.files.iter().enumerate() {
-        if tf.is_padding || !selected_paths.contains(&tf.relative_path) {
-            continue;
-        }
-        selected_indices.push(raw_idx);
-        let mf = manifest_map[tf.relative_path.as_str()];
-        let lower = tf.relative_path.to_ascii_lowercase();
-        let is_notice = lower == "license" || lower.starts_with("license.") || lower == "notice" || lower == "readme.md";
-        if is_notice { notice_paths.push(tf.relative_path.clone()); }
-        let role = if lower.ends_with(".gguf") || lower.ends_with(".safetensors") || lower.ends_with(".onnx") { "weights" }
-            else if is_notice { "notice" }
-            else { "config" };
-        required_paths.push(tf.relative_path.clone());
-        art_files.push(ArtifactFilePin {
-            path: tf.relative_path.clone(),
-            size_decimal: tf.length.to_string(),
-            sha256: mf.sha256.to_ascii_lowercase(),
-            role: role.into(),
-        });
-        mappings.push(TorrentPathMappingEntry {
-            torrent_path: tf.relative_path.clone(),
-            artifact_path: tf.relative_path.clone(),
-            length_decimal: tf.length.to_string(),
-        });
-        compat_files.push(ModelTorrentCompatFile {
-            path: tf.relative_path.clone(),
-            size: tf.length,
-            sha256: mf.sha256.to_ascii_lowercase(),
-        });
-    }
-    if notice_paths.is_empty() && let Some(first) = required_paths.first() {
-        notice_paths.push(first.clone());
-    }
-
-    let group_id = if is_partial {
-        let mut gh = Sha256::new();
-        for p in &required_paths {
-            gh.update(p.as_bytes());
-            gh.update([0]);
-        }
-        format!("openface-selected-{}", &hex::encode(gh.finalize())[..8])
-    } else {
-        "openface-snapshot".into()
-    };
-
-    let artifact = ArtifactContentV1 {
-        schema_version: 1,
-        immutable_sources: vec![ArtifactSourcePin {
-            kind: "huggingface".into(),
-            repo_id: m.repo_id.clone(),
-            revision_sha: m.revision.to_ascii_lowercase(),
-        }],
-        files: art_files,
-        runtime_groups: vec![RuntimeGroupSpec { id: group_id.clone(), required_paths }],
-        declared_license_and_notice_paths: notice_paths.clone(),
-    };
-    let artifact_id = artifact.artifact_id().map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
     let audited = audit_openface_entry_for_transport(mirror_url, &entry, tor_routed);
-    let trackers = if !parsed.announce_urls.is_empty() { parsed.announce_urls.clone() } else { m.trackers.clone() };
-    let binding = TransportBindingV1 {
-        schema_version: 1,
-        artifact_id: artifact_id.clone(),
-        group_id,
-        metainfo_sha256: parsed.metainfo_sha256.clone(),
-        metainfo_length_decimal: parsed.metainfo_length.to_string(),
-        raw_info_sha256: parsed.raw_info_sha256.clone(),
-        raw_info_length_decimal: parsed.raw_info_length.to_string(),
-        infohash_v1: parsed.infohash_v1.clone(),
-        torrent_to_artifact_path_mapping: mappings,
-        approved_metadata_urls: vec![audited.torrent_url.clone()],
-        approved_origin_policy: OriginPolicy {
-            allowed_https_origins: vec!["https://huggingface.co".into(), mirror_url.to_string()],
-            allow_approved_cdn_redirects: true,
-        },
-        allowed_discovery_policy: DiscoveryPolicy {
-            approved_trackers: trackers,
-            allow_dht: true,
-            allow_pex: true,
-            allow_lsd: false,
-            allow_port_mapping: false,
-        },
-    };
-    validate_binding_against_torrent(&binding, &artifact, &parsed)
-        .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+    let VerifiedTorrentArtifacts {
+        is_partial,
+        selected_indices,
+        notice_paths,
+        artifact,
+        artifact_id,
+        binding,
+        compat_files,
+    } = build_verified_torrent_artifacts(
+        &parsed,
+        &real_files,
+        |path| manifest_map[path].sha256.clone(),
+        include_patterns,
+        "openface",
+        &m.repo_id,
+        &m.revision,
+        mirror_url,
+        &audited.torrent_url,
+        m.trackers.clone(),
+    )?;
 
     let scope = if audited.seeding_eligible { RedistributionScope::CuratedPublicSwarm } else { RedistributionScope::DownloadOnlyNoSeeding };
     let rights = RedistributionRightsDecision {

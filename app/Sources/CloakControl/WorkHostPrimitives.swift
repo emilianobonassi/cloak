@@ -6,20 +6,6 @@ import Security
 // MARK: - Generic Work Host Lifecycle & Control Socket Primitives
 // Reusable across Malibu, Antseed, Darkbloom, Yukon, and future P2P / Work host apps.
 
-/// Shared operational phase model across Cloak Work hosts (Malibu, Antseed, Darkbloom, etc.).
-public enum WorkHostRuntimeState: String, Codable, Equatable, Sendable {
-    case notInstalled
-    case installedIdle
-    case starting
-    case serving
-    case paused
-    case draining
-    case switchingModel
-    case degraded
-    case needsAttention
-    case blockedByPosture
-}
-
 /// Validates owner-only Unix domain control sockets (e.g., `$TMPDIR/macprovider-cli/ctl.sock`,
 /// Antseed / Darkbloom local IPC sockets) AND their immediate parent directory before probing or connecting.
 public enum WorkControlSocketPath {
@@ -44,23 +30,6 @@ public enum WorkControlSocketPath {
 }
 
 // MARK: - Verified External Work Binary Resolver (Malibu / Antseed / Darkbloom / Yukon)
-
-/// Artifact-specific verification boundary so native signed binaries (e.g. Malibu, Darkbloom)
-/// and managed package-manager CLIs (e.g. Antseed npm symlinked scripts) share verification
-/// infrastructure without misapplying native-only rules to interpreted packages.
-public enum WorkBinaryTrustPolicy: Equatable, Sendable {
-    /// Strict native Mach-O binary (`O_NOFOLLOW`, zero symlinks/hardlinks, Apple Developer ID team + identifier).
-    case nativeSigned(DeveloperIDTrustPolicy)
-    /// Managed package-manager CLI (resolves symlink to real package entry, validates package name & runtime boundary).
-    case packageManager(expectedPackageName: String, allowManagedSymlink: Bool, minRuntimeMajor: Int)
-
-    public var allowsSymlinkResolution: Bool {
-        switch self {
-        case .nativeSigned: false
-        case .packageManager(_, let allowManagedSymlink, _): allowManagedSymlink
-        }
-    }
-}
 
 /// Candidate install path for a Work host CLI binary.
 public struct WorkBinaryCandidate: Equatable, Sendable {

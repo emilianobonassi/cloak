@@ -1,7 +1,7 @@
 // Dev-only /break-ui datasets for Taskmarket (Windows + Linux Tauri desktop clients).
 // Strictly loaded behind `import.meta.env.DEV` in browser preview — never ships to production.
-import type * as T from "../types/cloak";
-import type { BreakDataset, PreviewOs } from "../lib/breakUiFixtures";
+import type * as T from "../../src/types/cloak";
+import type { BreakDataset, PreviewOs } from "./breakUiFixtures";
 
 export interface TaskmarketFixtureBundle {
   snapshot: T.TaskmarketSnapshotDto;

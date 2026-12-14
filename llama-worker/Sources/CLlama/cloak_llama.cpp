@@ -949,36 +949,3 @@ extern "C" uint64_t cloak_metal_allocated_bytes(void) {
     ggml_backend_dev_memory(metal_device(), &free, &total);
     return total - free;
 }
-
-extern "C" void cloak_engine_clear_prefix_cache(cloak_engine * engine) {
-    if (!engine) { return; }
-    if (!engine->cached_prefix_state.empty()) {
-        std::memset(engine->cached_prefix_state.data(), 0, engine->cached_prefix_state.size());
-        engine->cached_prefix_state.clear();
-    }
-    engine->cached_prefix.clear();
-    engine->cached_system.clear();
-}
-
-extern "C" bool cloak_engine_export_prefix_state(const cloak_engine * engine, uint8_t ** out_data, size_t * out_len) {
-    if (!engine || !out_data || !out_len || engine->cached_prefix_state.empty()) { return false; }
-    const size_t n = engine->cached_prefix_state.size();
-    auto * buf = static_cast<uint8_t *>(std::malloc(n));
-    if (!buf) { return false; }
-    std::memcpy(buf, engine->cached_prefix_state.data(), n);
-    *out_data = buf;
-    *out_len = n;
-    return true;
-}
-
-extern "C" bool cloak_engine_import_prefix_state(cloak_engine * engine, const char * system, const uint8_t * data, size_t len) {
-    if (!engine || !system || !data || len == 0) { return false; }
-    try {
-        auto prefix = system_prefix_tokens(*engine, system);
-        if (prefix.empty()) { return false; }
-        engine->cached_system = system;
-        engine->cached_prefix = std::move(prefix);
-        engine->cached_prefix_state.assign(data, data + len);
-        return true;
-    } catch (const std::exception &) { return false; }
-}

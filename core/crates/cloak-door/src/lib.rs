@@ -29,16 +29,15 @@ pub use openai_compat::{CompatTransport, DispatchOutcome, OpenAiCompatAdapter, O
 pub use provider_stream::{IncrementalSseTranslator, StreamEvent, encode_openai_sse_chunk, failure_to_stream_event, stream_error_event};
 pub use providers::{
     AKASHML_API_BASE, AkashMlHooks, CHUTES_API_BASE, CHUTES_STANDARD_HTTPS_WARNING,
-    CHUTES_WINDOWS_UNSUPPORTED_NOTE, ChutesAttestationBundle, ChutesAttestationPolicy,
-    ChutesAttestedE2eeSession, ChutesE2eeError, ChutesStandardHttpsHooks, DEEPINFRA_API_BASE,
-    DeepInfraHooks, ENGY_API_BASE, EncryptedE2eeChunk, EncryptedE2eeRequest, EngyHooks,
+    CHUTES_WINDOWS_UNSUPPORTED_NOTE, ChutesStandardHttpsHooks, DEEPINFRA_API_BASE,
+    DeepInfraHooks, ENGY_API_BASE, EngyHooks,
     MALIBU_API_BASE, MALIBU_DEFAULT_MODEL, MalibuHooks,
     OPENROUTER_API_BASE, OPENROUTER_AUTH_URL, OpenRouterHooks, OpenRouterPkceSession,
     OpenRouterZdrStatus, PearlHooks, PreparedCompatRequest, PrimeHooks, TOPLOC_UNVERIFIED_NOTE,
     compat_complete, compat_list_models, compat_postprocess, compat_postprocess_with_evidence,
     compat_prepare_request,
     compat_stream, ensure_prompt_cache_prefix_stable, exchange_and_inspect_pkce_key,
-    extract_toploc_evidence, fresh_challenge_nonce, parse_openrouter_key_info,
+    extract_toploc_evidence, parse_openrouter_key_info,
 };
 pub use serving_router::{
     AdaptiveConcurrencyController, RouteSelection, ServingRouter, ThermalLevel, WorkerDescriptor,

@@ -1,6 +1,6 @@
 // Dev-only browser preview fixtures (`pnpm dev` outside Tauri); dynamically imported behind `import.meta.env.DEV`.
 // Unifies the general Break-UI dataset engine (`breakUiFixtures.ts`) with the rich Taskmarket v0.1 presets (`taskmarketBreakUiFixtures.ts`).
-import type * as T from "../types/cloak";
+import type * as T from "../../src/types/cloak";
 import {
   defined,
   getPreviewConfig,
@@ -9,7 +9,7 @@ import {
   type PreviewConfig,
   type PreviewOs,
 } from "./breakUiFixtures";
-import { buildTaskmarketFixtureBundle } from "../dev/taskmarketBreakUiFixtures";
+import { buildTaskmarketFixtureBundle } from "./taskmarketBreakUiFixtures";
 
 export {
   getPreviewConfig as getUnifiedPreviewConfig,

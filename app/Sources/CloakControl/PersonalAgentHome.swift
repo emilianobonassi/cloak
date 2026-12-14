@@ -211,14 +211,6 @@ extension PolicyDimensions {
         let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         return LocalPreviewDigest(rawValue: "preview-sha256:\(digest)")
     }
-
-    @available(*, deprecated, message: "Non-authoritative preview only; use Rust PolicySnapshot.authoritativeHash for authorization or localPreviewDigest() for UI previews.")
-    public func canonicalJSONHash() -> String {
-        guard let preview = try? localPreviewDigest().rawValue else {
-            preconditionFailure("PolicyDimensions JSON encoding failed; refusing to hash empty Data")
-        }
-        return preview
-    }
 }
 
 /// Object 2: 6-dimension PolicySnapshot + monotonic `policyEpoch` & Rust JCS `postureHash`.

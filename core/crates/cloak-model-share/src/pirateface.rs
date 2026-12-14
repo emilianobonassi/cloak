@@ -20,17 +20,15 @@ use url::Url;
 
 use crate::bencode::{parse_v1_torrent_bytes, validate_safe_relative_path};
 use crate::contracts::{
-    ArtifactContentV1, ArtifactFilePin, ArtifactSourcePin, DiscoveryPolicy, ModelTorrentCompatFile,
-    ModelTorrentCompatManifest, OriginPolicy, RedistributionRightsDecision, RedistributionScope,
-    RuntimeGroupSpec, TorrentPathMappingEntry, TransportBindingV1, TrustBadge,
-    is_permissive_spdx_for_seeding, validate_binding_against_torrent,
+    ModelTorrentCompatManifest, RedistributionRightsDecision, RedistributionScope, TrustBadge,
+    is_permissive_spdx_for_seeding,
 };
 use crate::openface::{
     ControlPlaneContext, MAX_OPENFACE_JSON_BYTES, MAX_OPENFACE_TORRENT_BYTES,
     OPENFACE_SCHEMA_VERSION, OpenFaceAuditedItem, OpenFaceCatalogEntry, OpenFaceError,
     OpenFaceFileEntry, OpenFaceManifest, OpenFaceSecurityAudit, OpenFaceVerifiedPackage,
-    build_control_plane_client, check_control_plane_policy, read_bounded_bytes,
-    select_files_for_include_patterns, validate_control_plane_base_url,
+    VerifiedTorrentArtifacts, build_control_plane_client, build_verified_torrent_artifacts,
+    check_control_plane_policy, read_bounded_bytes, validate_control_plane_base_url,
 };
 use crate::snapshot::{
     SnapshotFileHit, VerifiedSnapshotManifest, find_in_local_snapshot_by_sha256,
@@ -909,83 +907,6 @@ pub fn build_pirateface_verified_package_from_parts(
         });
     }
 
-    let all_paths: Vec<String> = real_files.iter().map(|tf| tf.relative_path.clone()).collect();
-    let selected_paths = select_files_for_include_patterns(&all_paths, include_patterns)?;
-    let is_partial = selected_paths.len() < real_files.len();
-
-    let mut art_files = Vec::with_capacity(selected_paths.len());
-    let mut mappings = Vec::with_capacity(selected_paths.len());
-    let mut compat_files = Vec::with_capacity(selected_paths.len());
-    let mut required_paths = Vec::new();
-    let mut notice_paths = Vec::new();
-    let mut selected_indices = Vec::new();
-
-    for (raw_idx, tf) in parsed.files.iter().enumerate() {
-        if tf.is_padding || !selected_paths.contains(&tf.relative_path) {
-            continue;
-        }
-        selected_indices.push(raw_idx);
-        let sha = sha_map[tf.relative_path.as_str()].to_ascii_lowercase();
-        let lower = tf.relative_path.to_ascii_lowercase();
-        let is_notice = lower == "license" || lower.starts_with("license.") || lower == "notice" || lower == "readme.md";
-        if is_notice {
-            notice_paths.push(tf.relative_path.clone());
-        }
-        let role = if lower.ends_with(".gguf") || lower.ends_with(".safetensors") || lower.ends_with(".onnx") {
-            "weights"
-        } else if is_notice {
-            "notice"
-        } else {
-            "config"
-        };
-        required_paths.push(tf.relative_path.clone());
-        art_files.push(ArtifactFilePin {
-            path: tf.relative_path.clone(),
-            size_decimal: tf.length.to_string(),
-            sha256: sha.clone(),
-            role: role.into(),
-        });
-        mappings.push(TorrentPathMappingEntry {
-            torrent_path: tf.relative_path.clone(),
-            artifact_path: tf.relative_path.clone(),
-            length_decimal: tf.length.to_string(),
-        });
-        compat_files.push(ModelTorrentCompatFile {
-            path: tf.relative_path.clone(),
-            size: tf.length,
-            sha256: sha,
-        });
-    }
-    if notice_paths.is_empty() && let Some(first) = required_paths.first() {
-        notice_paths.push(first.clone());
-    }
-
-    let group_id = if is_partial {
-        let mut gh = Sha256::new();
-        for p in &required_paths {
-            gh.update(p.as_bytes());
-            gh.update([0]);
-        }
-        format!("pirateface-selected-{}", &hex::encode(gh.finalize())[..8])
-    } else {
-        "pirateface-snapshot".into()
-    };
-
-    let artifact = ArtifactContentV1 {
-        schema_version: 1,
-        immutable_sources: vec![ArtifactSourcePin {
-            kind: "huggingface".into(),
-            repo_id: lookup.repo_id.clone(),
-            revision_sha: lookup.revision.to_ascii_lowercase(),
-        }],
-        files: art_files,
-        runtime_groups: vec![RuntimeGroupSpec {
-            id: group_id.clone(),
-            required_paths,
-        }],
-        declared_license_and_notice_paths: notice_paths.clone(),
-    };
-    let artifact_id = artifact.artifact_id().map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
     let trackers = if !parsed.announce_urls.is_empty() {
         parsed.announce_urls.clone()
     } else {
@@ -995,31 +916,26 @@ pub fn build_pirateface_verified_package_from_parts(
         .torrent_url
         .clone()
         .unwrap_or_else(|| format!("{}/api/torrents/{}.torrent", lookup.api_base, parsed.infohash_v1));
-    let binding = TransportBindingV1 {
-        schema_version: 1,
-        artifact_id: artifact_id.clone(),
-        group_id,
-        metainfo_sha256: parsed.metainfo_sha256.clone(),
-        metainfo_length_decimal: parsed.metainfo_length.to_string(),
-        raw_info_sha256: parsed.raw_info_sha256.clone(),
-        raw_info_length_decimal: parsed.raw_info_length.to_string(),
-        infohash_v1: parsed.infohash_v1.clone(),
-        torrent_to_artifact_path_mapping: mappings,
-        approved_metadata_urls: vec![torrent_url.clone()],
-        approved_origin_policy: OriginPolicy {
-            allowed_https_origins: vec!["https://huggingface.co".into(), lookup.api_base.clone()],
-            allow_approved_cdn_redirects: true,
-        },
-        allowed_discovery_policy: DiscoveryPolicy {
-            approved_trackers: trackers.clone(),
-            allow_dht: true,
-            allow_pex: true,
-            allow_lsd: false,
-            allow_port_mapping: false,
-        },
-    };
-    validate_binding_against_torrent(&binding, &artifact, &parsed)
-        .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+    let VerifiedTorrentArtifacts {
+        is_partial,
+        selected_indices,
+        notice_paths,
+        artifact,
+        artifact_id,
+        binding,
+        compat_files,
+    } = build_verified_torrent_artifacts(
+        &parsed,
+        &real_files,
+        |path| sha_map[path].to_string(),
+        include_patterns,
+        "pirateface",
+        &lookup.repo_id,
+        &lookup.revision,
+        &lookup.api_base,
+        &torrent_url,
+        trackers.clone(),
+    )?;
 
     let selected_file_pairs: Vec<(&str, &str)> = artifact
         .files

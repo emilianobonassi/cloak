@@ -717,11 +717,6 @@ public enum MalibuVerifiedInstaller {
         )
     }
 
-    /// Re-verifies exact staged bytes right before owner-approved execution to prevent TOCTOU tampering.
-    public static func verifyStagedFileMatches(path: String, expectedSHA256Hex: String) -> Bool {
-        readVerifiedStagedBytes(path: path, expectedSHA256Hex: expectedSHA256Hex) != nil
-    }
-
     public static func boundedPreview(of data: Data, maxLines: Int = 40, maxChars: Int = 4000) -> String {
         VerifiedScriptEnvelope.boundedPreview(of: data, maxLines: maxLines, maxChars: maxChars)
     }

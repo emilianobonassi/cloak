@@ -1,6 +1,6 @@
 // Dev-only `/break-ui` segmented control (never shipped in production).
 import type { CSSProperties } from "react";
-import type { BreakDataset, PreviewConfig, PreviewDir, PreviewOs } from "../lib/breakUiFixtures";
+import type { BreakDataset, PreviewConfig, PreviewDir, PreviewOs } from "./breakUiFixtures";
 
 const DATASETS: ReadonlyArray<[BreakDataset, string, string]> = [
   ["demo", "break-ui-data-demo", "Demo"],

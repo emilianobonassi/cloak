@@ -12,7 +12,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tiny_keccak::{Hasher, Keccak};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -152,20 +151,10 @@ pub const COMPILED_SCIENCE_CONTRACTS: &[ContractManifestEntry] = &[
 
 pub fn to_eip55_checksum(address: &str) -> Option<String> {
     let hex_part = address.trim().strip_prefix("0x").or_else(|| address.trim().strip_prefix("0X"))?;
-    if hex_part.len() != 40 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex_part.len() != 40 {
         return None;
     }
-    let lower = hex_part.to_ascii_lowercase();
-    let mut hasher = Keccak::v256();
-    let mut hash = [0u8; 32];
-    hasher.update(lower.as_bytes());
-    hasher.finalize(&mut hash);
-    let mut out = String::with_capacity(42);
-    out.push_str("0x");
-    for (ch, h) in lower.chars().zip(hex::encode(hash).chars()) {
-        out.push(if ch.is_ascii_alphabetic() && h >= '8' { ch.to_ascii_uppercase() } else { ch });
-    }
-    Some(out)
+    hex::decode(hex_part).ok().map(|b| crate::credentials::to_eip55_checksum(&b))
 }
 
 pub fn verify_manifest_contract(chain_id: u64, address: &str, require_write: bool) -> Result<&'static ContractManifestEntry, ScienceError> {
