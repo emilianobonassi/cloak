@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AudioWaveform, CircleCheck, Image as ImageIcon, Mic } from "lucide-react";
 import type { RagFolderDto, VoiceNoteDto, VoiceNoteSource } from "../types/cloak";
-import { StatusPill } from "../components/Controls";
 import { CopyButton, FormRow, ShowMoreFooter, SubtlePanel } from "../components/primitives";
 import type { CloakPlatform } from "../lib/platform";
 import { decodeAudioFileToWav, recordVoice } from "../lib/voiceCapture";
@@ -18,7 +17,7 @@ const formatDuration = (s: number) => { const t = Math.max(0, Math.round(s)), p 
 const wavSeconds = (wav: Uint8Array) => { if (wav.byteLength < 44) return 0; const rate = new DataView(wav.buffer, wav.byteOffset, wav.byteLength).getUint32(28, true); return rate > 0 ? (wav.byteLength - 44) / rate : 0; };
 const formatNoteMd = (n: VoiceNoteDto) => [`# ${n.title}`, ...(n.localSummary ? [`## Summary\n${n.localSummary}`] : []), ...(n.actionItems.length ? [`## Action Items\n${n.actionItems.map((i) => `- ${i}`).join("\n")}`] : []), `## Transcript\n${n.transcript}`].join("\n\n");
 
-function VoiceInbox({ onOpenInChat }: { onOpenInChat?: (text: string) => void }) {
+function VoiceInbox({ onOpenInChat, onOpenModels }: { onOpenInChat?: (text: string) => void; onOpenModels?: () => void }) {
   const [notes, setNotes] = useState<VoiceNoteDto[]>([]), [search, setSearch] = useState(""), [selected, select] = useState(""), [noteLimit, setNoteLimit] = useState(50);
   const [recording, setRecording] = useState(false), [ready, setReady] = useState<boolean | null>(null), [status, setStatus] = useState("");
   const stop = useRef<((keep: boolean) => void) | null>(null), startingRecRef = useRef(false), input = useRef<HTMLInputElement>(null), op = useKeyedAsync();
@@ -73,11 +72,11 @@ function VoiceInbox({ onOpenInChat }: { onOpenInChat?: (text: string) => void })
             <CopyButton value={formatNoteMd(active)} label="Copy Markdown" className="cloak-btn-secondary min-w-[140px] justify-center" />
             <button type="button" className="cloak-btn-danger" disabled={deleting || summarizing} onClick={() => void op.run(`del:${active.id}`, async () => { await cloakIpc.deleteVoiceNote(active.id); setNotes((p) => p.filter((n) => n.id !== active.id)); })}>{deleting ? "Deleting…" : "Delete"}</button>
           </div>
-          <p className="min-h-5 truncate text-[12.5px] text-sec">{summarizing ? "Summarizing locally on this PC…" : ready === false ? NO_LOCAL_MODEL : ""}</p>
+          <div className="flex min-h-5 flex-wrap items-center gap-2 text-[12.5px] text-sec"><p className="truncate">{summarizing ? "Summarizing locally on this PC…" : ready === false ? NO_LOCAL_MODEL : ""}</p>{!summarizing && ready === false && onOpenModels && <button type="button" className="cloak-btn-secondary py-0.5 text-[11.5px]" onClick={onOpenModels}>Open Local Models</button>}</div>
           <section aria-label="Local Summary" className="h-48 space-y-2 overflow-y-auto rounded-lg border border-hairline bg-subtle p-3">
             {active.localSummary ? (
               <>
-                <div className="flex min-w-0 items-center gap-2"><StatusPill tone="green">Local Summary</StatusPill>{active.modelUsed && <span className="truncate text-[12px] text-sec" title={active.modelUsed}>· {active.modelUsed}</span>}</div>
+                <div className="flex min-w-0 items-center gap-2"><h4 className="text-[12.5px] font-semibold">Local Summary</h4>{active.modelUsed && <span className="truncate text-[12px] text-sec" title={active.modelUsed}>· {active.modelUsed}</span>}</div>
                 <p className="whitespace-pre-wrap break-words text-sm">{active.localSummary}</p>
                 {active.actionItems.length > 0 && (<><h4 className="pt-1 text-[12.5px] font-semibold">Action Items</h4><ul className="space-y-1">{active.actionItems.map((i, k) => <li key={k} className="flex items-start gap-2 text-[13px]"><CircleCheck size={14} aria-hidden className="mt-0.5 shrink-0 text-sec" /><span className="break-words">{i}</span></li>)}</ul></>)}
               </>
@@ -90,13 +89,13 @@ function VoiceInbox({ onOpenInChat }: { onOpenInChat?: (text: string) => void })
   );
 }
 
-function Translate() {
+function Translate({ onOpenModels }: { onOpenModels?: () => void }) {
   const [from, setFrom] = useState("English"), [to, setTo] = useState("French"), [text, edit] = useState(""), [result, show] = useState("");
   const act = useAsyncAction(async () => { show(""); show(isTauriRuntime() ? await rpc<string>("translate_workspace_text", { text, from, to }) : `[${from} → ${to} preview] ${text}`); });
   return (
     <section aria-label="Offline translation" className="space-y-3">
       <h2 className="text-xl font-semibold">Offline translation</h2>
-      <p><bdi>Uses the instruction model running in Local Models.</bdi></p>
+      <div className="flex flex-wrap items-center gap-2 text-[13px] text-sec"><p><bdi>Uses the instruction model running in Local Models.</bdi></p>{onOpenModels && <button type="button" className="cloak-btn-secondary py-0.5 text-[11.5px]" onClick={onOpenModels}>Open Local Models</button>}</div>
       <div className="flex flex-wrap gap-3">{(["From", "To"] as const).map((k) => <FormRow key={k} label={k} htmlFor={`tr-${k}`}><select id={`tr-${k}`} className="cloak-input block" disabled={act.busy} value={k === "From" ? from : to} onChange={(e) => { (k === "From" ? setFrom : setTo)(e.target.value); show(""); act.clearError(); }}>{LANGUAGES.map((l) => <option key={l}>{l}</option>)}</select></FormRow>)}</div>
       <FormRow label="Text to translate" htmlFor="tr-text"><textarea id="tr-text" dir="auto" className="cloak-input w-full" rows={4} disabled={act.busy} value={text} onChange={(e) => { edit(e.target.value); show(""); act.clearError(); }} /></FormRow>
       <button dir="auto" className="cloak-btn-primary" disabled={act.busy || !text.trim() || from === to} onClick={() => void act.run()}>{act.busy ? "Translating…" : "Translate offline"}</button>
@@ -106,7 +105,7 @@ function Translate() {
   );
 }
 
-function MediaSearch({ folders }: { folders: RagFolderDto[] }) {
+function MediaSearch({ folders, onOpenLibrary }: { folders: RagFolderDto[]; onOpenLibrary?: () => void }) {
   type Hit = { path: string; digest: string; score: number };
   const [choice, choose] = useState(""), [query, edit] = useState(""), [message, say] = useState(""), [hits, rank] = useState<Hit[]>([]), [image, show] = useState<{ name: string; uri: string } | null>(null), [failedUri, setFailedUri] = useState<string | null>(null);
   const folderId = folders.find((f) => f.id === choice)?.id ?? folders[0]?.id ?? "", gen = useRef(0), audio = useRef<AudioContext | null>(null);
@@ -127,8 +126,8 @@ function MediaSearch({ folders }: { folders: RagFolderDto[] }) {
     <section aria-label="Media search" className="space-y-3">
       <h2 className="text-xl font-semibold">Media search</h2><p>Find PNG screenshots and WAV recordings up to 10 seconds in an approved Library folder.</p>
       <button className="cloak-btn-secondary" disabled={act.busy} onClick={() => void act.run(async (g) => { if ((await rpc<boolean>("choose_windows_media_pack")) && g === gen.current) say("Offline media pack verified."); })}>Choose offline media pack</button>
-      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void act.run(async (g) => { rank([]); show(null); const r = await rpc<{ matches: Hit[]; skipped: number }>("search_windows_media", { folderId, query }); if (g === gen.current) { rank(r.matches); say(`${plural(r.matches.length, "ranked source", "ranked sources")}. ${formatInt(r.skipped)} skipped.`); } }); }}>
-        <FormRow label="Media collection" htmlFor="media-folder"><select id="media-folder" className="cloak-input block w-full" value={folderId} onChange={(e) => choose(e.target.value)}>{!folders.length && <option value="">Approve a folder in Library first</option>}{folders.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></FormRow>
+      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void act.run(async (g) => { rank([]); show(null); const r = await rpc<{ matches: Hit[]; skipped: number }>("search_windows_media", { folderId, query }); if (g === gen.current) { rank(r.matches); say(`${plural(r.matches.length, "matching file", "matching files")}. ${formatInt(r.skipped)} skipped.`); } }); }}>
+        <FormRow label="Media collection" htmlFor="media-folder" actions={!folders.length && onOpenLibrary ? <button type="button" className="cloak-btn-secondary py-0.5 text-[11.5px]" onClick={onOpenLibrary}>Open Files</button> : undefined}><select id="media-folder" className="cloak-input block w-full" value={folderId} onChange={(e) => choose(e.target.value)}>{!folders.length && <option value="">Add a folder in Files first</option>}{folders.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></FormRow>
         <FormRow label="Describe the screenshot or sound" htmlFor="media-query"><input id="media-query" className="cloak-input w-full" value={query} onChange={(e) => edit(e.target.value)} /></FormRow>
         <button type="submit" className="cloak-btn-primary" disabled={act.busy || !folderId || !query.trim()}>{act.busy ? "Working…" : "Search media"}</button>
       </form>
@@ -148,14 +147,14 @@ function MediaSearch({ folders }: { folders: RagFolderDto[] }) {
   );
 }
 
-export default function WindowsWorkspaceTools({ platform = "windows", folders, onOpenInChat }: { platform?: CloakPlatform; folders: RagFolderDto[]; onOpenInChat?: (text: string) => void }) {
+export default function WindowsWorkspaceTools({ platform = "windows", folders, onOpenInChat, onOpenModels, onOpenLibrary }: { platform?: CloakPlatform; folders: RagFolderDto[]; onOpenInChat?: (text: string) => void; onOpenModels?: () => void; onOpenLibrary?: () => void }) {
   const isWindows = platform === "windows", tabs = ["Voice Inbox", "Translate", "Media Search"] as const, [current, select] = useState<(typeof tabs)[number]>(isWindows ? "Voice Inbox" : "Translate");
   if (!isWindows) {
     return (
       <div className="mx-auto max-w-[820px] space-y-5 pb-8">
         <h1 className="text-2xl font-semibold">Workspace tools</h1>
         <SubtlePanel className="text-[12.5px] text-sec">Voice Inbox transcription and offline Media Search require Windows and are not available on Linux.</SubtlePanel>
-        <Translate />
+        <Translate onOpenModels={onOpenModels} />
       </div>
     );
   }
@@ -163,7 +162,7 @@ export default function WindowsWorkspaceTools({ platform = "windows", folders, o
     <div className="mx-auto max-w-[820px] space-y-5 pb-8">
       <h1 className="text-2xl font-semibold">Workspace tools</h1>
       <nav aria-label="Workspace tools" className="flex flex-wrap gap-2">{tabs.map((tab) => <button key={tab} className={current === tab ? "cloak-btn-primary" : "cloak-btn-secondary"} aria-pressed={current === tab} onClick={() => select(tab)}>{tab}</button>)}</nav>
-      {current === "Voice Inbox" ? <VoiceInbox onOpenInChat={onOpenInChat} /> : current === "Translate" ? <Translate /> : <MediaSearch folders={folders} />}
+      {current === "Voice Inbox" ? <VoiceInbox onOpenInChat={onOpenInChat} onOpenModels={onOpenModels} /> : current === "Translate" ? <Translate onOpenModels={onOpenModels} /> : <MediaSearch folders={folders} onOpenLibrary={onOpenLibrary} />}
     </div>
   );
 }

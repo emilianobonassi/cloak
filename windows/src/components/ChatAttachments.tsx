@@ -39,7 +39,7 @@ export function AttachmentChip({ name, truncated, kind, detail, file, onRemove }
         <Modal open title={file.name} subtitle={[file.detail, file.truncated ? "Excerpt" : null].filter(Boolean).join(" · ") || undefined} onClose={() => setOpen(false)} maxWidth="max-w-2xl">
           <div className="space-y-3 pt-3">
             {src && <div className="flex items-center justify-center rounded-[8px] bg-subtle border border-hairline p-3">{showImg ? <img src={src} alt={file.name} onError={() => setFailedSrc(src)} className={`${both ? "max-h-[30vh]" : "max-h-[55vh]"} max-w-full rounded-[6px] object-contain`} /> : <div className="flex items-center gap-2 py-4 text-[12px] text-sec"><ImageIcon aria-hidden="true" className="h-4 w-4 shrink-0 text-muted" /><span className="[overflow-wrap:anywhere]">{file.name} (preview unavailable)</span></div>}</div>}
-            {file.text && <pre className={`font-mono-cloak ${both ? "max-h-[30vh]" : "max-h-[50vh]"} overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] bg-subtle border border-hairline p-3 text-[12px]`}>{file.text}</pre>}
+            {file.text && <pre className={`font-mono-cloak ${both ? "max-h-[30vh]" : "max-h-[50vh]"} overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] bg-subtle border border-hairline p-3 text-[12px] select-text`}>{file.text}</pre>}
             <div className="flex items-center justify-between gap-2"><span className="text-[11.5px] text-muted">Stays strictly on this PC. Never sent to cloud models.</span>{file.text && <CopyButton value={file.text} label="Copy Text" />}</div>
           </div>
         </Modal>

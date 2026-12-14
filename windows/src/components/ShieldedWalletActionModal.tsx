@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownLeft, ArrowUpRight, CheckCircle2, Copy, Loader2, RefreshCw, Send } from "lucide-react";
-import { Modal, StatusPill } from "./Controls";
+import { Disclosure, Modal, StatusPill } from "./Controls";
 import { AlertBanner, FormRow, PrivacyExitRiskAck, PrivacyHintsList, SubtlePanel, TechnicalErrorBanner } from "./primitives";
 import type {
   PoolBucketDto, ShieldedAction, ShieldedActionKind, ShieldedActivityEntryDto, ShieldedBroadcastMode, ShieldedNoteDto,
@@ -103,6 +103,7 @@ export function ShieldedWalletActionModal({
   }, [open, kind, initialAmount, network]);
   const [riskAck, setRiskAck] = useState(false);
   const [allocFresh, setAllocFresh] = useState(false);
+  const [advBroadcastOpen, setAdvBroadcastOpen] = useState(false);
   const knownPersonas = useKnownPersonas(open);
   useEffect(() => { setRiskAck(false); }, [amount, recipient, tokenId, broadcastMode]);
   useEffect(() => { if (open && !tokenId && tokens[0]) setTokenId(tokens[0].id); }, [open, tokenId, tokens]);
@@ -146,16 +147,16 @@ export function ShieldedWalletActionModal({
         broadcast = { mode: "self_eoa" };
       } else if (broadcastMode === "public_broadcaster") {
         const url = broadcasterUrl.trim(), addr = broadcasterAddr.trim();
-        if (!selectedToken.address) return setFieldError({ field: "general", message: "Choose a shielded ERC-20 token for gasless broadcast." });
-        if (!url.startsWith("https://") || !addr.startsWith("0zk")) return setFieldError({ field: "general", message: "Enter a valid HTTPS broadcaster URL and 0zk broadcaster address." });
+        if (!selectedToken.address) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Choose a shielded ERC-20 token for gasless broadcast." }); }
+        if (!url.startsWith("https://") || !addr.startsWith("0zk")) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid HTTPS broadcaster URL and 0zk broadcaster address in Advanced broadcast options." }); }
         const feeP = parseShieldedAmount(broadcasterFee, selectedToken.decimals), capP = parseShieldedAmount(broadcasterCap, selectedToken.decimals);
-        if (!feeP.ok || !feeP.units || !capP.ok || !capP.units) return setFieldError({ field: "general", message: "Enter a valid broadcaster fee and max fee cap." });
-        if (BigInt(feeP.units) > BigInt(capP.units)) return setFieldError({ field: "general", message: "Broadcaster fee exceeds your max fee cap." });
+        if (!feeP.ok || !feeP.units || !capP.ok || !capP.units) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid broadcaster fee and max fee cap." }); }
+        if (BigInt(feeP.units) > BigInt(capP.units)) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Broadcaster fee exceeds your max fee cap." }); }
         broadcast = { mode: "public_broadcaster", broadcaster: { url, railgunAddress: addr, feeToken: selectedToken.address, feeAmount: feeP.units, maxFeeCap: capP.units } };
       } else {
         const contract = contract7702.trim(), rpc = builderRpc7702.trim(), tipP = parseShieldedAmount(tipCapEth, 18);
-        if (!/^0x[0-9a-fA-F]{40}$/.test(contract) || !rpc.startsWith("https://")) return setFieldError({ field: "general", message: "Enter a valid 0x RelayAdapt7702 contract address and HTTPS block builder RPC URL." });
-        if (!tipP.ok || !tipP.units) return setFieldError({ field: "general", message: "Enter a valid max coinbase tip in ETH." });
+        if (!/^0x[0-9a-fA-F]{40}$/.test(contract) || !rpc.startsWith("https://")) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid 0x RelayAdapt7702 contract address and HTTPS block builder RPC URL." }); }
+        if (!tipP.ok || !tipP.units) { setAdvBroadcastOpen(true); return setFieldError({ field: "general", message: "Enter a valid max coinbase tip in ETH." }); }
         broadcast = { mode: "relay_adapt_7702", relayAdapt7702: { contract, builderRpc: rpc, maxCoinbaseTip: tipP.units } };
       }
     }
@@ -172,16 +173,16 @@ export function ShieldedWalletActionModal({
       review={{
         rows: review ? [{ label: "Amount", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.action.amount, review.token.decimals, review.token.symbol)}</span> }, { label: "Destination", value: destAddr, full: true, action: <button type="button" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" onClick={() => destAddr && copySecret(destAddr, "Destination address copied (auto-clears in 30s)", false)}>Copy</button> }, { label: "Protocol fee", value: formatShieldedUnits(review.handle.quote.protocolFee, review.token.decimals, review.token.symbol), show: review.handle.quote.protocolFee !== "0" }, { label: "Network fee", value: `Up to ${formatShieldedCeiling(review.handle.quote.networkFee, 18, "ETH")}` }, { label: "Arrives", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.arrives, review.token.decimals, review.token.symbol)}</span> }] : [],
         extra: <><p className="text-[12px] leading-relaxed text-sec">{copy.visibility}</p><PrivacyHintsList hints={hints} title="Privacy hints (non-blocking)" /></>,
-        error: fieldError?.message ?? null, status: (sendStep && STEP_LABELS[sendStep]) || "Working…", confirmLabel: isMainnetRailgunLocked ? "Mainnet Locked (Audit Pending)" : copy.verb, busyLabel: "Sending…", icon: <ActionIcon aria-hidden="true" className="h-3.5 w-3.5" />, disabled: !onlineAllowed || isMainnetRailgunLocked, busy: sendAct.busy,
+        error: fieldError?.message ?? null, status: (sendStep && STEP_LABELS[sendStep]) || "Working…", confirmLabel: isMainnetRailgunLocked ? "Paused on Mainnet" : copy.verb, busyLabel: "Sending…", icon: <ActionIcon aria-hidden="true" className="h-3.5 w-3.5" />, disabled: !onlineAllowed || isMainnetRailgunLocked, busy: sendAct.busy,
         onBack: () => { setReview(null); setFieldError(null); }, onConfirm: () => void sendAct.run(),
       }}
       form={{
-        error: fieldError?.field === "general" ? fieldError.message : null, submitLabel: isMainnetRailgunLocked ? "Mainnet Locked (Audit Pending)" : "Review quote", busyLabel: "Quoting…", disabled: isMainnetRailgunLocked, busy: quoteAct.busy, onSubmit: handleRequestQuote,
-        footerLeft: <StatusPill tone={transportMode === "tor" ? "green" : transportMode === "directDegraded" ? "amber" : "neutral"}>{transportMode === "tor" ? "Tor SOCKS5" : transportMode === "directDegraded" ? "Direct · Degraded" : "Offline"}</StatusPill>,
+        error: fieldError?.field === "general" ? fieldError.message : null, submitLabel: isMainnetRailgunLocked ? "Paused on Mainnet" : "Review quote", busyLabel: "Quoting…", disabled: isMainnetRailgunLocked, busy: quoteAct.busy, onSubmit: handleRequestQuote,
+        footerLeft: <StatusPill tone={transportMode === "tor" ? "green" : transportMode === "directDegraded" ? "amber" : "neutral"}>{transportMode === "tor" ? "Tor" : transportMode === "directDegraded" ? "Direct" : "Offline"}</StatusPill>,
         slot: <>
           {isMainnetRailgunLocked && (
-            <AlertBanner tone="warn" title="Mainnet RAILGUN execution is locked pending audit">
-              Mainnet RAILGUN shielding, private sends, and unshields are compile-time locked until independent cryptographic and protocol audit completes. Use <strong>Test Chain</strong> or <strong>Sepolia</strong> for RAILGUN testing, or <strong>Privacy Pools v2</strong> for relayed ETH withdrawals.
+            <AlertBanner tone="warn" title="Mainnet RAILGUN is paused pending security audit">
+              Mainnet RAILGUN shielding, private sends, and unshields are paused in this version of Cloak until an independent security audit completes. Use <strong>Test Chain</strong> or <strong>Sepolia</strong> for RAILGUN testing, or <strong>Privacy Pools v2</strong> for private ETH withdrawals.
             </AlertBanner>
           )}
           <FormRow label="Token" htmlFor={`${id}-token`}>
@@ -201,16 +202,16 @@ export function ShieldedWalletActionModal({
           <PrivacyHintsList hints={hints} title="Privacy Guardrails" symbol={selectedToken?.symbol} onSelectAmount={(a) => setAmount(a)} />
           <PrivacyExitRiskAck needed={needsRiskAck} checked={riskAck} onChange={setRiskAck} />
           {kind !== "deposit" && network !== "testChain" && (
-            <>
+            <Disclosure title="Advanced broadcast options" subtitle={broadcastMode === "public_broadcaster" ? "Public Broadcaster" : broadcastMode === "relay_adapt_7702" ? "EIP-7702 Relay" : "Self-broadcast"} open={advBroadcastOpen} onToggle={() => setAdvBroadcastOpen((v) => !v)}>
               <FormRow label="Broadcast mode" htmlFor={`${id}-bcast`}>
                 <select id={`${id}-bcast`} value={broadcastMode} onChange={(e) => { setBroadcastMode(e.target.value as ShieldedBroadcastMode); setFieldError(null); }} className="cloak-input w-full text-[12.5px]">
-                  <option value="self_eoa">Self-broadcast (own public EOA gas)</option>
-                  <option value="public_broadcaster">Public Broadcaster (gasless, hides EOA)</option>
+                  <option value="public_broadcaster">Public Broadcaster (gasless, hides public wallet)</option>
+                  <option value="self_eoa">Self-broadcast (own public wallet pays gas)</option>
                   <option value="relay_adapt_7702">EIP-7702 Relay Adapt (sponsored gas)</option>
                 </select>
               </FormRow>
               {broadcastMode === "public_broadcaster" && (
-                <div className="space-y-2 rounded-[8px] border border-hairline bg-subtle p-3">
+                <div className="space-y-2 rounded-[8px] border border-hairline bg-card p-3">
                   <input type="text" autoComplete="off" value={broadcasterUrl} onChange={(e) => setBroadcasterUrl(e.target.value)} placeholder="Broadcaster HTTPS URL (https://…)" className="cloak-input font-mono-cloak w-full text-[12px]" />
                   <input type="text" autoComplete="off" value={broadcasterAddr} onChange={(e) => setBroadcasterAddr(e.target.value)} placeholder="Broadcaster 0zk address" className="cloak-input font-mono-cloak w-full text-[12px]" />
                   <div className="grid grid-cols-2 gap-2">
@@ -220,13 +221,13 @@ export function ShieldedWalletActionModal({
                 </div>
               )}
               {broadcastMode === "relay_adapt_7702" && (
-                <div className="space-y-2 rounded-[8px] border border-hairline bg-subtle p-3">
+                <div className="space-y-2 rounded-[8px] border border-hairline bg-card p-3">
                   <input type="text" autoComplete="off" value={contract7702} onChange={(e) => setContract7702(e.target.value)} placeholder="RelayAdapt7702 contract (0x…)" className="cloak-input font-mono-cloak w-full text-[12px]" />
                   <input type="text" autoComplete="off" value={builderRpc7702} onChange={(e) => setBuilderRpc7702(e.target.value)} placeholder="Block builder RPC (https://…)" className="cloak-input font-mono-cloak w-full text-[12px]" />
                   <input type="text" inputMode="decimal" autoComplete="off" value={tipCapEth} onChange={(e) => setTipCapEth(e.target.value)} placeholder="Max coinbase tip (ETH, e.g. 0.005)" className="cloak-input w-full text-[12px] tabular-nums" />
                 </div>
               )}
-            </>
+            </Disclosure>
           )}
         </>,
       }}

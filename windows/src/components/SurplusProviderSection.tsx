@@ -63,11 +63,11 @@ export function SurplusProviderSection({
   return (
     <SectionCard headingId="surplus-provider-heading" title="Surplus Intelligence" icon={<Sparkles aria-hidden="true" className="h-4 w-4 text-info" />} className="p-5 space-y-4"
       badge={<StatusPill tone={hasKey || surplusWallet ? "green" : "neutral"}>{surplusWallet ? "Isolated Base Wallet" : hasKey ? "API Key Saved" : "Not configured"}</StatusPill>}
-      subtitle="Access discounted zero-retention inference across 500+ models via Base USDC x402 or an optional Surplus API key. Uses a strictly isolated Base wallet separate from Venice."
+      subtitle="Pay per message with Base USDC or a Surplus API key across 500+ no-logging models. Uses an isolated Base wallet separate from Venice."
       actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!canProbe} title={!hasKey && !surplusWallet ? "Create a Surplus Base wallet or save a Surplus API key first." : uncertain ? "Clear the uncertain payment alert first." : undefined} onClick={() => void act.run("probe", async () => { setProbeResult(null); const r = await cloakIpc.probeSurplusRoute(state.chatModels.surplus || SURPLUS_DEFAULT_MODEL); setProbeResult(r); onAnnounce(r.summary); })}><Play aria-hidden="true" className="h-3.5 w-3.5" />{act.isBusy("probe") ? "Testing route…" : "Test Route ($0.05 cap)"}</button>}>
       {uncertain && (
         <AlertBanner tone="warn" role="alert" title="Surplus payment status uncertain" actions={<button type="button" className="cloak-btn-secondary shrink-0" onClick={() => patchSettings({ clearSurplusUncertainPayment: true }, "Cleared Surplus uncertain payment guard.")}>Clear alert</button>}>
-          <p className="text-sec">A signed x402 payment up to {formatMicroUsd(uncertain.amountMicroUsd)} did not confirm cleanly. Check your Surplus Base USDC balance before clearing to prevent accidental double spend.</p>
+          <p className="text-sec">A payment up to {formatMicroUsd(uncertain.amountMicroUsd)} did not confirm cleanly. Check your Surplus Base USDC balance before clearing so Cloak never pays twice.</p>
         </AlertBanner>
       )}
 
@@ -85,16 +85,16 @@ export function SurplusProviderSection({
         {surplusWallet && <p className="font-mono-cloak text-[11.5px] break-all select-text text-sec">{surplusWallet.address}</p>}
       </SubtlePanel>
 
-      <ProviderApiKeyForm id="surplus-api-key-input" hasKey={hasKey} placeholder="si_live_… (optional when using Base USDC x402)"
-        label={<span className="inline-flex items-center gap-1.5 text-sec"><KeyRound aria-hidden="true" className="h-3.5 w-3.5" />Optional Surplus API key {hasKey ? "(saved)" : ""}</span>}
+      <ProviderApiKeyForm id="surplus-api-key-input" hasKey={hasKey} placeholder="si_live_… (optional when paying with Base USDC)"
+        label={<span className="inline-flex items-center gap-1.5 text-sec"><KeyRound aria-hidden="true" className="h-3.5 w-3.5" />Surplus API key {hasKey ? "(saved)" : ""}</span>}
         onSave={saveKey} onClear={() => saveKey(null)} />
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <SubtlePanel className="rounded-[9px]"><ToggleRow title="Require Zero Data Retention" description={<>Routes via <code className="font-mono-cloak">/zdr/v1/chat/completions</code> + <code className="font-mono-cloak">x-si-require: data.zdr</code>.</>} checked={state.surplusRequireZdr ?? true} onChange={(v) => patchSettings({ surplusRequireZdr: v }, v ? "Surplus ZDR required." : "Surplus ZDR relaxed.")} /></SubtlePanel>
+        <SubtlePanel className="rounded-[9px]"><ToggleRow title="Require Zero Data Retention" description="Ensures providers do not keep your prompts or replies." checked={state.surplusRequireZdr ?? true} onChange={(v) => patchSettings({ surplusRequireZdr: v }, v ? "Zero Data Retention required." : "Zero Data Retention relaxed.")} /></SubtlePanel>
         <SubtlePanel className="rounded-[9px]"><ToggleRow title="Trusted providers only" description="Prefer verified upstream partners in the Surplus marketplace." checked={state.surplusTrustedOnly ?? true} onChange={(v) => patchSettings({ surplusTrustedOnly: v })} /></SubtlePanel>
       </div>
 
-      <Disclosure title="Routing policy, per-turn cap & Permit2 exact billing" open={showRouting} onToggle={() => { const n = !showRouting; setShowRouting(n); if (n && !providers && canReachCloud) void act.run("providers", async () => { setProviders(await cloakIpc.listSurplusProviders()); }); }}>
+      <Disclosure title="Spending Cap & Advanced Billing" open={showRouting} onToggle={() => { const n = !showRouting; setShowRouting(n); if (n && !providers && canReachCloud) void act.run("providers", async () => { setProviders(await cloakIpc.listSurplusProviders()); }); }}>
         <div className="space-y-3.5 pt-2">
           <FormRow label="Minimum privacy tier"><SegmentedControl ariaLabel="Surplus minimum privacy tier" value={state.surplusPrivacyLevel ?? "zero_retention"} options={PRIVACY_LEVELS} onChange={(v) => patchSettings({ surplusPrivacyLevel: v })} /></FormRow>
           <FormRow label="Route objective"><SegmentedControl ariaLabel="Surplus route objective" value={state.surplusRouteObjective ?? "price"} options={ROUTE_OBJECTIVES} onChange={(v) => patchSettings({ surplusRouteObjective: v })} /></FormRow>
@@ -111,13 +111,13 @@ export function SurplusProviderSection({
             </InlineField>
           </div>
           <SubtlePanel className="rounded-[9px] space-y-2.5">
-            <ToggleRow title="Prefer Permit2 exact-usage billing (upto)" description="Off by default (gasless EIP-3009 exact). Turn on to pay exact actual tokens via one-time Uniswap Permit2 approval on Base." checked={state.surplusPreferPermit2Upto ?? false} onChange={(v) => patchSettings({ surplusPreferPermit2Upto: v })} />
+            <ToggleRow title="Pay exact token usage" description="Off by default (standard gasless payments). Turn on to pay exact actual token usage after a one-time spending approval on Base." checked={state.surplusPreferPermit2Upto ?? false} onChange={(v) => patchSettings({ surplusPreferPermit2Upto: v })} />
             {surplusWallet && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px]">
-                <span className="tabular-nums text-sec">{permit2 ? `Base USDC: ${formatMicroUsd(permit2.usdcBalanceMicroUsd)} · Permit2 allowance: ${formatMicroUsd(permit2.allowanceMicroUsd)}` : "Check Base USDC & Permit2 allowance status"}</span>
+                <span className="tabular-nums text-sec">{permit2 ? `Base USDC: ${formatMicroUsd(permit2.usdcBalanceMicroUsd)} · Spending allowance: ${formatMicroUsd(permit2.allowanceMicroUsd)}` : "Check Base USDC & spending allowance"}</span>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1" disabled={act.isBusy("permit2") || !canReachCloud} onClick={() => runPermit2(null)}><RefreshCw aria-hidden="true" className="h-3 w-3" />Check Allowance</button>
-                  <select aria-label="Permit2 cap" value={permit2CapMicro} onChange={(e) => setPermit2CapMicro(Number(e.target.value))} className="cloak-input py-1 text-[12px]">
+                  <select aria-label="Spending allowance cap" value={permit2CapMicro} onChange={(e) => setPermit2CapMicro(Number(e.target.value))} className="cloak-input py-1 text-[12px]">
                     <option value={10_000_000}>$10</option><option value={25_000_000}>$25</option><option value={50_000_000}>$50</option><option value={100_000_000}>$100</option>
                   </select>
                   <button type="button" className="cloak-btn-secondary" disabled={act.isBusy("permit2") || !canReachCloud} onClick={() => runPermit2(permit2CapMicro)}>Approve {formatMicroUsd(permit2CapMicro)}</button>

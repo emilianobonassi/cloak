@@ -4,9 +4,9 @@ import { cloakIpc } from "../lib/ipc";
 import { formatBytes, formatInt } from "../lib/format";
 import { useKeyedAsync, useTauriEvent } from "../lib/hooks";
 import type { OfflineDatasetDto, RagFolderDto } from "../types/cloak";
-import { ConfirmModal, StatusPill } from "./Controls";
+import { ConfirmModal, CopySnippet, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
-import { CopyButton, ProgressBar, SectionCard } from "./primitives";
+import { ProgressBar, SectionCard } from "./primitives";
 
 const PMC_COMMAND = "aws s3 ls s3://pmc-oa-opendata/ --no-sign-request", PMC_URL = "https://registry.opendata.aws/ncbi-pmc/";
 
@@ -50,7 +50,7 @@ export default function OfflineData({ folders, refresh }: { folders: RagFolderDt
             <div className="flex min-h-[30px] flex-wrap items-center gap-2">
               {progress ? <button type="button" disabled={cancelBusy} className="cloak-btn-secondary" onClick={() => runOp(`cancel:${d.id}`, () => cloakIpc.cancelOfflineData(d.id))}>{cancelBusy ? "Cancelling…" : "Cancel"}</button>
                 : tier && tier.missingBytes > 0 ? <button type="button" disabled={dlBusy || rmBusy} className="cloak-btn-primary inline-flex items-center gap-1.5" onClick={() => runOp(`dl:${d.id}`, () => cloakIpc.downloadOfflineData(d.id, d.selectedLevel))}><Download aria-hidden="true" className="h-3.5 w-3.5" />{dlBusy ? "Starting…" : downloaded ? `Download More (+${formatBytes(tier.missingBytes)})` : `Download (${formatBytes(tier.missingBytes)})`}</button>
-                : downloaded && <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />}>{d.tiers.length > 1 && d.selectedLevel < d.downloadedLevel ? `Included in ${downloaded.label}` : "Downloaded"}</StatusPill>}
+                : downloaded && d.tiers.length > 1 && d.selectedLevel < d.downloadedLevel && <span className="inline-flex items-center gap-1 text-[12px] font-medium text-ok"><CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />Included in {downloaded.label}</span>}
               {d.hasFiles && (<>
                 <button type="button" disabled={openBusy || rmBusy} className="cloak-btn-secondary" onClick={() => runOp(`open:${d.id}`, () => cloakIpc.openOfflineDataFolder(d.id))}>Open Folder</button>
                 {d.searchable && <button type="button" disabled={libBusy || rmBusy} className="cloak-btn-secondary" onClick={() => runOp(`lib:${d.id}`, async () => { if (linked) await cloakIpc.removeRagFolder(linked.id); else await cloakIpc.addRagFolder(d.folder); await refresh(); })}>{linked ? "Linked to Library" : "Use in Library"}</button>}
@@ -60,8 +60,10 @@ export default function OfflineData({ folders, refresh }: { folders: RagFolderDt
           </SectionCard>
         );
       })}
-      <SectionCard headingId="pmc-heading" title="PubMed Central Open Access" subtitle="Millions of peer-reviewed full-text biomedical & clinical articles in plain text and XML via anonymous AWS S3 download (~8M articles, selective per-PMCID sync)."
-        actions={<><CopyButton value={PMC_COMMAND} label="Copy Command" className="cloak-btn-secondary min-w-[120px] justify-center" /><OutsideLink href={PMC_URL} label="Open" name="Open PubMed Central Open Access" /></>}><></></SectionCard>
+      <SectionCard headingId="pmc-heading" title="PubMed Central Open Access" subtitle="Millions of peer-reviewed biomedical and clinical articles (~8M articles) available for free offline download."
+        actions={<OutsideLink href={PMC_URL} label="Open" name="Open PubMed Central Open Access" />}>
+        <CopySnippet label="Download command" value={PMC_COMMAND} />
+      </SectionCard>
       <p className="text-[12px] text-sec">Downloads connect directly to each dataset&apos;s public host, never through Tor and never tied to an account. Stored on this PC in Cloak&apos;s data folder.</p>
       {op.error && <p role="alert" className="text-[12.5px] text-err">{op.error}</p>}
       <ConfirmModal open={deleting !== null} title="Delete Files" confirmLabel="Delete Files" danger body={`Deletes downloaded ${deleting?.name} files from this PC. You can download them again anytime.`}

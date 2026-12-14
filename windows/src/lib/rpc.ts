@@ -10,7 +10,7 @@ export async function rpc<T>(cmd: string, args?: Record<string, unknown>, devFal
   if (isTauriRuntime()) return args !== undefined ? invoke<T>(cmd, args) : invoke<T>(cmd);
   if (devFallback) return devFallback();
   if (import.meta.env.DEV) return (await import("./previewFixtures")).previewRpc<T>(cmd, args);
-  throw new Error(`Command ${cmd} requires the Regents Cloak desktop runtime.`);
+  throw new Error("This action is only available in the Regents Cloak desktop app.");
 }
 
 const DEV_BUS = import.meta.env.DEV ? new EventTarget() : null;

@@ -3,7 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, BookOpen, ChevronRight, Globe, LoaderCircle } from "lucide-react";
 import { AnswerText } from "../components/AnswerText";
 import { SegmentedControl } from "../components/Controls";
-import { FormRow, SectionCard, ShowMoreFooter } from "../components/primitives";
+import { CopyButton, FormRow, SectionCard, ShowMoreFooter } from "../components/primitives";
 import { cloakIpc, isTauriRuntime, plural } from "../lib/ipc";
 import { rpc } from "../lib/rpc";
 import { errText, formatDateTime, formatInt } from "../lib/format";
@@ -23,7 +23,7 @@ const MODE_HELP: Record<Mode, string> = { page: "Connects directly to this websi
 const PHASE_STATUS: Record<Phase, string> = { idle: "", reading: "Reading the website…", opening: "Opening a fresh browser…", browsing: "Navigate to the page you want in the browser, then return here to capture its visible text.", capturing: "Capturing the page…" };
 const pageCount = (n: number) => plural(n, "page", "pages");
 const stripHash = (href: string, base?: string) => { try { const u = new URL(href, base); u.hash = ""; return u.href; } catch { return null; } };
-const websiteUrl = (raw: string) => { const i = raw.trim(), u = new URL(/^[a-z][a-z\d+.-]*:/i.test(i) ? i : `https://${i}`); if (!u.hostname || !["http:", "https:"].includes(u.protocol) || u.username || u.password) throw new Error("Enter an http or https address without login details."); return u.href; };
+const websiteUrl = (raw: string) => { const i = raw.trim(), u = new URL(/^[a-z][a-z\d+.-]*:/i.test(i) ? i : `https://${i}`); if (!u.hostname || !["http:", "https:"].includes(u.protocol) || u.username || u.password) throw new Error("Enter a valid website address (for example, https://example.com)."); return u.href; };
 const cancelJob = (j: Job | null): Promise<void> => { if (!j) return Promise.resolve(); j.cancelled = true; return j.id ? rpc("control_website_import", { id: j.id, action: "cancel" }).then(() => undefined, () => undefined) : Promise.resolve(); };
 
 function PageQuestion({ model, localServerUrl, page }: { model: string; localServerUrl: string | null; page: Page }) {
@@ -44,7 +44,7 @@ function PageQuestion({ model, localServerUrl, page }: { model: string; localSer
   );
 }
 
-function Reader({ pages, localModel, localServerUrl }: { pages: Page[]; localModel?: string; localServerUrl: string | null }) {
+function Reader({ pages, localModel, localServerUrl, onAnnounce }: { pages: Page[]; localModel?: string; localServerUrl: string | null; onAnnounce?: (msg: string) => void }) {
   const [selection, select] = useState(0), safeIndex = selection >= 0 && selection < pages.length ? selection : 0, page = pages[safeIndex], heading = useRef<HTMLHeadingElement>(null);
   const linked = useMemo(() => {
     if (!page || pages.length < 2) return [];
@@ -58,7 +58,7 @@ function Reader({ pages, localModel, localServerUrl }: { pages: Page[]; localMod
       {pages.length > 1 && <FormRow label="Page" htmlFor="web-page-select"><select id="web-page-select" className="cloak-input w-full min-w-0 font-normal" value={safeIndex} onChange={(e) => select(Number(e.target.value))}>{pages.map((item, i) => <option key={i} value={i}>{i + 1}. {item.title || item.url}</option>)}</select></FormRow>}
       <article className="cloak-card grid gap-1 p-[clamp(18px,4vw,36px)]" aria-label="Page contents">
         <h2 ref={heading} tabIndex={-1} className="text-[21px] font-semibold [overflow-wrap:anywhere]">{page.title || page.url}</h2>
-        <p className="text-[13px] text-sec [overflow-wrap:anywhere]">{page.url}</p>
+        <div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 text-[13px] text-sec [overflow-wrap:anywhere]">{page.url}</p><CopyButton value={page.url} label="Copy URL" onAnnounce={onAnnounce} announceMsg="Copied page address" className="cloak-btn-secondary py-0.5 text-[11.5px]" /></div>
         {linked.length > 0 && <nav aria-label="Linked captured pages" className="mt-2 flex flex-wrap gap-1.5">{linked.map((i) => { const label = pages[i].title || pages[i].url; return <button key={i} type="button" title={label} className="cloak-btn-secondary max-w-full truncate text-[11.5px]" onClick={() => { select(i); requestAnimationFrame(() => heading.current?.focus()); }}>{label}</button>; })}</nav>}
         <div className="mt-3.5 text-[15px] leading-[1.65]"><AnswerText text={page.text} /></div>
       </article>
@@ -67,7 +67,7 @@ function Reader({ pages, localModel, localServerUrl }: { pages: Page[]; localMod
   );
 }
 
-export default function WebsitesView({ localModel, localServerUrl }: { localModel: string; localServerUrl: string | null }) {
+export default function WebsitesView({ localModel, localServerUrl, onAnnounce }: { localModel: string; localServerUrl: string | null; onAnnounce?: (msg: string) => void }) {
   const [entries, setEntries] = useState<Entry[]>([]), [loading, setLoading] = useState(true), [url, setUrl] = useState(""), [mode, setMode] = useState<Mode>("page"), [phase, setPhase] = useState<Phase>("idle");
   const [draft, setDraft] = useState<{ id: string; preview: Preview } | null>(null), [open, setOpen] = useState<{ entry: Entry; pages: Page[] } | null>(null), [removing, setRemoving] = useState(false), [notice, setNotice] = useState(""), [entryLimit, setEntryLimit] = useState(50);
   const job = useRef<Job | null>(null), importSeqRef = useRef(0), cancellingRef = useRef<Promise<void> | null>(null), mounted = useRef(false), title = useRef<HTMLHeadingElement>(null), field = useRef<HTMLInputElement>(null), native = isTauriRuntime(), op = useAsyncAction(async (fn: () => Promise<void>) => fn());
@@ -88,7 +88,7 @@ export default function WebsitesView({ localModel, localServerUrl }: { localMode
 
   async function start(event: FormEvent) {
     event.preventDefault(); if (job.current || op.busy) return;
-    let normalized: string; try { normalized = websiteUrl(url); } catch { op.setError("Enter an http or https website address without login details."); field.current?.focus(); return; }
+    let normalized: string; try { normalized = websiteUrl(url); } catch { op.setError("Enter a valid website address (for example, https://example.com)."); field.current?.focus(); return; }
     const seq = ++importSeqRef.current, current: Job = { cancelled: false }, events = new Channel<ImportEvent>();
     job.current = current; op.clearError(); setNotice(""); setPhase(mode === "browse" ? "opening" : "reading");
     events.onmessage = (msg) => {
@@ -123,10 +123,10 @@ export default function WebsitesView({ localModel, localServerUrl }: { localMode
           <button className="cloak-btn-primary" disabled={op.busy} onClick={() => void op.run(async () => { await rpc("save_website", { id: draft.id, preview: draft.preview }); setEntries(await rpc<Entry[]>("list_websites")); setDraft(null); setUrl(""); setNotice(`Saved ${pageCount(draft.preview.pages.length)} for offline reading.`); requestAnimationFrame(() => field.current?.focus()); })}>{op.busy ? "Saving…" : "Save website"}</button>
           <button className="cloak-btn-secondary" onClick={back} disabled={op.busy}>Discard preview</button>
         </div>
-        {draft.preview.warnings.length > 0 && <details><summary>Import notes ({formatInt(draft.preview.warnings.length)})</summary><ul className="space-y-1 pt-1 [overflow-wrap:anywhere]">{draft.preview.warnings.map((w, i) => <li key={i} className="[overflow-wrap:anywhere]">{w}</li>)}</ul></details>}
-        <Reader pages={draft.preview.pages} localServerUrl={localServerUrl} />
+        {draft.preview.warnings.length > 0 && <details><summary className="block w-full cursor-pointer text-[13px] font-medium text-sec">Import notes ({formatInt(draft.preview.warnings.length)})</summary><ul className="space-y-1 pt-1 [overflow-wrap:anywhere]">{draft.preview.warnings.map((w, i) => <li key={i} className="[overflow-wrap:anywhere]">{w}</li>)}</ul></details>}
+        <Reader pages={draft.preview.pages} localServerUrl={localServerUrl} onAnnounce={onAnnounce} />
       </>) : open ? (<>
-        <Reader pages={open.pages} localModel={localModel} localServerUrl={localServerUrl} />
+        <Reader pages={open.pages} localModel={localModel} localServerUrl={localServerUrl} onAnnounce={onAnnounce} />
         {removing ? <div className="flex flex-wrap items-center gap-2"><span>Remove this saved copy from this PC?</span><button className="cloak-btn-danger" disabled={op.busy} onClick={() => void op.run(async () => { await rpc("remove_website", { id: open.entry.id }); setEntries((l) => l.filter((s) => s.id !== open.entry.id)); back(); setNotice("Removed the saved copy from this PC."); })}>Remove copy</button><button className="cloak-btn-secondary" onClick={() => setRemoving(false)} disabled={op.busy}>Keep copy</button></div> : <button className="justify-self-start text-[13px] text-sec cursor-pointer hover:text-ink" onClick={() => setRemoving(true)}>Remove saved website</button>}
       </>) : (<>
         <SectionCard title="Import a website" className="p-5">

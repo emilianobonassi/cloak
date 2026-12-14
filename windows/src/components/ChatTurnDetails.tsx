@@ -17,28 +17,32 @@ const SIG_COPY: Record<NearSignature["state"], [string, string]> = {
   unavailableBlocked: ["Signature unavailable · reply blocked", "This firewall policy requires a verified NEAR signature. Cloak blocked the reply."],
 };
 const PRE_SEND_RATES: Record<string, [number, number, string]> = {
-  venice: [0.75, 2.5, "Venice account DIEM/USD credits or Base USDC x402"], surplus: [0.15, 0.6, "Surplus isolated Base USDC or Surplus API key"],
-  near: [0.6, 2.0, "NEAR AI account credits"], tempo: [0.5, 1.8, "Boundless Tempo USDC.e deposit"], zkapi: [1.0, 3.0, "zkAPI ETH deposit (private one-time key)"],
-  orbio_incognito: [0.8, 2.4, "Orbio account credits (Incognito attested private text)"],
-  orbio_gateway: [0.8, 2.4, "Orbio account credits (Standard Gateway)"],
-  opengradient_private: [0.5, 1.8, "OpenGradient account (Confidential OHTTP · no wallet)"],
-  opengradient_verified: [0.5, 1.8, "Isolated Base $OPG wallet (x402 Permit2 · pinned TEE TLS)"],
+  venice: [0.75, 2.5, "Venice account DIEM/USD credits or Base USDC wallet"], surplus: [0.15, 0.6, "Surplus isolated Base USDC or Surplus API key"],
+  near: [0.6, 2.0, "NEAR AI account credits"], tempo: [0.5, 1.8, "Boundless Tempo USDC.e deposit"], zkapi: [1.0, 3.0, "Anonymous Cloud ETH deposit (one-time pass)"],
+  orbio_incognito: [0.8, 2.4, "Orbio account credits (verified private text)"],
+  orbio_gateway: [0.8, 2.4, "Orbio account credits (Standard Cloud)"],
+  opengradient_private: [0.5, 1.8, "OpenGradient account (no wallet)"],
+  opengradient_verified: [0.5, 1.8, "OpenGradient Base $OPG wallet"],
 };
 const CONTINUE_DETAILS: Record<CloudRoute, string> = {
-  near: "Encrypted to sealed, verified hardware. Uses your NEAR key.", phala: "Checked hardware. Phala promises not to keep your messages. Uses your Phala key.", venice: "Venice promises not to keep your messages. Uses your Venice key.",
-  surplus: "Discounted zero-retention routing across 500+ models via isolated Base USDC or Surplus API key.", tempo: "Paid from your Tempo wallet.",
-  zkapi: "Each message uses a fresh pass that can't be linked to your deposit or to each other. Sent through Tor.",
-  prime_inference: "Prime Inference API key (Prime Hosted vs Gateway labeled separately; local spend cap).",
-  openrouter: "OpenRouter API key / PKCE with hard host allowlist and honest ZDR/Safety Retention disclosure.",
-  engy: "Engy (SN53) with independent ZDR, region, and unverified TOPLOC proof controls.",
-  deepinfra: "Direct DeepInfra serving host with no gateway intermediary.",
-  akashml: "Direct AkashML host (transient with up to 30-day error-log exception).",
-  chutes: "Chutes (SN64) — standard HTTPS is NOT client-encrypted; Attested E2EE fails closed.",
-  orbio_incognito: "Encrypted single-prompt private text verified in a zero-network worker via your Orbio account (keyCustodyAppraised: false).",
-  orbio_gateway: "Standard Orbio Cloud Gateway (737 models, streaming/tools/vision — NOT Incognito attested).",
-  opengradient_private: "OpenGradient Private — Confidential OHTTP + local RSA-PSS verify (no wallet); commercial upstream providers receive plaintext from the proxy enclave.",
-  opengradient_verified: "OpenGradient Verified — Direct Base $OPG x402 with pinned enclave TLS + local RSA-PSS verify (defaults to PRIVATE settlement).",
+  near: "Encrypted to sealed, verified hardware. Uses your NEAR key.",
+  phala: "Verified hardware. Phala promises not to keep your messages. Uses your Phala key.",
+  venice: "No-logging provider. Uses your Venice key or Base USDC wallet.",
+  surplus: "Discounted no-logging routing across 500+ models via Base USDC or Surplus API key.",
+  tempo: "Paid from your Boundless wallet.",
+  zkapi: "Each message uses a fresh pass that can't be linked to your deposit or to each other. Sent over Tor.",
+  prime_inference: "Prime Inference API key (hosted vs gateway models labeled separately; local spend cap).",
+  openrouter: "OpenRouter API key with strict provider allowlist and clear retention disclosures.",
+  engy: "Engy with independent no-logging, region, and verification controls.",
+  deepinfra: "Direct DeepInfra server with no gateway middleman.",
+  akashml: "Direct AkashML server (temporary processing with up to 30-day error-log exception).",
+  chutes: "Chutes — standard HTTPS is not end-to-end encrypted; encrypted mode is currently blocked.",
+  orbio_incognito: "Encrypted single-prompt private text verified offline via your Orbio account (key custody not independently verified).",
+  orbio_gateway: "Standard Orbio cloud models (streaming, tools, and vision — not privately verified).",
+  opengradient_private: "OpenGradient Account/Key — verified proxy with local signature checks (no wallet); upstream providers receive plaintext.",
+  opengradient_verified: "OpenGradient ($OPG) — pay per message with Base $OPG and local signature checks (defaults to private settlement).",
 };
+const formatPaymentScheme = (scheme: string | null | undefined) => !scheme || scheme === "api_key" ? "API key" : scheme.replaceAll("_", " ");
 
 export const signatureBorder = (signature: NearSignature): CSSProperties["border"] => (signatureVerified(signature) ? "2px solid var(--status-blue)" : "2px dashed var(--status-red)");
 const kv = (pairs: Array<[string, ReactNode, boolean?]>, mono = false) => <KvList rows={pairs.map(([label, value, show]) => ({ label, value, mono, show }))} />;
@@ -99,7 +103,7 @@ function RequestSections({ request, sent, earlier = [], costEstimate }: { reques
       </Section>
       <Section title="Included context">
         {kv([["Earlier messages", formatInt(request.earlierMessages)], ["Local notes", request.noteFiles.length ? request.noteFiles.join(", ") : "None"]])}
-        {earlier.length > 0 && <details><summary className="cursor-pointer text-[12px] font-medium text-sec">Show messages</summary><ol className="mt-2 max-h-56 space-y-2 overflow-y-auto overscroll-contain">{earlier.map((m, i) => <li key={i} className="space-y-0.5"><p className="text-[11px] font-semibold text-muted">{m.role === "user" ? "Earlier message" : "Earlier reply"}</p><p dir="auto" className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[6px] bg-card border border-hairline px-2 py-1.5 text-[12px] leading-relaxed select-text">{m.content}</p></li>)}</ol></details>}
+        {earlier.length > 0 && <details><summary className="block w-full cursor-pointer text-[12px] font-medium text-sec">Show messages</summary><ol className="mt-2 max-h-56 space-y-2 overflow-y-auto overscroll-contain">{earlier.map((m, i) => <li key={i} className="space-y-0.5"><p className="text-[11px] font-semibold text-muted">{m.role === "user" ? "Earlier message" : "Earlier reply"}</p><p dir="auto" className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[6px] bg-card border border-hairline px-2 py-1.5 text-[12px] leading-relaxed select-text">{m.content}</p></li>)}</ol></details>}
       </Section>
       <Section title="Spending">
         {kv([["Payment", request.spendingMethod], ["Details", request.spendingDetail], ["Est. tokens", costEstimate ? `~${costEstimate.approxInputTokens.toLocaleString()} in · ${costEstimate.typicalReplyMinTokens.toLocaleString()}–${costEstimate.typicalReplyMaxTokens.toLocaleString()} out` : `~${pre?.promptTokens.toLocaleString()} prompt tokens`, Boolean(costEstimate || pre)], [costEstimate ? "Est. cost" : "Est. compute", costEstimate ? `${costEstimate.displayRange} (${costEstimate.fundingSourceLabel})` : `${pre?.rangeText} (${pre?.rail})`, Boolean(costEstimate || pre)]])}
@@ -121,7 +125,7 @@ export const ReviewDialog = ({ review, stale, busy, onRefresh, onSend, onClose }
 );
 
 export function SurplusReceiptLine({ receipt, onAnnounce }: { receipt: SurplusTurnReceipt; onAnnounce?: (msg: string) => void }) {
-  const report = `=== Regents Cloak · Surplus Model Mismatch Report (Secret-Free) ===\nRequested model: ${receipt.requestedModel ?? "unknown"}\nActual model:    ${receipt.actualModel ?? "unknown"}\nProvider:        ${receipt.provider ?? "unknown"}\nProvider family: ${receipt.providerFamily ?? "n/a"}\nPayment scheme:  ${receipt.paymentScheme ?? "api_key"}\nRequest ID:      ${receipt.requestId ?? "n/a"}\nCost USD:        ${receipt.costUsd ?? "n/a"}\nNote: Contains zero prompts, replies, API keys, or private keys.`;
+  const report = `=== Regents Cloak · Surplus Model Mismatch Report (Secret-Free) ===\nRequested model: ${receipt.requestedModel ?? "unknown"}\nActual model:    ${receipt.actualModel ?? "unknown"}\nProvider:        ${receipt.provider ?? "unknown"}\nProvider family: ${receipt.providerFamily ?? "n/a"}\nPayment scheme:  ${formatPaymentScheme(receipt.paymentScheme)}\nRequest ID:      ${receipt.requestId ?? "n/a"}\nCost USD:        ${receipt.costUsd ?? "n/a"}\nNote: Contains zero prompts, replies, API keys, or private keys.`;
   return (
     <div className={`flex flex-wrap items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-[11.5px] [overflow-wrap:anywhere] ${receipt.modelMismatch ? "cloak-tone-warn text-warn" : "bg-subtle border border-hairline text-sec"}`}>
       <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
@@ -147,7 +151,7 @@ export function SentDialog({ request, signature, surplusReceipt, phalaReceipt, p
         {request.route === "near" && <Section title="Response signature">{signature ? <><p className={`flex items-center gap-1.5 text-[12.5px] font-semibold ${signatureVerified(signature) ? "text-info" : "text-err"}`}><SigIcon s={signature} className="h-3.5 w-3.5 shrink-0" />{SIG_COPY[signature.state][0]}</p>{sigPairs(signature).length > 0 && kv(sigPairs(signature), true)}</> : <p className="text-[12.5px] text-sec">{waiting ? "Waiting" : "None"}</p>}</Section>}
         {request.route === "phala" && <Section title="Receipt">{phalaReceipt ? kv([["ID", phalaReceipt.id], ["Time", formatDateTime(phalaReceipt.servedAt * 1000, { dateStyle: "medium", timeStyle: "medium" })], ["Hosts", [...new Set(phalaReceipt.upstream.map((u) => u.host))].join(", "), phalaReceipt.upstream.length > 0]], true) : <p className="text-[12.5px] text-sec">{waiting ? "Waiting" : "None"}</p>}</Section>}
         {request.route === "phala" && phalaProof && <Section title="Proof">{kv([["Code", phalaProof.repoCommit.slice(0, 7)], ["App", shortId(phalaProof.appId)]], true)}</Section>}
-        {request.route === "surplus" && surplusReceipt && <Section title="Surplus routing receipt">{kv([["Provider", surplusReceipt.provider ?? "Surplus"], ["Requested", surplusReceipt.requestedModel ?? request.model], ["Served", surplusReceipt.actualModel ?? surplusReceipt.requestedModel ?? request.model], ["Payment", surplusReceipt.paymentScheme ?? "api_key"], ["Cost", `$${formatDecimalString(surplusReceipt.costUsd, 4)}`, surplusReceipt.costUsd !== null], ["Savings", `${Math.round(surplusReceipt.discountPct ?? 0)}% vs list price`, surplusReceipt.discountPct !== null], ["Request ID", surplusReceipt.requestId, Boolean(surplusReceipt.requestId)], ["Routing time", `${formatInt(surplusReceipt.routingDecisionMs ?? 0)} ms`, surplusReceipt.routingDecisionMs !== null]], true)}</Section>}
+        {request.route === "surplus" && surplusReceipt && <Section title="Surplus routing receipt">{kv([["Provider", surplusReceipt.provider ?? "Surplus"], ["Requested", surplusReceipt.requestedModel ?? request.model], ["Served", surplusReceipt.actualModel ?? surplusReceipt.requestedModel ?? request.model], ["Payment", formatPaymentScheme(surplusReceipt.paymentScheme)], ["Cost", `$${formatDecimalString(surplusReceipt.costUsd, 4)}`, surplusReceipt.costUsd !== null], ["Savings", `${Math.round(surplusReceipt.discountPct ?? 0)}% vs list price`, surplusReceipt.discountPct !== null], ["Request ID", surplusReceipt.requestId, Boolean(surplusReceipt.requestId)], ["Routing time", `${formatInt(surplusReceipt.routingDecisionMs ?? 0)} ms`, surplusReceipt.routingDecisionMs !== null]], true)}</Section>}
         <div className="flex items-center gap-3 pt-3 border-t border-hairline"><button type="button" className="cloak-btn-secondary" disabled={!isTauriRuntime()} onClick={() => void exportReceipt()}>Export Receipt…</button>{saved && <span className="min-w-0 truncate text-[12px] text-sec">{saved}</span>}<button type="button" className="cloak-btn-primary ml-auto" onClick={onClose}>Done</button></div>
       </div>}
     </Modal>

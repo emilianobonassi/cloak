@@ -5,7 +5,7 @@ import type { CrashNoticeDto, DiagnosticReportDto } from "../types/cloak";
 import { cloakIpc, isTauriRuntime } from "../lib/ipc";
 import { platformLabel, type CloakPlatform } from "../lib/platform";
 import { useAsyncAction } from "../lib/hooks";
-import { Modal, StatusPill } from "./Controls";
+import { ExternalBrowserConfirmModal, Modal, StatusPill } from "./Controls";
 import { CopyButton } from "./primitives";
 
 export const SUPPORT_URLS = { email: "build@regents.sh", patchbay: "https://regents.sh/patchbay/cloak", x: "https://x.com/regents_sh", github: "https://github.com/regents-ai/cloak" } as const;
@@ -17,7 +17,19 @@ export function buildPatchbayAgentPrompt(opts: { version?: string; platform?: Cl
 }
 
 export function OutsideLink({ href, label, name, primary = false }: { href: string; label: string; name?: string; primary?: boolean }) {
-  return <a href={href} target="_blank" rel="noreferrer" aria-label={name} className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1 no-underline`}>{label}<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" /></a>;
+  const [confirmUrl, setConfirmUrl] = useState<string | null>(null);
+  const trimmed = href.trim(), isWebUrl = /^https?:\/\//i.test(trimmed), isMailto = /^mailto:/i.test(trimmed);
+  const cls = `${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1 no-underline`;
+  if (!isWebUrl && !isMailto) return <span aria-label={name} className={`${cls} opacity-55 cursor-not-allowed`}>{label}</span>;
+  return (
+    <>
+      <a href={trimmed} target="_blank" rel="noreferrer" aria-label={name}
+        onClick={(e) => { if (isWebUrl) { e.preventDefault(); setConfirmUrl(trimmed); } }} className={cls}>
+        {label}<ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+      </a>
+      {isWebUrl && <ExternalBrowserConfirmModal url={confirmUrl} onClose={() => setConfirmUrl(null)} />}
+    </>
+  );
 }
 
 export function Feedback({ onAnnounce, platform = "windows" }: { onAnnounce: (msg: string) => void; platform?: CloakPlatform }) {
@@ -61,7 +73,7 @@ export function Feedback({ onAnnounce, platform = "windows" }: { onAnnounce: (ms
         <div className="space-y-3 pt-3">
           {reportAct.busy ? <p role="status" className="text-[12.5px] text-sec">Building redacted report…</p>
             : reportAct.error ? <p role="alert" className="text-[12.5px] text-err">{reportAct.error}</p>
-            : <pre className="font-mono-cloak max-h-[50vh] overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] bg-subtle border border-hairline p-3 text-[11.5px]">{report?.text ?? ""}</pre>}
+            : <pre className="font-mono-cloak max-h-[50vh] overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] bg-subtle border border-hairline p-3 text-[11.5px] select-text">{report?.text ?? ""}</pre>}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex flex-wrap items-center gap-2">
               <OutsideLink href={`${SUPPORT_URLS.github}/issues/new`} label="GitHub" name="Open GitHub Issues" />

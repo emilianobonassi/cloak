@@ -4,7 +4,7 @@ import type { AppStateSnapshot } from "../types/cloak";
 import { useAsyncAction } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { deviceNoun, secretBackingName, type CloakPlatform } from "../lib/platform";
-import { Modal, StatusPill } from "./Controls";
+import { Modal } from "./Controls";
 import { AlertBanner, SubtlePanel } from "./primitives";
 
 interface TermsSpec {
@@ -20,7 +20,6 @@ const anonSpec = (platform: CloakPlatform): TermsSpec => {
     headingId: "anon-funds-terms-heading", title: "Cloak Private Funds Beta Terms",
     subtitle: `Self-custody beta disclosure stored locally on this ${dev}.`,
     icon: <ShieldAlert aria-hidden="true" className="h-4 w-4 text-warn" />,
-    badge: <StatusPill tone="amber">Required before first use</StatusPill>,
     banner: { title: "Beta warning: permanent loss of funds is possible", body: "Keep shielded balances small while Cloak Private Funds is in beta, back up your 12-word phrase offline, and verify every recipient address before signing." },
     sections: [{
       title: "Cloak Private Funds Beta Terms",

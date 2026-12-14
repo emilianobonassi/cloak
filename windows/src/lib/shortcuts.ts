@@ -45,4 +45,4 @@ export function shortcutFor(e: KeyboardEvent): Shortcut | null {
 
 export const chatBlockedReason = (route: ShortcutRoute, profile: SecurityProfile): string | null =>
   route === "local" || (route === "zkapi" ? profile !== "localOnly" : profile === "privateCloud") ? null
-    : route === "zkapi" ? "zkAPI needs zkAPI only or Cloud allowed" : `${route === "near" ? "NEAR TEE" : "Direct Venice"} needs Cloud allowed`;
+    : route === "zkapi" ? "Anonymous Cloud needs Anonymous Cloud only or Cloud allowed" : `${route === "near" ? "NEAR Private Cloud" : "Venice"} needs Cloud allowed`;

@@ -8,6 +8,12 @@ import { SectionCard, ShowMoreFooter } from "./primitives";
 
 type SourceFilter = "all" | "door" | "permission" | "spend";
 const statusTone = (s: string): "amber" | "red" | null => ["blocked", "hard_blocked", "denied", "timed_out"].includes(s.toLowerCase()) ? "red" : ["scrubbed", "unresolved", "revoked"].includes(s.toLowerCase()) ? "amber" : null;
+const STATUS_LABELS: Record<string, string> = {
+  blocked: "Blocked", hard_blocked: "Blocked", denied: "Denied", timed_out: "Timed out",
+  scrubbed: "Redacted", unresolved: "Pending", revoked: "Revoked", allowed: "Allowed",
+  ok: "Completed", completed: "Completed",
+};
+const statusLabel = (s: string) => STATUS_LABELS[s.toLowerCase()] ?? s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
 
 export function UnifiedActivityPanel() {
   const [filter, setFilter] = useState<SourceFilter>("all"), [entries, setEntries] = useState<UnifiedActivityEntryDto[]>([]), [visibleLimit, setVisibleLimit] = useState(50);
@@ -22,7 +28,7 @@ export function UnifiedActivityPanel() {
       </>}>
       {!entries.length ? <p className="py-6 text-center text-[12.5px] text-muted">No activity recorded in this category yet.</p> : (
         <>
-          <ul className="divide-y divide-hairline rounded-[8px] border border-hairline">{entries.slice(0, visibleLimit).map((entry) => { const tone = statusTone(entry.status), label = entry.status.replaceAll("_", " "); return (
+          <ul className="divide-y divide-hairline rounded-[8px] border border-hairline">{entries.slice(0, visibleLimit).map((entry) => { const tone = statusTone(entry.status), label = statusLabel(entry.status); return (
             <li key={entry.id} className="flex flex-wrap items-start justify-between gap-2 px-3.5 py-2.5">
               <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2"><span className="min-w-0 text-[13px] font-medium [overflow-wrap:anywhere]">{entry.actor}</span><span className="text-[11px] capitalize text-muted">{entry.source === "door" ? "apps" : entry.source}</span>{tone ? <StatusPill tone={tone}>{label}</StatusPill> : <span className="text-[11.5px] text-sec">{label}</span>}{entry.costText && <span className="font-mono-cloak text-[11.5px] tabular-nums text-sec">{entry.costText}</span>}</div>

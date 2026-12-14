@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, UsersRound } from "lucide-react";
+import { ArrowUpRight, UsersRound } from "lucide-react";
 import { useAsyncAction } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import { evaluateRegentsAccess } from "../lib/regentsGuard";
 import type { AppStateSnapshot, RegentsItem } from "../types/cloak";
 import { Modal } from "./Controls";
 
-export default function AgentsPanel({ state, torRunning, initialId, onClose, onOpenApps }: {
+export default function AgentsPanel({ state, torRunning, initialId, onClose, onOpenApps, onStartTor, onOpenConnections }: {
   state: AppStateSnapshot; torRunning: boolean; initialId?: string; onClose: () => void; onOpenApps: (tab: "apps" | "permissions") => void;
+  onStartTor?: () => void; onOpenConnections?: () => void;
 }) {
   const [agents, setAgents] = useState<RegentsItem[]>([]), [id, setId] = useState(""), [name, setName] = useState("");
   const [hasCode, setHasCode] = useState(false), code = useRef<HTMLInputElement>(null);
@@ -45,7 +46,7 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
   });
   const busy = action.busy;
   return <Modal open title="Agents" titleIcon={<UsersRound aria-hidden="true" size={18} />} busy={busy} onClose={onClose}
-    subtitle="Pair an agent on this device with your account on regents.sh." maxWidth="max-w-xl"
+    subtitle="Pair an agent on this device with your Regents account." maxWidth="max-w-xl"
     footer={<button type="button" className="cloak-btn-secondary" disabled={busy} onClick={onClose}>Done</button>}>
     <div className="space-y-4 [overflow-wrap:anywhere]">
       {load.busy ? <p role="status">Checking local agents…</p> : load.error ?
@@ -70,8 +71,8 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
           </div>
           {agent.op && <>
             <div className="flex flex-wrap gap-2">
-              <button type="button" data-testid="cloak.agents.getCode" disabled={busy || !online} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => action.run("open")}>
-                {agent.op === "pair" ? "Get pairing code" : "Manage on Regents"} <ExternalLink aria-hidden="true" size={13} />
+              <button type="button" data-testid="cloak.agents.getCode" disabled={busy || !online} className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => action.run("open")}>
+                {agent.op === "pair" ? "Get pairing code" : "Manage on Regents Web"}<ArrowUpRight aria-hidden="true" size={14} />
               </button>
               <button type="button" data-testid="cloak.agents.status" className="cloak-btn-secondary" disabled={busy || !online || torNeeded} onClick={() => action.run("status")}>Check status</button>
             </div>
@@ -80,13 +81,23 @@ export default function AgentsPanel({ state, torRunning, initialId, onClose, onO
                 <input data-testid="cloak.agents.code" ref={code} type="password" autoComplete="one-time-code" maxLength={128} className="cloak-input mt-1 w-full" disabled={busy || !online}
                   onChange={(e) => setHasCode(!!e.target.value.trim())} />
               </label>
-              <p className="text-sec">On regents.sh, choose Pair New Agent. Pairing sends your code and {agent.title}’s identity to Regents.</p>
+              <p className="text-sec">On Regents Web, choose Pair New Agent. Pairing sends your code and {agent.title}’s identity to Regents.</p>
               <button type="button" data-testid="cloak.agents.pair" disabled={busy || !online || torNeeded || !hasCode} className="cloak-btn-primary" onClick={() => action.run("pair")}>Pair agent</button>
             </>}
           </>}
         </>}
-        {!online && <p className="text-sec">Pairing and status checks need Cloud allowed and an online session.</p>}
-        {torNeeded && <p className="text-sec">Tor routing is on, but Tor isn’t running. Start Tor before pairing or checking status on Regents.</p>}
+        {!online && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sec">
+            <span>Pairing and status checks need Cloud allowed and an online session.</span>
+            {onOpenConnections && <button type="button" className="cloak-btn-secondary shrink-0 text-[12px]" onClick={() => { onClose(); onOpenConnections(); }}>Open Connections</button>}
+          </div>
+        )}
+        {torNeeded && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sec">
+            <span>Tor routing is on, but Tor isn’t running. Start Tor before pairing or checking status on Regents.</span>
+            {onStartTor && <button type="button" className="cloak-btn-secondary shrink-0 text-[12px]" onClick={onStartTor}>Start Tor</button>}
+          </div>
+        )}
         {busy && <p role="status">Working…</p>}
         {action.error && <p role="alert" className="text-err">{action.error}</p>}
       </>}

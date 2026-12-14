@@ -128,7 +128,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
       {settings ? (
         <SectionCard title="Draft storage">
           <p dir="auto">Requests, quotes, reviews and seller estimates stay on this device for <bdi className="font-medium">{project?.name || "No project"}</bdi> in this privacy mode. Enter public terms only.</p>
-          <p dir="auto" className="text-sec">No SCM adapter, trusted registry, buyer identity or storefront is connected. Connected Apps have no SCM permissions.</p>
+          <p dir="auto" className="text-sec">No marketplace, registry, buyer account, or storefront is connected. Connected Apps have no access here.</p>
           {draft === initialDraft && !error ? <p dir="auto" className="text-sec">No draft saved in this mode.</p>
             : confirming ? <SubtlePanel className="space-y-2">
             <p dir="auto">Clear this project’s draft in this mode? Copies in Chat and on the clipboard stay separate.</p>
@@ -161,16 +161,16 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
             </div>
             {issue ? <p dir="auto" role="status" className="text-sec">{issue}</p> : prepare}
           </SectionCard>
-          <SectionCard title="Public quotes" subtitle="No registry connected. Paste up to three fixed-term quotes, one per line. Use ? for unknown terms.">
+          <SectionCard title="Public quotes" subtitle="No marketplace connected. Paste up to three fixed-term quotes, one per line. Use ? for unknown terms.">
             <label className="block space-y-2">
               <span dir="ltr" className="block font-mono-cloak text-[12px]">{quoteFormat}</span>
               <textarea aria-label="Public VM quotes" className="cloak-input block w-full resize-y font-mono-cloak" dir="ltr" rows={3}
                 spellCheck={false} value={draft.quotes} onChange={(e) => edit({ quotes: e.target.value })} />
             </label>
             {pasteRejected && <AlertBanner tone="err" title="Paste rejected">
-              <p dir="auto">Use at most 4,096 bytes. The previous draft remains unchanged.</p>
+              <p dir="auto">Use at most 4 KB. The previous draft remains unchanged.</p>
             </AlertBanner>}
-            <p dir="auto" className="text-sec">Use USD per whole VM, total fees for the term and a UTC expiry in YYYY-MM-DDTHH:mmZ format. Edits clear your review.</p>
+            <p dir="auto" className="text-sec">Use USD per whole VM, total fees for the term, and a UTC expiry (UTC time like 2027-01-01T12:00Z). Edits clear your review.</p>
           </SectionCard>
           {quotes.length > 0 && <SectionCard title="Comparison" subtitle={"Sorted by total including fees. " + unknowns}>
             <ul className="divide-y divide-hairline" aria-live="polite">
@@ -197,7 +197,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
           </div>
           <p dir="auto" className="text-sec">A review starts no negotiation, creates no agreement and authorizes no funding or access. Cloak has no delivery, usage or billing records.</p>
         </SectionCard>}
-        {draft.tab === "Sell" && <SectionCard title="Seller estimate" subtitle="No storefront connected. This estimate reserves no capacity and publishes no listing.">
+        {draft.tab === "Sell" && <SectionCard title="Seller estimate" subtitle="No marketplace connected. This estimate reserves no capacity and publishes no listing.">
           <div className={fields}>
             {numberField("floor", "VM hourly floor (USD)")}
             {numberField("sellHours", "Hours")}

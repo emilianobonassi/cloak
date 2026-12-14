@@ -13,15 +13,16 @@ export function AiProfilePanel({ onAnnounce }: { onAnnounce: (msg: string) => vo
   const [profile, setProfile] = useState<AiProfileData>({ enabledCategories: AI_PROFILE_CATEGORIES.map((c) => c.id), entries: [] });
   const [category, setCategory] = useState<AiProfileCategory>("how_i_work"), [activeFilter, setActiveFilter] = useState<AiProfileCategory>("how_i_work");
   const [textDraft, setTextDraft] = useState(""), [notice, setNotice] = useState<string | null>(null), [showHistory, setShowHistory] = useState(false);
+  const [exportFmt, setExportFmt] = useState<"markdown" | "json">("markdown");
   const [pendingLimit, setPendingLimit] = useState(50), [approvedLimit, setApprovedLimit] = useState(50);
 
   const act = useAsyncAction(async (fn: () => Promise<string | void>) => { setNotice(null); const msg = await fn(); if (msg) { setNotice(msg); onAnnounce(msg); } });
   const load = useCallback(async () => { try { setProfile(await cloakIpc.getAiProfile()); } catch (err) { act.setError(errText(err)); } }, []);
   useEffect(() => { void load(); }, [load]);
 
-  const handleAdd = () => textDraft.trim() && void act.run(async () => { await cloakIpc.addAiProfileEntry(category, textDraft); setTextDraft(""); await load(); return "Added approved entry to your Portable AI Profile."; });
-  const handleImport = () => void act.run(async () => { const chosen = isTauriRuntime() ? await pickLocalFile("Import ChatGPT/Claude Export or Markdown", ["json", "md", "txt"]) : "chatgpt-export.json"; if (!chosen) return; const staged = await cloakIpc.importAiProfileFile(chosen); await load(); return `Staged ${plural(staged.length, "secret-scrubbed candidate", "secret-scrubbed candidates")} in the Pending Review Queue.`; });
-  const handleExport = (fmt: "markdown" | "json") => void act.run(async () => { const exp = await cloakIpc.exportAiProfile(fmt); triggerTextDownload(exp); return `Exported Portable AI Profile to ${exp.filename}.`; });
+  const handleAdd = () => textDraft.trim() && void act.run(async () => { await cloakIpc.addAiProfileEntry(category, textDraft); setTextDraft(""); await load(); return "Added approved entry to your AI Profile."; });
+  const handleImport = () => void act.run(async () => { const chosen = isTauriRuntime() ? await pickLocalFile("Import ChatGPT/Claude Export or Markdown", ["json", "md", "txt"]) : "chatgpt-export.json"; if (!chosen) return; const staged = await cloakIpc.importAiProfileFile(chosen); await load(); return `Staged ${plural(staged.length, "secret-scrubbed candidate", "secret-scrubbed candidates")} in Needs Review.`; });
+  const handleExport = (fmt: "markdown" | "json") => void act.run(async () => { const exp = await cloakIpc.exportAiProfile(fmt); triggerTextDownload(exp); return `Exported AI Profile to ${exp.filename}.`; });
 
   const pending = profile.entries.filter((e) => e.status === "pending"), approved = profile.entries.filter((e) => e.status === "approved");
   const cat = AI_PROFILE_CATEGORIES.find((c) => c.id === activeFilter) ?? AI_PROFILE_CATEGORIES[0], catEnabled = profile.enabledCategories.includes(cat.id), catEntries = approved.filter((e) => e.category === cat.id);
@@ -32,8 +33,13 @@ export function AiProfilePanel({ onAnnounce }: { onAnnounce: (msg: string) => vo
         subtitle="Used in Local AI chats on this PC, and shared with connected apps only when you grant permission." className="p-5 space-y-3.5"
         actions={<>
           <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={act.busy} onClick={handleImport}><Upload aria-hidden="true" className="h-3.5 w-3.5" />Import…</button>
-          <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => handleExport("markdown")}><Download aria-hidden="true" className="h-3.5 w-3.5" />Export MD…</button>
-          <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => handleExport("json")}><Download aria-hidden="true" className="h-3.5 w-3.5" />Export JSON…</button>
+          <div className="inline-flex items-center gap-1">
+            <select aria-label="Export format" value={exportFmt} onChange={(e) => setExportFmt(e.target.value as "markdown" | "json")} className="cloak-input py-1 text-[12px]">
+              <option value="markdown">MD</option>
+              <option value="json">JSON</option>
+            </select>
+            <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => handleExport(exportFmt)}><Download aria-hidden="true" className="h-3.5 w-3.5" />Export…</button>
+          </div>
           <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => setShowHistory(true)}><History aria-hidden="true" className="h-3.5 w-3.5" />History…</button>
         </>}>
         <div className="space-y-1">
@@ -49,11 +55,11 @@ export function AiProfilePanel({ onAnnounce }: { onAnnounce: (msg: string) => vo
       </SectionCard>
 
       {pending.length > 0 && (
-        <SectionCard headingId="pending-profile-heading" title={`Pending Review Queue (${formatInt(pending.length)})`} badge={<StatusPill tone="amber">Not active until approved</StatusPill>}
-          subtitle="Imported and Inbox-promoted candidates are scrubbed for secrets and wait here until you explicitly approve them." className="border-warn-border p-5 space-y-3">
+        <SectionCard headingId="pending-profile-heading" title={`Needs Review (${formatInt(pending.length)})`} badge={<StatusPill tone="amber">Not active until approved</StatusPill>}
+          subtitle="Imported and Inbox-promoted items are scrubbed for secrets and wait here until you approve them." className="border-warn-border p-5 space-y-3">
           <ul className="space-y-2">{pending.slice(0, pendingLimit).map((entry) => (
             <li key={entry.id} className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] bg-subtle border border-hairline p-3">
-              <div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-1.5"><StatusPill tone="neutral">{AI_PROFILE_CATEGORIES.find((c) => c.id === entry.category)?.title ?? entry.category}</StatusPill><span className="min-w-0 text-[11px] text-muted [overflow-wrap:anywhere]">from {entry.source}</span></div><p dir="auto" className="text-[12.5px] [overflow-wrap:anywhere]">{entry.text}</p></div>
+              <div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted"><span className="font-medium text-sec">{AI_PROFILE_CATEGORIES.find((c) => c.id === entry.category)?.title ?? entry.category}</span><span aria-hidden="true">·</span><span className="min-w-0 [overflow-wrap:anywhere]">from {entry.source}</span></div><p dir="auto" className="text-[12.5px] [overflow-wrap:anywhere]">{entry.text}</p></div>
               <div className="flex items-center gap-1.5">
                 <button type="button" className="cloak-btn-primary inline-flex items-center gap-1 text-[11.5px]" onClick={() => void act.run(async () => { await cloakIpc.approveAiProfileEntry(entry.id); await load(); return "Approved profile item."; })}><Check aria-hidden="true" className="h-3 w-3" />Approve</button>
                 <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" aria-label="Reject pending profile candidate" onClick={() => void act.run(async () => { await cloakIpc.deleteAiProfileEntry(entry.id); await load(); })}><X aria-hidden="true" className="h-3 w-3" />Reject</button>

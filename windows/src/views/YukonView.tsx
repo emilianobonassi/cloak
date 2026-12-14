@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Copy, ExternalLink, FolderSearch, RefreshCw, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, Copy, FolderSearch, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { cloakIpc, pickFolderDialog } from "../lib/ipc";
 import { errText, formatBytes, formatDateTime } from "../lib/format";
 import { useCopyText } from "../lib/hooks";
@@ -14,7 +14,7 @@ import {
 } from "../lib/yukon";
 import type { AppStateSnapshot, Phase3RuntimeStatusDto } from "../types/cloak";
 import { Disclosure, Modal, StatusPill } from "../components/Controls";
-import { AlertBanner, SectionCard, SubtlePanel } from "../components/primitives";
+import { AlertBanner, CopyButton, SectionCard, SubtlePanel } from "../components/primitives";
 
 type SubTab = "challenges" | "runs" | "submissions" | "settings";
 type LedgerFilter = "all" | "active" | "deadEnd" | "wins";
@@ -180,6 +180,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   const [expandedRules, setExpandedRules] = useState<Record<string, boolean>>({});
   const [expandedFiles, setExpandedFiles] = useState(false);
   const [expandedFindings, setExpandedFindings] = useState(false);
+  const [expandedMcp, setExpandedMcp] = useState(false);
   const activeReqId = useRef<string | null>(null);
   const opToken = useRef(0);
   const { copy } = useCopyText(onAnnounce);
@@ -379,7 +380,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
 
   const extBtn = (label: string, url: string) => (
     <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[12px]" disabled={!online} onClick={() => setConfirmUrl(url)}>
-      {label}<ExternalLink aria-hidden="true" size={12} />
+      {label}<ArrowUpRight aria-hidden="true" size={12} />
     </button>
   );
 
@@ -398,15 +399,9 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
   return (
     <div className="space-y-4">
       <SectionCard
-        title="Yukon Research Workbench"
-        subtitle="Public read-only benchmark discovery, lossless Frontier/Pareto analysis, offline Privacy Shield pre-flight, and local hypothesis ledger."
-        badge={
-          <div className="flex flex-wrap gap-1.5">
-            <StatusPill tone="neutral">Public · Read only</StatusPill>
-            {online && <StatusPill tone="blue">{viaTor ? "Tor" : "Direct HTTPS"}</StatusPill>}
-            <StatusPill tone="amber">Trace unknown</StatusPill>
-          </div>
-        }
+        title="Yukon Research"
+        subtitle="Browse public benchmarks, check files for secrets before sharing, and track local experiments. Read-only."
+        badge={online ? <StatusPill tone="blue">{viaTor ? "Tor" : "Direct"}</StatusPill> : undefined}
         actions={
           <div role="tablist" onKeyDown={moveTabFocus} aria-label="Yukon sections" className="flex flex-wrap gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
             {subBtn("challenges", "Challenges")}{subBtn("runs", "Runs")}{subBtn("submissions", "Submissions")}{subBtn("settings", "Settings")}
@@ -514,7 +509,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                       {curr.preflightFindings.length === 0 ? (
                         <p className="inline-flex items-center gap-1.5 text-[12px] text-ok"><ShieldCheck size={14} />Privacy Shield pre-flight: 0 secrets detected in editable text files.</p>
                       ) : (
-                        <Disclosure title={`Privacy Shield flagged ${curr.preflightFindings.length} potential secret${curr.preflightFindings.length === 1 ? "" : "s"}`} open={expandedFindings} onToggle={() => setExpandedFindings((v) => !v)} badge={<StatusPill tone="amber" icon={<ShieldAlert size={11} />}>Review</StatusPill>}>
+                        <Disclosure title={`Privacy Shield flagged ${curr.preflightFindings.length} potential secret${curr.preflightFindings.length === 1 ? "" : "s"}`} open={expandedFindings} onToggle={() => setExpandedFindings((v) => !v)} badge={<span className="text-[11.5px] font-medium text-warn">Review</span>}>
                           {curr.preflightFindings.slice(0, 25).map((f, i) => <p key={i} className="font-mono-cloak text-[11.5px] text-warn">{f.path}:{f.line} · {f.kind}</p>)}
                         </Disclosure>
                       )}
@@ -576,10 +571,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                       return (
                         <SubtlePanel key={exp.id} className="space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <StatusPill tone={exp.status === "Frontier win" || exp.status === "Promoted" ? "green" : exp.status === "Dead end" ? "amber" : exp.status === "Running" ? "blue" : "neutral"}>{exp.status}</StatusPill>
-                              <span className="text-[11.5px] text-sec">{exp.lens}</span>
-                            </div>
+                            <span className="text-[11.5px] font-medium text-sec">{YUKON_LENSES.find((l) => l.id === exp.lens)?.label ?? exp.lens}</span>
                             <div className="flex items-center gap-1.5">
                               <select value={exp.status} aria-label="Experiment status" className="cloak-input w-auto text-[11.5px]" onChange={(e) => mutateTrackState(selectedTrack.id, (cur) => ({ ...cur, experiments: cur.experiments.map((x) => x.id === exp.id ? { ...x, status: e.target.value as YukonExperimentStatus } : x) }))}>
                                 {YUKON_STATUSES.map((st) => <option key={st} value={st}>{st}</option>)}
@@ -610,7 +602,8 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                     <option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="pi">Pi</option>
                   </select>
                   <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5 text-[12px]" onClick={() => { void copy(buildGuardedAgentCommand({ track: selectedTrack, agent: agentCli, lens, doorPort: state.doorPort, platform: state.platform }), "Guarded command"); setNotice("Copied guarded Cloak Incognito command. Review before running; Cloak never invokes the Yukon CLI."); }}><Copy size={12} />Copy guarded agent command</button>
-                  <span className="text-[11.5px] text-sec">Gateway: 127.0.0.1:{state.doorPort} · Actual solver model: Unknown</span>
+                  <CopyButton value={`http://127.0.0.1:${state.doorPort}`} label={`127.0.0.1:${state.doorPort}`} onAnnounce={onAnnounce} announceMsg="Copied local gateway address" className="cloak-btn-secondary font-mono-cloak text-[11.5px]" />
+                  <span className="text-[11.5px] text-sec">Solver model: Unknown</span>
                 </div>
               </SectionCard>
             </>
@@ -663,13 +656,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
                           <span className="font-semibold">{row.solver} · {row.decision}</span>
                           <span className="tabular-nums text-sec">{row.score ?? "Unavailable"}{unitSuffix} · {row.promotionStatus ?? "Unreported"}</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono-cloak">
-                          <span className="rounded-full bg-hover px-2 py-0.5">Submitted {row.submittedRev ? row.submittedRev.slice(0, 8) : "—"}</span>
-                          <span>→</span>
-                          <span className="rounded-full bg-hover px-2 py-0.5">Evaluated {row.evaluatedRev ? row.evaluatedRev.slice(0, 8) : "—"}</span>
-                          <span>→</span>
-                          <span className="rounded-full bg-hover px-2 py-0.5">{row.decision}{row.promotedRev ? ` · ${row.promotedRev.slice(0, 8)}` : ""}</span>
-                        </div>
+                        <p className="text-[11px] font-mono-cloak text-sec">Submitted {row.submittedRev ? row.submittedRev.slice(0, 8) : "—"} → Evaluated {row.evaluatedRev ? row.evaluatedRev.slice(0, 8) : "—"} → {row.decision}{row.promotedRev ? ` (${row.promotedRev.slice(0, 8)})` : ""}</p>
                         {row.claimedScoreText && <p className="text-[11.5px] text-sec tabular-nums">Claimed {row.claimedScoreText} vs Official {row.score ?? "Unavailable"}</p>}
                         <div className="flex flex-wrap gap-2">
                           <button type="button" className="cloak-btn-secondary text-[11.5px]" onClick={() => void copyScrubbedDraft("Submission note", selectedTrack, undefined, row)}>Copy scrubbed note</button>
@@ -688,13 +675,15 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
       )}
 
       {subTab === "settings" && (
-        <SectionCard title="Yukon privacy, MCP tools & offline storage">
-          <div className="space-y-2 text-[12.5px]">
-            <p><strong>Trace capture:</strong> Unknown · <strong>CLI telemetry:</strong> Unknown · <strong>Actual solver model:</strong> Unknown</p>
-            <p className="text-sec">Cloak never invokes the <code>yukon</code> CLI (even passive status checks can sync transcripts in the background). Connected coding agents can use Cloak's Local Context MCP tools (<code>cloak_yukon_describe</code>, <code>cloak_yukon_preflight_scan</code>, <code>cloak_yukon_inspect_checkout</code>, <code>cloak_yukon_ledger</code>) under your Permission Center grants.</p>
+        <SectionCard title="Yukon privacy & storage">
+          <div className="space-y-3 text-[12.5px]">
+            <p className="text-sec">Cloak never runs the <code className="font-mono-cloak">yukon</code> CLI automatically, because even status checks can upload transcripts. Trace capture, CLI telemetry, and the actual solver model remain <strong>Unknown</strong>.</p>
+            <Disclosure title="Agent tools (MCP)" subtitle="Available to connected coding agents under your Permission Center grants" open={expandedMcp} onToggle={() => setExpandedMcp((v) => !v)}>
+              <p className="text-[12px] text-sec">Connected coding agents can call <code className="font-mono-cloak">cloak_yukon_describe</code>, <code className="font-mono-cloak">cloak_yukon_preflight_scan</code>, <code className="font-mono-cloak">cloak_yukon_inspect_checkout</code>, and <code className="font-mono-cloak">cloak_yukon_ledger</code>.</p>
+            </Disclosure>
             <div className="flex flex-wrap gap-2 pt-1">
               {extBtn("Yukon website", "https://www.yukon.org/")}
-              {extBtn("Regents Yukon guidance", "https://regents.sh/keyfleet/skills/yukon/SKILL.md")}
+              {extBtn("Regents Yukon guide", "https://regents.sh/keyfleet/skills/yukon/SKILL.md")}
             </div>
             <div className="pt-2 border-t border-hairline flex flex-wrap items-center gap-2">
               {confirmClear ? (
@@ -710,19 +699,8 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
         </SectionCard>
       )}
 
-      <Modal
-        open={confirmUrl !== null}
-        title="Open external link in browser?"
-        subtitle="Cloak will open this URL in your default web browser outside Cloak's isolated transport."
-        onClose={() => setConfirmUrl(null)}
-        footer={
-          <div className="flex justify-end gap-2">
-            <button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setConfirmUrl(null)}>Cancel</button>
-            <button type="button" className="cloak-btn-primary text-[12px]" onClick={() => { const target = confirmUrl; setConfirmUrl(null); if (target) void cloakIpc.openYukonUrl(target).catch((e) => setNotice(errText(e))); }}>Open in browser</button>
-          </div>
-        }
-      >
-        <p className="font-mono-cloak text-[12px] break-all">{confirmUrl}</p>
+      <Modal open={confirmUrl !== null} title="Open in default web browser?" subtitle="Your browser will connect directly outside Cloak." onClose={() => setConfirmUrl(null)} footer={<div className="flex flex-wrap items-center justify-between gap-2">{confirmUrl ? <CopyButton value={confirmUrl} label="Copy Link" onAnnounce={onAnnounce} announceMsg="Copied link" className="cloak-btn-secondary text-[12px]" /> : <span />}<div className="flex items-center gap-2"><button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setConfirmUrl(null)}>Cancel</button><button type="button" data-autofocus className="cloak-btn-primary text-[12px]" onClick={() => { const t = confirmUrl; setConfirmUrl(null); if (t) void cloakIpc.openYukonUrl(t).catch((e) => setNotice(errText(e))); }}>Open in Browser</button></div></div>}>
+        <p className="font-mono-cloak text-[12px] break-all select-all">{confirmUrl}</p>
       </Modal>
     </div>
   );

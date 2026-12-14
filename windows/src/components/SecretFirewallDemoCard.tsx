@@ -14,8 +14,8 @@ export function SecretFirewallDemoCard({ onAnnounce }: { onAnnounce: (msg: strin
     <div className="border-t border-hairline pt-3.5 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-0.5">
-          <div className="flex items-center gap-1.5"><FlaskConical aria-hidden="true" className="h-3.5 w-3.5 text-sec" /><span className="text-[13px] font-semibold">Secret &amp; PII Self-Test</span></div>
-          <p className="text-[12px] text-sec">Checks Privacy Shield in memory with sample Stripe/AWS credentials and reversible PII masking without any network call.</p>
+          <div className="flex items-center gap-1.5"><FlaskConical aria-hidden="true" className="h-3.5 w-3.5 text-sec" /><span className="text-[13px] font-semibold">Secret &amp; Personal Details Self-Test</span></div>
+          <p className="text-[12px] text-sec">Checks Privacy Shield offline with sample Stripe/AWS keys and reversible personal-details masking without any network call.</p>
         </div>
         <button type="button" className="cloak-btn-secondary shrink-0" disabled={runDemo.busy} onClick={() => void runDemo.run()}>{runDemo.busy ? "Testing…" : "Test Secret Block"}</button>
       </div>

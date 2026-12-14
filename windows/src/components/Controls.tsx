@@ -143,7 +143,7 @@ export function Modal({ open, title, subtitle, onClose, children, footer, maxWid
       onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "w") { e.preventDefault(); e.stopPropagation(); attemptClose("escape"); } }}
       onMouseDown={(e) => { if (isOutsideModalClick(e.target === e.currentTarget, e.clientX, e.clientY, e.currentTarget.getBoundingClientRect())) attemptClose("backdrop"); }}
       className={`${frame} bg-card text-ink border-strong shadow-[var(--shadow-float)] backdrop:bg-[rgba(10,10,10,0.45)] backdrop:backdrop-blur-[3px]`}>
-      <div className={drawer ? "flex h-full flex-col" : stickyModal ? "flex max-h-[85vh] flex-col" : ""}>
+      <div className={`select-text ${drawer ? "flex h-full flex-col" : stickyModal ? "flex max-h-[85vh] flex-col" : ""}`}>
         {!hideHeader && (
           <div className={`flex items-start justify-between gap-3 border-b border-hairline ${drawer || stickyModal ? "px-5 py-3.5 shrink-0" : "pb-3"}`}>
             <div className="min-w-0 flex-1"><h2 id={titleId} dir="auto" className="flex items-center gap-2 text-[15px] font-semibold tracking-tight [overflow-wrap:anywhere]">{titleIcon}<span className="min-w-0">{title}</span></h2>{subtitle && <p dir="auto" className="mt-0.5 text-[12px] text-sec [overflow-wrap:anywhere]">{subtitle}</p>}</div>
@@ -172,21 +172,32 @@ export const ConfirmModal = ({ open, title, body, confirmLabel, busyLabel, cance
   </Modal>
 );
 
-export const ExternalBrowserConfirmModal = ({ url, onClose }: { url: string | null; onClose: () => void }) => (
-  <Modal open={url !== null} title="Open in default web browser?" onClose={onClose} maxWidth="max-w-md">
-    {url && (
-      <div className="space-y-4">
-        <p className="text-[13px] text-ink leading-relaxed break-all">
-          Open <span className="font-mono-cloak font-medium">{url}</span> in your default web browser?
-        </p>
-        <p className="text-[12px] text-sec">Your browser will connect directly outside Cloak.</p>
-        <div className="flex justify-end">
-          <a href={url} target="_blank" rel="noreferrer" data-autofocus onClick={onClose} className="cloak-btn-primary inline-flex items-center no-underline">Yes</a>
+export function ExternalBrowserConfirmModal({ url, onClose }: { url: string | null; onClose: () => void }) {
+  const { copiedKey, copy } = useCopyText();
+  const copied = copiedKey !== null;
+  return (
+    <Modal open={url !== null} title="Open in default web browser?" onClose={onClose} maxWidth="max-w-md">
+      {url && (
+        <div className="space-y-4">
+          <p className="text-[13px] text-ink leading-relaxed break-all">
+            Open <span className="font-mono-cloak font-medium select-all">{url}</span> in your default web browser?
+          </p>
+          <p className="text-[12px] text-sec">Your browser will connect directly outside Cloak.</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button type="button" onClick={() => void copy(url, "link")} className="cloak-btn-secondary inline-flex items-center gap-1.5">
+              {copied ? <Check aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <Copy aria-hidden="true" className="h-3.5 w-3.5" />}
+              {copied ? "Copied" : "Copy Link"}
+            </button>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={onClose} className="cloak-btn-secondary">Cancel</button>
+              <a href={url} target="_blank" rel="noreferrer" data-autofocus onClick={onClose} className="cloak-btn-primary inline-flex items-center no-underline">Open in Browser</a>
+            </div>
+          </div>
         </div>
-      </div>
-    )}
-  </Modal>
-);
+      )}
+    </Modal>
+  );
+}
 
 export function HoldToConfirmButton({ onConfirm, children, holdingLabel, durationMs = 1500, disabled = false, className = "cloak-btn-danger", testId }: {
   onConfirm: () => void | Promise<void>; children: ReactNode; holdingLabel?: ReactNode; durationMs?: number; disabled?: boolean; className?: string; testId?: string;
@@ -216,7 +227,7 @@ export function MonospaceLogCard({ headingId, title, subtitle, ariaLabel, text, 
     <section aria-labelledby={headingId} className="cloak-card">
       <div className="space-y-3 p-4">
         <div className="flex items-start justify-between gap-4"><div><h2 id={headingId} className="text-[14px] font-semibold">{title}</h2>{subtitle && <p className="mt-1 text-[12.5px] text-sec">{subtitle}</p>}</div>{headerActions && <div className="flex shrink-0 items-center gap-2">{headerActions}</div>}</div>
-        <pre ref={box} tabIndex={0} aria-label={ariaLabel} className={`font-mono-cloak ${heightClass} overflow-auto rounded-[8px] p-2.5 text-[11.5px] leading-[1.5] bg-input border border-hairline ${text ? "text-ink" : "text-sec"}`}>{text === null ? "" : text || emptyText}</pre>
+        <pre ref={box} tabIndex={0} aria-label={ariaLabel} className={`font-mono-cloak ${heightClass} overflow-auto rounded-[8px] p-2.5 text-[11.5px] leading-[1.5] bg-input border border-hairline select-text ${text ? "text-ink" : "text-sec"}`}>{text === null ? "" : text || emptyText}</pre>
         {footer}
       </div>
     </section>

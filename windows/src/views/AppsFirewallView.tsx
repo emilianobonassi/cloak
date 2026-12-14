@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
-import { Activity, AlertTriangle, Cable, CheckCircle2, CircleDashed, PauseCircle, Pin, PlayCircle, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Terminal, Trash2 } from "lucide-react";
+import { Activity, AlertTriangle, Cable, CheckCircle2, CircleDashed, PauseCircle, Pin, PlayCircle, Plus, RefreshCw, ShieldAlert, SlidersHorizontal, Terminal, Trash2 } from "lucide-react";
 import {
   DOOR_ROUTE_META, FIREWALL_PRESET_META, firstStop, formatMicroUsd, formatMicroUsdInput, formatRelativeTime, parseUsdToMicro, resolveAppRouteStatus, routeAllowedInProfile,
   type ActivityEntryDto, type AppRulesDto, type AppStateSnapshot, type ConnectedAppDto, type ContextMcpWireOutcome, type CreatedAppResponse, type DetectedCodingTool,
@@ -11,7 +11,7 @@ import { useAsyncAction, useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
 import { deviceNoun, supportsWsl2 } from "../lib/platform";
 import { ConfirmModal, CopySnippet, Disclosure, Modal, SegmentedControl, StatusPill, Switch, type SegmentedOption } from "../components/Controls";
-import { AlertBanner, ConfirmActionBar, MetricStrip, PresetChips, SectionCard, SettingRow as CtrlRow, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
+import { AlertBanner, ConfirmActionBar, CopyButton, MetricStrip, PresetChips, SectionCard, SettingRow as CtrlRow, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 import { SecretFirewallDemoCard } from "../components/SecretFirewallDemoCard";
 
 const PermissionsCenterPanel = lazy(() => import("../components/PermissionsCenterPanel").then((m) => ({ default: m.PermissionsCenterPanel })));
@@ -32,6 +32,13 @@ const SPEND_META = {
   monthly: { err: "Enter a valid monthly USD cap such as 50.00, or leave blank", patch: (v: number): SpendPolicyPatch => ({ monthlyLimitMicroUsd: v }), msg: (v: number) => `Monthly spend cap set to ${formatMicroUsd(v)}` },
   perCall: { err: "Enter a valid per-request USD cap such as 0.50", patch: (v: number): SpendPolicyPatch => ({ perCallLimitMicroUsd: v }), msg: (v: number) => `Per-request cap set to ${formatMicroUsd(v)}` },
 };
+
+const RECEIPT_STATUS_LABELS: Record<string, string> = { settled: "Paid", reserved: "Pending", ambiguous: "Needs check", released: "Cancelled", failed: "Failed", estimated: "Estimated", unresolved: "Pending check" };
+const COST_SOURCE_LABELS: Record<string, string> = { reported: "Reported by provider", estimated: "Estimated", unknown: "Amount unknown" };
+const PRIVACY_MODE_LABELS: Record<string, string> = { "degraded-regex-only": "Basic secret check only", degraded_regex_only: "Basic secret check only", degradedRegexOnly: "Basic secret check only", tee: "Verified private enclave", local: "On this device", local_only: "On this device", e2ee: "End-to-end encrypted", e2ee_v4: "End-to-end encrypted", "e2ee v4": "End-to-end encrypted", "gasless eip-3009 permit": "Gasless authorization" };
+const SIGNATURE_LABELS: Record<string, string> = { signed: "Signed", unsigned: "Unsigned", altered: "Altered", untrusted: "Untrusted", unverified: "Unverified", modelVerified: "Verified by model", gatewayVerified: "Verified by gateway", unavailable: "Unavailable", invalidBlocked: "Invalid (blocked)", unavailableBlocked: "Missing (blocked)" };
+const humanizeToken = (raw: string, map: Record<string, string>) => map[raw] ?? map[raw.toLowerCase()] ?? raw.replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (c) => c.toUpperCase());
+const formatPrivacyMode = (raw: string) => { const k = raw.trim().toLowerCase(); return k in PRIVACY_MODE_LABELS ? PRIVACY_MODE_LABELS[k] : /\s/.test(raw) ? raw.replace(/\bE2EE v4\b/g, "End-to-end encrypted") : humanizeToken(raw, PRIVACY_MODE_LABELS); };
 
 const matchedToolFor = (app: ConnectedAppDto, tools: DetectedCodingTool[]) =>
   tools.find((t) => t.linkedAppId === app.id) ?? tools.find((t) => !t.linkedAppId && t.name.toLowerCase() === app.name.toLowerCase()) ?? null;
@@ -54,7 +61,7 @@ export function AppsFirewallView({
   const [activeTab, setActiveTab] = useState<AppsViewTab>(requestedTab?.tab ?? "apps");
   const [wslOnly, setWslOnly] = useState(false);
   const [healthMap, setHealthMap] = useState<Record<string, { check?: DoorConnectionCheck }>>({});
-  const [lastWire, setLastWire] = useState<WireOutcome | null>(null), [lastMcp, setLastMcp] = useState<ContextMcpWireOutcome | null>(null), [connecting, setConnecting] = useState(false);
+  const [lastWire, setLastWire] = useState<WireOutcome | null>(null), [lastMcp, setLastMcp] = useState<ContextMcpWireOutcome | null>(null), [connecting, setConnecting] = useState<null | { initialName?: string; wsl?: boolean }>(null);
   const [inspecting, setInspecting] = useState<ActivityEntryDto | null>(null), [rulesAppId, setRulesAppId] = useState<string | null>(null);
   const [disc, setDisc] = useState({ route: false, spend: false, rules: false, hermes: false, advanced: state.door.state === "refused" });
   const [hermes, setHermes] = useState<HermesInstallationStatusDto | null>(null);
@@ -141,8 +148,8 @@ export function AppsFirewallView({
     onAnnounce(wire ? `Connected ${tool.name} through Cloak` : `Disconnected ${tool.name} and restored its settings`);
   });
   const toggleContextMcp = (tool: DetectedCodingTool, currentlyWired: boolean) => void wireOp.run(`mcp:${tool.id}`, async () => {
-    if (currentlyWired) { await cloakIpc.unwireToolContextMcp(tool.id); if (lastMcp?.toolId === tool.id) setLastMcp(null); onAnnounce(`Removed Context MCP from ${tool.name}`); }
-    else { const out = await cloakIpc.wireToolContextMcp(tool.id); setLastMcp(out); onAnnounce(`Wired Context MCP into ${tool.name}`); }
+    if (currentlyWired) { await cloakIpc.unwireToolContextMcp(tool.id); if (lastMcp?.toolId === tool.id) setLastMcp(null); onAnnounce(`Disconnected Local Context from ${tool.name}`); }
+    else { const out = await cloakIpc.wireToolContextMcp(tool.id); setLastMcp(out); onAnnounce(`Connected Local Context to ${tool.name}`); }
     await onRefreshAll(); await refreshHermes();
   });
   const activeHermesProf = hermes?.profiles.find((p) => p.name === hermesProfile) ?? hermes?.profiles.find((p) => p.isActive) ?? hermes?.profiles[0] ?? null;
@@ -174,7 +181,7 @@ export function AppsFirewallView({
     dirtyDraftsRef.current.delete(kind);
     try { await onUpdateSpend(SPEND_META[kind].patch(parsed)); onAnnounce(SPEND_META[kind].msg(parsed)); } catch (e) { setSpendErr(errText(e)); }
   };
-  const appSpend = (app: ConnectedAppDto, rs: ReturnType<typeof resolveAppRouteStatus>) => rs.blocked ? "Blocked by security profile" : app.localOnly || (rs.route === "local" && !app.allowedAlternatives.some((r) => r !== "local" && routeAllowedInProfile(r, state.securityProfile))) ? "Free ($0)" : rs.route === "near" && !app.spentTodayMicroUsd && !app.reservedTodayMicroUsd ? "NEAR API key · E2EE v4" : spendLine("Today", app.spentTodayMicroUsd, app.dailyLimitMicroUsd ?? (rs.route && billsWallet(rs.route) && state.spendPolicy.enabled ? state.spendPolicy.dailyLimitMicroUsd : null), app.reservedTodayMicroUsd);
+  const appSpend = (app: ConnectedAppDto, rs: ReturnType<typeof resolveAppRouteStatus>) => rs.blocked ? "Blocked by security profile" : app.localOnly || (rs.route === "local" && !app.allowedAlternatives.some((r) => r !== "local" && routeAllowedInProfile(r, state.securityProfile))) ? "Free ($0)" : rs.route === "near" && !app.spentTodayMicroUsd && !app.reservedTodayMicroUsd ? "NEAR API key · End-to-end encrypted" : spendLine("Today", app.spentTodayMicroUsd, app.dailyLimitMicroUsd ?? (rs.route && billsWallet(rs.route) && state.spendPolicy.enabled ? state.spendPolicy.dailyLimitMicroUsd : null), app.reservedTodayMicroUsd);
   const commitModel = () => { dirtyDraftsRef.current.delete("model"); const m = drafts.model.trim(); if (m !== state.doorModel) void cloakIpc.updateSettings({ doorModel: m }).then(() => { onAnnounce(`Default model: ${m || "Auto"}`); return onRefreshAll(); }); };
   const commitWords = () => { dirtyDraftsRef.current.delete("words"); if (drafts.words !== state.privateWords) { void onUpdateRule({ privateWords: drafts.words }); onAnnounce("Updated Private words"); } };
   const cloudRules = state.securityProfile === "localOnly" ? [] : [
@@ -197,7 +204,7 @@ export function AppsFirewallView({
       </Suspense>
       {activeTab === "apps" && (
         <>
-          <SectionCard headingId="card-apps-heading" title="Connected Apps" className="p-5 space-y-4" actions={<button type="button" onClick={() => setConnecting(true)} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Plus aria-hidden="true" className="h-3.5 w-3.5" />Connect app…</button>}>
+          <SectionCard headingId="card-apps-heading" title="Connected Apps" className="p-5 space-y-4" actions={<button type="button" onClick={() => setConnecting({})} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Plus aria-hidden="true" className="h-3.5 w-3.5" />Connect app…</button>}>
             <SubtlePanel className="flex flex-wrap items-center justify-between gap-3 p-3.5">
               <div className="flex items-start gap-2.5 min-w-0">
                 {state.doorPaused ? <PauseCircle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-warn" /> : state.door.state === "open" ? <CheckCircle2 aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-ok" /> : <CircleDashed aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-sec" />}
@@ -223,7 +230,6 @@ export function AppsFirewallView({
                   const disconnecting = Boolean(tool && wireOp.isBusy(`wire:${tool.id}`)), mcpBusy = Boolean(tool && wireOp.isBusy(`mcp:${tool.id}`)), appBusy = miscOp.isBusy(`app:${app.id}`);
                   const appGrants = grants.filter((g) => g.appId === app.id), activeGrants = effPaused ? 0 : appGrants.length, pausedGrants = effPaused ? appGrants.length : 0;
                   const canMcp = Boolean(tool && toolWired && tool.supportsContextMcp), mcpWired = Boolean(tool?.contextMcpWired);
-                  const [stText, stTone]: [string, "green" | "amber" | "neutral"] = disconnecting ? ["Disconnecting", "amber"] : effPaused ? ["Paused", "amber"] : probing ? ["Checking", "neutral"] : health && !health.ok ? ["Check failed", "amber"] : state.door.state === "open" ? [toolWired ? "Connected" : "Ready", "green"] : ["Waiting", "neutral"];
                   const projName = app.projectId ? state.projectProfiles.find((p) => p.id === app.projectId)?.name ?? "Project" : null;
                   const summary = [projName ? `${destLabel(app, rs)} · ${projName}` : destLabel(app, rs), appSpend(app, rs), !app.localOnly && app.allowedAlternatives.length > 0 ? `+${plural(app.allowedAlternatives.length, "backup route", "backup routes")}` : null, useSummary(app)].filter(Boolean).join(" · ");
                   return (
@@ -233,7 +239,6 @@ export function AppsFirewallView({
                           <span aria-hidden="true" className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] ${effPaused ? "bg-hover text-muted" : "bg-active text-ink"}`}>{tool ? <Terminal className="h-3.5 w-3.5" /> : <Cable className="h-3.5 w-3.5" />}</span>
                           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             <span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-semibold" title={tool ? `${app.name} — ${tool.path}` : app.name}>{app.name}</span>
-                            <StatusPill tone={stTone}>{stText}</StatusPill>
                             {!toolWired && <code className="font-mono-cloak text-[11px] text-muted">{app.keyPrefix}</code>}
                           </div>
                         </div>
@@ -261,11 +266,10 @@ export function AppsFirewallView({
                       {(canMcp || activeGrants > 0 || pausedGrants > 0) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2 text-[11.5px]">
                           <div className="flex flex-wrap items-center gap-2">
-                            {canMcp && <span className="inline-flex items-center gap-1.5"><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${mcpWired ? "bg-ok" : "bg-muted/60"}`} /><span className={mcpWired ? "font-medium text-ink" : "text-sec"}>{mcpWired ? "Context MCP on" : "Context MCP off"}</span></span>}
-                            {activeGrants > 0 && <button type="button" onClick={() => setActiveTab("permissions")} title={`Active Context API grants for ${app.name}. Click to manage in Permissions.`} className="cursor-pointer"><StatusPill tone="green">{plural(activeGrants, "grant", "grants")}</StatusPill></button>}
-                            {activeGrants === 0 && pausedGrants > 0 && <button type="button" onClick={() => setActiveTab("permissions")} title="Grants are inactive while this app or Connected Apps are paused." className="cursor-pointer"><StatusPill tone="amber">{plural(pausedGrants, "grant", "grants")} (paused)</StatusPill></button>}
+                            {canMcp && <span className="inline-flex items-center gap-1.5" title="Localhost Context MCP"><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${mcpWired ? "bg-ok" : "bg-muted/60"}`} /><span className={mcpWired ? "font-medium text-ink" : "text-sec"}>{mcpWired ? "Local Context on" : "Local Context off"}</span></span>}
+                            {(activeGrants > 0 || pausedGrants > 0) && <button type="button" onClick={() => setActiveTab("permissions")} title={activeGrants > 0 ? `Active permissions for ${app.name}. Click to manage.` : "Permissions are inactive while this app or Connected Apps are paused."} className="cursor-pointer"><StatusPill tone={activeGrants > 0 ? "green" : "amber"}>{activeGrants > 0 ? plural(activeGrants, "permission", "permissions") : `${plural(pausedGrants, "permission", "permissions")} (paused)`}</StatusPill></button>}
                           </div>
-                          {canMcp && tool && <button type="button" disabled={disconnecting || mcpBusy} onClick={() => toggleContextMcp(tool, mcpWired)} title={mcpWired ? "Removes Cloak’s Context API MCP entry and restores the prior config." : `Wires Cloak’s localhost Context API MCP server into ${tool.name} with a reversible backup.`} className="cloak-btn-secondary py-0.5 px-2 text-[11.5px]">{mcpBusy ? "Updating…" : mcpWired ? "Remove MCP" : "Wire Context MCP"}</button>}
+                          {canMcp && tool && <button type="button" disabled={disconnecting || mcpBusy} onClick={() => toggleContextMcp(tool, mcpWired)} title={mcpWired ? "Removes Cloak’s Context MCP entry and restores the prior config." : `Connects Cloak’s localhost Context MCP into ${tool.name} with a reversible backup.`} className="cloak-btn-secondary py-0.5 px-2 text-[11.5px]">{mcpBusy ? "Updating…" : mcpWired ? "Disconnect Local Context" : "Connect Local Context"}</button>}
                         </div>
                       )}
                     </div>
@@ -277,9 +281,9 @@ export function AppsFirewallView({
                   return (
                     <div key={`orphan-${tool.id}`} className="rounded-[10px] border border-strong/70 bg-subtle p-3 space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex min-w-0 flex-1 items-center gap-2.5"><span aria-hidden="true" className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-active text-ink"><Terminal className="h-3.5 w-3.5" /></span><span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-semibold" title={tool.path}>{tool.name}</span><StatusPill tone={busy || (health && !health.ok) ? "amber" : health ? "green" : "neutral"}>{busy ? "Disconnecting" : state.doorPaused ? "Paused" : openPort === null ? "Waiting" : !health ? "Checking" : health.ok ? "Connected" : "Check failed"}</StatusPill></div>
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5"><span aria-hidden="true" className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-active text-ink"><Terminal className="h-3.5 w-3.5" /></span><span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-semibold" title={tool.path}>{tool.name}</span>{!health && <span className="text-[11.5px] text-muted">{busy ? "Disconnecting…" : state.doorPaused ? "Paused" : openPort === null ? "Waiting" : "Checking…"}</span>}</div>
                         <div className="flex flex-wrap shrink-0 items-center gap-1.5">
-                          {tool.supportsContextMcp && <button type="button" disabled={busy || mcpBusy} onClick={() => toggleContextMcp(tool, Boolean(tool.contextMcpWired))} className="cloak-btn-secondary">{mcpBusy ? "Updating…" : tool.contextMcpWired ? "Remove MCP" : "Wire Context MCP"}</button>}
+                          {tool.supportsContextMcp && <button type="button" disabled={busy || mcpBusy} title={tool.contextMcpWired ? "Removes Cloak’s Context MCP entry." : "Connects Cloak’s localhost Context MCP."} onClick={() => toggleContextMcp(tool, Boolean(tool.contextMcpWired))} className="cloak-btn-secondary">{mcpBusy ? "Updating…" : tool.contextMcpWired ? "Disconnect Local Context" : "Connect Local Context"}</button>}
                           <button type="button" disabled={busy} onClick={() => runTool(tool, false, null)} className="cloak-btn-secondary">Disconnect</button>
                         </div>
                       </div>
@@ -306,11 +310,11 @@ export function AppsFirewallView({
                         <div className="flex min-w-0 flex-1 items-center gap-2.5">
                           <Terminal aria-hidden="true" className="h-4 w-4 shrink-0 text-muted" />
                           <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5"><span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-medium" title={tool.path}>{tool.name}</span>{tool.wsl && <span className="rounded-[4px] border border-strong bg-hover px-1.5 py-0.5 text-[10px] font-semibold text-sec">WSL2</span>}<StatusPill tone={busy ? "amber" : "neutral"}>{tool.wsl ? "Detected" : busy ? "Connecting…" : "Not connected"}</StatusPill></div>
+                            <div className="flex flex-wrap items-center gap-1.5"><span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-medium" title={tool.path}>{tool.name}</span>{tool.wsl && <span className="rounded-[4px] border border-strong bg-hover px-1.5 py-0.5 text-[10px] font-semibold text-sec">WSL2</span>}</div>
                             <p className="font-mono-cloak truncate text-[11px] text-muted" title={tool.path}>{shortMiddle(tool.path, 20, 18)}</p>
                           </div>
                         </div>
-                        {tool.wsl ? <span className="text-[12px] text-sec">WSL2 requires manual setup.</span>
+                        {tool.wsl ? <button type="button" onClick={() => setConnecting({ initialName: tool.name, wsl: true })} className="cloak-btn-secondary shrink-0">Setup…</button>
                           : <button type="button" disabled={busy} onClick={() => runTool(tool, true)} className="cloak-btn-primary shrink-0">{busy ? "Connecting…" : "Connect"}</button>}
                       </div>
                     );
@@ -333,27 +337,9 @@ export function AppsFirewallView({
             </div>
           </SectionCard>
 
-          <SectionCard
-            headingId="card-hermes-heading"
-            title="Hermes Agent 1.0"
-            className="p-5 space-y-3.5"
-            actions={<StatusPill tone={hermesProtected ? "green" : "neutral"}>{miscOp.isBusy("hermes") ? "Updating…" : hermesProtected ? "Protected" : hermes?.detected ? "Detected" : "Not installed"}</StatusPill>}
-          >
-            <ToggleRow
-              title={hermesProtected ? "Privacy On" : "Turn on privacy for Hermes"}
-              description={`${hermes?.hasDesktopApp && hermes?.hasCli ? "Desktop + CLI detected" : hermes?.hasDesktopApp ? "Hermes Desktop detected" : hermes?.hasCli ? "Hermes CLI detected" : "Works with Hermes Desktop 1.0 & CLI (~/.hermes/config.yaml)"} · Profile: ${activeHermesProf?.name ?? hermesProfile} · Reversible backup`}
-              checked={hermesProtected}
-              disabled={miscOp.isBusy("hermes")}
-              onChange={(next) => applyHermesPrivacy(next)}
-            />
-            {hermesProtected && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <StatusPill tone="green">{hermesCacheBadge ?? "Prompt cache preserved"}</StatusPill>
-                {activeHermesProf?.contextMcpWired && <StatusPill tone="green">Context MCP</StatusPill>}
-                {activeHermesProf?.localAuxEnabled && <StatusPill tone="green">Local aux $0</StatusPill>}
-                {(hermesRemote?.activeLeases.length ?? 0) > 0 && <StatusPill tone="green">Remote MCP ({hermesRemote?.activeLeases.length})</StatusPill>}
-              </div>
-            )}
+          <SectionCard headingId="card-hermes-heading" title="Hermes Agent 1.0" className="p-5 space-y-3.5" actions={hermesProtected ? <StatusPill tone="green">{miscOp.isBusy("hermes") ? "Updating…" : "Protected"}</StatusPill> : <span className="text-[11.5px] text-muted">{miscOp.isBusy("hermes") ? "Updating…" : hermes?.detected ? "Detected" : "Not installed"}</span>}>
+            <ToggleRow title={hermesProtected ? "Privacy On" : "Turn on privacy for Hermes"} description={`${hermes?.hasDesktopApp && hermes?.hasCli ? "Desktop + CLI detected" : hermes?.hasDesktopApp ? "Hermes Desktop detected" : hermes?.hasCli ? "Hermes CLI detected" : "Works with Hermes Desktop 1.0 & CLI (~/.hermes/config.yaml)"} · Profile: ${activeHermesProf?.name ?? hermesProfile} · Reversible backup`} checked={hermesProtected} disabled={miscOp.isBusy("hermes")} onChange={(next) => applyHermesPrivacy(next)} />
+            {hermesProtected && <p className="text-[11.5px] text-muted">{["Protected", hermesCacheBadge ?? "Prompt cache preserved", activeHermesProf?.contextMcpWired ? "Local Context on" : null, activeHermesProf?.localAuxEnabled ? "Local background tasks ($0)" : null, state.localSyncHermesMemory ? "Memory sync on" : null, (hermesRemote?.activeLeases.length ?? 0) > 0 ? `Remote bridge (${hermesRemote!.activeLeases.length})` : null].filter(Boolean).join(" · ")}</p>}
             {hermesMsg && <p className="text-[12px] text-sec">{hermesMsg}</p>}
             {miscOp.error && !miscOp.busy && <p role="alert" className="text-[12px] text-err">{miscOp.error}</p>}
             <Disclosure title="Options & Cloud Audit" open={disc.hermes} onToggle={() => toggleDisc("hermes")}>
@@ -374,8 +360,8 @@ export function AppsFirewallView({
                 />
                 <ToggleRow
                   bordered
-                  title="Permissioned Desktop Vault (MCP)"
-                  description="Exposes Cloak's localhost Context MCP with per-scope approval prompts. Never exposes wallets or keys."
+                  title="Local Context access"
+                  description={<span title="Exposes Cloak's localhost Context MCP with per-scope approval prompts.">Lets Hermes ask for your local notes and profile with per-request approval. Never exposes wallets or keys.</span>}
                   checked={hermesWireMcp}
                   disabled={miscOp.isBusy("hermes")}
                   onChange={(next) => { setHermesWireMcp(next); if (hermesProtected) applyHermesPrivacy(true, { wireMcp: next }); }}
@@ -417,8 +403,8 @@ export function AppsFirewallView({
                     </AlertBanner>
                   )}
                   {hermesBundle && (
-                    <AlertBanner tone="ok" title={hermesBundle.summary}>
-                      <p className="text-[11.5px] text-sec font-mono-cloak">Saved to {hermesBundle.outputDir} · sha256:{hermesBundle.bundleSha256.slice(0, 12)}</p>
+                    <AlertBanner tone="ok" title={hermesBundle.summary} actions={<CopyButton value={hermesBundle.outputDir} label="Copy Path" ariaLabel="Copy exported bundle folder path" announceMsg="Copied bundle folder path" onAnnounce={onAnnounce} />}>
+                      <p className="text-[11.5px] text-sec font-mono-cloak break-all" title={`SHA-256: ${hermesBundle.bundleSha256}`}>Saved to {hermesBundle.outputDir}</p>
                     </AlertBanner>
                   )}
                 </div>
@@ -461,7 +447,7 @@ export function AppsFirewallView({
             </Disclosure>
           </SectionCard>
 
-          <SectionCard headingId="card-firewall-heading" title="Cloak Firewall" className="p-5 space-y-4" actions={state.firewallLevel === "custom" ? (<><StatusPill tone="amber" icon={<SlidersHorizontal aria-hidden="true" className="h-3 w-3" />}>Custom</StatusPill><button type="button" onClick={() => void onApplyPreset("standard")} className="cloak-btn-secondary">Reset</button></>) : <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>{FIREWALL_PRESET_META[state.firewallLevel].title}</StatusPill>}>
+          <SectionCard headingId="card-firewall-heading" title="Cloak Firewall" className="p-5 space-y-4" actions={state.firewallLevel === "custom" ? (<><StatusPill tone="amber" icon={<SlidersHorizontal aria-hidden="true" className="h-3 w-3" />}>Custom</StatusPill><button type="button" onClick={() => void onApplyPreset("standard")} className="cloak-btn-secondary">Reset</button></>) : undefined}>
             {state.spendSnapshot.corruptLedgerReason && (
               <AlertBanner tone="warn" role="alert" title="Spending blocked">
                 <p className="text-sec [overflow-wrap:anywhere]">Cloak could not verify your spending history ({state.spendSnapshot.corruptLedgerReason}).{state.spendSnapshot.quarantinedFile && ` The unreadable file was kept as ${state.spendSnapshot.quarantinedFile}.`} Paid cloud requests stay blocked until you reset the ledger.</p>
@@ -497,7 +483,7 @@ export function AppsFirewallView({
                 <div className="space-y-1.5 pt-1">
                   <CtrlRow label="Receipts"><button type="button" disabled={miscOp.isBusy("spend:clear")} onClick={() => runAppOp("spend:clear", cloakIpc.clearSpendReceipts, "Receipts cleared")} className="cloak-btn-secondary">Clear Receipts</button></CtrlRow>
                   <div className="divide-y divide-hairline rounded-[6px] border border-hairline bg-card">{state.spendSnapshot.recentReceipts.slice(0, receiptLimit).map((r) => (
-                    <div key={r.id} className="flex items-center justify-between gap-3 px-3 py-2 text-[12px]"><div className="min-w-0 flex-1"><p className="font-medium truncate" title={r.service}>{r.service}</p><p className="text-[11px] text-muted [overflow-wrap:anywhere]">{r.railLabel ?? `${r.network} · ${r.asset}`} · {r.leavesThisPc}</p></div><div className="text-right shrink-0 tabular-nums"><p className="font-semibold">{r.usageDetailSummary ?? formatMicroUsd(r.actualChargeMicroUsd ?? r.authorizedMaxMicroUsd)}</p><p className={`text-[11px] ${r.status === "ambiguous" ? "text-warn" : r.status === "failed" ? "text-err" : "text-ok"}`}>{r.status}{r.costSource ? ` · ${r.costSource}` : ""}</p></div></div>
+                    <div key={r.id} className="flex items-center justify-between gap-3 px-3 py-2 text-[12px]"><div className="min-w-0 flex-1"><p className="font-medium truncate" title={r.service}>{r.service}</p><p className="text-[11px] text-muted [overflow-wrap:anywhere]">{r.railLabel ?? `${humanizeToken(r.network, {})} · ${r.asset}`} · {r.leavesThisPc}</p></div><div className="text-right shrink-0 tabular-nums"><p className="font-semibold">{r.usageDetailSummary ?? formatMicroUsd(r.actualChargeMicroUsd ?? r.authorizedMaxMicroUsd)}</p><p className={`text-[11px] ${r.status === "ambiguous" ? "text-warn" : r.status === "failed" ? "text-err" : "text-ok"}`} title={r.costSource ? `${r.status} · ${r.costSource}` : r.status}>{humanizeToken(r.status, RECEIPT_STATUS_LABELS)}{r.costSource ? ` · ${humanizeToken(r.costSource, COST_SOURCE_LABELS)}` : ""}</p></div></div>
                   ))}</div>
                   <ShowMoreFooter shown={receiptLimit} total={state.spendSnapshot.recentReceipts.length} onMore={() => setReceiptLimit((n) => n + 50)} />
                 </div>
@@ -511,9 +497,9 @@ export function AppsFirewallView({
                 <ToggleRow bordered title="Rewrite & rehydrate personal details" description="Outbound Rewrite replaces emails, wallet addresses, ENS names, user paths, IPs, and your Private words with placeholders ([PATH_1], [PERSON_1]); Inbound Rehydration restores them locally in replies (never in tool-call arguments)." checked={fw.maskEntities} onChange={(maskEntities) => void onUpdateRule({ maskEntities })} />
                 {fw.maskEntities && (
                   <div className="border-t border-hairline pt-3 space-y-2.5">
-                    <ToggleRow title="Smart masking (on-device neural NER)" description={`Runs a pure-C quantized transformer (${neural?.formattedSize ?? "12.1 MB"}, Apache-2.0) locally on CPU to mask people, companies, phone numbers, street addresses, IDs, financial accounts, and dates of birth. Downloaded only when you choose.`} checked={Boolean(state.neuralPii)} disabled={neuralAct.busy} onChange={toggleNeural} />
+                    <ToggleRow title="Local personal-details detector" description={<span title={`On-device neural NER transformer (NewmeanPII${neural?.modelVersion ? ` v${neural.modelVersion}` : ""}${neural?.buildInfo ? ` · ${neural.buildInfo}` : ""}, Apache-2.0).`}>Runs a small local model ({neural?.formattedSize ?? "12.1 MB"}) on this device to mask people, companies, phone numbers, street addresses, IDs, financial accounts, and dates of birth. Downloaded only when you choose.</span>} checked={Boolean(state.neuralPii)} disabled={neuralAct.busy} onChange={toggleNeural} />
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2"><StatusPill tone={neuralPill[0]}>{neuralPill[1]}</StatusPill>{neural?.buildInfo && <span className="text-[11px] text-muted">NewmeanPII v{neural.modelVersion} · {neural.buildInfo}</span>}</div>
+                      <div className="flex flex-wrap items-center gap-2" title={neural?.buildInfo ? `NewmeanPII v${neural.modelVersion} · ${neural.buildInfo}` : undefined}>{neuralPill[0] !== "neutral" ? <StatusPill tone={neuralPill[0]}>{neuralPill[1]}</StatusPill> : <span className="text-[11.5px] text-muted">{neuralPill[1]}</span>}</div>
                       <div className="flex flex-wrap items-center gap-2">
                         {(!neural || neural.status.state === "notDownloaded" || neural.status.state === "failed") && <button type="button" disabled={neuralAct.busy} onClick={() => runNeuralModel(cloakIpc.downloadNeuralPiiModel, "Smart masking model downloaded and loaded")} className="cloak-btn-secondary">{neural?.status.state === "failed" ? "Try Again" : `Download ${neural?.formattedSize ?? "12.1 MB"}`}</button>}
                         {neural?.isInstalledOnDisk && <button type="button" disabled={neuralAct.busy} onClick={() => runNeuralModel(cloakIpc.removeNeuralPiiModel, "Removed Smart masking model")} className="cloak-btn-secondary">Remove</button>}
@@ -522,17 +508,17 @@ export function AppsFirewallView({
                     {(neuralAct.error || neural?.status.state === "failed") && <p role="alert" className="text-[12px] text-err">{neuralAct.error ?? (neural?.status.state === "failed" ? neural.status.message : "")}</p>}
                     {state.neuralPii && (
                       <SubtlePanel className="py-2.5">
-                        <CtrlRow id="neural-pii-failure-policy" label="When Smart masking is unavailable" desc={fw.neuralPiiFailurePolicyIsBlock ? "Block cloud requests until the model is ready (fail-closed default)." : "Use basic regex checks and tag Connected Apps responses with X-Cloak-Privacy-Mode: degraded-regex-only."}>
-                          <select id="neural-pii-failure-policy" value={fw.neuralPiiFailurePolicyIsBlock ? "block" : "degrade"} onChange={(e) => void onUpdateRule({ neuralPiiFailurePolicyIsBlock: e.target.value === "block" })} className="cloak-input"><option value="block">Block cloud requests</option><option value="degrade">Use basic checks</option></select>
+                        <CtrlRow id="neural-pii-failure-policy" label="When personal-details detector is unavailable" desc={fw.neuralPiiFailurePolicyIsBlock ? "Block cloud requests until the model is ready (fail-closed default)." : <span title="Falls back to regex checks and tags responses with X-Cloak-Privacy-Mode: degraded-regex-only.">Use basic secret check only and mark responses as degraded.</span>}>
+                          <select id="neural-pii-failure-policy" value={fw.neuralPiiFailurePolicyIsBlock ? "block" : "degrade"} onChange={(e) => void onUpdateRule({ neuralPiiFailurePolicyIsBlock: e.target.value === "block" })} className="cloak-input"><option value="block">Block cloud requests</option><option value="degrade">Basic secret check only</option></select>
                         </CtrlRow>
                       </SubtlePanel>
                     )}
                   </div>
                 )}
-                <CtrlRow bordered id="rewrite-mode-select" label="Rewrite wording" desc={state.securityProfile === "anonCloud" ? "Locked ON under zkAPI only. Rephrases prompts locally to reduce stylometric fingerprints." : "Rephrases prompts locally while preserving code, paths, URLs, and meaning."}><select id="rewrite-mode-select" value={fw.rewriteMode} onChange={(e) => void onUpdateRule({ rewriteMode: e.target.value as FirewallRewriteMode })} className="cloak-input"><option value="review">Review before sending</option><option value="automatic">Automatic</option><option value="off" disabled={state.securityProfile === "anonCloud"}>Off</option></select></CtrlRow>
+                <CtrlRow bordered id="rewrite-mode-select" label="Rewrite wording" desc={state.securityProfile === "anonCloud" ? <span title="Reduces stylometric fingerprints before sending.">Locked ON under zkAPI only. Rephrases prompts locally to hide writing-style details.</span> : "Rephrases prompts locally while preserving code, paths, URLs, and meaning."}><select id="rewrite-mode-select" value={fw.rewriteMode} onChange={(e) => void onUpdateRule({ rewriteMode: e.target.value as FirewallRewriteMode })} className="cloak-input"><option value="review">Review before sending</option><option value="automatic">Automatic</option><option value="off" disabled={state.securityProfile === "anonCloud"}>Off</option></select></CtrlRow>
                 {cloudRules.map((r) => <ToggleRow key={r.title} bordered {...r} />)}
                 <ToggleRow bordered title="Clipboard Secret Guard" description="Watches locally for newly copied API keys or private keys (skipping password managers) and offers 1-click Scrub or Clear." checked={fw.clipboardSecretGuard} onChange={(clipboardSecretGuard) => void onUpdateRule({ clipboardSecretGuard })} />
-                <CtrlRow bordered label="Restore names in replies" desc="Restores recognized placeholders in replies you see. Secret values and tool-call arguments are never restored."><StatusPill tone={fw.maskEntities ? "green" : "neutral"}>{fw.maskEntities ? "Active for replies" : "Off"}</StatusPill></CtrlRow>
+                <CtrlRow bordered label="Restore names in replies" desc="Restores recognized placeholders in replies you see. Secret values and tool-call arguments are never restored."><span className="text-[11.5px] text-muted">{fw.maskEntities ? "On" : "Off"}</span></CtrlRow>
               </div>
             </Disclosure>
             <SecretFirewallDemoCard onAnnounce={onAnnounce} />
@@ -543,7 +529,7 @@ export function AppsFirewallView({
               <>
                 <div className="cloak-subtle divide-y divide-hairline">{activity.slice(0, activityLimit).map((e) => (
                   <button key={e.id} type="button" onClick={() => setInspecting(e)} className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left cursor-pointer transition-colors hover:bg-hover">
-                    <div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-2"><span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-medium">{e.appName}</span><StatusPill tone={e.status === "blocked" ? "red" : e.status === "scrubbed" ? "amber" : "green"} icon={e.status === "blocked" ? <ShieldAlert aria-hidden="true" className="h-3 w-3" /> : <Activity aria-hidden="true" className="h-3 w-3" />}>{e.status === "blocked" ? "Blocked" : e.status === "scrubbed" ? "Scrubbed" : "Allowed"}</StatusPill><span className="min-w-0 [overflow-wrap:anywhere] text-[11.5px] text-muted">{DOOR_ROUTE_META[e.route].shortLabel} · {e.model}</span>{(e.cachedPromptTokens ?? 0) > 0 && <StatusPill tone="green">{e.promptTokens ? `Cache ${Math.min(100, Math.round(((e.cachedPromptTokens ?? 0) * 100) / Math.max(e.promptTokens, e.cachedPromptTokens ?? 1)))}%` : `${e.cachedPromptTokens} cached`}</StatusPill>}</div><p className="truncate text-[12px] text-sec" title={e.summary}>{e.summary}</p></div>
+                    <div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-2"><span className="min-w-0 [overflow-wrap:anywhere] text-[13px] font-medium">{e.appName}</span>{e.status === "blocked" || e.status === "scrubbed" ? <StatusPill tone={e.status === "blocked" ? "red" : "amber"} icon={e.status === "blocked" ? <ShieldAlert aria-hidden="true" className="h-3 w-3" /> : <Activity aria-hidden="true" className="h-3 w-3" />}>{e.status === "blocked" ? "Blocked" : "Scrubbed"}</StatusPill> : <span className="text-[11.5px] text-muted">Allowed</span>}<span className="min-w-0 [overflow-wrap:anywhere] text-[11.5px] text-muted">{DOOR_ROUTE_META[e.route].shortLabel} · {e.model}</span>{(e.cachedPromptTokens ?? 0) > 0 && <span className="text-[11.5px] text-muted">{e.promptTokens ? `Cache ${Math.min(100, Math.round(((e.cachedPromptTokens ?? 0) * 100) / Math.max(e.promptTokens, e.cachedPromptTokens ?? 1)))}%` : `${e.cachedPromptTokens} cached`}</span>}</div><p className="truncate text-[12px] text-sec" title={e.summary}>{e.summary}</p></div>
                     <div className="shrink-0 text-right tabular-nums" title={!activityCostKnown(e) ? "Connected-app cost is tracked under Receipts" : undefined}><p className="text-[12.5px] font-semibold">{activityCostLabel(e)}</p><p className="text-[11px] text-muted">{formatRelativeTime(e.timestamp)}</p></div>
                   </button>
                 ))}</div>
@@ -562,7 +548,7 @@ export function AppsFirewallView({
               </CtrlRow>
               <div className="grid gap-3 sm:grid-cols-2">{[["OpenAI Base URL", `http://127.0.0.1:${state.doorPort}/v1`], ["Claude Code URL", `http://127.0.0.1:${state.doorPort}`]].map(([l, v]) => <div key={l} className="space-y-1"><span className="text-[12px] font-medium block">{l}</span><CopySnippet value={v} label={l} onCopied={onAnnounce} /></div>)}</div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div className="flex items-center gap-2 text-[12.5px]">{state.door.state === "open" ? <StatusPill tone="green">Open on 127.0.0.1:{state.door.port}</StatusPill> : state.door.state === "closed" ? <StatusPill tone="neutral">Closed</StatusPill> : <StatusPill tone="red" icon={<AlertTriangle aria-hidden="true" className="h-3 w-3" />}>Can&apos;t open</StatusPill>}{doorCheck && <span className="tabular-nums text-[12px] text-sec">{doorCheck.summary}</span>}</div>
+                <div className="flex flex-wrap items-center gap-2 text-[12.5px]">{state.door.state === "open" ? <><span className="text-[12px] font-medium text-ok" title={`127.0.0.1:${state.door.port}`}>Listening locally</span><CopyButton value={`http://127.0.0.1:${state.door.port}`} label="Copy URL" ariaLabel="Copy local proxy URL" announceMsg="Copied local proxy URL" onAnnounce={onAnnounce} className="cloak-btn-secondary py-0.5 px-2 text-[11.5px]" /></> : state.door.state === "closed" ? <span className="text-[12px] text-muted">Closed</span> : <StatusPill tone="red" icon={<AlertTriangle aria-hidden="true" className="h-3 w-3" />}>Can&apos;t open</StatusPill>}{doorCheck && <span className="tabular-nums text-[12px] text-sec">{doorCheck.summary}</span>}</div>
                 <button type="button" disabled={miscOp.isBusy("door")} className="cloak-btn-secondary inline-flex items-center gap-1.5" onClick={() => void miscOp.run("door", async () => { const c = await cloakIpc.testDoorConnection(); setDoorCheck(c); onAnnounce(c.summary); })}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${miscOp.isBusy("door") ? "animate-spin" : ""}`} />{miscOp.isBusy("door") ? "Testing…" : "Test Connection"}</button>
               </div>
               {[["MCP Privacy Firewall", state.firewallLevel === "paranoid" ? "cloak mcp-proxy --read-only -- <mcp-server-command>" : "cloak mcp-proxy -- <mcp-server-command>", "MCP Privacy Firewall command"], ["Git Pre-Commit Check", "cloak scrub --install-hook", "Git Pre-Commit Check command"]].map(([t, v, l]) => <div key={t} className="space-y-1"><span className="text-[12px] font-medium block">{t}</span><CopySnippet value={v} label={l} onCopied={onAnnounce} /></div>)}
@@ -572,12 +558,12 @@ export function AppsFirewallView({
       )}
 
       <ConfirmModal open={confirmReset} title="Reset Ledger" confirmLabel="Reset & Resume" onClose={() => setConfirmReset(false)} body={`Receipts and spending totals start again from $0.00, and paid cloud requests resume.${state.spendSnapshot.quarantinedFile ? ` The unreadable file stays on this PC as ${state.spendSnapshot.quarantinedFile}.` : ""}`} onConfirm={() => { setConfirmReset(false); runAppOp("spend:reset", cloakIpc.resetSpendLedger, "Spending ledger reset"); }} />
-      {connecting && <ConnectAppDialog port={state.doorPort} platform={state.platform} onCreated={async (n) => { await onRefreshAll(); onAnnounce(`Created a key for ${n}`); }} onAnnounce={onAnnounce} onClose={() => setConnecting(false)} />}
+      {connecting && <ConnectAppDialog port={state.doorPort} platform={connecting.wsl ? "linux" : state.platform} initialName={connecting.initialName} wsl={connecting.wsl} onCreated={async (n) => { await onRefreshAll(); onAnnounce(`Created a key for ${n}`); }} onAnnounce={onAnnounce} onClose={() => setConnecting(null)} />}
       {rulesApp && <AppRulesDialog key={rulesApp.id} app={rulesApp} state={state} onClose={() => setRulesAppId(null)} onSaved={async () => { await onRefreshAll(); onAnnounce(`Saved rules for ${rulesApp.name}`); }} />}
       <Modal open={Boolean(inspecting)} title="What Cloak sent" subtitle="Kept in memory only. Secrets are never included." onClose={() => setInspecting(null)}>
         {inspecting && (
           <div className="space-y-3.5 text-[13px]">
-            <MetricStrip cols="grid-cols-2" items={[{ label: "Source app", value: inspecting.appName }, { label: "Route & model", value: `${DOOR_ROUTE_META[inspecting.route].label} · ${inspecting.model}` }, { label: "Destination", value: inspecting.destinationHost }, { label: "Cost", value: activityCostLabel(inspecting, true) }, { label: "Privacy", value: inspecting.privacyMode }, { label: "Signature", value: inspecting.signatureStatus ?? "Not applicable" }, ...((inspecting.promptTokens !== undefined || inspecting.cachedPromptTokens !== undefined) ? [{ label: "Prompt cache", value: `${(inspecting.cachedPromptTokens ?? 0).toLocaleString()} cached / ${(inspecting.promptTokens ?? 0).toLocaleString()} in` }] : [])]} />
+            <MetricStrip cols="grid-cols-2" items={[{ label: "Source app", value: inspecting.appName }, { label: "Route & model", value: `${DOOR_ROUTE_META[inspecting.route].label} · ${inspecting.model}` }, { label: "Destination", value: inspecting.destinationHost }, { label: "Cost", value: activityCostLabel(inspecting, true) }, { label: "Privacy", value: <span title={inspecting.privacyMode}>{formatPrivacyMode(inspecting.privacyMode)}</span> }, { label: "Signature", value: inspecting.signatureStatus ? <span title={inspecting.signatureStatus}>{humanizeToken(inspecting.signatureStatus, SIGNATURE_LABELS)}</span> : "Not applicable" }, ...((inspecting.promptTokens !== undefined || inspecting.cachedPromptTokens !== undefined) ? [{ label: "Prompt cache", value: `${(inspecting.cachedPromptTokens ?? 0).toLocaleString()} cached / ${(inspecting.promptTokens ?? 0).toLocaleString()} in` }] : [])]} />
             {inspecting.secretKinds.length > 0 && <div className="space-y-1"><span className="text-[12px] font-semibold">Secrets found</span><div className="flex flex-wrap gap-1.5">{inspecting.secretKinds.map((k) => <StatusPill key={k} tone="red">{k}</StatusPill>)}</div></div>}
             <div className="space-y-1"><span className="text-[12px] font-semibold">Redacted preview</span><pre className="font-mono-cloak max-h-64 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[8px] border border-hairline bg-input p-3 text-[12px]">{inspecting.redactedWirePreview}</pre></div>
             <div className="flex justify-end"><button type="button" onClick={() => setInspecting(null)} className="cloak-btn-primary">Close</button></div>
@@ -599,15 +585,15 @@ function setupGuide(setup: Setup, baseUrl: string, key: string, platform: string
     : { title: sh, text: `${env("OPENAI_BASE_URL", `${baseUrl}/v1`)}\n${env("OPENAI_API_KEY", key)}`, note: "Start the app from this window, or enter the same values in its settings. Works with Antigravity, ChatGPT, Pi, Grok Build, Hermes, Cline, Continue, Aider, Zed agents and OpenAI's libraries." };
 }
 
-function ConnectAppDialog({ port, platform, onCreated, onAnnounce, onClose }: { port: number; platform: string; onCreated: (n: string) => Promise<void>; onAnnounce: (m: string) => void; onClose: () => void }) {
-  const [name, setName] = useState(""), [created, setCreated] = useState<CreatedAppResponse | null>(null), [setup, setSetup] = useState<Setup>("claudeCode");
+function ConnectAppDialog({ port, platform, initialName = "", wsl = false, onCreated, onAnnounce, onClose }: { port: number; platform: string; initialName?: string; wsl?: boolean; onCreated: (n: string) => Promise<void>; onAnnounce: (m: string) => void; onClose: () => void }) {
+  const [name, setName] = useState(initialName), [created, setCreated] = useState<CreatedAppResponse | null>(null), [setup, setSetup] = useState<Setup>("claudeCode");
   const nameRef = useRef<HTMLInputElement | null>(null), baseUrl = `http://127.0.0.1:${port}`, trimmed = name.trim();
   const act = useAsyncAction(async () => {
     const l = trimmed.toLowerCase(); setSetup(l.includes("opencode") || l.includes("open code") ? "openCode" : l.includes("goose") ? "goose" : l.includes("claude") ? "claudeCode" : "openAI");
     const res = await cloakIpc.createConnectedApp(trimmed); setCreated(res); await onCreated(res.app.name);
   }, () => nameRef.current?.focus());
   return (
-    <Modal open title={created ? created.app.name : "Connect app"} onClose={onClose} maxWidth="max-w-2xl">
+    <Modal open title={created ? created.app.name : wsl ? "Set up WSL2 app" : "Connect app"} subtitle={wsl && !created ? "Creates an API key and a copyable Bash snippet to paste into your WSL2 terminal." : undefined} onClose={onClose} maxWidth="max-w-2xl">
       {created ? (
         <div className="space-y-4">
           {[["API Key", created.oneTimeApiKey, "API key", true], ["OpenAI Base URL", `${baseUrl}/v1`, "OpenAI Base URL", false]].map(([t, v, l, af]) => <div key={t as string} className="space-y-1"><span className="text-[12px] font-medium block">{t as string}</span><CopySnippet value={v as string} label={l as string} onCopied={onAnnounce} autoFocus={af as boolean} /></div>)}

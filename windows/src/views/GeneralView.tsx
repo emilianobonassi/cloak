@@ -1,12 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { CheckCircle2, Command, Info, Laptop, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { CheckCircle2, Command, Info, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Trash2, X } from "lucide-react";
 import WindowsUpdates from "../components/WindowsUpdates";
 import { CoverLog, SessionLog, StartedCommands } from "../components/DiagnosticsLogs";
 import { Feedback } from "../components/Feedback";
 import { FIREWALL_PRESET_META, FREE_MEMORY_OPTS, PROOF_FRESHNESS_OPTS, SECURITY_PROFILE_META, type AppSettingsPatch, type AppStateSnapshot, type EncryptedKvCacheStatusDto, type FirewallPreset, type FirewallRulePatch, type FreeMemory, type MemoryDto, type OfflineVoiceStatusDto, type Phase3RuntimeStatusDto, type ProofFreshness, type SecurityProfile } from "../types/cloak";
 import { ConfirmModal, Disclosure, SegmentedControl, StatusPill, Switch } from "../components/Controls";
-import { DaemonToggleBtn, KvList, ProgressBar, SectionCard, SettingRow, SubtlePanel, ToggleRow } from "../components/primitives";
+import { CopyButton, DaemonToggleBtn, KvList, ProgressBar, SectionCard, SettingRow, SubtlePanel, ToggleRow } from "../components/primitives";
 import { PhoneCompanionCard } from "../components/PhoneCompanionCard";
 import { RegentsAccountCard } from "../components/RegentsAccountCard";
 import { errText, formatBytes, lastCheckText, memoryDetail } from "../lib/format";
@@ -63,7 +63,7 @@ function LaunchAtLogin({ stamp }: { stamp: AppStateSnapshot }) {
   );
 }
 
-type BackupPill = ["green" | "amber" | "neutral", string];
+type BackupState = ["text-ok" | "text-warn" | "text-muted", string];
 
 function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPrivateFunds }: { platform: CloakPlatform; securityProfile: SecurityProfile; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void }) {
   const [status, setStatus] = useState<{ operating: boolean | null; evm: ShieldedWalletStatusDto | null; zcash: { hasWallet: boolean; isOpen?: boolean } | null } | null>(null), [error, setError] = useState<string | null>(null);
@@ -77,11 +77,11 @@ function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPriva
       setStatus({ operating: wR.status === "fulfilled" ? wR.value.length > 0 : null, evm: eR.status === "fulfilled" ? eR.value : null, zcash: zR.status === "fulfilled" ? zR.value : null });
     });
   }, []);
-  const pending: BackupPill = ["neutral", "Checking…"], unknown: BackupPill = ["neutral", "Unknown"], device = deviceNoun(platform);
-  const rows: Array<{ title: string; caption: string; pill: BackupPill; label: string; ariaLabel: string; onClick: () => void; blocked: string | null }> = [
-    { title: "Operating Wallets", caption: "Venice, Boundless, Surplus, Arc, Taskmarket · exported via encrypted .cloakvault v1.", pill: !status ? pending : status.operating === null ? unknown : (status.operating ? ["green", "Active · .cloakvault"] : ["neutral", "Not set up"]), label: "Back Up…", ariaLabel: "Back Up Operating Wallets", onClick: onOpenFunds, blocked: securityProfile === "localOnly" ? "Turn on zkAPI only or Cloud allowed above to back up." : null },
-    { title: "Private Funds · EVM", caption: "Separate 12-word seed — never included in .cloakvault v1 backups.", pill: !status ? pending : !status.evm ? unknown : (status.evm.isOpen ? ["amber", "Active · 12-word"] : status.evm.hasWallet ? ["amber", "Locked · 12-word"] : ["neutral", "Not created"]), label: "Open…", ariaLabel: "Open Private Funds · EVM", onClick: () => onOpenPrivateFunds("evm"), blocked: null },
-    { title: "Private Funds · Zcash", caption: "Isolated 24-word ZIP-32 seed + birthday height — back up with Reveal 24-word Seed.", pill: !status ? pending : !status.zcash ? unknown : (status.zcash.isOpen ? ["amber", "Active · 24-word"] : status.zcash.hasWallet ? ["amber", "Locked · 24-word"] : ["neutral", "Not created"]), label: "Open…", ariaLabel: "Open Private Funds · Zcash", onClick: () => onOpenPrivateFunds("zcash"), blocked: null },
+  const pending: BackupState = ["text-muted", "Checking…"], unknown: BackupState = ["text-muted", "Unknown"], device = deviceNoun(platform);
+  const rows: Array<{ title: string; caption: string; state: BackupState; label: string; ariaLabel: string; onClick: () => void; blocked: string | null }> = [
+    { title: "Operating Wallets", caption: "Venice, Boundless, Surplus, Arc, Taskmarket · exported via encrypted .cloakvault backup.", state: !status ? pending : status.operating === null ? unknown : (status.operating ? ["text-ok", "Active"] : ["text-muted", "Not set up"]), label: "Back Up…", ariaLabel: "Back Up Operating Wallets", onClick: onOpenFunds, blocked: securityProfile === "localOnly" ? "Turn on Anonymous Cloud (Tor) or Cloud allowed above to back up." : null },
+    { title: "Private Funds · EVM", caption: "Separate 12-word recovery phrase — not included in .cloakvault backups.", state: !status ? pending : !status.evm ? unknown : (status.evm.isOpen ? ["text-warn", "Active · 12-word"] : status.evm.hasWallet ? ["text-warn", "Locked · 12-word"] : ["text-muted", "Not created"]), label: "Open…", ariaLabel: "Open Private Funds · EVM", onClick: () => onOpenPrivateFunds("evm"), blocked: null },
+    { title: "Private Funds · Zcash", caption: "Separate 24-word recovery phrase — back up in Private Funds.", state: !status ? pending : !status.zcash ? unknown : (status.zcash.isOpen ? ["text-warn", "Active · 24-word"] : status.zcash.hasWallet ? ["text-warn", "Locked · 24-word"] : ["text-muted", "Not created"]), label: "Open…", ariaLabel: "Open Private Funds · Zcash", onClick: () => onOpenPrivateFunds("zcash"), blocked: null },
   ];
   return (
     <SectionCard headingId="wallet-backups-heading" title="Wallet Backups" className="p-5 space-y-3">
@@ -89,7 +89,7 @@ function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPriva
         {rows.map((r) => (
           <div key={r.title} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
             <div className="min-w-0"><p className="text-[13px] font-medium">{r.title}</p><p className="text-[12px] text-sec">{r.caption}</p>{r.blocked && <p className="text-[12px] text-warn">{r.blocked}</p>}</div>
-            <div className="flex shrink-0 items-center gap-2"><StatusPill tone={r.pill[0]}>{r.pill[1]}</StatusPill><button type="button" aria-label={r.ariaLabel} disabled={r.blocked !== null} onClick={r.onClick} className="cloak-btn-secondary">{r.label}</button></div>
+            <div className="flex shrink-0 items-center gap-2.5"><span className={`text-[12px] font-medium ${r.state[0]}`}>{r.state[1]}</span><button type="button" aria-label={r.ariaLabel} disabled={r.blocked !== null} onClick={r.onClick} className="cloak-btn-secondary">{r.label}</button></div>
           </div>
         ))}
       </div>
@@ -105,7 +105,7 @@ export function GeneralView({
   onOpenQuickBar, onPreviewTripwire, onOpenTour, onRestoreDefaults, onOpenFunds, onOpenPrivateFunds, onAnnounce, checkUpdates, onUpdatesChecked,
   trustProofsRequestSeq = 0, phonePairRequestSeq = 0,
 }: {
-  state: AppStateSnapshot; phase3Status: Phase3RuntimeStatusDto | null; requestedTab?: { tab: SettingsTab; seq: number } | null;
+  state: AppStateSnapshot; phase3Status: Phase3RuntimeStatusDto | null; requestedTab?: { tab: SettingsTab; focus?: string; seq: number } | null;
   saveChatHistory: boolean; historyBusy: boolean; onStateUpdated: (next: AppStateSnapshot) => void; onPhase3StatusUpdated: (next: Phase3RuntimeStatusDto) => void;
   onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>; onUpdateRule: (patch: FirewallRulePatch) => Promise<void>;
   onChangeSaveChatHistory: (v: boolean) => void; onSelectProfile: (profile: SecurityProfile) => Promise<void>;
@@ -123,7 +123,23 @@ export function GeneralView({
     onStateUpdated(await cloakIpc.setDoorPort(port)); onAnnounce(`Port ${port} saved. Connect your apps again.`);
   });
 
+  const focusSeqRef = useRef(0), highlightTimerRef = useRef<number | null>(null);
+  const focusSection = useCallback((focusId: string) => {
+    const el = document.getElementById(focusId);
+    if (!el) return;
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    el.scrollIntoView({ behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+    el.classList.remove("cloak-arrival-highlight"); void el.offsetWidth; el.classList.add("cloak-arrival-highlight");
+    highlightTimerRef.current = window.setTimeout(() => { el.classList.remove("cloak-arrival-highlight"); highlightTimerRef.current = null; }, 1100);
+  }, []);
+  useEffect(() => () => { if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current); }, []);
   useEffect(() => { if (requestedTab) setTab(requestedTab.tab); }, [requestedTab]);
+  useEffect(() => {
+    const focusId = requestedTab?.focus, seq = requestedTab?.seq ?? 0;
+    if (!focusId || seq <= focusSeqRef.current || !document.getElementById(focusId)) return;
+    focusSeqRef.current = seq;
+    focusSection(focusId);
+  }, [requestedTab?.seq, requestedTab?.focus, tab, focusSection]);
   useEffect(() => { setPortDraft(String(state.doorPort)); portAct.clearError(); }, [state.doorPort]);
   useEffect(() => { if (trustProofsRequestSeq > 0) { setTab("status"); setModal("trust"); } }, [trustProofsRequestSeq]);
   useEffect(() => { if (phonePairRequestSeq > 0 || checkUpdates) setTab("preferences"); }, [phonePairRequestSeq, checkUpdates]);
@@ -142,6 +158,7 @@ export function GeneralView({
   const vmUnsupported = state.platform === "linux";
   const torRow = { kind: "tor" as const, label: "Tor", state: phase3Status?.torState, text: phase3Status?.torState === "running" ? "Connected" : phase3Status?.torState === "bootstrapping" ? `Connecting ${torPct}%` : "Stopped", start: "Start Tor", stop: "Stop Tor", blocked: false };
   const daemonRows = [{ kind: "vm" as const, label: "Sealed VM", state: phase3Status?.vmState, text: vmUnsupported ? "Unavailable" : phase3Status?.vmState === "running" ? "Running" : "Stopped", start: "Start Sealed VM", stop: "Stop VM", blocked: vmUnsupported || (phase3Status?.vmState !== "running" && !phase3Status?.hypervPreflight?.ready) }];
+  const doorAddress = `127.0.0.1:${state.doorPort}`, doorStatusLabel = state.doorPaused ? "Paused" : state.door.state === "open" ? `Running (${doorAddress})` : state.door.state === "refused" ? (state.door.refusal.kind === "portTaken" ? `Port ${state.door.refusal.port} in use` : "Port unavailable") : "Stopped";
 
   return (
     <div className="mx-auto max-w-[820px] space-y-5 pb-8">
@@ -152,8 +169,8 @@ export function GeneralView({
 
       {tab === "preferences" && (
         <div className="space-y-5">
-          <SectionCard headingId="rule-1-heading" title="Allowed connections" className="p-5 space-y-4" actions={<StatusPill tone={state.securityProfile === "localOnly" ? "green" : "neutral"} icon={<Laptop aria-hidden="true" className="h-3 w-3" />}>{profileMeta.title}</StatusPill>}>
-            <SegmentedControl<SecurityProfile> ariaLabel="Allowed connections" value={state.securityProfile} onChange={(next) => void onSelectProfile(next)} options={[{ value: "localOnly", label: "Local PC only" }, { value: "anonCloud", label: "zkAPI only" }, { value: "privateCloud", label: "Cloud allowed" }]} />
+          <SectionCard id="settings-connections" headingId="rule-1-heading" title="Allowed connections" className="scroll-mt-4 p-5 space-y-4">
+            <SegmentedControl<SecurityProfile> ariaLabel="Allowed connections" value={state.securityProfile} onChange={(next) => void onSelectProfile(next)} options={[{ value: "localOnly", label: "Local PC only" }, { value: "anonCloud", label: "Anonymous Cloud (Tor)" }, { value: "privateCloud", label: "Cloud allowed" }]} />
             <p className="text-[13px] leading-relaxed text-sec">{profileMeta.summary}</p>
             <SubtlePanel className="grid gap-3 p-3.5 sm:grid-cols-2">
               {([["Allowed", profileMeta.allowed, false], [state.securityProfile === "privateCloud" ? "Guardrails" : "Blocked", profileMeta.blocked, true]] as const).map(([hdr, items, muted]) => (
@@ -162,34 +179,33 @@ export function GeneralView({
             </SubtlePanel>
           </SectionCard>
 
-          <SectionCard headingId="general-tor-heading" title="Tor" subtitle={state.securityProfile === "localOnly" ? "Turn on zkAPI only or Cloud allowed above to use Tor." : "Tor and the local rewriter start automatically when you send a Tor chat."} className="p-5">
+          <SectionCard headingId="general-tor-heading" title="Tor" subtitle={state.securityProfile === "localOnly" ? "Turn on Anonymous Cloud (Tor) or Cloud allowed above to use Tor." : "Tor and the local rewriter start automatically when you send a Tor chat."} className="p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2"><span className="text-[13px] font-medium">Tor</span><StatusPill tone={state.securityProfile === "localOnly" ? "neutral" : torRow.state === "running" ? "green" : torRow.state === "error" ? "red" : "neutral"}>{state.securityProfile === "localOnly" ? "Off" : torRow.text}</StatusPill></div>
               {state.securityProfile !== "localOnly" && <DaemonToggleBtn primaryWhenStopped={false} running={torRow.state === "running"} busy={daemonAct.isBusy("tor")} disabled={daemonAct.isBusy("tor")} stopLabel="Stop Tor" startLabel="Start Tor" onClick={() => toggleDaemon("tor")} />}
             </div>
           </SectionCard>
 
-          <SectionCard headingId="rule-2-heading" title="Cloak Firewall" className="p-5 space-y-4" actions={state.firewallLevel === "custom" ? (<><StatusPill tone="amber" icon={<SlidersHorizontal aria-hidden="true" className="h-3 w-3" />}>Custom</StatusPill><button type="button" onClick={() => void onSelectPreset("standard")} className="cloak-btn-secondary">Reset</button></>) : <StatusPill tone="green" icon={<ShieldCheck aria-hidden="true" className="h-3 w-3" />}>{FIREWALL_PRESET_META[state.firewallLevel].title}</StatusPill>}>
+          <SectionCard headingId="rule-2-heading" title="Cloak Firewall" className="p-5 space-y-4" actions={state.firewallLevel === "custom" ? (<><StatusPill tone="amber" icon={<SlidersHorizontal aria-hidden="true" className="h-3 w-3" />}>Custom</StatusPill><button type="button" onClick={() => void onSelectPreset("standard")} className="cloak-btn-secondary">Reset</button></>) : undefined}>
             <SegmentedControl<FirewallPreset> ariaLabel="Cloak Firewall preset" value={activePreset} onChange={(next) => void onSelectPreset(next)} options={[{ value: "standard", label: "Standard" }, { value: "strict", label: "Strict" }, { value: "paranoid", label: "Paranoid" }]} />
             <p className="text-[13px] leading-relaxed text-sec">{presetMeta ? presetMeta.summary : "Your own mix of rules. Pick a preset, or change single rules in Connected Apps."}</p>
             {presetMeta ? <ul className="space-y-1.5 rounded-[8px] bg-subtle border border-hairline p-3.5">{presetMeta.bullets.map((b) => <li key={b} className="flex items-start gap-2 text-[12.5px]"><ShieldCheck aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok" /><span>{b}</span></li>)}</ul> : state.firewallCustomHighlights.length > 0 && <div className="flex flex-wrap items-center gap-1.5 rounded-[8px] p-3 text-[12px] cloak-tone-warn text-warn"><SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span className="font-medium">{state.firewallCustomHighlights.join(" · ")}</span></div>}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1"><p className="text-[12px] text-muted">Your local files and notes never leave this {deviceNoun(state.platform)}.</p><button type="button" onClick={onOpenAppsFirewall} className="cloak-btn-secondary">Firewall Rules…</button></div>
           </SectionCard>
 
-          <WindowsUpdates onStateUpdated={onStateUpdated} checkNow={checkUpdates} onCheckStarted={onUpdatesChecked} onOpenSecuritySettings={() => document.getElementById("rule-1-heading")?.scrollIntoView({ behavior: "smooth", block: "start" })} checksAutomatically={state.checkUpdatesAutomatically} updateAvailable={state.updateAvailable} securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} platform={state.platform} />
-
-          <RegentsAccountCard securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} onAnnounce={onAnnounce} />
+          <div id="settings-updates" className="scroll-mt-4 rounded-[10px]"><WindowsUpdates onStateUpdated={onStateUpdated} checkNow={checkUpdates} onCheckStarted={onUpdatesChecked} onOpenSecuritySettings={() => focusSection("settings-connections")} checksAutomatically={state.checkUpdatesAutomatically} updateAvailable={state.updateAvailable} securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} platform={state.platform} /></div>
+          <div id="settings-regents-account" className="scroll-mt-4 rounded-[10px]"><RegentsAccountCard securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} onOpenConnections={() => focusSection("settings-connections")} onAnnounce={onAnnounce} /></div>
           <WalletBackupsCard platform={state.platform} securityProfile={state.securityProfile} onOpenFunds={onOpenFunds} onOpenPrivateFunds={onOpenPrivateFunds} />
-          <PhoneCompanionCard platform={state.platform} onAnnounce={onAnnounce} openPairModalSeq={phonePairRequestSeq} />
+          <div id="settings-phone-companion" className="scroll-mt-4 rounded-[10px]"><PhoneCompanionCard platform={state.platform} onAnnounce={onAnnounce} openPairModalSeq={phonePairRequestSeq} /></div>
 
-          <section aria-labelledby="prefs-heading" className="cloak-card divide-y divide-hairline">
+          <section id="settings-quickbar" aria-labelledby="prefs-heading" className="cloak-card scroll-mt-4 divide-y divide-hairline">
             <div className="space-y-2.5 p-4">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="min-w-0"><h2 id="prefs-heading" className="text-[14px] font-semibold">Quick Bar</h2><p className="mt-0.5 text-[12.5px] text-sec">Ask Cloak from any app, or clean secrets out of pasted text before you share it.</p></div>
                 <div className="flex flex-wrap shrink-0 items-center gap-2"><button type="button" onClick={() => void onOpenQuickBar()} className="cloak-btn-secondary">Open</button><button type="button" onClick={() => void onPreviewTripwire()} className="cloak-btn-secondary inline-flex items-center gap-1.5"><ShieldAlert aria-hidden="true" className="h-3.5 w-3.5" />Preview Alert</button></div>
               </div>
               <ShortcutRecorder shortcut={state.quickBarShortcut} refusal={state.quickBarRefusal} />
-              {state.platform === "linux" && <p className="text-[11.5px] text-muted">On Wayland, you can also bind <code className="font-mono-cloak">cloak quickbar</code> in your desktop or compositor keyboard shortcuts.</p>}
+              {state.platform === "linux" && <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted"><span>On Wayland, bind <code className="font-mono-cloak text-sec">cloak quickbar</code> in your desktop keyboard shortcuts.</span><CopyButton value="cloak quickbar" label="Copy command" onAnnounce={onAnnounce} announceMsg="Copied cloak quickbar command" className="cloak-btn-secondary py-0.5 text-[11.5px]" /></div>}
             </div>
             <LaunchAtLogin stamp={state} />
             <div className="px-4 py-3"><ToggleRow title="Save chat history" checked={saveChatHistory} disabled={historyBusy} onChange={onChangeSaveChatHistory} description={`Save new chats on this ${deviceNoun(state.platform)}, encrypted for ${secretAccountLabel(state.platform)}. Blocked turns stay in memory. Turning this off deletes your saved chats.`} /></div>
@@ -215,13 +231,13 @@ export function GeneralView({
                   </div>
                 );
               })}
-              <div className="px-3.5 py-2.5"><KvList rows={[{ label: "Connected Apps door", value: state.doorPaused ? "Paused" : state.door.state === "open" ? `127.0.0.1:${state.doorPort}` : state.door.state, mono: true }, { label: "Memory", value: memory ? (memory.total === null ? "Unknown" : formatBytes(memory.total)) : "Measuring…" }, { label: "Last check", value: lastCheckText(phase3Status?.vmLastCheck ?? null) }]} /></div>
+              <div className="px-3.5 py-2.5"><KvList rows={[{ label: "Connected Apps door", value: doorStatusLabel, mono: !state.doorPaused && state.door.state === "open", actions: <CopyButton value={doorAddress} label="Copy address" onAnnounce={onAnnounce} announceMsg="Copied local server address" className="cloak-btn-secondary py-0.5 text-[11.5px]" /> }, { label: "Memory", value: memory ? (memory.total === null ? "Unknown" : formatBytes(memory.total)) : "Measuring…" }, { label: "Last check", value: lastCheckText(phase3Status?.vmLastCheck ?? null) }]} /></div>
             </div>
           </SectionCard>
           <SectionCard headingId="about-heading" title="Verification & About" className="p-5 space-y-3">
             <KvList className="divide-y divide-hairline [&>*]:py-2.5 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0" rows={[
               { label: "Release", value: `v${appVersion} · ${platformLabel(state.platform)}`, mono: true },
-              { label: <div><p className="text-[13.5px] font-medium text-ink">Trust &amp; Proofs</p><p className="text-[12px] text-sec">Proof of what Cloak runs and sends (TEE attestation, manifest pins, 44 TLA+ models &amp; 6 Z3 checks).</p></div>, value: "", actions: <button type="button" className="cloak-btn-primary inline-flex shrink-0 items-center gap-1.5" onClick={() => setModal("trust")}><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />Open…</button> },
+              { label: <div><p className="text-[13.5px] font-medium text-ink">Trust &amp; Proofs</p><p className="text-[12px] text-sec" title="TEE attestation, manifest pins, 44 TLA+ models & 6 Z3 checks">Proof of what Cloak runs and sends (hardware checks, release verification, and automated safety checks).</p></div>, value: "", actions: <button type="button" className="cloak-btn-primary inline-flex shrink-0 items-center gap-1.5" onClick={() => setModal("trust")}><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />Open…</button> },
               { label: <span className="text-[13.5px] font-medium text-ink">Welcome Tour</span>, value: "", actions: <button type="button" className="cloak-btn-secondary" onClick={onOpenTour}>Open Tour…</button> },
               { label: <span className="text-[13.5px] font-medium text-ink">Credits &amp; Licenses</span>, value: "", actions: <button type="button" className="cloak-btn-secondary" onClick={() => setModal("credits")}>Open Credits…</button> },
             ]} />
@@ -232,7 +248,7 @@ export function GeneralView({
 
       {tab === "advanced" && (
         <div className="space-y-5">
-          <SectionCard headingId="adv-cover-heading" title="Cover Traffic" className="p-5 space-y-3"><ToggleRow title="Cover traffic" checked={fw.cover} disabled={state.securityProfile !== "privateCloud"} onChange={(cover) => void onUpdateRule({ cover })} description={state.securityProfile === "anonCloud" ? "Always on under zkAPI only. Periodically fetches random public web pages over Tor to blur prompt timing." : state.securityProfile === "localOnly" ? "Off under Local PC only." : "Periodically fetches random public web pages over isolated Tor circuits to blur when your real prompts leave this PC."} /></SectionCard>
+          <SectionCard headingId="adv-cover-heading" title="Cover Traffic" className="p-5 space-y-3"><ToggleRow title="Cover traffic" checked={fw.cover} disabled={state.securityProfile !== "privateCloud"} onChange={(cover) => void onUpdateRule({ cover })} description={state.securityProfile === "anonCloud" ? "Always on under Anonymous Cloud (Tor). Periodically fetches random public web pages over Tor to blur prompt timing." : state.securityProfile === "localOnly" ? "Off under Local PC only." : "Periodically fetches random public web pages over isolated Tor circuits to blur when your real prompts leave this PC."} /></SectionCard>
           <CoverLog onAnnounce={onAnnounce} />
           <SectionCard headingId="adv-models-heading" title="Models & Caching" className="p-5 space-y-3.5">
             <SettingRow label="Free memory" desc="Unloads the local model after idle time to free RAM."><div className="w-[300px] max-w-full"><SegmentedControl<FreeMemory> ariaLabel="Free memory" value={state.freeMemory} onChange={(next) => void onUpdateSettings({ freeMemory: next })} options={FREE_MEMORY_OPTS} /></div></SettingRow>
@@ -241,10 +257,10 @@ export function GeneralView({
             </SettingRow>
             <ToggleRow bordered title="Venice Anonymous" description="Adds Venice's Anonymous models, run by third-party providers, next to its Private and secure-hardware models." disabled={state.securityProfile !== "privateCloud"} checked={state.veniceAllTiers} onChange={(veniceAllTiers) => void onUpdateSettings({ veniceAllTiers })} />
             {kvCache && (
-              <SettingRow bordered label="Persist encrypted KV cache" desc={`Keep AEAD-encrypted prompt prefix caches across restarts (${kvCache.mode === "sealed" ? "OS-sealed persistent" : "ephemeral session key"} · ${plural(kvCache.entryCount, "prefix", "prefixes")}).`}>
+              <SettingRow bordered label="Persist encrypted KV cache" desc={`Keep encrypted prompt prefix caches across restarts (${kvCache.mode === "sealed" ? "Encrypted on this PC" : "Session only"} · ${plural(kvCache.entryCount, "prefix", "prefixes")}).`}>
                 <div className="flex items-center gap-2">
                   <button type="button" disabled={kvAct.busy} onClick={() => void kvAct.run(async () => { const res = await cloakIpc.shredKvCache(); setKvCache(res.status); onAnnounce(`Shredded ${plural(res.shreddedCount, "KV cache entry", "KV cache entries")}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{kvAct.busy ? "Shredding…" : "Shred Now"}</button>
-                  <Switch label="Persist encrypted KV cache" checked={kvCache.mode === "sealed"} disabled={kvAct.busy} onChange={(p) => void kvAct.run(async () => { setKvCache(await cloakIpc.setKvCachePersistent(p)); onAnnounce(p ? "KV prefix cache switched to OS-sealed persistent mode" : "KV prefix cache switched to ephemeral mode"); })} />
+                  <Switch label="Persist encrypted KV cache" checked={kvCache.mode === "sealed"} disabled={kvAct.busy} onChange={(p) => void kvAct.run(async () => { setKvCache(await cloakIpc.setKvCachePersistent(p)); onAnnounce(p ? "Prompt cache set to encrypted on this PC" : "Prompt cache set to session only"); })} />
                 </div>
               </SettingRow>
             )}
@@ -277,12 +293,12 @@ function OfflineVoiceRow({ useDownloadedVoice, onAnnounce, onStateUpdated }: { u
   const st = status?.state ?? "notDownloaded", downloaded = status?.downloadedBytes ?? 0, total = status?.totalBytes ?? 398_653_248, pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
   const dl = () => void op.run("dl", async () => { try { const snap = await cloakIpc.downloadOfflineVoice(); setStatus(snap); if (snap.state === "installed") { onStateUpdated(await cloakIpc.updateSettings({ localUseDownloadedVoice: true })); onAnnounce("Supertonic 3 offline voice downloaded and verified"); } } catch (err) { await refresh(); throw err; } });
   const runV = (key: string, fn: () => Promise<OfflineVoiceStatusDto>, msg: string, reload = false) => void op.run(key, async () => { setStatus(await fn()); if (reload) onStateUpdated(await cloakIpc.getAppState()); onAnnounce(msg); });
-  const pill: ["green" | "amber" | "red" | "neutral", string] = st === "installed" ? [useDownloadedVoice ? "green" : "neutral", useDownloadedVoice ? "Active · Verified" : "Installed · Off"] : st === "downloading" ? ["amber", `Downloading ${pct}%`] : st === "paused" ? ["amber", `Paused (${pct}%)`] : st === "failed" ? ["red", "Failed"] : ["neutral", "Not downloaded"];
+  const statusTone: ["text-ok" | "text-warn" | "text-err" | "text-muted", string] = st === "installed" ? [useDownloadedVoice ? "text-ok" : "text-muted", useDownloadedVoice ? "Active · Verified" : "Installed · Off"] : st === "downloading" ? ["text-warn", `Downloading ${pct}%`] : st === "paused" ? ["text-warn", `Paused (${pct}%)`] : st === "failed" ? ["text-err", "Failed"] : ["text-muted", "Not downloaded"];
   return (
     <div className="space-y-2.5 border-t border-hairline pt-3">
-      <ToggleRow title="Use downloaded neural voice (Supertonic 3)" checked={useDownloadedVoice} disabled={op.isBusy("toggle") || (st !== "installed" && !useDownloadedVoice)} description={`Natural offline 44.1 kHz voice (~${formatBytes(total)} ONNX, pinned by SHA-256). Downloaded only when you click Download; never sends text off this PC.`} onChange={(enabled) => void op.run("toggle", async () => { onStateUpdated(await cloakIpc.updateSettings({ localUseDownloadedVoice: enabled })); onAnnounce(enabled ? "Switched read-aloud to Supertonic 3 offline voice" : "Switched read-aloud back to built-in system voice"); })} />
+      <ToggleRow title="Use downloaded voice (Supertonic 3)" checked={useDownloadedVoice} disabled={op.isBusy("toggle") || (st !== "installed" && !useDownloadedVoice)} description={`Natural offline voice (~${formatBytes(total)}, local verified model). Downloaded only when you click Download; never sends text off this PC.`} onChange={(enabled) => void op.run("toggle", async () => { onStateUpdated(await cloakIpc.updateSettings({ localUseDownloadedVoice: enabled })); onAnnounce(enabled ? "Switched read-aloud to Supertonic 3 offline voice" : "Switched read-aloud back to built-in system voice"); })} />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2"><StatusPill tone={pill[0]}>{pill[1]}</StatusPill><span className="tabular-nums text-[11.5px] text-muted">{st === "downloading" || st === "paused" ? `${formatBytes(downloaded)} / ${formatBytes(total)}` : `Voice F1 · ${formatBytes(total)}`}</span></div>
+        <div className="flex flex-wrap items-center gap-2" title="44.1 kHz ONNX model, pinned by SHA-256"><span className={`text-[12px] font-medium ${statusTone[0]}`}>{statusTone[1]}</span><span className="tabular-nums text-[11.5px] text-muted">· {st === "downloading" || st === "paused" ? `${formatBytes(downloaded)} / ${formatBytes(total)}` : `Voice F1 · ${formatBytes(total)}`}</span></div>
         <div className="flex flex-wrap items-center gap-2">
           {(st === "notDownloaded" || st === "failed") && <button type="button" disabled={op.isBusy("dl") || op.isBusy("remove")} onClick={dl} className="cloak-btn-secondary">{st === "failed" ? "Retry Download" : `Download ${formatBytes(total)}`}</button>}
           {st === "paused" && (<><button type="button" disabled={op.isBusy("dl") || op.isBusy("cancel")} onClick={dl} className="cloak-btn-primary">Resume</button><button type="button" disabled={op.isBusy("cancel") || op.isBusy("dl")} onClick={() => runV("cancel", () => cloakIpc.cancelOfflineVoiceDownload(), "Cancelled Supertonic 3 download")} className="cloak-btn-secondary">Cancel</button></>)}

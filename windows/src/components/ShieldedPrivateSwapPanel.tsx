@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeftRight, Copy, Info, Loader2, Lock, RefreshCw, Sparkles } from "lucide-react";
-import { StatusPill } from "./Controls";
+import { Disclosure, StatusPill } from "./Controls";
 import { AlertBanner, FormRow, MetricStrip, PresetChips, PrivacyHintsList, SectionCard, ShieldedQuoteReviewCard, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
 import { useAsyncAction, useSeqGuard } from "../lib/hooks";
 import type {
@@ -11,6 +11,22 @@ import type {
 import { chainDisplayName, evaluatePhase3SwapHints, formatBpsPercent, isQuoteExpired, railBadgeLabel, shortShieldedAddress } from "../lib/shieldedWallet";
 import { errText, formatCountdown, formatDecimalString } from "../lib/format";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
+
+function TechDetailsDisclosure({ rows }: { rows: Array<[string, string]> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Disclosure title="Technical details" open={open} onToggle={() => setOpen((v) => !v)}>
+      <dl className="space-y-1 text-[11.5px]">
+        {rows.map(([k, v]) => (
+          <div key={k} className="flex flex-wrap items-baseline justify-between gap-2">
+            <dt className="text-sec">{k}</dt>
+            <dd className="font-mono-cloak text-ink break-all select-text">{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </Disclosure>
+  );
+}
 
 interface SharedQuoteProps {
   chains: SupportedChainInfoDto[]; activeChainId: ShieldedChainId; transportMode: TransportMode;
@@ -105,9 +121,9 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
   const isTestnet = activeChainId === 31337 || activeChainId === 11155111;
   return (
     <div className="space-y-4">
-      {!isTestnet && <AlertBanner tone="info" title="RAILGUN swap execution gated on mainnet (quote preview only)"><p className="text-sec">Live mainnet RAILGUN swaps require the upcoming atomic RelayAdapt broadcaster rail and fail closed at execute so your main public EOA is never exposed. For live private exits today, use Privacy Pools v2 Relayed Withdraw.</p></AlertBanner>}
+      {!isTestnet && <AlertBanner tone="info" title="Preview only on mainnet"><p className="text-sec">Preview only on mainnet until gasless relaying launches, so your public wallet is never exposed. For live private exits today, use Privacy Pools v2 Withdraw.</p></AlertBanner>}
       <SectionCard title="Verified Private Swaps" className="p-5 space-y-4" actions={<StatusPill tone="neutral" icon={<ArrowLeftRight aria-hidden="true" className="h-3 w-3" />}>CoW · Across · CCTP</StatusPill>}
-        subtitle="Swap or bridge from your RAILGUN shielded pool via CoW Protocol, Across, or Circle CCTP. Every quote is independently checked against Chainlink oracle freshness, slippage ceilings, EIP-55 checksums, and Tor circuit isolation before signing.">
+        subtitle="Swap or bridge from your private pool via CoW Protocol, Across, or Circle CCTP. Every quote is independently checked against price feeds, slippage limits, and Tor isolation before signing.">
         <form onSubmit={(e) => { e.preventDefault(); if (!flow.quoteAct.busy && !flow.execAct.busy) void flow.quoteAct.run(); }} className="space-y-3.5">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <SelectRow id={`${id}-src`} label="Source shielded pool" value={flow.sourceChainId} disabled={flow.execAct.busy} onChange={(v) => { flow.setSourceChainId(Number(v) as ShieldedChainId); flow.invalidate(); }} options={flow.sourceChains.map((c) => ({ value: c.chainId, label: `${c.name} (Native RAILGUN)` }))} />
@@ -120,7 +136,7 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
           {isSameTokenSameChain && <p className="text-[12px] text-warn">Choose a different receive token or destination chain (selling and receiving the same token on the same chain is blocked).</p>}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <fieldset className="flex flex-wrap items-center gap-1.5" disabled={flow.execAct.busy}><legend className="sr-only">Maximum slippage tolerance</legend><span className="text-[12px] font-medium mr-1 text-sec">Max slippage:</span><PresetChips options={SLIPPAGE_PRESETS} selected={f.maxSlippageBps} format={formatBpsPercent} onSelect={(maxSlippageBps) => patch({ maxSlippageBps })} /><span className="text-[11px] text-muted">(hard cap 3.00%)</span></fieldset>
-            <div className="flex-1 min-w-[200px] max-w-[320px]"><label htmlFor={`${id}-rcpt`} className="sr-only">Optional destination address (EIP-55 checked)</label><input id={`${id}-rcpt`} type="text" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.recipient} onChange={(e) => patch({ recipient: e.target.value })} placeholder="Optional 0x recipient (defaults to shielded pool)" className="cloak-input w-full font-mono-cloak text-[12px]" /></div>
+            <div className="flex-1 min-w-[200px] max-w-[320px]"><label htmlFor={`${id}-rcpt`} className="sr-only">Optional destination address</label><input id={`${id}-rcpt`} type="text" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.recipient} onChange={(e) => patch({ recipient: e.target.value })} placeholder="Optional destination address (defaults to private pool)" className="cloak-input w-full font-mono-cloak text-[12px]" /></div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <p className="text-[11.5px] text-muted">Quoting never signs or broadcasts a transaction.</p>
@@ -128,22 +144,22 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
           </div>
         </form>
       </SectionCard>
-      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="Private swap quoting is unavailable in this cloak-wallet build."
-        receipt={(r) => ({ title: `Private swap submitted (${r.status})`, detail: `Tx: ${shortShieldedAddress(r.txHash)} · Quote SHA-256: ${r.exactQuoteSha256.slice(0, 16)}…` })}
+      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="Private swap quoting is unavailable in this version of Cloak."
+        receipt={(r) => ({ title: `Private swap submitted (${r.status})`, detail: `Tx: ${shortShieldedAddress(r.txHash)}` })}
         review={(q, v) => ({
-          ariaLabel: "Verified swap quote review", titles: { expired: "Quote expired — request a fresh quote", approved: "Independently verified on this PC", blocked: "Blocked by fail-closed quote verifier" },
-          approvedDetail: `SHA-256: ${q.exactQuoteSha256.slice(0, 16)}…${v.oracleDeviationBps != null ? ` · Oracle spread ${formatBpsPercent(v.oracleDeviationBps)}` : ""}`,
-          confirmLabel: `I verified selling ${formatDecimalString(q.sellAmountDecimal)} ${q.sellTokenSymbol} for at least ${formatDecimalString(q.minBuyAmountDecimal)} ${q.buyTokenSymbol} and Chainlink rate`, busyLabel: "Submitting…", actionLabel: "Confirm private swap",
-          body: <><MetricStrip cols="grid-cols-1 sm:grid-cols-2" items={[{ label: "Sell amount", value: `${formatDecimalString(q.sellAmountDecimal)} ${q.sellTokenSymbol}`, mono: true }, { label: "Settlement venue & route", value: `${railBadgeLabel(q.rail)} · ${chainDisplayName(q.sourceChainId)} → ${chainDisplayName(q.destinationChainId)}` }, { label: "Isolated Tor circuit", value: transportMode === "tor" && q.isolatedTorCircuitId ? `Isolated (${q.isolatedTorCircuitId})` : "Not isolated (Tor off / direct)", mono: transportMode === "tor" && Boolean(q.isolatedTorCircuitId) }, { label: "Expected output", value: `${formatDecimalString(q.expectedBuyAmountDecimal)} ${q.buyTokenSymbol}`, mono: true }, { label: "Minimum received (hard floor)", value: `${formatDecimalString(q.minBuyAmountDecimal)} ${q.buyTokenSymbol}`, mono: true }, { label: "Estimated fee", value: `${formatDecimalString(q.feeDecimal)} ${q.sellTokenSymbol}`, mono: true }, { label: "Slippage / price impact", value: `${formatBpsPercent(q.slippageBps)} max · ${formatBpsPercent(q.priceImpactBps)} impact`, mono: true }, { label: `Chainlink oracle (${q.chainlinkOracle.pairLabel})`, value: `${q.chainlinkOracle.referenceRateDecimal} · feed ${shortShieldedAddress(q.chainlinkOracle.feedAddress)}`, mono: true }, { label: "Oracle freshness", value: `${formatCountdown(Math.max(0, flow.nowUnix - q.chainlinkOracle.updatedAtUnix))} old (heartbeat ${formatCountdown(q.chainlinkOracle.heartbeatSeconds)})` }]} /><PrivacyHintsList hints={swapHints} title="Privacy hints" /></>,
+          ariaLabel: "Verified swap quote review", titles: { expired: "Quote expired — request a fresh quote", approved: "Independently verified on this PC", blocked: "Quote blocked by safety checks" },
+          approvedDetail: v.oracleDeviationBps != null ? `Price spread ${formatBpsPercent(v.oracleDeviationBps)} · Verified locally` : "Verified locally on this PC",
+          confirmLabel: `I verified selling ${formatDecimalString(q.sellAmountDecimal)} ${q.sellTokenSymbol} for at least ${formatDecimalString(q.minBuyAmountDecimal)} ${q.buyTokenSymbol}`, busyLabel: "Submitting…", actionLabel: "Confirm private swap",
+          body: <><MetricStrip cols="grid-cols-1 sm:grid-cols-2" items={[{ label: "Sell amount", value: `${formatDecimalString(q.sellAmountDecimal)} ${q.sellTokenSymbol}`, mono: true }, { label: "Route", value: `${railBadgeLabel(q.rail)} · ${chainDisplayName(q.sourceChainId)} → ${chainDisplayName(q.destinationChainId)}` }, { label: "Privacy route", value: transportMode === "tor" && q.isolatedTorCircuitId ? "Isolated Tor circuit" : "Tor off (direct)" }, { label: "Expected output", value: `${formatDecimalString(q.expectedBuyAmountDecimal)} ${q.buyTokenSymbol}`, mono: true }, { label: "Minimum received", value: `${formatDecimalString(q.minBuyAmountDecimal)} ${q.buyTokenSymbol}`, mono: true }, { label: "Estimated fee", value: `${formatDecimalString(q.feeDecimal)} ${q.sellTokenSymbol}`, mono: true }, { label: "Slippage / price impact", value: `${formatBpsPercent(q.slippageBps)} max · ${formatBpsPercent(q.priceImpactBps)} impact`, mono: true }, { label: `Reference rate (${q.chainlinkOracle.pairLabel})`, value: q.chainlinkOracle.referenceRateDecimal, mono: true }, { label: "Rate age", value: `${formatCountdown(Math.max(0, flow.nowUnix - q.chainlinkOracle.updatedAtUnix))} old` }]} /><TechDetailsDisclosure rows={[["Quote SHA-256", q.exactQuoteSha256], ["Chainlink feed", q.chainlinkOracle.feedAddress], ["Tor circuit ID", q.isolatedTorCircuitId || "None (direct)"]]} /><PrivacyHintsList hints={swapHints} title="Privacy hints" /></>,
         })} />
     </div>
   );
 }
 
 const AI_TARGETS: Array<{ id: PrivateAiFundingTarget; title: string; badge: string; subtitle: string; token: string }> = [
-  { id: "zkapiEth", title: "zkAPI (Anon Inference)", badge: "Ethereum ETH", token: "ETH", subtitle: "Fresh one-time ETH deposit address for zero-knowledge AI keys over Tor." },
-  { id: "veniceBaseUsdc", title: "Venice (Base USDC · x402)", badge: "Base USDC", token: "USDC", subtitle: "Fresh one-time Base USDC address for Venice x402 prepaid USD credit without linking your main EOA (separate from Venice account DIEM credits)." },
-  { id: "boundlessTempoUsdce", title: "Boundless (Tempo USDC.e)", badge: "Tempo USDC.e", token: "USDC", subtitle: "Fresh one-time Tempo USDC.e address for pay-per-prompt funding without linking your main EOA." },
+  { id: "zkapiEth", title: "zkAPI (Anon Inference)", badge: "Ethereum ETH", token: "ETH", subtitle: "One-time ETH deposit address for anonymous AI over Tor." },
+  { id: "veniceBaseUsdc", title: "Venice (Base USDC)", badge: "Base USDC", token: "USDC", subtitle: "One-time Base USDC address for Venice prepaid credit without linking your public wallet (separate from Venice account DIEM credits)." },
+  { id: "boundlessTempoUsdce", title: "Boundless (Tempo USDC.e)", badge: "Tempo USDC.e", token: "USDC", subtitle: "One-time Tempo USDC.e address for pay-per-prompt funding without linking your public wallet." },
 ];
 const presetsFor = (sym: string) => (["ETH", "WETH"].includes(sym.trim().toUpperCase()) ? ["0.005", "0.01", "0.05"] : ["5", "15", "50"]);
 
@@ -154,15 +170,15 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
     chains, activeChainId, canSend,
     (src) => shieldedWalletIpc.fundAiQuote({ target: f.target, sourceChainId: src, sourceTokenSymbol: f.token, sourceTokenAddress: null, sourceAmountDecimal: f.amount.trim(), maxSlippageBps: 50, requireIsolatedTorCircuit: true, destinationDepositAddress: f.dest.trim() || null }),
     (q) => shieldedWalletIpc.fundAiExecute({ quoteId: q.quoteId, exactQuoteSha256: q.exactQuoteSha256, freshEphemeralAddress: q.freshEphemeralAddress, isolatedTorCircuitId: q.isolatedTorCircuitId }),
-    (ok, q) => ok ? `Fresh ephemeral address prepared for ${q ? targetTitle(q.target) : activeTarget.title}` : "AI funding quote blocked by local fail-closed verifier", (r) => `Private AI funding submitted (${r.status})`, onCompleted, onAnnounce,
+    (ok, q) => ok ? `One-time address prepared for ${q ? targetTitle(q.target) : activeTarget.title}` : "AI funding quote blocked by local safety checks", (r) => `Private AI funding submitted (${r.status})`, onCompleted, onAnnounce,
   );
   const patch = (p: Partial<typeof f>) => { setF((c) => ({ ...c, ...p })); flow.invalidate(); };
   const isTestnet = activeChainId === 31337 || activeChainId === 11155111;
   return (
     <div className="space-y-4">
-      {!isTestnet && <AlertBanner tone="info" title="RAILGUN AI execution gated on mainnet (quote preview only)"><p className="text-sec">Live mainnet RAILGUN 1-click AI funding requires the upcoming gasless broadcaster rail and fails closed at execute so your public EOA is never exposed. For live private funding today on Base or Ethereum, use Privacy Pools v2 Relayed Withdraw with “Fresh address”.</p></AlertBanner>}
+      {!isTestnet && <AlertBanner tone="info" title="Preview only on mainnet"><p className="text-sec">Preview only on mainnet until gasless relaying launches, so your public wallet is never exposed. For live private funding today on Base or Ethereum, use Privacy Pools v2 Withdraw with &ldquo;Fresh address&rdquo;.</p></AlertBanner>}
       <SectionCard title="1-Click Fund Private AI From Shielded Pool" className="p-5 space-y-4" actions={<StatusPill tone={transportMode === "tor" ? "green" : "amber"} icon={<Lock aria-hidden="true" className="h-3 w-3" />}>{transportMode === "tor" ? "Isolated Tor circuit" : "Tor required for isolation"}</StatusPill>}
-        subtitle="Top up zkAPI, Venice, or Boundless directly from your RAILGUN shielded balance using a fresh single-use deposit address over an isolated Tor circuit.">
+        subtitle="Top up zkAPI, Venice, or Boundless directly from your private balance using a one-time address over an isolated Tor circuit.">
         <div role="radiogroup" aria-label="Private AI funding destination" className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           {AI_TARGETS.map((item) => (
             <button key={item.id} type="button" role="radio" aria-checked={f.target === item.id} disabled={flow.execAct.busy} onClick={() => { const p = presetsFor(item.token); patch({ target: item.id, token: item.token, amount: p[1] ?? p[0], dest: "" }); }}
@@ -177,27 +193,28 @@ export function ShieldedFundAiPanel({ chains, activeChainId, transportMode, onli
             <SelectRow id={`${id}-tok`} label="Source asset" value={f.token} disabled={flow.execAct.busy} onChange={(token) => { const p = presetsFor(token); patch({ token, amount: p[1] ?? p[0] }); }} options={["USDC", "ETH", "WETH"].map((s) => ({ value: s, label: s }))} />
             <FormRow label={`Amount (${f.token})`} htmlFor={`${id}-amt`}><input id={`${id}-amt`} type="text" inputMode="decimal" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.amount} onChange={(e) => patch({ amount: e.target.value })} className="cloak-input w-full font-mono-cloak tabular-nums" /></FormRow>
           </div>
-          <FormRow label="Provider deposit address (optional · 2-hop auto-activate)" htmlFor={`${id}-dest`}><input id={`${id}-dest`} type="text" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.dest} onChange={(e) => patch({ dest: e.target.value })} placeholder="0x… EIP-55 (leave empty for ephemeral-only)" className="cloak-input w-full font-mono-cloak text-[12px]" /></FormRow>
+          <FormRow label="Optional destination address" htmlFor={`${id}-dest`}><input id={`${id}-dest`} type="text" autoComplete="off" spellCheck={false} disabled={flow.execAct.busy} value={f.dest} onChange={(e) => patch({ dest: e.target.value })} placeholder="0x… (leave empty for one-time address only)" className="cloak-input w-full font-mono-cloak text-[12px]" /></FormRow>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5"><span className="text-[11.5px] text-sec">Presets:</span><PresetChips options={presetsFor(f.token)} selected={f.amount} format={(p) => `${p} ${f.token}`} onSelect={(amount) => !flow.execAct.busy && patch({ amount })} /></div>
             <button type="submit" className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={!onlineAllowed || !sidecarVerified || flow.quoteAct.busy || flow.execAct.busy || !f.amount.trim()}>{flow.quoteAct.busy ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />}<span>{flow.quoteAct.busy ? "Preparing quote…" : `Quote ${activeTarget.title}`}</span></button>
           </div>
         </form>
       </SectionCard>
-      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="1-click Private AI funding is unavailable in this cloak-wallet build."
-        receipt={(r) => ({ title: `Private AI funding submitted (${r.status})`, detail: `Ephemeral: ${shortShieldedAddress(r.freshEphemeralAddress)} · Tx: ${shortShieldedAddress(r.txHash)}` })}
+      <QuoteResults flow={flow} onlineAllowed={onlineAllowed} sidecarVerified={sidecarVerified} previewOnly={!isTestnet} unavailableFallback="1-click Private AI funding is unavailable in this version of Cloak."
+        receipt={(r) => ({ title: `Private AI funding submitted (${r.status})`, detail: `One-time address: ${shortShieldedAddress(r.freshEphemeralAddress)} · Tx: ${shortShieldedAddress(r.txHash)}` })}
         review={(q) => ({
-          ariaLabel: "1-click Private AI funding review", titles: { expired: "Funding quote expired — request a fresh quote", approved: "Fresh ephemeral address & quote verified on this PC", blocked: "Blocked by fail-closed AI funding verifier" },
-          approvedDetail: `SHA-256: ${q.exactQuoteSha256.slice(0, 16)}… · ${transportMode === "tor" && q.isolatedTorCircuitId ? `Circuit: ${q.isolatedTorCircuitId}` : "Tor off (not isolated)"}`,
-          confirmLabel: `Fund ${targetTitle(q.target)} with ${formatDecimalString(q.sourceAmountDecimal)} ${q.sourceTokenSymbol} from ${chainDisplayName(q.sourceChainId)} shielded pool to ${shortShieldedAddress(q.freshEphemeralAddress)}`, busyLabel: "Funding…", actionLabel: "Confirm 1-click AI funding",
+          ariaLabel: "1-click Private AI funding review", titles: { expired: "Funding quote expired — request a fresh quote", approved: "One-time address & quote verified on this PC", blocked: "Quote blocked by safety checks" },
+          approvedDetail: transportMode === "tor" && q.isolatedTorCircuitId ? "Isolated Tor circuit · Verified locally" : "Tor off (not isolated)",
+          confirmLabel: `Fund ${targetTitle(q.target)} with ${formatDecimalString(q.sourceAmountDecimal)} ${q.sourceTokenSymbol} from ${chainDisplayName(q.sourceChainId)} private pool to ${shortShieldedAddress(q.freshEphemeralAddress)}`, busyLabel: "Funding…", actionLabel: "Confirm 1-click AI funding",
           body: <>
             <SubtlePanel className="rounded-[9px] p-3.5 space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><span className="text-[12px] font-semibold">Fresh 1-time deposit address (#{q.addressIndex})</span><StatusPill tone="green">Never reused · Not your main EOA</StatusPill></div><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" onClick={() => onCopyAddress(q.freshEphemeralAddress, "Ephemeral deposit address")}><Copy aria-hidden="true" className="h-3 w-3" /><span>Copy</span></button></div>
+              <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><span className="text-[12px] font-semibold">One-time address (#{q.addressIndex})</span><span className="text-[11px] font-medium text-ok">Never reused · Separate from public wallet</span></div><button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 text-[11.5px]" onClick={() => onCopyAddress(q.freshEphemeralAddress, "One-time address")}><Copy aria-hidden="true" className="h-3 w-3" /><span>Copy</span></button></div>
               <code className="block font-mono-cloak text-[12px] break-all select-text">{q.freshEphemeralAddress}</code><p className="text-[11.5px] text-sec">{q.routeSummary}</p>
             </SubtlePanel>
-            <MetricStrip cols="grid-cols-1 sm:grid-cols-5" items={[{ label: "Spend", value: `${formatDecimalString(q.sourceAmountDecimal)} ${q.sourceTokenSymbol}`, mono: true }, { label: "Est. AI credits", value: `$${formatDecimalString(q.estimatedAiCreditsUsd)} USD`, mono: true }, { label: "Minimum received", value: `${formatDecimalString(q.minReceivedDecimal)} ${q.destinationTokenSymbol}`, mono: true }, { label: "Estimated fee", value: `${formatDecimalString(q.feeDecimal)} ${q.sourceTokenSymbol}`, mono: true }, { label: `Chainlink (${q.chainlinkOracle.pairLabel})`, value: q.chainlinkReferenceRateDecimal, mono: true }]} />
+            <MetricStrip cols="grid-cols-1 sm:grid-cols-5" items={[{ label: "Spend", value: `${formatDecimalString(q.sourceAmountDecimal)} ${q.sourceTokenSymbol}`, mono: true }, { label: "Est. AI credits", value: `$${formatDecimalString(q.estimatedAiCreditsUsd)} USD`, mono: true }, { label: "Minimum received", value: `${formatDecimalString(q.minReceivedDecimal)} ${q.destinationTokenSymbol}`, mono: true }, { label: "Estimated fee", value: `${formatDecimalString(q.feeDecimal)} ${q.sourceTokenSymbol}`, mono: true }, { label: `Rate (${q.chainlinkOracle.pairLabel})`, value: q.chainlinkReferenceRateDecimal, mono: true }]} />
+            <TechDetailsDisclosure rows={[["Quote SHA-256", q.exactQuoteSha256], ["Chainlink feed", q.chainlinkOracle.feedAddress], ["Tor circuit ID", q.isolatedTorCircuitId || "None (direct)"]]} />
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {[{ title: "What this hides", cls: "cloak-tone-ok", textCls: "text-ok", items: q.privacyGuarantees }, { title: "Residual risks (honest disclosure)", cls: "cloak-tone-warn", textCls: "text-warn", items: q.residualRisks }].map((b) => <div key={b.title} className={`rounded-[8px] p-3 space-y-1.5 ${b.cls}`}><p className={`text-[12px] font-semibold ${b.textCls}`}>{b.title}</p><ul className="list-disc pl-4 space-y-1 text-[11.5px] text-sec">{b.items.map((l, i) => <li key={i}>{l}</li>)}</ul></div>)}
+              {[{ title: "What this hides", cls: "cloak-tone-ok", textCls: "text-ok", items: q.privacyGuarantees }, { title: "Remaining risks", cls: "cloak-tone-warn", textCls: "text-warn", items: q.residualRisks }].map((b) => <div key={b.title} className={`rounded-[8px] p-3 space-y-1.5 ${b.cls}`}><p className={`text-[12px] font-semibold ${b.textCls}`}>{b.title}</p><ul className="list-disc pl-4 space-y-1 text-[11.5px] text-sec">{b.items.map((l, i) => <li key={i}>{l}</li>)}</ul></div>)}
             </div>
           </>,
         })} />

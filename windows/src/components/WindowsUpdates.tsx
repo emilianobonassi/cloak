@@ -6,6 +6,7 @@ import { formatBytes } from "../lib/format";
 import { useAsyncAction } from "../lib/hooks";
 import { updatesPausedTitle } from "../lib/navigation";
 import { deviceNoun, updatesCheckingLabel, updatesHeading, type CloakPlatform } from "../lib/platform";
+import { CopySnippet } from "./Controls";
 import { SubtlePanel, ToggleRow } from "./primitives";
 import { OutsideLink } from "./Feedback";
 import type { AppStateSnapshot, SecurityProfile } from "../types/cloak";
@@ -38,9 +39,10 @@ export default function WindowsUpdates(props: UpdateProps) {
       {platform === "linux" ? (
         <div dir="auto" className="space-y-2 text-[13px] text-sec [overflow-wrap:anywhere]">
           <p>Linux updates are manual. Download the latest Linux package for your processor from GitHub Releases, then quit Cloak.</p>
-          <OutsideLink href={releasesUrl} label={releasesUrl} />
+          <OutsideLink href={releasesUrl} label="Download on GitHub" />
           <p><strong>.deb or .rpm</strong> — Install the downloaded package with your package manager, then reopen Cloak.</p>
           <p><strong>AppImage (x64)</strong> — Replace the old file, mark the new one executable and open it.</p>
+          <CopySnippet label="Make AppImage executable" value="chmod +x Cloak*.AppImage" />
         </div>
       ) : <AutomaticUpdates {...props} />}
     </section>
@@ -55,8 +57,8 @@ function AutomaticUpdates({ checkNow, onStateUpdated, onOpenSecuritySettings, ch
   const pausedTitle = offlineSessionEnforced ? "Updates paused during Offline Session" : updatesPausedTitle(securityProfile);
   clearnetAllowedRef.current = clearnetAllowed;
   const blockedMessage = offlineSessionEnforced
-    ? "Update checks connect directly over clearnet HTTPS and are paused while Offline Session is enabled. Turn off Offline Session to check for updates."
-    : `Update checks connect directly over clearnet HTTPS and are paused while ${securityProfile === "localOnly" ? "Local PC only" : "zkAPI only"} is active. Switch Allowed connections to Cloud allowed to check for updates.`;
+    ? "Update checks use a direct internet connection and are paused while Offline Session is enabled. Turn off Offline Session to check for updates."
+    : `Update checks use a direct internet connection and are paused while ${securityProfile === "localOnly" ? "Local PC only" : "Anonymous Cloud only"} is active. Switch Allowed connections to Cloud allowed to check for updates.`;
 
   useEffect(() => {
     mounted.current = true;
@@ -132,7 +134,7 @@ function AutomaticUpdates({ checkNow, onStateUpdated, onOpenSecuritySettings, ch
       {preference.error && <p role="alert" className="text-[12px] text-err">{preference.error}</p>}
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" className="cloak-btn-secondary" disabled={busy || !clearnetAllowed || !isTauriRuntime()} onClick={checkOrInstall}>{available ? "Install and restart" : "Check for updates"}</button>
-        <OutsideLink href={releasesUrl} label={releasesUrl} />
+        <OutsideLink href={releasesUrl} label="Download on GitHub" />
       </div>
       <p role="status" aria-live="polite" className="min-h-[1lh] text-[13px]">{status}</p>
     </>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowUpRight, BookOpen, CheckCircle2, Copy, Cpu, Download, FileCode2, FolderOpen, FolderPlus, Gauge, HardDrive, Hash, Link2, MemoryStick, MessageSquare, Pause, Pin, Play, RefreshCw, Search, Server, ShieldAlert, ShieldCheck, Square, Trash2, X } from "lucide-react";
+import { ArrowUpRight, BookOpen, CheckCircle2, Copy, Download, FileCode2, FolderOpen, FolderPlus, Gauge, HardDrive, Hash, Link2, MessageSquare, Pause, Pin, Play, RefreshCw, Search, Server, ShieldAlert, ShieldCheck, Square, Trash2, X } from "lucide-react";
 import { FREE_MEMORY_OPTS, RESPONSE_EFFORT_META, formatRelativeTime, type AppStateSnapshot, type CrossSeedRepoMatchDto, type CrossSeedScanResultDto, type DiscoveredLocalServerDto, type DiscoveredModelRootDto, type EncryptedKvCacheStatusDto, type EvaluatedMatrixModelDto, type ExtendedEvalSummaryDto, type FreeMemory, type GgufCatalogSnapshotDto, type GgufModelStatusDto, type HfRepoInspectionDto, type HfSearchResponseDto, type LocalTorrentInspectDto, type ManagedLlamaStatusDto, type ModelArtifactDto, type ModelDownloadProgressEvent, type ModelShareStatusDto, type ModelUpdateInfoDto, type OfflineReadinessReportDto, type OpenFaceBrowseResponseDto, type OpenFaceSelectionDto, type OpenFaceSnapshotSyncDto, type PinnedArtifactStoreDto, type PirateFaceHomeDto, type PirateFaceLookupDto, type PlatformIsolationPostureDto, type ProfileComparisonReportDto, type RagFolderDto, type RagHitDto, type RagIndexSize, type ResponseEffort, type RewordingModelDto, type Sha256ProvenanceResponseDto, type UnfilteredAdapterDto, type UserModelOverridesReportDto } from "../types/cloak";
 import { downloadWord, errText, formatBytes, formatBytesProgress, formatGbValue, formatGib, formatInt } from "../lib/format";
 export { downloadWord, formatBytesProgress } from "../lib/format";
@@ -7,12 +7,16 @@ import { useKeyedAsync, usePolling, useTauriEvent } from "../lib/hooks";
 import { cloakIpc, isTauriRuntime, pickFolderDialog, pickLocalFile, plural } from "../lib/ipc";
 import { fileManagerLabel } from "../lib/platform";
 import { MODEL_CANDIDATES, candidateResources } from "../lib/modelCandidates";
-import { ConfirmModal, Disclosure, Modal, SegmentedControl, StatusPill } from "../components/Controls";
-import { AlertBanner, CollapsiblePills, ConfirmActionBar, FormRow, ProgressBar, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
+import { ConfirmModal, Disclosure, ExternalBrowserConfirmModal, Modal, SegmentedControl, StatusPill } from "../components/Controls";
+import { OutsideLink } from "../components/Feedback";
+import { AlertBanner, CollapsiblePills, ConfirmActionBar, CopyButton, FormRow, ProgressBar, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 
 const STANDARD_SERVERS = ["Ollama", "LM Studio", "llama-server", "Splash", "Jan"];
 const ROLE_LABELS: Record<string, string> = { everyday: "Everyday", fastSmall: "Fast & small", codingTools: "Coding & tools", specialist: "Specialist" };
 const GGUF_BADGE: Record<string, string> = { vision: "Vision", audio: "Audio", embeddings: "Embeddings", decision: "Decision", speculative: "Speculative", moe: "MoE" };
+const CHECK_OUTCOME: Record<string, string> = { passed: "Passed", failed: "Failed", skipped: "Skipped" };
+const TRANSFER_PHASE: Record<string, string> = { checking: "Checking…", starting: "Starting…", downloading: "Downloading", verifying: "Verifying…", stopping: "Stopping…", seeding: "Sharing", completed: "Completed", failed: "Failed", cancelled: "Cancelled", stopped: "Stopped" };
+const HEALTH_LABEL: Record<string, string> = { endangered: "Low availability", vulnerable: "Limited peers", healthy: "Available" };
 const hostPort = (u: string) => { try { return new URL(u).host; } catch { return u; } };
 
 const ProgressBarRow = ({ label, word, bytes, total, paused }: { label: string; word: string; bytes: number; total: number; paused: boolean }) => (
@@ -21,7 +25,11 @@ const ProgressBarRow = ({ label, word, bytes, total, paused }: { label: string; 
     <span className="shrink-0">{word} · {formatBytesProgress(bytes, total)}</span>
   </div>
 );
-const HfLink = ({ repo, label, className = "" }: { repo: string; label: string; className?: string }) => <a href={`https://huggingface.co/${repo}`} target="_blank" rel="noreferrer" aria-label={label} className={`inline-flex items-center gap-0.5 font-mono-cloak text-[11px] text-sec underline-offset-2 hover:underline break-all ${className}`}>https://huggingface.co/{repo}<ArrowUpRight aria-hidden="true" className="h-3 w-3 shrink-0" /></a>;
+const InlineExternalLink = ({ href, text, label, className = "" }: { href: string; text: string; label?: string; className?: string }) => {
+  const [confirmUrl, setConfirmUrl] = useState<string | null>(null);
+  return <><a href={href} target="_blank" rel="noreferrer" aria-label={label} title={href} onClick={(e) => { if (/^https?:\/\//i.test(href)) { e.preventDefault(); setConfirmUrl(href); } }} className={`inline-flex items-center gap-0.5 text-[11px] text-sec underline-offset-2 hover:underline break-all ${className}`}>{text}<ArrowUpRight aria-hidden="true" className="h-3 w-3 shrink-0" /></a><ExternalBrowserConfirmModal url={confirmUrl} onClose={() => setConfirmUrl(null)} /></>;
+};
+const HfLink = ({ repo, label, className = "" }: { repo: string; label: string; className?: string }) => <InlineExternalLink href={`https://huggingface.co/${repo}`} text={repo} label={label} className={`font-mono-cloak ${className}`} />;
 const PauseCancel = ({ name, onPause, onCancel }: { name: string; onPause: () => void; onCancel: () => void }) => (<><button type="button" aria-label={`Pause ${name}`} onClick={onPause} className="cloak-btn-secondary inline-flex items-center gap-1"><Pause aria-hidden="true" className="h-3 w-3" />Pause</button><button type="button" aria-label={`Cancel ${name}`} onClick={onCancel} className="cloak-btn-secondary inline-flex items-center gap-1"><X aria-hidden="true" className="h-3.5 w-3.5" />Cancel</button></>);
 const SettingRow = ({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) => <div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0 flex-1"><p className="text-[13px] font-medium">{title}</p><p className="mt-0.5 min-w-0 truncate text-[12px] text-sec" title={subtitle}>{subtitle}</p></div><div className="w-[300px] max-w-full">{children}</div></div>;
 
@@ -153,40 +161,20 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
       <div key={model.id} className={`rounded-[8px] p-3.5 space-y-2.5 border ${running || selected ? "bg-subtle border-strong" : "bg-card border-hairline"}`}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">{ROLE_LABELS[model.role] ?? model.role}</span><span className="text-[13.5px] font-semibold [overflow-wrap:anywhere]">{model.name}</span>
-              {(model.recommended || model.hardwareRecommended || recSet.has(model.id)) && <StatusPill tone="green">Recommended</StatusPill>}
-              {model.isUserOverride && <StatusPill tone="neutral">models.user.toml</StatusPill>}
-              {update?.updateAvailable && <StatusPill tone="amber">Publisher change{update.deltaBytes > 0 && " · " + formatBytes(update.deltaBytes)}</StatusPill>}
-              {catalog?.memoryGb != null && catalog.memoryGb < model.needsMemoryGb && <span className="inline-flex" title="Needs more memory than this PC has"><StatusPill tone="amber">Needs {formatGbValue(model.needsMemoryGb)} RAM</StatusPill></span>}
-              {running ? <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Serving</StatusPill> : model.installed && <StatusPill tone="neutral">Installed</StatusPill>}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">{ROLE_LABELS[model.role] ?? model.role}</span><span className="text-[13.5px] font-semibold [overflow-wrap:anywhere]" title={[model.quant, model.sha256Prefix ? `SHA-256: ${model.sha256Prefix}` : ""].filter(Boolean).join(" · ") || undefined}>{model.name}</span>
+              {(model.recommended || model.hardwareRecommended || recSet.has(model.id)) && <span className="text-[11px] font-medium text-ok">Recommended</span>}{model.isUserOverride && <span className="rounded bg-subtle px-1.5 py-0.5 text-[10.5px] font-medium text-sec" title="From custom model list">Custom</span>}
+              {update?.updateAvailable && <StatusPill tone="amber">Update available{update.deltaBytes > 0 && " · " + formatBytes(update.deltaBytes)}</StatusPill>}{catalog?.memoryGb != null && catalog.memoryGb < model.needsMemoryGb && <span className="inline-flex" title="Needs more memory than this PC has"><StatusPill tone="amber">Needs {formatGbValue(model.needsMemoryGb)} RAM</StatusPill></span>}{running && <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Running</StatusPill>}
             </div>
-            <p className="text-[12px] text-sec [overflow-wrap:anywhere]">{model.quant}{model.sha256Prefix ? ` · sha256:${model.sha256Prefix}` : ""}{!model.isUserOverride && <> · <HfLink repo={model.repo} label={`View ${model.name} on Hugging Face`} /></>}</p>
+            {!model.isUserOverride && <p className="text-[11.5px] text-sec [overflow-wrap:anywhere]" title={[model.quant, model.sha256Prefix ? `SHA-256: ${model.sha256Prefix}` : ""].filter(Boolean).join(" · ") || undefined}><HfLink repo={model.repo} label={`View ${model.name} on Hugging Face`} /></p>}
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            <button type="button" disabled={catOp.isBusy(`pin:${model.id}`)} aria-label={`${pinned ? "Unpin" : "Pin"} ${model.name}`} title={pinned ? "Unpin favorite" : "Pin to top"}
-              onClick={() => void catOp.run(`pin:${model.id}`, async () => { const next = await cloakIpc.togglePinLocalModel(model.id); setMeta((p) => ({ ...p, pin: next })); onAnnounce(`${next.includes(model.id) ? "Pinned" : "Unpinned"} ${model.name}`); await refreshCatalog(); })}
-              className={`cloak-btn-secondary inline-flex items-center gap-1 ${pinned ? "border-strong text-ink" : ""}`}>
-              <Pin aria-hidden="true" className="h-3 w-3" />{pinned ? "Pinned" : "Pin"}
-            </button>
-            {model.installed ? (
-              <>
-                {running ? (
-                  <button type="button" disabled={llamaBusy} onClick={stopLlama} className="cloak-btn-secondary inline-flex items-center gap-1"><Square aria-hidden="true" className="h-3 w-3" />Stop</button>
-                ) : (
-                  <button type="button" aria-label={`Start ${model.name}`} disabled={llamaBusy || !runnable}
-                    title={catalog?.llamaServerAvailable ? "Run this model on this PC" : "Engine unavailable"} onClick={() => startLlama(model)} className="cloak-btn-primary inline-flex items-center gap-1">
-                    <Play aria-hidden="true" className="h-3 w-3" />Start model
-                  </button>
-                )}
-                <button type="button" aria-label={`Chat with ${model.name}`} disabled={!runnable || catOp.isBusy(`chat:${model.id}`)} title={catalog?.llamaServerAvailable ? `Select ${model.name} and start a Local Chat.` : "Engine unavailable"} onClick={chatWithModel} className="cloak-btn-secondary inline-flex items-center gap-1">
-                  <MessageSquare aria-hidden="true" className="h-3 w-3" />Chat
-                </button>
-                <button type="button" disabled={deleting || running} aria-label={`Delete ${model.name}`} title={running ? "Stop the model before deleting it" : "Delete from this PC"} onClick={deleteModel} className="cloak-btn-secondary inline-flex items-center gap-1">
-                  <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{deleting ? "Deleting…" : "Delete"}
-                </button>
-              </>
-            ) : downloading ? (
+            <button type="button" disabled={catOp.isBusy(`pin:${model.id}`)} aria-label={`${pinned ? "Unpin" : "Pin"} ${model.name}`} title={pinned ? "Unpin favorite" : "Pin to top"} onClick={() => void catOp.run(`pin:${model.id}`, async () => { const next = await cloakIpc.togglePinLocalModel(model.id); setMeta((p) => ({ ...p, pin: next })); onAnnounce(`${next.includes(model.id) ? "Pinned" : "Unpinned"} ${model.name}`); await refreshCatalog(); })} className={`cloak-btn-secondary inline-flex items-center gap-1 ${pinned ? "border-strong text-ink" : ""}`}><Pin aria-hidden="true" className="h-3 w-3" />{pinned ? "Pinned" : "Pin"}</button>
+            {model.installed ? <>
+              <button type="button" aria-label={`Chat with ${model.name}`} disabled={!runnable || catOp.isBusy(`chat:${model.id}`)} title={catalog?.llamaServerAvailable ? `Select ${model.name} and start a Local Chat.` : "Engine unavailable"} onClick={chatWithModel} className="cloak-btn-primary inline-flex items-center gap-1"><MessageSquare aria-hidden="true" className="h-3 w-3" />Chat</button>
+              {running ? <button type="button" disabled={llamaBusy} onClick={stopLlama} className="cloak-btn-secondary inline-flex items-center gap-1"><Square aria-hidden="true" className="h-3 w-3" />Stop</button> : <button type="button" aria-label={`Start ${model.name}`} disabled={llamaBusy || !runnable} title={catalog?.llamaServerAvailable ? "Start this model in the background" : "Engine unavailable"} onClick={() => startLlama(model)} className="cloak-btn-secondary inline-flex items-center gap-1"><Play aria-hidden="true" className="h-3 w-3" />Start</button>}
+              <button type="button" disabled={deleting || running} aria-label={`Delete ${model.name}`} title={running ? "Stop the model before deleting it" : "Delete from this PC"} onClick={deleteModel} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{deleting ? "Deleting…" : "Delete"}</button>
+            </> : downloading ? (
               <PauseCancel name={model.name} onPause={() => pauseById(model.id, model.name, catOp.setError)} onCancel={() => setCancelling(model)} />
             ) : (
               <>
@@ -211,19 +199,18 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
   };
 
   return (
-    <div className={embedded ? "space-y-5" : "mx-auto max-w-[860px] space-y-5 pb-8"}>
+    <div className={`${embedded ? "space-y-5" : "mx-auto max-w-[860px] space-y-5 pb-8"} select-text`}>
       {!embedded && <header className="space-y-1"><h1 className="text-[22px] font-semibold tracking-tight">Local Models</h1></header>}
-      <SectionCard headingId="gguf-catalog-heading" title="Built-in Models" className="p-5 space-y-4" actions={<>
-        <StatusPill tone={catalog?.gpuBackend && !/^(cpu|detecting)/i.test(catalog.gpuBackend) ? "green" : "neutral"} icon={<Cpu aria-hidden="true" className="h-3 w-3" />}>{catalog?.gpuBackend ?? "Detecting GPU…"}</StatusPill>
-        {catalog?.memoryGb != null && <StatusPill tone="neutral" icon={<MemoryStick aria-hidden="true" className="h-3 w-3" />}>{catalog.memoryGb} GB RAM</StatusPill>}
-        {catalog?.freeDiskBytes != null && <StatusPill tone="neutral" icon={<HardDrive aria-hidden="true" className="h-3 w-3" />}>{formatGib(catalog.freeDiskBytes)} Disk Free</StatusPill>}
-        <StatusPill tone={catalog?.llamaServerAvailable ? "green" : "amber"}>{catalog?.llamaServerAvailable ? "Engine ready" : "Engine unavailable"}</StatusPill>
+      <SectionCard headingId="gguf-catalog-heading" title="Built-in Models"
+        subtitle={[catalog?.gpuBackend ?? "Detecting GPU…", catalog?.memoryGb != null ? `${catalog.memoryGb} GB RAM` : null, catalog?.freeDiskBytes != null ? `${formatGib(catalog.freeDiskBytes)} free` : null, catalog?.llamaServerAvailable ? "Engine ready" : null].filter(Boolean).join(" · ")}
+        badge={catalog && !catalog.llamaServerAvailable ? <StatusPill tone="amber">Engine unavailable</StatusPill> : undefined}
+        className="p-5 space-y-4" actions={
         <button type="button" disabled={!canCheckUpdates || !installedIds || catOp.isBusy("updates")}
           title="Compare the publisher’s files on Hugging Face with the versions in this Cloak release."
           onClick={() => runUpdateCheck(true)} className="cloak-btn-secondary inline-flex items-center gap-1">
           <RefreshCw aria-hidden="true" className={`h-3 w-3 ${catOp.isBusy("updates") ? "animate-spin" : ""}`} />{catOp.isBusy("updates") ? "Checking…" : "Check Updates"}
         </button>
-      </>}>
+      }>
         {llama && (
           <SubtlePanel className="flex min-h-[54px] items-center justify-between gap-3 px-3.5 py-2.5 text-[12.5px]">
             <div className="flex items-center gap-2 min-w-0"><span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${llamaStop ? "bg-warn" : llama.running ? "bg-ok" : "bg-muted"}`} />{llamaStop ? <p className="min-w-0 leading-4 line-clamp-2" title={`${llamaStop.title} ${llamaStop.remedy}`}><span className="font-medium">{llamaStop.title}</span> <span className="text-sec">{llamaStop.remedy}</span></p> : <span className="min-w-0 truncate" title={llama.summary}>{llama.summary}</span>}</div>
@@ -260,7 +247,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
             {matrixAdded.map((item) => (
               <div key={`new-${item.model.id}`} className="rounded-[8px] border border-info/50 bg-info-bg/40 p-3 space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2"><StatusPill tone="green">NEW</StatusPill><span className="text-[13px] font-semibold">{item.model.displayName}</span><span className="text-[11.5px] text-sec tabular-nums">{item.fitNote}</span></div>
+                  <div className="flex flex-wrap items-center gap-2"><span className="text-[11px] font-semibold uppercase text-ok">New</span><span className="text-[13px] font-semibold">{item.model.displayName}</span><span className="text-[11.5px] text-sec tabular-nums">{item.fitNote}</span></div>
                   <HfLink repo={item.model.repo} label={`View ${item.model.displayName} on Hugging Face`} className="text-[11.5px]" />
                 </div>
                 <p className="text-[12px] text-sec">{item.model.summary}</p>
@@ -269,32 +256,32 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
             {availableMain.map(renderModelCard)}
           </div>
           {specialistModels.length > 0 && <Disclosure title="More models" subtitle={plural(specialistModels.length, "model", "models")} open={disc.more} onToggle={() => setDisc((p) => ({ ...p, more: !p.more }))}><div className="space-y-2.5">{specialistModels.map(renderModelCard)}</div></Disclosure>}
-          <Disclosure title="Advanced · Overrides & Encrypted KV Cache" subtitle={meta.ovr?.diagnostics.length ? plural(meta.ovr.diagnostics.length, "diagnostic", "diagnostics") : "models.user.toml · XChaCha20 KV"} open={disc.advanced} onToggle={() => setDisc((p) => ({ ...p, advanced: !p.advanced }))}>
+          <Disclosure title="Advanced · Custom Models & Memory Cache" subtitle={meta.ovr?.diagnostics.length ? plural(meta.ovr.diagnostics.length, "issue", "issues") : "Custom list & encrypted cache"} open={disc.advanced} onToggle={() => setDisc((p) => ({ ...p, advanced: !p.advanced }))}>
             <div className="space-y-3.5">
               <SubtlePanel className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="text-[13px] font-medium">Custom Model Overrides (<code className="font-mono-cloak">models.user.toml</code>)</p>
-                    <p className="text-[11.5px] text-sec">Register local GGUFs (e.g. RedCat/ARTEX), draft models, context overrides, and MoE offload ratios.</p>
+                    <p className="text-[13px] font-medium" title="models.user.toml">Custom Model List</p>
+                    <p className="text-[11.5px] text-sec">Add your own local model files or adjust context and memory settings.</p>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button type="button" onClick={() => void refreshCatalog()} className="cloak-btn-secondary">Reload</button>
-                    <button type="button" onClick={() => void catOp.run("ovr", async () => { const ovr = await cloakIpc.openUserModelOverrides(); setMeta((p) => ({ ...p, ovr })); onAnnounce("Opened models.user.toml"); })} className="cloak-btn-primary inline-flex items-center gap-1.5"><FileCode2 aria-hidden="true" className="h-3.5 w-3.5" />Edit models.user.toml</button>
+                    <button type="button" onClick={() => void catOp.run("ovr", async () => { const ovr = await cloakIpc.openUserModelOverrides(); setMeta((p) => ({ ...p, ovr })); onAnnounce("Opened custom model list"); })} className="cloak-btn-primary inline-flex items-center gap-1.5"><FileCode2 aria-hidden="true" className="h-3.5 w-3.5" />Edit Custom List</button>
                   </div>
                 </div>
-                {meta.ovr?.path && <p className="font-mono-cloak min-w-0 truncate text-[11px] text-muted" title={meta.ovr.path}>{meta.ovr.path} · {plural(meta.ovr.overrides.length, "override", "overrides")}</p>}
-                {(meta.ovr?.diagnostics.length ?? 0) > 0 && <AlertBanner tone={meta.ovr!.diagnostics.some((d) => d.severity === "error") ? "err" : "warn"} title="models.user.toml diagnostics" icon={<ShieldAlert aria-hidden="true" className="h-4 w-4" />}><ul className="space-y-0.5 font-mono-cloak text-[11px] [overflow-wrap:anywhere]">{meta.ovr!.diagnostics.map((d, i) => <li key={`${d.line}-${d.key}-${i}`}>L{d.line} [{d.severity}] {d.key}: {d.message}</li>)}</ul></AlertBanner>}
+                {meta.ovr?.path && <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-mono-cloak min-w-0 flex-1 truncate text-[11px] text-muted" title={meta.ovr.path}>{meta.ovr.path} · {plural(meta.ovr.overrides.length, "entry", "entries")}</p><CopyButton value={meta.ovr.path} label="Copy path" onAnnounce={onAnnounce} announceMsg="Copied custom model list path" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" /></div>}
+                {(meta.ovr?.diagnostics.length ?? 0) > 0 && <AlertBanner tone={meta.ovr!.diagnostics.some((d) => d.severity === "error") ? "err" : "warn"} title="Custom model list issues" icon={<ShieldAlert aria-hidden="true" className="h-4 w-4" />}><ul className="space-y-0.5 font-mono-cloak text-[11px] [overflow-wrap:anywhere]">{meta.ovr!.diagnostics.map((d, i) => <li key={`${d.line}-${d.key}-${i}`}>L{d.line} [{d.severity}] {d.key}: {d.message}</li>)}</ul></AlertBanner>}
               </SubtlePanel>
               {meta.kv && (
                 <SubtlePanel className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-[13px] font-medium">Encrypted KV Prefix Cache (XChaCha20-Poly1305)</p>
-                      <p className="text-[11.5px] tabular-nums text-sec">Mode: <strong>{meta.kv.mode === "sealed" ? "OS-sealed persistent" : "Ephemeral session key"}</strong> · {plural(meta.kv.entryCount, "prefix", "prefixes")} · {formatBytes(meta.kv.usedBytes)} / {formatBytes(meta.kv.maxBytes)}</p>
+                      <p className="text-[13px] font-medium" title="Encrypted KV prefix cache (XChaCha20-Poly1305)">Encrypted Memory Cache</p>
+                      <p className="text-[11.5px] tabular-nums text-sec">Mode: <strong>{meta.kv.mode === "sealed" ? "Saved across restarts" : "Cleared on quit"}</strong> · {plural(meta.kv.entryCount, "cached prompt", "cached prompts")} · {formatBytes(meta.kv.usedBytes)} / {formatBytes(meta.kv.maxBytes)}</p>
                     </div>
-                    <button type="button" disabled={kvBusy} onClick={() => void catOp.run("kv", async () => { const res = await cloakIpc.shredKvCache(); setMeta((p) => ({ ...p, kv: res.status })); onAnnounce(`Shredded ${plural(res.shreddedCount, "KV cache entry", "KV cache entries")}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{kvBusy ? "Shredding…" : "Shred Now"}</button>
+                    <button type="button" disabled={kvBusy} onClick={() => void catOp.run("kv", async () => { const res = await cloakIpc.shredKvCache(); setMeta((p) => ({ ...p, kv: res.status })); onAnnounce(`Cleared ${plural(res.shreddedCount, "cached entry", "cached entries")}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />{kvBusy ? "Clearing…" : "Clear Cache"}</button>
                   </div>
-                  <ToggleRow title="Persist encrypted KV cache across restarts" description="Default is ephemeral (wiped on quit, chat delete, or Emergency Local Lock). Turning this on seals the cache key in your OS vault." checked={meta.kv.mode === "sealed"} disabled={kvBusy} onChange={(s) => void catOp.run("kv", async () => { const kv = await cloakIpc.setKvCachePersistent(s); setMeta((p) => ({ ...p, kv })); onAnnounce(s ? "KV prefix cache switched to OS-sealed persistent mode" : "KV prefix cache switched to ephemeral mode"); })} bordered />
+                  <ToggleRow title="Keep encrypted cache after restart" description="By default, cached prompt memory is wiped when you quit, delete a chat, or trigger Emergency Lock. Turn this on to keep it encrypted with your OS vault." checked={meta.kv.mode === "sealed"} disabled={kvBusy} onChange={(s) => void catOp.run("kv", async () => { const kv = await cloakIpc.setKvCachePersistent(s); setMeta((p) => ({ ...p, kv })); onAnnounce(s ? "Encrypted memory cache will persist across restarts" : "Encrypted memory cache will clear on quit"); })} bordered />
                 </SubtlePanel>
               )}
             </div>
@@ -304,10 +291,10 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
               const fits = catalog?.memoryGb == null || catalog.memoryGb >= m.needsMemoryGb;
               return (
                 <li key={m.id} className={`space-y-0.5 ${fits ? "" : "opacity-78"}`}>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="text-[13px] font-medium [overflow-wrap:anywhere]">{m.name}</span>
-                    <StatusPill tone={m.experimental ? "amber" : "neutral"}>{m.experimental ? "Experimental" : "Eval candidate"}</StatusPill>
-                    {!fits && <StatusPill tone="amber">Needs ≥{formatGbValue(m.needsMemoryGb)}</StatusPill>}
+                    <span className={`text-[11px] font-medium ${m.experimental ? "text-warn" : "text-muted"}`}>{m.experimental ? "Experimental" : "Under review"}</span>
+                    {!fits && <span className="text-[11px] font-medium text-warn">Needs ≥{formatGbValue(m.needsMemoryGb)}</span>}
                     <HfLink repo={m.repo} label={`View ${m.repo} on Hugging Face`} className="ml-auto text-[12px]" />
                   </div>
                   <p className="text-[12px] tabular-nums text-sec">{m.role} · {candidateResources(m)} · {m.engine}</p>
@@ -318,7 +305,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
             <p className="text-[12px] text-sec">Candidates are checked for task completion, speed, peak memory, loops and cancelling before they join Built-in Models. Cloak does not download or run them yet.</p>
           </Disclosure>
         </>)}
-        {catalog?.modelsDir && <p className="font-mono-cloak text-[11px] min-w-0 truncate text-muted" title={catalog.modelsDir}>Models folder: {catalog.modelsDir}</p>}
+        {catalog?.modelsDir && <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-mono-cloak text-[11px] min-w-0 flex-1 truncate text-muted" title={catalog.modelsDir}>Models folder: {catalog.modelsDir}</p><CopyButton value={catalog.modelsDir} label="Copy path" onAnnounce={onAnnounce} announceMsg="Copied models folder path" className="cloak-btn-secondary py-0.5 px-2 text-[11px]" /></div>}
       </SectionCard>
 
       <ModelStudioSection state={state} localServers={localServers} onStateUpdated={onStateUpdated} onAnnounce={onAnnounce} />
@@ -330,7 +317,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
           return (
             <div className="rounded-[8px] border border-hairline bg-card p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1 space-y-1"><div className="flex flex-wrap items-center gap-2"><span className="text-[13.5px] font-semibold">{rewording.name}</span>{rewording.state === "installed" && <StatusPill tone="neutral">Installed</StatusPill>}</div>{rewording.blocked && <p className="text-[12px] text-sec">{rewording.blocked}</p>}</div>
+                <div className="min-w-0 flex-1 space-y-1"><div className="flex flex-wrap items-center gap-2"><span className="text-[13.5px] font-semibold">{rewording.name}</span>{rewording.state === "installed" && <span className="text-[11.5px] font-medium text-ok">Ready</span>}</div>{rewording.blocked && <p className="text-[12px] text-sec">{rewording.blocked}</p>}</div>
                 <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   {underWay ? (
                     <PauseCancel name={rewording.name} onPause={() => pauseById(rewording.id, rewording.name, rewOp.setError)} onCancel={() => setCancelling(rewording)} />
@@ -373,7 +360,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
         ) : (
           <div className="space-y-2.5">{localServers.map((srv) => (
             <div key={`${srv.kind}-${srv.baseUrl}`} className={`rounded-[8px] border p-3.5 space-y-2.5 ${srv.active ? "bg-subtle border-strong" : "bg-card border-hairline"}`}>
-              <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex flex-wrap items-center gap-2"><Server aria-hidden="true" className="h-4 w-4 shrink-0 text-sec" /><span className="text-[13.5px] font-semibold">{srv.kind}</span><StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>{srv.active ? "Active" : "Live"}</StatusPill>{srv.executionLocality !== "verifiedOnDevice" && <StatusPill tone="amber">External API · locality unverified</StatusPill>}<code className="font-mono-cloak tabular-nums rounded-[5px] border border-hairline bg-subtle px-2 py-0.5 text-[11.5px] text-sec">{hostPort(srv.baseUrl)}</code></div><span className="tabular-nums text-[11.5px] text-muted">{plural(srv.models.length, "model", "models")}</span></div>
+              <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex flex-wrap items-center gap-2"><Server aria-hidden="true" className="h-4 w-4 shrink-0 text-sec" /><span className="text-[13.5px] font-semibold">{srv.kind}</span><span className="text-[11.5px] font-medium text-ok">{srv.active ? "Active" : "Live"}</span>{srv.executionLocality !== "verifiedOnDevice" && <StatusPill tone="amber">External API · locality unverified</StatusPill>}<code className="font-mono-cloak tabular-nums rounded-[5px] border border-hairline bg-subtle px-2 py-0.5 text-[11.5px] text-sec">{hostPort(srv.baseUrl)}</code></div><span className="tabular-nums text-[11.5px] text-muted">{plural(srv.models.length, "model", "models")}</span></div>
               {srv.localityNote && <p className="text-[11.5px] text-sec">{srv.localityNote}</p>}
               {!srv.models.length ? <p className="text-[12px] text-muted">This server has no models loaded yet.</p> : (
                 <div className="flex flex-wrap gap-2">{srv.models.map((m) => {
@@ -440,43 +427,43 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
       onAnnounce(`Pinned ${art.displayName}`);
     });
   };
-  const verdictTone = (s: string): "green" | "amber" | "neutral" => (s === "supported" ? "green" : s === "unsupported" ? "neutral" : "amber");
+  const verdictClass = (s: string) => (s === "supported" ? "text-ok" : s === "unsupported" ? "text-sec" : "text-warn");
   const verdictLabel = (s: string) => ({ supported: "Supported", experimental: "Experimental", unsupported: "Unsupported", metadataIncomplete: "Metadata incomplete" }[s] ?? s);
   const activeSmokeServer = localServers.find((s) => s.active && s.models.length > 0) ?? localServers.find((s) => s.models.length > 0) ?? null;
 
   return (
-    <SectionCard headingId="studio-heading" title="Import & Pin GGUF Models" className="p-5 space-y-4" actions={<>
+    <SectionCard headingId="studio-heading" title="Import & Test Custom Models" className="p-5 space-y-4" actions={<>
       <button type="button" disabled={op.busy} onClick={() => void op.run("readiness", async () => { setReadiness(await cloakIpc.checkLocalOfflineReadiness("Local chat & notes", false, false)); })} className="cloak-btn-secondary inline-flex items-center gap-1.5">
         <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("readiness") ? "Checking…" : "Offline Check"}
       </button>
-      <button type="button" onClick={() => setShowImportRecipe((v) => !v)} className="cloak-btn-secondary">Import Recipe</button>
+      <button type="button" onClick={() => setShowImportRecipe((v) => !v)} className="cloak-btn-secondary">Import Setup</button>
       <button type="button" disabled={op.isBusy("local")} onClick={() => void importLocal()} className="cloak-btn-secondary inline-flex items-center gap-1.5">
-        <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("local") ? "Inspecting…" : "Import Local GGUF…"}
+        <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("local") ? "Inspecting…" : "Import Local File…"}
       </button>
     </>}>
-      <ToggleRow title="Strict Offline Session" description="Blocks Hugging Face lookup and downloads while keeping installed models, cached metadata, and local GGUF import usable." checked={offline} onChange={(next) => void op.run("offline", async () => { onStateUpdated(await cloakIpc.updateSettings({ offlineSessionEnforced: next })); onAnnounce(next ? "Offline Session enabled" : "Offline Session disabled"); })} />
+      <ToggleRow title="Strict Offline Session" description="Blocks Hugging Face lookup and downloads while keeping installed models, cached metadata, and local model import usable." checked={offline} onChange={(next) => void op.run("offline", async () => { onStateUpdated(await cloakIpc.updateSettings({ offlineSessionEnforced: next })); onAnnounce(next ? "Offline Session enabled" : "Offline Session disabled"); })} />
       <div className="grid gap-2 sm:grid-cols-2">
         <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); inspectRepo(repoInput); }}>
           <input value={repoInput} onChange={(e) => setRepoInput(e.target.value)} disabled={!onlineAllowed || op.busy} placeholder="Inspect HF repo (e.g. Qwen/Qwen3-8B-GGUF)" className="cloak-input flex-1" />
           <button type="submit" disabled={!onlineAllowed || op.busy || !repoInput.trim()} className="cloak-btn-primary">{op.isBusy("inspect") ? "Inspecting…" : "Inspect"}</button>
         </form>
         <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); const q = searchQuery.trim(); if (!q || !onlineAllowed) return; void op.run("search", async () => { setSearchRes(await cloakIpc.searchHfGgufRepos(q, 8)); }); }}>
-          <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} disabled={!onlineAllowed || op.busy} placeholder="Search GGUF repos on Hugging Face…" className="cloak-input flex-1" />
+          <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} disabled={!onlineAllowed || op.busy} placeholder="Search Hugging Face models…" className="cloak-input flex-1" />
           <button type="submit" disabled={!onlineAllowed || op.busy || !searchQuery.trim()} className="cloak-btn-secondary inline-flex items-center gap-1"><Search aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("search") ? "Searching…" : "Search"}</button>
         </form>
       </div>
-      <p className="text-[11.5px] text-sec">{offline ? "Offline Session is enabled. Turn it off above to access Hugging Face; local GGUF import remains available." : state.securityProfile === "anonCloud" ? "Direct Hugging Face lookups are paused under zkAPI only. Switch to Local PC only or Cloud allowed, or import a local GGUF." : "Direct HTTPS lookup to huggingface.co. Chat prompts are never sent."}</p>
+      <p className="text-[11.5px] text-sec">{offline ? "Offline Session is enabled. Turn it off above to access Hugging Face; local model import remains available." : state.securityProfile === "anonCloud" ? "Direct Hugging Face lookups are paused under zkAPI only. Switch to Local PC only or Cloud allowed, or import a local file." : "Direct HTTPS lookup to huggingface.co. Chat prompts are never sent."}</p>
       {op.error && <p role="alert" className="text-[12.5px] text-err">{op.error}</p>}
       {msg && <p className="text-[12px] text-sec">{msg}</p>}
 
       {showImportRecipe && (
         <SubtlePanel className="p-3 space-y-2 text-[12px]">
-          <p className="font-medium">Import Portable Model Recipe (JSON)</p>
-          <p className="text-[11.5px] text-sec">Reproduces another Cloak machine&apos;s pinned revision &amp; execution profile side-by-side (zero weights, prompts, or secrets).</p>
-          <textarea rows={3} value={recipeDraft} onChange={(e) => setRecipeDraft(e.target.value)} placeholder='Paste Cloak recipe JSON…' className="cloak-input font-mono-cloak w-full text-[11px]" />
+          <p className="font-medium">Import Model Setup</p>
+          <p className="text-[11.5px] text-sec">Copies another Cloak machine&apos;s pinned model and settings side-by-side (no weights, prompts, or secrets).</p>
+          <textarea rows={3} value={recipeDraft} onChange={(e) => setRecipeDraft(e.target.value)} placeholder="Paste shared Cloak model setup…" className="cloak-input font-mono-cloak w-full text-[11px]" />
           <div className="flex justify-end gap-1.5">
             <button type="button" onClick={() => setShowImportRecipe(false)} className="cloak-btn-secondary">Cancel</button>
-            <button type="button" disabled={op.busy || !recipeDraft.trim()} onClick={() => void op.run("imprecipe", async () => { const st = await cloakIpc.importModelRecipeBundle(recipeDraft); setPins(st); setRecipeDraft(""); setShowImportRecipe(false); setMsg("Imported portable model recipe side-by-side."); onAnnounce("Imported portable model recipe"); })} className="cloak-btn-primary">Pin Side-by-Side</button>
+            <button type="button" disabled={op.busy || !recipeDraft.trim()} onClick={() => void op.run("imprecipe", async () => { const st = await cloakIpc.importModelRecipeBundle(recipeDraft); setPins(st); setRecipeDraft(""); setShowImportRecipe(false); setMsg("Imported model setup side-by-side."); onAnnounce("Imported model setup"); })} className="cloak-btn-primary">Import &amp; Pin</button>
           </div>
         </SubtlePanel>
       )}
@@ -484,8 +471,8 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
       {readiness && (
         <SubtlePanel className="p-3 space-y-1.5 text-[12px]">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold">Offline Workflow Readiness: {readiness.workflowName}</span>
-            <StatusPill tone={readiness.readyOffline ? "green" : "amber"}>{readiness.readyOffline ? "Ready Offline" : "Action Needed"}</StatusPill>
+            <span className="font-semibold">Offline Readiness: {readiness.workflowName}</span>
+            {readiness.readyOffline ? <span className="text-[11.5px] font-medium text-ok">Ready offline</span> : <StatusPill tone="amber">Action needed</StatusPill>}
           </div>
           <ul className="space-y-1 text-[11.5px]">
             {readiness.items.map((it) => (
@@ -498,10 +485,10 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
 
       {searchRes && searchRes.hits.length > 0 && (
         <div className="space-y-1.5">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">Hugging Face GGUF Results ({searchRes.hits.length})</p>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">Hugging Face Results ({searchRes.hits.length})</p>
           <div className="cloak-subtle divide-y divide-hairline">{searchRes.hits.slice(0, 6).map((h) => (
             <div key={h.repoId} className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
-              <div className="min-w-0"><span className="font-medium">{h.repoId}</span>{h.gated && <span className="ml-2"><StatusPill tone="amber">Gated</StatusPill></span>}<span className="block text-[11px] text-sec tabular-nums">{h.downloads.toLocaleString()} downloads · {h.likes.toLocaleString()} likes</span></div>
+              <div className="min-w-0"><span className="font-medium">{h.repoId}</span>{h.gated && <span className="ml-2 text-[11px] font-medium text-warn">Gated</span>}<span className="block text-[11px] text-sec tabular-nums">{h.downloads.toLocaleString()} downloads · {h.likes.toLocaleString()} likes</span></div>
               <button type="button" disabled={!onlineAllowed || op.busy} onClick={() => { setRepoInput(h.repoId); inspectRepo(h.repoId); }} className="cloak-btn-secondary shrink-0">Inspect</button>
             </div>
           ))}</div>
@@ -511,13 +498,13 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
       {inspection && (
         <SubtlePanel className="p-3.5 space-y-2.5 text-[12px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-[13px]">{inspection.repoId}</span><StatusPill tone={verdictTone(inspection.compatibility.status)}>{verdictLabel(inspection.compatibility.status)}</StatusPill>{inspection.commitSha && <code className="font-mono-cloak text-[11px] text-sec">commit {inspection.commitSha.slice(0, 10)}</code>}</div>
+            <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-[13px]">{inspection.repoId}</span><span className={`text-[11.5px] font-medium ${verdictClass(inspection.compatibility.status)}`}>{verdictLabel(inspection.compatibility.status)}</span>{inspection.commitSha && <code className="font-mono-cloak text-[11px] text-sec">rev {inspection.commitSha.slice(0, 10)}</code>}</div>
             <HfLink repo={inspection.repoId} label={`Open ${inspection.repoId} on Hugging Face`} />
           </div>
           {inspection.gatedNotice && <p className="text-warn">{inspection.gatedNotice}</p>}
           {"reason" in inspection.compatibility && <p className="text-sec">{inspection.compatibility.reason}</p>}
           {inspection.candidates.length > 1 && (
-            <select aria-label="GGUF variant" value={selectedCand} onChange={(e) => { setSelectedCand(e.target.value); inspectRepo(inspection.repoId, e.target.value); }} className="cloak-input w-full">
+            <select aria-label="Model file variant" value={selectedCand} onChange={(e) => { setSelectedCand(e.target.value); inspectRepo(inspection.repoId, e.target.value); }} className="cloak-input w-full">
               {inspection.candidates.map((c) => <option key={c.id} value={c.id}>{c.quantLabel} · {c.filename}{c.splitShardCount > 1 ? ` (${c.splitShardCount} shards)` : ""}</option>)}
             </select>
           )}
@@ -525,16 +512,16 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
             const art = inspection.selectedArtifact, cand = inspection.candidates.find((c) => c.id === (selectedCand || inspection.selectedCandidateId));
             return (
               <div className="space-y-1.5">
-                {art.resourceEstimate.downloadBytesKnown != null && <p className="text-sec tabular-nums">Download size: <strong>{formatBytes(art.resourceEstimate.downloadBytesKnown)}</strong>{art.resourceEstimate.hasMissingFileSizes ? " (partial sizes)" : ""}{art.splitShardCount > 1 ? ` · ${art.splitShardCount} split shards` : ""}{art.hasMmprojSibling ? " + vision mmproj" : ""}</p>}
+                {art.resourceEstimate.downloadBytesKnown != null && <p className="text-sec tabular-nums">Download size: <strong>{formatBytes(art.resourceEstimate.downloadBytesKnown)}</strong>{art.resourceEstimate.hasMissingFileSizes ? " (partial sizes)" : ""}{art.splitShardCount > 1 ? ` · ${art.splitShardCount} parts` : ""}{art.hasMmprojSibling ? " + vision support" : ""}</p>}
                 <p className="text-sec tabular-nums">{art.resourceEstimate.fitSummary}</p>
-                <p className="text-[11px] text-muted">Performance: {art.resourceEstimate.performanceStatus}{inspection.inspectStats ? ` · Bounded inspection: ${inspection.inspectStats.requestsUsed} Range req (${formatBytes(inspection.inspectStats.bytesFetched)})` : ""}</p>
+                <p className="text-[11px] text-muted" title={inspection.inspectStats ? `Checked via ${inspection.inspectStats.requestsUsed} bounded requests (${formatBytes(inspection.inspectStats.bytesFetched)})` : undefined}>Performance: {art.resourceEstimate.performanceStatus}</p>
                 <div className="flex flex-wrap gap-2 pt-1">
                   {cand && cand.downloadSpecs.length > 0 && inspection.compatibility.status !== "unsupported" && !inspection.gated ? (
                     <button type="button" disabled={op.busy || !onlineAllowed} onClick={() => void op.run("install", async () => { const store = await cloakIpc.installHfModelArtifact(art, cand.downloadSpecs); setPins(store); setMsg(`Installed & verified ${art.displayName} side-by-side.`); onAnnounce(`Installed ${art.displayName}`); })} className="cloak-btn-primary inline-flex items-center gap-1.5">
-                      <Download aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("install") ? "Installing…" : "Install & Pin Side-by-Side"}
+                      <Download aria-hidden="true" className="h-3.5 w-3.5" />{op.isBusy("install") ? "Installing…" : "Install & Pin"}
                     </button>
                   ) : inspection.compatibility.status !== "unsupported" && (
-                    <button type="button" disabled={op.busy} onClick={() => void op.run("pin", async () => { setPins(await cloakIpc.pinModelArtifact(art)); setMsg(`Pinned ${art.displayName} side-by-side.`); })} className="cloak-btn-secondary">Pin Metadata Side-by-Side</button>
+                    <button type="button" disabled={op.busy} onClick={() => void op.run("pin", async () => { setPins(await cloakIpc.pinModelArtifact(art)); setMsg(`Pinned ${art.displayName} side-by-side.`); })} className="cloak-btn-secondary">Pin Metadata</button>
                   )}
                 </div>
               </div>
@@ -545,28 +532,32 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
 
       {pins && pins.artifacts.length > 0 && (
         <div className="space-y-2">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">Pinned Configurations ({pins.artifacts.length})</p>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-muted">Pinned Models ({pins.artifacts.length})</p>
           {pins.artifacts.map((art: ModelArtifactDto) => {
             const active = pins.activeArtifactId === art.artifactId;
             const prof = pins.profiles.find((p) => p.artifactId === art.artifactId);
             const run = [...pins.evaluations].reverse().find((e) => e.artifactId === art.artifactId && (!prof || e.profileFingerprint === prof.fingerprint));
+            const passedCount = run ? run.checks.filter((c) => c.outcome === "passed").length : 0, failedCount = run ? run.checks.filter((c) => c.outcome === "failed").length : 0;
             return (
               <div key={art.artifactId} className={`rounded-[8px] border p-3 space-y-1.5 text-[12px] ${active ? "bg-subtle border-strong" : "bg-card border-hairline"}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2"><span className="font-semibold">{art.displayName}</span><StatusPill tone={verdictTone(art.compatibility.status)}>{verdictLabel(art.compatibility.status)}</StatusPill>{active && <StatusPill tone="green">Active for Connected Apps</StatusPill>}</div>
+                  <div className="flex flex-wrap items-center gap-2"><span className="font-semibold">{art.displayName}</span><span className={`text-[11.5px] font-medium ${verdictClass(art.compatibility.status)}`}>{verdictLabel(art.compatibility.status)}</span>{active && <StatusPill tone="green">Active</StatusPill>}</div>
                   <div className="flex items-center gap-1.5">
                     {!active && <button type="button" onClick={() => void op.run(`act:${art.artifactId}`, async () => { setPins(await cloakIpc.setActivePinnedModelArtifact(art.artifactId)); onAnnounce(`Active Connected Apps model set to ${art.displayName}`); })} className="cloak-btn-secondary">Set Active</button>}
-                    <button type="button" disabled={!activeSmokeServer || op.busy} title={activeSmokeServer ? `Run Quick Smoke Check on ${activeSmokeServer.baseUrl}` : "Start a local server first"} onClick={() => activeSmokeServer && void op.run(`smoke:${art.artifactId}`, async () => { await cloakIpc.runLocalModelSmokeCheck(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId, true); await refreshPins(); onAnnounce(`Smoke check recorded for ${art.displayName}`); })} className="cloak-btn-secondary">{op.isBusy(`smoke:${art.artifactId}`) ? "Checking…" : "Quick Smoke Check"}</button>
-                    <button type="button" disabled={!activeSmokeServer || op.busy} title="Warmup + 3 timed samples + JSON & tool fixtures" onClick={() => activeSmokeServer && void op.run(`ext:${art.artifactId}`, async () => { const s = await cloakIpc.runLocalModelExtendedEval(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId); setExtSummary((p) => ({ ...p, [art.artifactId]: s })); await refreshPins(); setMsg(`Extended bench complete for ${art.displayName} (${s.samplesCollected} samples, p50 ${s.p50Ms ?? "—"} ms).`); onAnnounce(`Extended bench recorded for ${art.displayName}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Gauge aria-hidden="true" className="h-3 w-3" />{op.isBusy(`ext:${art.artifactId}`) ? "Running…" : "Extended Bench"}</button>
-                    <button type="button" disabled={op.busy} title="Copy secret-free portable recipe JSON for another Cloak machine" onClick={() => void op.run(`exp:${art.artifactId}`, async () => { const json = await cloakIpc.exportModelRecipeBundle(art.artifactId); await navigator.clipboard.writeText(json).catch(() => undefined); setMsg(`Copied portable recipe for ${art.displayName} (zero weights, prompts, or secrets).`); onAnnounce(`Copied recipe for ${art.displayName}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Copy aria-hidden="true" className="h-3 w-3" />Recipe</button>
+                    <button type="button" disabled={!activeSmokeServer || op.busy} title={activeSmokeServer ? `Run Quick Health Check on ${activeSmokeServer.baseUrl}` : "Start a local server first"} onClick={() => activeSmokeServer && void op.run(`smoke:${art.artifactId}`, async () => { await cloakIpc.runLocalModelSmokeCheck(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId, true); await refreshPins(); onAnnounce(`Health check recorded for ${art.displayName}`); })} className="cloak-btn-secondary">{op.isBusy(`smoke:${art.artifactId}`) ? "Checking…" : "Quick Health Check"}</button>
+                    <button type="button" disabled={!activeSmokeServer || op.busy} title="Runs warmup, 3 timed samples, and structured output checks" onClick={() => activeSmokeServer && void op.run(`ext:${art.artifactId}`, async () => { const s = await cloakIpc.runLocalModelExtendedEval(activeSmokeServer.baseUrl, activeSmokeServer.models[0], art.artifactId); setExtSummary((p) => ({ ...p, [art.artifactId]: s })); await refreshPins(); setMsg(`Speed test complete for ${art.displayName} (${s.samplesCollected} samples, p50 ${s.p50Ms ?? "—"} ms).`); onAnnounce(`Speed test recorded for ${art.displayName}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Gauge aria-hidden="true" className="h-3 w-3" />{op.isBusy(`ext:${art.artifactId}`) ? "Testing…" : "Speed Test"}</button>
+                    <button type="button" disabled={op.busy} title="Copy shareable setup for another Cloak machine (no weights, prompts, or secrets)" onClick={() => void op.run(`exp:${art.artifactId}`, async () => { const json = await cloakIpc.exportModelRecipeBundle(art.artifactId); await navigator.clipboard.writeText(json).catch(() => undefined); setMsg(`Copied model setup for ${art.displayName} (no weights, prompts, or secrets).`); onAnnounce(`Copied setup for ${art.displayName}`); })} className="cloak-btn-secondary inline-flex items-center gap-1"><Copy aria-hidden="true" className="h-3 w-3" />Copy Setup</button>
                     <button type="button" aria-label={`Remove pin ${art.displayName}`} onClick={() => void op.run(`rm:${art.artifactId}`, async () => { setPins(await cloakIpc.removePinnedModelArtifact(art.artifactId)); })} className="cloak-btn-secondary"><Trash2 aria-hidden="true" className="h-3.5 w-3.5" /></button>
                   </div>
                 </div>
                 <p className={`text-[11.5px] ${art.filesVerified ? "text-ok" : "text-sec"}`}>{art.badgeText}</p>
                 <p className="text-[11.5px] text-sec tabular-nums">{art.resourceEstimate.fitSummary}</p>
                 {run ? (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">{run.checks.map((c) => <StatusPill key={c.id} tone={c.outcome === "passed" ? "green" : c.outcome === "failed" ? "amber" : "neutral"}>{c.title}: {c.outcome}</StatusPill>)}{run.tokPerSec != null && <span className="text-[11px] tabular-nums text-sec">{run.tokPerSec.toFixed(1)} tok/s</span>}{extSummary[art.artifactId]?.p50Ms != null && <span className="text-[11px] tabular-nums text-muted">p50 {extSummary[art.artifactId].p50Ms} ms · p95 {extSummary[art.artifactId].p95Ms ?? "—"} ms</span>}</div>
-                ) : <p className="text-[11px] text-muted">Performance: Not measured on this device under current profile.</p>}
+                  <div className="space-y-1 pt-0.5 text-[11.5px] tabular-nums">
+                    <p className={failedCount > 0 ? "text-warn font-medium" : "text-ok font-medium"}>Health check: {passedCount}/{run.checks.length} passed{run.tokPerSec != null ? <span className="font-normal text-sec"> · {run.tokPerSec.toFixed(1)} tok/s</span> : ""}{extSummary[art.artifactId]?.p50Ms != null ? <span className="font-normal text-muted"> · median {extSummary[art.artifactId].p50Ms} ms</span> : ""}</p>
+                    {run.checks.length > 0 && <details className="text-[11px] text-sec"><summary className="block w-full cursor-pointer font-medium text-sec hover:text-ink">Check details ({run.checks.length})</summary><ul className="mt-1 space-y-0.5 pl-3">{run.checks.map((c) => <li key={c.id}><span className="font-medium text-ink">{c.title}:</span> {CHECK_OUTCOME[c.outcome] ?? c.outcome}</li>)}</ul></details>}
+                  </div>
+                ) : <p className="text-[11px] text-muted">Health check not run yet on this PC.</p>}
               </div>
             );
           })}
@@ -582,7 +573,7 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
                   </select>
                 </div>
                 <div className="flex gap-1.5">
-                  <input value={comparePrompt} onChange={(e) => setComparePrompt(e.target.value)} placeholder="Prompt to run against both profiles…" className="cloak-input flex-1" />
+                  <input value={comparePrompt} onChange={(e) => setComparePrompt(e.target.value)} placeholder="Prompt to run against both models…" className="cloak-input flex-1" />
                   <button type="button" disabled={!activeSmokeServer || op.busy || !comparePrompt.trim()} onClick={() => activeSmokeServer && void op.run("cmp", async () => {
                     const b = baseId || pins.artifacts[0].artifactId, c = candId || pins.artifacts[1].artifactId;
                     setComparison(await cloakIpc.compareLocalModelProfiles(comparePrompt, b, activeSmokeServer.baseUrl, activeSmokeServer.models[0], c, activeSmokeServer.baseUrl, activeSmokeServer.models[0]));
@@ -593,7 +584,7 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
                     <div className="grid gap-2 sm:grid-cols-2">
                       {[comparison.baseline, comparison.candidate].map((side, i) => (
                         <SubtlePanel key={`${side.artifactId}-${i}`} className="p-2.5 space-y-1">
-                          <div className="flex items-center justify-between gap-1"><span className="font-semibold truncate">{side.label}</span><StatusPill tone={side.outcome === "passed" ? "green" : "amber"}>{side.outcome}</StatusPill></div>
+                          <div className="flex items-center justify-between gap-1"><span className="font-semibold truncate">{side.label}</span><span className={`text-[11px] font-medium ${side.outcome === "passed" ? "text-ok" : "text-warn"}`}>{CHECK_OUTCOME[side.outcome] ?? side.outcome}</span></div>
                           <p className="text-[11px] tabular-nums text-muted">{side.latencyMs} ms{side.tokPerSec != null ? ` · ${side.tokPerSec.toFixed(1)} tok/s` : ""}</p>
                           <p className="text-[11.5px] whitespace-pre-wrap text-sec">{side.error ?? side.reply}</p>
                         </SubtlePanel>
@@ -618,7 +609,7 @@ function ModelStudioSection({ state, localServers, onStateUpdated, onAnnounce }:
 
 const OPENFACE_ONION_URL = "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion";
 const isHexSha256 = (raw: string) => /^[0-9a-f]{64}$/i.test(raw.trim());
-const seederClarityLabel = (count: number) => count === 0 ? "0 P2P · Verified HTTPS WebSeed active" : plural(count, "seeder", "seeders");
+const seederClarityLabel = (count: number) => count === 0 ? "Direct HTTPS download ready" : plural(count, "peer", "peers");
 
 interface SwarmQuantOption { id: string; displayName: string; totalBytes: number; includePatterns: string[]; }
 function groupGgufQuantOptions(files: { path: string; size?: number }[]): SwarmQuantOption[] {
@@ -645,7 +636,7 @@ function groupGgufQuantOptions(files: { path: string; size?: number }[]): SwarmQ
 function OrgTrustBadges({ isOfficial, typosquatOf }: { isOfficial?: boolean; typosquatOf?: string | null }) {
   const target = typosquatOf?.trim();
   return <>
-    {isOfficial && <StatusPill tone="green">Official Org</StatusPill>}
+    {isOfficial && <span className="font-medium text-ok">Official org</span>}
     {target && <StatusPill tone="amber" title={`Organization closely resembles official org ${target}. Verify publisher before trusting.`}>Caution: Looks like {target}</StatusPill>}
   </>;
 }
@@ -653,8 +644,9 @@ function OrgTrustBadges({ isOfficial, typosquatOf }: { isOfficial?: boolean; typ
 function OpenFaceSources({ selection: s }: { selection: OpenFaceSelectionDto }) {
   const archive = `https://huggingface.co/${s.repoType === "dataset" ? "datasets/" : ""}${s.repoId}/tree/${s.revision}`;
   const torrent = `${s.mirrorUrl}/api/v1/torrents/${s.infohashV2.toLowerCase()}.torrent`;
-  return <div className="text-[11px] text-sec [overflow-wrap:anywhere]">
-    {[archive, torrent].map(url => <a key={url} href={url} className="block underline" target="_blank" rel="noreferrer">{url}</a>)}
+  return <div className="flex flex-wrap gap-3 text-[11px] text-sec [overflow-wrap:anywhere]">
+    <InlineExternalLink href={archive} text="Hugging Face source" />
+    <InlineExternalLink href={torrent} text="Mirror torrent metadata" />
   </div>;
 }
 
@@ -934,7 +926,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
 
   return (
     <>
-      <Disclosure title="Model Swarm & Sharing" subtitle="OpenFace + Pirate Face · Peer sharing is opt-in" open={open} onToggle={() => setOpen((v) => !v)}>
+      <Disclosure title="Community Model Downloads" subtitle="Verified HTTPS downloads · Peer sharing is opt-in" open={open} onToggle={() => setOpen((v) => !v)}>
         <div className="space-y-3 text-[12px] [overflow-wrap:anywhere]">
           {statusError ? (
             <div role="alert" className="flex flex-wrap items-center gap-2 text-err">
@@ -944,11 +936,10 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
           ) : !status && <p role="status">Checking sharing status…</p>}
           {status && (
             <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <StatusPill tone={p2pAllowed ? "green" : "amber"}>{p2pAllowed ? "P2P available" : "P2P unavailable"}</StatusPill>
-                <span className="text-muted">{status.posture.sandboxMode} · {status.capabilities.engineName} {status.capabilities.engineVersion}</span>
-                {status.capabilities.hybridV1V2Interop && <StatusPill tone="neutral">BEP-52 Hybrid v1+v2</StatusPill>}
-              </div>
+              <p className="text-[11.5px] text-sec" title={`${status.posture.sandboxMode} · ${status.capabilities.engineName} ${status.capabilities.engineVersion}`}>
+                <span className={p2pAllowed ? "font-medium text-ok" : "font-medium text-warn"}>{p2pAllowed ? "Peer sharing available" : "Peer sharing unavailable"}</span>
+                {effectiveTor && <span className={torAllowed ? " text-ok" : " text-warn"}> · {torAllowed ? "Routing via Tor" : "Tor unavailable"}</span>}
+              </p>
               {ongoing.some((t) => canStop(t.phase)) && <button type="button" disabled={sharing.hasBusyPrefix("stop:")} onClick={() => stopAll()} className="cloak-btn-secondary shrink-0 text-err">{sharing.isBusy("stop:all") ? "Stopping…" : "Stop All"}</button>}
             </div>
           )}
@@ -958,16 +949,12 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
           {sharing.error && <p role="alert" className="text-err">{sharing.error}</p>}
 
           <SubtlePanel className="p-2.5 space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-semibold text-[11.5px]">Swarm Spotlight &amp; Seeding Campaigns</span>
-              <StatusPill tone="green">OpenFace + Pirate Face</StatusPill>
-              {effectiveTor && <StatusPill tone={torAllowed ? "green" : "amber"}>Tor Control Plane</StatusPill>}
-            </div>
-            <p className="text-[11.5px] text-sec">Rescue endangered open-weight models (&lt;3 seeders) or rally live Pirate Face Spotlight swarms. Every file passes full SHA-256 verification before commit with uploads disabled during download.</p>
+            <span className="font-semibold text-[11.5px]">Community Spotlight</span>
+            <p className="text-[11.5px] text-sec">Download verified open-weight models or help preserve models with few peers. Every file is verified before saving, and uploads stay off during downloads.</p>
             <div className="flex flex-wrap items-center gap-1.5">
               <button type="button" disabled={pfLoading || !canQueryControlPlane} onClick={loadPirateFaceHome} className="cloak-btn-secondary text-[11px]">{pfLoading ? "Loading Spotlight…" : "Load Live Spotlight"}</button>
-              <button type="button" disabled={!canBrowseCatalog} onClick={() => { setHealth("endangered"); setSafeOnly(true); runBrowse({ health: "endangered", safeOnly: true }); }} className="cloak-btn-secondary text-[11px]">Browse Endangered (&lt;3)</button>
-              <button type="button" disabled={!canBrowseCatalog} onClick={() => { setHealth("all"); runBrowse({ health: "all" }); }} className="cloak-btn-secondary text-[11px]">Browse All Verified Swarms</button>
+              <button type="button" disabled={!canBrowseCatalog} onClick={() => { setHealth("endangered"); setSafeOnly(true); runBrowse({ health: "endangered", safeOnly: true }); }} className="cloak-btn-secondary text-[11px]">Browse Low-Availability (&lt;3)</button>
+              <button type="button" disabled={!canBrowseCatalog} onClick={() => { setHealth("all"); runBrowse({ health: "all" }); }} className="cloak-btn-secondary text-[11px]">Browse All Verified Models</button>
             </div>
             {pfErr && <p role="alert" className="text-[11.5px] text-err">{pfErr}</p>}
             {pfHome && (
@@ -978,17 +965,17 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                     <ProgressBar percent={sp.progressPct} label={sp.repoId} tone="ok" />
                     <div className="flex flex-wrap items-center gap-1.5 text-muted tabular-nums">
                       <OrgTrustBadges isOfficial={sp.isOfficialOrg} typosquatOf={sp.typosquatOf} />
-                      <span>{formatInt(sp.seeders)} / {formatInt(sp.targetSeeders)} seeders ({sp.progressPct}%)</span>
+                      <span>{formatInt(sp.seeders)} / {formatInt(sp.targetSeeders)} peers ({sp.progressPct}%)</span>
                       {sp.sizeBytes > 0 && <span>· {formatBytes(sp.sizeBytes)}</span>}
-                      <StatusPill tone={sp.openfaceWitnessVerified ? "green" : "neutral"}>{sp.openfaceWitnessVerified ? "OpenFace Witnessed" : "Pirate Face · SHA-256"}</StatusPill>
-                      <span>{sp.license?.trim() || "License unspecified"}</span>
-                      <button type="button" disabled={pfLookupLoading || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(sp.repoId, null, sp.license)} className="cloak-btn-secondary text-[11px]">Inspect Quants</button>
+                      <span className={sp.openfaceWitnessVerified ? "text-ok font-medium" : ""}>· {sp.openfaceWitnessVerified ? "OpenFace verified" : "SHA-256 verified"}</span>
+                      <span>· {sp.license?.trim() || "License unspecified"}</span>
+                      <button type="button" disabled={pfLookupLoading || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(sp.repoId, null, sp.license)} className="cloak-btn-secondary text-[11px]">Inspect Versions</button>
                     </div>
                   </SubtlePanel>
                 ))}
                 {pfHome.needsSeeders.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1">
-                    <span className="text-[11px] text-muted">Needs seeders:</span>
+                    <span className="text-[11px] text-muted">Needs peers:</span>
                     {pfHome.needsSeeders.slice(0, 6).map((n) => (
                       <button key={n.repoId} type="button" disabled={pfLookupLoading || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(n.repoId, null, null)} className="cloak-btn-secondary text-[11px]">{n.repoId} · {formatInt(n.requestCount)}</button>
                     ))}
@@ -997,7 +984,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 <p className="text-[10.5px] text-muted">{pfHome.note}</p>
               </div>
             )}
-            {pfLookupLoading && <p role="status" className="text-[11px] text-sec">Inspecting Pirate Face quants…</p>}
+            {pfLookupLoading && <p role="status" className="text-[11px] text-sec">Checking available model versions…</p>}
             {pfLookup && (() => {
               const active = sharing.isBusy(`pf:${pfLookup.repoId}`) || inProgress(pfLookup.infohash);
               const pin: PendingPirateFaceP2p = {
@@ -1005,38 +992,16 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 expectedManifestFingerprint: pfLookup.manifestFingerprint ?? null, quant: pfLookup.activeQuant,
                 includePatterns: pfIncludePatterns, licenseHint: pfLookup.license ?? pfLicenseHint,
               };
+              const pfCautions = [pfLookup.pickleWarningFiles.length > 0 ? `Pickle (${pfLookup.pickleWarningFiles.length})` : null, pfLookup.hasPythonCode ? `Python (${Math.max(1, pfLookup.pythonWarningFiles.length)})` : null].filter(Boolean);
               return (
                 <SubtlePanel className="p-2.5 space-y-1.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <strong dir="auto">{pfLookup.repoId}</strong>
-                    <button type="button" onClick={closePirateFaceLookup} className="cloak-btn-secondary text-[10.5px]">Close</button>
-                  </div>
-                  <p className="font-mono-cloak text-muted">rev {pfLookup.revision.slice(0, 12)} · {plural(pfLookup.seeders, "seeder", "seeders")} · {plural(pfLookup.leechers, "leecher", "leechers")} · {plural(pfLookup.files.length, "file", "files")}</p>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <OrgTrustBadges isOfficial={pfLookup.isOfficialOrg} typosquatOf={pfLookup.typosquatOf} />
-                    <StatusPill tone={pfLookup.openfaceWitnessVerified ? "green" : "neutral"}>{pfLookup.openfaceWitnessVerified ? "OpenFace Witnessed" : "Pirate Face · SHA-256 Verified"}</StatusPill>
-                    {pfLookup.pickleWarningFiles.length > 0 && <StatusPill tone="amber">Caution: Pickle ({pfLookup.pickleWarningFiles.length})</StatusPill>}
-                    {pfLookup.hasPythonCode && <StatusPill tone="amber">Caution: Python ({Math.max(1, pfLookup.pythonWarningFiles.length)})</StatusPill>}
-                    <span className="text-muted">License: {(pfLookup.license ?? pfLicenseHint)?.trim() || "Unspecified (download-only)"}</span>
-                  </div>
-                  {pfLookup.quants.length > 1 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <select aria-label="Pirate Face quant set" value={pfSelectedQuant} onChange={(e) => setPfSelectedQuant(e.target.value)} className="cloak-input text-[11px] flex-1 min-w-0">
-                        {pfLookup.quants.map((q) => <option key={q.quantId} value={q.quantId}>{q.label} ({q.quantId})</option>)}
-                      </select>
-                      <button type="button" disabled={pfLookupLoading || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(pfLookup.repoId, pfSelectedQuant || null, pfLookup.license ?? pfLicenseHint)} className="cloak-btn-secondary text-[11px]">Load Quant</button>
-                    </div>
-                  )}
-                  {pfQuantOptions.length >= 2 && (
-                    <select aria-label="Select GGUF quant" value={pfSelectedOption} onChange={(e) => setPfSelectedOption(e.target.value)} className="cloak-input text-[11px] w-full">
-                      <option value="">All files ({pfLookup.files.length})</option>
-                      {pfQuantOptions.map((o) => <option key={o.id} value={o.id}>{o.displayName}</option>)}
-                    </select>
-                  )}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {pfLookup.hfBacked && <button type="button" disabled={active || !httpsAllowed} onClick={() => startPirateFaceDl(pin, false)} className="cloak-btn-secondary text-[11px]">HTTPS</button>}
-                    <button type="button" disabled={active || !p2pAllowed} onClick={() => setPendingPfP2p(pin)} className="cloak-btn-secondary text-[11px]">P2P</button>
-                  </div>
+                  <div className="flex items-center justify-between gap-2"><strong dir="auto">{pfLookup.repoId}</strong><button type="button" onClick={closePirateFaceLookup} className="cloak-btn-secondary text-[10.5px]">Close</button></div>
+                  <p className="font-mono-cloak text-muted">rev {pfLookup.revision.slice(0, 12)} · {plural(pfLookup.seeders, "peer", "peers")} · {plural(pfLookup.files.length, "file", "files")}</p>
+                  <div className="flex flex-wrap items-center gap-1.5"><OrgTrustBadges isOfficial={pfLookup.isOfficialOrg} typosquatOf={pfLookup.typosquatOf} /><span className={pfLookup.openfaceWitnessVerified ? "font-medium text-ok" : "text-sec"}>{pfLookup.openfaceWitnessVerified ? "OpenFace verified" : "SHA-256 verified"}</span>{pfCautions.length > 0 && <StatusPill tone="amber">Caution: {pfCautions.join(" · ")}</StatusPill>}<span className="text-muted">License: {(pfLookup.license ?? pfLicenseHint)?.trim() || "Unspecified (download-only)"}</span></div>
+                  {pfLookup.quants.length > 1 && <div className="flex flex-wrap items-center gap-1.5"><select aria-label="Model version set" value={pfSelectedQuant} onChange={(e) => setPfSelectedQuant(e.target.value)} className="cloak-input text-[11px] flex-1 min-w-0">{pfLookup.quants.map((q) => <option key={q.quantId} value={q.quantId}>{q.label} ({q.quantId})</option>)}</select><button type="button" disabled={pfLookupLoading || !canQueryControlPlane} onClick={() => inspectPirateFaceRepo(pfLookup.repoId, pfSelectedQuant || null, pfLookup.license ?? pfLicenseHint)} className="cloak-btn-secondary text-[11px]">Load Version</button></div>}
+                  {pfQuantOptions.length >= 2 && <select aria-label="Select model file size" value={pfSelectedOption} onChange={(e) => setPfSelectedOption(e.target.value)} className="cloak-input text-[11px] w-full"><option value="">All files ({pfLookup.files.length})</option>{pfQuantOptions.map((o) => <option key={o.id} value={o.id}>{o.displayName}</option>)}</select>}
+                  <div className="flex flex-wrap items-center gap-2">{pfLookup.hfBacked ? <button type="button" disabled={active || !httpsAllowed} onClick={() => startPirateFaceDl(pin, false)} className="cloak-btn-primary text-[11px]">Download</button> : <button type="button" disabled={active || !p2pAllowed} onClick={() => setPendingPfP2p(pin)} className="cloak-btn-secondary text-[11px]">Download via P2P…</button>}</div>
+                  {pfLookup.hfBacked && <details className="text-[11px] text-sec"><summary className="block w-full cursor-pointer text-sec hover:text-ink">Advanced: Peer-to-peer download</summary><div className="mt-1.5 flex flex-wrap items-center gap-2"><button type="button" disabled={active || !p2pAllowed} onClick={() => setPendingPfP2p(pin)} className="cloak-btn-secondary text-[11px]">Download via P2P…</button><span className="text-muted">Uses public BitTorrent peers (requires confirmation).</span></div></details>}
                   <p className="text-[10.5px] text-muted">{pfLookup.note}</p>
                 </SubtlePanel>
               );
@@ -1054,13 +1019,14 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 const stopping = sharing.isBusy("stop:all") || sharing.isBusy(`stop:${t.id}`);
                 const reason = t.kind === "seed" && t.phase === "completed" ? status?.coordinator.shares?.[t.id]?.pauseReasons[0] : null;
                 const pct = t.totalBytes > 0 ? Math.min(100, Math.max(0, (t.downloadedBytes / t.totalBytes) * 100)) : 0;
+                const phaseText = t.phase === "completed" && t.kind !== "seed" ? "Verified" : (TRANSFER_PHASE[t.phase] ?? t.phase);
                 return (
                   <SubtlePanel key={t.id} className="p-2 space-y-1 text-[11px]">
                     <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-auto">
                         <strong dir="auto" className="min-w-0">{t.repoId || t.id}</strong>
                         <span className="text-muted">{friendlyKind(t.kind)}</span>
-                        <StatusPill tone={t.phase === "failed" ? "amber" : t.phase === "completed" ? "green" : "neutral"}>{t.phase === "verifying" ? "Verifying SHA-256…" : t.phase === "completed" && t.kind !== "seed" ? "Verified" : t.phase}</StatusPill>
+                        <StatusPill tone={t.phase === "failed" ? "amber" : t.phase === "completed" ? "green" : "neutral"}>{phaseText}</StatusPill>
                       </div>
                       {canStop(t.phase) && <button type="button" disabled={stopping} onClick={() => stopAll(t.id)} className="cloak-btn-secondary shrink-0 text-[11px]">{stopping ? "Stopping…" : "Stop"}</button>}
                     </div>
@@ -1068,10 +1034,10 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                       <p className="font-mono-cloak [overflow-wrap:anywhere]">{choice.revision} {choice.subset} {choice.partTotal > 0 && `· Part ${choice.partIndex} of ${choice.partTotal}`}</p>
                       <OpenFaceSources selection={choice} />
                     </>}
-                    {retryPatterns.length > 0 && <p className="font-mono-cloak text-muted [overflow-wrap:anywhere]">Quant filter: {retryPatterns.join(", ")}</p>}
+                    {retryPatterns.length > 0 && <p className="font-mono-cloak text-muted [overflow-wrap:anywhere]">Selected files: {retryPatterns.join(", ")}</p>}
                     {choice && t.phase === "failed" && httpsAllowed && !inProgress(choice.infohashV1) &&
                       (t.kind === "download-https" || (p2pAllowed && status?.workerBinaryAvailable)) &&
-                      <button type="button" className="cloak-btn-secondary" onClick={() => t.kind === "download-https" ? startDl(choice, retryPatterns, false) : setPendingP2p({ selection: choice, includePatterns: retryPatterns })}>Retry {t.kind === "download-https" ? "HTTPS" : "P2P"}</button>}
+                      <button type="button" className="cloak-btn-secondary" onClick={() => t.kind === "download-https" ? startDl(choice, retryPatterns, false) : setPendingP2p({ selection: choice, includePatterns: retryPatterns })}>Retry {t.kind === "download-https" ? "Download" : "P2P"}</button>}
                     {!active && <button type="button" className="cloak-btn-secondary" onClick={() => setDismissed(prev => [...prev, t.id])}>Dismiss</button>}
                     {t.kind !== "seed" && t.totalBytes > 0 && (t.phase === "downloading" || t.phase === "verifying") && <ProgressBar percent={pct} label={t.repoId} tone="ok" />}
                     {t.phase === "verifying" && <p className="text-sec">Download finished. Cloak is checking the files. This step can’t be cancelled.</p>}
@@ -1086,13 +1052,13 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
 
           <div className="space-y-2 border-t border-hairline pt-2.5">
             <form className="flex flex-wrap gap-1.5" onSubmit={(e) => { e.preventDefault(); if (canBrowseCatalog && !browsing) runBrowse(); }}>
-              <input aria-label="Search OpenFace models" value={query} onChange={(e) => { invalidateBrowse(); setQuery(e.target.value); }} maxLength={160} placeholder={offlineSnapshotOnly ? "Search local verified snapshot (zero egress)…" : "Search OpenFace models (Qwen, Whisper, BGE)…"} className="cloak-input min-w-0 flex-auto" />
-              <select aria-label="Filter OpenFace health" value={health} onChange={(e) => { invalidateBrowse(); setHealth(e.target.value); }} className="cloak-input w-28 shrink-0">
-                <option value="all">All health</option><option value="endangered">Endangered</option><option value="vulnerable">Vulnerable</option>
+              <input aria-label="Search OpenFace models" value={query} onChange={(e) => { invalidateBrowse(); setQuery(e.target.value); }} maxLength={160} placeholder={offlineSnapshotOnly ? "Search local verified catalog (offline)…" : "Search community models (Qwen, Whisper, BGE)…"} className="cloak-input min-w-0 flex-auto" />
+              <select aria-label="Filter model availability" value={health} onChange={(e) => { invalidateBrowse(); setHealth(e.target.value); }} className="cloak-input w-32 shrink-0">
+                <option value="all">All availability</option><option value="endangered">Low availability</option><option value="vulnerable">Limited peers</option>
               </select>
               <label className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-sec"><input type="checkbox" checked={safeOnly} onChange={(e) => { invalidateBrowse(); setSafeOnly(e.target.checked); }} />Hide pickle &amp; Python</label>
               <label className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-sec"><input type="checkbox" checked={officialOnly} onChange={(e) => { invalidateBrowse(); setOfficialOnly(e.target.checked); }} />Official orgs only</label>
-              <button type="submit" disabled={browsing || !canBrowseCatalog} className="cloak-btn-secondary shrink-0">{browsing ? "Loading…" : offlineSnapshotOnly ? "Search Local" : "Browse OpenFace"}</button>
+              <button type="submit" disabled={browsing || !canBrowseCatalog} className="cloak-btn-secondary shrink-0">{browsing ? "Loading…" : offlineSnapshotOnly ? "Search Local" : "Browse Catalog"}</button>
             </form>
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
               <button type="button" onClick={() => { invalidateBrowse(); setMirrorUrl("https://openface.co"); setOfflineSnapshotOnly(false); if (securityProfile !== "anonCloud") setUseTorControlPlane(false); }} className="cloak-btn-secondary text-[11px]">openface.co</button>
@@ -1101,7 +1067,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
               <label className="inline-flex shrink-0 items-center gap-1 text-sec"><input type="checkbox" checked={useTorControlPlane} onChange={(e) => { invalidateBrowse(); setUseTorControlPlane(e.target.checked); }} />Route via Tor</label>
               <button type="button" disabled={snapshotSyncing || !canQueryControlPlane} onClick={syncSnapshot} className="cloak-btn-secondary text-[11px]">{snapshotSyncing ? "Syncing…" : "Sync Snapshot"}</button>
             </div>
-            {snapshotInfo && <p className="text-[11px] tabular-nums text-muted">Local snapshot: {formatInt(snapshotInfo.verifiedEntries)} verified{snapshotInfo.rejectedEntries > 0 ? ` · ${formatInt(snapshotInfo.rejectedEntries)} rejected` : ""}{snapshotInfo.notModified ? " · Up to date (304)" : ""}{snapshotInfo.viaTor ? " · via Tor" : ""}</p>}
+            {snapshotInfo && <p className="text-[11px] tabular-nums text-muted">Local catalog: {formatInt(snapshotInfo.verifiedEntries)} verified{snapshotInfo.rejectedEntries > 0 ? ` · ${formatInt(snapshotInfo.rejectedEntries)} rejected` : ""}{snapshotInfo.notModified ? " · Up to date" : ""}{snapshotInfo.viaTor ? " · via Tor" : ""}</p>}
             {!offlineSnapshotOnly && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="shrink-0 text-[11px] text-muted">Mirror:</span>
@@ -1109,13 +1075,13 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 {mirrorUrl.trim() !== "https://openface.co" && <button type="button" onClick={() => { invalidateBrowse(); setMirrorUrl("https://openface.co"); if (securityProfile !== "anonCloud") setUseTorControlPlane(false); }} className="cloak-btn-secondary shrink-0 text-[11px]">Reset</button>}
               </div>
             )}
-            {!canBrowseCatalog && <p className="text-sec">{offlineSessionEnforced ? "Offline session is active. Switch to Local Snapshot to search your cached Ed25519-verified catalog with zero network egress." : "Browsing requires Local-only or All modes with Offline off, or Tor / Local Snapshot."}</p>}
+            {!canBrowseCatalog && <p className="text-sec">{offlineSessionEnforced ? "Offline session is active. Switch to Local Snapshot to search your cached catalog offline." : "Browsing requires Local-only or All modes with Offline off, or Tor / Local Snapshot."}</p>}
             {browse && (
               <div className="space-y-1.5">
-                {browse.stats && <p className="text-[11px] tabular-nums text-muted">Swarm: {plural(browse.stats.verified_repos, "indexed repo", "indexed repos")} · {plural(browse.stats.active_swarm_seeders, "active seeder", "active seeders")} · {formatInt(browse.stats.endangered_count)} endangered</p>}
+                {browse.stats && <p className="text-[11px] tabular-nums text-muted">Catalog: {plural(browse.stats.verified_repos, "verified model", "verified models")} · {plural(browse.stats.active_swarm_seeders, "active peer", "active peers")} · {formatInt(browse.stats.endangered_count)} low availability</p>}
                 {browse.items.length === 0 ? (
                   <SubtlePanel className="p-2.5 text-[11.5px] text-sec space-y-1">
-                    <p>No listings on this page matched{query.trim() ? ` "${query.trim()}"` : ""}.{(safeOnly || officialOnly || health !== "all") ? " Try turning off Official orgs only, showing pickle/Python files, or setting health to All." : ""}</p>
+                    <p>No listings on this page matched{query.trim() ? ` "${query.trim()}"` : ""}.{(safeOnly || officialOnly || health !== "all") ? " Try turning off Official orgs only, showing pickle/Python files, or setting availability to All." : ""}</p>
                     {browse.hasMore && <button type="button" disabled={loadingMore || !canBrowseCatalog} onClick={() => runBrowse({ append: true })} className="cloak-btn-secondary text-[11px]">{loadingMore ? "Loading next page…" : "Load next page"}</button>}
                   </SubtlePanel>
                 ) : (
@@ -1127,46 +1093,34 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                       const quantOptions = groupGgufQuantOptions(item.files ?? []);
                       const selectedQuant = selectedQuantByItem[selection.id] ?? "";
                       const includePatterns = quantOptions.find((o) => o.id === selectedQuant)?.includePatterns ?? [];
-                      const peerIssue = !item.locallyVerifiedWitnesses ? "P2P requires an approved OpenFace signature."
-                        : !p2pAllowed || !status?.workerBinaryAvailable ? "P2P requires All modes and a confined transfer helper." : null;
+                      const peerIssue = !item.locallyVerifiedWitnesses ? "Peer download requires an approved OpenFace signature."
+                        : !p2pAllowed || !status?.workerBinaryAvailable ? "Peer download requires All modes and a confined transfer helper." : null;
+                      const healthKey = item.health.trim().toLowerCase(), healthText = HEALTH_LABEL[healthKey] ?? (healthKey ? `${healthKey[0].toUpperCase()}${healthKey.slice(1)}` : "Availability unknown");
+                      const cautions = [item.pickleWarningFiles.length > 0 ? `Pickle (${item.pickleWarningFiles.length})` : null, (item.hasPythonCode || (item.pythonWarningFiles?.length ?? 0) > 0) ? `Python (${item.pythonWarningFiles?.length ?? 1})` : null].filter(Boolean);
                       return (
-                        <SubtlePanel key={selection.id} className="p-2.5 space-y-1">
+                        <SubtlePanel key={selection.id} className="p-2.5 space-y-1.5">
                           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                             <span dir="auto" className="font-semibold [overflow-wrap:anywhere]">{item.repoId}</span>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[11px] tabular-nums text-muted">{formatBytes(item.totalSizeBytes)}</span>
-                              <button type="button" disabled={active || !!downloadIssue || !httpsAllowed} onClick={() => startDl(selection, includePatterns, false)} className="cloak-btn-secondary text-[11px]">HTTPS</button>
-                              <button type="button" disabled={active || !!downloadIssue || !!peerIssue} onClick={() => setPendingP2p({ selection, includePatterns })} className="cloak-btn-secondary text-[11px]" title={p2pAllowed ? "Join confined verified-first swarm (0 B upload until SHA-256)" : "Requires All modes + OS worker confinement"}>P2P</button>
-                            </div>
+                            <div className="flex flex-wrap items-center gap-2"><span className="text-[11px] tabular-nums text-muted">{formatBytes(item.totalSizeBytes)}</span><button type="button" disabled={active || !!downloadIssue || !httpsAllowed} title="Verified HTTPS download (privacy-first default)" onClick={() => startDl(selection, includePatterns, false)} className="cloak-btn-primary text-[11px]">Download</button></div>
                           </div>
-                          {!downloadIssue && quantOptions.length >= 2 && (
-                            <select aria-label={`Select quantization for ${item.repoId}`} value={selectedQuant} onChange={(e) => setSelectedQuantByItem((prev) => ({ ...prev, [selection.id]: e.target.value }))} className="cloak-input text-[11px] w-full">
-                              <option value="">All files ({formatBytes(item.totalSizeBytes)})</option>
-                              {quantOptions.map((o) => <option key={o.id} value={o.id}>{o.displayName} · {formatBytes(o.totalBytes)}</option>)}
-                            </select>
-                          )}
-                          <p className="font-mono-cloak [overflow-wrap:anywhere]">{item.repoType} · {item.revision} {selection.subset} {selection.partTotal > 0 && `· Part ${selection.partIndex} of ${selection.partTotal}`}</p>
+                          {!downloadIssue && quantOptions.length >= 2 && <select aria-label={`Select version for ${item.repoId}`} value={selectedQuant} onChange={(e) => setSelectedQuantByItem((prev) => ({ ...prev, [selection.id]: e.target.value }))} className="cloak-input text-[11px] w-full"><option value="">All files ({formatBytes(item.totalSizeBytes)})</option>{quantOptions.map((o) => <option key={o.id} value={o.id}>{o.displayName} · {formatBytes(o.totalBytes)}</option>)}</select>}
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted tabular-nums">
+                            <OrgTrustBadges isOfficial={item.isOfficialOrg} typosquatOf={item.typosquatOf} /><span className={healthKey === "endangered" ? "font-medium text-warn" : "text-sec"}>{healthText}</span>{cautions.length > 0 && <StatusPill tone="amber">Caution: {cautions.join(" · ")}</StatusPill>}
+                            <span>· {seederClarityLabel(item.seederCount)}</span><span>· License: {item.license?.trim() || "Unspecified"}</span><span title={item.verifiedWitnessLabels?.join(", ") || undefined}>· {item.locallyVerifiedWitnesses > 0 ? `Verified (${plural(item.locallyVerifiedWitnesses, "signer", "signers")})` : item.validSignatureCount ? "Unapproved signer" : "No verified signature"}</span>{item.formats.length > 0 && <span className="font-mono-cloak">· {item.formats.slice(0, 4).join(", ")}{extraFmts > 0 ? ` +${extraFmts}` : ""}</span>}
+                          </div>
                           {downloadIssue ? <p className="text-sec">{downloadIssue}</p> : <>
-                            <OpenFaceSources selection={selection} />
-                            {active && <p>A transfer for these files is in progress.</p>}
-                            {(!httpsAllowed || peerIssue) && <p className="text-sec">{!httpsAllowed ? "Downloads require Local-only or All modes with Offline off." : peerIssue}</p>}
-                            <details><summary>{plural(item.files.length, "file", "files")}</summary>
-                              {item.files.slice(0, 25).map(file => <p key={file.path} className="[overflow-wrap:anywhere]">
-                                <a href={file.url} target="_blank" rel="noreferrer" className="underline">{file.url}</a> · {plural(file.size, "byte", "bytes")} · SHA-256 {file.sha256}
-                              </p>)}
-                              {item.files.length > 25 && <p className="text-muted">+{formatInt(item.files.length - 25)} more files in archive manifest.</p>}
+                            {active && <p className="text-sec">A download for these files is in progress.</p>}{!httpsAllowed && <p className="text-sec">Downloads require Local-only or All modes with Offline off.</p>}
+                            <details className="text-[11px] text-sec">
+                              <summary className="block w-full cursor-pointer text-sec hover:text-ink">Files ({formatInt(item.files.length)}) &amp; advanced options</summary>
+                              <div className="mt-1.5 space-y-1.5">
+                                <p className="font-mono-cloak text-muted [overflow-wrap:anywhere]">{item.repoType} · {item.revision} {selection.subset} {selection.partTotal > 0 && `· Part ${selection.partIndex} of ${selection.partTotal}`}</p>
+                                <OpenFaceSources selection={selection} />
+                                <div className="flex flex-wrap items-center gap-2"><button type="button" disabled={active || !!downloadIssue || !!peerIssue} onClick={() => setPendingP2p({ selection, includePatterns })} className="cloak-btn-secondary text-[11px]" title={p2pAllowed ? "Join confined verified-first swarm (0 B upload until SHA-256)" : "Requires All modes + OS worker confinement"}>Download via P2P…</button>{peerIssue && <span className="text-muted">{peerIssue}</span>}</div>
+                                {item.files.slice(0, 25).map(file => <p key={file.path} className="[overflow-wrap:anywhere]"><InlineExternalLink href={file.url} text={file.path} /> · {formatBytes(file.size)} · <span className="font-mono-cloak text-muted" title={`SHA-256: ${file.sha256}`}>sha256:{file.sha256.slice(0, 10)}…</span></p>)}
+                                {item.files.length > 25 && <p className="text-muted">+{formatInt(item.files.length - 25)} more files in archive manifest.</p>}
+                              </div>
                             </details>
                           </>}
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted tabular-nums">
-                            <OrgTrustBadges isOfficial={item.isOfficialOrg} typosquatOf={item.typosquatOf} />
-                            <StatusPill tone={item.health.trim() === "endangered" ? "amber" : "green"}>{item.health.trim() || "Availability unknown"}</StatusPill>
-                            {item.pickleWarningFiles.length > 0 && <StatusPill tone="amber">Caution: Pickle ({item.pickleWarningFiles.length})</StatusPill>}
-                            {(item.hasPythonCode || (item.pythonWarningFiles?.length ?? 0) > 0) && <StatusPill tone="amber">Caution: Python ({item.pythonWarningFiles?.length ?? 1})</StatusPill>}
-                            <span>License: {item.license?.trim() || "Unspecified"}</span>
-                            <span>· {seederClarityLabel(item.seederCount)}</span>
-                            <span title={item.verifiedWitnessLabels?.join(", ") || undefined}>· {item.locallyVerifiedWitnesses > 0 ? `OpenFace: ${plural(item.locallyVerifiedWitnesses, "witness", "witnesses")} verified` : item.validSignatureCount ? "Valid signature · Unapproved signer" : "No verified signature"}</span>
-                            {item.formats.length > 0 && <span className="font-mono-cloak">· {item.formats.slice(0, 4).join(", ")}{extraFmts > 0 ? ` +${extraFmts}` : ""}</span>}
-                          </div>
                         </SubtlePanel>
                       );
                     })}
@@ -1197,8 +1151,8 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                       {!starting && reason && <p className="text-sec">{reason}</p>}
                     </div>
                     <button type="button" aria-label={`Show ${inst.repoId ?? inst.installId} in ${fileManagerLabel(platform)}`} title={`Show in ${fileManagerLabel(platform)}`} onClick={() => { setErr(null); void cloakIpc.showModelShareInstall(inst.installId).catch((e) => setErr(errText(e))); }} className="cloak-btn-secondary shrink-0"><FolderOpen aria-hidden="true" className="h-3.5 w-3.5" /></button>
-                    <button type="button" disabled={exportingHf} onClick={() => exportHfCache(inst.installId)} className="cloak-btn-secondary shrink-0 text-[11px]" title="Export verified files to your standard Hugging Face cache using isolated CoW clones or atomic copies">{exportingHf ? "Exporting…" : "Export to HF Cache"}</button>
-                    <button type="button" disabled={!p2pAllowed || starting || Boolean(reason)} onClick={() => setPendingSeedId(inst.installId)} className="cloak-btn-secondary shrink-0 text-[11px]">{starting ? "Starting…" : "Seed (1 MiB/s)"}</button>
+                    <button type="button" disabled={exportingHf} onClick={() => exportHfCache(inst.installId)} className="cloak-btn-secondary shrink-0 text-[11px]" title="Export verified files to your standard Hugging Face cache using isolated copies">{exportingHf ? "Exporting…" : "Export to HF Cache"}</button>
+                    <button type="button" disabled={!p2pAllowed || starting || Boolean(reason)} onClick={() => setPendingSeedId(inst.installId)} className="cloak-btn-secondary shrink-0 text-[11px]">{starting ? "Starting…" : "Share (1 MiB/s)"}</button>
                   </SubtlePanel>
                 );
               })}
@@ -1207,10 +1161,10 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
           )}
 
           <div className="border-t border-hairline pt-2">
-            <Disclosure title="Cross-Seed Local Weights (Zero-Copy CoW)" subtitle="Scan opt-in Ollama, LM Studio, HF Cache, llama.cpp, or ComfyUI weights offline" open={crossSeedOpen} onToggle={() => { const next = !crossSeedOpen; setCrossSeedOpen(next); if (next && crossSeedRoots.length === 0) loadCrossSeedRoots(); }}>
+            <Disclosure title="Match Existing Local Models" subtitle="Scan Ollama, LM Studio, HF Cache, llama.cpp, or ComfyUI folders offline" open={crossSeedOpen} onToggle={() => { const next = !crossSeedOpen; setCrossSeedOpen(next); if (next && crossSeedRoots.length === 0) loadCrossSeedRoots(); }}>
               <div className="space-y-2 text-[11.5px]">
-                <p className="text-sec">Matches local model files by exact SHA-256 against your local OpenFace snapshot (zero network egress). Complete permissive-license matches stage into Cloak via CoW clones / isolated copies (never hard-linked to external writable caches).</p>
-                {!snapshotInfo && <p className="text-warn">Sync Local Snapshot above first so Cloak can match weights offline.</p>}
+                <p className="text-sec">Matches local model files offline against your local verified catalog. Complete permissive-license matches are copied safely into Cloak without enabling sharing.</p>
+                {!snapshotInfo && <p className="text-warn">Sync Local Snapshot above first so Cloak can match models offline.</p>}
                 {crossSeedRoots.length > 0 && (
                   <div className="space-y-1">
                     {crossSeedRoots.map((r) => (
@@ -1223,23 +1177,24 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
                 )}
                 <div className="flex flex-wrap gap-1.5">
                   <input aria-label="Optional extra folder for cross-seeding" value={crossSeedCustomDir} onChange={(e) => setCrossSeedCustomDir(e.target.value)} placeholder="Optional extra folder (external drive or NAS)…" className="cloak-input font-mono-cloak text-[11px] min-w-0 flex-1" />
+                  <button type="button" onClick={async () => { const p = await pickFolderDialog(); if (p) setCrossSeedCustomDir(p); }} className="cloak-btn-secondary text-[11px]">Browse…</button>
                   <button type="button" disabled={sharing.isBusy("cs:roots")} onClick={loadCrossSeedRoots} className="cloak-btn-secondary text-[11px]">Refresh Folders</button>
-                  <button type="button" disabled={sharing.isBusy("cs:scan") || effectiveCrossSeedDirs.length === 0} onClick={scanCrossSeed} className="cloak-btn-secondary text-[11px]">{sharing.isBusy("cs:scan") ? "Scanning…" : "Scan Selected (Offline)"}</button>
+                  <button type="button" disabled={sharing.isBusy("cs:scan") || effectiveCrossSeedDirs.length === 0} onClick={scanCrossSeed} className="cloak-btn-secondary text-[11px]">{sharing.isBusy("cs:scan") ? "Scanning…" : "Scan Selected"}</button>
                 </div>
                 {crossSeedErr && <p role="alert" className="text-err">{crossSeedErr}</p>}
                 {crossSeedScan && (
                   <div className="space-y-1.5">
                     <p className="text-[11px] tabular-nums text-muted">Scanned {plural(crossSeedScan.stats.filesVisited, "file", "files")} · {formatInt(crossSeedScan.stats.filesHashed)} hashed · {formatInt(crossSeedScan.stats.cacheHits)} cached · {plural(crossSeedScan.stats.fullRepos, "complete match", "complete matches")}</p>
-                    {crossSeedScan.matches.length === 0 ? <p className="text-sec">No verified OpenFace model weights matched in the selected folders.</p> : crossSeedScan.matches.slice(0, 15).map((m) => (
+                    {crossSeedScan.matches.length === 0 ? <p className="text-sec">No verified model files matched in the selected folders.</p> : crossSeedScan.matches.slice(0, 15).map((m) => (
                       <SubtlePanel key={`${m.infohashV2}:${m.revision}`} className="p-2 space-y-1 text-[11px]">
                         <p dir="auto" className="font-semibold">{m.repoId}</p>
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                           <OrgTrustBadges isOfficial={m.isOfficialOrg} typosquatOf={m.typosquatOf} />
-                          <StatusPill tone={m.fullMatch ? "green" : "neutral"}>{m.fullMatch ? `Complete (${m.matchedFiles.length}/${m.totalFiles})` : `Partial (${m.matchedFiles.length}/${m.totalFiles})`}</StatusPill>
+                          <span className={m.fullMatch ? "font-medium text-ok" : "text-sec"}>{m.fullMatch ? `Complete (${m.matchedFiles.length}/${m.totalFiles})` : `Partial (${m.matchedFiles.length}/${m.totalFiles})`}</span>
                           <span className="text-muted tabular-nums">{formatBytes(m.matchedBytes)} · {m.license?.trim() || "License unspecified"}</span>
-                          {m.alreadyInstalled ? <StatusPill tone="green">In Cloak Bundles</StatusPill>
-                            : m.fullMatch && m.seedingEligible ? <button type="button" disabled={sharing.isBusy(`cs:ingest:${m.infohashV2}`)} onClick={() => ingestCrossSeed(m)} className="cloak-btn-secondary text-[11px]">{sharing.isBusy(`cs:ingest:${m.infohashV2}`) ? "Staging…" : "Stage CoW Copy"}</button>
-                            : <span className="text-muted">{!m.fullMatch ? "Partial match (complete repo required)" : (m.seedingDenialReason ?? "Not eligible for seeding")}</span>}
+                          {m.alreadyInstalled ? <span className="font-medium text-ok">Already in Cloak</span>
+                            : m.fullMatch && m.seedingEligible ? <button type="button" disabled={sharing.isBusy(`cs:ingest:${m.infohashV2}`)} onClick={() => ingestCrossSeed(m)} className="cloak-btn-secondary text-[11px]">{sharing.isBusy(`cs:ingest:${m.infohashV2}`) ? "Adding…" : "Add to Cloak"}</button>
+                            : <span className="text-muted">{!m.fullMatch ? "Partial match (complete model required)" : (m.seedingDenialReason ?? "Not eligible for sharing")}</span>}
                         </div>
                       </SubtlePanel>
                     ))}
@@ -1254,7 +1209,7 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
           {downloadError && <div dir="ltr" role="alert" className="text-[11.5px] text-err [overflow-wrap:anywhere]">
             {downloadError.earlier ? <>
               Earlier {downloadError.attempt} Review the latest listing before retrying.
-              <details><summary>Original download error</summary>{downloadError.reason}</details>
+              <details><summary className="block w-full cursor-pointer font-medium">Original download error</summary>{downloadError.reason}</details>
             </> : <>{downloadError.attempt} {downloadError.reason}</>}
           </div>}
           <form className="flex gap-1.5 border-t border-hairline pt-2.5" onSubmit={(e) => { e.preventDefault(); inspect(); }}>
@@ -1315,13 +1270,13 @@ function ModelSharingPanel({ platform, securityProfile, offlineSessionEnforced }
               ) : null}
             </SubtlePanel>
           )}
-          <div dir="ltr" className="flex flex-wrap gap-3 text-[11px] font-mono-cloak text-muted [overflow-wrap:anywhere]">
-            <a href="https://openface.co" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">https://openface.co</a>
-            <a href="https://pirateface.co" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">https://pirateface.co</a>
-            <a href="https://github.com/openface-ai/openface" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">https://github.com/openface-ai/openface</a>
-            <a href="https://github.com/pirateface/pirateface_cli" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">https://github.com/pirateface/pirateface_cli</a>
-            <a href="https://github.com/TheFreeIntelligenceCompany/modeltorrent" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">https://github.com/TheFreeIntelligenceCompany/modeltorrent</a>
-            <a href="https://github.com/ikatson/rqbit" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">https://github.com/ikatson/rqbit</a>
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            <OutsideLink href="https://openface.co" label="OpenFace" />
+            <OutsideLink href="https://pirateface.co" label="PirateFace" />
+            <OutsideLink href="https://github.com/openface-ai/openface" label="OpenFace GitHub" />
+            <OutsideLink href="https://github.com/pirateface/pirateface_cli" label="PirateFace CLI" />
+            <OutsideLink href="https://github.com/TheFreeIntelligenceCompany/modeltorrent" label="ModelTorrent" />
+            <OutsideLink href="https://github.com/ikatson/rqbit" label="rqbit" />
           </div>
         </div>
       </Disclosure>
@@ -1352,7 +1307,7 @@ export function LocalFoldersSection({ platform, ragFolders, onRefreshRag, onAnno
             <div className="cloak-subtle divide-y divide-hairline">{ragFolders.slice(0, folderLimit).map((f) => { const busy = op.isBusy(`re:${f.id}`), removing = op.isBusy(`rm:${f.id}`); return (
               <div key={f.id} className="p-3.5 space-y-2">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-2"><BookOpen aria-hidden="true" className="h-4 w-4 shrink-0 text-sec" /><span className="text-[13.5px] font-semibold [overflow-wrap:anywhere]">{f.name}</span>{f.watching && <StatusPill tone="green" icon={<CheckCircle2 aria-hidden="true" className="h-3 w-3" />}>Watching</StatusPill>}</div><p className="font-mono-cloak min-w-0 truncate text-[11.5px] text-muted" title={f.path}>{f.path}</p></div>
+                  <div className="min-w-0 flex-1 space-y-0.5"><div className="flex flex-wrap items-center gap-2"><BookOpen aria-hidden="true" className="h-4 w-4 shrink-0 text-sec" /><span className="text-[13.5px] font-semibold [overflow-wrap:anywhere]">{f.name}</span>{f.watching && <span className="text-[11.5px] font-medium text-ok">Watching</span>}</div><p className="font-mono-cloak min-w-0 truncate text-[11.5px] text-muted" title={f.path}>{f.path}</p></div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button type="button" disabled={busy || removing} className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => void op.run(`re:${f.id}`, async () => { const u = await cloakIpc.reindexRagFolder(f.id); await onRefreshRag(); onAnnounce(`Reindexed ${u.name} (${plural(u.chunkCount, "passage", "passages")})`); })}><RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "Reindexing…" : "Reindex"}</button>
                     <button type="button" disabled={removing || busy} aria-label={`Remove ${f.name}`} className="cloak-btn-secondary inline-flex items-center gap-1" onClick={() => void op.run(`rm:${f.id}`, async () => { searchSeqRef.current += 1; await cloakIpc.removeRagFolder(f.id); await onRefreshRag(); setHits(null); onAnnounce(`Removed ${f.name} from local index`); })}><Trash2 aria-hidden="true" className="h-3.5 w-3.5" />Remove</button>

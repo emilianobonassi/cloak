@@ -4,9 +4,10 @@ import type { KnowledgeSnapshotKind, KnowledgeSnapshotMeta } from "../types/cloa
 import { cloakIpc } from "../lib/ipc";
 import { errText, formatBytes, formatDateTime } from "../lib/format";
 import { useAsyncAction } from "../lib/hooks";
-import { Modal, StatusPill } from "./Controls";
+import { Modal } from "./Controls";
 
 const SCOPES: Array<[KnowledgeSnapshotKind, string]> = [["combined", "Combined (Profile + Memory)"], ["profile", "AI Profile"], ["memory", "Local Memory"], ["inbox", "Private Inbox"], ["projects", "Projects"]];
+const SCOPE_LABEL: Record<string, string> = { combined: "Profile & Memory", profile: "AI Profile", memory: "Local Memory", inbox: "Private Inbox", projects: "Projects" };
 
 export function KnowledgeHistoryModal({ open, onClose, onRestored }: { open: boolean; onClose: () => void; onRestored?: () => void }) {
   const [snapshots, setSnapshots] = useState<KnowledgeSnapshotMeta[]>([]), [label, setLabel] = useState("");
@@ -16,7 +17,7 @@ export function KnowledgeHistoryModal({ open, onClose, onRestored }: { open: boo
   useEffect(() => { if (open) { setMessage(null); act.clearError(); void load(); } }, [open, load]);
 
   return (
-    <Modal open={open} title="Knowledge Version History" subtitle="Owner-only local snapshots (max 50, SHA-256 deduplicated). Every rollback is reversible." onClose={onClose} maxWidth="max-w-xl">
+    <Modal open={open} title="Knowledge Version History" subtitle="Local backups on this PC (up to 50). Every restore is reversible." onClose={onClose} maxWidth="max-w-xl">
       <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
           <select aria-label="Snapshot scope" value={kind} onChange={(e) => setKind(e.target.value as KnowledgeSnapshotKind)} className="cloak-input">{SCOPES.map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select>
@@ -29,7 +30,7 @@ export function KnowledgeHistoryModal({ open, onClose, onRestored }: { open: boo
           <ul className="max-h-72 space-y-2 overflow-y-auto overscroll-contain pr-0.5">{snapshots.map((snap) => (
             <li key={snap.id} className="flex items-center justify-between gap-3 rounded-[9px] bg-subtle border border-hairline p-3">
               <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-1.5"><span className="truncate text-[13px] font-semibold" title={snap.label}>{snap.label}</span><StatusPill tone="neutral">{snap.kind}</StatusPill></div>
+                <div className="flex flex-wrap items-center gap-2"><span className="truncate text-[13px] font-semibold" title={snap.label}>{snap.label}</span><span className="text-[11.5px] text-muted">{SCOPE_LABEL[snap.kind] ?? snap.kind.replaceAll("_", " ")}</span></div>
                 <p className="font-mono-cloak text-[11px] tabular-nums text-muted">{formatDateTime(snap.createdAt)} · {formatBytes(snap.byteLen)} · {snap.sha256.slice(0, 12)}…</p>
               </div>
               <button type="button" className="cloak-btn-secondary inline-flex shrink-0 items-center gap-1 text-[11.5px]" disabled={act.busy} onClick={() => void act.run(async () => { await cloakIpc.rollbackKnowledgeSnapshot(snap.id); await load(); onRestored?.(); return `Rolled back "${snap.label}". A pre-rollback backup was saved automatically.`; })}><RotateCcw aria-hidden="true" className="h-3 w-3" />Restore</button>
